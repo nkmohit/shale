@@ -109,11 +109,15 @@ impl ShaleRootView {
     /// Starts dictation, finishes the one that is recording, or drops the one
     /// that has not opened the microphone yet or is being transcribed.
     pub(crate) fn toggle_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let local_network_only = self.state.local_network_only();
         if let Some(session) = &self.state.dictation {
             let session_id = session.session_id;
             match session.phase {
                 DictationPhase::Recording | DictationPhase::Interrupted => {
-                    self.emit_command(AppCommand::StopDictation { session_id });
+                    self.emit_command(AppCommand::StopDictation {
+                        session_id,
+                        local_network_only,
+                    });
                 }
                 DictationPhase::Starting | DictationPhase::Transcribing => {
                     self.emit_command(AppCommand::CancelDictation { session_id });
@@ -147,7 +151,10 @@ impl ShaleRootView {
             phase: DictationPhase::Starting,
             discarded: false,
         });
-        self.emit_command(AppCommand::StartDictation { session_id });
+        self.emit_command(AppCommand::StartDictation {
+            session_id,
+            local_network_only,
+        });
         cx.notify();
     }
 
@@ -193,7 +200,7 @@ impl ShaleRootView {
             DictationPhase::Interrupted => (
                 "Recording stopped",
                 "Recording stopped. Transcribe what was recorded",
-                "The recording was interrupted. Click to transcribe it, Esc to discard",
+                "The recording is kept. Click to transcribe it, Esc to discard",
             ),
             DictationPhase::Transcribing => return None,
         };
@@ -254,6 +261,7 @@ impl ShaleRootView {
             session_id,
             message_id,
             content,
+            local_network_only: self.state.local_network_only(),
         });
         cx.notify();
     }
@@ -298,8 +306,10 @@ impl ShaleRootView {
                 format!("Recording. Click to transcribe ({shortcut}), Esc to discard"),
             ),
             Some(DictationPhase::Interrupted) => (
-                "Transcribe interrupted recording",
-                format!("Recording stopped. Click to transcribe it ({shortcut}), Esc to discard"),
+                "Transcribe kept recording",
+                format!(
+                    "The recording is kept. Click to transcribe it ({shortcut}), Esc to discard"
+                ),
             ),
             Some(DictationPhase::Transcribing) => (
                 "Cancel dictation, transcribing",

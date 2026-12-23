@@ -58,7 +58,8 @@ pub use gemini::{
     GeminiProvider, MAX_SCHEMA_DEPTH, format_fallback_tool_result, sanitize_openapi_schema,
 };
 pub use http::{
-    DnsPolicy, HttpClientPool, ValidatingDnsResolver, is_blocked_ip, is_loopback_ip, is_private_ip,
+    DnsPolicy, HttpClientPool, ValidatingDnsResolver, is_blocked_ip, is_local_network_url,
+    is_loopback_ip, is_private_ip,
 };
 pub use local_detect::{
     LM_STUDIO_PROBE_BASE, LOCAL_PROBE_TIMEOUT, LocalDetectionReport, LocalServerProbe,

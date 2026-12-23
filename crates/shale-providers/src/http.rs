@@ -342,6 +342,18 @@ pub(crate) fn classify_host(url: &Url) -> HostClass {
     }
 }
 
+/// Returns whether `raw` points at this computer or the local network, by the
+/// same host rules that the chat clients use. Anything unclear counts as hosted.
+#[must_use]
+pub fn is_local_network_url(raw: &str) -> bool {
+    Url::parse(raw.trim()).is_ok_and(|url| {
+        matches!(
+            classify_host(&url),
+            HostClass::Loopback | HostClass::Private
+        )
+    })
+}
+
 fn classify_ip(ip: IpAddr) -> HostClass {
     if is_loopback_ip(ip) {
         HostClass::Loopback

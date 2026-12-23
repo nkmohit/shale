@@ -191,3 +191,20 @@ fn endpoints_are_validated_before_use() {
     assert!(OpenAiAudioClient::new_with_pool("http://example.com/v1", key(), &pool).is_err());
     assert!(OpenAiAudioClient::new_with_pool("https://api.openai.com/v1", key(), &pool).is_ok());
 }
+
+#[test]
+fn local_only_clients_refuse_hosted_endpoints() {
+    let pool = HttpClientPool::new();
+    let build = |url| OpenAiAudioClient::new_local_only_with_pool(url, None, &pool);
+    for local in [
+        "http://127.0.0.1:8080/v1",
+        "http://localhost:8080/v1",
+        "http://192.168.1.20:8080/v1",
+        "http://whisper.local/v1",
+    ] {
+        assert!(build(local).is_ok(), "{local}");
+    }
+    for hosted in ["https://api.openai.com/v1", "https://localhost.example.com"] {
+        assert!(build(hosted).is_err(), "{hosted}");
+    }
+}

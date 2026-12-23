@@ -121,9 +121,10 @@ pub enum AudioCapability {
 pub enum DictationStatus {
     /// The microphone is open.
     Recording,
-    /// Recording ended before the user finished it, for example because the
-    /// microphone was unplugged. The audio is kept in memory and goes nowhere
-    /// until the user finishes the dictation or discards it.
+    /// The dictation needs a decision, for example because the microphone was
+    /// unplugged, the endpoint changed or the transcription failed. The audio is
+    /// kept in memory and goes nowhere until the user finishes the dictation or
+    /// discards it.
     Interrupted { reason: String },
     /// Recording ended and the audio is being transcribed.
     Transcribing,

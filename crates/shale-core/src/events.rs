@@ -771,11 +771,21 @@ pub enum AppCommand {
         warning_pct: Option<f64>,
         confirm_over_budget: Option<bool>,
     },
-    /// Opens the microphone on a background thread. Replaces any dictation that
-    /// is still running, in this window or another.
-    StartDictation { session_id: VoiceSessionId },
-    /// Ends recording and transcribes what was captured.
-    StopDictation { session_id: VoiceSessionId },
+    /// Opens the microphone on a background thread. Refused while another
+    /// dictation is running or waits for the user, in this window or another.
+    StartDictation {
+        session_id: VoiceSessionId,
+        /// The active preset is local only, so hosted endpoints are refused.
+        local_network_only: bool,
+    },
+    /// Ends recording and transcribes what was captured, or answers
+    /// [`DictationStatus::Interrupted`] with "go on".
+    StopDictation {
+        session_id: VoiceSessionId,
+        /// As in [`Self::StartDictation`]. Sent again because the preset can
+        /// change during a recording.
+        local_network_only: bool,
+    },
     /// Discards a dictation without producing text.
     CancelDictation { session_id: VoiceSessionId },
     /// Speaks a message with the configured speech engine, replacing any message
@@ -785,6 +795,8 @@ pub enum AppCommand {
         message_id: MessageId,
         /// Message body as Markdown.
         content: String,
+        /// The active preset is local only, so hosted endpoints are refused.
+        local_network_only: bool,
     },
     /// Stops reading aloud. Ignored when `session_id` is no longer playing.
     StopReadAloud { session_id: VoiceSessionId },

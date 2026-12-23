@@ -695,11 +695,17 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 .await;
             });
         }
-        AppCommand::StartDictation { session_id } => {
-            dispatch_start_dictation(state, session_id);
+        AppCommand::StartDictation {
+            session_id,
+            local_network_only,
+        } => {
+            dispatch_start_dictation(state, session_id, local_network_only);
         }
-        AppCommand::StopDictation { session_id } => {
-            dispatch_stop_dictation(state, session_id);
+        AppCommand::StopDictation {
+            session_id,
+            local_network_only,
+        } => {
+            dispatch_stop_dictation(state, session_id, local_network_only);
         }
         AppCommand::CancelDictation { session_id } => {
             dispatch_cancel_dictation(state, session_id);
@@ -708,8 +714,9 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             session_id,
             message_id,
             content,
+            local_network_only,
         } => {
-            dispatch_read_aloud(state, session_id, message_id, content);
+            dispatch_read_aloud(state, session_id, message_id, content, local_network_only);
         }
         AppCommand::StopReadAloud { session_id } => {
             dispatch_stop_read_aloud(state, session_id);

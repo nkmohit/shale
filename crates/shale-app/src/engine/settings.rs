@@ -323,6 +323,12 @@ impl EngineState {
         .await
         {
             Ok(Ok((presets, active_preset_id))) => {
+                if presets
+                    .iter()
+                    .any(|preset| Some(preset.id) == active_preset_id && preset.is_local_only())
+                {
+                    self.keep_read_aloud_on_local_network();
+                }
                 self.emit(CoreEvent::PresetsUpdated {
                     presets,
                     active_preset_id,

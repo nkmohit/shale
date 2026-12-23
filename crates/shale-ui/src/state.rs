@@ -65,8 +65,8 @@ pub enum DictationPhase {
     Starting,
     /// The microphone is on.
     Recording,
-    /// The microphone went away or the limit was reached. The audio waits for the
-    /// user to transcribe or discard it.
+    /// The microphone went away, the limit was reached, or the recording could not
+    /// be sent. The audio waits for the user to transcribe or discard it.
     Interrupted,
     /// Recording ended and a transcript is on its way.
     Transcribing,
@@ -2748,6 +2748,14 @@ impl ShaleUiState {
         self.presets.iter().find(|p| p.id == id)
     }
 
+    /// Whether the active preset is local only, so speech and message text must
+    /// not go to a hosted audio service.
+    #[must_use]
+    pub fn local_network_only(&self) -> bool {
+        self.active_preset()
+            .is_some_and(AssistantPreset::is_local_only)
+    }
+
     /// Counts total tools exposed across enabled and connected MCP servers.
     #[must_use]
     pub fn connected_mcp_tool_count(&self) -> usize {
@@ -4610,7 +4618,7 @@ impl ShaleUiState {
                 if !session.discarded {
                     self.push_notification(
                         NotificationLevel::Warning,
-                        "Recording stopped",
+                        "Recording kept",
                         format!(
                             "{reason} What you said so far is kept: press the microphone button to transcribe it, or Esc to discard it."
                         ),

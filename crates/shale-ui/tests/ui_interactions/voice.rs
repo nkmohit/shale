@@ -19,7 +19,7 @@ fn started_dictation(captured: &Arc<Mutex<Vec<AppCommand>>>) -> VoiceSessionId {
         .iter()
         .rev()
         .find_map(|cmd| match cmd {
-            AppCommand::StartDictation { session_id } => Some(*session_id),
+            AppCommand::StartDictation { session_id, .. } => Some(*session_id),
             _ => None,
         })
         .expect("StartDictation emitted")
@@ -59,7 +59,7 @@ fn microphone_button_is_named_and_exposes_recording_state(cx: &mut TestAppContex
 
         window.click("composer-dictate-btn", cx);
         assert!(captured.lock().unwrap().iter().any(
-            |cmd| matches!(cmd, AppCommand::StopDictation { session_id: id } if *id == session_id)
+            |cmd| matches!(cmd, AppCommand::StopDictation { session_id: id, .. } if *id == session_id)
         ));
 
         update(DictationStatus::Transcribing, window, cx);
@@ -268,7 +268,7 @@ fn the_microphone_sign_stays_visible_in_every_mode(cx: &mut TestAppContext) {
         }
         window.click("titlebar-microphone", cx);
         assert!(captured.lock().unwrap().iter().any(
-            |cmd| matches!(cmd, AppCommand::StopDictation { session_id: id } if *id == session_id)
+            |cmd| matches!(cmd, AppCommand::StopDictation { session_id: id, .. } if *id == session_id)
         ));
 
         view.update(cx, |v, cx| {
@@ -311,12 +311,57 @@ fn an_interrupted_recording_tells_the_user_and_can_be_transcribed(cx: &mut TestA
         );
         assert!(!was_cancelled(&captured, session_id));
         let button = window.find("composer-dictate-btn");
-        assert_eq!(button.label(), Some("Transcribe interrupted recording"));
+        assert_eq!(button.label(), Some("Transcribe kept recording"));
         assert_eq!(button.checked(), Some(false));
         window.click("composer-dictate-btn", cx);
         assert!(captured.lock().unwrap().iter().any(
-            |cmd| matches!(cmd, AppCommand::StopDictation { session_id: id } if *id == session_id)
+            |cmd| matches!(cmd, AppCommand::StopDictation { session_id: id, .. } if *id == session_id)
         ));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn voice_commands_say_whether_the_active_preset_is_local_only(cx: &mut TestAppContext) {
+    let (handle, view, captured) = mount_window(cx, dictation_ready_state());
+    let session_id = record_in(handle, &view, &captured, cx);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert!(captured.lock().unwrap().iter().any(|cmd| matches!(
+            cmd,
+            AppCommand::StartDictation {
+                local_network_only: false,
+                ..
+            }
+        )));
+        // "Local Private", chosen while the microphone is on.
+        window.press(&mod_shortcut("5"), cx);
+        window.render_frame(cx);
+        window.click("composer-dictate-btn", cx);
+        assert!(captured.lock().unwrap().iter().any(|cmd| matches!(
+            cmd,
+            AppCommand::StopDictation {
+                session_id: id,
+                local_network_only: true,
+            } if *id == session_id
+        )));
+        view.update(cx, |v, cx| {
+            let status = DictationStatus::Cancelled;
+            v.apply_core_event(
+                CoreEvent::DictationUpdated { session_id, status },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        window.click("composer-dictate-btn", cx);
+        assert!(captured.lock().unwrap().iter().any(|cmd| matches!(
+            cmd,
+            AppCommand::StartDictation {
+                local_network_only: true,
+                ..
+            }
+        )));
     })
     .unwrap();
 }
@@ -441,6 +486,7 @@ fn read_aloud_toggles_and_follows_engine_state(cx: &mut TestAppContext) {
                     session_id,
                     message_id: id,
                     content,
+                    ..
                 } if *id == message_id && content == "A **short** answer." => Some(*session_id),
                 _ => None,
             })

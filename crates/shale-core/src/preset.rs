@@ -26,6 +26,16 @@ pub struct AssistantPreset {
     pub hotkey_slot: Option<u8>,
 }
 
+impl AssistantPreset {
+    /// Whether this preset runs on a local provider, like the built-in "Local
+    /// Private". While it is active, speech and message text must not go to a
+    /// hosted audio service either.
+    #[must_use]
+    pub fn is_local_only(&self) -> bool {
+        self.default_provider.is_some_and(|kind| kind.is_local())
+    }
+}
+
 /// Returns the deterministic built-in assistant presets shipped with Shale.
 #[must_use]
 pub fn builtin_presets() -> Vec<AssistantPreset> {

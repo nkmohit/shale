@@ -17,8 +17,9 @@ use tokio_util::sync::CancellationToken;
 use crate::catalog::audio_model_capability;
 use crate::error::ProviderError;
 use crate::http::{
-    HardenedClient, HttpClientPool, MAX_JSON_BODY_BYTES, METADATA_TIMEOUT, ReqCtx, join_url,
-    read_body_strict, send_request, sensitive_header, validate_base_url,
+    HardenedClient, HttpClientPool, MAX_JSON_BODY_BYTES, METADATA_TIMEOUT, ReqCtx,
+    is_local_network_url, join_url, read_body_strict, send_request, sensitive_header,
+    validate_base_url,
 };
 use crate::updater::sha256_hex;
 
@@ -76,6 +77,29 @@ impl OpenAiAudioClient {
         api_key: Option<SecretKey>,
         pool: &HttpClientPool,
     ) -> Result<Self, ProviderError> {
+        Self::build(endpoint_url, api_key, pool, false)
+    }
+
+    /// Like [`Self::new_with_pool`], but accepts only endpoints on this computer
+    /// or the local network, and connects only to such addresses. A local name
+    /// that resolves to a public address is refused too.
+    ///
+    /// # Errors
+    /// Returns [`ProviderError::InvalidConfig`] for hosted endpoints as well.
+    pub fn new_local_only_with_pool(
+        endpoint_url: &str,
+        api_key: Option<SecretKey>,
+        pool: &HttpClientPool,
+    ) -> Result<Self, ProviderError> {
+        Self::build(endpoint_url, api_key, pool, true)
+    }
+
+    fn build(
+        endpoint_url: &str,
+        api_key: Option<SecretKey>,
+        pool: &HttpClientPool,
+        local_network_only: bool,
+    ) -> Result<Self, ProviderError> {
         let endpoint = audio_api_base_url(endpoint_url);
         if endpoint.is_empty() {
             return Err(ProviderError::InvalidConfig(
@@ -90,7 +114,17 @@ impl OpenAiAudioClient {
             ProviderKind::Ollama
         };
         let base = validate_base_url(kind, endpoint, api_key.is_some())?;
-        let (_, client) = pool.get_or_build(base.bypass_proxy(), base.dns_policy(kind))?;
+        if local_network_only && !is_local_network_url(&base.url) {
+            return Err(ProviderError::InvalidConfig(
+                "Audio: the endpoint is not on this computer or the local network".into(),
+            ));
+        }
+        let dns_kind = if local_network_only {
+            ProviderKind::Ollama
+        } else {
+            kind
+        };
+        let (_, client) = pool.get_or_build(base.bypass_proxy(), base.dns_policy(dns_kind))?;
         Ok(Self {
             client,
             base_url: base.url,

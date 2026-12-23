@@ -14,7 +14,9 @@ The transcript is inserted at the cursor of the draft. Shale never sends it for 
 
 While the microphone is on, the window's title bar shows a red microphone sign in every view. A recording belongs to the window and chat you started it in: closing the window, opening another chat or quitting Shale closes the microphone and discards the audio.
 
-One recording can last up to 10 minutes. If that limit is reached or the microphone is disconnected, Shale keeps what was recorded and tells you. Press the microphone button to transcribe it, or `Esc` to discard it. Nothing is uploaded until you do.
+One recording can last up to 10 minutes. If that limit is reached or the microphone is disconnected, Shale keeps what was recorded and tells you. Press the microphone button to transcribe it, or `Esc` to discard it. Nothing is uploaded until you do. The same happens when the transcription fails, and when the endpoint was changed or removed after you started: Shale sends nothing and asks first.
+
+Only one dictation can be open at a time. Finish or discard it before you start one in another window. The microphone sign is only in the window that is recording, and recording continues while that window is minimized or covered.
 
 | Endpoint | Base URL | Model |
 | --- | --- | --- |
@@ -26,6 +28,10 @@ One recording can last up to 10 minutes. If that limit is reached or the microph
 - The API key comes from the provider in **Settings → Providers** that has the same base URL. A local server needs none.
 - **Find transcription models** lists the endpoint's speech models. They never appear in the chat model picker.
 - whisper.cpp serves `/inference` by default. Start it with the OpenAI path: `whisper-server -m ggml-base.en.bin --inference-path /v1/audio/transcriptions`.
+
+### Local presets
+
+While **Local Private**, or any other preset whose provider is Ollama or LM Studio, is active, dictation and read-aloud use only endpoints on this computer or your local network. With a hosted endpoint, Shale sends nothing and tells you what to set up. This follows the active preset, also when you picked another chat model after choosing it. System voices keep working.
 
 ### Microphone access
 

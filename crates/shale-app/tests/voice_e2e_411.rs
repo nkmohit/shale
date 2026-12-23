@@ -2,7 +2,7 @@
 //! backend and a mock OpenAI-compatible audio server. Nothing opens a microphone
 //! or plays sound.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -35,6 +35,12 @@ struct FakeAudio {
     speak_forever: bool,
     /// When set, the recording ends by itself, with this device failure if any.
     ends_early: Option<Option<AudioError>>,
+    /// When set, `play` blocks until this fires.
+    hold_playback: Option<CancellationToken>,
+    speaking: AtomicBool,
+    /// Set when two sessions used the speech output at once. On Linux, stopping
+    /// the first one would then silence the second.
+    speech_overlapped: AtomicBool,
 }
 
 impl FakeAudio {
@@ -49,6 +55,9 @@ impl FakeAudio {
             played: Mutex::default(),
             speak_forever: false,
             ends_early: None,
+            hold_playback: None,
+            speaking: AtomicBool::new(false),
+            speech_overlapped: AtomicBool::new(false),
         }
     }
 }
@@ -78,14 +87,23 @@ impl AudioBackend for FakeAudio {
 
     fn play(&self, clip: &AudioClip, _stop: &CancellationToken) -> Result<(), AudioError> {
         self.played.lock().expect("lock").push(clip.clone());
+        if let Some(release) = &self.hold_playback {
+            wait_for(release);
+        }
         Ok(())
     }
 
     fn speak(&self, text: &str, stop: &CancellationToken) -> Result<(), AudioError> {
+        if self.speaking.swap(true, Ordering::SeqCst) {
+            self.speech_overlapped.store(true, Ordering::SeqCst);
+        }
         self.spoken.lock().expect("lock").push(text.to_owned());
         if self.speak_forever {
             wait_for(stop);
+            // Like `spd-say --cancel`, letting go of the device takes a moment.
+            std::thread::sleep(Duration::from_millis(100));
         }
+        self.speaking.store(false, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -242,19 +260,73 @@ impl Harness {
         .await
     }
 
+    /// Saves other voice settings, without waiting for the engine to apply them.
+    fn save_voice(&self, voice: VoiceConfig) {
+        self.send(AppCommand::SavePreferences {
+            preferences: AppPreferences {
+                voice,
+                ..AppPreferences::default()
+            },
+        });
+    }
+
+    fn stop_dictation(&self, session_id: VoiceSessionId, local_network_only: bool) {
+        self.send(AppCommand::StopDictation {
+            session_id,
+            local_network_only,
+        });
+    }
+
+    /// Finishes the dictation and expects it to be kept for the reason `hint`.
+    async fn stop_and_expect_kept(&mut self, session: VoiceSessionId, local: bool, hint: &str) {
+        self.stop_dictation(session, local);
+        self.expect_kept(session, hint).await;
+    }
+
+    async fn expect_kept(&mut self, session: VoiceSessionId, hint: &str) {
+        match self.dictation_status(session).await {
+            DictationStatus::Interrupted { reason } => assert!(reason.contains(hint), "{reason}"),
+            other => panic!("expected the recording to be kept, got {other:?}"),
+        }
+    }
+
+    async fn stop_and_expect_transcript(&mut self, session: VoiceSessionId, local: bool) {
+        self.stop_dictation(session, local);
+        assert_eq!(
+            self.dictation_status(session).await,
+            DictationStatus::Transcribing
+        );
+        assert!(matches!(
+            self.dictation_status(session).await,
+            DictationStatus::Completed { .. }
+        ));
+    }
+
     fn read_aloud(&self, content: &str) -> VoiceSessionId {
+        self.read_aloud_with_preset(content, false)
+    }
+
+    fn read_aloud_with_preset(&self, content: &str, local_network_only: bool) -> VoiceSessionId {
         let session_id = VoiceSessionId::new();
         self.send(AppCommand::ReadAloud {
             session_id,
             message_id: MessageId::new(),
             content: content.into(),
+            local_network_only,
         });
         session_id
     }
 
     fn start_dictation(&self) -> VoiceSessionId {
+        self.start_dictation_with_preset(false)
+    }
+
+    fn start_dictation_with_preset(&self, local_network_only: bool) -> VoiceSessionId {
         let session_id = VoiceSessionId::new();
-        self.send(AppCommand::StartDictation { session_id });
+        self.send(AppCommand::StartDictation {
+            session_id,
+            local_network_only,
+        });
         session_id
     }
 }
@@ -285,10 +357,8 @@ async fn dictation_records_uploads_and_returns_text_without_sending() {
     assert!(requests.lock().expect("lock").is_empty());
 
     // A stale id must not end someone else's recording.
-    harness.send(AppCommand::StopDictation {
-        session_id: VoiceSessionId::new(),
-    });
-    harness.send(AppCommand::StopDictation { session_id });
+    harness.stop_dictation(VoiceSessionId::new(), false);
+    harness.stop_dictation(session_id, false);
     assert_eq!(
         harness.dictation_status(session_id).await,
         DictationStatus::Transcribing
@@ -322,23 +392,31 @@ async fn cancelled_silent_and_short_recordings_are_never_uploaded() {
         DictationStatus::Cancelled
     );
 
-    // A new dictation replaces the one in progress.
-    let replaced = harness.start_dictation();
-    harness.dictation_status(replaced).await;
-    let replacement = harness.start_dictation();
+    // A dictation in another window must not throw this recording away.
+    let first = harness.start_dictation();
+    harness.dictation_status(first).await;
+    let second = harness.start_dictation();
+    assert!(matches!(
+        harness.dictation_status(second).await,
+        DictationStatus::Failed { .. }
+    ));
+    harness.send(AppCommand::CancelDictation { session_id: first });
     assert_eq!(
-        harness.dictation_status(replaced).await,
+        harness.dictation_status(first).await,
         DictationStatus::Cancelled
     );
-    harness.send(AppCommand::CancelDictation {
-        session_id: replacement,
-    });
+    // A window that missed the end of its session gets an answer.
+    harness.send(AppCommand::CancelDictation { session_id: first });
+    assert_eq!(
+        harness.dictation_status(first).await,
+        DictationStatus::Cancelled
+    );
 
     for (samples, hint) in [(vec![0; 16_000], "silence"), (vec![9; 100], "too short")] {
         let mut harness = Harness::start(FakeAudio::new(samples), voice_at(&endpoint)).await;
         let session_id = harness.start_dictation();
         harness.dictation_status(session_id).await;
-        harness.send(AppCommand::StopDictation { session_id });
+        harness.stop_dictation(session_id, false);
         match harness.dictation_status(session_id).await {
             DictationStatus::Failed { error } => assert!(error.contains(hint), "{error}"),
             other => panic!("expected failure, got {other:?}"),
@@ -377,7 +455,7 @@ async fn an_interrupted_recording_is_kept_until_the_user_decides() {
         let kept = harness.start_dictation();
         harness.dictation_status(kept).await;
         harness.dictation_status(kept).await;
-        harness.send(AppCommand::StopDictation { session_id: kept });
+        harness.stop_dictation(kept, false);
         assert_eq!(
             harness.dictation_status(kept).await,
             DictationStatus::Transcribing
@@ -524,4 +602,195 @@ async fn read_aloud_reports_messages_without_speakable_text() {
         harness.read_aloud_status(session_id).await,
         ReadAloudStatus::Failed { .. }
     ));
+}
+
+#[tokio::test]
+async fn a_changed_or_cleared_endpoint_keeps_the_recording_and_asks() {
+    // The change arrives while recording, or while a kept recording waits.
+    for ends_early in [None, Some(None)] {
+        let (old, old_requests) = spawn_audio_server().await;
+        let (new, new_requests) = spawn_audio_server().await;
+        let kept_before = ends_early.is_some();
+        let mut audio = FakeAudio::new(vec![321; 16_000]);
+        audio.ends_early = ends_early;
+        let mut harness = Harness::start(audio, voice_at(&old)).await;
+
+        let changed = harness.start_dictation();
+        harness.dictation_status(changed).await;
+        if kept_before {
+            harness.expect_kept(changed, "10 minutes").await;
+        }
+        harness.save_voice(voice_at(&new));
+        harness.stop_and_expect_kept(changed, false, &new).await;
+        assert!(new_requests.lock().expect("lock").is_empty());
+        // The user was told about the new endpoint and goes on.
+        harness.stop_and_expect_transcript(changed, false).await;
+        assert_eq!(new_requests.lock().expect("lock").len(), 1);
+
+        harness.save_voice(voice_at(&old));
+        let cleared = harness.start_dictation();
+        harness.dictation_status(cleared).await;
+        if kept_before {
+            harness.expect_kept(cleared, "10 minutes").await;
+        }
+        harness.save_voice(VoiceConfig::default());
+        harness
+            .stop_and_expect_kept(cleared, false, "no transcription endpoint")
+            .await;
+        harness.save_voice(voice_at(&new));
+        harness.stop_and_expect_transcript(cleared, false).await;
+
+        let new_requests = new_requests.lock().expect("lock");
+        assert_eq!(new_requests.len(), 2);
+        assert!(contains(
+            &new_requests[1].1,
+            &harness.audio.recording.to_wav()
+        ));
+        assert!(old_requests.lock().expect("lock").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_failed_transcription_keeps_the_recording() {
+    let (endpoint, requests) = spawn_audio_server().await;
+    // A server without this path answers 404.
+    let wrong = endpoint.replace("/v1", "/wrong");
+    let mut harness = Harness::start(FakeAudio::new(vec![321; 16_000]), voice_at(&wrong)).await;
+    let session_id = harness.start_dictation();
+    harness.dictation_status(session_id).await;
+    harness.stop_dictation(session_id, false);
+    assert_eq!(
+        harness.dictation_status(session_id).await,
+        DictationStatus::Transcribing
+    );
+    harness.expect_kept(session_id, "failed").await;
+
+    harness.save_voice(voice_at(&endpoint));
+    harness
+        .stop_and_expect_kept(session_id, false, &endpoint)
+        .await;
+    harness.stop_and_expect_transcript(session_id, false).await;
+    assert_eq!(requests.lock().expect("lock").len(), 1);
+}
+
+/// Never contacted: every use in these tests has to be refused.
+const HOSTED_ENDPOINT: &str = "https://voice.example.com/v1";
+
+#[tokio::test]
+async fn a_local_only_preset_never_dictates_to_a_hosted_endpoint() {
+    let (local, requests) = spawn_audio_server().await;
+    let mut harness =
+        Harness::start(FakeAudio::new(vec![321; 16_000]), voice_at(HOSTED_ENDPOINT)).await;
+
+    let refused = harness.start_dictation_with_preset(true);
+    match harness.dictation_status(refused).await {
+        DictationStatus::Failed { error } => assert!(error.contains("local only"), "{error}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert_eq!(harness.audio.recordings.load(Ordering::SeqCst), 0);
+
+    // The preset becomes active during the recording.
+    let session_id = harness.start_dictation();
+    harness.dictation_status(session_id).await;
+    harness
+        .stop_and_expect_kept(session_id, true, "local only")
+        .await;
+    harness.save_voice(voice_at(&local));
+    harness.stop_and_expect_transcript(session_id, true).await;
+    assert_eq!(requests.lock().expect("lock").len(), 1);
+}
+
+fn speech_at(endpoint: &str) -> VoiceConfig {
+    VoiceConfig {
+        speech_engine: SpeechEngine::Endpoint,
+        speech_endpoint_url: endpoint.into(),
+        ..VoiceConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn a_local_only_preset_reads_aloud_only_through_local_endpoints() {
+    let (local, requests) = spawn_audio_server().await;
+    let mut harness = Harness::start(FakeAudio::new(Vec::new()), speech_at(HOSTED_ENDPOINT)).await;
+    let refused = harness.read_aloud_with_preset("Private", true);
+    harness.read_aloud_status(refused).await;
+    match harness.read_aloud_status(refused).await {
+        ReadAloudStatus::Failed { error } => assert!(error.contains("local only"), "{error}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+
+    harness.save_voice(speech_at(&local));
+    let allowed = harness.read_aloud_with_preset("Private", true);
+    harness.read_aloud_status(allowed).await;
+    assert_eq!(
+        harness.read_aloud_status(allowed).await,
+        ReadAloudStatus::Finished
+    );
+    assert_eq!(requests.lock().expect("lock").len(), 1);
+}
+
+#[tokio::test]
+async fn reading_aloud_stops_when_the_speech_endpoint_is_turned_off() {
+    let (endpoint, requests) = spawn_audio_server().await;
+    let release = CancellationToken::new();
+    let mut audio = FakeAudio::new(Vec::new());
+    audio.hold_playback = Some(release.clone());
+    let mut harness = Harness::start(audio, speech_at(&endpoint)).await;
+
+    // Three passages: the second is fetched while the first one plays.
+    let session_id = harness.read_aloud(&"word ".repeat(2_000));
+    harness.read_aloud_status(session_id).await;
+    wait_until(|| requests.lock().expect("lock").len() == 2).await;
+    harness.save_voice(VoiceConfig::default());
+    harness
+        .next(|event| {
+            matches!(event, CoreEvent::PreferencesLoaded { preferences }
+                if preferences.voice == VoiceConfig::default())
+            .then_some(())
+        })
+        .await;
+    release.cancel();
+    match harness.read_aloud_status(session_id).await {
+        ReadAloudStatus::Failed { error } => assert!(error.contains("changed"), "{error}"),
+        other => panic!("expected reading to stop, got {other:?}"),
+    }
+    assert_eq!(requests.lock().expect("lock").len(), 2);
+}
+
+async fn wait_until(mut ready: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !ready() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting");
+}
+
+#[tokio::test]
+async fn the_next_message_waits_until_the_previous_one_let_go_of_the_speech_output() {
+    let mut audio = FakeAudio::new(Vec::new());
+    audio.speak_forever = true;
+    let mut harness = Harness::start(audio, VoiceConfig::default()).await;
+    let audio = Arc::clone(&harness.audio);
+    let spoken = |count| {
+        let audio = Arc::clone(&audio);
+        wait_until(move || audio.spoken.lock().expect("lock").len() == count)
+    };
+
+    harness.read_aloud("First");
+    spoken(1).await;
+    // The second is replaced while it still waits, so it is never spoken.
+    harness.read_aloud("Second");
+    let third = harness.read_aloud("Third");
+    spoken(2).await;
+    assert!(!audio.speech_overlapped.load(Ordering::SeqCst));
+    assert_eq!(*audio.spoken.lock().expect("lock"), ["First", "Third"]);
+
+    harness.send(AppCommand::StopReadAloud { session_id: third });
+    harness.read_aloud_status(third).await;
+    assert_eq!(
+        harness.read_aloud_status(third).await,
+        ReadAloudStatus::Finished
+    );
 }
