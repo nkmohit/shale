@@ -435,14 +435,31 @@ pub fn anthropic_fallback_catalog() -> Vec<ModelInfo> {
         .collect()
 }
 
+/// Major version `N` of a `gemini-N…` id, such as 3 for `gemini-3.8-flash`.
+///
+/// Returns `None` for ids without a leading version, such as `gemini-flash-latest`.
+fn gemini_major_version(id: &str) -> Option<u32> {
+    let id = bare_model(id);
+    let version = id.strip_prefix("gemini-")?;
+    let digits_end = version
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(version.len());
+    version[..digits_end].parse().ok()
+}
+
+/// Whether a model follows the Gemini 3 API contract: `thinkingLevel` instead of
+/// `thinkingBudget`, and a required `thoughtSignature` on replayed function calls.
+///
+/// This compares the version so that later generations are included by default.
+pub(crate) fn is_gemini_3_or_newer(id: &str) -> bool {
+    gemini_major_version(id).is_some_and(|major| major >= 3)
+}
+
 /// Gemini models that support thinking.
 #[must_use]
 pub fn gemini_supports_thinking(id: &str) -> bool {
-    let id = bare_model(id);
-    id.starts_with("gemini-2.5")
-        || id.starts_with("gemini-3")
-        || id.starts_with("gemini-4")
-        || id.contains("thinking")
+    let bare = bare_model(id);
+    bare.starts_with("gemini-2.5") || is_gemini_3_or_newer(id) || bare.contains("thinking")
 }
 
 /// Gemini maximum output tokens by family when `/models` omits `outputTokenLimit`.
@@ -515,7 +532,8 @@ mod tests {
     use super::{
         AnthropicThinkingMode, anthropic_capabilities, anthropic_fallback_catalog,
         anthropic_max_output, anthropic_supports_thinking, compat_meta, emits_inline_think,
-        gemini_fallback_catalog, gemini_supports_thinking, is_openai_chat_model,
+        gemini_fallback_catalog, gemini_supports_thinking, is_gemini_3_or_newer,
+        is_openai_chat_model,
     };
 
     #[test]
@@ -543,6 +561,36 @@ mod tests {
                 .iter()
                 .any(|model| model.id == "gemini-4-hydrogen")
         );
+    }
+
+    #[test]
+    fn gemini_generation_is_read_from_the_major_version() {
+        for model in [
+            "gemini-3-pro",
+            "gemini-3.8-flash",
+            shale_core::provider::DEFAULT_GOOGLE_MODEL_ID,
+            "google/gemini-4-carbon",
+            "models/gemini-4-neon",
+            "gemini-5",
+            "gemini-10-future",
+        ] {
+            assert!(is_gemini_3_or_newer(model), "{model}");
+            assert!(gemini_supports_thinking(model), "{model}");
+        }
+        for model in [
+            "gemini-1.5-pro",
+            "gemini-2.0-flash",
+            "gemini-2.5-pro",
+            "gemini-flash-latest",
+            "gemini-",
+            "gemma-3-27b-it",
+        ] {
+            assert!(!is_gemini_3_or_newer(model), "{model}");
+        }
+        assert!(gemini_supports_thinking("gemini-2.5-pro"));
+        assert!(gemini_supports_thinking("gemini-2.0-flash-thinking-exp"));
+        assert!(!gemini_supports_thinking("gemini-2.0-flash"));
+        assert!(!gemini_supports_thinking("gemini-flash-latest"));
     }
 
     #[test]

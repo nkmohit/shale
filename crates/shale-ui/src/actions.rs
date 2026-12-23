@@ -55,17 +55,26 @@ gpui_kit::actions!(
         NewWindow,
         CyclePaneNext,
         CyclePanePrev,
+        About,
+        Hide,
+        HideOthers,
+        ShowAll,
+        Quit,
+        Minimize,
+        ZoomWindow,
+        BringAllToFront,
+        OpenDocumentation,
     ]
 );
 
 /// Root workspace context that every binding is scoped to.
 const WORKSPACE: &[&str] = &["Shale"];
 
-/// Contexts for the tool-approval keys. The second one also matches while a text input has focus,
-/// so that the input does not consume the key first.
+/// Contexts for the tool-approval keys. The second one matches at the depth of the composer's own
+/// `Input`, whose editing keys would otherwise win. Other text inputs are deliberately not matched.
 const PENDING_APPROVAL: &[&str] = &[
     "Shale && PendingApproval",
-    "(Shale && PendingApproval) > Input",
+    "(Shale && PendingApproval) > ShaleComposer > Input",
 ];
 
 /// Builds a boxed instance of a unit action.
@@ -119,16 +128,19 @@ pub(crate) enum ShortcutSection {
     Conversation,
     Artifacts,
     Appearance,
+    /// App and window commands from the macOS menu bar. Other platforms have no handler for them.
+    MacApp,
 }
 
 impl ShortcutSection {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Navigation,
         Self::Composer,
         Self::ToolApproval,
         Self::Conversation,
         Self::Artifacts,
         Self::Appearance,
+        Self::MacApp,
     ];
 
     pub(crate) const fn title(self) -> &'static str {
@@ -139,6 +151,7 @@ impl ShortcutSection {
             Self::Conversation => "Conversation & Presets",
             Self::Artifacts => "Artifacts",
             Self::Appearance => "Appearance & Zoom",
+            Self::MacApp => "macOS App & Window",
         }
     }
 }
@@ -155,6 +168,11 @@ pub(crate) struct Shortcut {
 }
 
 impl Shortcut {
+    /// Whether this row covers the action with the fully qualified name `action_name`.
+    pub(crate) fn contains(&self, action_name: &str) -> bool {
+        self.actions.iter().any(|keys| keys.name() == action_name)
+    }
+
     /// Formatted keys for this row, or `None` when none of its actions has a shortcut.
     pub(crate) fn keys_label(&self, mac: bool) -> Option<String> {
         let labels: Vec<String> = self
@@ -467,6 +485,70 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         notes: "Restores the default interface font size",
         contexts: WORKSPACE,
         actions: &[keys::<ZoomReset>(&["cmd-0"], &["ctrl-0"])],
+    },
+    // The context keeps these keys recordable while Settings captures a global shortcut.
+    Shortcut {
+        section: ShortcutSection::MacApp,
+        label: "About Shale",
+        notes: "Shows the version. In the Shale menu and the Command Palette",
+        contexts: WORKSPACE,
+        actions: &[keys::<About>(&[], &[])],
+    },
+    Shortcut {
+        section: ShortcutSection::MacApp,
+        label: "Hide Shale",
+        notes: "Hides every Shale window",
+        contexts: WORKSPACE,
+        actions: &[keys::<Hide>(&["cmd-h"], &[])],
+    },
+    Shortcut {
+        section: ShortcutSection::MacApp,
+        label: "Hide Others",
+        notes: "Hides all other apps",
+        contexts: WORKSPACE,
+        actions: &[keys::<HideOthers>(&["cmd-alt-h"], &[])],
+    },
+    Shortcut {
+        section: ShortcutSection::MacApp,
+        label: "Show All Apps",
+        notes: "Shows hidden apps again. In the Shale menu and the Command Palette",
+        contexts: WORKSPACE,
+        actions: &[keys::<ShowAll>(&[], &[])],
+    },
+    Shortcut {
+        section: ShortcutSection::MacApp,
+        label: "Quit Shale",
+        notes: "Closes all windows and quits",
+        contexts: WORKSPACE,
+        actions: &[keys::<Quit>(&["cmd-q"], &[])],
+    },
+    Shortcut {
+        section: ShortcutSection::MacApp,
+        label: "Minimize Window",
+        notes: "Minimizes the active window to the Dock",
+        contexts: WORKSPACE,
+        actions: &[keys::<Minimize>(&["cmd-m"], &[])],
+    },
+    Shortcut {
+        section: ShortcutSection::MacApp,
+        label: "Zoom Window",
+        notes: "Switches the active window between its own size and the size of the screen. In the Window menu and the Command Palette",
+        contexts: WORKSPACE,
+        actions: &[keys::<ZoomWindow>(&[], &[])],
+    },
+    Shortcut {
+        section: ShortcutSection::MacApp,
+        label: "Bring All to Front",
+        notes: "Raises every Shale window. In the Window menu and the Command Palette",
+        contexts: WORKSPACE,
+        actions: &[keys::<BringAllToFront>(&[], &[])],
+    },
+    Shortcut {
+        section: ShortcutSection::MacApp,
+        label: "Shale Documentation",
+        notes: "Opens the documentation in the browser. In the Help menu and the Command Palette",
+        contexts: WORKSPACE,
+        actions: &[keys::<OpenDocumentation>(&[], &[])],
     },
 ];
 

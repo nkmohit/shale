@@ -16,14 +16,15 @@ use shale_core::{
 };
 
 use crate::actions::{
-    ActionBuilder, ApprovePendingTool, AttachFile, CompactActiveBranch, CopyActiveArtifact,
-    CycleArtifactViewMode, CyclePaneNext, CyclePanePrev, DenyPendingTool, EditAndBranch,
-    FocusSearch, NewChat, NewWindow, NextArtifactVersion, NextDiffHunk, OpenGlobalSearch,
-    OpenSettings, PasteRaw, PrevArtifactVersion, PrevDiffHunk, RegenerateConversationTitle,
-    SHORTCUTS, ShortcutSection, StopGeneration, ToggleArenaMode, ToggleArtifactPane,
+    About, ActionBuilder, ApprovePendingTool, AttachFile, BringAllToFront, CompactActiveBranch,
+    CopyActiveArtifact, CycleArtifactViewMode, CyclePaneNext, CyclePanePrev, DenyPendingTool,
+    EditAndBranch, FocusSearch, Hide, HideOthers, Minimize, NewChat, NewWindow,
+    NextArtifactVersion, NextDiffHunk, OpenDocumentation, OpenGlobalSearch, OpenSettings, PasteRaw,
+    PrevArtifactVersion, PrevDiffHunk, Quit, RegenerateConversationTitle, SHORTCUTS,
+    ShortcutSection, ShowAll, StopGeneration, ToggleArenaMode, ToggleArtifactPane,
     ToggleContextBudget, ToggleInspector, ToggleKeyboardCheatSheet, TogglePerfChip, ToggleQuickAsk,
-    ToggleSidebar, ToggleSystemPromptEditor, ToggleTheme, ZoomIn, ZoomOut, ZoomReset, build,
-    platform_keystroke_label, shortcut_label,
+    ToggleSidebar, ToggleSystemPromptEditor, ToggleTheme, ZoomIn, ZoomOut, ZoomReset, ZoomWindow,
+    build, platform_keystroke_label, shortcut_label,
 };
 use crate::state::{
     AppMode, ModelPickerTarget, SendMode, SettingsTab, relative_time_short, search_hit_has_code,
@@ -47,6 +48,10 @@ pub(crate) struct PaletteEntry {
 pub(crate) enum PaletteAction {
     /// Runs a GPUI action through the same handler as its keyboard shortcut.
     Dispatch(ActionBuilder),
+    /// Moves focus to the next or previous region, counted from the one focused before the palette.
+    CyclePaneFocus {
+        forward: bool,
+    },
     NewChat,
     OpenArena,
     OpenQuickAsk,
@@ -367,7 +372,7 @@ static PALETTE_COMMANDS: &[PaletteCommand] = &[
         label: "Focus Next Workspace Region",
         subtitle: None,
         gpui_action: Some(build::<CyclePaneNext>),
-        action: PaletteAction::Dispatch(build::<CyclePaneNext>),
+        action: PaletteAction::CyclePaneFocus { forward: true },
     },
     PaletteCommand {
         group: "ACTIONS",
@@ -375,7 +380,7 @@ static PALETTE_COMMANDS: &[PaletteCommand] = &[
         label: "Focus Previous Workspace Region",
         subtitle: None,
         gpui_action: Some(build::<CyclePanePrev>),
-        action: PaletteAction::Dispatch(build::<CyclePanePrev>),
+        action: PaletteAction::CyclePaneFocus { forward: false },
     },
     PaletteCommand {
         group: "ACTIONS",
@@ -384,6 +389,78 @@ static PALETTE_COMMANDS: &[PaletteCommand] = &[
         subtitle: Some("Save as Markdown or JSON from Settings → Data"),
         gpui_action: None,
         action: PaletteAction::OpenSettings(SettingsTab::Data),
+    },
+    PaletteCommand {
+        group: "ACTIONS",
+        icon: IconName::Info,
+        label: "About Shale",
+        subtitle: Some("Show the version"),
+        gpui_action: Some(build::<About>),
+        action: PaletteAction::Dispatch(build::<About>),
+    },
+    PaletteCommand {
+        group: "ACTIONS",
+        icon: IconName::EyeOff,
+        label: "Hide Shale",
+        subtitle: None,
+        gpui_action: Some(build::<Hide>),
+        action: PaletteAction::Dispatch(build::<Hide>),
+    },
+    PaletteCommand {
+        group: "ACTIONS",
+        icon: IconName::EyeOff,
+        label: "Hide Others",
+        subtitle: Some("Hide all other apps"),
+        gpui_action: Some(build::<HideOthers>),
+        action: PaletteAction::Dispatch(build::<HideOthers>),
+    },
+    PaletteCommand {
+        group: "ACTIONS",
+        icon: IconName::Eye,
+        label: "Show All Apps",
+        subtitle: Some("Show hidden apps again"),
+        gpui_action: Some(build::<ShowAll>),
+        action: PaletteAction::Dispatch(build::<ShowAll>),
+    },
+    PaletteCommand {
+        group: "ACTIONS",
+        icon: IconName::CircleX,
+        label: "Quit Shale",
+        subtitle: None,
+        gpui_action: Some(build::<Quit>),
+        action: PaletteAction::Dispatch(build::<Quit>),
+    },
+    PaletteCommand {
+        group: "ACTIONS",
+        icon: IconName::Minus,
+        label: "Minimize Window",
+        subtitle: None,
+        gpui_action: Some(build::<Minimize>),
+        action: PaletteAction::Dispatch(build::<Minimize>),
+    },
+    PaletteCommand {
+        group: "ACTIONS",
+        icon: IconName::Maximize,
+        label: "Zoom Window",
+        subtitle: Some("Resize the window to fit the screen, or restore it"),
+        gpui_action: Some(build::<ZoomWindow>),
+        action: PaletteAction::Dispatch(build::<ZoomWindow>),
+    },
+    PaletteCommand {
+        group: "ACTIONS",
+        icon: IconName::ExternalLink,
+        label: "Bring All to Front",
+        subtitle: Some("Raise every Shale window"),
+        gpui_action: Some(build::<BringAllToFront>),
+        action: PaletteAction::Dispatch(build::<BringAllToFront>),
+    },
+    PaletteCommand {
+        group: "ACTIONS",
+        icon: IconName::BookOpen,
+        label: "Shale Documentation",
+        subtitle: Some("Open the documentation in the browser"),
+        gpui_action: Some(build::<OpenDocumentation>),
+        action: PaletteAction::Dispatch(build::<OpenDocumentation>),
     },
 ];
 
@@ -527,6 +604,7 @@ impl ShaleRootView {
             return true;
         };
         let action = build();
+        let action_name = action.name();
         let action = action.as_any();
         let in_chat = self.state.mode == AppMode::Chat && !self.state.quick_ask_open;
         if action.is::<ApprovePendingTool>() || action.is::<DenyPendingTool>() {
@@ -544,6 +622,18 @@ impl ShaleRootView {
             in_chat
         } else if action.is::<EditAndBranch>() {
             in_chat && self.state.active_message_count() > 0
+        } else if action.is::<StopGeneration>() {
+            self.can_stop_generation()
+        } else if action.is::<ToggleInspector>() || action.is::<ToggleContextBudget>() {
+            // Only Chat renders these. Elsewhere they would silently change hidden state.
+            self.state.mode == AppMode::Chat
+        } else if SHORTCUTS
+            .iter()
+            .filter(|shortcut| shortcut.section == ShortcutSection::MacApp)
+            .any(|shortcut| shortcut.contains(action_name))
+        {
+            // Their handlers are installed with the menu bar, which only macOS has.
+            cfg!(target_os = "macos")
         } else {
             true
         }
@@ -796,6 +886,9 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.state.command_palette_open {
+            return;
+        }
         let entries = self.filtered_palette_entries(cx);
         if entries.is_empty() {
             self.state.command_palette_query = self.palette_input.read(cx).value().to_string();
@@ -827,6 +920,9 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.state.global_search_open {
+            return;
+        }
         let hits = self.state.filtered_search_hits();
         if hits.is_empty() {
             return;
@@ -1937,6 +2033,10 @@ impl ShaleRootView {
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
         let render_section = |section: ShortcutSection, cx: &Context<Self>| {
+            let rows = shortcut_reference_rows(section, self.state.send_mode);
+            if rows.is_empty() {
+                return None;
+            }
             let mut col = v_flex().gap(px(6.)).child(
                 div()
                     .text_size(px(11.))
@@ -1945,7 +2045,7 @@ impl ShaleRootView {
                     .whitespace_nowrap()
                     .child(section.title().to_uppercase()),
             );
-            for (label, keys) in shortcut_reference_rows(section, self.state.send_mode) {
+            for (label, keys) in rows {
                 col = col.child(
                     h_flex()
                         .h(px(26.))
@@ -1962,7 +2062,7 @@ impl ShaleRootView {
                         .child(kbd_chip(keys, cx)),
                 );
             }
-            col
+            Some(col)
         };
         // Keep the card inside the window: 88px above it, 78px of header and footer, 24px below.
         let viewport_height: f32 = window.viewport_size().height.into();
@@ -2050,12 +2150,16 @@ impl ShaleRootView {
                                                     .flex_1()
                                                     .min_w_0()
                                                     .gap(px(16.))
-                                                    .child(render_section(
+                                                    .children(render_section(
                                                         ShortcutSection::Navigation,
                                                         cx,
                                                     ))
-                                                    .child(render_section(
+                                                    .children(render_section(
                                                         ShortcutSection::Appearance,
+                                                        cx,
+                                                    ))
+                                                    .children(render_section(
+                                                        ShortcutSection::MacApp,
                                                         cx,
                                                     )),
                                             )
@@ -2064,19 +2168,19 @@ impl ShaleRootView {
                                                     .flex_1()
                                                     .min_w_0()
                                                     .gap(px(16.))
-                                                    .child(render_section(
+                                                    .children(render_section(
                                                         ShortcutSection::Composer,
                                                         cx,
                                                     ))
-                                                    .child(render_section(
+                                                    .children(render_section(
                                                         ShortcutSection::ToolApproval,
                                                         cx,
                                                     ))
-                                                    .child(render_section(
+                                                    .children(render_section(
                                                         ShortcutSection::Conversation,
                                                         cx,
                                                     ))
-                                                    .child(render_section(
+                                                    .children(render_section(
                                                         ShortcutSection::Artifacts,
                                                         cx,
                                                     )),
@@ -2135,6 +2239,13 @@ impl ShaleRootView {
                 }
                 window.dispatch_action(action, cx);
                 cx.notify();
+                return;
+            }
+            PaletteAction::CyclePaneFocus { forward } => {
+                if let Some(previous) = self.palette_previous_focus.take() {
+                    previous.focus(window, cx);
+                }
+                self.cycle_pane_focus(forward, window, cx);
                 return;
             }
             PaletteAction::NewChat => self.create_new_chat(window, cx),
@@ -2229,7 +2340,8 @@ impl ShaleRootView {
     }
 }
 
-/// Returns the `(label, keys)` rows that the cheat sheet and Settings list for `section`.
+/// Returns the `(label, keys)` rows that the cheat sheet and Settings list for `section`, which
+/// can be empty on platforms where nothing in it has a shortcut.
 ///
 /// Rows come from [`SHORTCUTS`]. The composer section also covers the keys that the text input
 /// handles itself, which depend on the send mode.

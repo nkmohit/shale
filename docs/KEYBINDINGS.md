@@ -77,21 +77,47 @@ These tables are generated from the `SHORTCUTS` table in `crates/shale-ui/src/ac
 | Zoom Out | `⌘-` | `Ctrl+-` | `ZoomOut` | Decreases the interface font size |
 | Reset Zoom | `⌘0` | `Ctrl+0` | `ZoomReset` | Restores the default interface font size |
 
+### macOS App & Window
+
+| Action | macOS | Windows / Linux | GPUI Action (`shale::*`) | Notes |
+| --- | --- | --- | --- | --- |
+| About Shale | — | — | `About` | Shows the version. In the Shale menu and the Command Palette |
+| Hide Shale | `⌘H` | — | `Hide` | Hides every Shale window |
+| Hide Others | `⌘⌥H` | — | `HideOthers` | Hides all other apps |
+| Show All Apps | — | — | `ShowAll` | Shows hidden apps again. In the Shale menu and the Command Palette |
+| Quit Shale | `⌘Q` | — | `Quit` | Closes all windows and quits |
+| Minimize Window | `⌘M` | — | `Minimize` | Minimizes the active window to the Dock |
+| Zoom Window | — | — | `ZoomWindow` | Switches the active window between its own size and the size of the screen. In the Window menu and the Command Palette |
+| Bring All to Front | — | — | `BringAllToFront` | Raises every Shale window. In the Window menu and the Command Palette |
+| Shale Documentation | — | — | `OpenDocumentation` | Opens the documentation in the browser. In the Help menu and the Command Palette |
+
 <!-- END GENERATED SHORTCUTS -->
 
 > **Exporting conversations:** Export the active thread to Markdown or lossless branched JSON from **Settings → Data** (`⌘,` / `Ctrl+,`), or run **Export Conversation** in the Command Palette. Individual named themes can also be switched from the Command Palette or **Settings → Appearance**.
+
+### macOS menu bar
+
+On macOS these commands are also in the native menu bar, next to their key equivalents. Items the focused window cannot perform are disabled.
+
+| Menu | Items |
+| --- | --- |
+| Shale | About Shale, Settings… (`⌘,`), Hide Shale (`⌘H`), Hide Others (`⌥⌘H`), Show All, Quit Shale (`⌘Q`) |
+| Edit | Undo (`⌘Z`), Redo (`⇧⌘Z`), Cut (`⌘X`), Copy (`⌘C`), Paste (`⌘V`), Select All (`⌘A`) |
+| View | Toggle Sidebar (`⌘B`), Toggle Inspector (`⌘I`), Zoom In (`⌘=`), Zoom Out (`⌘-`), Actual Size (`⌘0`) |
+| Window | New Window (`⇧⌘N`), Minimize (`⌘M`), Zoom, Bring All to Front |
+| Help | Keyboard Shortcuts (`⌘/`), Shale Documentation |
 
 ---
 
 ## Text Input Keys
 
-The composer and the Arena composer handle these keys themselves:
+The chat composer and the Arena composer handle these keys themselves. Slash commands are only available in the chat composer:
 
 | Action | macOS | Windows / Linux | Behavior |
 | --- | --- | --- | --- |
 | Send message | `↵` | `Enter` | Submits the prompt when the send mode is **Enter sends** (the default) |
 | Insert newline | `⇧↵` | `Shift+Enter` | Inserts a line break without submitting |
-| Slash commands | `/` | `/` | Opens slash commands and the prompt library at the start of the composer |
+| Slash commands | `/` | `/` | Opens slash commands and the prompt library at the start of the chat composer |
 
 Change the send mode in **Settings → General** or with **Toggle Send-Key Mode** in the Command Palette. In the other mode, `Enter` inserts a newline and only `⌘↵` / `Ctrl+Enter` sends.
 
@@ -146,8 +172,10 @@ Quick Ask is designed for sub-second single-turn queries without leaving your wo
 Actions are declared with `gpui_kit::actions!` in `crates/shale-ui/src/actions.rs`. The `SHORTCUTS` table in the same file gives each action its keys, label, and context, and `register_keybindings` binds them. Input and overlay key handlers in `crates/shale-ui/src/views/mod.rs` cover the rest:
 
 - **`"Shale"`**: root workspace context that every shortcut is scoped to.
-- **`"Shale && PendingApproval"`**: added while a tool approval is waiting in Chat. It makes the approve and deny keys take precedence over `SendPrompt` and over the focused text input.
-- **Input subscriptions (`InputEvent::PressEnter`)**: the composer, Arena composer, Command Palette, Global Search, and In-Chat Find fields handle `Enter`, `Shift+Enter`, and `Cmd/Ctrl+Enter`.
+- **`"Shale && PendingApproval"`**: added while a tool approval is waiting in Chat. It makes the approve and deny keys take precedence over `SendPrompt`.
+- **`"ShaleComposer"`**: wraps the chat composer's text input. The approve and deny keys are also bound at its depth, so they are handled before the input's own editing keys. Other text inputs keep those keys.
+- **macOS menu bar (`register_app_menus`)**: `crates/shale-ui/src/menus.rs` binds menu items to the same actions. GPUI reads the key equivalents from the keymap, so it runs after `register_keybindings`.
+- **Input subscriptions (`InputEvent::PressEnter`)**: the composer, Arena composer, Quick Ask, Command Palette, Global Search, and In-Chat Find fields handle `Enter`, `Shift+Enter`, and `Cmd/Ctrl+Enter`.
 - **Capture-phase keys (`handle_capture_key_down`)**: plain `Up`, `Down`, `Enter`, and `Esc` inside the Command Palette, Global Search, Quick Ask, In-Chat Find, Edit & Branch mode, and Sidebar thread list.
 
 `register_keybindings` binds the `mac` keys on macOS and the `other` keys on Windows and Linux, so shortcuts follow each platform's conventions. Every new action must be added to `SHORTCUTS` and to the Command Palette (or to the allow-list in its test); tests enforce both.
