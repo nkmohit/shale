@@ -96,7 +96,7 @@ async fn run_round(
                 });
                 assistant.tool_calls.push(record);
             }
-            StreamPart::Usage(_) | StreamPart::Finish(_) => {}
+            StreamPart::OutputStarted | StreamPart::Usage(_) | StreamPart::Finish(_) => {}
         }
     }
     (reasoning, assistant)
