@@ -256,6 +256,8 @@ async fn search_conversations_returns_fts5_hits() {
 
     handle
         .send(AppCommand::SearchConversations {
+            window_id: shale_core::WindowId::new(),
+            request_seq: 1,
             query: "Q4_K_M Qwen".into(),
             limit: 10,
         })
@@ -828,6 +830,166 @@ async fn failed_generation_persists_error_status_across_reload() {
         store.load_arena_session(session_id).unwrap().columns[0].status,
         arena_status
     );
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn overlapping_global_searches_across_two_windows_complete_independently() {
+    use shale_core::{Conversation, Message};
+    use shale_ui::ShaleUiState;
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+
+    // Seed broad filler threads plus three distinct needles for Window A and Window B.
+    for i in 0..40 {
+        let conv = Conversation::new(format!("Filler Thread #{i}"));
+        let cid = conv.id;
+        store.create_conversation(&conv).unwrap();
+        store
+            .insert_message(&Message::user(
+                cid,
+                None,
+                format!("shared filler rust async conversation body iteration {i}"),
+            ))
+            .unwrap();
+    }
+
+    let seed_needle = |title: &str, body: &str| {
+        let conv = Conversation::new(title);
+        let cid = conv.id;
+        store.create_conversation(&conv).unwrap();
+        store
+            .insert_message(&Message::user(cid, None, body.to_owned()))
+            .unwrap();
+        cid
+    };
+    let alpha1_cid = seed_needle("Alpha One", "alpha_needle_one_339 unique content");
+    let alpha2_cid = seed_needle("Alpha Two", "alpha_needle_two_339 final target");
+    let beta1_cid = seed_needle("Beta One", "beta_needle_one_339 independent target");
+
+    let (handle, mut rx_primary) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        test_engine_config(),
+    );
+    let mut rx_secondary = handle.subscribe();
+    wait_bootstrap(&mut rx_primary).await;
+    while rx_secondary.try_recv().is_ok() {}
+
+    let mut win_a = ShaleUiState::default();
+    win_a.multi_window_scoped = true;
+    let mut win_b = ShaleUiState::default();
+    win_b.multi_window_scoped = true;
+    let win_a_id = win_a.window_id;
+    let win_b_id = win_b.window_id;
+
+    // 1. Overlapping searches from Window A ("alpha") and Window B ("beta") must BOTH complete
+    //    without suppressing each other.
+    handle
+        .send(win_a.begin_global_search("alpha_needle_one_339".into(), 50))
+        .unwrap();
+    handle
+        .send(win_b.begin_global_search("beta_needle_one_339".into(), 50))
+        .unwrap();
+
+    let mut got_a1 = false;
+    let mut got_b1 = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(got_a1 && got_b1) {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for overlapping multi-window searches (got_a1={got_a1}, got_b1={got_b1})"
+        );
+        let ev = tokio::time::timeout(remaining, rx_primary.recv())
+            .await
+            .expect("timeout")
+            .expect("channel open");
+        if let CoreEvent::SearchResults {
+            window_id,
+            request_seq,
+            ref query,
+            ref hits,
+            ..
+        } = ev
+        {
+            if window_id == win_a_id && query == "alpha_needle_one_339" {
+                assert_eq!(request_seq, 1);
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].conversation_id, alpha1_cid);
+                got_a1 = true;
+            } else if window_id == win_b_id && query == "beta_needle_one_339" {
+                assert_eq!(request_seq, 1);
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].conversation_id, beta1_cid);
+                got_b1 = true;
+            }
+        }
+        win_a.apply_core_event(ev);
+    }
+    while let Ok(ev) = rx_secondary.try_recv() {
+        win_b.apply_core_event(ev);
+    }
+    assert_eq!(win_a.search_query, "alpha_needle_one_339");
+    assert_eq!(win_a.search_hits.len(), 1);
+    assert_eq!(win_a.search_hits[0].conversation_id, alpha1_cid);
+    assert_eq!(win_b.search_query, "beta_needle_one_339");
+    assert_eq!(win_b.search_hits.len(), 1);
+    assert_eq!(win_b.search_hits[0].conversation_id, beta1_cid);
+
+    // 2. Interleave A2 (broad), B2 (beta), and A3 (final alpha2) back-to-back.
+    //    Window A must end on A3 ("alpha_needle_two_339"), Window B must end on B2
+    //    ("beta_needle_one_339"), and neither accepts stale or cross-window hits.
+    handle
+        .send(win_a.begin_global_search("shared filler rust".into(), 50))
+        .unwrap();
+    handle
+        .send(win_b.begin_global_search("beta_needle_one_339".into(), 50))
+        .unwrap();
+    handle
+        .send(win_a.begin_global_search("alpha_needle_two_339".into(), 50))
+        .unwrap();
+
+    let mut saw_a_final = false;
+    let mut saw_b_final = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(saw_a_final && saw_b_final) {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for interleaved searches (saw_a_final={saw_a_final}, saw_b_final={saw_b_final})"
+        );
+        let ev = tokio::time::timeout(remaining, rx_primary.recv())
+            .await
+            .expect("timeout")
+            .expect("channel open");
+        if let CoreEvent::SearchResults {
+            window_id,
+            request_seq,
+            ref query,
+            ..
+        } = ev
+        {
+            if window_id == win_a_id && request_seq == 3 && query == "alpha_needle_two_339" {
+                saw_a_final = true;
+            } else if window_id == win_b_id && request_seq == 2 && query == "beta_needle_one_339" {
+                saw_b_final = true;
+            }
+        }
+        win_a.apply_core_event(ev.clone());
+        win_b.apply_core_event(ev);
+    }
+
+    assert_eq!(win_a.search_query, "alpha_needle_two_339");
+    assert_eq!(win_a.search_hits.len(), 1);
+    assert_eq!(win_a.search_hits[0].conversation_id, alpha2_cid);
+
+    assert_eq!(win_b.search_query, "beta_needle_one_339");
+    assert_eq!(win_b.search_hits.len(), 1);
+    assert_eq!(win_b.search_hits[0].conversation_id, beta1_cid);
 
     handle.shutdown();
 }

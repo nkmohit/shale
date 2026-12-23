@@ -561,6 +561,10 @@ pub struct Store {
     conn: Mutex<Connection>,
     read_pool: Option<ReadPool>,
     secrets: Arc<dyn SecretStore>,
+    /// Serializes changes to MCP servers, which span SQLite and the secret store.
+    /// Always taken before `conn`, and the only lock of this type that may be
+    /// held while the OS keychain waits for the user.
+    pub(crate) mcp_change_lock: Mutex<()>,
     path: Option<PathBuf>,
     load_tree_calls: AtomicU64,
 }
@@ -642,6 +646,7 @@ impl Store {
             conn: Mutex::new(conn),
             read_pool,
             secrets,
+            mcp_change_lock: Mutex::new(()),
             path,
             load_tree_calls: AtomicU64::new(0),
         };

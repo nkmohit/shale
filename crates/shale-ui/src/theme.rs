@@ -1,4 +1,4 @@
-//! Shale theme tokens, GPUI `Theme` integration, 6 built-in themes, Zed live import, and micro-primitives.
+//! Shale theme tokens, GPUI `Theme` integration, 8 built-in themes, Zed live import, and micro-primitives.
 //!
 //! All colors follow the flat, hairline-driven Shale stone palette with WCAG AA contrast
 //! (`>= 5.1:1` even on `tertiary` metadata), unified warm-stone Light ink, Indigo-tinted
@@ -27,70 +27,16 @@ pub fn tabular_mono_features() -> FontFeatures {
     TABULAR_MONO_FEATURES.clone()
 }
 
-/// Returns the default Shale Dark tokens with the unified cool-slate stone palette.
+/// Returns the default Shale Dark tokens ([`ShaleThemeTokens::shale_dark`] is the single source of truth).
 #[must_use]
 pub fn shale_dark_tokens() -> ShaleThemeTokens {
-    let mut tokens = ShaleThemeTokens::shale_dark();
-    tokens.name = "Shale Dark".into();
-    tokens.appearance = ThemeAppearance::Dark;
-    tokens.background = RgbaColor::rgb(0x0F, 0x10, 0x13);
-    tokens.surface = RgbaColor::rgb(0x13, 0x14, 0x18);
-    tokens.elevated_surface = RgbaColor::rgb(0x1E, 0x20, 0x26);
-    tokens.border = RgbaColor::rgb(0x25, 0x27, 0x2E);
-    tokens.border_subtle = RgbaColor::rgb(0x1D, 0x1F, 0x25);
-    tokens.text = RgbaColor::rgb(0xE8, 0xE9, 0xED);
-    tokens.text_muted = RgbaColor::rgb(0x97, 0x9B, 0xA8);
-    tokens.text_accent = RgbaColor::rgb(0x95, 0xA2, 0xFF);
-    tokens.accent = RgbaColor::rgb(0x7C, 0x8C, 0xFF);
-    tokens.accent_foreground = RgbaColor::rgb(0x0F, 0x10, 0x13);
-    tokens.selection = RgbaColor::rgba(0x7C, 0x8C, 0xFF, 0x33);
-    tokens.success = RgbaColor::rgb(0x4F, 0xD1, 0x8B);
-    tokens.warning = RgbaColor::rgb(0xE8, 0xB0, 0x4B);
-    tokens.error = RgbaColor::rgb(0xF0, 0x6A, 0x6A);
-    tokens.syntax.keyword = RgbaColor::rgb(0xB7, 0x9C, 0xFF);
-    tokens.syntax.string = RgbaColor::rgb(0x9B, 0xD8, 0xA4);
-    tokens.syntax.comment = RgbaColor::rgb(0x7B, 0x80, 0x8E);
-    tokens.syntax.function = RgbaColor::rgb(0x8F, 0xB4, 0xFF);
-    tokens.syntax.type_name = RgbaColor::rgb(0x6F, 0xD3, 0xC7);
-    tokens.syntax.number = RgbaColor::rgb(0xF0, 0xA4, 0x6A);
-    tokens.syntax.operator = RgbaColor::rgb(0xA9, 0xAD, 0xB8);
-    tokens.syntax.constant = RgbaColor::rgb(0xF2, 0xC2, 0x7B);
-    tokens.syntax.variable = RgbaColor::rgb(0xDA, 0xDC, 0xE2);
-    tokens.syntax.punctuation = RgbaColor::rgb(0x8A, 0x8F, 0x9C);
-    tokens
+    ShaleThemeTokens::shale_dark()
 }
 
-/// Returns the default Shale Light tokens with unified warm-stone ink (`#1B1A17` / `#575651`).
+/// Returns the default Shale Light tokens ([`ShaleThemeTokens::shale_light`] is the single source of truth).
 #[must_use]
 pub fn shale_light_tokens() -> ShaleThemeTokens {
-    let mut tokens = ShaleThemeTokens::shale_light();
-    tokens.name = "Shale Light".into();
-    tokens.appearance = ThemeAppearance::Light;
-    tokens.background = RgbaColor::rgb(0xFF, 0xFF, 0xFF);
-    tokens.surface = RgbaColor::rgb(0xF6, 0xF6, 0xF4);
-    tokens.elevated_surface = RgbaColor::rgb(0xE9, 0xE9, 0xE6);
-    tokens.border = RgbaColor::rgb(0xE3, 0xE3, 0xDF);
-    tokens.border_subtle = RgbaColor::rgb(0xED, 0xED, 0xEA);
-    tokens.text = RgbaColor::rgb(0x1B, 0x1A, 0x17);
-    tokens.text_muted = RgbaColor::rgb(0x57, 0x56, 0x51);
-    tokens.text_accent = RgbaColor::rgb(0x3B, 0x45, 0xC2);
-    tokens.accent = RgbaColor::rgb(0x4A, 0x55, 0xD6);
-    tokens.accent_foreground = RgbaColor::rgb(0xFF, 0xFF, 0xFF);
-    tokens.selection = RgbaColor::rgba(0x4A, 0x55, 0xD6, 0x26);
-    tokens.success = RgbaColor::rgb(0x1D, 0x86, 0x4E);
-    tokens.warning = RgbaColor::rgb(0xA8, 0x6C, 0x18);
-    tokens.error = RgbaColor::rgb(0xC9, 0x37, 0x37);
-    tokens.syntax.keyword = RgbaColor::rgb(0x69, 0x3F, 0xCC);
-    tokens.syntax.string = RgbaColor::rgb(0x28, 0x73, 0x47);
-    tokens.syntax.comment = RgbaColor::rgb(0x6D, 0x6C, 0x66);
-    tokens.syntax.function = RgbaColor::rgb(0x30, 0x46, 0xC9);
-    tokens.syntax.type_name = RgbaColor::rgb(0x0E, 0x74, 0x6A);
-    tokens.syntax.number = RgbaColor::rgb(0xAE, 0x53, 0x17);
-    tokens.syntax.operator = RgbaColor::rgb(0x4A, 0x49, 0x44);
-    tokens.syntax.constant = RgbaColor::rgb(0x9E, 0x5B, 0x10);
-    tokens.syntax.variable = RgbaColor::rgb(0x1B, 0x1A, 0x17);
-    tokens.syntax.punctuation = RgbaColor::rgb(0x65, 0x64, 0x5E);
-    tokens
+    ShaleThemeTokens::shale_light()
 }
 
 /// Returns all built-in themes (`Shale Dark`, `Shale Light`, `Shale High-Contrast Dark`,
