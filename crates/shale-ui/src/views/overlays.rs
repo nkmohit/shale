@@ -1968,8 +1968,8 @@ impl ShaleRootView {
             PaletteAction::OpenInNewWindow(conversation_id) => {
                 self.open_new_window(Some(conversation_id), cx);
             }
-            PaletteAction::CompactBranch => self.compact_active_branch(cx),
-            PaletteAction::RegenerateTitle => self.regenerate_active_title(cx),
+            PaletteAction::CompactBranch => self.compact_active_branch(window, cx),
+            PaletteAction::RegenerateTitle => self.regenerate_active_title(window, cx),
             PaletteAction::ToggleContextBudget => self.toggle_context_budget_popover(cx),
             PaletteAction::ApplyTheme(tokens) => self.apply_named_theme(tokens, cx),
             PaletteAction::SelectConversation(conversation_id) => {

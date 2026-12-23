@@ -173,6 +173,30 @@ impl AutoTitleMode {
             Self::FastModel => "Fast utility model",
         }
     }
+
+    /// Returns the model that a title request is sent to and billed for, given the chat's
+    /// provider and active model.
+    ///
+    /// The engine sends the request with this model and the over-budget question names it, so
+    /// both must call this function. `Off` only disables automatic titles: a title that the
+    /// user asks for still uses the active model.
+    #[must_use]
+    pub const fn title_model_id(self, provider: ProviderKind, active_model_id: &str) -> &str {
+        match (self, provider) {
+            (Self::FastModel, ProviderKind::Anthropic) => "claude-haiku-4-5-20251001",
+            (Self::FastModel, ProviderKind::OpenAi) => "gpt-4.1-mini",
+            (Self::FastModel, ProviderKind::Google) => "gemini-2.5-flash",
+            // These providers have no fixed fast model.
+            (
+                Self::FastModel,
+                ProviderKind::OpenRouter
+                | ProviderKind::Ollama
+                | ProviderKind::LmStudio
+                | ProviderKind::OpenAiCompatible,
+            )
+            | (Self::Off | Self::ActiveModel, _) => active_model_id,
+        }
+    }
 }
 
 /// Optional configuration for semantic neural embeddings via an Ollama or

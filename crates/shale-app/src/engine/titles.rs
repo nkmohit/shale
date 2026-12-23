@@ -46,22 +46,6 @@ pub(super) fn derive_conversation_title(content: &str) -> Option<String> {
     Some(truncate_conversation_title(trimmed))
 }
 
-/// Resolves a fast/cheap utility model ID when `AutoTitleMode::FastModel` is active.
-pub(super) fn resolve_fast_utility_model(
-    provider: ProviderKind,
-    fallback_model_id: &str,
-) -> String {
-    match provider {
-        ProviderKind::Anthropic => "claude-haiku-4-5-20251001".to_owned(),
-        ProviderKind::OpenAi => "gpt-4.1-mini".to_owned(),
-        ProviderKind::Google => "gemini-2.5-flash".to_owned(),
-        ProviderKind::OpenRouter
-        | ProviderKind::Ollama
-        | ProviderKind::LmStudio
-        | ProviderKind::OpenAiCompatible => fallback_model_id.to_owned(),
-    }
-}
-
 /// Sanitizes an LLM-returned conversation title: takes the first non-empty line,
 /// strips surrounding quotes/markdown formatting, and caps the length like every other
 /// derived title.
@@ -156,11 +140,7 @@ pub(super) fn maybe_spawn_background_auto_title(
         }
     }
 
-    let target_model = match mode {
-        AutoTitleMode::Off => return,
-        AutoTitleMode::ActiveModel => model_id,
-        AutoTitleMode::FastModel => resolve_fast_utility_model(provider, &model_id),
-    };
+    let target_model = mode.title_model_id(provider, &model_id).to_owned();
 
     tokio::spawn(async move {
         // Brief non-blocking settle delay so the UI finishes rendering StreamFinished
@@ -306,10 +286,7 @@ pub(super) async fn handle_regenerate_title(
     };
 
     let mode = state.current_preferences().auto_title_mode;
-    let target_model = match mode {
-        AutoTitleMode::FastModel => resolve_fast_utility_model(provider, &model_id),
-        AutoTitleMode::Off | AutoTitleMode::ActiveModel => model_id,
-    };
+    let target_model = mode.title_model_id(provider, &model_id);
 
     let user_snippet: String = first_user.chars().take(600).collect();
     let assistant_snippet: String = extracted
@@ -334,7 +311,7 @@ pub(super) async fn handle_regenerate_title(
         state,
         provider_id,
         provider,
-        &target_model,
+        target_model,
         prompt,
         params,
         Duration::from_secs(12),

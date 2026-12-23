@@ -424,6 +424,68 @@ pub struct PendingSend {
     pub use_knowledge: bool,
 }
 
+/// Conversation action that calls the active model outside the composer's own send path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaidAction {
+    Regenerate,
+    Continue,
+    CompactBranch,
+    RegenerateTitle,
+}
+
+impl PaidAction {
+    /// Button label that confirms the action from the over-budget banner.
+    #[must_use]
+    pub const fn confirm_label(self) -> &'static str {
+        match self {
+            Self::Regenerate => "Regenerate anyway",
+            Self::Continue => "Continue anyway",
+            Self::CompactBranch => "Compact anyway",
+            Self::RegenerateTitle => "Retitle anyway",
+        }
+    }
+
+    /// Notice title shown when the held action is dropped before the user confirms it.
+    #[must_use]
+    pub const fn dropped_title(self) -> &'static str {
+        match self {
+            Self::Regenerate => "Regenerate Cancelled",
+            Self::Continue => "Continue Cancelled",
+            Self::CompactBranch => "Compact Cancelled",
+            Self::RegenerateTitle => "Retitle Cancelled",
+        }
+    }
+}
+
+/// Command held back by the over-budget confirmation, replayed unchanged once confirmed.
+///
+/// The other fields record what the command was built from. It is only valid while they still
+/// match the UI state, so a confirmation never bills a model or branch the user has left.
+#[derive(Debug, Clone)]
+pub struct PendingPaidCommand {
+    pub action: PaidAction,
+    pub conversation_id: ConversationId,
+    pub active_leaf: Option<MessageId>,
+    pub provider_id: Option<ProviderId>,
+    pub provider: ProviderKind,
+    pub model_id: String,
+    pub params: ModelParams,
+    pub use_knowledge: bool,
+    /// Model that `command` will be billed for, as named in the question. It can differ from
+    /// `model_id`, see [`AutoTitleMode::title_model_id`].
+    pub billed_model_id: Option<String>,
+    pub command: AppCommand,
+}
+
+/// Quick Ask request waiting for the over-budget confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickAskPaidAction {
+    /// Stream the answer in place inside the Quick Ask card.
+    Ask,
+    /// Open a full chat that streams a fresh answer.
+    OpenInChat,
+}
+
 /// Top-level workspace mode shown in the title bar segmented switcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AppMode {
@@ -730,6 +792,8 @@ pub struct QuickAskState {
     pub active_request_id: Option<u64>,
     pub next_request_id: u64,
     pub error: Option<String>,
+    /// Request held until the user confirms spending past the monthly budget.
+    pub pending_over_budget_confirm: Option<QuickAskPaidAction>,
 }
 
 impl QuickAskState {
@@ -775,6 +839,7 @@ impl Default for QuickAskState {
             active_request_id: None,
             next_request_id: 1,
             error: None,
+            pending_over_budget_confirm: None,
         }
     }
 }
@@ -2020,6 +2085,8 @@ pub struct ShaleUiState {
     pub context_budget_popover_open: bool,
     pub pending_over_budget_confirm: bool,
     pub pending_arena_over_budget_confirm: bool,
+    /// Regenerate, Continue, compaction, or retitle command awaiting over-budget confirmation.
+    pub pending_paid_command: Option<PendingPaidCommand>,
     pub compaction_in_progress: bool,
     pub compacting_conversation_id: Option<ConversationId>,
     pub perf: PerfMetrics,
@@ -2188,6 +2255,7 @@ impl Default for ShaleUiState {
             context_budget_popover_open: false,
             pending_over_budget_confirm: false,
             pending_arena_over_budget_confirm: false,
+            pending_paid_command: None,
             compaction_in_progress: false,
             compacting_conversation_id: None,
             perf: PerfMetrics::default(),
@@ -4988,6 +5056,112 @@ impl ShaleUiState {
             .status
     }
 
+    /// Single budget gate for every action that calls a model: returns `true` when it must
+    /// wait for the user's confirmation. Local providers never cost anything, so they pass.
+    #[must_use]
+    pub fn requires_over_budget_confirm(&self, uses_remote_provider: bool) -> bool {
+        uses_remote_provider
+            && self.confirm_over_budget_send
+            && self.monthly_spend_status() == SpendStatus::HardLimitReached
+    }
+
+    /// Returns `true` when requests should include knowledge base context.
+    fn uses_knowledge(&self) -> bool {
+        self.knowledge_rag_enabled && self.knowledge_folders.iter().any(|f| f.enabled)
+    }
+
+    /// Returns the model that the engine will call, and bill, for a conversation command.
+    fn billed_model_id<'a>(&self, command: &'a AppCommand) -> Option<&'a str> {
+        match command {
+            AppCommand::RegenerateTitle {
+                provider, model_id, ..
+            } => Some(self.auto_title_mode.title_model_id(*provider, model_id)),
+            AppCommand::SendMessage { model_id, .. }
+            | AppCommand::Regenerate { model_id, .. }
+            | AppCommand::CompactBranch { model_id, .. } => Some(model_id),
+            _ => None,
+        }
+    }
+
+    /// Holds `command`, just built from the current state, until the user confirms it.
+    /// Only one over-budget question is open at a time, so this replaces any other.
+    pub fn hold_paid_command(
+        &mut self,
+        action: PaidAction,
+        conversation_id: ConversationId,
+        command: AppCommand,
+    ) {
+        self.clear_over_budget_confirms();
+        self.pending_paid_command = Some(PendingPaidCommand {
+            action,
+            conversation_id,
+            active_leaf: self
+                .active_tree
+                .as_ref()
+                .and_then(|tree| tree.conversation().active_leaf),
+            provider_id: self.active_provider_id,
+            provider: self.active_provider,
+            model_id: self.active_model_id.clone(),
+            params: self.model_params.clone(),
+            use_knowledge: self.uses_knowledge(),
+            billed_model_id: self.billed_model_id(&command).map(str::to_owned),
+            command,
+        });
+    }
+
+    /// Returns the command that is waiting for the over-budget confirmation, if any.
+    ///
+    /// This is the one way to ask whether a command is held. A command whose conversation,
+    /// branch, model or parameters are no longer the active ones, or that no longer needs a
+    /// confirmation, does not count: it must not be shown or confirmed, and
+    /// [`Self::drop_stale_over_budget_confirms`] removes it.
+    #[must_use]
+    pub fn active_pending_paid_command(&self) -> Option<&PendingPaidCommand> {
+        let conversation = self.active_tree.as_ref()?.conversation();
+        self.pending_paid_command.as_ref().filter(|pending| {
+            pending.conversation_id == conversation.id
+                && pending.active_leaf == conversation.active_leaf
+                && pending.provider_id == self.active_provider_id
+                && pending.provider == self.active_provider
+                && pending.model_id == self.active_model_id
+                && pending.params == self.model_params
+                && pending.use_knowledge == self.uses_knowledge()
+                && pending.billed_model_id.as_deref() == self.billed_model_id(&pending.command)
+                && self.requires_over_budget_confirm(!pending.provider.is_local())
+        })
+    }
+
+    /// Drops every over-budget question that no longer applies.
+    ///
+    /// Once the budget is raised, no question is needed: drafts stay in their inputs, ready to
+    /// be sent. A held command is also dropped when it no longer matches the active model, chat
+    /// or branch. The user is told, and can start the action again with what is on screen now.
+    pub fn drop_stale_over_budget_confirms(&mut self) {
+        if !self.requires_over_budget_confirm(true) {
+            self.pending_over_budget_confirm = false;
+            self.pending_arena_over_budget_confirm = false;
+            self.quick_ask.pending_over_budget_confirm = None;
+        }
+        if self.active_pending_paid_command().is_some() {
+            return;
+        }
+        if let Some(pending) = self.pending_paid_command.take() {
+            self.push_notification(
+                NotificationLevel::Info,
+                pending.action.dropped_title(),
+                "The model, settings, budget, chat or branch changed before you confirmed. Nothing was sent.",
+            );
+        }
+    }
+
+    /// Drops every request that is waiting for an over-budget confirmation.
+    pub fn clear_over_budget_confirms(&mut self) {
+        self.pending_over_budget_confirm = false;
+        self.pending_arena_over_budget_confirm = false;
+        self.pending_paid_command = None;
+        self.quick_ask.pending_over_budget_confirm = None;
+    }
+
     /// Returns a human-readable budget health label (`"healthy"`, `"warning"`, or `"critical"`).
     #[must_use]
     pub const fn budget_status_label(status: BudgetStatus) -> &'static str {
@@ -7418,6 +7592,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         active_request_id: None,
         next_request_id: 1,
         error: None,
+        pending_over_budget_confirm: None,
     };
 
     let demo_citations = vec![
