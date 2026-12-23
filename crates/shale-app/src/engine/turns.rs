@@ -5,8 +5,9 @@ use std::time::Instant;
 use shale_core::{
     Attachment, AutoTitleMode, Conversation, ConversationId, ConversationTree, CoreEvent,
     FALLBACK_CONVERSATION_TITLE, Message, MessageId, MessageStatus, ModelParams, NotificationLevel,
-    ProviderId, ProviderKind, ResponseLatency, TokenUsage,
+    ProviderId, ProviderKind, ResponseLatency, StopReason, TokenUsage,
 };
+use shale_providers::FinishReason;
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
@@ -554,6 +555,26 @@ pub(super) async fn persist_and_emit_stream_error(
             error,
         },
     )
+}
+
+/// Final status of a reply whose stream ended without an error, a user stop, or
+/// pending tool calls.
+///
+/// `Length` still counts as complete here; marking those replies is issue #467.
+pub(super) fn status_for_finish(finish: Option<&FinishReason>) -> MessageStatus {
+    match finish {
+        Some(FinishReason::ContentFilter(reason)) => {
+            MessageStatus::EndedEarly(StopReason::ContentFilter {
+                provider_reason: reason.clone(),
+            })
+        }
+        Some(FinishReason::Other(reason)) => MessageStatus::EndedEarly(StopReason::Other {
+            provider_reason: reason.clone(),
+        }),
+        Some(FinishReason::Stop | FinishReason::Length | FinishReason::ToolCalls) | None => {
+            MessageStatus::Complete
+        }
+    }
 }
 
 pub(super) fn combine_usage(a: Option<TokenUsage>, b: Option<TokenUsage>) -> Option<TokenUsage> {

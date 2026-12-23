@@ -110,6 +110,7 @@ fn message_status_kind(status: &MessageStatus) -> &'static str {
         MessageStatus::Streaming => "streaming",
         MessageStatus::Complete => "complete",
         MessageStatus::Cancelled => "cancelled",
+        MessageStatus::EndedEarly(_) => "ended_early",
         MessageStatus::Error(_) => "error",
     }
 }
@@ -284,7 +285,7 @@ impl Store {
     /// While the message's status is `pending` or `streaming`, the FTS5 update
     /// trigger is bypassed so periodic checkpoints do not churn the search
     /// index; the full text is indexed once when the message transitions to a
-    /// finalized status (`complete`, `cancelled`, or `error`).
+    /// finalized status (`complete`, `cancelled`, `ended_early`, or `error`).
     pub fn append_message_content(
         &self,
         id: MessageId,

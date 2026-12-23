@@ -1020,7 +1020,7 @@ impl AnthropicSseDecoder {
             "end_turn" | "stop_sequence" | "pause_turn" => FinishReason::Stop,
             "max_tokens" | "model_context_window_exceeded" => FinishReason::Length,
             "tool_use" => FinishReason::ToolCalls,
-            "refusal" => FinishReason::ContentFilter,
+            "refusal" => FinishReason::ContentFilter(reason.to_owned()),
             other => FinishReason::Other(other.to_owned()),
         }
     }

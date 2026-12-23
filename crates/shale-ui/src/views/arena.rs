@@ -37,6 +37,7 @@ use crate::views::ShaleRootView;
 use crate::views::rich_blocks::uuid_element_key;
 use crate::views::thread::{
     build_blockquote_style, build_markdown_style_with_typography, code_block_copy_actions,
+    render_ended_early_notice,
 };
 
 fn apply_arena_column_stagger<E>(
@@ -343,6 +344,14 @@ impl ShaleRootView {
                     _ => None,
                 };
                 let is_error = error_message.is_some();
+                let ended_early_notice = match &col.status {
+                    MessageStatus::EndedEarly(reason) => Some(render_ended_early_notice(
+                        SharedString::from(format!("arena-col-ended-early-{idx}")),
+                        reason,
+                        p,
+                    )),
+                    _ => None,
+                };
                 let can_select_or_continue =
                     matches!(col.status, MessageStatus::Complete) && !col.content.trim().is_empty();
                 let col_badges = badges.get(idx).copied().unwrap_or_default();
@@ -401,7 +410,7 @@ impl ShaleRootView {
                             )
                         })
                         .into_any_element(),
-                    MessageStatus::Cancelled => div()
+                    MessageStatus::Cancelled | MessageStatus::EndedEarly(_) => div()
                         .text_size(px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.tertiary)
@@ -672,6 +681,9 @@ impl ShaleRootView {
                                         this.sync_arena_scroll_from(idx);
                                         cx.notify();
                                     }))
+                                    .when_some(ended_early_notice, |this, notice| {
+                                        this.child(div().pb(px(12.)).child(notice))
+                                    })
                                     .child(if let Some(err) = error_message {
                                         let display_err: SharedString = if err.trim().is_empty() {
                                             SharedString::from("Request failed")

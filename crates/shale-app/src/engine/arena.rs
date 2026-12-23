@@ -13,6 +13,7 @@ use shale_providers::{
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
+use super::turns::status_for_finish;
 use super::*;
 
 pub(super) struct ArenaRun {
@@ -259,6 +260,7 @@ pub(super) async fn run_arena_column(
     let mut final_usage = None;
     let mut final_latency = None;
     let mut final_cost = None;
+    let mut finish_reason = None;
 
     loop {
         let item = tokio::select! {
@@ -296,6 +298,7 @@ pub(super) async fn run_arena_column(
                 }
                 final_latency = Some(summary.latency);
                 final_cost = summary.cost_usd;
+                finish_reason = Some(summary.finish_reason);
             }
             Ok(CoalescedEvent::ToolCall { .. }) => {}
             Err(ProviderError::Cancelled) => {
@@ -341,7 +344,13 @@ pub(super) async fn run_arena_column(
     let status = if cancel.is_cancelled() {
         MessageStatus::Cancelled
     } else {
-        MessageStatus::Complete
+        status_for_finish(finish_reason.as_ref())
+    };
+    let early_stop_notice = match &status {
+        MessageStatus::EndedEarly(reason) => {
+            Some(format!("{}: {}", target.model_id, reason.notice()))
+        }
+        _ => None,
     };
 
     let latency = final_latency.unwrap_or_else(|| {
@@ -366,6 +375,14 @@ pub(super) async fn run_arena_column(
         &mut guard,
     )
     .await;
+
+    if let Some(notice) = early_stop_notice {
+        state.notify(
+            NotificationLevel::Warning,
+            "Arena Reply Stopped Early",
+            notice,
+        );
+    }
 }
 
 struct ArenaColumnCompletion {

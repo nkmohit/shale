@@ -1401,8 +1401,15 @@ impl SseDecoder for GeminiSseDecoder {
                 match reason.as_str() {
                     "STOP" => self.finish_reason = Some(FinishReason::Stop),
                     "MAX_TOKENS" => self.finish_reason = Some(FinishReason::Length),
-                    "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" => {
-                        self.finish_reason = Some(FinishReason::ContentFilter);
+                    "SAFETY"
+                    | "RECITATION"
+                    | "BLOCKLIST"
+                    | "PROHIBITED_CONTENT"
+                    | "SPII"
+                    | "IMAGE_SAFETY"
+                    | "IMAGE_PROHIBITED_CONTENT"
+                    | "IMAGE_RECITATION" => {
+                        self.finish_reason = Some(FinishReason::ContentFilter(reason));
                     }
                     "MALFORMED_FUNCTION_CALL" => {
                         return Err(ProviderError::Protocol(
@@ -1437,6 +1444,34 @@ impl SseDecoder for GeminiSseDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finish_part_names_the_gemini_stop_reason() {
+        let cases = [
+            ("STOP", FinishReason::Stop),
+            ("SAFETY", FinishReason::ContentFilter("SAFETY".into())),
+            (
+                "IMAGE_SAFETY",
+                FinishReason::ContentFilter("IMAGE_SAFETY".into()),
+            ),
+            (
+                "UNEXPECTED_TOOL_CALL",
+                FinishReason::Other("UNEXPECTED_TOOL_CALL".into()),
+            ),
+        ];
+        for (reason, expected) in cases {
+            let mut decoder = GeminiSseDecoder::new(None);
+            let mut out = VecDeque::new();
+            let event = SseEvent {
+                event: None,
+                data: json!({"candidates": [{"finishReason": reason}]}).to_string(),
+                id: None,
+            };
+            decoder.on_event(event, &mut out).unwrap();
+            decoder.on_eof(&mut out).unwrap();
+            assert_eq!(out, [StreamPart::Finish(expected)]);
+        }
+    }
 
     #[test]
     fn sanitizes_openapi_schema() {

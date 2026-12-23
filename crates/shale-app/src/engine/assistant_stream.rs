@@ -22,7 +22,9 @@ use super::mcp::{
 };
 use super::streaming::ActiveStreamGuard;
 use super::titles::maybe_spawn_background_auto_title;
-use super::turns::{combine_usage, finalize_cancelled, persist_and_emit_stream_error};
+use super::turns::{
+    combine_usage, finalize_cancelled, persist_and_emit_stream_error, status_for_finish,
+};
 use super::{EngineState, FILTERED_TOOL_CALL_REASON, TRUNCATED_TOOL_CALL_REASON};
 
 pub(super) struct AssistantStreamParams {
@@ -486,11 +488,11 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
 
             // Length and content-filter stops must not run pending tool calls,
             // even when a prefix happens to be a valid JSON object.
-            let blocked_reason = match round_finish {
+            let blocked_reason = match &round_finish {
                 Some(FinishReason::Length) if !pending_calls.is_empty() => {
                     Some(TRUNCATED_TOOL_CALL_REASON)
                 }
-                Some(FinishReason::ContentFilter) if !pending_calls.is_empty() => {
+                Some(FinishReason::ContentFilter(_)) if !pending_calls.is_empty() => {
                     Some(FILTERED_TOOL_CALL_REASON)
                 }
                 _ => None,
@@ -546,7 +548,8 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 let out_tokens = total_usage.map_or(0, |u| u.output_tokens);
                 let latency = ResponseLatency::from_metrics(ttft_ms, total_ms, out_tokens);
 
-                assistant_msg.status = MessageStatus::Complete;
+                let status = status_for_finish(round_finish.as_ref());
+                assistant_msg.status = status.clone();
                 assistant_msg.usage = total_usage;
                 assistant_msg.latency = Some(latency);
 
@@ -592,10 +595,17 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         message_id,
                         usage: total_usage,
                         latency: Some(latency),
-                        status: MessageStatus::Complete,
+                        status: status.clone(),
                     },
                 );
                 if emitted {
+                    if let MessageStatus::EndedEarly(reason) = &status {
+                        state.notify(
+                            NotificationLevel::Warning,
+                            "Reply Stopped Early",
+                            reason.notice(),
+                        );
+                    }
                     state.record_message_cost(&assistant_msg).await;
                     state
                         .emit_conversation_summary_updated(conversation_id)

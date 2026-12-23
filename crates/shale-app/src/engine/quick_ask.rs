@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
 use super::titles::derive_conversation_title;
+use super::turns::status_for_finish;
 use super::*;
 
 pub(super) struct QuickAskRun {
@@ -228,6 +229,7 @@ pub(super) async fn run_quick_ask_stream(
 
     let mut final_usage = None;
     let mut final_latency = None;
+    let mut finish_reason = None;
 
     loop {
         let item = tokio::select! {
@@ -254,6 +256,7 @@ pub(super) async fn run_quick_ask_stream(
                     final_usage = summary.usage;
                 }
                 final_latency = Some(summary.latency);
+                finish_reason = Some(summary.finish_reason);
             }
             Ok(CoalescedEvent::ToolCall { .. }) => {}
             Err(ProviderError::Cancelled) => {
@@ -287,7 +290,7 @@ pub(super) async fn run_quick_ask_stream(
     let status = if cancel.is_cancelled() {
         MessageStatus::Cancelled
     } else {
-        MessageStatus::Complete
+        status_for_finish(finish_reason.as_ref())
     };
     state.emit(CoreEvent::QuickAskCompleted {
         request_id: req.request_id,
