@@ -16,9 +16,10 @@ use shale_app::cli::{
     adjust_event_for_secret_status, integrity_check_notification, open_store_with_recovery,
     validate_db_path_arg,
 };
+#[cfg(target_os = "linux")]
+use shale_app::rss::sample_process_rss_bytes;
 use shale_app::rss::{
     format_rss_mb, parse_proc_statm_rss, parse_proc_status_vm_rss, query_os_page_size,
-    sample_process_rss_bytes,
 };
 use shale_app::{CliAction, CliConfig, EngineConfig, ShaleEngine, default_db_path, parse_args};
 use shale_core::{
