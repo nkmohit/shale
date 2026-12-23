@@ -216,6 +216,7 @@ fn publish_waits_for_version_tests_perf_gate_and_builds() {
             "build-macos",
             "build-linux",
             "build-windows",
+            "sbom",
         ]
     );
     assert!(

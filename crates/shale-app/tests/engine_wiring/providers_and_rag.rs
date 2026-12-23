@@ -476,6 +476,7 @@ async fn manual_update_checker_never_pings_on_startup_and_verifies_loopback_rele
     let release_endpoint = format!("http://{addr}/releases/latest");
     let asset_url = format!("http://{addr}/assets/{asset_name}");
     let sums_url = format!("http://{addr}/assets/SHA256SUMS.txt");
+    let signature_url = format!("{sums_url}.minisig");
     let html_url = format!("http://{addr}/releases/tag/v9.9.9");
 
     let release_json = serde_json::json!({
@@ -486,11 +487,24 @@ async fn manual_update_checker_never_pings_on_startup_and_verifies_loopback_rele
         "prerelease": false,
         "assets": [
             { "name": asset_name, "browser_download_url": asset_url },
-            { "name": "SHA256SUMS.txt", "browser_download_url": sums_url }
+            { "name": "SHA256SUMS.txt", "browser_download_url": sums_url },
+            { "name": "SHA256SUMS.txt.minisig", "browser_download_url": signature_url }
         ]
     })
     .to_string();
     let sums_body = format!("{expected_digest}  {asset_name}\n");
+    let release_key =
+        minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
+            .expect("throwaway key pair");
+    let signature_body = minisign::sign(
+        Some(&release_key.pk),
+        &release_key.sk,
+        sums_body.as_bytes(),
+        Some(&shale_providers::release_trusted_comment("v9.9.9")),
+        None,
+    )
+    .expect("sign manifest")
+    .into_string();
 
     let srv_task = tokio::spawn(async move {
         loop {
@@ -500,10 +514,13 @@ async fn manual_update_checker_never_pings_on_startup_and_verifies_loopback_rele
             let hits_c = Arc::clone(&hits_srv);
             let rel_json = release_json.clone();
             let sums = sums_body.clone();
+            let signature = signature_body.clone();
             tokio::spawn(async move {
                 let (req_line, _, _) = read_http_request(&mut socket).await;
                 hits_c.fetch_add(1, Ordering::SeqCst);
-                let (ctype, body) = if req_line.contains("SHA256SUMS.txt") {
+                let (ctype, body) = if req_line.contains("SHA256SUMS.txt.minisig") {
+                    ("text/plain", signature)
+                } else if req_line.contains("SHA256SUMS.txt") {
                     ("text/plain", sums)
                 } else {
                     ("application/json", rel_json)
@@ -521,7 +538,9 @@ async fn manual_update_checker_never_pings_on_startup_and_verifies_loopback_rele
 
     let secrets = Arc::new(MemorySecretStore::new());
     let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
-    let cfg = base_test_config().with_update_endpoint(release_endpoint);
+    let cfg = base_test_config()
+        .with_update_endpoint(release_endpoint)
+        .with_update_public_key(release_key.pk.to_base64());
     let (handle, mut rx) =
         ShaleEngine::spawn_on(&tokio::runtime::Handle::current(), store, secrets, cfg);
     wait_bootstrap(&mut rx).await;

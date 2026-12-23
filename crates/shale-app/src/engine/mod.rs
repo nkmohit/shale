@@ -129,6 +129,9 @@ pub struct EngineConfig {
     /// Optional release endpoint override (used in tests against local loopback mock servers).
     /// When `None`, manual update checks target `DEFAULT_GITHUB_RELEASE_URL`.
     pub update_endpoint_override: Option<String>,
+    /// Optional base64 minisign public key replacing the compiled-in release
+    /// signing key (used in tests, which sign mock releases with throwaway keys).
+    pub update_public_key_override: Option<String>,
     /// Optional custom local runtime discovery targets (used in tests against loopback servers).
     pub local_discovery_targets: Option<Vec<LocalRuntimeTarget>>,
     /// Optional default export directory override for bare relative export filenames.
@@ -151,6 +154,7 @@ impl Default for EngineConfig {
             coalesce_window: DEFAULT_COALESCE_WINDOW,
             rss_poll_interval: DEFAULT_RSS_POLL_INTERVAL,
             update_endpoint_override: None,
+            update_public_key_override: None,
             local_discovery_targets: None,
             export_dir_override: None,
             quick_ask_mode: false,
@@ -164,6 +168,13 @@ impl EngineConfig {
     #[must_use]
     pub fn with_update_endpoint(mut self, endpoint: impl Into<String>) -> Self {
         self.update_endpoint_override = Some(endpoint.into());
+        self
+    }
+
+    /// Sets the minisign public key trusted to sign the release checksum manifest.
+    #[must_use]
+    pub fn with_update_public_key(mut self, public_key: impl Into<String>) -> Self {
+        self.update_public_key_override = Some(public_key.into());
         self
     }
 

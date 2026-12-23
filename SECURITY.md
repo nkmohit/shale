@@ -43,6 +43,16 @@ All nine parsers that process untrusted bytes (provider SSE streams, Markdown bl
 - **Coverage-guided fuzzing (nightly):** `cargo +nightly fuzz build` and `cargo +nightly fuzz run <target> -- -max_total_time=60 -rss_limit_mb=2048`
 - **Automated smoke runs:** `.github/workflows/fuzz.yml` runs both the stable corpus replay check and time-bounded nightly `libFuzzer` smoke runs on schedule and on demand. Any crasher discovered by fuzzing is fixed with a dedicated regression test and added to the seed corpus.
 
+### 5. Release Integrity & Provenance
+
+Every tagged release is published by `.github/workflows/release.yml` with:
+
+- **A signed checksum manifest:** `SHA256SUMS.txt` with a detached minisign signature, `SHA256SUMS.txt.minisig`. The public key is committed at `crates/shale-providers/release-signing.pub` and compiled into Shale, and the update checker rejects a manifest that is missing, unsigned, tampered with, or signed for another release. To check it yourself, run `minisign -V -p release-signing.pub -m SHA256SUMS.txt -x SHA256SUMS.txt.minisig` and confirm that the trusted comment is `shale release <tag>`.
+- **Build provenance:** a keyless GitHub attestation for every asset. Verify it with `gh attestation verify <asset> --repo nkmohit/shale`.
+- **An SBOM:** `shale-<version>-sbom.cdx.json` (CycloneDX) lists the Cargo dependencies for all targets and the WiX Toolset version that built the MSI.
+
+A tag cannot be released until the maintainer has configured the signing key. See [Release Signing](CONTRIBUTING.md#release-signing).
+
 ## Reporting a Vulnerability
 
 **Please do not report security vulnerabilities through public GitHub issues, pull requests, or discussions.**

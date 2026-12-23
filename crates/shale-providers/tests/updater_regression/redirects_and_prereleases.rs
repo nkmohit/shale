@@ -13,6 +13,8 @@ async fn updater_follows_validated_302_redirect_for_sha256sums_across_servers_an
     // Serve SHA256SUMS.txt from a second loopback server (simulating GitHub -> CDN redirect)
     // with UTF-8 BOM + CRLF on entry #1.
     let sums_body = format!("\u{feff}{linux_hex}  {asset_name}\r\n");
+    let signer = ReleaseSigner::new();
+    let signature = signer.sign(&sums_body, "v0.4.0");
     let cdn_hits = Arc::new(AtomicUsize::new(0));
     let cdn_hits_srv = Arc::clone(&cdn_hits);
     let sums_cdn = sums_body.clone();
@@ -60,10 +62,21 @@ async fn updater_follows_validated_302_redirect_for_sha256sums_across_servers_an
                             {
                                 "name": "SHA256SUMS.txt",
                                 "browser_download_url": format!("{base}/dl/SHA256SUMS.txt")
+                            },
+                            {
+                                "name": "SHA256SUMS.txt.minisig",
+                                "browser_download_url": format!("{base}/dl/SHA256SUMS.txt.minisig")
                             }
                         ]
                     }))
                 }
+            }),
+        )
+        .route(
+            "/dl/SHA256SUMS.txt.minisig",
+            get(move || {
+                let body = signature.clone();
+                async move { body }
             }),
         )
         .route(
@@ -94,6 +107,10 @@ async fn updater_follows_validated_302_redirect_for_sha256sums_across_servers_an
                             {
                                 "name": "SHA256SUMS.txt",
                                 "browser_download_url": format!("{base}/hop1")
+                            },
+                            {
+                                "name": "SHA256SUMS.txt.minisig",
+                                "browser_download_url": format!("{base}/dl/SHA256SUMS.txt.minisig")
                             }
                         ]
                     }))
@@ -123,6 +140,8 @@ async fn updater_follows_validated_302_redirect_for_sha256sums_across_servers_an
     // Single 302 redirect across servers succeeds and verifies the BOM/CRLF checksum.
     let status = UpdateChecker::with_endpoint(format!("{api_base}/single-redirect/latest"))
         .expect("checker")
+        .with_release_public_key(&signer.public_key())
+        .expect("release key")
         .with_target(TARGET_LINUX_ARM64)
         .check_latest_release("0.3.0")
         .await
@@ -138,6 +157,8 @@ async fn updater_follows_validated_302_redirect_for_sha256sums_across_servers_an
     // Multi-hop chain within MAX_ASSET_REDIRECTS (3 hops) also succeeds.
     let status_multi = UpdateChecker::with_endpoint(format!("{api_base}/multi-hop/latest"))
         .expect("checker")
+        .with_release_public_key(&signer.public_key())
+        .expect("release key")
         .with_target(TARGET_LINUX_ARM64)
         .check_latest_release("0.3.0")
         .await

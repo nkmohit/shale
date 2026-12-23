@@ -1,0 +1,163 @@
+use super::*;
+
+// ---------------------------------------------------------------------------
+// 6. Detached minisign signature over SHA256SUMS.txt (issue 418)
+// ---------------------------------------------------------------------------
+
+const TAG: &str = "v0.4.0";
+
+fn linux_asset() -> String {
+    format!("shale-0.4.0-{TARGET_LINUX_X86_64}.tar.gz")
+}
+
+fn manifest(contents: &[u8]) -> String {
+    format!("{}  {}\n", sha256_hex(contents), linux_asset())
+}
+
+/// Serves release `tag` with a platform archive, and with `sums` and
+/// `signature` as release assets when they are present.
+async fn spawn_release(tag: &str, sums: Option<String>, signature: Option<String>) -> String {
+    let base_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let base_srv = Arc::clone(&base_holder);
+    let tag = tag.to_owned();
+    let mut names = vec![linux_asset()];
+    let mut app = Router::new();
+    for (name, body) in [
+        ("SHA256SUMS.txt", sums),
+        ("SHA256SUMS.txt.minisig", signature),
+    ] {
+        if let Some(body) = body {
+            names.push(name.to_owned());
+            app = app.route(&format!("/dl/{name}"), get(move || async move { body }));
+        }
+    }
+    let app = app.route(
+        "/releases/latest",
+        get(move || async move {
+            let base = base_srv.lock().await.clone();
+            let assets: Vec<_> = names
+                .iter()
+                .map(|name| json!({ "name": name, "browser_download_url": format!("{base}/dl/{name}") }))
+                .collect();
+            axum::Json(json!({
+                "tag_name": tag,
+                "html_url": format!("{base}/releases/tag/{tag}"),
+                "assets": assets
+            }))
+        }),
+    );
+    let base = spawn_mock(app).await;
+    *base_holder.lock().await = base.clone();
+    format!("{base}/releases/latest")
+}
+
+async fn check(endpoint: String, public_key: &str) -> Result<UpdateStatus, UpdateError> {
+    UpdateChecker::with_endpoint(endpoint)
+        .expect("checker")
+        .with_release_public_key(public_key)
+        .expect("release key")
+        .with_target(TARGET_LINUX_X86_64)
+        .check_latest_release("0.1.0")
+        .await
+}
+
+fn assert_untrusted(result: Result<UpdateStatus, UpdateError>, expected_reason: &str) {
+    match result {
+        Err(UpdateError::UntrustedManifest(reason)) => assert!(
+            reason.contains(expected_reason),
+            "expected reason containing `{expected_reason}`, got `{reason}`"
+        ),
+        other => panic!("expected UntrustedManifest, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn updater_accepts_a_manifest_signed_by_the_release_key() {
+    let signer = ReleaseSigner::new();
+    let sums = manifest(b"genuine");
+    let signature = signer.sign(&sums, TAG);
+    let endpoint = spawn_release(TAG, Some(sums), Some(signature)).await;
+
+    let status = check(endpoint, &signer.public_key()).await.expect("signed");
+    let UpdateStatus::UpdateAvailable(info) = status else {
+        panic!("expected UpdateAvailable");
+    };
+    assert_eq!(info.expected_sha256, Some(sha256_hex(b"genuine")));
+}
+
+#[tokio::test]
+async fn updater_rejects_missing_manifests_and_missing_signatures() {
+    let signer = ReleaseSigner::new();
+    let public_key = signer.public_key();
+
+    let unsigned = spawn_release(TAG, Some(manifest(b"genuine")), None).await;
+    assert_untrusted(
+        check(unsigned, &public_key).await,
+        "release has no `SHA256SUMS.txt.minisig`",
+    );
+
+    // Removing both files must not downgrade to an unverified release either.
+    let bare = spawn_release(TAG, None, None).await;
+    assert_untrusted(check(bare, &public_key).await, "no SHA256SUMS.txt");
+}
+
+#[tokio::test]
+async fn updater_rejects_tampered_manifests_and_signatures() {
+    let signer = ReleaseSigner::new();
+    let public_key = signer.public_key();
+    let genuine = manifest(b"genuine");
+    let signature = signer.sign(&genuine, TAG);
+
+    let swapped_digest =
+        spawn_release(TAG, Some(manifest(b"malicious")), Some(signature.clone())).await;
+    assert_untrusted(check(swapped_digest, &public_key).await, "bad signature");
+
+    // An attacker can sign with their own key, but not with the pinned one.
+    let attacker = ReleaseSigner::new();
+    let resigned = manifest(b"malicious");
+    let attacker_signature = attacker.sign(&resigned, TAG);
+    let foreign_key = spawn_release(TAG, Some(resigned), Some(attacker_signature)).await;
+    assert_untrusted(check(foreign_key, &public_key).await, "bad signature");
+
+    let garbage = spawn_release(TAG, Some(genuine), Some("not a signature".to_owned())).await;
+    assert_untrusted(check(garbage, &public_key).await, "bad signature");
+}
+
+#[tokio::test]
+async fn updater_rejects_a_manifest_replayed_from_another_release() {
+    let signer = ReleaseSigner::new();
+    let public_key = signer.public_key();
+    let sums = manifest(b"old and vulnerable");
+    let old_signature = signer.sign(&sums, TAG);
+
+    let replayed = spawn_release("v9.9.9", Some(sums.clone()), Some(old_signature.clone())).await;
+    assert_untrusted(check(replayed, &public_key).await, "not made for release");
+
+    // The tag lives in the trusted comment, which the signature also covers.
+    let forged_comment = old_signature.replace(TAG, "v9.9.9");
+    assert_ne!(forged_comment, old_signature);
+    let forged = spawn_release("v9.9.9", Some(sums), Some(forged_comment)).await;
+    assert_untrusted(check(forged, &public_key).await, "bad signature");
+}
+
+#[tokio::test]
+async fn updater_without_a_matching_pinned_key_never_reports_a_digest() {
+    // Uses the compiled-in key (or none), which cannot match a throwaway one.
+    let signer = ReleaseSigner::new();
+    let sums = manifest(b"genuine");
+    let signature = signer.sign(&sums, TAG);
+    let endpoint = spawn_release(TAG, Some(sums), Some(signature)).await;
+    let result = UpdateChecker::with_endpoint(endpoint)
+        .expect("checker")
+        .with_target(TARGET_LINUX_X86_64)
+        .check_latest_release("0.1.0")
+        .await;
+    assert_untrusted(result, "");
+
+    assert!(matches!(
+        UpdateChecker::new()
+            .expect("checker")
+            .with_release_public_key("not-a-key"),
+        Err(UpdateError::UntrustedManifest(_))
+    ));
+}

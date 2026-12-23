@@ -42,4 +42,5 @@ x11rb = "0.13.2"
 
 [dev-dependencies]
 shale-bench = { path = "../shale-bench" }
+minisign.workspace = true
 tempfile.workspace = true
