@@ -10,6 +10,7 @@ pub mod context_budget;
 pub mod diff;
 pub mod error;
 pub mod events;
+pub mod filename;
 pub mod ids;
 pub mod markdown;
 pub mod math;
@@ -58,8 +59,9 @@ pub use events::{
     DiscoveredRuntimeSummary, ExportFormat, GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary,
     IndexedFileEntry, KnowledgeCitation, KnowledgeEmbeddingConfig, KnowledgeFolderSummary,
     KnowledgePreviewHit, MAX_RESPONSE_HEADER_TIMEOUT_SECS, MIN_RESPONSE_HEADER_TIMEOUT_SECS,
-    NotificationLevel, ReturnedPromptSource, SendMode, UpdateCheckStatus,
+    NotificationLevel, ReturnedPromptSource, SearchIndexStatus, SendMode, UpdateCheckStatus,
 };
+pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file_name};
 pub use ids::{
     ArenaSessionId, AttachmentId, ConversationId, FolderId, MessageId, PresetId, ProviderId,
     ToolCallId, WindowId,

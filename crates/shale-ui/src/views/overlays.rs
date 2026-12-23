@@ -1414,9 +1414,14 @@ impl ShaleRootView {
             .child("Has Code");
 
         let mut results = v_flex().w_full().p(px(8.)).gap(px(6.));
-        if hits.is_empty() {
+        let incomplete_notice = self.state.search_incomplete_notice();
+        if hits.is_empty() && incomplete_notice.is_some() {
+            // The notice stands in for "No matching messages found.", which may be untrue.
+        } else if hits.is_empty() {
             results = results.child(
                 div()
+                    .id("search-no-matches")
+                    .test_support()
                     .py(px(32.))
                     .w_full()
                     .text_center()
@@ -1626,6 +1631,17 @@ impl ShaleRootView {
                             ))
                             .child(code_pill),
                     )
+                    .children(incomplete_notice.map(|notice| {
+                        div()
+                            .id("search-incomplete-notice")
+                            .test_support()
+                            .aria_label(notice.clone())
+                            .px(px(14.))
+                            .py(px(8.))
+                            .text_size(px(12.))
+                            .text_color(p.muted_foreground)
+                            .child(notice)
+                    }))
                     .child(
                         div().max_h(px(400.)).w_full().overflow_hidden().child(
                             v_flex()
