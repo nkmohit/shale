@@ -104,7 +104,7 @@ pub use theme::{
 };
 pub use tokens::{
     ContextBudget, IMAGE_ATTACHMENT_ESTIMATE_TOKENS, MAX_INLINE_TEXT_ATTACHMENT_BYTES,
-    MESSAGE_OVERHEAD_TOKENS, estimate_attachment_tokens, estimate_context_usage,
+    MESSAGE_OVERHEAD_TOKENS, TokenEstimator, estimate_attachment_tokens, estimate_context_usage,
     estimate_message_tokens, estimate_next_turn_budget, estimate_tokens, estimate_turn_cost_usd,
 };
 pub use tree::{

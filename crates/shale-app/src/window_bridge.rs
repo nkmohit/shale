@@ -11,7 +11,7 @@ use shale_app::cli::{
     DbRecoveryNotice, adjust_event_for_secret_status, integrity_check_notification,
     secret_store_status_event,
 };
-use shale_app::{DeferredHotkeyDaemon, HotkeyEvent, hotkey_event_to_core_event};
+use shale_app::{DeferredHotkeyDaemon, HotkeyEvent};
 use shale_core::{AppCommand, ConversationId, CoreEvent, NotificationLevel};
 use shale_store::Store;
 use shale_store::secrets::{
@@ -23,6 +23,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::app_lifecycle::{ShutdownCoordinator, write_bench_ready_file};
+use crate::hotkey_router::{HotkeyWindowRouter, run_hotkey_event_loop};
 
 /// Maximum number of queued [`CoreEvent`]s applied per UI event-loop wakeup.
 const MAX_EVENTS_PER_TICK: usize = 64;
@@ -34,6 +35,7 @@ pub(crate) struct SecondaryWindowBridgeConfig {
     pub(crate) on_new_window: NewWindowCallback,
     pub(crate) rss_atomic: Arc<AtomicU64>,
     pub(crate) deferred_secrets: Arc<DeferredSecretStore>,
+    pub(crate) hotkey_router: HotkeyWindowRouter,
     pub(crate) ui_stop: CancellationToken,
 }
 
@@ -45,6 +47,7 @@ pub(crate) struct PrimaryWindowBridgeConfig {
     pub(crate) on_new_window: NewWindowCallback,
     pub(crate) event_rx: mpsc::UnboundedReceiver<CoreEvent>,
     pub(crate) hotkey_rx: mpsc::UnboundedReceiver<HotkeyEvent>,
+    pub(crate) hotkey_router: HotkeyWindowRouter,
     /// Optional main-thread hotkey starter scheduled after the first frame
     /// (populated on macOS where Carbon HIToolbox APIs are main-thread-only).
     pub(crate) deferred_hotkey_inline: Option<Arc<DeferredHotkeyDaemon>>,
@@ -97,6 +100,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
         on_new_window,
         rss_atomic,
         deferred_secrets,
+        hotkey_router,
         ui_stop,
     } = cfg;
 
@@ -116,6 +120,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             let win_new_win = Arc::clone(&on_new_window);
             let win_rss = Arc::clone(&rss_atomic);
             let win_secrets = Arc::clone(&deferred_secrets);
+            let win_hotkeys = hotkey_router.clone();
             let win_stop = ui_stop.clone();
 
             let mut win_state = ShaleUiState::default();
@@ -126,10 +131,12 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             let open_secondary = cx.update(|cx| {
                 let opts = secondary_window_options(cx);
                 gpui_kit::open_window(opts, cx, move |window, cx| {
-                    cx.new(|cx| {
+                    let view = cx.new(|cx| {
                         ShaleRootView::with_state(win_state, win_cmd, window, cx)
                             .with_new_window_callback(win_new_win)
-                    })
+                    });
+                    win_hotkeys.register(&view, window, cx);
+                    view
                 })
             });
 
@@ -280,7 +287,8 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
 }
 
 /// Opens the primary GPUI window and bridges CoreEvents, keychain probe status,
-/// throttled SQLite integrity checks, live RSS telemetry, and global hotkeys into it.
+/// throttled SQLite integrity checks, and live RSS telemetry into it. Also starts the
+/// global hotkey loop, which serves every window and outlives the primary one.
 pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindowBridgeConfig) {
     let PrimaryWindowBridgeConfig {
         quick_ask,
@@ -289,7 +297,8 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         on_command,
         on_new_window,
         mut event_rx,
-        mut hotkey_rx,
+        hotkey_rx,
+        hotkey_router,
         deferred_hotkey_inline,
         deferred_secrets,
         rss_atomic,
@@ -312,6 +321,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
     }
 
     let options = primary_window_options(quick_ask, cx);
+    let primary_hotkeys = hotkey_router.clone();
     let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
         let view = cx.new(|cx| {
             if quick_ask {
@@ -321,6 +331,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
                     .with_new_window_callback(on_new_window)
             }
         });
+        primary_hotkeys.register(&view, window, cx);
         if let Some(ready_path) = bench_ready_file {
             window.on_next_frame(move |_window, _cx| {
                 if let Err(err) = write_bench_ready_file(&ready_path) {
@@ -502,31 +513,12 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         })
         .detach();
 
-        // Stream global hotkey events into ShaleRootView so external
-        // Quick Ask triggers activate the window and focus Quick Ask.
-        let hotkey_view = view.clone();
+        // Route global hotkey events to the focused or most recently active
+        // window. This starts once the primary window exists, so events emitted
+        // during startup stay queued, but it outlives that window.
         let hotkey_stop = shutdown.ui_stop_token();
         cx.spawn(async move |cx| {
-            loop {
-                let event = tokio::select! {
-                    biased;
-                    () = hotkey_stop.cancelled() => break,
-                    maybe_ev = hotkey_rx.recv() => match maybe_ev {
-                        Some(ev) => ev,
-                        None => break,
-                    },
-                };
-                if let Some(core_event) = hotkey_event_to_core_event(event) {
-                    let updated = window_handle.update(cx, |_, window, cx| {
-                        hotkey_view.update(cx, |v, cx| {
-                            v.apply_core_event(core_event, window, cx);
-                        });
-                    });
-                    if updated.is_err() {
-                        break;
-                    }
-                }
-            }
+            run_hotkey_event_loop(hotkey_router, hotkey_rx, hotkey_stop, cx).await;
         })
         .detach();
 
