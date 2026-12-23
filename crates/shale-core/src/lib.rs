@@ -87,9 +87,9 @@ pub use mention::{
     strip_mention_trigger,
 };
 pub use mermaid::{
-    DiagramKind, EdgeStyle, FlowDirection, LayoutEdge, LayoutGraph, LayoutNode, LayoutPoint,
-    MAX_MERMAID_EDGES, MAX_MERMAID_INPUT_BYTES, MAX_MERMAID_LABEL_CHARS, MAX_MERMAID_NESTING,
-    MAX_MERMAID_NODES, MermaidError, NodeShape, parse_and_layout_mermaid,
+    DiagramKind, EdgeStyle, FlowDirection, LayoutEdge, LayoutGraph, LayoutGroup, LayoutNode,
+    LayoutPoint, MAX_MERMAID_EDGES, MAX_MERMAID_INPUT_BYTES, MAX_MERMAID_LABEL_CHARS,
+    MAX_MERMAID_NESTING, MAX_MERMAID_NODES, MermaidError, NodeShape, parse_and_layout_mermaid,
 };
 pub use preset::{AssistantPreset, builtin_presets};
 pub use prompts::{
