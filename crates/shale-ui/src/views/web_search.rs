@@ -8,10 +8,23 @@ use gpui_kit::component::{
     Disableable as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::{Context, FontWeight, IntoElement, Window, div, prelude::*, px};
-use shale_core::{AppCommand, NotificationLevel, SecretKey, WebSearchBackend};
+use shale_core::mcp::scoped_tool_key;
+use shale_core::{
+    AppCommand, BUILTIN_WEB_SERVER_ID, NotificationLevel, ProviderKind, SecretKey, WEB_FETCH_TOOL,
+    WEB_SEARCH_TOOL, WebSearchBackend,
+};
 
 use crate::theme::{ShaleFocusRingExt as _, ShalePalette, text_tooltip};
 use crate::views::{ShaleRootView, keyed_focus_handle};
+
+/// Explains what the composer toggle does, including who pays and who approves.
+fn web_toggle_hint(provider_search: bool) -> &'static str {
+    if provider_search {
+        "Provider search is on: Claude 4.5 and later search through Anthropic. Anthropic bills each search and runs it without asking you. Turn it off in Settings → MCP Servers → Web Search."
+    } else {
+        "Lets the model search the web and open pages. Each call asks for your approval unless you chose Always allow."
+    }
+}
 
 impl ShaleRootView {
     /// Icon-only toggle so it stays visible in narrow composer toolbars.
@@ -27,14 +40,15 @@ impl ShaleRootView {
         } else {
             "Web search disabled"
         };
+        let provider_search = self.state.web_search.prefer_native
+            && self.state.active_provider == ProviderKind::Anthropic;
+        let hint = format!("{label}. {}", web_toggle_hint(provider_search));
         let focus = keyed_focus_handle("focus-composer-web-toggle", window, cx);
         div()
             .id("composer-web-toggle")
             .test_support()
-            .aria_label(label)
-            .tooltip(text_tooltip(format!(
-                "{label}. Lets the model search the web and open pages."
-            )))
+            .aria_label(hint.clone())
+            .tooltip(text_tooltip(hint))
             .track_focus(&focus)
             .tab_index(0)
             .tab_stop(true)
@@ -99,6 +113,19 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// Withdraws an `Always allow` grant, so the tool asks before every call again.
+    fn revoke_web_tool_grant(&mut self, tool_name: &str, cx: &mut Context<Self>) {
+        self.state
+            .always_allow_tools
+            .remove(&scoped_tool_key(BUILTIN_WEB_SERVER_ID, tool_name));
+        self.emit_command(AppCommand::SetToolAlwaysAllow {
+            server_id: BUILTIN_WEB_SERVER_ID.to_owned(),
+            tool_name: tool_name.to_owned(),
+            allowed: false,
+        });
+        cx.notify();
+    }
+
     fn clear_web_search_key_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.web_search_key_input
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -142,6 +169,42 @@ impl ShaleRootView {
                 .aria_label("SearXNG instance URL")
         };
 
+        // Unlike an MCP server, these tools cannot be deleted to drop a grant.
+        let granted_tools = [WEB_SEARCH_TOOL, WEB_FETCH_TOOL]
+            .into_iter()
+            .filter(|tool| {
+                self.state
+                    .always_allow_tools
+                    .contains(&scoped_tool_key(BUILTIN_WEB_SERVER_ID, tool))
+            })
+            .map(|tool| {
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(11.5))
+                            .text_color(p.muted_foreground)
+                            .child(format!("{tool} is always allowed and runs without asking.")),
+                    )
+                    .child(
+                        Button::new((
+                            "settings-web-search-revoke",
+                            usize::from(tool == WEB_FETCH_TOOL),
+                        ))
+                        .outline()
+                        .xsmall()
+                        .label("Ask every time")
+                        .accessibility_label(format!("Ask every time before {tool} runs"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.revoke_web_tool_grant(tool, cx);
+                        })),
+                    )
+            })
+            .collect::<Vec<_>>();
+
         v_flex()
             .id("settings-web-search-card")
             .test_support()
@@ -173,7 +236,7 @@ impl ShaleRootView {
                                 div()
                                     .text_size(px(12.))
                                     .text_color(p.muted_foreground)
-                                    .child("Built-in search and page fetch tools for any model that supports tools. Each call asks for your approval."),
+                                    .child("Built-in search and page fetch tools for any model that supports tools. Each call asks for your approval unless you chose Always allow. Provider search below never asks."),
                             ),
                     )
                     .child(
@@ -229,6 +292,7 @@ impl ShaleRootView {
                         }),
                 )
             })
+            .children(granted_tools)
             .child(
                 h_flex()
                     .items_center()
@@ -239,7 +303,7 @@ impl ShaleRootView {
                             .min_w_0()
                             .text_size(px(11.5))
                             .text_color(p.muted_foreground)
-                            .child("Use the provider's own search when available (Claude on the Anthropic API). It runs on the provider's servers without per-call approval, and the provider bills each search."),
+                            .child("Use the provider's own search when available (Claude 4.5 and later on the Anthropic API). The provider bills each search and runs it without asking you. Shale's cost figures do not include these charges."),
                     )
                     .child(
                         Switch::new("settings-web-search-native-toggle")
@@ -253,5 +317,17 @@ impl ShaleRootView {
                             })),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::web_toggle_hint;
+
+    #[test]
+    fn toggle_hint_says_when_searches_are_billed_and_unapproved() {
+        let provider = web_toggle_hint(true);
+        assert!(provider.contains("bills each search") && provider.contains("without asking"));
+        assert!(web_toggle_hint(false).contains("asks for your approval"));
     }
 }

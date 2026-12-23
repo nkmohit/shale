@@ -912,6 +912,10 @@ fn web_search_toggle_backend_key_and_citation_flow(cx: &mut TestAppContext) {
         window.render_frame(cx);
         window.click("composer-web-toggle", cx);
         assert!(view.read(cx).state().web_search.enabled);
+        assert!(
+            !view.read(cx).state().web_search.prefer_native,
+            "the toggle must not opt into billed provider searches"
+        );
 
         view.update(cx, |v, cx| {
             v.apply_core_event(
@@ -938,9 +942,15 @@ fn web_search_toggle_backend_key_and_citation_flow(cx: &mut TestAppContext) {
             );
             v.state_mut().mode = AppMode::Settings;
             v.state_mut().settings_tab = SettingsTab::Mcp;
+            v.state_mut()
+                .always_allow_tools
+                .insert("shale_web::web_fetch".into());
             cx.notify();
         });
         window.render_frame(cx);
+
+        window.click(("settings-web-search-revoke", 1usize), cx);
+        assert!(view.read(cx).state().always_allow_tools.is_empty());
 
         let brave = shale_core::WebSearchBackend::Brave;
         window.click(("settings-web-search-backend", brave as usize), cx);
@@ -963,4 +973,9 @@ fn web_search_toggle_backend_key_and_citation_flow(cx: &mut TestAppContext) {
             if api_key.expose() == "brave-test-key"
     )));
     assert!(!format!("{commands:?}").contains("brave-test-key"));
+    assert!(commands.iter().any(|c| matches!(
+        c,
+        AppCommand::SetToolAlwaysAllow { server_id, tool_name, allowed: false }
+            if server_id == "shale_web" && tool_name == "web_fetch"
+    )));
 }

@@ -55,7 +55,7 @@ impl WebSearchBackend {
 }
 
 /// Persisted web search preferences. API keys are never stored here.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WebSearchConfig {
     /// Whether web tools are offered to the model. Off by default.
@@ -64,19 +64,9 @@ pub struct WebSearchConfig {
     pub backend: WebSearchBackend,
     /// Base URL of the SearXNG instance (for example `http://127.0.0.1:8888`).
     pub searxng_url: String,
-    /// Use the model provider's own server-side search when it has one.
+    /// Use the model provider's own server-side search when it has one. Off by
+    /// default: the provider bills each search and runs it without asking.
     pub prefer_native: bool,
-}
-
-impl Default for WebSearchConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            backend: WebSearchBackend::default(),
-            searxng_url: String::new(),
-            prefer_native: true,
-        }
-    }
 }
 
 impl WebSearchConfig {
@@ -109,6 +99,10 @@ mod tests {
         assert!(!AppPreferences::default().web_search.enabled);
         let older: AppPreferences = serde_json::from_str(r#"{"is_dark":true}"#).unwrap();
         assert_eq!(older.web_search, WebSearchConfig::default());
+        // Turning web search on must not opt into billed, unapproved searches.
+        let enabled: AppPreferences =
+            serde_json::from_str(r#"{"web_search":{"enabled":true}}"#).unwrap();
+        assert!(enabled.web_search.enabled && !enabled.web_search.prefer_native);
     }
 
     #[test]

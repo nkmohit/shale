@@ -106,6 +106,11 @@ pub enum CoalescedEvent {
     },
     /// A web page cited by the provider's own server-side search.
     WebCitation(WebSearchResult),
+    /// Turn-scoped replay metadata, see [`StreamPart::ReplayState`].
+    ReplayState {
+        provider_call_id: String,
+        state: Value,
+    },
     /// Token usage update (flushed immediately after any preceding text).
     Usage(TokenUsage),
     /// Stream completion with final usage, latency, and estimated USD cost.
@@ -216,6 +221,16 @@ impl CoalesceState {
                 self.flush_pending();
                 self.ready
                     .push_back(Ok(CoalescedEvent::WebCitation(citation)));
+            }
+            Some(Ok(StreamPart::ReplayState {
+                provider_call_id,
+                state,
+            })) => {
+                self.flush_pending();
+                self.ready.push_back(Ok(CoalescedEvent::ReplayState {
+                    provider_call_id,
+                    state,
+                }));
             }
             Some(Ok(StreamPart::Usage(usage))) => {
                 self.flush_pending();

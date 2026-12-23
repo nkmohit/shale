@@ -297,7 +297,11 @@ pub(super) async fn run_arena_column(
                 final_latency = Some(summary.latency);
                 final_cost = summary.cost_usd;
             }
-            Ok(CoalescedEvent::ToolCall { .. } | CoalescedEvent::WebCitation(_)) => {}
+            Ok(
+                CoalescedEvent::ToolCall { .. }
+                | CoalescedEvent::WebCitation(_)
+                | CoalescedEvent::ReplayState { .. },
+            ) => {}
             Err(ProviderError::Cancelled) => {
                 finish_arena_column(
                     &state,

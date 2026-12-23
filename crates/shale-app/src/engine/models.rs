@@ -244,6 +244,37 @@ impl EngineState {
             .and_then(|map| find_window(map.get(&provider)?))
     }
 
+    /// Whether the catalog says `model_id` accepts tools, or `None` when the
+    /// model is not listed.
+    pub(super) fn cached_supports_tools(
+        &self,
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+        model_id: &str,
+    ) -> Option<bool> {
+        let find_flag = |models: &[ModelInfo]| -> Option<bool> {
+            let bare = model_id.rsplit_once('/').map_or(model_id, |(_, tail)| tail);
+            models
+                .iter()
+                .find(|m| m.id == model_id)
+                .or_else(|| models.iter().find(|m| m.id == bare))
+                .map(|m| m.supports_tools)
+        };
+        if let Some(pid) = provider_id
+            && let Some(flag) = self
+                .model_catalog_by_provider
+                .lock()
+                .ok()
+                .and_then(|map| find_flag(map.get(&pid)?))
+        {
+            return Some(flag);
+        }
+        self.model_catalog
+            .lock()
+            .ok()
+            .and_then(|map| find_flag(map.get(&provider)?))
+    }
+
     pub(super) async fn emit_providers_updated(self: &Arc<Self>) {
         let gen_before = self
             .provider_cache

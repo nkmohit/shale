@@ -255,7 +255,11 @@ pub(super) async fn run_quick_ask_stream(
                 }
                 final_latency = Some(summary.latency);
             }
-            Ok(CoalescedEvent::ToolCall { .. } | CoalescedEvent::WebCitation(_)) => {}
+            Ok(
+                CoalescedEvent::ToolCall { .. }
+                | CoalescedEvent::WebCitation(_)
+                | CoalescedEvent::ReplayState { .. },
+            ) => {}
             Err(ProviderError::Cancelled) => {
                 state.emit(CoreEvent::QuickAskCompleted {
                     request_id: req.request_id,

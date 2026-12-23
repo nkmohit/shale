@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use shale_app::{EngineConfig, EngineHandle, ShaleEngine};
 use shale_core::{
-    AppCommand, AppPreferences, AutoTitleMode, ConversationId, CoreEvent, MessageStatus,
+    AppCommand, AppPreferences, AutoTitleMode, ConversationId, CoreEvent, MessageId, MessageStatus,
     ModelParams, NotificationLevel, ProviderConfig, ProviderKind, SecretKey, SecretStore as _,
     WebSearchBackend, WebSearchConfig,
 };
@@ -17,6 +17,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 const SEARCH_KEY: &str = "brave-secret-key-410";
+/// The mock rejects this model's requests like an organization without web search.
+const SEARCH_DISABLED_MODEL: &str = "claude-sonnet-5-6";
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Requests received by the mock as `(path, headers, JSON body)`.
@@ -64,8 +66,26 @@ async fn serve(mut socket: TcpStream, base: String, log: RequestLog) {
     };
     let path = head.split_whitespace().nth(1).unwrap().to_owned();
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let mut status = "200 OK";
     let (content_type, reply) = if path.starts_with("/v1/chat/completions") {
         ("text/event-stream", model_reply(&body, &base))
+    } else if path.starts_with("/v1/messages") {
+        if body["model"] == SEARCH_DISABLED_MODEL {
+            status = "400 Bad Request";
+            let error = json!({ "type": "error", "error": {
+                "type": "invalid_request_error",
+                "message": "Web search is not enabled for this organization",
+            }});
+            ("application/json", error.to_string())
+        } else {
+            ("text/event-stream", claude_reply(&body, &base))
+        }
+    } else if path.starts_with("/v1/models") {
+        let models = json!({ "data": [{
+            "id": "no-tools-model",
+            "capabilities": { "function_calling": false },
+        }]});
+        ("application/json", models.to_string())
     } else if path.starts_with("/search") {
         let results = json!({ "web": { "results": [{
             "title": "Example headline",
@@ -78,7 +98,7 @@ async fn serve(mut socket: TcpStream, base: String, log: RequestLog) {
     };
     log.lock().unwrap().push((path, head, body));
     let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
         reply.len()
     );
     let _ = socket.write_all(response.as_bytes()).await;
@@ -125,6 +145,96 @@ fn model_reply(request: &Value, base: &str) -> String {
     format!("data: {first}\n\ndata: {last}\n\ndata: [DONE]\n\n")
 }
 
+/// Scripts Claude with native web search.
+///
+/// Round 1 thinks, searches, thinks again, then asks for a second search in
+/// parallel with the client tool `web_fetch`, so that search is deferred.
+/// Round 2 delivers the deferred result and answers.
+fn claude_reply(request: &Value, base: &str) -> String {
+    let messages = request["messages"].as_array().unwrap();
+    let last = &messages.last().unwrap()["content"][0];
+    let question_only = messages.len() == 1;
+    let start = |block: Value| (block, Vec::new());
+    let search = |id: &str| {
+        (
+            json!({ "type": "server_tool_use", "id": id, "name": "web_search", "input": {} }),
+            vec![json!({ "type": "input_json_delta", "partial_json": "{\"query\":\"news\"}" })],
+        )
+    };
+    let (blocks, stop_reason) = if question_only {
+        let fetch = request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .find(|name| name.ends_with("web_fetch"))
+            .unwrap();
+        let blocks = vec![
+            start(json!({ "type": "thinking", "thinking": "before", "signature": "sig-before" })),
+            search("srvtoolu_1"),
+            start(search_result("srvtoolu_1")),
+            start(json!({ "type": "thinking", "thinking": "after", "signature": "sig-after" })),
+            (
+                json!({ "type": "text", "text": "" }),
+                vec![
+                    json!({ "type": "citations_delta", "citation": citation() }),
+                    json!({ "type": "text_delta", "text": "Found one." }),
+                ],
+            ),
+            search("srvtoolu_2"),
+            start(json!({
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": fetch,
+                "input": { "url": format!("{base}/secret") },
+            })),
+        ];
+        (blocks, "tool_use")
+    } else if last["type"] == "tool_result" {
+        let blocks = vec![
+            start(search_result("srvtoolu_2")),
+            start(json!({ "type": "text", "text": "Final answer." })),
+        ];
+        (blocks, "end_turn")
+    } else {
+        (
+            vec![start(json!({ "type": "text", "text": "Follow-up." }))],
+            "end_turn",
+        )
+    };
+    let mut events = Vec::new();
+    for (index, (block, deltas)) in blocks.into_iter().enumerate() {
+        events
+            .push(json!({ "type": "content_block_start", "index": index, "content_block": block }));
+        for delta in deltas {
+            events.push(json!({ "type": "content_block_delta", "index": index, "delta": delta }));
+        }
+        events.push(json!({ "type": "content_block_stop", "index": index }));
+    }
+    events.push(json!({ "type": "message_delta", "delta": { "stop_reason": stop_reason } }));
+    events.push(json!({ "type": "message_stop" }));
+    events.iter().map(|ev| format!("data: {ev}\n\n")).collect()
+}
+
+fn search_result(id: &str) -> Value {
+    json!({ "type": "web_search_tool_result", "tool_use_id": id, "content": [{
+        "type": "web_search_result",
+        "url": "https://example.com/a",
+        "title": "Example headline",
+        "encrypted_content": format!("encrypted-{id}"),
+    }]})
+}
+
+fn citation() -> Value {
+    json!({
+        "type": "web_search_result_location",
+        "url": "https://example.com/a",
+        "title": "Example headline",
+        "encrypted_index": "encrypted-index",
+        "cited_text": "Headline",
+    })
+}
+
 /// Receives events while keeping a copy of each one for the key-leak check.
 struct Events {
     rx: mpsc::UnboundedReceiver<CoreEvent>,
@@ -159,15 +269,31 @@ fn preferences(web_search: WebSearchConfig) -> AppCommand {
 }
 
 fn ask(engine: &EngineHandle) {
+    ask_model(
+        engine,
+        ConversationId::new(),
+        None,
+        ProviderKind::OpenAiCompatible,
+        "mock-model",
+    );
+}
+
+fn ask_model(
+    engine: &EngineHandle,
+    conversation_id: ConversationId,
+    parent_id: Option<MessageId>,
+    provider: ProviderKind,
+    model_id: &str,
+) {
     engine
         .send(AppCommand::SendMessage {
-            conversation_id: ConversationId::new(),
-            parent_id: None,
+            conversation_id,
+            parent_id,
             content: "What are the headlines?".into(),
             attachments: Vec::new(),
             provider_id: None,
-            provider: ProviderKind::OpenAiCompatible,
-            model_id: "mock-model".into(),
+            provider,
+            model_id: model_id.into(),
             params: ModelParams::default(),
             use_knowledge: false,
         })
@@ -179,9 +305,19 @@ async fn start(
     secrets: Arc<MemorySecretStore>,
     base: &str,
 ) -> (EngineHandle, Events) {
+    start_with(store, secrets, base, ProviderKind::OpenAiCompatible).await
+}
+
+async fn start_with(
+    store: Arc<Store>,
+    secrets: Arc<MemorySecretStore>,
+    base: &str,
+    kind: ProviderKind,
+) -> (EngineHandle, Events) {
     let config = EngineConfig {
         auto_detect_local: false,
         web_search_endpoint_override: Some(base.to_owned()),
+        force_native_web_search_support: kind == ProviderKind::Anthropic,
         ..EngineConfig::default()
     };
     let (engine, rx) =
@@ -193,7 +329,7 @@ async fn start(
     events
         .until(|ev| matches!(ev, CoreEvent::WebSearchKeysUpdated { .. }).then_some(()))
         .await;
-    let mut provider = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    let mut provider = ProviderConfig::for_kind(kind);
     provider.base_url = format!("{base}/v1");
     provider.enabled = true;
     engine
@@ -376,5 +512,224 @@ async fn enabled_search_without_a_backend_warns_and_offers_only_fetch() {
     let tools = first_request["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0]["function"]["name"], "shale_web__web_fetch");
+    engine.shutdown_and_wait().await;
+}
+
+/// Starts an engine on the mock's Anthropic endpoint with web search enabled.
+async fn start_claude(base: &str, prefer_native: bool) -> (EngineHandle, Events) {
+    let kind = ProviderKind::Anthropic;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (engine, mut events) = start_with(store, secrets, base, kind).await;
+    engine
+        .send(AppCommand::SaveApiKey {
+            provider_id: None,
+            provider: kind,
+            account: ProviderConfig::for_kind(kind).keychain_account,
+            api_key: SecretKey::new("sk-ant-mock"),
+        })
+        .unwrap();
+    events
+        .until(|ev| match ev {
+            CoreEvent::ProvidersUpdated {
+                configured_keys, ..
+            } => configured_keys.contains(&kind).then_some(()),
+            _ => None,
+        })
+        .await;
+    engine
+        .send(preferences(WebSearchConfig {
+            enabled: true,
+            prefer_native,
+            ..WebSearchConfig::default()
+        }))
+        .unwrap();
+    (engine, events)
+}
+
+fn message_requests(log: &RequestLog) -> Vec<Value> {
+    log.lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.0.starts_with("/v1/messages"))
+        .map(|r| r.2.clone())
+        .collect()
+}
+
+fn block_types(message: &Value) -> Vec<&str> {
+    message["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["type"].as_str().unwrap())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_search_results_and_cap_survive_tool_rounds() {
+    let (base, log) = spawn_mock().await;
+    let (engine, mut events) = start_claude(&base, true).await;
+    let chat = ConversationId::new();
+    let model = "claude-opus-5-6";
+    ask_model(&engine, chat, None, ProviderKind::Anthropic, model);
+    let (message_id, tool_call_id) = events
+        .until(|ev| match ev {
+            CoreEvent::ToolApprovalRequested {
+                message_id,
+                tool_call,
+                ..
+            } => Some((*message_id, tool_call.id)),
+            _ => None,
+        })
+        .await;
+    engine
+        .send(AppCommand::ApproveToolCall {
+            conversation_id: chat,
+            message_id,
+            tool_call_id,
+        })
+        .unwrap();
+    assert_eq!(events.until(finished).await, MessageStatus::Complete);
+
+    let requests = message_requests(&log);
+    assert_eq!(requests.len(), 2);
+    let messages = requests[1]["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3, "{messages:?}");
+    assert_eq!(
+        block_types(&messages[1]),
+        [
+            "thinking",
+            "server_tool_use",
+            "web_search_tool_result",
+            "thinking",
+            "text",
+            "server_tool_use",
+            "tool_use",
+        ],
+        "the first round must go back complete and in order"
+    );
+    let blocks = &messages[1]["content"];
+    assert_eq!(blocks[1]["input"], json!({ "query": "news" }));
+    assert_eq!(blocks[2], search_result("srvtoolu_1"));
+    assert_eq!(blocks[4]["citations"], json!([citation()]));
+    assert_eq!(blocks[5]["id"], "srvtoolu_2", "the deferred search is kept");
+    assert_eq!(
+        block_types(&messages[2]),
+        ["tool_result"],
+        "anything else would end the turn and restart the search limit"
+    );
+    // Anthropic counts `max_uses` over the replayed turn, so the tool list,
+    // including the limit, has to be the same in every round.
+    assert_eq!(requests[1]["tools"], requests[0]["tools"]);
+    let native = requests[1]["tools"].as_array().unwrap().last().unwrap();
+    assert_eq!(native["max_uses"], 5);
+
+    // The next message sends only the answer, without thinking that depended
+    // on the search results.
+    ask_model(
+        &engine,
+        chat,
+        Some(message_id),
+        ProviderKind::Anthropic,
+        model,
+    );
+    assert_eq!(events.until(finished).await, MessageStatus::Complete);
+    let requests = message_requests(&log);
+    assert_eq!(requests.len(), 3);
+    let follow_up = requests[2]["messages"].to_string();
+    assert!(follow_up.contains("Final answer."), "{follow_up}");
+    assert!(follow_up.contains("sig-before"), "{follow_up}");
+    for dropped in ["sig-after", "srvtoolu_", "encrypted-"] {
+        assert!(!follow_up.contains(dropped), "{dropped} in {follow_up}");
+    }
+    engine.shutdown_and_wait().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_native_search_names_the_switch_and_is_off_by_default() {
+    let (base, log) = spawn_mock().await;
+    let (engine, mut events) = start_claude(&base, true).await;
+    ask_model(
+        &engine,
+        ConversationId::new(),
+        None,
+        ProviderKind::Anthropic,
+        SEARCH_DISABLED_MODEL,
+    );
+    let error = events
+        .until(|ev| match ev {
+            CoreEvent::StreamError { error, .. } => Some(error.clone()),
+            _ => None,
+        })
+        .await;
+    assert!(error.contains("Provider search"), "{error}");
+    engine.shutdown_and_wait().await;
+
+    // With the default setting, the same model is never offered the billed tool.
+    log.lock().unwrap().clear();
+    let default = WebSearchConfig::default().prefer_native;
+    let (engine, mut events) = start_claude(&base, default).await;
+    ask_model(
+        &engine,
+        ConversationId::new(),
+        None,
+        ProviderKind::Anthropic,
+        SEARCH_DISABLED_MODEL,
+    );
+    events
+        .until(|ev| matches!(ev, CoreEvent::StreamError { .. }).then_some(()))
+        .await;
+    let tools = message_requests(&log)[0]["tools"].to_string();
+    assert!(!tools.contains("web_search_20250305"), "{tools}");
+    engine.shutdown_and_wait().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn models_without_tool_support_get_a_warning_instead_of_web_tools() {
+    let (base, log) = spawn_mock().await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (engine, mut events) = start(store, secrets, &base).await;
+    engine
+        .send(AppCommand::RefreshModels {
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+        })
+        .unwrap();
+    events
+        .until(|ev| match ev {
+            CoreEvent::ModelsUpdated { models, .. } => models
+                .iter()
+                .any(|m| m.id == "no-tools-model" && !m.supports_tools)
+                .then_some(()),
+            _ => None,
+        })
+        .await;
+    engine
+        .send(preferences(WebSearchConfig {
+            enabled: true,
+            ..WebSearchConfig::default()
+        }))
+        .unwrap();
+    ask_model(
+        &engine,
+        ConversationId::new(),
+        None,
+        ProviderKind::OpenAiCompatible,
+        "no-tools-model",
+    );
+    events.until(finished).await;
+    let warned = events.seen.iter().any(|ev| {
+        matches!(ev, CoreEvent::Notification { level: NotificationLevel::Warning, message, .. }
+            if message.contains("does not support tools"))
+    });
+    assert!(warned);
+    let offers_tools = log
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r.0.starts_with("/v1/chat/completions"))
+        .map(|r| r.2.get("tools").is_some());
+    assert_eq!(offers_tools, Some(false));
     engine.shutdown_and_wait().await;
 }

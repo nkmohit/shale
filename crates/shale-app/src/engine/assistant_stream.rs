@@ -24,7 +24,7 @@ use super::mcp::{
 use super::streaming::ActiveStreamGuard;
 use super::titles::maybe_spawn_background_auto_title;
 use super::turns::{combine_usage, finalize_cancelled, persist_and_emit_stream_error};
-use super::web_tools::WebTurn;
+use super::web_tools::{NATIVE_SEARCH_REFUSED_HINT, WebTurn, is_native_search_refusal};
 use super::{EngineState, FILTERED_TOOL_CALL_REASON, TRUNCATED_TOOL_CALL_REASON};
 
 pub(super) struct AssistantStreamParams {
@@ -231,17 +231,18 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             return;
         };
 
+        let effective_provider_id = Some(resolved_cfg.id);
         let web = WebTurn::prepare(
             &state,
             client.as_ref(),
             &model_id,
-            conversation_id,
-            message_id,
+            state.cached_supports_tools(effective_provider_id, provider_kind, &model_id),
+            &assistant_msg,
+            &history,
             knowledge_citations,
         )
         .await;
 
-        let effective_provider_id = Some(resolved_cfg.id);
         let mut replay_state: HashMap<String, Value> = HashMap::new();
         let mut last_persist = Instant::now();
         let max_rounds = state.config.max_tool_rounds.max(1);
@@ -327,10 +328,14 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         )
                         .await;
                     } else {
+                        let mut message = err.to_string();
+                        if chat_req.native_web_search && is_native_search_refusal(&err) {
+                            message.push_str(NATIVE_SEARCH_REFUSED_HINT);
+                        }
                         persist_and_emit_stream_error(
                             &state,
                             &mut assistant_msg,
-                            err.to_string(),
+                            message,
                             &suppress_events,
                             &persist_lock,
                         )
@@ -439,6 +444,14 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         if let Some(web) = &web {
                             web.add_native_citation(&state, &page, &suppress_events);
                         }
+                    }
+                    Ok(CoalescedEvent::ReplayState {
+                        provider_call_id,
+                        state,
+                    }) => {
+                        // In memory only: search results are large, and later
+                        // messages do not send them back.
+                        replay_state.insert(provider_call_id, state);
                     }
                     Ok(CoalescedEvent::Usage(u)) => {
                         round_usage = Some(u);

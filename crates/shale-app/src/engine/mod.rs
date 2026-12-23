@@ -144,6 +144,9 @@ pub struct EngineConfig {
     /// Optional base URL replacing the selected web search backend's endpoint
     /// (used in tests against local loopback mock servers).
     pub web_search_endpoint_override: Option<String>,
+    /// Treats every endpoint as able to run provider-native web search (used in
+    /// tests against local loopback mock servers).
+    pub force_native_web_search_support: bool,
 }
 
 impl Default for EngineConfig {
@@ -160,6 +163,7 @@ impl Default for EngineConfig {
             quick_ask_mode: false,
             tool_output_budget: None,
             web_search_endpoint_override: None,
+            force_native_web_search_support: false,
         }
     }
 }

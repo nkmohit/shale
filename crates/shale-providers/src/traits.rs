@@ -99,6 +99,14 @@ pub enum StreamPart {
     },
     /// A web page cited by the provider's own server-side search.
     WebCitation(WebSearchResult),
+    /// Replay metadata for the rest of this turn only. Follows the `ToolCall`
+    /// parts; store it in [`ChatRequest::replay_state`] under
+    /// `provider_call_id`, replacing any earlier entry, and do not persist it.
+    /// Carries the full content of a response that used native web search.
+    ReplayState {
+        provider_call_id: String,
+        state: Value,
+    },
     /// Final (cumulative) token usage.
     Usage(TokenUsage),
     /// End of the response.
@@ -119,8 +127,9 @@ pub struct ChatRequest {
     /// Wire-name map for `tools` (kept in sync by [`ChatRequest::with_tools`]).
     pub tool_names: ToolNameMap,
     /// Opaque replay metadata keyed by `provider_call_id`, as previously
-    /// returned in [`StreamPart::ToolCall::provider_state`]. Used to replay
-    /// Anthropic thinking blocks and Gemini thought signatures within a tool loop.
+    /// returned in [`StreamPart::ToolCall::provider_state`] or
+    /// [`StreamPart::ReplayState`]. Used to replay Anthropic thinking and web
+    /// search blocks and Gemini thought signatures within a tool loop.
     pub replay_state: HashMap<String, Value>,
     /// Optional discovered per-model output token ceiling from model discovery
     /// (`ModelInfo.max_output_tokens`). Providers that must send an explicit

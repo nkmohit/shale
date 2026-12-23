@@ -11,6 +11,7 @@ use shale_store::{KnowledgeEmbedder, format_cited_context};
 use tokio::runtime::Handle as RuntimeHandle;
 use tokio_util::sync::CancellationToken;
 
+use super::web_tools::last_web_source_number;
 use super::*;
 
 pub(super) fn knowledge_folder_to_summary(
@@ -485,7 +486,13 @@ pub(super) async fn inject_knowledge_context(
     })
     .await
     {
-        Ok(Ok(search_res)) if !search_res.passages.is_empty() => {
+        Ok(Ok(mut search_res)) if !search_res.passages.is_empty() => {
+            // Web sources of earlier messages are sent again with their
+            // numbers, so this message's passages continue after them.
+            let numbers_in_use = last_web_source_number(history);
+            for passage in &mut search_res.passages {
+                passage.citation_index += numbers_in_use;
+            }
             let cited_block =
                 format_cited_context(&search_res.passages, DEFAULT_KNOWLEDGE_CONTEXT_CHARS);
             if !cited_block.is_empty() {
