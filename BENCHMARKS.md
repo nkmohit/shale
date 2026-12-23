@@ -2,7 +2,7 @@
 
 All numbers below are real measurements captured directly by `shale-bench`.
 
-**Measurement Scope:** Section 1 reports **headless library and storage microbenchmarks** plus release binary size captured on the host disclosed below. They do **not** measure full-GUI application RAM (GPUI runtime, fonts, text layout, GPU textures/buffers), end-to-end token-to-pixel latency, GPU scroll/streaming frame pacing (FPS or dropped frames), or Electron competitor baselines. Hardware-dependent GUI and cross-application metrics are listed separately in Section 4 as **not yet measured** until captured on real desktop GPU hardware.
+**Measurement Scope:** Section 1 covers all 13 `shale-bench ci` gates in two tables. The first reports **headless library and storage microbenchmarks** plus release binary size captured on the host disclosed below. The second reports headless GPUI and Xvfb/Lavapipe **proxies** captured on a CI runner. Neither table measures full-GUI application RAM (GPUI runtime, fonts, text layout, GPU textures/buffers), end-to-end token-to-pixel latency, GPU scroll/streaming frame pacing (FPS or dropped frames), or Electron competitor baselines. Hardware-dependent GUI and cross-application metrics are listed separately in Section 4 as **not yet measured** until captured on real desktop GPU hardware.
 
 ## Host & Build Environment Disclosure
 
@@ -31,6 +31,23 @@ All numbers below are real measurements captured directly by `shale-bench`.
 | **4-Way Arena Flush CPU, Tokens Dropped (Headless)** | 4 concurrent `shale-providers` streams × 80 tok/s (800 tokens, 8 ms coalescer + Markdown string append/block split; no GPUI layout/paint) | `p95 < 2.0 ms/flush & 0 dropped tokens` | 0.008 ms | 0.014 ms | 0.037 ms | 0.044 ms | **PASS** | 800/800 tokens verified (0 dropped tokens; does not measure token-to-pixel or dropped frames), 323.3 agg tok/s, avg TTFT 41.5 ms, 322 coalesced flushes (60% reduction), 334 Markdown blocks parsed |
 | **Release Download Size (`gzip -9`)** | `target/release/shale` (`-C link-arg=-fuse-ld=mold -C force-unwind-tables=no`, stripped, CI run `50271852814` @ `74a632e`) | `< 30.0 MB` gzip-9 (`< 60.0 MB` raw) | 20.93 MB | — | — | 20.93 MB | **PASS** | 20,932,936 B compressed (20.93 MB / 19.96 MiB, headroom +9.07 MB / 30.2%); 48,991,688 B raw (48.99 MB / 46.72 MiB, headroom +11.01 MB / 18.3%) |
 | **Knowledge Base Hybrid Search** | 1000 local docs (1193 chunks), 30 hybrid BM25+vector queries (`top_k=8`) | `p50 < 200.0 ms` | 4.197 ms | 5.505 ms | 5.926 ms | 6.037 ms | **PASS** | indexed 1000 docs (1193 chunks) in 1166.4 ms (857.3 docs/s); 30/30 queries returned 240 cited passages; DB 12.3 MiB |
+
+### GPUI and App Runtime Proxies (Gates 8a–9c)
+
+These six gates come from a different host than the table above, so do not compare the two tables. The figures are copied from the console log of the scheduled `Performance & Size Gates` run [`50623310235`](https://github.com/nkmohit/shale/actions/runs/50623310235) on `main` at `400db5a` (2026-12-20, GitHub-hosted `ubuntu-26.04` runner, `rustc 1.100.1`, release profile, Xvfb + Lavapipe). That log records neither the CPU model nor the minimum and maximum samples.
+
+All six are **headless or software-rendered proxies**. Gates 8a–8c time CPU layout and paint without a GPU, and gates 9a–9c launch the release binary under Xvfb/Lavapipe. None of them is a hardware-GPU result; those are still not yet measured (Section 4).
+
+| Gate | Workload | Budget | p50 | p95 | p99 | Max | Status | Notes |
+| --- | --- | --- | ---: | ---: | ---: | ---: | :---: | --- |
+| **10k Scroll Frame Pacing (Headless GPUI)** | 10000 virtualized messages, 30 scroll steps @ 1440×900 | `p50 < 12.0 ms & p95 < 25.0 ms` | 2.280 ms | 6.044 ms | 6.165 ms | not recorded | **PASS** | headless GPUI CPU layout+paint proxy (no GPU present; hardware target: 120 Hz / p50 < 8.3 ms, p95 < 12.0 ms) |
+| **Token Arrival to Pixels (Headless GPUI)** | 30 `StreamDelta` -> `render_frame` commits @ 1440×900 | `p50 < 8.3 ms & p95 < 16.6 ms` | 1.912 ms | 1.969 ms | 1.999 ms | not recorded | **PASS** | headless GPUI CPU delta-apply+paint proxy (no GPU present; hardware target: < 1 frame / 8.3 ms at 120 Hz) |
+| **Keystroke to Glyph (Headless GPUI)** | 30 composer keystrokes -> `render_frame` @ 1440×900 | `p50 < 10.0 ms & p95 < 16.6 ms` | 1.728 ms | 1.770 ms | 1.802 ms | not recorded | **PASS** | headless GPUI CPU input+layout+paint proxy (no GPU present; hardware target: p95 < 10.0 ms) |
+| **Cold Start to First Frame** | 5 isolated launches of `target/release/shale` | `p50 < 2000 ms` | 132.258 ms | 922.968 ms | 1078.060 ms | not recorded | **PASS** | 5/5 verified via SHALE_BENCH_READY_FILE (Xvfb/Lavapipe software Vulkan CI ceiling; hardware desktop target: p50 < 150 ms) |
+| **Idle Memory RSS (Empty Window)** | 5 runs, full process tree after 5000 ms settle | `p50 < 250 MiB` | 177.426 MiB | 178.437 MiB | 178.622 MiB | not recorded | **PASS** | 5/5 runs sampled; PSS p50 172.7 MiB; settled 5000 ms (Xvfb/Lavapipe software Vulkan CI ceiling includes Mesa/LLVM software-GPU pages; hardware desktop target: p50 < 50 MiB) |
+| **Idle CPU (Background)** | 5 runs, 2000 ms idle window after 5000 ms settle | `p50 < 2.0% & p95 < 5.0%` | 0.500 % | 0.500 % | 0.500 % | not recorded | **PASS** | 5/5 runs sampled over 2000 ms idle window after 5000 ms settle (hardware target: < 1.0% / ~0%) |
+
+> **Known instability:** gates 9a–9c do not pass on every run. At the same commit, the scheduled runs [`50830923637`](https://github.com/nkmohit/shale/actions/runs/50830923637) and [`51075644716`](https://github.com/nkmohit/shale/actions/runs/51075644716) failed them because 2 of 5 and 1 of 5 launches did not signal a first frame within 15 s. Those runs kept no app output. The first failure with output, [run `51348221743`](https://github.com/nkmohit/shale/actions/runs/51348221743), shows that launch 4 of 5 did not hang: it aborted after 224 ms with `failed to connect to X server ":99"`. The likely cause is the test display, not a slow start. By default Xvfb resets when its last client disconnects and drops clients that are still connecting, and the app's global hotkey probe opens and closes a connection while the window backend connects. CI now starts Xvfb with `-noreset`. This explanation comes from the Xvfb and app sources and has not been reproduced in isolation. CI keeps the output of every launch in the `benchmark-report` artifact, so a new failure can be diagnosed.
 
 ### Methodology & Scope Notes
 
@@ -138,8 +155,9 @@ Headless CI VMs run software rasterizers (e.g., Lavapipe Vulkan over Xvfb) and d
 ### Reproducing Benchmarks Locally
 
 ```bash
-# 1. Run all deterministic headless CI performance gates
-cargo run --release -p shale-bench -- ci --out-md BENCHMARKS.md --out-csv bench_results.csv --fail-on-budget
+# 1. Run all 13 CI performance gates (gates 9a-9c launch the release app and need a display)
+cargo build --release -p shale-app
+cargo run --release -p shale-bench -- ci --app-gates --out-md BENCHMARKS.md --out-csv bench_results.csv --fail-on-budget
 
 # 2. Generate identical 1k / 10k / 100k SQLite, JSON, and ChatGPT archives
 cargo run --release -p shale-bench -- seed --preset all --out-dir ./bench-corpus

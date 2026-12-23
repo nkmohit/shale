@@ -20,11 +20,11 @@
 //! never include secret values.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use shale_core::{CoreError, CoreResult, SecretKey, SecretStore};
+use shale_core::{CoreError, CoreResult, SecretKey, SecretStore, SecretTransaction};
 
 use crate::error::{StoreError, StoreResult};
 
@@ -32,7 +32,8 @@ use crate::error::{StoreError, StoreResult};
 pub const KEYCHAIN_SERVICE: &str = "shale";
 
 /// Default upper bound for the background OS keychain availability probe before
-/// falling back to volatile in-memory storage.
+/// callers stop waiting and use volatile in-memory storage. A probe that answers
+/// later still upgrades the [`DeferredSecretStore`] to the keychain.
 pub const DEFAULT_KEYCHAIN_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn unavailable(msg: impl Into<String>) -> CoreError {
@@ -618,21 +619,193 @@ enum ProbeState {
         started_at: Instant,
     },
     Resolved {
-        backend: Arc<dyn SecretStore>,
+        /// The OS keychain, or `None` while credentials live in
+        /// [`ProbeInner::session_changes`] only.
+        keychain: Option<Arc<dyn SecretStore>>,
         status: SecretBackendStatus,
     },
+}
+
+/// What happened when an OS keychain probe answered after its timeout, once
+/// callers had already been moved to volatile session-only storage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LateProbeReport {
+    /// Backend in effect from now on: `Keychain` if the probe succeeded, or
+    /// `VolatileMemory` carrying the real probe error if it failed.
+    pub status: SecretBackendStatus,
+    /// Number of credentials entered during the wait and now saved in the keychain.
+    pub saved_keys: usize,
+    /// Account names (never values), sorted, whose session changes the keychain
+    /// rejected. Those changes stay in effect for this session only.
+    pub unsaved_accounts: Vec<String>,
+}
+
+type LateProbeObserver = Box<dyn FnOnce(LateProbeReport) + Send>;
+
+#[derive(Default)]
+struct LateProbe {
+    report: Option<LateProbeReport>,
+    observers: Vec<LateProbeObserver>,
 }
 
 struct ProbeInner {
     state: Mutex<ProbeState>,
     ready: Condvar,
-    fallback: Arc<MemorySecretStore>,
     timeout: Duration,
+    /// Changes made while the keychain was unavailable: `Some` is a stored
+    /// credential and `None` a deletion. Deletions are recorded so that a key the
+    /// user removed does not come back when a late probe exposes the keychain.
+    /// After an upgrade this holds only changes that the keychain rejected.
+    session_changes: Mutex<HashMap<String, Option<SecretKey>>>,
+    /// Held shared by `set`, `delete` and [`SessionTransaction`], and exclusively
+    /// while `session_changes` are moved to the keychain, so no write can slip
+    /// between the replay and the switch to the keychain. Never held while waiting
+    /// for the probe.
+    ///
+    /// Its holder can wait on an OS prompt, so never wait for this gate while
+    /// holding a database connection.
+    mutation_gate: RwLock<()>,
+    late: Mutex<LateProbe>,
+}
+
+/// Locks `mutex`, ignoring poisoning: every critical section in this module
+/// leaves its data consistent.
+fn lock_ignoring_poison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl ProbeInner {
+    fn new(state: ProbeState, timeout: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(state),
+            ready: Condvar::new(),
+            timeout,
+            session_changes: Mutex::new(HashMap::new()),
+            mutation_gate: RwLock::new(()),
+            late: Mutex::new(LateProbe::default()),
+        })
+    }
+
+    fn resolve(&self, keychain: Option<Arc<dyn SecretStore>>, status: SecretBackendStatus) {
+        *lock_ignoring_poison(&self.state) = ProbeState::Resolved { keychain, status };
+        self.ready.notify_all();
+    }
+
+    fn keychain(&self) -> Option<Arc<dyn SecretStore>> {
+        match &*lock_ignoring_poison(&self.state) {
+            ProbeState::Resolved { keychain, .. } => keychain.clone(),
+            ProbeState::Pending { .. } => None,
+        }
+    }
+
+    /// Applies the probe result, either as the first resolution or as a late one.
+    fn finish_probe(&self, outcome: StoreResult<Arc<dyn SecretStore>>) {
+        let (keychain, status) = match outcome {
+            Ok(store) => (Some(store), SecretBackendStatus::Keychain),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "OS keychain unavailable; using volatile in-memory secret store"
+                );
+                let reason = err.to_string();
+                (None, SecretBackendStatus::VolatileMemory { reason })
+            }
+        };
+
+        {
+            let mut guard = lock_ignoring_poison(&self.state);
+            if matches!(*guard, ProbeState::Pending { .. }) {
+                *guard = ProbeState::Resolved { keychain, status };
+                self.ready.notify_all();
+                return;
+            }
+        }
+
+        // The timeout already moved callers to session-only storage.
+        let report = match keychain {
+            Some(keychain) => self.upgrade_to_keychain(keychain),
+            None => {
+                self.resolve(None, status.clone());
+                LateProbeReport {
+                    status,
+                    saved_keys: 0,
+                    unsaved_accounts: Vec::new(),
+                }
+            }
+        };
+        let observers = {
+            let mut late = lock_ignoring_poison(&self.late);
+            late.report = Some(report.clone());
+            std::mem::take(&mut late.observers)
+        };
+        for observer in observers {
+            observer(report.clone());
+        }
+    }
+
+    /// Replays session changes into `keychain`, then makes it the active backend.
+    ///
+    /// Keychain calls may block on an OS prompt, so the state lock (which the UI
+    /// thread takes in `try_status`) is not held during the replay.
+    fn upgrade_to_keychain(&self, keychain: Arc<dyn SecretStore>) -> LateProbeReport {
+        let _exclusive = self
+            .mutation_gate
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let changes = lock_ignoring_poison(&self.session_changes).clone();
+        let mut applied = Vec::new();
+        let mut saved_keys = 0;
+        let mut unsaved_accounts = Vec::new();
+        for (account, change) in changes {
+            let result = match &change {
+                Some(secret) => keychain.set(&account, secret),
+                None => keychain.delete(&account),
+            };
+            match result {
+                Ok(()) => {
+                    saved_keys += usize::from(change.is_some());
+                    applied.push(account);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        account = %account,
+                        error = %err,
+                        "failed to move a session credential change to the OS keychain"
+                    );
+                    unsaved_accounts.push(account);
+                }
+            }
+        }
+        unsaved_accounts.sort();
+
+        // Switch backends before dropping the replayed changes: `get` looks at the
+        // changes first, so every key stays readable throughout.
+        self.resolve(Some(keychain), SecretBackendStatus::Keychain);
+        let mut session_changes = lock_ignoring_poison(&self.session_changes);
+        for account in &applied {
+            session_changes.remove(account);
+        }
+        tracing::info!(
+            saved_keys,
+            unsaved = unsaved_accounts.len(),
+            "OS keychain became available after the probe timeout"
+        );
+        LateProbeReport {
+            status: SecretBackendStatus::Keychain,
+            saved_keys,
+            unsaved_accounts,
+        }
+    }
 }
 
 /// Non-blocking [`SecretStore`] handle that probes the OS keychain on a
-/// background thread with a bounded timeout, falling back transparently to
-/// [`MemorySecretStore`] without ever stalling UI startup.
+/// background thread without ever stalling UI startup.
+///
+/// Callers wait for the probe up to a bounded timeout, then use volatile
+/// session-only storage. If the probe succeeds later (for example because the
+/// user took a while to answer an unlock prompt), changes made in the meantime
+/// are moved to the keychain and it becomes the backend for the rest of the
+/// session. Register with [`Self::on_late_probe`] to learn about that switch.
 pub struct DeferredSecretStore {
     inner: Arc<ProbeInner>,
 }
@@ -659,56 +832,25 @@ impl DeferredSecretStore {
     where
         F: FnOnce() -> StoreResult<Arc<dyn SecretStore>> + Send + 'static,
     {
-        let fallback = Arc::new(MemorySecretStore::new());
-        let inner = Arc::new(ProbeInner {
-            state: Mutex::new(ProbeState::Pending {
+        let inner = ProbeInner::new(
+            ProbeState::Pending {
                 started_at: Instant::now(),
-            }),
-            ready: Condvar::new(),
-            fallback,
+            },
             timeout,
-        });
+        );
 
         let bg = Arc::clone(&inner);
         let spawned = thread::Builder::new()
             .name("shale-keychain-probe".to_owned())
-            .spawn(move || {
-                let outcome = probe_fn();
-                let mut guard = bg.state.lock().unwrap_or_else(|e| e.into_inner());
-                // Only settle if a caller has not already timed out and locked in
-                // the volatile fallback, preventing silent split-brain writes.
-                if matches!(*guard, ProbeState::Pending { .. }) {
-                    *guard = match outcome {
-                        Ok(store) => ProbeState::Resolved {
-                            backend: store,
-                            status: SecretBackendStatus::Keychain,
-                        },
-                        Err(err) => {
-                            tracing::warn!(
-                                error = %err,
-                                "OS keychain unavailable; falling back to volatile in-memory secret store"
-                            );
-                            ProbeState::Resolved {
-                                backend: Arc::clone(&bg.fallback) as Arc<dyn SecretStore>,
-                                status: SecretBackendStatus::VolatileMemory {
-                                    reason: err.to_string(),
-                                },
-                            }
-                        }
-                    };
-                    bg.ready.notify_all();
-                }
-            });
+            .spawn(move || bg.finish_probe(probe_fn()));
 
         if let Err(err) = spawned {
-            let mut guard = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = ProbeState::Resolved {
-                backend: Arc::clone(&inner.fallback) as Arc<dyn SecretStore>,
-                status: SecretBackendStatus::VolatileMemory {
+            inner.resolve(
+                None,
+                SecretBackendStatus::VolatileMemory {
                     reason: format!("failed to spawn keychain probe thread: {err}"),
                 },
-            };
-            inner.ready.notify_all();
+            );
         }
 
         Arc::new(Self { inner })
@@ -717,26 +859,43 @@ impl DeferredSecretStore {
     /// Constructs an already-settled volatile [`DeferredSecretStore`].
     #[must_use]
     pub fn volatile(reason: impl Into<String>) -> Arc<Self> {
-        let fallback = Arc::new(MemorySecretStore::new());
-        let inner = Arc::new(ProbeInner {
-            state: Mutex::new(ProbeState::Resolved {
-                backend: Arc::clone(&fallback) as Arc<dyn SecretStore>,
+        let inner = ProbeInner::new(
+            ProbeState::Resolved {
+                keychain: None,
                 status: SecretBackendStatus::VolatileMemory {
                     reason: reason.into(),
                 },
-            }),
-            ready: Condvar::new(),
-            fallback,
-            timeout: Duration::ZERO,
-        });
+            },
+            Duration::ZERO,
+        );
         Arc::new(Self { inner })
+    }
+
+    /// Calls `observer` once if the probe answers after its timeout, or right
+    /// away if that already happened. It is never called for a probe that
+    /// answered in time.
+    ///
+    /// The observer runs on the probe thread (or on the caller's thread when it
+    /// runs right away) and must not block.
+    pub fn on_late_probe(&self, observer: impl FnOnce(LateProbeReport) + Send + 'static) {
+        let mut late = lock_ignoring_poison(&self.inner.late);
+        match late.report.clone() {
+            Some(report) => {
+                drop(late);
+                observer(report);
+            }
+            None => late.observers.push(Box::new(observer)),
+        }
     }
 
     /// Non-blocking status check: returns `Some(status)` once the probe has
     /// completed or exceeded its timeout, or `None` while still probing.
+    ///
+    /// A `VolatileMemory` status caused by the timeout changes to `Keychain` if
+    /// the probe succeeds later.
     #[must_use]
     pub fn try_status(&self) -> Option<SecretBackendStatus> {
-        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_ignoring_poison(&self.inner.state);
         match &*guard {
             ProbeState::Resolved { status, .. } => Some(status.clone()),
             ProbeState::Pending { started_at } if started_at.elapsed() >= self.inner.timeout => {
@@ -759,8 +918,26 @@ impl DeferredSecretStore {
     /// Call only from a background/blocking thread, never from the UI thread.
     #[must_use]
     pub fn wait_status(&self) -> SecretBackendStatus {
-        let (_, status) = self.wait_resolved_pair();
-        status
+        let mut guard = lock_ignoring_poison(&self.inner.state);
+        loop {
+            match &*guard {
+                ProbeState::Resolved { status, .. } => return status.clone(),
+                ProbeState::Pending { started_at } => {
+                    let probe_deadline = *started_at + self.inner.timeout;
+                    let now = Instant::now();
+                    if now >= probe_deadline {
+                        return self.settle_timeout_locked(&mut guard);
+                    }
+                    let remaining = probe_deadline.saturating_duration_since(now);
+                    let (next_guard, _) = self
+                        .inner
+                        .ready
+                        .wait_timeout(guard, remaining)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    guard = next_guard;
+                }
+            }
+        }
     }
 
     /// Waits up to `max_wait` for the probe to settle without prematurely
@@ -795,44 +972,15 @@ impl DeferredSecretStore {
         }
     }
 
-    fn wait_resolved_pair(&self) -> (Arc<dyn SecretStore>, SecretBackendStatus) {
-        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            match &*guard {
-                ProbeState::Resolved { backend, status } => {
-                    return (Arc::clone(backend), status.clone());
-                }
-                ProbeState::Pending { started_at } => {
-                    let probe_deadline = *started_at + self.inner.timeout;
-                    let now = Instant::now();
-                    if now >= probe_deadline {
-                        let status = self.settle_timeout_locked(&mut guard);
-                        return (
-                            Arc::clone(&self.inner.fallback) as Arc<dyn SecretStore>,
-                            status,
-                        );
-                    }
-                    let remaining = probe_deadline.saturating_duration_since(now);
-                    let (next_guard, _) = self
-                        .inner
-                        .ready
-                        .wait_timeout(guard, remaining)
-                        .unwrap_or_else(|e| e.into_inner());
-                    guard = next_guard;
-                }
-            }
-        }
-    }
-
     fn settle_timeout_locked(&self, guard: &mut ProbeState) -> SecretBackendStatus {
         let reason = format!(
-            "OS keychain probe timed out after {} ms",
+            "OS keychain probe timed out after {} ms; Shale will switch to the keychain if it responds later",
             self.inner.timeout.as_millis()
         );
-        tracing::warn!(reason = %reason, "falling back to volatile in-memory secret store");
+        tracing::warn!(reason = %reason, "using volatile in-memory secret store");
         let status = SecretBackendStatus::VolatileMemory { reason };
         *guard = ProbeState::Resolved {
-            backend: Arc::clone(&self.inner.fallback) as Arc<dyn SecretStore>,
+            keychain: None,
             status: status.clone(),
         };
         self.inner.ready.notify_all();
@@ -841,10 +989,41 @@ impl DeferredSecretStore {
 
     /// Resolves into a [`ResolvedSecretStore`] once the background probe completes
     /// or reaches its timeout.
+    ///
+    /// The status is a snapshot. The store keeps following this handle, so it
+    /// also moves to the keychain if the probe succeeds after the timeout.
     #[must_use]
     pub fn wait_resolved(&self) -> ResolvedSecretStore {
-        let (store, status) = self.wait_resolved_pair();
+        let status = self.wait_status();
+        let store = Arc::new(Self {
+            inner: Arc::clone(&self.inner),
+        });
         ResolvedSecretStore::new(store, status)
+    }
+
+    /// Waits for the probe, then applies one change (`None` deletes) to the
+    /// active backend.
+    fn apply_change(&self, account: &str, change: Option<&SecretKey>) -> CoreResult<()> {
+        let _ = self.wait_status();
+        // Taken only after the wait, and the backend is read under it: a late probe
+        // needs the gate exclusively to switch backends.
+        let _shared = self
+            .inner
+            .mutation_gate
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(keychain) = self.inner.keychain() else {
+            lock_ignoring_poison(&self.inner.session_changes)
+                .insert(account.to_owned(), change.cloned());
+            return Ok(());
+        };
+        match change {
+            Some(secret) => keychain.set(account, secret)?,
+            None => keychain.delete(account)?,
+        }
+        // The keychain is now authoritative for an account it rejected earlier.
+        lock_ignoring_poison(&self.inner.session_changes).remove(account);
+        Ok(())
     }
 }
 
@@ -864,18 +1043,115 @@ impl std::fmt::Debug for DeferredSecretStore {
 
 impl SecretStore for DeferredSecretStore {
     fn get(&self, account: &str) -> CoreResult<Option<SecretKey>> {
-        let (backend, _) = self.wait_resolved_pair();
-        backend.get(account)
+        let _ = self.wait_status();
+        // Changes first, backend second: see `ProbeInner::upgrade_to_keychain`.
+        let change = lock_ignoring_poison(&self.inner.session_changes)
+            .get(account)
+            .cloned();
+        if let Some(change) = change {
+            return Ok(change);
+        }
+        match self.inner.keychain() {
+            Some(keychain) => keychain.get(account),
+            None => Ok(None),
+        }
     }
 
     fn set(&self, account: &str, secret: &SecretKey) -> CoreResult<()> {
-        let (backend, _) = self.wait_resolved_pair();
-        backend.set(account, secret)
+        self.apply_change(account, Some(secret))
     }
 
     fn delete(&self, account: &str) -> CoreResult<()> {
-        let (backend, _) = self.wait_resolved_pair();
-        backend.delete(account)
+        self.apply_change(account, None)
+    }
+
+    fn persist_session_change(&self, account: &str) -> CoreResult<()> {
+        let _ = self.wait_status();
+        if !lock_ignoring_poison(&self.inner.session_changes).contains_key(account) {
+            return Ok(());
+        }
+        // Exclusive, unlike a normal write: a newer value saved at the same time
+        // must not be overwritten by the older one that is moved here.
+        let _exclusive = self
+            .inner
+            .mutation_gate
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(keychain) = self.inner.keychain() else {
+            // Recorded already, and replayed if a late probe succeeds.
+            return Ok(());
+        };
+        let change = lock_ignoring_poison(&self.inner.session_changes)
+            .get(account)
+            .cloned();
+        match &change {
+            Some(Some(secret)) => keychain.set(account, secret)?,
+            Some(None) => keychain.delete(account)?,
+            None => return Ok(()),
+        }
+        lock_ignoring_poison(&self.inner.session_changes).remove(account);
+        Ok(())
+    }
+
+    fn begin_transaction(&self) -> Option<Box<dyn SecretTransaction + '_>> {
+        let _ = self.wait_status();
+        let shared = self
+            .inner
+            .mutation_gate
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.inner.keychain().is_some() {
+            // Prior values are visible, and the backend never changes again.
+            return None;
+        }
+        Some(Box::new(SessionTransaction {
+            inner: &self.inner,
+            _shared: shared,
+            previous: Vec::new(),
+        }))
+    }
+}
+
+/// Undoable changes to [`ProbeInner::session_changes`].
+///
+/// Rolling back restores what was recorded for each account, including that
+/// nothing was, so a later upgrade leaves the keychain entry alone. Holding the
+/// mutation gate keeps a late probe from replaying changes that may be undone.
+struct SessionTransaction<'a> {
+    inner: &'a ProbeInner,
+    _shared: RwLockReadGuard<'a, ()>,
+    /// Entries replaced by this transaction, oldest first. The outer `Option` is
+    /// `None` if the account had no recorded change.
+    previous: Vec<(String, Option<Option<SecretKey>>)>,
+}
+
+impl SessionTransaction<'_> {
+    fn record(&mut self, account: &str, change: Option<SecretKey>) {
+        let previous =
+            lock_ignoring_poison(&self.inner.session_changes).insert(account.to_owned(), change);
+        self.previous.push((account.to_owned(), previous));
+    }
+}
+
+impl SecretTransaction for SessionTransaction<'_> {
+    fn set(&mut self, account: &str, secret: &SecretKey) -> CoreResult<()> {
+        self.record(account, Some(secret.clone()));
+        Ok(())
+    }
+
+    fn delete(&mut self, account: &str) -> CoreResult<()> {
+        self.record(account, None);
+        Ok(())
+    }
+
+    fn rollback(self: Box<Self>) {
+        let mut changes = lock_ignoring_poison(&self.inner.session_changes);
+        for (account, previous) in self.previous.iter().rev() {
+            match previous {
+                Some(change) => changes.insert(account.clone(), change.clone()),
+                None => changes.remove(account),
+            };
+        }
     }
 }
 
