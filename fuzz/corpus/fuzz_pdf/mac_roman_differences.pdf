@@ -1,0 +1,16 @@
+%PDF-1.7
+1 0 obj
+<< /Type /Page /Contents 2 0 R /Resources << /Font << /F1 3 0 R >> >> >>
+endobj
+2 0 obj
+<<  /Length 26 >>
+stream
+BT /F1 9 Tf (Café ) Tj ET
+endstream
+endobj
+3 0 obj
+<< /Type /Font /Subtype /TrueType /FirstChar 65 /Widths [500 600] /Encoding << /BaseEncoding /MacRomanEncoding /Differences [1 /uni0416] >> >>
+endobj
+trailer
+<< /Root 9 0 R >>
+%%EOF

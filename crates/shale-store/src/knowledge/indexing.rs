@@ -23,9 +23,15 @@ use super::ingestion::{
     walk_indexable_files,
 };
 use super::security::redact_secrets;
-use super::{
-    IndexStats, KnowledgeEmbedder, MAX_INDEXABLE_FILE_BYTES, elapsed_ms, extract_pdf_text,
-};
+use super::{IndexStats, KnowledgeEmbedder, MAX_INDEXABLE_FILE_BYTES, elapsed_ms};
+use crate::pdf::{PdfTextError, read_pdf_text};
+
+/// Marks the stored content hash of a PDF with the extractor that read it.
+///
+/// Unchanged files are otherwise never read again, so an index built before fonts
+/// were decoded would keep its garbled text. Change this whenever PDF extraction
+/// changes enough that existing indexes should be rebuilt.
+const PDF_HASH_PREFIX: &str = "pdf2-";
 
 impl Store {
     /// Incrementally indexes all eligible files under a registered knowledge folder
@@ -156,6 +162,7 @@ impl Store {
         let mut pending_writes: Vec<PendingDoc> = Vec::new();
         let mut pending_stat_updates: Vec<(String, String, i64, i64)> = Vec::new();
         let mut files_skipped: usize = 0;
+        let mut pdfs_unreadable: usize = 0;
         let mut embedder_failed = false;
 
         for file in discovered {
@@ -173,6 +180,7 @@ impl Store {
             // unless the embedder already failed during this run (circuit breaker).
             if let Some(prev) = existing_docs.get(&rel_path)
                 && (prev.has_matching_semantic || embedder_failed)
+                && (!file.is_pdf || prev.content_hash.starts_with(PDF_HASH_PREFIX))
                 && let Some((byte_size, modified_unix)) = stat_file_safely_within_root(
                     &canonical_root,
                     &file.path,
@@ -197,7 +205,10 @@ impl Store {
 
             // Compute content hash before UTF-8/PDF parsing so unchanged files
             // inside the same-second window or with touched mtime skip parsing.
-            let content_hash = content_hash_hex(&bytes);
+            let mut content_hash = content_hash_hex(&bytes);
+            if file.is_pdf {
+                content_hash.insert_str(0, PDF_HASH_PREFIX);
+            }
             if let Some(prev) = existing_docs.get(&rel_path)
                 && (prev.has_matching_semantic || embedder_failed)
                 && prev.content_hash == content_hash
@@ -218,7 +229,29 @@ impl Store {
             }
 
             let content_opt = if file.is_pdf {
-                extract_pdf_text(&bytes)
+                match read_pdf_text(&bytes) {
+                    Ok(pdf) => {
+                        if pdf.is_incomplete {
+                            pdfs_unreadable += 1;
+                            tracing::warn!(
+                                file = %rel_path,
+                                undecodable_chars = pdf.undecodable_chars,
+                                "PDF text indexed only in part: some fonts have no usable encoding"
+                            );
+                        }
+                        Some(pdf.text)
+                    }
+                    Err(err) => {
+                        if matches!(
+                            err,
+                            PdfTextError::Encrypted | PdfTextError::UndecodableFonts
+                        ) {
+                            pdfs_unreadable += 1;
+                            tracing::warn!(file = %rel_path, error = %err, "PDF not indexed");
+                        }
+                        None
+                    }
+                }
             } else {
                 extract_utf8_text(&bytes)
             };
@@ -489,6 +522,7 @@ impl Store {
             files_indexed,
             files_skipped,
             files_removed,
+            pdfs_unreadable,
             chunks_written,
             elapsed_ms: elapsed_ms(started),
         })

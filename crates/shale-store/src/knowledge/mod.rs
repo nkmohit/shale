@@ -37,7 +37,7 @@ mod security;
 #[cfg(test)]
 mod tests;
 
-pub use crate::pdf::extract_pdf_text;
+pub use crate::pdf::{PdfText, PdfTextError, extract_pdf_text, read_pdf_text};
 pub use chunking::chunk_document;
 pub use citations::format_cited_context;
 pub use embeddings::{
@@ -182,6 +182,9 @@ pub struct IndexStats {
     pub files_skipped: usize,
     /// Previously indexed files deleted from disk and pruned from the index.
     pub files_removed: usize,
+    /// PDFs read in this run whose text is absent from the index, or partly so,
+    /// because they are encrypted or use fonts that cannot be decoded.
+    pub pdfs_unreadable: usize,
     /// Total chunks inserted into SQLite in this run.
     pub chunks_written: usize,
     /// Wall-clock duration of the indexing run in milliseconds.

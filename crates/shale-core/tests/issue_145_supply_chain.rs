@@ -258,6 +258,8 @@ fn release_artifacts_include_third_party_notices() {
     assert!(wxs.contains("$(var.ThirdPartyLicensesPath)"));
     assert!(template.contains("{{{text}}}"));
     assert!(template.contains("{{{name}}}"));
+    // Data files are not crates, so cargo-about does not list their licenses.
+    assert!(template.contains("Copyright 2002-2019 Adobe"));
 }
 
 #[test]

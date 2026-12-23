@@ -84,7 +84,7 @@ During `index_knowledge_folder`, Shale walks the canonical folder root in determ
 | --- | --- | --- |
 | Source code | `rs`, `ts`, `tsx`, `js`, `jsx`, `py`, `go`, `java`, `c`, `cpp`, `h`, `hpp`, `sql`, `sh`, `css`, `html` | UTF-8 validated; any file containing NUL (`0x00`) bytes is rejected as binary |
 | Documentation & config | `md`, `markdown`, `txt`, `rst`, `toml`, `json`, `yaml`, `yml` | Whitespace-only files are skipped |
-| PDF documents | `pdf` | Pure-Rust best-effort text-stream extractor (`extract_pdf_text`) parsing uncompressed `BT..ET` / `stream..endstream` text objects; compressed/binary `FlateDecode` streams are skipped safely without panicking |
+| PDF documents | `pdf` | Pure-Rust best-effort text extractor (`read_pdf_text`) for uncompressed and `FlateDecode` streams with strict size limits. Text is decoded with each font's `/ToUnicode` map, `/Encoding`, or embedded Type 1 / CFF encoding. Text in fonts that give none of these is left out, never indexed as raw glyph codes. Encrypted PDFs and PDFs that are mostly such text are skipped. Both cases are counted in `IndexStats.pdfs_unreadable` and shown as a warning |
 
 - **2 MiB per-file cap (`MAX_INDEXABLE_FILE_BYTES = 2 * 1024 * 1024`)**: Empty files (`0 B`) and files larger than `2 MiB` are counted in `IndexStats.files_skipped` and never loaded into the index.
 

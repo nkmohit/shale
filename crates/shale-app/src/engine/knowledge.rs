@@ -191,6 +191,7 @@ pub(super) async fn handle_add_knowledge_folder(state: &Arc<EngineState>, path: 
                     folder.name, stats.files_indexed, stats.chunks_written, stats.elapsed_ms
                 ),
             );
+            notify_unreadable_pdfs(state, stats.pdfs_unreadable);
         }
         Ok(Err(err)) => {
             state.notify(
@@ -201,6 +202,25 @@ pub(super) async fn handle_add_knowledge_folder(state: &Arc<EngineState>, path: 
         }
         Err(err) => tracing::error!(error = %err, "add_knowledge_folder panicked"),
     }
+}
+
+/// Warns when PDFs are missing from the index, wholly or partly, after a run.
+fn notify_unreadable_pdfs(state: &EngineState, pdfs_unreadable: usize) {
+    if pdfs_unreadable == 0 {
+        return;
+    }
+    let subject = if pdfs_unreadable == 1 {
+        "1 PDF".to_owned()
+    } else {
+        format!("{pdfs_unreadable} PDFs")
+    };
+    state.notify(
+        NotificationLevel::Warning,
+        "Some PDF Text Not Indexed",
+        format!(
+            "{subject} could not be fully read: encrypted, or using embedded font encodings Shale can't decode."
+        ),
+    );
 }
 
 pub(super) async fn handle_remove_knowledge_folder(state: &Arc<EngineState>, folder_id: String) {
@@ -267,6 +287,7 @@ pub(super) async fn handle_reindex_knowledge_folder(state: &Arc<EngineState>, fo
                 elapsed_ms: stats.elapsed_ms,
             });
             state.emit_knowledge_folders_updated().await;
+            notify_unreadable_pdfs(state, stats.pdfs_unreadable);
         }
         Ok(Err(err)) => {
             state.notify(NotificationLevel::Error, "Reindex Failed", format!("{err}"));

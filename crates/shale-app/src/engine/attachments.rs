@@ -154,9 +154,8 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
                 max_pdf / (1024 * 1024)
             ));
         }
-        let Some(mut extracted) = shale_store::extract_pdf_text(&bytes) else {
-            return Err("PDF contains no extractable text".into());
-        };
+        let pdf = shale_store::read_pdf_text(&bytes).map_err(|err| err.to_string())?;
+        let mut extracted = pdf.text;
         if extracted.len() > shale_providers::MAX_INLINE_TEXT_BYTES {
             let mut end = shale_providers::MAX_INLINE_TEXT_BYTES;
             while end > 0 && !extracted.is_char_boundary(end) {
@@ -164,6 +163,13 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
             }
             extracted.truncate(end);
             extracted.push_str("\n\n[Truncated at 512 KiB limit]");
+        }
+        if pdf.is_incomplete {
+            // Tell the model too, so that it does not treat the gaps as the document.
+            extracted.push_str(&format!(
+                "\n\n[About {} characters are missing: this PDF uses embedded font encodings Shale can't decode]",
+                pdf.undecodable_chars
+            ));
         }
         let size_bytes = extracted.len() as u64;
         let data_base64 = shale_core::encode_base64(extracted.as_bytes());
