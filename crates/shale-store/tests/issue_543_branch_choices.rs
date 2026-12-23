@@ -173,10 +173,9 @@ fn migration_records_the_active_path_of_existing_conversations() {
              );",
         )
         .unwrap();
-        for m in migrations::MIGRATIONS
-            .iter()
-            .take_while(|m| m.name != "branch_choices")
-        {
+        // The number of the last version without the table, whatever number the
+        // migration itself has. Later ones may need functions this connection lacks.
+        for m in migrations::MIGRATIONS.iter().take_while(|m| m.version <= 8) {
             conn.execute_batch(m.sql).unwrap();
             conn.execute(
                 "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, 0)",
@@ -207,9 +206,94 @@ fn migration_records_the_active_path_of_existing_conversations() {
             )
             .unwrap();
         }
+        // A conversation without a fork has nothing to choose.
+        conn.execute_batch(
+            "INSERT INTO conversations (id, title, created_at, updated_at, active_leaf)
+             VALUES ('00000000-0000-4000-8000-000000000001', 'Linear', 0, 0,
+                     '00000000-0000-4000-8000-000000000003');
+             INSERT INTO messages (id, conversation_id, parent_id, role, content,
+                                   status_json, created_at)
+             VALUES ('00000000-0000-4000-8000-000000000002',
+                     '00000000-0000-4000-8000-000000000001', NULL, 'user', 'q',
+                     '{\"status\":\"complete\"}', 0),
+                    ('00000000-0000-4000-8000-000000000003',
+                     '00000000-0000-4000-8000-000000000001',
+                     '00000000-0000-4000-8000-000000000002', 'assistant', 'a',
+                     '{\"status\":\"complete\"}', 1);",
+        )
+        .unwrap();
     }
 
     let store = Store::open(&path, Arc::new(MemorySecretStore::new())).unwrap();
+    let rows: Vec<(String, String)> = Connection::open(&path)
+        .unwrap()
+        .prepare("SELECT parent_id, child_id FROM branch_choices")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(rows, [(fork.a1.id.to_string(), fork.u2a.id.to_string())]);
+    let a1_regenerated = fork.regenerate_a1(&store);
+    let mut reloaded = store.load_tree(conv).unwrap();
+    assert_eq!(
+        reloaded.switch_sibling(a1_regenerated, -1).unwrap(),
+        fork.a2a.id
+    );
+}
+
+#[test]
+fn a_sibling_stored_without_being_activated_does_not_take_over_its_fork() {
+    let store = mem_store();
+    let fork = Fork::new();
+    let conv = fork.conversation.id;
+    store.create_conversation(&fork.conversation).unwrap();
+    for msg in [&fork.u1, &fork.a1, &fork.u2a, &fork.a2a] {
+        store.insert_message(msg).unwrap();
+    }
+    store.set_active_leaf(conv, Some(fork.a2a.id)).unwrap();
+
+    // On the active path: U2b is stored, but the step that activates it never runs.
+    store.insert_message(&fork.u2b).unwrap();
+    let a1_regenerated = fork.regenerate_a1(&store);
+
+    // Off the active path, and in a batch: A2a was the only reply to U2a until now.
+    let late_replies = [
+        assistant(conv, fork.u2a.id, "a2c", 7),
+        assistant(conv, fork.u2a.id, "a2d", 8),
+    ];
+    store.insert_messages(&late_replies).unwrap();
+
+    let mut reloaded = store.load_tree(conv).unwrap();
+    assert_eq!(reloaded.conversation().active_leaf, Some(a1_regenerated));
+    assert_eq!(
+        reloaded.switch_sibling(a1_regenerated, -1).unwrap(),
+        fork.a2a.id
+    );
+}
+
+#[test]
+fn a_branch_is_remembered_when_left_after_active_leaf_was_moved_directly() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shale.db");
+    let store = Store::open(&path, Arc::new(MemorySecretStore::new())).unwrap();
+    let fork = Fork::new();
+    let conv = fork.conversation.id;
+    store.create_conversation(&fork.conversation).unwrap();
+    for msg in fork.messages() {
+        store.insert_message(msg).unwrap();
+    }
+    store.set_active_leaf(conv, Some(fork.a2b.id)).unwrap();
+
+    // For example an older Shale that still has the database open.
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE conversations SET active_leaf = ?2 WHERE id = ?1",
+            params![conv.to_string(), fork.a2a.id.to_string()],
+        )
+        .unwrap();
+
     let a1_regenerated = fork.regenerate_a1(&store);
     let mut reloaded = store.load_tree(conv).unwrap();
     assert_eq!(

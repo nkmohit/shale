@@ -12,6 +12,7 @@ use shale_core::{
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 
+use super::conversations::keep_branch_choices_before_insert_tx;
 use super::{
     bump_updated_at, enum_from_string, enum_to_string, expect_one, from_micros, opt_to_json,
     parse_id, parse_json, parse_opt_id, parse_opt_json, to_micros, validate_parent_in_conversation,
@@ -135,6 +136,8 @@ fn usage_columns(usage: Option<&TokenUsage>) -> UsageColumns {
     }
 }
 
+/// Inserts only the row. When the conversation is already stored, call
+/// [`keep_branch_choices_before_insert_tx`] first.
 pub(crate) fn insert_message_tx(conn: &Connection, m: &Message) -> StoreResult<()> {
     let (in_tok, out_tok, reason_tok, cache_tok, cache_create_tok) =
         usage_columns(m.usage.as_ref());
@@ -183,6 +186,7 @@ impl Store {
                     parent_id,
                 )?;
             }
+            keep_branch_choices_before_insert_tx(tx, [message])?;
             insert_message_tx(tx, message)?;
             bump_updated_at(tx, message.conversation_id, message.created_at)
         })
@@ -191,6 +195,7 @@ impl Store {
     /// Inserts many messages atomically (parents may appear after children).
     pub fn insert_messages(&self, messages: &[Message]) -> StoreResult<()> {
         self.with_tx(|tx| {
+            keep_branch_choices_before_insert_tx(tx, messages)?;
             let mut latest: HashMap<ConversationId, DateTime<Utc>> = HashMap::new();
             for m in messages {
                 insert_message_tx(tx, m)?;

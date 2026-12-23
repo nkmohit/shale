@@ -6,6 +6,7 @@
 pub mod analytics;
 pub mod arena;
 pub mod artifact;
+pub mod branch_choice;
 pub mod context_budget;
 pub mod diff;
 pub mod error;

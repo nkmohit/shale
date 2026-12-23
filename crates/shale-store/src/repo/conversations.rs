@@ -2,6 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use shale_core::branch_choice::{BranchChoices, before_active_leaf_moves, before_message_is_added};
 use shale_core::{
     Conversation, ConversationId, ConversationSummary, ConversationTree, FolderId, Message,
     MessageId, PresetId, ProviderKind, TokenUsage,
@@ -106,39 +107,121 @@ pub(crate) fn insert_branch_choices_tx(
     Ok(())
 }
 
-/// Records the path from `leaf` up to the root as the chosen child at every fork
-/// it passes through. Choices on other branches are left alone, and a parent
-/// with one child needs no row because there is nothing to choose.
+/// The stored messages and branch choices of one conversation, for the rule in
+/// [`shale_core::branch_choice`].
+struct StoredBranchChoices<'a> {
+    conn: &'a Connection,
+    conversation_id: String,
+}
+
+impl StoredBranchChoices<'_> {
+    fn find_id(&self, sql: &str, params: impl rusqlite::Params) -> StoreResult<Option<MessageId>> {
+        let id: Option<Option<String>> = self
+            .conn
+            .prepare_cached(sql)?
+            .query_row(params, |r| r.get(0))
+            .optional()?;
+        parse_opt_id("branch choice message", id.flatten())
+    }
+}
+
+impl BranchChoices for StoredBranchChoices<'_> {
+    type Error = StoreError;
+
+    fn parent_of(&self, id: MessageId) -> StoreResult<Option<MessageId>> {
+        self.find_id(
+            "SELECT parent_id FROM messages WHERE id = ?1",
+            params![id.to_string()],
+        )
+    }
+
+    fn has_other_child(&self, parent: MessageId, child: MessageId) -> StoreResult<bool> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE parent_id = ?1 AND id <> ?2)",
+            )?
+            .query_row(params![parent.to_string(), child.to_string()], |r| r.get(0))?)
+    }
+
+    fn newest_child(&self, parent: MessageId) -> StoreResult<Option<MessageId>> {
+        self.find_id(
+            "SELECT id FROM messages WHERE parent_id = ?1
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+            params![parent.to_string()],
+        )
+    }
+
+    fn recorded_choice(&self, parent: MessageId) -> StoreResult<Option<MessageId>> {
+        self.find_id(
+            "SELECT child_id FROM branch_choices WHERE conversation_id = ?1 AND parent_id = ?2",
+            params![self.conversation_id, parent.to_string()],
+        )
+    }
+
+    fn record_choice(&mut self, parent: MessageId, child: MessageId) -> StoreResult<()> {
+        self.conn
+            .prepare_cached(
+                "INSERT INTO branch_choices (conversation_id, parent_id, child_id)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT (conversation_id, parent_id) DO UPDATE
+                     SET child_id = excluded.child_id
+                     WHERE child_id <> excluded.child_id",
+            )?
+            .execute(params![
+                self.conversation_id,
+                parent.to_string(),
+                child.to_string()
+            ])?;
+        Ok(())
+    }
+}
+
+/// Points conversation `id` at `leaf` and keeps the branch choices.
 ///
-/// Must run before `active_leaf` is updated: the path to the previous leaf was
-/// recorded when that leaf became active, so the walk stops there. Appending a
-/// turn is therefore `O(1)` however long the conversation is.
-fn record_branch_choices_tx(
+/// This is the only place that may update `active_leaf` of a stored conversation.
+pub(crate) fn move_active_leaf_tx(
     conn: &Connection,
     id: ConversationId,
-    leaf: MessageId,
+    leaf: Option<MessageId>,
 ) -> StoreResult<()> {
-    conn.prepare_cached(
-        "WITH RECURSIVE ancestry(child_id, parent_id) AS (
-             SELECT id, parent_id FROM messages WHERE id = ?2
-             UNION
-             SELECT m.id, m.parent_id
-             FROM ancestry a
-             JOIN messages m ON m.id = a.parent_id
-             WHERE a.child_id IS NOT (SELECT active_leaf FROM conversations WHERE id = ?1)
-         )
-         INSERT INTO branch_choices (conversation_id, parent_id, child_id)
-         SELECT ?1, a.parent_id, a.child_id
-         FROM ancestry a
-         WHERE EXISTS (
-             SELECT 1 FROM messages s
-             WHERE s.parent_id = a.parent_id AND s.id <> a.child_id
-         )
-         ON CONFLICT (conversation_id, parent_id) DO UPDATE
-             SET child_id = excluded.child_id
-             WHERE child_id <> excluded.child_id",
-    )?
-    .execute(params![id.to_string(), leaf.to_string()])?;
+    let previous: Option<String> = conn
+        .prepare_cached("SELECT active_leaf FROM conversations WHERE id = ?1")?
+        .query_row(params![id.to_string()], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| StoreError::not_found("conversation", id))?;
+    let previous = parse_opt_id("conversation active_leaf", previous)?;
+    if let Some(leaf_id) = leaf {
+        validate_message_in_conversation(conn, id, leaf_id)?;
+    }
+    let mut choices = StoredBranchChoices {
+        conn,
+        conversation_id: id.to_string(),
+    };
+    before_active_leaf_moves(&mut choices, previous, leaf)?;
+    conn.prepare_cached("UPDATE conversations SET active_leaf = ?2 WHERE id = ?1")?
+        .execute(params![id.to_string(), leaf.map(|m| m.to_string())])?;
+    Ok(())
+}
+
+/// Keeps the branch choices of stored conversations that `messages` are about to be
+/// added to. Must run before the first of them is inserted.
+///
+/// A conversation inserted as a whole does not need this, because
+/// [`insert_branch_choices_tx`] writes its choices.
+pub(crate) fn keep_branch_choices_before_insert_tx<'m>(
+    conn: &Connection,
+    messages: impl IntoIterator<Item = &'m Message>,
+) -> StoreResult<()> {
+    for message in messages {
+        if let Some(parent) = message.parent_id {
+            let mut choices = StoredBranchChoices {
+                conn,
+                conversation_id: message.conversation_id.to_string(),
+            };
+            before_message_is_added(&mut choices, parent)?;
+        }
+    }
     Ok(())
 }
 
@@ -396,20 +479,7 @@ impl Store {
     /// path to it, so returning to this branch later restores the same leaf
     /// even after the tree is reloaded.
     pub fn set_active_leaf(&self, id: ConversationId, leaf: Option<MessageId>) -> StoreResult<()> {
-        self.with_tx(|tx| {
-            if let Some(leaf_id) = leaf {
-                if !conversation_exists_tx(tx, id)? {
-                    return Err(StoreError::not_found("conversation", id));
-                }
-                validate_message_in_conversation(tx, id, leaf_id)?;
-                record_branch_choices_tx(tx, id, leaf_id)?;
-            }
-            let n = tx.execute(
-                "UPDATE conversations SET active_leaf = ?2 WHERE id = ?1",
-                params![id.to_string(), leaf.map(|m| m.to_string())],
-            )?;
-            expect_one(n, "conversation", id)
-        })
+        self.with_tx(|tx| move_active_leaf_tx(tx, id, leaf))
     }
 
     /// Deletes a conversation; messages and their FTS rows cascade away.

@@ -117,3 +117,61 @@ fn restoring_ignores_stale_choices_and_never_overrides_the_active_path() {
     assert_eq!(reloaded, tree);
     assert_eq!(reloaded.switch_to_branch(a1).unwrap(), a2a);
 }
+
+#[test]
+fn a_sibling_added_without_being_activated_does_not_take_over_its_fork() {
+    // On the active path: U2a is the only child of A1 when U2b arrives.
+    let mut tree = ConversationTree::new(Conversation::new("Branches"));
+    let conv = tree.conversation().id;
+    let u1 = tree.insert_message(user(conv, None, "u1", 0)).unwrap();
+    let a1 = tree.insert_message(assistant(conv, u1, "a1", 1)).unwrap();
+    let u2a = tree.insert_message(user(conv, Some(a1), "u2a", 2)).unwrap();
+    let a2a = tree.insert_message(assistant(conv, u2a, "a2a", 3)).unwrap();
+    tree.insert_inactive_messages(vec![user(conv, Some(a1), "u2b", 4)])
+        .unwrap();
+    assert_eq!(tree.conversation().active_leaf, Some(a2a));
+    let a1_regenerated = tree
+        .insert_message(assistant(conv, u1, "a1 regenerated", 5))
+        .unwrap();
+
+    // Off the active path: A2a is the only child of U2a when A2b arrives.
+    tree.insert_inactive_messages(vec![
+        assistant(conv, u2a, "a2b", 6),
+        assistant(conv, u2a, "a2c", 7),
+    ])
+    .unwrap();
+    assert_eq!(tree.conversation().active_leaf, Some(a1_regenerated));
+    assert_eq!(tree.switch_sibling(a1_regenerated, -1).unwrap(), a2a);
+}
+
+#[test]
+fn moving_the_active_leaf_directly_keeps_the_choices_on_both_paths() {
+    let BranchedTree {
+        mut tree,
+        a1,
+        a1_regenerated,
+        a2a,
+        a2b,
+        ..
+    } = branched_tree();
+
+    // Through a replaced header, as when the engine reports an updated conversation.
+    let mut header = tree.conversation().clone();
+    header.active_leaf = Some(a2b);
+    tree.set_conversation(header.clone());
+    header.active_leaf = Some(a1_regenerated);
+    tree.set_conversation(header);
+    assert_eq!(tree.switch_to_branch(a1).unwrap(), a2b);
+
+    // Behind the back of the tree: the branch is still remembered when it is left.
+    tree.conversation_mut().active_leaf = Some(a2a);
+    assert_eq!(
+        tree.switch_to_branch(a1_regenerated).unwrap(),
+        a1_regenerated
+    );
+    assert_eq!(tree.switch_to_branch(a1).unwrap(), a2a);
+
+    // Also when the switch goes to an ancestor of the branch being left.
+    tree.conversation_mut().active_leaf = Some(a2b);
+    assert_eq!(tree.switch_to_branch(a1).unwrap(), a2b);
+}

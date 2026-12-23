@@ -146,7 +146,7 @@ impl TreeCache {
     fn update_conversation(&mut self, conv: &Conversation) {
         self.bump_version(conv.id);
         if let Some(entry) = self.entries.get_mut(&conv.id) {
-            *entry.tree.conversation_mut() = conv.clone();
+            entry.tree.set_conversation(conv.clone());
         }
     }
 

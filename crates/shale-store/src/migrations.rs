@@ -400,7 +400,8 @@ CREATE INDEX idx_prompt_templates_usage ON prompt_templates(use_count DESC, slug
 /// There is deliberately no foreign key on the message ids: loading ignores
 /// stale pairs, and the conversation cascade removes the rows. Existing
 /// databases only know their active path, so that is recorded here before the
-/// next branch switch moves `active_leaf` away from it.
+/// next branch switch moves `active_leaf` away from it. Conversations without a
+/// fork cannot produce a row, so their messages are not read.
 const V9_BRANCH_CHOICES: &str = r#"
 CREATE TABLE branch_choices (
     conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
@@ -413,6 +414,12 @@ WITH RECURSIVE ancestry(conversation_id, child_id, parent_id) AS (
     SELECT c.id, m.id, m.parent_id
     FROM conversations c
     JOIN messages m ON m.id = c.active_leaf AND m.conversation_id = c.id
+    WHERE c.id IN (
+        SELECT f.conversation_id FROM messages f WHERE f.id IN (
+            SELECT parent_id FROM messages WHERE parent_id IS NOT NULL
+            GROUP BY parent_id HAVING COUNT(*) > 1
+        )
+    )
     UNION
     SELECT a.conversation_id, m.id, m.parent_id
     FROM ancestry a

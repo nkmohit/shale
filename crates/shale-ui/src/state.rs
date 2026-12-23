@@ -2968,7 +2968,7 @@ impl ShaleUiState {
                     && tree.conversation().id == conversation.id
                 {
                     leaf_changed = tree.conversation().active_leaf != conversation.active_leaf;
-                    *tree.conversation_mut() = conversation.clone();
+                    tree.set_conversation(conversation.clone());
                 }
                 if leaf_changed {
                     self.rebuild_active_path_cache();
