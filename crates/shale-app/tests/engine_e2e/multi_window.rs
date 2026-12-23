@@ -308,7 +308,7 @@ async fn concurrent_create_conversation_correlates_request_ids_across_windows_in
         let mut ui_a = shale_ui::ShaleUiState::default();
         ui_a.multi_window_scoped = true;
         ui_a.pending_create_request_id = Some(req_a);
-        ui_a.pending_send = Some(shale_ui::PendingSend {
+        ui_a.pending_sends = vec![shale_ui::PendingSend {
             request_id: req_a,
             content: "Prompt A".into(),
             attachments: vec![att_a.clone()],
@@ -317,11 +317,11 @@ async fn concurrent_create_conversation_correlates_request_ids_across_windows_in
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-        });
+        }];
         let mut ui_b = shale_ui::ShaleUiState::default();
         ui_b.multi_window_scoped = true;
         ui_b.pending_create_request_id = Some(req_b);
-        ui_b.pending_send = Some(shale_ui::PendingSend {
+        ui_b.pending_sends = vec![shale_ui::PendingSend {
             request_id: req_b,
             content: "Prompt B".into(),
             attachments: vec![att_b.clone()],
@@ -330,7 +330,7 @@ async fn concurrent_create_conversation_correlates_request_ids_across_windows_in
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-        });
+        }];
 
         let ordered = if deliver_b_first {
             vec![w1_ev_b.clone(), w1_ev_a.clone()]
@@ -404,7 +404,7 @@ async fn failed_create_conversation_emits_correlated_failure_and_unrelated_load_
     let mut ui = shale_ui::ShaleUiState::default();
     ui.multi_window_scoped = true;
     ui.pending_create_request_id = Some(req_fail);
-    ui.pending_send = Some(shale_ui::PendingSend {
+    ui.pending_sends = vec![shale_ui::PendingSend {
         request_id: req_fail,
         content: "Draft surviving failed create".into(),
         attachments: vec![att.clone()],
@@ -413,7 +413,7 @@ async fn failed_create_conversation_emits_correlated_failure_and_unrelated_load_
         model_id: "gpt-4.1".into(),
         params: ModelParams::default(),
         use_knowledge: false,
-    });
+    }];
 
     // Referencing a nonexistent FolderId triggers a real SQLite foreign-key failure.
     handle
@@ -440,13 +440,11 @@ async fn failed_create_conversation_emits_correlated_failure_and_unrelated_load_
 
     let fail_effect = ui.apply_core_event(failure_event);
     assert!(fail_effect.flush_pending_send.is_none());
-    assert_eq!(
-        fail_effect.restore_composer_draft.as_deref(),
-        Some("Draft surviving failed create")
-    );
-    assert!(fail_effect.restored_composer_attachments);
-    assert_eq!(ui.composer_attachments, vec![att.clone()]);
-    assert!(ui.pending_send.is_none());
+    assert_eq!(fail_effect.restore_failed_send, Some(req_fail));
+    assert_eq!(ui.failed_sends.len(), 1);
+    assert_eq!(ui.failed_sends[0].content, "Draft surviving failed create");
+    assert_eq!(ui.failed_sends[0].attachments, vec![att.clone()]);
+    assert!(ui.pending_sends.is_empty());
     assert!(ui.pending_create_request_id.is_none());
 
     // Now perform an unrelated SelectConversation AND an unrelated CreateConversation.
@@ -487,7 +485,8 @@ async fn failed_create_conversation_emits_correlated_failure_and_unrelated_load_
     let other_effect = ui.apply_core_event(other_created);
     assert!(other_effect.flush_pending_send.is_none());
     assert_eq!(ui.active_conversation_id(), Some(existing_id));
-    assert_eq!(ui.composer_attachments, vec![att]);
+    assert!(ui.composer_attachments.is_empty());
+    assert_eq!(ui.failed_sends[0].attachments, vec![att]);
 
     tokio::time::timeout(Duration::from_secs(3), handle.shutdown_and_wait())
         .await

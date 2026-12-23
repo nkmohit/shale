@@ -1016,7 +1016,7 @@ fn run_concurrent_two_window_create_order_case(cx: &mut TestAppContext, deliver_
             view_a.read(cx).state().active_conversation_id(),
             Some(conv_a_id)
         );
-        assert!(view_a.read(cx).state().pending_send.is_none());
+        assert!(view_a.read(cx).state().pending_sends.is_empty());
     })
     .unwrap();
     cx.update_window(handle_b.into(), |_, _, cx| {
@@ -1024,7 +1024,7 @@ fn run_concurrent_two_window_create_order_case(cx: &mut TestAppContext, deliver_
             view_b.read(cx).state().active_conversation_id(),
             Some(conv_b_id)
         );
-        assert!(view_b.read(cx).state().pending_send.is_none());
+        assert!(view_b.read(cx).state().pending_sends.is_empty());
     })
     .unwrap();
 }
@@ -1078,7 +1078,7 @@ fn failed_create_restores_composer_draft_and_subsequent_unrelated_load_or_create
 
         assert!(composer.read(cx).value().is_empty());
         assert!(view.read(cx).state().composer_attachments.is_empty());
-        assert!(view.read(cx).state().pending_send.is_some());
+        assert!(!view.read(cx).state().pending_sends.is_empty());
 
         let create_req_id = commands
             .lock()
@@ -1112,7 +1112,7 @@ fn failed_create_restores_composer_draft_and_subsequent_unrelated_load_or_create
             view.read(cx).state().composer_attachments,
             vec![att_text.clone(), att_image.clone()]
         );
-        assert!(view.read(cx).state().pending_send.is_none());
+        assert!(view.read(cx).state().pending_sends.is_empty());
         assert!(view.read(cx).state().pending_create_request_id.is_none());
         assert!(
             view.read(cx)
@@ -1175,6 +1175,370 @@ fn failed_create_restores_composer_draft_and_subsequent_unrelated_load_or_create
         assert_eq!(
             view.read(cx).state().composer_attachments,
             vec![att_text, att_image]
+        );
+    })
+    .unwrap();
+}
+
+/// Mounts a blank window scoped the way the desktop app scopes its windows.
+fn mount_blank_scoped_window(
+    cx: &mut TestAppContext,
+) -> (
+    WindowHandle<Root>,
+    Entity<ShaleRootView>,
+    Arc<Mutex<Vec<AppCommand>>>,
+) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.multi_window_scoped = true;
+    mount_window(cx, state)
+}
+
+fn apply_event(
+    view: &Entity<ShaleRootView>,
+    event: CoreEvent,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) {
+    view.update(cx, |v, cx| v.apply_core_event(event, window, cx));
+    window.render_frame(cx);
+}
+
+fn type_in_composer(
+    view: &Entity<ShaleRootView>,
+    text: &str,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) {
+    let composer = view.read(cx).composer_input().clone();
+    composer.update(cx, |s, cx| s.set_value(text.to_owned(), window, cx));
+    window.render_frame(cx);
+}
+
+fn composer_text(view: &Entity<ShaleRootView>, cx: &gpui_kit::App) -> String {
+    view.read(cx).composer_input().read(cx).value().to_string()
+}
+
+/// Sends `text` from the composer and returns the request ID of the create it triggered.
+fn submit_first_message(
+    view: &Entity<ShaleRootView>,
+    commands: &Arc<Mutex<Vec<AppCommand>>>,
+    text: &str,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) -> u64 {
+    type_in_composer(view, text, window, cx);
+    window.click("composer-send-btn", cx);
+    window.render_frame(cx);
+    last_create_request_id(commands)
+}
+
+fn last_create_request_id(commands: &Arc<Mutex<Vec<AppCommand>>>) -> u64 {
+    commands
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            AppCommand::CreateConversation { request_id, .. } => *request_id,
+            _ => None,
+        })
+        .expect("CreateConversation must carry a request_id")
+}
+
+/// Destination, text, and attachments of every `SendMessage` emitted so far.
+fn sent_messages(
+    commands: &Arc<Mutex<Vec<AppCommand>>>,
+) -> Vec<(
+    shale_core::ConversationId,
+    String,
+    Vec<shale_core::Attachment>,
+)> {
+    commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|c| match c {
+            AppCommand::SendMessage {
+                conversation_id,
+                content,
+                attachments,
+                ..
+            } => Some((*conversation_id, content.clone(), attachments.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn create_failed(request_id: u64) -> CoreEvent {
+    CoreEvent::ConversationCreateFailed {
+        request_id: Some(request_id),
+        error: "Could not create conversation: disk full".into(),
+    }
+}
+
+/// Builds the success event for `request_id` along with the new conversation's ID.
+fn create_succeeded(request_id: u64) -> (shale_core::ConversationId, CoreEvent) {
+    let conversation = Conversation::new("Created Chat");
+    let conversation_id = conversation.id;
+    let event = CoreEvent::ConversationCreated {
+        request_id: Some(request_id),
+        tree: Box::new(ConversationTree::new(conversation)),
+    };
+    (conversation_id, event)
+}
+
+/// Opens an existing chat by clicking it in the sidebar, then delivers its load.
+fn open_existing_chat(
+    view: &Entity<ShaleRootView>,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) -> shale_core::ConversationId {
+    let conversation = Conversation::new("Chat X");
+    let conversation_id = conversation.id;
+    apply_event(
+        view,
+        CoreEvent::ConversationsLoaded {
+            conversations: vec![shale_core::ConversationSummary {
+                id: conversation_id,
+                title: conversation.title.clone(),
+                folder_id: None,
+                pinned: false,
+                preset_id: None,
+                created_at: conversation.created_at,
+                updated_at: conversation.updated_at,
+                message_count: 0,
+                preview: None,
+            }],
+            folders: Vec::new(),
+        },
+        window,
+        cx,
+    );
+    window.click("sidebar-thread-0", cx);
+    apply_event(
+        view,
+        CoreEvent::ConversationLoaded {
+            tree: Box::new(ConversationTree::new(conversation)),
+        },
+        window,
+        cx,
+    );
+    assert_eq!(
+        view.read(cx).state().active_conversation_id(),
+        Some(conversation_id)
+    );
+    conversation_id
+}
+
+#[gpui_kit::test]
+fn failed_create_after_opening_another_chat_keeps_the_draft_out_of_that_chat(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view, commands) = mount_blank_scoped_window(cx);
+    let attachment = make_test_attachment(
+        shale_core::AttachmentKind::File,
+        "old.log",
+        "text/plain",
+        "old context",
+    );
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        view.update(cx, |v, _| {
+            v.state_mut().composer_attachments = vec![attachment.clone()];
+        });
+        let old_request = submit_first_message(&view, &commands, "OLD PROMPT", window, cx);
+
+        let chat_x = open_existing_chat(&view, window, cx);
+        type_in_composer(&view, "REPLY FOR X", window, cx);
+        apply_event(&view, create_failed(old_request), window, cx);
+
+        // The reply is untouched, and the failed message is offered separately.
+        assert_eq!(composer_text(&view, cx), "REPLY FOR X");
+        assert!(view.read(cx).state().composer_attachments.is_empty());
+        assert_eq!(
+            window.find("failed-send-0").label(),
+            Some("Message not sent: OLD PROMPT")
+        );
+
+        // Restoring never overwrites a draft in progress.
+        window.click("failed-send-restore-0", cx);
+        window.render_frame(cx);
+        assert_eq!(composer_text(&view, cx), "REPLY FOR X");
+        assert!(window.try_find("failed-send-0").is_some());
+
+        window.click("composer-send-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            sent_messages(&commands),
+            vec![(chat_x, "REPLY FOR X".to_owned(), Vec::new())]
+        );
+
+        // With the composer free, Restore brings text and attachment back in a blank chat, so
+        // sending again creates a new conversation instead of posting into chat X.
+        window.click("failed-send-restore-0", cx);
+        window.render_frame(cx);
+        assert_eq!(composer_text(&view, cx), "OLD PROMPT");
+        assert_eq!(
+            view.read(cx).state().composer_attachments,
+            vec![attachment.clone()]
+        );
+        assert!(view.read(cx).state().active_tree.is_none());
+        assert!(window.try_find("failed-send-0").is_none());
+
+        window.click("composer-send-btn", cx);
+        window.render_frame(cx);
+        let retry_request = last_create_request_id(&commands);
+        assert_ne!(retry_request, old_request);
+        let (retry_chat, created) = create_succeeded(retry_request);
+        apply_event(&view, created, window, cx);
+        assert_eq!(
+            sent_messages(&commands).last(),
+            Some(&(retry_chat, "OLD PROMPT".to_owned(), vec![attachment]))
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn failed_create_does_not_merge_into_text_typed_on_the_blank_chat(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_blank_scoped_window(cx);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let request = submit_first_message(&view, &commands, "FIRST", window, cx);
+        type_in_composer(&view, "NEXT THOUGHT", window, cx);
+        apply_event(&view, create_failed(request), window, cx);
+
+        assert_eq!(composer_text(&view, cx), "NEXT THOUGHT");
+        assert!(window.try_find("failed-send-0").is_some());
+
+        window.click("failed-send-discard-0", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("failed-send-0").is_none());
+        assert_eq!(composer_text(&view, cx), "NEXT THOUGHT");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn second_submit_before_first_create_resolves_keeps_both_messages(cx: &mut TestAppContext) {
+    for first_create_fails in [true, false] {
+        let (handle, view, commands) = mount_blank_scoped_window(cx);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let first_request = submit_first_message(&view, &commands, "FIRST", window, cx);
+            let second_request = submit_first_message(&view, &commands, "SECOND", window, cx);
+            assert_ne!(first_request, second_request);
+
+            let mut expected = Vec::new();
+            if first_create_fails {
+                apply_event(&view, create_failed(first_request), window, cx);
+                // The window is about to switch to SECOND's chat, so FIRST stays out of the composer.
+                assert_eq!(composer_text(&view, cx), "");
+                assert_eq!(
+                    window.find("failed-send-0").label(),
+                    Some("Message not sent: FIRST")
+                );
+                assert!(
+                    view.read(cx)
+                        .state()
+                        .notifications
+                        .iter()
+                        .any(|n| n.title == "Create Failed")
+                );
+            } else {
+                let (first_chat, created) = create_succeeded(first_request);
+                apply_event(&view, created, window, cx);
+                assert!(
+                    view.read(cx).state().active_tree.is_none(),
+                    "a superseded create must not switch the window"
+                );
+                expected.push((first_chat, "FIRST".to_owned(), Vec::new()));
+            }
+
+            let (second_chat, created) = create_succeeded(second_request);
+            apply_event(&view, created, window, cx);
+            expected.push((second_chat, "SECOND".to_owned(), Vec::new()));
+            assert_eq!(sent_messages(&commands), expected);
+            assert_eq!(
+                view.read(cx).state().active_conversation_id(),
+                Some(second_chat)
+            );
+            assert_eq!(
+                view.read(cx).state().failed_sends.len(),
+                usize::from(first_create_fails)
+            );
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn new_chat_before_first_create_resolves_keeps_the_queued_message(cx: &mut TestAppContext) {
+    for first_create_fails in [true, false] {
+        let (handle, view, commands) = mount_blank_scoped_window(cx);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let first_request = submit_first_message(&view, &commands, "FIRST", window, cx);
+            window.click("sidebar-new-chat", cx);
+            window.render_frame(cx);
+            let new_chat_request = last_create_request_id(&commands);
+            assert_ne!(first_request, new_chat_request);
+
+            if first_create_fails {
+                apply_event(&view, create_failed(first_request), window, cx);
+                assert!(window.try_find("failed-send-0").is_some());
+                assert!(sent_messages(&commands).is_empty());
+            } else {
+                let (first_chat, created) = create_succeeded(first_request);
+                apply_event(&view, created, window, cx);
+                assert_eq!(
+                    sent_messages(&commands),
+                    vec![(first_chat, "FIRST".to_owned(), Vec::new())]
+                );
+            }
+
+            let (new_chat, created) = create_succeeded(new_chat_request);
+            apply_event(&view, created, window, cx);
+            assert_eq!(
+                view.read(cx).state().active_conversation_id(),
+                Some(new_chat)
+            );
+            assert_eq!(composer_text(&view, cx), "");
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn create_finishing_after_opening_another_chat_sends_without_switching_windows(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view, commands) = mount_blank_scoped_window(cx);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let request = submit_first_message(&view, &commands, "FIRST", window, cx);
+        let chat_x = open_existing_chat(&view, window, cx);
+        type_in_composer(&view, "REPLY FOR X", window, cx);
+
+        let (first_chat, created) = create_succeeded(request);
+        apply_event(&view, created, window, cx);
+        assert_eq!(
+            view.read(cx).state().active_conversation_id(),
+            Some(chat_x),
+            "the reply being typed for chat X must stay with chat X"
+        );
+        window.click("composer-send-btn", cx);
+        assert_eq!(
+            sent_messages(&commands),
+            vec![
+                (first_chat, "FIRST".to_owned(), Vec::new()),
+                (chat_x, "REPLY FOR X".to_owned(), Vec::new()),
+            ]
         );
     })
     .unwrap();

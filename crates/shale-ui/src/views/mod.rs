@@ -27,7 +27,7 @@ use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{
-    AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
     ListAlignment, ListOffset, ListState, ParentElement as _, Pixels, Render, ScrollHandle,
     Styled as _, Subscription, Task, Window, div, point, prelude::*, px,
 };
@@ -56,7 +56,7 @@ use crate::actions::{
 use crate::state::{
     AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, MentionEntry,
     ModelPickerOption, ModelPickerTarget, PendingSend, PendingSendDispatch, ProviderPreset,
-    SendMode, SettingsTab, ShaleUiState, SlashMenuItem, next_create_conversation_request_id,
+    SendMode, SettingsTab, ShaleUiState, SlashMenuItem,
 };
 use crate::theme::{
     ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_typography,
@@ -631,6 +631,11 @@ impl ShaleRootView {
                     cx.notify();
                 }
                 InputEvent::PressEnter { secondary, .. } => {
+                    // Cmd/Ctrl+Enter also dispatches `SendPrompt`, which has already promoted and
+                    // closed Quick Ask by now. Promoting again would create a second chat.
+                    if !this.state.quick_ask_open && !this.state.standalone_quick_ask {
+                        return;
+                    }
                     if *secondary {
                         this.promote_quick_ask(window, cx);
                     } else {
@@ -1188,20 +1193,10 @@ impl ShaleRootView {
                 use_knowledge: pending.use_knowledge,
             });
         }
-        if effect.restored_composer_attachments
-            && let Ok(mut cache) = self.composer_attachment_preview_cache.try_borrow_mut()
+        if let Some(request_id) = effect.restore_failed_send
+            && self.composer_is_empty(cx)
         {
-            cache.clear();
-        }
-        if let Some(draft) = effect.restore_composer_draft {
-            let existing = self.composer_input.read(cx).value().to_string();
-            let restored = if existing.trim().is_empty() {
-                draft
-            } else {
-                format!("{draft}\n\n{existing}")
-            };
-            self.composer_input
-                .update(cx, |s, cx| s.set_value(restored, window, cx));
+            self.move_failed_send_to_composer(request_id, window, cx);
         }
         if effect.open_quick_ask {
             cx.activate(true);
@@ -3908,10 +3903,9 @@ impl ShaleRootView {
 
         if response.trim().is_empty() {
             // Queue pending send so the engine creates a persisted conversation and immediately streams a reply
-            let request_id = next_create_conversation_request_id();
+            let request_id = self.state.begin_create_conversation();
             let title: String = prompt.chars().take(48).collect();
-            self.state.pending_create_request_id = Some(request_id);
-            self.state.pending_send = Some(PendingSend {
+            self.state.pending_sends.push(PendingSend {
                 request_id,
                 content: prompt,
                 attachments: Vec::new(),
@@ -5119,16 +5113,9 @@ impl ShaleRootView {
     pub(crate) fn create_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_quick_ask_state(cx);
         self.active_prompt_vars = None;
-        self.state.mode = AppMode::Chat;
-        self.state.active_tree = None;
-        self.state.invalidate_active_path_cache();
-        self.state.editing_message_id = None;
-        self.state.highlighted_message_id = None;
-        let request_id = next_create_conversation_request_id();
-        self.state.pending_send = None;
-        self.state.pending_conversation_id = None;
-        self.state.pending_create_request_id = Some(request_id);
-        self.scroller.update(cx, |s, cx| s.reset(0, cx));
+        self.show_blank_chat(cx);
+        // First messages already queued in `pending_sends` keep waiting for their own creates.
+        let request_id = self.state.begin_create_conversation();
         self.emit_command(AppCommand::CreateConversation {
             title: None,
             folder_id: None,
@@ -5137,6 +5124,73 @@ impl ShaleRootView {
         });
         self.composer_input
             .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Switches the window to an empty chat with no conversation behind it yet.
+    fn show_blank_chat(&mut self, cx: &mut Context<Self>) {
+        self.state.mode = AppMode::Chat;
+        self.state.active_tree = None;
+        self.state.invalidate_active_path_cache();
+        self.state.editing_message_id = None;
+        self.state.highlighted_message_id = None;
+        self.scroller.update(cx, |s, cx| s.reset(0, cx));
+    }
+
+    /// Whether the composer holds nothing the user could lose: no text, attachments, or
+    /// half-filled prompt template.
+    fn composer_is_empty(&self, cx: &App) -> bool {
+        self.active_prompt_vars.is_none()
+            && self.state.composer_attachments.is_empty()
+            && self.composer_input.read(cx).value().trim().is_empty()
+    }
+
+    /// Moves a failed first message into the composer, which the caller has checked is empty.
+    fn move_failed_send_to_composer(
+        &mut self,
+        request_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(failed) = self.state.take_failed_send(request_id) else {
+            return;
+        };
+        self.state.composer_attachments = failed.attachments;
+        self.composer_input
+            .update(cx, |s, cx| s.set_value(failed.content, window, cx));
+    }
+
+    /// Reopens a failed first message as an unsent draft in a blank chat, so sending it again
+    /// creates a new conversation instead of posting into the one on screen.
+    pub(crate) fn restore_failed_send(
+        &mut self,
+        request_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.composer_is_empty(cx) {
+            self.state.push_notification(
+                NotificationLevel::Info,
+                "Composer Not Empty",
+                "Send or clear the current draft before restoring this message.",
+            );
+            self.ensure_toast_timer(cx);
+            cx.notify();
+            return;
+        }
+        self.show_blank_chat(cx);
+        self.state.artifact_pane.reset_for_conversation_change();
+        self.state.pending_conversation_id = None;
+        self.state.pending_create_request_id = None;
+        self.move_failed_send_to_composer(request_id, window, cx);
+        self.composer_input
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Drops a failed first message the user no longer wants.
+    pub(crate) fn discard_failed_send(&mut self, request_id: u64, cx: &mut Context<Self>) {
+        let _ = self.state.take_failed_send(request_id);
         cx.notify();
     }
 
@@ -5231,14 +5285,13 @@ impl ShaleRootView {
                 use_knowledge,
             });
         } else {
-            let request_id = next_create_conversation_request_id();
+            let request_id = self.state.begin_create_conversation();
             let title = if self.state.auto_title_mode != shale_core::AutoTitleMode::Off {
                 Some(shale_core::generate_auto_title(&content))
             } else {
                 None
             };
-            self.state.pending_create_request_id = Some(request_id);
-            self.state.pending_send = Some(PendingSend {
+            self.state.pending_sends.push(PendingSend {
                 request_id,
                 content,
                 attachments,

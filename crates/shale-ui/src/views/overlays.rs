@@ -607,9 +607,7 @@ impl ShaleRootView {
         self.state.highlighted_message_id = Some(msg_id);
         self.state.pending_scroll_message_id = Some(msg_id);
         self.state.pending_conversation_id = Some(conv_id);
-        if self.state.pending_send.is_none() {
-            self.state.pending_create_request_id = None;
-        }
+        self.state.pending_create_request_id = None;
         self.emit_command(AppCommand::SelectConversation {
             conversation_id: conv_id,
         });
@@ -1964,9 +1962,7 @@ impl ShaleRootView {
                 self.active_prompt_vars = None;
                 self.state.mode = AppMode::Chat;
                 self.state.pending_conversation_id = Some(conversation_id);
-                if self.state.pending_send.is_none() {
-                    self.state.pending_create_request_id = None;
-                }
+                self.state.pending_create_request_id = None;
                 self.emit_command(AppCommand::SelectConversation { conversation_id });
             }
             PaletteAction::SelectModel(provider, model_id) => {

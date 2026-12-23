@@ -23,7 +23,9 @@ use shale_core::{
     estimate_attachment_tokens,
 };
 
-use crate::state::{MentionEntry, SendMode, ShaleUiState, SlashMenuItem, short_preset_label};
+use crate::state::{
+    MentionEntry, PendingSend, SendMode, ShaleUiState, SlashMenuItem, short_preset_label,
+};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_bytes, format_number,
     format_usd, kbd_chip, platform_shortcut, popover_shadow, provider_dot, tabular_mono_features,
@@ -241,6 +243,25 @@ pub(crate) fn cached_attachment_preview_body(
         return cache.get_or_compute(att);
     }
     build_attachment_preview_body(att)
+}
+
+/// One-line description of a failed first message: its opening text, else its attachment names.
+fn failed_send_summary(failed: &PendingSend) -> String {
+    const MAX_CHARS: usize = 120;
+    let first_line = failed
+        .content
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty());
+    match first_line {
+        Some(line) => line.chars().take(MAX_CHARS).collect(),
+        None => failed
+            .attachments
+            .iter()
+            .map(|attachment| attachment.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
 }
 
 impl ShaleRootView {
@@ -1200,6 +1221,73 @@ impl ShaleRootView {
         let rag_toggle_focus = keyed_focus_handle("focus-composer-rag-toggle", window, cx);
         let send_stop_focus = keyed_focus_handle("focus-composer-send-stop", window, cx);
         let paste_view = cx.entity().downgrade();
+
+        // First messages whose conversation could not be created, with a way to bring them back.
+        for (idx, failed) in self.state.failed_sends.iter().enumerate() {
+            let request_id = failed.request_id;
+            let summary = failed_send_summary(failed);
+            card =
+                card.child(
+                    h_flex()
+                        .id(SharedString::from(format!("failed-send-{idx}")))
+                        .test_support()
+                        .aria_label(format!("Message not sent: {summary}"))
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .gap(px(8.))
+                        .items_center()
+                        .bg(p.surface)
+                        .border_b_1()
+                        .border_color(p.border_subtle)
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.foreground)
+                                .whitespace_nowrap()
+                                .flex_shrink_0()
+                                .child("Not sent"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.))
+                                .text_color(p.muted_foreground)
+                                .truncate()
+                                .child(summary),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(4.))
+                                .items_center()
+                                .flex_shrink_0()
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "failed-send-restore-{idx}"
+                                    )))
+                                    .primary()
+                                    .xsmall()
+                                    .label("Restore")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.restore_failed_send(request_id, window, cx);
+                                    })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "failed-send-discard-{idx}"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Discard")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.discard_failed_send(request_id, cx);
+                                    })),
+                                ),
+                        ),
+                );
+        }
 
         if let Some(ref active_vars) = self.active_prompt_vars {
             let mut fields_row = h_flex()

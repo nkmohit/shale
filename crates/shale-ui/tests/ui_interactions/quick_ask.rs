@@ -87,7 +87,7 @@ fn quick_ask_arena_handoff_and_empty_enter_promote_transition_cleanly(cx: &mut T
         window.click("quick-ask-promote", cx);
         assert!(!view.read(cx).state().quick_ask_open);
         assert_eq!(view.read(cx).state().mode, AppMode::Chat);
-        assert!(view.read(cx).state().pending_send.is_some());
+        assert!(!view.read(cx).state().pending_sends.is_empty());
     })
     .unwrap();
 
@@ -342,8 +342,8 @@ fn quick_ask_prevents_stale_answer_promotion_and_handles_error_and_mid_stream_pr
         assert_eq!(
             view.read(cx)
                 .state()
-                .pending_send
-                .as_ref()
+                .pending_sends
+                .last()
                 .map(|p| p.content.as_str()),
             Some("Question B")
         );
@@ -716,6 +716,14 @@ fn quick_ask_open_in_full_chat_switches_initiating_window_and_preserves_second_w
         })
         .unwrap();
     assert_ne!(promoted_id_2, promoted_id_1);
+    assert!(
+        !commands1
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| matches!(c, AppCommand::CreateConversation { .. })),
+        "one Cmd/Ctrl+Enter must not also create a second conversation"
+    );
 
     let mut conv2 = Conversation::new("What is zero-copy parsing?");
     conv2.id = promoted_id_2;
