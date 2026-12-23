@@ -67,6 +67,7 @@ pub fn help_text() -> String {
          OPTIONS:\n\
              --db <PATH>     Use a custom SQLite database file (or :memory:)\n\
              --quick-ask     Launch the centered 680px Quick-Ask floating window\n\
+             \x20               (activates Quick Ask if Shale is already running)\n\
              --demo-seed     Seed showcase conversations if the database is empty\n\
              -h, --help      Print this help message and exit\n\
              -V, --version   Print version information and exit\n"

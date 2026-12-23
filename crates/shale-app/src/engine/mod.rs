@@ -34,7 +34,7 @@ pub use mcp::{clear_pause_after_tool_persist, pause_after_tool_persist};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -50,6 +50,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::rss::sample_process_rss_bytes;
+use crate::single_instance::InstanceLock;
 
 use self::arena::ArenaRun;
 use self::bootstrap::run_engine_loop;
@@ -140,6 +141,9 @@ pub struct EngineConfig {
     /// When `None`, derived from the active model's context window (falling back
     /// to [`ToolOutputBudget::default`]).
     pub tool_output_budget: Option<ToolOutputBudget>,
+    /// Proof that this process owns the database file. When `None`, the engine
+    /// tries to take the lock itself. Crash recovery is skipped without it.
+    pub instance_lock: Option<Arc<InstanceLock>>,
 }
 
 impl Default for EngineConfig {
@@ -155,6 +159,7 @@ impl Default for EngineConfig {
             export_dir_override: None,
             quick_ask_mode: false,
             tool_output_budget: None,
+            instance_lock: None,
         }
     }
 }
@@ -209,6 +214,22 @@ pub fn resolve_secret_store() -> (Arc<dyn SecretStore>, bool) {
                 "OS keychain unavailable; falling back to volatile in-memory secret store"
             );
             (Arc::new(MemorySecretStore::new()), false)
+        }
+    }
+}
+
+/// Takes the instance lock for a file-backed `store` when the caller did not
+/// pass one in. In-memory stores are private to the process and need none.
+fn acquire_instance_lock(store: &Store) -> Option<Arc<InstanceLock>> {
+    match InstanceLock::try_acquire(store.path()?) {
+        Ok(Some(lock)) => Some(Arc::new(lock)),
+        Ok(None) => {
+            tracing::warn!("another instance owns this database; skipping crash recovery");
+            None
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "cannot lock this database; skipping crash recovery");
+            None
         }
     }
 }
@@ -400,6 +421,8 @@ struct EngineState {
     cost_cache: Mutex<Option<CostSummaryCache>>,
     hotkey_daemon: Arc<Mutex<crate::hotkey::HotkeyDaemon>>,
     rss_bytes: Arc<AtomicU64>,
+    /// Set once persisted MCP servers have been loaded, so they start only once.
+    persisted_mcp_started: AtomicBool,
 }
 
 /// Background application engine wiring `shale-store`, `shale-providers`, and `shale-mcp`.
@@ -431,7 +454,7 @@ impl ShaleEngine {
         rt: &RuntimeHandle,
         store: Arc<Store>,
         secrets: Arc<dyn SecretStore>,
-        config: EngineConfig,
+        mut config: EngineConfig,
     ) -> (EngineHandle, mpsc::UnboundedReceiver<CoreEvent>) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
@@ -442,15 +465,26 @@ impl ShaleEngine {
         let active_arena_count = Arc::new(AtomicUsize::new(0));
         let active_background_task_count = Arc::new(AtomicUsize::new(0));
 
-        let startup_max_seq = match store.max_message_seq() {
-            Ok(seq) => Some(seq),
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "failed to capture startup message seq cutoff; skipping crash recovery"
-                );
-                None
+        // Rows left `pending` or `streaming` are only known to be orphaned while
+        // this engine owns the database. Otherwise they may be live replies of
+        // another instance, which recovery would mark as cancelled.
+        if config.instance_lock.is_none() {
+            config.instance_lock = acquire_instance_lock(&store);
+        }
+        let owns_database = store.path().is_none() || config.instance_lock.is_some();
+        let startup_max_seq = if owns_database {
+            match store.max_message_seq() {
+                Ok(seq) => Some(seq),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to capture startup message seq cutoff; skipping crash recovery"
+                    );
+                    None
+                }
             }
+        } else {
+            None
         };
 
         let (hotkey_daemon, _hotkey_rx) = crate::hotkey::HotkeyDaemon::with_default_backend();
@@ -484,6 +518,7 @@ impl ShaleEngine {
             cost_cache: Mutex::new(None),
             hotkey_daemon: Arc::new(Mutex::new(hotkey_daemon)),
             rss_bytes: Arc::clone(&rss_bytes),
+            persisted_mcp_started: AtomicBool::new(false),
         });
 
         // Background RSS sampler task (runs off UI thread).

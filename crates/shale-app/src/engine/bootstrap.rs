@@ -338,65 +338,7 @@ pub(super) fn spawn_bootstrap(
     }
 
     if !state.config.quick_ask_mode {
-        let mcp_state = Arc::clone(state);
-        let mut ready_rx = convs_ready_rx.clone();
-        state.enqueue_lane(LaneKey::Mcp, async move {
-            if !wait_for_bootstrap_signal(&mut ready_rx, &mcp_state.shutdown).await {
-                return;
-            }
-            let store = Arc::clone(&mcp_state.store);
-            match tokio::task::spawn_blocking(move || store.list_mcp_servers()).await {
-                Ok(Ok(servers)) => {
-                    if mcp_state.shutdown.is_cancelled() {
-                        return;
-                    }
-                    for cfg in servers {
-                        if mcp_state.shutdown.is_cancelled() {
-                            return;
-                        }
-                        mcp_state.mcp.upsert_server(cfg).await;
-                    }
-                    if mcp_state.shutdown.is_cancelled() {
-                        return;
-                    }
-                    mcp_state.emit_mcp_snapshot();
-
-                    let connect_state = Arc::clone(&mcp_state);
-                    tokio::spawn(async move {
-                        tokio::select! {
-                            biased;
-                            _ = connect_state.shutdown.cancelled() => {}
-                            errors = connect_state.mcp.connect_all_enabled() => {
-                                if connect_state.shutdown.is_cancelled() {
-                                    return;
-                                }
-                                for (server_id, err) in errors {
-                                    tracing::warn!(
-                                        server_id = %server_id,
-                                        error = %err,
-                                        "MCP server failed to connect"
-                                    );
-                                }
-                                connect_state.sync_saved_always_allow_to_mcp();
-                                connect_state.emit_mcp_snapshot();
-                            }
-                        }
-                    });
-                }
-                Ok(Err(err)) => {
-                    tracing::warn!(
-                        error = %err,
-                        "failed to load MCP server configs during bootstrap"
-                    );
-                }
-                Err(err) => {
-                    tracing::error!(
-                        error = %err,
-                        "blocking task panicked while loading MCP servers"
-                    );
-                }
-            }
-        });
+        start_persisted_mcp_servers(state, convs_ready_rx.clone());
     }
 
     // 5. Emit persisted cost analytics in a tracked background task.
@@ -468,7 +410,78 @@ pub(super) fn spawn_bootstrap(
     tasks
 }
 
+/// Loads, registers, and connects the persisted MCP servers on the MCP lane once
+/// `ready_rx` reports `true`. Only the first call has an effect.
+fn start_persisted_mcp_servers(state: &Arc<EngineState>, mut ready_rx: watch::Receiver<bool>) {
+    if state.persisted_mcp_started.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let mcp_state = Arc::clone(state);
+    state.enqueue_lane(LaneKey::Mcp, async move {
+        if !wait_for_bootstrap_signal(&mut ready_rx, &mcp_state.shutdown).await {
+            return;
+        }
+        let store = Arc::clone(&mcp_state.store);
+        match tokio::task::spawn_blocking(move || store.list_mcp_servers()).await {
+            Ok(Ok(servers)) => {
+                if mcp_state.shutdown.is_cancelled() {
+                    return;
+                }
+                for cfg in servers {
+                    if mcp_state.shutdown.is_cancelled() {
+                        return;
+                    }
+                    mcp_state.mcp.upsert_server(cfg).await;
+                }
+                if mcp_state.shutdown.is_cancelled() {
+                    return;
+                }
+                mcp_state.emit_mcp_snapshot();
+
+                let connect_state = Arc::clone(&mcp_state);
+                tokio::spawn(async move {
+                    tokio::select! {
+                        biased;
+                        _ = connect_state.shutdown.cancelled() => {}
+                        errors = connect_state.mcp.connect_all_enabled() => {
+                            if connect_state.shutdown.is_cancelled() {
+                                return;
+                            }
+                            for (server_id, err) in errors {
+                                tracing::warn!(
+                                    server_id = %server_id,
+                                    error = %err,
+                                    "MCP server failed to connect"
+                                );
+                            }
+                            connect_state.sync_saved_always_allow_to_mcp();
+                            connect_state.emit_mcp_snapshot();
+                        }
+                    }
+                });
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to load MCP server configs during bootstrap"
+                );
+            }
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "blocking task panicked while loading MCP servers"
+                );
+            }
+        }
+    });
+}
+
 pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
+    // An engine started for Quick Ask skipped MCP startup. A workspace window can
+    // still join it later, when a plain `shale` launch is forwarded here.
+    let (_, already_ready) = watch::channel(true);
+    start_persisted_mcp_servers(state, already_ready);
+
     let s = Arc::clone(state);
     tokio::spawn(async move {
         if s.shutdown.is_cancelled() {

@@ -3,6 +3,8 @@
 *.db
 *.db-wal
 *.db-shm
+*.db.lock
+*.db.sock
 .DS_Store
 *.profraw
 *.swp

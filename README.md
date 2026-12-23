@@ -210,6 +210,7 @@ cargo build --release -p shale-app --locked
 ./target/release/shale --demo-seed
 
 # Launch the centered 680 px borderless Quick Ask window
+# (or activate Quick Ask in the instance that is already running)
 ./target/release/shale --quick-ask
 
 # Use a custom SQLite database file (or :memory:)

@@ -34,10 +34,18 @@ The `shale` desktop binary includes a zero-dependency command-line parser (`shal
 | Flag | Syntax | Behavior |
 | --- | --- | --- |
 | Custom database | `--db <PATH>` or `--db=<PATH>` | Opens a custom SQLite database file (or `:memory:` for ephemeral sessions). Defaults to `<data_local_dir>/shale/shale.db` via `default_db_path()`. |
-| Quick Ask window | `--quick-ask` | Launches directly into the borderless, centered 680 px Quick Ask floating window. |
+| Quick Ask window | `--quick-ask` | Launches directly into the borderless, centered 680 px Quick Ask floating window, or activates Quick Ask in the instance that is already running. |
 | Showcase seeding | `--demo-seed` | Seeds showcase conversations on startup when the database is empty. |
 | Usage help | `-h`, `--help` | Prints CLI usage text and exits cleanly (`CliAction::PrintHelp`). |
 | Version info | `-V`, `--version` | Prints `shale <CARGO_PKG_VERSION>` and exits (`CliAction::PrintVersion`). |
+
+### One Instance per Database (`shale-app/src/single_instance.rs`)
+
+Each on-disk database has at most one running Shale process. The owner holds an advisory OS lock (`flock` / `LockFileEx`) on `<db>.lock` and listens for later launches on `<db>.sock` (or a socket in the per-user runtime or temporary directory when that path cannot hold one; a named pipe on Windows).
+
+- A second launch on the same database sends its request to the owner and exits before it opens SQLite, the keychain, or the global hotkey. `shale --quick-ask` activates Quick Ask; plain `shale` opens another workspace window. Use a different `--db` path for an independent instance.
+- The kernel releases the lock when the owner exits or crashes. A leftover `.lock` or `.sock` file is harmless and never prevents startup.
+- Recovery of interrupted replies runs only while the engine holds the lock, so it never touches rows of a live instance. If the filesystem does not support locks, Shale starts without the guard and skips that recovery.
 
 ---
 

@@ -193,6 +193,7 @@ fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>)
         cost_cache: Mutex::new(None),
         hotkey_daemon: Arc::new(Mutex::new(hotkey_daemon)),
         rss_bytes: Arc::new(AtomicU64::new(0)),
+        persisted_mcp_started: AtomicBool::new(false),
     });
     (state, event_rx)
 }

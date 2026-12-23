@@ -11,14 +11,15 @@ use std::time::Duration;
 
 use shale_app::cli::open_store_with_recovery;
 use shale_app::{
-    CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig, ShaleEngine, help_text, parse_args,
-    seed_demo_data, version_text,
+    CliAction, CliConfig, DEFAULT_CLAIM_TIMEOUT, DeferredHotkeyDaemon, EngineConfig, LaunchClaim,
+    LaunchRequest, ShaleEngine, claim_or_forward, help_text, parse_args, seed_demo_data,
+    serve_launch_requests, version_text,
 };
 use shale_core::{AppCommand, ConversationId, SecretStore};
 use shale_store::secrets::DeferredSecretStore;
 use shale_ui::{CommandCallback, NewWindowCallback, apply_shale_dark, register_keybindings};
 use tokio::runtime::Builder as RuntimeBuilder;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::app_lifecycle::{
     SHALE_BENCH_READY_FILE_ENV, ShutdownCoordinator, bench_ready_file_path,
@@ -65,12 +66,30 @@ fn main() -> ExitCode {
 }
 
 fn run_app(config: CliConfig) -> anyhow::Result<()> {
+    // Decide who owns the database before touching SQLite, the keychain, or the
+    // global hotkey: a second launch only hands its request over and exits.
+    let db_path = config.resolved_db_path();
+    let launch_request = if config.quick_ask {
+        LaunchRequest::QuickAsk
+    } else {
+        LaunchRequest::OpenWindow
+    };
+    let instance_lock = match claim_or_forward(&db_path, launch_request, DEFAULT_CLAIM_TIMEOUT)? {
+        LaunchClaim::Primary(lock) => lock,
+        LaunchClaim::Forwarded => {
+            tracing::info!("Shale is already running; handed this launch to that instance");
+            if config.demo_seed {
+                tracing::warn!("--demo-seed was ignored because Shale is already running");
+            }
+            return Ok(());
+        }
+    };
+
     // Launch OS keychain availability probe off the UI/startup thread so a
     // locked keychain prompt or slow Secret Service daemon never stalls startup.
     let deferred_secrets = DeferredSecretStore::spawn_probe();
     let secrets: Arc<dyn SecretStore> = Arc::clone(&deferred_secrets) as Arc<dyn SecretStore>;
 
-    let db_path = config.resolved_db_path();
     let opened = open_store_with_recovery(&db_path, Arc::clone(&secrets))?;
     let store = opened.store;
     let recovery_notice = opened.recovery_notice;
@@ -91,6 +110,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
     let engine_cfg = EngineConfig {
         rss_poll_interval: Duration::from_secs(1),
         quick_ask_mode: config.quick_ask,
+        instance_lock: instance_lock.clone(),
         ..EngineConfig::default()
     };
     let (engine_handle, primary_event_rx) =
@@ -135,8 +155,21 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
     #[cfg(not(target_os = "macos"))]
     let deferred_hotkey_inline = None;
 
+    let (launch_tx, launch_rx) = mpsc::unbounded_channel();
+    let (primary_window_tx, primary_window_rx) = oneshot::channel();
+    let runtime_handle = runtime.handle().clone();
     let shutdown = ShutdownCoordinator::new(engine_handle, deferred_hotkey, runtime, store);
     let app_shutdown = Arc::clone(&shutdown);
+
+    if let Some(lock) = &instance_lock {
+        // Stops with the UI, so a launch during shutdown is not acknowledged and
+        // waits for the lock instead.
+        runtime_handle.spawn(serve_launch_requests(
+            Arc::clone(lock),
+            launch_tx,
+            shutdown.ui_stop_token(),
+        ));
+    }
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -172,6 +205,8 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                 SecondaryWindowBridgeConfig {
                     event_broadcaster,
                     new_window_rx,
+                    launch_rx,
+                    primary_window_rx,
                     on_command: Arc::clone(&on_command),
                     on_new_window: Arc::clone(&on_new_window),
                     rss_atomic: Arc::clone(&rss_atomic),
@@ -189,6 +224,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                     on_command,
                     on_new_window,
                     event_rx: primary_event_rx,
+                    primary_window_tx,
                     hotkey_rx,
                     deferred_hotkey_inline,
                     deferred_secrets,
@@ -203,6 +239,9 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
     // Guarantee engine drain and SQLite WAL checkpoint complete cleanly before
     // process exit even if GPUI's short on_app_quit grace timeout elapsed first.
     shutdown.shutdown_and_wait();
+
+    // Release the database only now that the engine and the WAL are settled.
+    drop(instance_lock);
 
     Ok(())
 }

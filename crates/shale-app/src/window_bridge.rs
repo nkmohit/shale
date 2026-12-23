@@ -6,12 +6,14 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use gpui_kit::component::TitleBar;
-use gpui_kit::{AppContext as _, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, WeakEntity, WindowBounds, WindowOptions, px, size,
+};
 use shale_app::cli::{
     DbRecoveryNotice, adjust_event_for_secret_status, integrity_check_notification,
     secret_store_status_event,
 };
-use shale_app::{DeferredHotkeyDaemon, HotkeyEvent, hotkey_event_to_core_event};
+use shale_app::{DeferredHotkeyDaemon, HotkeyEvent, LaunchRequest, hotkey_event_to_core_event};
 use shale_core::{AppCommand, ConversationId, CoreEvent, NotificationLevel};
 use shale_store::Store;
 use shale_store::secrets::{
@@ -19,7 +21,7 @@ use shale_store::secrets::{
     run_throttled_integrity_check_weak,
 };
 use shale_ui::{CommandCallback, NewWindowCallback, ShaleRootView, ShaleUiState};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::app_lifecycle::{ShutdownCoordinator, write_bench_ready_file};
@@ -27,9 +29,16 @@ use crate::app_lifecycle::{ShutdownCoordinator, write_bench_ready_file};
 /// Maximum number of queued [`CoreEvent`]s applied per UI event-loop wakeup.
 const MAX_EVENTS_PER_TICK: usize = 64;
 
+/// Window that answers a forwarded Quick Ask launch, held weakly so it can close.
+pub(crate) type QuickAskTarget = (AnyWindowHandle, WeakEntity<ShaleRootView>);
+
 pub(crate) struct SecondaryWindowBridgeConfig {
     pub(crate) event_broadcaster: broadcast::Sender<CoreEvent>,
     pub(crate) new_window_rx: mpsc::UnboundedReceiver<Option<ConversationId>>,
+    /// Requests handed over by later `shale` launches on the same database.
+    pub(crate) launch_rx: mpsc::UnboundedReceiver<LaunchRequest>,
+    /// Resolves once the primary window is open.
+    pub(crate) primary_window_rx: oneshot::Receiver<QuickAskTarget>,
     pub(crate) on_command: CommandCallback,
     pub(crate) on_new_window: NewWindowCallback,
     pub(crate) rss_atomic: Arc<AtomicU64>,
@@ -44,6 +53,7 @@ pub(crate) struct PrimaryWindowBridgeConfig {
     pub(crate) on_command: CommandCallback,
     pub(crate) on_new_window: NewWindowCallback,
     pub(crate) event_rx: mpsc::UnboundedReceiver<CoreEvent>,
+    pub(crate) primary_window_tx: oneshot::Sender<QuickAskTarget>,
     pub(crate) hotkey_rx: mpsc::UnboundedReceiver<HotkeyEvent>,
     /// Optional main-thread hotkey starter scheduled after the first frame
     /// (populated on macOS where Carbon HIToolbox APIs are main-thread-only).
@@ -88,11 +98,14 @@ fn secondary_window_options(cx: &gpui::App) -> WindowOptions {
     }
 }
 
-/// Spawns the secondary workspace window listener sharing the single `ShaleEngine` & `Store`.
+/// Spawns the listener that opens further windows sharing the single `ShaleEngine` & `Store`,
+/// for in-app requests and for launches forwarded by a second `shale` process.
 pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWindowBridgeConfig) {
     let SecondaryWindowBridgeConfig {
         event_broadcaster,
         mut new_window_rx,
+        mut launch_rx,
+        primary_window_rx,
         on_command,
         on_new_window,
         rss_atomic,
@@ -101,15 +114,54 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
     } = cfg;
 
     cx.spawn(async move |cx| {
+        let mut primary_window_rx = Some(primary_window_rx);
+        let mut quick_ask_target: Option<QuickAskTarget> = None;
+        // The launch channel is closed when this process runs without the
+        // single-instance guard, which must not end in-app window requests.
+        let mut launch_open = true;
         loop {
-            let target_conv = tokio::select! {
+            let (target_conv, launch) = tokio::select! {
                 biased;
                 () = ui_stop.cancelled() => break,
                 req = new_window_rx.recv() => match req {
-                    Some(conv_id) => conv_id,
+                    Some(conv_id) => (conv_id, None),
                     None => break,
                 },
+                req = launch_rx.recv(), if launch_open => match req {
+                    Some(request) => (None, Some(request)),
+                    None => {
+                        launch_open = false;
+                        continue;
+                    }
+                },
             };
+            let quick_ask = launch == Some(LaunchRequest::QuickAsk);
+
+            if quick_ask {
+                // A launch can arrive before the first window is up: wait for it
+                // rather than opening a second one.
+                if let Some(primary_opened) = primary_window_rx.take() {
+                    quick_ask_target = tokio::select! {
+                        biased;
+                        () = ui_stop.cancelled() => break,
+                        opened = primary_opened => opened.ok(),
+                    };
+                }
+                let answered = quick_ask_target.as_ref().is_some_and(|(window, view)| {
+                    window
+                        .update(cx, |_, window, cx| {
+                            view.update(cx, |v, cx| {
+                                v.apply_core_event(CoreEvent::QuickAskTriggered, window, cx);
+                            })
+                        })
+                        .is_ok_and(|updated| updated.is_ok())
+                });
+                if answered {
+                    continue;
+                }
+                // That window was closed while others stayed open: fall through
+                // and open a standalone Quick Ask window.
+            }
 
             let mut win_rx = event_broadcaster.subscribe();
             let win_cmd = Arc::clone(&on_command);
@@ -124,11 +176,19 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             win_state.perf.rss_mb = rss_bytes_to_mb(win_rss.load(Ordering::Relaxed));
 
             let open_secondary = cx.update(|cx| {
-                let opts = secondary_window_options(cx);
+                let opts = if quick_ask {
+                    primary_window_options(true, cx)
+                } else {
+                    secondary_window_options(cx)
+                };
                 gpui_kit::open_window(opts, cx, move |window, cx| {
                     cx.new(|cx| {
-                        ShaleRootView::with_state(win_state, win_cmd, window, cx)
-                            .with_new_window_callback(win_new_win)
+                        if quick_ask {
+                            ShaleRootView::quick_ask_window(win_state, win_cmd, window, cx)
+                        } else {
+                            ShaleRootView::with_state(win_state, win_cmd, window, cx)
+                                .with_new_window_callback(win_new_win)
+                        }
                     })
                 })
             });
@@ -137,6 +197,18 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
                 tracing::warn!("failed to open secondary Shale workspace window");
                 continue;
             };
+
+            if quick_ask {
+                quick_ask_target = Some((win_handle, win_view.downgrade()));
+            }
+            if launch.is_some() {
+                // The user launched Shale from another application, so this one is
+                // in the background and has to come forward itself.
+                let _ = win_handle.update(cx, |_, window, cx| {
+                    cx.activate(true);
+                    window.activate_window();
+                });
+            }
 
             // Hydrate SecretStoreStatus on the secondary window without duplicating
             // the startup warning notification toast.
@@ -285,6 +357,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         on_command,
         on_new_window,
         mut event_rx,
+        primary_window_tx,
         mut hotkey_rx,
         deferred_hotkey_inline,
         deferred_secrets,
@@ -351,6 +424,9 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
                 return;
             }
         };
+
+        // Forwarded Quick Ask launches activate this window while it is open.
+        let _ = primary_window_tx.send((window_handle, view.downgrade()));
 
         // Monitor background OS keychain probe, inform the UI of the
         // resolved backend mode (keychain vs volatile session-only), and

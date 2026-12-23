@@ -7,6 +7,7 @@ pub mod engine;
 pub mod hotkey;
 pub mod portal_dbus;
 pub mod rss;
+pub mod single_instance;
 
 pub use cli::{
     APP_VERSION, BENCH_READY_FILE_ENV, CliAction, CliConfig, bench_ready_file_from_env,
@@ -28,3 +29,7 @@ pub use hotkey::{
 };
 pub use rss::{format_rss_mb, sample_process_rss_bytes, sample_process_rss_mb};
 pub use shale_mcp::ToolOutputBudget;
+pub use single_instance::{
+    DEFAULT_CLAIM_TIMEOUT, InstanceLock, LaunchClaim, LaunchRequest, claim_or_forward,
+    serve_launch_requests,
+};
