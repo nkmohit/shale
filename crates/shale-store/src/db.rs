@@ -4,11 +4,13 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use shale_core::SecretStore;
 
 use crate::error::{StoreError, StoreResult};
+use crate::integrity::IntegrityCheckCancel;
 use crate::migrations;
 
 /// SQLite sidecar suffixes that may exist alongside the main database file.
@@ -500,6 +502,96 @@ impl Drop for WaitingWriter<'_> {
     }
 }
 
+/// Longest time [`MemoryMapPause::pause`] waits for busy connections.
+const MEMORY_MAP_PAUSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Switches memory mapping off on the connections of a [`Store`] so that the
+/// database file can be shortened, and restores it when dropped.
+///
+/// Windows cannot shorten a file while any connection has it mapped. SQLite
+/// ignores that error, so the cut-off end would silently stay in the file. The
+/// connections stay usable meanwhile and read without the mapping.
+pub(crate) struct MemoryMapPause<'a> {
+    store: &'a Store,
+    cancel: &'a IntegrityCheckCancel,
+    /// Mapping size to restore for each paused connection, in the order of
+    /// [`Store::connections`].
+    previous_sizes: Vec<Option<i64>>,
+}
+
+impl<'a> MemoryMapPause<'a> {
+    /// Prepares a pause. Nothing changes until [`Self::pause`] is called.
+    pub(crate) fn new(store: &'a Store, cancel: &'a IntegrityCheckCancel) -> Self {
+        Self {
+            store,
+            cancel,
+            previous_sizes: vec![None; store.connections().count()],
+        }
+    }
+
+    /// Switches mapping off on every connection that is not paused yet.
+    ///
+    /// Skips a connection that stays busy. The caller has to check the size of
+    /// the file in any case, because other processes can map it too.
+    pub(crate) fn pause(&mut self) -> StoreResult<()> {
+        let deadline = Instant::now() + MEMORY_MAP_PAUSE_TIMEOUT;
+        for (conn, previous_size) in self.store.connections().zip(&mut self.previous_sizes) {
+            if previous_size.is_some() {
+                continue;
+            }
+            let guard = loop {
+                match conn.try_lock() {
+                    Ok(guard) => break Some(guard),
+                    Err(TryLockError::Poisoned(_)) => return Err(StoreError::LockPoisoned),
+                    Err(TryLockError::WouldBlock)
+                        if self.cancel.is_cancelled() || Instant::now() >= deadline =>
+                    {
+                        break None;
+                    }
+                    Err(TryLockError::WouldBlock) => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            };
+            if let Some(guard) = guard {
+                *previous_size = Some(memory_map_size(&guard)?);
+                guard.execute_batch("PRAGMA mmap_size = 0;")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MemoryMapPause<'_> {
+    fn drop(&mut self) {
+        for (conn, previous_size) in self.store.connections().zip(&self.previous_sizes) {
+            let Some(size) = previous_size.filter(|size| *size > 0) else {
+                continue;
+            };
+            // After cancellation the app is quitting, so do not wait for a
+            // connection that will be closed anyway.
+            let guard = if self.cancel.is_cancelled() {
+                conn.try_lock().ok()
+            } else {
+                conn.lock().ok()
+            };
+            if let Some(guard) = guard
+                && let Err(err) = guard.execute_batch(&format!("PRAGMA mmap_size = {size};"))
+            {
+                tracing::warn!(error = %err, "could not switch memory mapping back on");
+            }
+        }
+    }
+}
+
+/// Returns the memory mapping limit of a connection in bytes (`0` if off).
+fn memory_map_size(conn: &Connection) -> StoreResult<i64> {
+    let size = conn
+        .query_row("PRAGMA mmap_size", [], |row| row.get(0))
+        .optional()?;
+    Ok(size.unwrap_or(0))
+}
+
 /// Setting flag recording that built-in presets were seeded once.
 const SEED_PRESETS_FLAG: &str = "seed.builtin_presets.v1";
 /// Setting flag recording that default provider configs were seeded once.
@@ -521,6 +613,10 @@ pub struct Store {
     waiting_writers: Arc<AtomicUsize>,
     read_pool: Option<ReadPool>,
     secrets: Arc<dyn SecretStore>,
+    /// Serializes changes to MCP servers, which span SQLite and the secret store.
+    /// Always taken before `conn`, and the only lock of this type that may be
+    /// held while the OS keychain waits for the user.
+    pub(crate) mcp_change_lock: Mutex<()>,
     path: Option<PathBuf>,
     load_tree_calls: AtomicU64,
 }
@@ -603,6 +699,7 @@ impl Store {
             waiting_writers: Arc::new(AtomicUsize::new(0)),
             read_pool,
             secrets,
+            mcp_change_lock: Mutex::new(()),
             path,
             load_tree_calls: AtomicU64::new(0),
         };
@@ -652,6 +749,12 @@ impl Store {
         }
         let _waiting = WaitingWriter::register(&self.waiting_writers);
         self.conn.lock().map_err(|_| StoreError::LockPoisoned)
+    }
+
+    /// Every connection this store holds open: the writer, then the read pool.
+    fn connections(&self) -> impl Iterator<Item = &Mutex<Connection>> {
+        let readers = self.read_pool.iter().flat_map(|pool| &pool.conns);
+        std::iter::once(&self.conn).chain(readers)
     }
 
     /// Number of threads currently blocked on the writer connection.
@@ -772,8 +875,37 @@ mod tests {
     use shale_core::{Conversation, Message, MessageStatus, ProviderKind, TokenUsage};
     use tempfile::tempdir;
 
-    use super::Store;
-    use crate::MemorySecretStore;
+    use super::{MemoryMapPause, Store, memory_map_size};
+    use crate::{IntegrityCheckCancel, MemorySecretStore};
+
+    #[test]
+    fn memory_map_pause_covers_every_connection_and_restores_it() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(
+            dir.path().join("mapped.db"),
+            Arc::new(MemorySecretStore::new()),
+        )
+        .unwrap();
+        let sizes = || -> Vec<i64> {
+            store
+                .connections()
+                .map(|conn| memory_map_size(&conn.lock().unwrap()).unwrap())
+                .collect()
+        };
+        let before = sizes();
+        assert_eq!(before.len(), 1 + store.read_pool_size());
+        assert!(before.iter().all(|size| *size > 0), "{before:?}");
+
+        let cancel = IntegrityCheckCancel::new();
+        let mut pause = MemoryMapPause::new(&store, &cancel);
+        pause.pause().unwrap();
+        // A second call must not take 0 for the size to restore.
+        pause.pause().unwrap();
+        assert!(sizes().iter().all(|size| *size == 0));
+
+        drop(pause);
+        assert_eq!(sizes(), before);
+    }
 
     #[test]
     fn reads_proceed_while_store_write_mutex_and_tx_are_held() {

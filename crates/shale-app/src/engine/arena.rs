@@ -8,7 +8,7 @@ use shale_core::{
     MAX_ARENA_COLUMNS, Message, MessageStatus, NotificationLevel, ResponseLatency, TokenUsage,
 };
 use shale_providers::{
-    ChatRequest, CoalesceConfig, CoalescedEvent, ProviderError, coalesce_stream,
+    ChatRequest, CoalesceConfig, CoalescedEvent, PromptReuse, ProviderError, coalesce_stream,
 };
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
@@ -198,6 +198,8 @@ pub(super) async fn run_arena_column(
     let synthetic_conv = ConversationId::new();
     let user_msg = Message::user(synthetic_conv, None, prompt);
     let req = ChatRequest::new(target.model_id.clone(), vec![user_msg], target.params)
+        .with_prompt_reuse(PromptReuse::OneOff)
+        .with_response_header_timeout(state.response_header_timeout())
         .with_discovered_max_output_tokens(state.cached_max_output_tokens(
             Some(resolved_cfg.id),
             target.provider_kind,
@@ -440,7 +442,7 @@ async fn finish_arena_column(
         col_cost_meta = sess
             .columns
             .get(column_index)
-            .map(|c| (c.provider_kind, c.model_id.clone()));
+            .map(|c| (c.provider_kind, c.model_id.clone(), sess.created_at));
         let store = Arc::clone(&state.store);
         match tokio::task::spawn_blocking(move || store.save_arena_session(&sess)).await {
             Ok(Ok(())) => {
@@ -466,9 +468,11 @@ async fn finish_arena_column(
     });
 
     if saved_ok {
-        if let (Some(col_usage), Some((provider_kind, model_id))) = (usage, col_cost_meta) {
+        if let (Some(col_usage), Some((provider_kind, model_id, created_at))) =
+            (usage, col_cost_meta)
+        {
             state
-                .record_incremental_cost(provider_kind, &model_id, col_usage, cost_usd)
+                .record_incremental_cost(provider_kind, &model_id, col_usage, cost_usd, created_at)
                 .await;
         } else if is_last_column && session_has_usage {
             state.emit_cost_summary().await;

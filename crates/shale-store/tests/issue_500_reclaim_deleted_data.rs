@@ -145,6 +145,7 @@ fn deleted_conversation_leaves_no_bytes_and_its_space_is_returned() {
     let report = run_maintenance(&store);
     assert_eq!(report.compaction, CompactionOutcome::NotNeeded);
     assert!(report.released_pages > 0);
+    assert!(report.deleted_data_is_gone(), "{report:?}");
     assert!(report.wal_truncated);
     assert_eq!(marker_occurrences(&path, "TOPSECRETZEBRA"), 0);
     assert_eq!(marker_occurrences(&path, "xsecretword"), 0);
@@ -264,6 +265,7 @@ fn upgraded_database_is_compacted_once_and_loses_old_remnants() {
     let report = run_maintenance(&store);
     assert_eq!(report.compaction, CompactionOutcome::Completed);
     assert!(report.wal_truncated);
+    assert!(report.deleted_data_is_gone(), "{report:?}");
     assert_eq!(pragma(&path, "auto_vacuum"), 2);
     assert_eq!(pragma(&path, "freelist_count"), 0);
     assert_eq!(marker_occurrences(&path, "TOPSECRETZEBRA"), 0);
@@ -275,6 +277,113 @@ fn upgraded_database_is_compacted_once_and_loses_old_remnants() {
         CompactionOutcome::NotNeeded,
         "compaction runs only once per database"
     );
+}
+
+fn file_size(path: &Path) -> u64 {
+    std::fs::metadata(path).expect("metadata").len()
+}
+
+fn expected_file_size(path: &Path) -> u64 {
+    u64::try_from(pragma(path, "page_count") * pragma(path, "page_size")).expect("file size")
+}
+
+/// Reads through every connection of the read pool, so that each of them has
+/// the database file mapped into memory.
+fn map_file_in_every_reader(store: &Store) {
+    for _ in 0..store.read_pool_size() * 2 {
+        store.search_messages("walrus", 1_000).expect("search");
+        store.list_conversations().expect("list conversations");
+    }
+}
+
+/// Windows cannot shorten a file while a connection has it mapped, and SQLite
+/// ignores that error, so deleted text would stay after the last page.
+#[test]
+fn file_is_shortened_although_open_connections_had_it_mapped() {
+    let dir = tempdir().expect("create tempdir");
+    let path = dir.path().join("shale.db");
+    let store = open_store(&path);
+    insert_kept_chats(&store);
+    let secret = insert_chat(&store, "TOPSECRETZEBRA title", secret_contents());
+    checkpoint_store_wal(&store).expect("checkpoint");
+    map_file_in_every_reader(&store);
+    let size_before = file_size(&path);
+
+    assert!(store.delete_conversation(secret).expect("delete"));
+    let report = run_maintenance(&store);
+
+    assert!(report.deleted_data_is_gone(), "{report:?}");
+    assert!(file_size(&path) < size_before);
+    assert_eq!(file_size(&path), expected_file_size(&path));
+    assert_eq!(marker_occurrences(&path, "TOPSECRETZEBRA"), 0);
+    assert_eq!(marker_occurrences(&path, "xsecretword"), 0);
+    assert_kept_chats_intact(&store, &path);
+}
+
+/// The end that an earlier session could not cut off has to go at the next
+/// start, even if nothing was written since.
+#[test]
+fn text_left_after_the_last_page_is_removed_at_the_next_start() {
+    let dir = tempdir().expect("create tempdir");
+    let path = dir.path().join("shale.db");
+    {
+        let store = open_store(&path);
+        insert_kept_chats(&store);
+        assert!(run_maintenance(&store).deleted_data_is_gone());
+    }
+    let clean_size = file_size(&path);
+    let mut bytes = std::fs::read(&path).expect("read database");
+    let page_size = usize::try_from(pragma(&path, "page_size")).expect("page size");
+    bytes.extend(b"TOPSECRETZEBRA  ".iter().cycle().take(3 * page_size));
+    std::fs::write(&path, bytes).expect("append leftover pages");
+
+    let store = open_store(&path);
+    map_file_in_every_reader(&store);
+    assert!(marker_occurrences(&path, "TOPSECRETZEBRA") > 0);
+    let report = run_maintenance(&store);
+
+    assert!(report.deleted_data_is_gone(), "{report:?}");
+    assert_eq!(marker_occurrences(&path, "TOPSECRETZEBRA"), 0);
+    assert_eq!(file_size(&path), clean_size);
+    assert_kept_chats_intact(&store, &path);
+}
+
+/// A connection outside the store stands for a second process, whose mapping
+/// cannot be switched off. The report must match what is really in the file.
+#[test]
+fn report_is_truthful_while_another_process_has_the_file_mapped() {
+    let dir = tempdir().expect("create tempdir");
+    let path = dir.path().join("shale.db");
+    let store = open_store(&path);
+    insert_kept_chats(&store);
+    let secret = insert_chat(&store, "Secret", secret_contents());
+    checkpoint_store_wal(&store).expect("checkpoint");
+    let other_process = Connection::open(&path).expect("open second connection");
+    other_process
+        .execute_batch("PRAGMA mmap_size = 268435456;")
+        .expect("enable mapping");
+    let _: i64 = other_process
+        .query_row("SELECT SUM(LENGTH(content)) FROM messages", [], |row| {
+            row.get(0)
+        })
+        .expect("map the file");
+
+    store.delete_conversation(secret).expect("delete");
+    let report = run_maintenance(&store);
+    let excess = file_size(&path) - expected_file_size(&path);
+    let remaining = report.remaining.expect("files were checked");
+    assert_eq!(remaining.excess_bytes, excess);
+    assert_eq!(report.deleted_data_is_gone(), excess == 0);
+    if cfg!(windows) {
+        assert!(excess > 0, "Windows cannot shorten a mapped file");
+    }
+
+    drop(other_process);
+    let report = run_maintenance(&store);
+    assert!(report.deleted_data_is_gone(), "{report:?}");
+    assert_eq!(file_size(&path), expected_file_size(&path));
+    assert_eq!(marker_occurrences(&path, "TOPSECRETZEBRA"), 0);
+    assert_kept_chats_intact(&store, &path);
 }
 
 #[test]

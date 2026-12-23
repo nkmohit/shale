@@ -41,13 +41,13 @@ pub use integrity::{
     run_throttled_integrity_check, run_throttled_integrity_check_weak,
 };
 pub use knowledge::{
-    CitedPassage, EMBEDDING_DIM, IndexStats, KnowledgeEmbedder, KnowledgeFolder,
+    CitedContext, CitedPassage, EMBEDDING_DIM, IndexStats, KnowledgeEmbedder, KnowledgeFolder,
     KnowledgeRetrievalMode, KnowledgeSearchResult, LineChunk, MAX_INDEXABLE_FILE_BYTES,
     chunk_document, cosine_similarity_f32_le, cosine_similarity_quantized, embed_text,
     encode_semantic_vector, extract_pdf_text, format_cited_context, normalize_f32_vector,
     quantize_embedding,
 };
-pub use maintenance::{CompactionOutcome, MaintenanceReport, StorageMaintenance};
+pub use maintenance::{CompactionOutcome, MaintenanceReport, RemainingData, StorageMaintenance};
 pub use search::{SNIPPET_CLOSE, SNIPPET_OPEN};
 pub use secrets::{MemorySecretStore, default_secret_store};
 

@@ -3,10 +3,12 @@
 //! compaction of databases created before incremental auto-vacuum was enabled.
 //!
 //! Every connection sets `secure_delete`, so deleting a row overwrites it with
-//! zeros. Three steps remain before the content has left the files, and
+//! zeros. Four steps remain before the content has left the files, and
 //! [`StorageMaintenance::run`] does all of them: the FTS5 segments that still
 //! hold the deleted words are merged, the changed pages are written from the
-//! WAL to the main file, and the `-wal` file with the older copies is truncated.
+//! WAL to the main file, the main file is cut to its new size, and the `-wal`
+//! file with the older copies is truncated. Each pass then checks the files and
+//! reports what is left in [`MaintenanceReport::remaining`].
 //!
 //! Interruption is safe at every point. Each step is an ordinary SQLite
 //! transaction, so a crash or power loss leaves either the old or the new state.
@@ -16,9 +18,9 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
-use crate::db::{Store, sidecar_path};
+use crate::db::{MemoryMapPause, Store, sidecar_path};
 use crate::error::{StoreError, StoreResult};
 use crate::integrity::{IntegrityCheckCancel, is_interrupted_store_error, is_locked_store_error};
 
@@ -66,6 +68,24 @@ pub enum CompactionOutcome {
     InsufficientSpace,
 }
 
+/// What a maintenance pass found in the files after its work. The default value
+/// means that nothing is left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RemainingData {
+    /// The database still needs the one-time compaction, so free and partly
+    /// filled pages can hold text that earlier versions deleted.
+    pub compaction_pending: bool,
+    /// An FTS5 index still holds words of deleted rows.
+    pub index_purge_pending: bool,
+    /// Bytes after the last page of the main file. They can hold deleted text.
+    pub excess_bytes: u64,
+    /// Unused pages. `secure_delete` has overwritten them with zeros unless
+    /// [`Self::compaction_pending`] is set.
+    pub free_pages: i64,
+    /// Size of the `-wal` file, which can hold older copies of pages.
+    pub wal_bytes: u64,
+}
+
 /// Summary of one [`StorageMaintenance::run`] pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MaintenanceReport {
@@ -77,6 +97,18 @@ pub struct MaintenanceReport {
     pub released_pages: i64,
     /// Whether the `-wal` file was fully written back and truncated.
     pub wal_truncated: bool,
+    /// What the check at the end of the pass found, or `None` if the pass ended
+    /// before that check.
+    pub remaining: Option<RemainingData>,
+}
+
+impl MaintenanceReport {
+    /// Whether the pass checked the files and found that nothing is left of
+    /// deleted data.
+    #[must_use]
+    pub fn deleted_data_is_gone(&self) -> bool {
+        self.remaining == Some(RemainingData::default())
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -96,6 +128,13 @@ pub struct StorageMaintenance {
     /// Set until a pass gets through all of its work, so that work left by an
     /// earlier session or an interrupted pass is found even if the WAL is empty.
     unfinished: bool,
+    /// Set until free pages were released once, so that the first pass of a
+    /// session also returns the few that earlier passes kept for reuse.
+    release_every_page: bool,
+    /// Time without writes that is required before a compaction starts.
+    compaction_quiet_period: Duration,
+    /// Start of the current time without writes.
+    quiet_since: Option<Instant>,
     available_space: fn(&Path) -> std::io::Result<u64>,
 }
 
@@ -112,8 +151,20 @@ impl StorageMaintenance {
         Self {
             compaction: CompactionSchedule::NotBefore(Instant::now()),
             unfinished: true,
+            release_every_page: true,
+            compaction_quiet_period: Duration::ZERO,
+            quiet_since: None,
             available_space: |path| fs4::available_space(path),
         }
+    }
+
+    /// Starts the one-time compaction only after passes have found no new
+    /// writes for this long. Its last part cannot be cancelled, so it should not
+    /// begin while a reply is being saved or the user is working.
+    #[must_use]
+    pub fn with_compaction_quiet_period(mut self, quiet_period: Duration) -> Self {
+        self.compaction_quiet_period = quiet_period;
+        self
     }
 
     /// Runs one maintenance pass.
@@ -136,8 +187,12 @@ impl StorageMaintenance {
             return Ok(report);
         }
 
-        let wal_has_content =
-            std::fs::metadata(sidecar_path(path, "-wal")).is_ok_and(|metadata| metadata.len() > 0);
+        // Every pass truncates the WAL, so content means a write since then.
+        let wal_has_content = wal_bytes(path)? > 0;
+        if wal_has_content {
+            self.quiet_since = None;
+        }
+        let quiet_since = *self.quiet_since.get_or_insert_with(Instant::now);
         let compaction_due = matches!(
             self.compaction,
             CompactionSchedule::NotBefore(due) if Instant::now() >= due
@@ -148,6 +203,7 @@ impl StorageMaintenance {
 
         self.unfinished = true;
         let mut conn = open_maintenance_connection(path)?;
+        let mut memory_map = MemoryMapPause::new(&store, cancel);
         let Some(purged_fts_indexes) = purge_deleted_fts_entries(&store, cancel)? else {
             return Ok(report);
         };
@@ -159,7 +215,10 @@ impl StorageMaintenance {
                 CompactionSchedule::NotBefore(Instant::now() + COMPACTION_RETRY_DELAY);
             if auto_vacuum_mode(&conn)? == AUTO_VACUUM_INCREMENTAL {
                 self.compaction = CompactionSchedule::Finished;
+            } else if quiet_since.elapsed() < self.compaction_quiet_period {
+                self.compaction = CompactionSchedule::NotBefore(Instant::now());
             } else {
+                memory_map.pause()?;
                 report.compaction = self.compact(&store, path, &mut conn, cancel)?;
                 if report.compaction == CompactionOutcome::Completed {
                     self.compaction = CompactionSchedule::Finished;
@@ -170,15 +229,37 @@ impl StorageMaintenance {
         // Without auto-vacuum single pages cannot be returned. The compaction
         // schedule covers such a database instead.
         if matches!(self.compaction, CompactionSchedule::Finished) {
-            let Some(released_pages) = release_free_pages(&store, cancel)? else {
+            let min_free_pages = if self.release_every_page {
+                1
+            } else {
+                MIN_RECLAIM_PAGES
+            };
+            let Some(released_pages) =
+                release_free_pages(&store, &mut memory_map, min_free_pages, cancel)?
+            else {
                 return Ok(report);
             };
             report.released_pages = released_pages;
+            self.release_every_page = false;
         }
 
         if !cancel.is_cancelled() {
-            report.wal_truncated = truncate_wal(&conn)?;
-            self.unfinished = !report.wal_truncated;
+            let (wal_truncated, remaining) =
+                settle_files(&store, path, &mut conn, &mut memory_map)?;
+            report.wal_truncated = wal_truncated;
+            report.remaining = Some(remaining);
+            self.unfinished = !wal_truncated;
+            if report.deleted_data_is_gone() {
+                tracing::debug!("checked the database files: nothing is left of deleted data");
+            } else if remaining.excess_bytes > 0 {
+                tracing::warn!(
+                    ?remaining,
+                    "the database file could not be shortened, so deleted text may remain at \
+                     its end; trying again after the next write or at the next launch"
+                );
+            } else {
+                tracing::debug!(?remaining, "storage maintenance has work left for later");
+            }
         }
         Ok(report)
     }
@@ -200,7 +281,10 @@ impl StorageMaintenance {
         }
         // Holding the writer mutex makes user writes wait instead of failing
         // with SQLITE_BUSY when the busy timeout runs out. A waiting write
-        // makes the progress handler abort the VACUUM, which rolls back.
+        // makes the progress handler abort the VACUUM, which rolls back. That
+        // works only while SQLite builds the temporary copy. It does not call
+        // the handler while it copies the result back, which takes more than
+        // half of the time, so writes and quitting wait for that part.
         let vacuum_result = store.with_conn(|_writer| {
             let waiting_writers = Arc::clone(store.waiting_writers());
             let cancel = cancel.clone();
@@ -279,6 +363,7 @@ fn open_maintenance_connection(path: &Path) -> StoreResult<Connection> {
     )?;
     conn.execute_batch(
         "PRAGMA busy_timeout = 250;
+         PRAGMA mmap_size = 0;
          PRAGMA secure_delete = ON;",
     )?;
     Ok(conn)
@@ -371,18 +456,26 @@ fn purge_deleted_fts_entries(
     Ok(Some(purged))
 }
 
-/// Returns freed pages to the filesystem in short transactions, once enough
-/// have accumulated. Returns the number of pages, or `None` if cancelled.
-fn release_free_pages(store: &Store, cancel: &IntegrityCheckCancel) -> StoreResult<Option<i64>> {
+/// Returns freed pages to the filesystem in short transactions, once there are
+/// `min_free_pages` or a tenth of the file. Returns the number of pages, or
+/// `None` if cancelled.
+fn release_free_pages(
+    store: &Store,
+    memory_map: &mut MemoryMapPause<'_>,
+    min_free_pages: i64,
+    cancel: &IntegrityCheckCancel,
+) -> StoreResult<Option<i64>> {
     let (free_pages, page_count) = store.with_conn(|conn| {
         Ok((
             pragma_i64(conn, "freelist_count")?,
             pragma_i64(conn, "page_count")?,
         ))
     })?;
-    if free_pages < MIN_RECLAIM_PAGES && free_pages.saturating_mul(10) < page_count {
+    let is_enough = free_pages >= min_free_pages || free_pages.saturating_mul(10) >= page_count;
+    if free_pages == 0 || !is_enough {
         return Ok(Some(0));
     }
+    memory_map.pause()?;
 
     let mut released = 0;
     loop {
@@ -409,23 +502,92 @@ fn release_free_pages(store: &Store, cancel: &IntegrityCheckCancel) -> StoreResu
     }
 }
 
-/// Writes the WAL back and truncates it. Returns `false` if a reader or writer
-/// was in the way.
-///
-/// `TRUNCATE` blocks writers while it copies, so a `PASSIVE` checkpoint, which
-/// does not, copies most of the content first.
-fn truncate_wal(conn: &Connection) -> StoreResult<bool> {
-    for mode in ["PASSIVE", "TRUNCATE"] {
-        let sql = format!("PRAGMA wal_checkpoint({mode})");
-        let result: rusqlite::Result<i64> = conn.query_row(&sql, [], |row| row.get(0));
-        match result.map_err(StoreError::from) {
-            Ok(0) => {}
-            Ok(_) => return Ok(false),
-            Err(err) if is_locked_store_error(&err) => return Ok(false),
-            Err(err) => return Err(err),
-        }
+/// Runs one checkpoint. Returns `false` if a reader or writer was in the way.
+fn checkpoint(conn: &Connection, mode: &str) -> StoreResult<bool> {
+    let sql = format!("PRAGMA wal_checkpoint({mode})");
+    let result: rusqlite::Result<i64> = conn.query_row(&sql, [], |row| row.get(0));
+    match result.map_err(StoreError::from) {
+        Ok(busy) => Ok(busy == 0),
+        Err(err) if is_locked_store_error(&err) => Ok(false),
+        Err(err) => Err(err),
     }
-    Ok(true)
+}
+
+/// Writes the WAL back, truncates it, cuts the main file to its real size, and
+/// then looks at the files to find out what is left. Also returns whether the
+/// WAL was truncated.
+///
+/// SQLite does not report when the main file could not be shortened, and it
+/// tries only in a checkpoint that has something to copy. An end that is too
+/// long, from this pass or an earlier session, therefore needs a new commit.
+/// Only SQLite itself ever shortens the file, under its own locks.
+fn settle_files(
+    store: &Store,
+    path: &Path,
+    conn: &mut Connection,
+    memory_map: &mut MemoryMapPause<'_>,
+) -> StoreResult<(bool, RemainingData)> {
+    if excess_bytes(conn, path)? > 0 {
+        memory_map.pause()?;
+    }
+    // `TRUNCATE` blocks writers while it copies, so a `PASSIVE` checkpoint,
+    // which does not, copies most of the content first.
+    let copied = checkpoint(conn, "PASSIVE")?;
+    // Holding the writer mutex keeps the files still while they are checked.
+    store.with_conn(|_writer| {
+        let mut wal_truncated = copied && checkpoint(conn, "TRUNCATE")?;
+        if wal_truncated && excess_bytes(conn, path)? > 0 && commit_unchanged_header(conn)? {
+            wal_truncated = checkpoint(conn, "TRUNCATE")?;
+        }
+        Ok((wal_truncated, measure_remaining(conn, path)?))
+    })
+}
+
+/// Bytes of the main file beyond the last page of the database.
+fn excess_bytes(conn: &Connection, path: &Path) -> StoreResult<u64> {
+    let page_count: u64 = pragma_i64(conn, "page_count")?.try_into().unwrap_or(0);
+    let page_size: u64 = pragma_i64(conn, "page_size")?.try_into().unwrap_or(0);
+    let file_bytes = std::fs::metadata(path)?.len();
+    Ok(file_bytes.saturating_sub(page_count.saturating_mul(page_size)))
+}
+
+/// Commits the first page without changing any data, by setting `user_version`
+/// to the value it already has. Returns `false` if the database was locked.
+fn commit_unchanged_header(conn: &mut Connection) -> StoreResult<bool> {
+    let mut commit = || -> StoreResult<()> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let user_version = pragma_i64(&tx, "user_version")?;
+        tx.execute_batch(&format!("PRAGMA user_version = {user_version};"))?;
+        Ok(tx.commit()?)
+    };
+    match commit() {
+        Ok(()) => Ok(true),
+        Err(err) if is_locked_store_error(&err) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn measure_remaining(conn: &Connection, path: &Path) -> StoreResult<RemainingData> {
+    Ok(RemainingData {
+        compaction_pending: auto_vacuum_mode(conn)? != AUTO_VACUUM_INCREMENTAL,
+        index_purge_pending: conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM fts_purge_queue)",
+            [],
+            |row| row.get(0),
+        )?,
+        excess_bytes: excess_bytes(conn, path)?,
+        free_pages: pragma_i64(conn, "freelist_count")?,
+        wal_bytes: wal_bytes(path)?,
+    })
+}
+
+/// Size of the `-wal` file, or `0` if there is none.
+fn wal_bytes(path: &Path) -> StoreResult<u64> {
+    match std::fs::metadata(sidecar_path(path, "-wal")) {
+        Ok(metadata) => Ok(metadata.len()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn is_disk_full(err: &StoreError) -> bool {
@@ -517,8 +679,43 @@ mod tests {
                 .expect("maintenance pass");
             assert_eq!(report.compaction, CompactionOutcome::InsufficientSpace);
             assert!(report.wal_truncated, "the WAL is truncated regardless");
+            assert!(
+                report.remaining.is_some_and(|left| left.compaction_pending)
+                    && !report.deleted_data_is_gone(),
+                "old remnants may still be there: {report:?}"
+            );
             assert_eq!(auto_vacuum_on_disk(&store), 0);
         }
+    }
+
+    #[test]
+    fn compaction_waits_until_nothing_was_written_for_the_quiet_period() {
+        let (_dir, store) = open_store_without_auto_vacuum();
+        let weak = Arc::downgrade(&store);
+        let cancel = IntegrityCheckCancel::new();
+        let quiet_period = Duration::from_secs(120);
+        let mut maintenance = StorageMaintenance::new().with_compaction_quiet_period(quiet_period);
+        maintenance.available_space = |_| Ok(u64::MAX);
+
+        let report = maintenance.run(&weak, &cancel).expect("first pass");
+        assert_eq!(report.compaction, CompactionOutcome::NotNeeded);
+        assert_eq!(auto_vacuum_on_disk(&store), 0);
+
+        let before_write = Instant::now();
+        store.set_setting("test.key", "value").expect("write");
+        let report = maintenance.run(&weak, &cancel).expect("pass after a write");
+        assert_eq!(report.compaction, CompactionOutcome::NotNeeded);
+        assert!(
+            maintenance.quiet_since >= Some(before_write),
+            "a write must restart the quiet period"
+        );
+
+        // Shorten the period instead of waiting for it.
+        maintenance.compaction_quiet_period = Duration::from_millis(1);
+        std::thread::sleep(Duration::from_millis(5));
+        let report = maintenance.run(&weak, &cancel).expect("quiet pass");
+        assert_eq!(report.compaction, CompactionOutcome::Completed);
+        assert!(report.deleted_data_is_gone(), "{report:?}");
     }
 
     #[test]
