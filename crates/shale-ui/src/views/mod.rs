@@ -55,8 +55,8 @@ use crate::actions::{
 };
 use crate::state::{
     AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, MentionEntry,
-    ModelPickerOption, ModelPickerTarget, PendingSend, PendingSendDispatch, ProviderPreset,
-    SendMode, SettingsTab, ShaleUiState, SlashMenuItem,
+    ModelPickerOption, ModelPickerTarget, ModelSelection, PendingSend, PendingSendDispatch,
+    ProviderPreset, SendMode, SettingsTab, ShaleUiState, SlashMenuItem,
 };
 use crate::theme::{
     ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_typography,
@@ -535,6 +535,7 @@ impl ShaleRootView {
                         let input = input_state.read(cx);
                         (input.value(), input.cursor())
                     };
+                    this.drop_draft_model_if_composer_empty(cx);
                     let matches = this.state.filtered_slash_menu_items(&val);
                     this.state.slash_menu_open = !matches.is_empty();
                     if this.state.slash_menu_selected >= matches.len() {
@@ -563,11 +564,9 @@ impl ShaleRootView {
                         this.apply_selected_mention(window, cx);
                         return;
                     }
-                    let should_send = match this.state.send_mode {
-                        SendMode::EnterSends => *secondary || !*shift,
-                        SendMode::ModEnterSends => *secondary,
-                    };
-                    if should_send {
+                    // Cmd/Ctrl+Enter also dispatches `SendPrompt`, which has already submitted by
+                    // now. Submitting again would send the draft that a sent edit just put back.
+                    if this.state.send_mode == SendMode::EnterSends && !*secondary && !*shift {
                         this.submit_composer(window, cx);
                     }
                 }
@@ -4475,6 +4474,8 @@ impl ShaleRootView {
     }
 
     fn sync_live_input_values(&mut self, cx: &mut Context<Self>) {
+        // Commands and removed attachments can empty the composer without a text change event.
+        self.drop_draft_model_if_composer_empty(cx);
         let live_sidebar = self.sidebar_search_input.read(cx).value();
         if live_sidebar.as_ref() != self.state.sidebar_search_query.as_str() {
             self.state.sidebar_search_query = live_sidebar.to_string();
@@ -4741,7 +4742,9 @@ impl ShaleRootView {
             return;
         }
 
-        if self.state.quick_ask_open {
+        // The standalone window always shows the card, even after "Open in Arena" clears
+        // `quick_ask_open`.
+        if self.state.quick_ask_open || self.state.standalone_quick_ask {
             match key {
                 "enter"
                     if self
@@ -5209,12 +5212,25 @@ impl ShaleRootView {
         self.active_prompt_vars.is_none()
             && self.state.editing_message_id.is_none()
             && self.state.composer_attachments.is_empty()
+            && self.state.pending_url_fetches.is_empty()
             && self.composer_input.read(cx).value().trim().is_empty()
     }
 
+    /// Forgets the model of a restored draft once the user has removed that draft, so that it
+    /// cannot apply to whatever is written next.
+    fn drop_draft_model_if_composer_empty(&mut self, cx: &App) {
+        if self.state.composer_draft_model.is_some()
+            && self.state.composer_attachments.is_empty()
+            && self.composer_input.read(cx).value().trim().is_empty()
+        {
+            self.state.composer_draft_model = None;
+        }
+    }
+
     /// Moves a failed first message into the composer, which the caller has checked is empty,
-    /// and selects the model it was written for. A Quick Ask prompt may use another model than
-    /// the chat, and must not go to that chat's provider when it is sent again.
+    /// together with the model it was written for. A Quick Ask prompt may use another model than
+    /// the chat, and must not go to that chat's provider when it is sent again. The window's own
+    /// model stays as it is, because later messages must not follow this one.
     fn move_failed_send_to_composer(
         &mut self,
         request_id: u64,
@@ -5224,11 +5240,13 @@ impl ShaleRootView {
         let Some(failed) = self.state.take_failed_send(request_id) else {
             return;
         };
-        self.state
-            .select_model_with_provider(failed.provider_id, failed.provider, failed.model_id);
+        self.state.composer_draft_model = Some(ModelSelection {
+            provider_id: failed.provider_id,
+            provider: failed.provider,
+            model_id: failed.model_id,
+        });
         self.state.composer_attachments = failed.attachments;
-        self.composer_input
-            .update(cx, |s, cx| s.set_value(failed.content, window, cx));
+        self.replace_composer_text(failed.content, window, cx);
     }
 
     /// Reopens a failed first message as an unsent draft in a blank chat, so sending it again
@@ -5243,7 +5261,11 @@ impl ShaleRootView {
             self.state.push_notification(
                 NotificationLevel::Info,
                 "Composer Not Empty",
-                "Send or clear the current draft before restoring this message.",
+                if self.state.editing_message_id.is_some() {
+                    "Send or cancel the message edit before restoring this message."
+                } else {
+                    "Send or clear the current draft before restoring this message."
+                },
             );
             self.ensure_toast_timer(cx);
             cx.notify();
@@ -5284,9 +5306,10 @@ impl ShaleRootView {
         if content.is_empty() && self.state.composer_attachments.is_empty() {
             return;
         }
+        let model = self.state.composer_model();
         if !bypass_budget_confirm
             && self.state.confirm_over_budget_send
-            && !self.state.active_provider.is_local()
+            && !model.provider.is_local()
             && self.state.monthly_spend_status() == shale_core::SpendStatus::HardLimitReached
         {
             self.state.pending_over_budget_confirm = true;
@@ -5304,6 +5327,7 @@ impl ShaleRootView {
             cache.clear();
         }
         let attachments = std::mem::take(&mut self.state.composer_attachments);
+        self.state.composer_draft_model = None;
         self.composer_input
             .update(cx, |s, cx| s.set_value("", window, cx));
 
@@ -5332,9 +5356,9 @@ impl ShaleRootView {
                 target_message_id: target_id,
                 new_content: content,
                 attachments,
-                provider_id: self.state.active_provider_id,
-                provider: self.state.active_provider,
-                model_id: self.state.active_model_id.clone(),
+                provider_id: model.provider_id,
+                provider: model.provider,
+                model_id: model.model_id,
                 params: self.state.model_params.clone(),
                 use_knowledge,
             });
@@ -5354,9 +5378,9 @@ impl ShaleRootView {
                 parent_id: None,
                 content,
                 attachments,
-                provider_id: self.state.active_provider_id,
-                provider: self.state.active_provider,
-                model_id: self.state.active_model_id.clone(),
+                provider_id: model.provider_id,
+                provider: model.provider,
+                model_id: model.model_id,
                 params: self.state.model_params.clone(),
                 use_knowledge,
             });
@@ -5371,9 +5395,9 @@ impl ShaleRootView {
                 request_id,
                 content,
                 attachments,
-                provider_id: self.state.active_provider_id,
-                provider: self.state.active_provider,
-                model_id: self.state.active_model_id.clone(),
+                provider_id: model.provider_id,
+                provider: model.provider,
+                model_id: model.model_id,
                 params: self.state.model_params.clone(),
                 use_knowledge,
             });

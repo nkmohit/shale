@@ -1748,72 +1748,300 @@ fn failed_create_does_not_merge_into_text_typed_on_the_blank_chat(cx: &mut TestA
     .unwrap();
 }
 
+type SentTarget = (String, Option<shale_core::ProviderId>, ProviderKind, String);
+
+/// Text, provider and model of every `SendMessage` emitted so far.
+fn sent_targets(commands: &Arc<Mutex<Vec<AppCommand>>>) -> Vec<SentTarget> {
+    commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|c| match c {
+            AppCommand::SendMessage {
+                content,
+                provider_id,
+                provider,
+                model_id,
+                ..
+            } => Some((content.clone(), *provider_id, *provider, model_id.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Mounts a blank window with a ready hosted and local provider, set to `window_kind`. The
+/// models are named "hosted-model" and "local-model". Returns the two provider IDs last.
+fn mount_window_with_two_providers(
+    cx: &mut TestAppContext,
+    window_kind: ProviderKind,
+) -> (
+    WindowHandle<Root>,
+    Entity<ShaleRootView>,
+    Arc<Mutex<Vec<AppCommand>>>,
+    shale_core::ProviderId,
+    shale_core::ProviderId,
+) {
+    let hosted = shale_core::ProviderConfig::for_kind(ProviderKind::OpenAi);
+    let local = shale_core::ProviderConfig::for_kind(ProviderKind::Ollama);
+    let (hosted_id, local_id) = (hosted.id, local.id);
+    let mut state = shale_ui::ShaleUiState::default();
+    state.multi_window_scoped = true;
+    state.configured_keys = vec![ProviderKind::OpenAi];
+    state.configured_provider_ids = vec![hosted_id];
+    state.providers = vec![hosted, local];
+    if window_kind.is_local() {
+        state.select_model_with_provider(Some(local_id), ProviderKind::Ollama, "local-model");
+    } else {
+        state.select_model_with_provider(Some(hosted_id), ProviderKind::OpenAi, "hosted-model");
+    }
+    let (handle, view, commands) = mount_window(cx, state);
+    (handle, view, commands, hosted_id, local_id)
+}
+
+/// Opens `prompt` from Quick Ask in a full chat with the given model, and fails the create.
+fn fail_quick_ask_promotion(
+    view: &Entity<ShaleRootView>,
+    commands: &Arc<Mutex<Vec<AppCommand>>>,
+    prompt: &str,
+    (provider_id, provider, model_id): (shale_core::ProviderId, ProviderKind, &str),
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) {
+    window.click("titlebar-quick-ask", cx);
+    let input = view.read(cx).quick_ask_input().clone();
+    input.update(cx, |s, cx| s.set_value(prompt.to_owned(), window, cx));
+    view.update(cx, |v, _| {
+        v.state_mut()
+            .select_quick_ask_model(Some(provider_id), provider, model_id);
+    });
+    window.render_frame(cx);
+    window.click("quick-ask-promote", cx);
+    window.render_frame(cx);
+    let request_id = last_create_request_id(commands);
+    apply_event(view, create_failed(request_id), window, cx);
+}
+
+/// Sends the composer's draft from a blank chat and lets its create succeed.
+fn send_draft_in_new_chat(
+    view: &Entity<ShaleRootView>,
+    commands: &Arc<Mutex<Vec<AppCommand>>>,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) {
+    window.click("composer-send-btn", cx);
+    window.render_frame(cx);
+    let (_, created) = create_succeeded(last_create_request_id(commands));
+    apply_event(view, created, window, cx);
+}
+
 #[gpui_kit::test]
-fn restoring_a_failed_quick_ask_prompt_also_restores_its_model(cx: &mut TestAppContext) {
+fn restored_hosted_message_leaves_later_messages_on_the_local_model(cx: &mut TestAppContext) {
     // From a blank chat the draft returns by itself; from an open chat it needs Restore.
     for from_open_chat in [false, true] {
-        let (handle, view, commands) = mount_blank_scoped_window(cx);
+        let (handle, view, commands, hosted_id, local_id) =
+            mount_window_with_two_providers(cx, ProviderKind::Ollama);
 
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             if from_open_chat {
                 open_existing_chat(&view, window, cx);
             }
-            let local = shale_core::ProviderConfig::for_kind(ProviderKind::Ollama);
-            let local_id = local.id;
-            assert_ne!(view.read(cx).state().active_provider, ProviderKind::Ollama);
-
-            window.click("titlebar-quick-ask", cx);
-            let input = view.read(cx).quick_ask_input().clone();
-            input.update(cx, |s, cx| s.set_value("PRIVATE PROMPT", window, cx));
-            view.update(cx, |v, _| {
-                v.state_mut().providers.push(local);
-                v.state_mut().select_quick_ask_model(
-                    Some(local_id),
-                    ProviderKind::Ollama,
-                    "local-model",
-                );
-            });
-            window.render_frame(cx);
-            window.click("quick-ask-promote", cx);
-            window.render_frame(cx);
-            apply_event(
-                &view,
-                create_failed(last_create_request_id(&commands)),
-                window,
-                cx,
-            );
+            let hosted = (hosted_id, ProviderKind::OpenAi, "hosted-model");
+            fail_quick_ask_promotion(&view, &commands, "HARMLESS", hosted, window, cx);
             if from_open_chat {
                 window.click("failed-send-restore-0", cx);
                 window.render_frame(cx);
             }
-            assert_eq!(composer_text(&view, cx), "PRIVATE PROMPT");
+            assert_eq!(composer_text(&view, cx), "HARMLESS");
+            let notice = window.find("composer-draft-model");
+            let notice = notice.label().expect("the model is announced");
+            assert!(notice.starts_with("Only this message goes to"), "{notice}");
+            assert_eq!(view.read(cx).state().active_model_id, "local-model");
 
+            send_draft_in_new_chat(&view, &commands, window, cx);
+            assert!(window.try_find("composer-draft-model").is_none());
+            open_existing_chat(&view, window, cx);
+            type_in_composer(&view, "PRIVATE", window, cx);
             window.click("composer-send-btn", cx);
-            window.render_frame(cx);
-            let (_, created) = create_succeeded(last_create_request_id(&commands));
-            apply_event(&view, created, window, cx);
-            let commands = commands.lock().unwrap();
-            let sent = commands
-                .iter()
-                .find_map(|c| match c {
-                    AppCommand::SendMessage {
-                        provider_id,
-                        provider,
-                        model_id,
-                        ..
-                    } => Some((*provider_id, *provider, model_id.as_str())),
-                    _ => None,
-                })
-                .expect("the restored prompt is sent");
+
             assert_eq!(
-                sent,
-                (Some(local_id), ProviderKind::Ollama, "local-model"),
+                sent_targets(&commands),
+                vec![
+                    (
+                        "HARMLESS".to_owned(),
+                        Some(hosted_id),
+                        ProviderKind::OpenAi,
+                        "hosted-model".to_owned()
+                    ),
+                    (
+                        "PRIVATE".to_owned(),
+                        Some(local_id),
+                        ProviderKind::Ollama,
+                        "local-model".to_owned()
+                    ),
+                ],
                 "from_open_chat = {from_open_chat}"
             );
         })
         .unwrap();
     }
+}
+
+#[gpui_kit::test]
+fn loading_preferences_does_not_move_a_restored_local_message_to_a_hosted_model(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view, commands, _, local_id) =
+        mount_window_with_two_providers(cx, ProviderKind::OpenAi);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let local = (local_id, ProviderKind::Ollama, "local-model");
+        fail_quick_ask_promotion(&view, &commands, "PRIVATE", local, window, cx);
+        assert_eq!(composer_text(&view, cx), "PRIVATE");
+
+        // Opening another window makes the engine send the saved settings to every window.
+        let preferences = view.read(cx).state().to_preferences();
+        assert_eq!(preferences.active_provider, ProviderKind::OpenAi);
+        apply_event(
+            &view,
+            CoreEvent::PreferencesLoaded { preferences },
+            window,
+            cx,
+        );
+        assert!(window.try_find("composer-draft-model").is_some());
+
+        send_draft_in_new_chat(&view, &commands, window, cx);
+        assert_eq!(
+            sent_targets(&commands),
+            vec![(
+                "PRIVATE".to_owned(),
+                Some(local_id),
+                ProviderKind::Ollama,
+                "local-model".to_owned()
+            )]
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn restored_hosted_message_stays_local_under_the_local_private_preset(cx: &mut TestAppContext) {
+    let (handle, view, commands, hosted_id, _) =
+        mount_window_with_two_providers(cx, ProviderKind::Ollama);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let preset = shale_core::builtin_presets()
+            .into_iter()
+            .find(|p| p.name == "Local Private")
+            .expect("built-in preset");
+        let preset_id = preset.id;
+        let hosted = (hosted_id, ProviderKind::OpenAi, "hosted-model");
+        fail_quick_ask_promotion(&view, &commands, "QUESTION", hosted, window, cx);
+        // Another window selects the preset while the restored draft waits here.
+        apply_event(
+            &view,
+            CoreEvent::PresetsUpdated {
+                presets: vec![preset],
+                active_preset_id: Some(preset_id),
+            },
+            window,
+            cx,
+        );
+        let notice = window.find("composer-draft-model");
+        let notice = notice.label().expect("the kept model is announced");
+        assert!(
+            notice.starts_with("Local Private is on, so this message goes to"),
+            "{notice}"
+        );
+
+        send_draft_in_new_chat(&view, &commands, window, cx);
+        let sent = sent_targets(&commands);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].2, ProviderKind::Ollama);
+        assert_eq!(sent[0].3, "local-model");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn model_of_a_restored_message_ends_with_that_draft_or_a_new_choice(cx: &mut TestAppContext) {
+    for clear_draft in [true, false] {
+        let (handle, view, commands, hosted_id, local_id) =
+            mount_window_with_two_providers(cx, ProviderKind::Ollama);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let hosted = (hosted_id, ProviderKind::OpenAi, "hosted-model");
+            fail_quick_ask_promotion(&view, &commands, "HARMLESS", hosted, window, cx);
+            if clear_draft {
+                type_in_composer(&view, "", window, cx);
+            } else {
+                view.update(cx, |v, _| {
+                    v.state_mut().select_model_with_provider(
+                        Some(local_id),
+                        ProviderKind::Ollama,
+                        "local-model",
+                    );
+                });
+            }
+            type_in_composer(&view, "PRIVATE", window, cx);
+            assert!(window.try_find("composer-draft-model").is_none());
+
+            send_draft_in_new_chat(&view, &commands, window, cx);
+            let sent = sent_targets(&commands);
+            assert_eq!(sent.len(), 1);
+            assert_eq!(
+                sent[0].2,
+                ProviderKind::Ollama,
+                "clear_draft = {clear_draft}"
+            );
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn mod_enter_during_an_edit_sends_the_edit_and_keeps_the_draft(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_blank_scoped_window(cx);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let chat = open_existing_chat(&view, window, cx);
+        view.update(cx, |v, _| {
+            let state = v.state_mut();
+            let tree = state.active_tree.as_mut().expect("chat is open");
+            let message_id = tree
+                .insert_message(Message::user(chat, None, "SENT"))
+                .unwrap();
+            let _ = state.begin_message_edit(message_id, "UNSENT DRAFT");
+        });
+        type_in_composer(&view, "EDITED", window, cx);
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| s.focus(window, cx));
+        window.render_frame(cx);
+        commands.lock().unwrap().clear();
+        window.press(&mod_shortcut("enter"), cx);
+    })
+    .unwrap();
+    // The input's own Enter event is delivered only after the window update above.
+    cx.run_until_parked();
+
+    cx.update_window(handle.into(), |_, _, cx| {
+        assert_eq!(composer_text(&view, cx), "UNSENT DRAFT");
+    })
+    .unwrap();
+    assert!(sent_messages(&commands).is_empty());
+    let commands = commands.lock().unwrap();
+    let edits: Vec<_> = commands
+        .iter()
+        .filter_map(|c| match c {
+            AppCommand::EditAndBranch { new_content, .. } => Some(new_content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(edits, ["EDITED"]);
 }
 
 #[gpui_kit::test]

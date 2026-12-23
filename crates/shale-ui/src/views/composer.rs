@@ -296,8 +296,9 @@ impl ShaleRootView {
         let model_pill_w = composer_model_pill_width(center_w);
         let preset_pill_max_w = composer_preset_pill_max_width(center_w);
 
-        let model_label = self.state.active_model_short_name();
-        let provider = self.state.active_provider;
+        let composer_model = self.state.composer_model();
+        let model_label = self.state.model_short_name(&composer_model);
+        let provider = composer_model.provider;
         let preset_name = self
             .state
             .active_preset()
@@ -1287,6 +1288,25 @@ impl ShaleRootView {
                                 ),
                         ),
                 );
+        }
+
+        // A restored draft can go to another model than the rest of the window. Say so up front.
+        if let Some(notice) = self.state.composer_draft_model_notice() {
+            card = card.child(
+                div()
+                    .id("composer-draft-model")
+                    .test_support()
+                    .aria_label(notice.clone())
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .bg(p.surface)
+                    .border_b_1()
+                    .border_color(p.border_subtle)
+                    .text_size(px(12.))
+                    .text_color(p.foreground)
+                    .child(notice),
+            );
         }
 
         if let Some(ref active_vars) = self.active_prompt_vars {

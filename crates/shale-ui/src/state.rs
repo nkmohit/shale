@@ -354,6 +354,14 @@ pub fn next_create_conversation_request_id() -> u64 {
     NEXT_CREATE_CONVERSATION_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// A model together with the provider instance that serves it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ModelSelection {
+    pub(crate) provider_id: Option<ProviderId>,
+    pub(crate) provider: ProviderKind,
+    pub(crate) model_id: String,
+}
+
 /// Queued outgoing message awaiting its correlated [`CoreEvent::ConversationCreated`] event.
 #[derive(Debug, Clone)]
 pub struct PendingSend {
@@ -770,6 +778,8 @@ pub struct ToastMessage {
 struct ComposerDraft {
     text: String,
     attachments: Vec<Attachment>,
+    /// See [`ShaleUiState::composer_draft_model`].
+    model: Option<ModelSelection>,
     /// `@url` pages still loading for this draft; see [`ShaleUiState::pending_url_fetches`].
     pending_url_fetches: Vec<String>,
 }
@@ -1886,6 +1896,9 @@ pub struct ShaleUiState {
     pub composer_attachments: Vec<Attachment>,
     /// Draft replaced by [`Self::begin_message_edit`], restored by [`Self::end_message_edit`].
     stashed_composer_draft: Option<ComposerDraft>,
+    /// Model the restored draft in the composer was written for. It applies to that one message
+    /// and never changes the window's own model. Read it through [`Self::composer_model`].
+    pub(crate) composer_draft_model: Option<ModelSelection>,
     pub arena_session: Option<ArenaSession>,
     pub arena_slots: Vec<ArenaTarget>,
     pub arena_slots_customized: bool,
@@ -2050,6 +2063,7 @@ impl Default for ShaleUiState {
             editing_message_id: None,
             composer_attachments: Vec::new(),
             stashed_composer_draft: None,
+            composer_draft_model: None,
             arena_session: None,
             arena_slots: Vec::new(),
             arena_slots_customized: false,
@@ -2710,19 +2724,94 @@ impl ShaleUiState {
     /// Looks up the active [`ModelInfo`] from the loaded catalog.
     #[must_use]
     pub fn active_model_info(&self) -> Option<&ModelInfo> {
+        self.model_info(self.active_provider, &self.active_model_id)
+    }
+
+    fn model_info(&self, provider: ProviderKind, model_id: &str) -> Option<&ModelInfo> {
         self.models
             .iter()
-            .find(|m| m.id == self.active_model_id && m.provider_kind == self.active_provider)
-            .or_else(|| self.models.iter().find(|m| m.id == self.active_model_id))
+            .find(|m| m.id == model_id && m.provider_kind == provider)
+            .or_else(|| self.models.iter().find(|m| m.id == model_id))
     }
 
     /// Returns a compact display label for the currently selected model.
     #[must_use]
     pub fn active_model_short_name(&self) -> String {
-        self.active_model_info().map_or_else(
-            || short_model_label(&self.active_model_id),
-            |m| m.display_name.clone(),
-        )
+        self.model_short_name(&self.window_model())
+    }
+
+    /// Returns a compact display label for `model`.
+    pub(crate) fn model_short_name(&self, model: &ModelSelection) -> String {
+        self.model_info(model.provider, &model.model_id)
+            .map_or_else(
+                || short_model_label(&model.model_id),
+                |m| m.display_name.clone(),
+            )
+    }
+
+    /// The model selected for this window.
+    fn window_model(&self) -> ModelSelection {
+        ModelSelection {
+            provider_id: self.active_provider_id,
+            provider: self.active_provider,
+            model_id: self.active_model_id.clone(),
+        }
+    }
+
+    /// The model the message in the composer is sent to: the one a restored draft was written
+    /// for, else the window's.
+    ///
+    /// The active preset is checked on every call rather than once on restore, because another
+    /// window can switch it while the draft waits.
+    pub(crate) fn composer_model(&self) -> ModelSelection {
+        self.composer_draft_model
+            .as_ref()
+            .filter(|model| self.local_preset_blocking(model).is_none())
+            .cloned()
+            .unwrap_or_else(|| self.window_model())
+    }
+
+    /// The active preset, if it promises local models (such as "Local Private") and `model` is
+    /// hosted.
+    fn local_preset_blocking(&self, model: &ModelSelection) -> Option<&AssistantPreset> {
+        self.active_preset().filter(|preset| {
+            preset
+                .default_provider
+                .is_some_and(|provider| provider.is_local())
+                && !model.provider.is_local()
+        })
+    }
+
+    /// Tells the user which model a restored draft goes to when that is not obvious: it differs
+    /// from the window's model, or the active preset does not allow it.
+    pub(crate) fn composer_draft_model_notice(&self) -> Option<String> {
+        let window_model = self.window_model();
+        let draft_model = self
+            .composer_draft_model
+            .as_ref()
+            .filter(|model| **model != window_model)?;
+        let describe = |model: &ModelSelection| {
+            let provider = self
+                .providers
+                .iter()
+                .find(|config| Some(config.id) == model.provider_id)
+                .map_or_else(
+                    || model.provider.display_name(),
+                    |config| config.display_name.as_str(),
+                );
+            format!("{} ({provider})", self.model_short_name(model))
+        };
+        let draft_label = describe(draft_model);
+        let window_label = describe(&window_model);
+        Some(match self.local_preset_blocking(draft_model) {
+            Some(preset) => format!(
+                "{} is on, so this message goes to {window_label}, not to {draft_label}.",
+                preset.name
+            ),
+            None => format!(
+                "Only this message goes to {draft_label}. Later messages go to {window_label}."
+            ),
+        })
     }
 
     /// Returns the currently selected assistant preset, if any.
@@ -2790,6 +2879,7 @@ impl ShaleUiState {
         let next = &self.models[(idx + 1) % self.models.len()];
         self.active_provider = next.provider_kind;
         self.active_model_id = next.id.clone();
+        self.composer_draft_model = None;
         self.sync_quick_ask_model();
     }
 
@@ -2813,6 +2903,7 @@ impl ShaleUiState {
         self.active_provider_id = provider_id;
         self.active_provider = provider;
         self.active_model_id = model_id.into();
+        self.composer_draft_model = None;
         self.sync_quick_ask_model();
     }
 
@@ -2830,6 +2921,7 @@ impl ShaleUiState {
     /// Applies an [`AssistantPreset`]'s model and parameters to active UI state.
     pub fn apply_preset(&mut self, preset: &AssistantPreset) {
         self.active_preset_id = Some(preset.id);
+        self.composer_draft_model = None;
         if let Some(provider) = preset.default_provider {
             self.active_provider = provider;
         }
@@ -2952,10 +3044,13 @@ impl ShaleUiState {
         let previous_attachments =
             std::mem::replace(&mut self.composer_attachments, target_attachments);
         let previous_url_fetches = std::mem::take(&mut self.pending_url_fetches);
+        // The edit itself uses the window's model.
+        let previous_model = self.composer_draft_model.take();
         if self.editing_message_id.replace(target_id).is_none() {
             self.stashed_composer_draft = Some(ComposerDraft {
                 text: current_text.to_owned(),
                 attachments: previous_attachments,
+                model: previous_model,
                 pending_url_fetches: previous_url_fetches,
             });
         }
@@ -2974,6 +3069,7 @@ impl ShaleUiState {
         let draft = self.stashed_composer_draft.take().unwrap_or_default();
         self.composer_attachments = draft.attachments;
         self.pending_url_fetches = draft.pending_url_fetches;
+        self.composer_draft_model = draft.model;
         self.reset_composer_transients();
         Some(draft.text)
     }
@@ -4665,8 +4761,9 @@ impl ShaleUiState {
                     .map(|p| p.system_prompt.as_str())
                     .filter(|s| !s.trim().is_empty())
             });
+        let model = self.composer_model();
         let ctx_window = self
-            .active_model_info()
+            .model_info(model.provider, &model.model_id)
             .map_or(200_000usize, |m| m.context_window as usize);
         let history_tokens = self.active_history_tokens();
 
@@ -4680,13 +4777,14 @@ impl ShaleUiState {
     }
 
     /// Estimates the USD cost for the next turn given `estimated_input_tokens` and the
-    /// active model's configured `max_tokens` (falling back to 1024 output tokens).
+    /// composer model's configured `max_tokens` (falling back to 1024 output tokens).
     #[must_use]
     pub fn estimated_next_turn_cost_usd(&self, estimated_input_tokens: usize) -> Option<f64> {
         let max_out = self.model_params.max_tokens.unwrap_or(1024);
+        let model = self.composer_model();
         estimate_turn_cost_usd(
-            self.active_provider,
-            &self.active_model_id,
+            model.provider,
+            &model.model_id,
             estimated_input_tokens,
             max_out,
         )

@@ -942,12 +942,15 @@ impl ShaleRootView {
         };
 
         let (current_pid, current_provider, current_model_id, heading) = match target {
-            ModelPickerTarget::ActiveChat => (
-                self.state.active_provider_id,
-                self.state.active_provider,
-                self.state.active_model_id.clone(),
-                "Select Model".to_owned(),
-            ),
+            ModelPickerTarget::ActiveChat => {
+                let model = self.state.composer_model();
+                (
+                    model.provider_id,
+                    model.provider,
+                    model.model_id,
+                    "Select Model".to_owned(),
+                )
+            }
             ModelPickerTarget::ArenaSlot(slot_idx) => {
                 let current_targets = self.state.resolved_arena_targets();
                 let (pid, kind, mid) = current_targets
