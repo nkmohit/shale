@@ -345,6 +345,9 @@ pub struct KnowledgeCitation {
     pub citation_index: usize,
     /// Owning knowledge folder identifier.
     pub folder_id: String,
+    /// Display name of the owning knowledge folder.
+    #[serde(default)]
+    pub folder_name: String,
     /// Forward-slash-normalized path relative to the knowledge folder root.
     pub relative_path: String,
     /// 1-indexed inclusive starting line number.
@@ -521,6 +524,11 @@ pub enum AppCommand {
     /// Appends a user message and initiates streaming assistant generation.
     SendMessage {
         conversation_id: ConversationId,
+        /// Optional explicit parent message to branch or reply from.
+        ///
+        /// When `None`, the engine appends to the conversation's active leaf at execution
+        /// time so queued branch mutations (such as [`AppCommand::CompactBranch`] or
+        /// [`AppCommand::SwitchBranch`]) take effect first.
         parent_id: Option<MessageId>,
         content: String,
         attachments: Vec<Attachment>,
