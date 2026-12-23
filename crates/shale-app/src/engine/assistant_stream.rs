@@ -230,11 +230,13 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         }
 
         // Images are replayed on every turn, and those stored by older versions or imported
-        // still hold their metadata. Only the request is cleaned, not the stored message. An
-        // image that cannot be cleaned is replaced by a note.
+        // still hold their metadata. The request and the cached tree get the cleaned image, the
+        // stored message does not change. An image that cannot be cleaned is replaced by a note.
         if history.iter().any(|msg| !msg.attachments.is_empty()) {
+            let task_state = Arc::clone(&state);
             let cleaned = tokio::task::spawn_blocking(move || {
                 let omitted = clean_history_images(&mut history);
+                task_state.cache_cleaned_images(conversation_id, &history);
                 (history, omitted)
             })
             .await;

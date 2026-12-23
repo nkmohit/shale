@@ -251,6 +251,36 @@ async fn photo_metadata_is_neither_sent_nor_stored() {
         assert_clean_and_upright(attachment.data_base64.as_deref().expect("data"));
     }
 
+    // The cached conversation now holds the cleaned photo, so later turns do not rotate and
+    // encode it again. The stored message and the image that cannot be cleaned are unchanged.
+    engine
+        .send(AppCommand::SelectConversation {
+            conversation_id: conversation.id,
+        })
+        .expect("select");
+    let cached_tree = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let CoreEvent::ConversationLoaded { tree } =
+                events.recv().await.expect("engine event")
+            {
+                break tree;
+            }
+        }
+    })
+    .await
+    .expect("conversation is loaded");
+    let cached = cached_tree.get(old_message.id).expect("old message");
+    assert_eq!(cached.content, old_message.content);
+    assert_eq!(cached.attachments.len(), 2);
+    let cached_photo = cached.attachments[0].data_base64.as_deref().expect("data");
+    assert_clean_and_upright(cached_photo);
+    assert_eq!(sent_images(&body)[0], cached_photo);
+    assert_eq!(cached.attachments[1], old_message.attachments[1]);
+    assert_eq!(
+        tree.get(old_message.id).expect("old message").attachments,
+        old_message.attachments
+    );
+
     // An edit resends the attachments of the old message, and stores them again.
     engine
         .send(AppCommand::EditAndBranch {
