@@ -10,8 +10,10 @@ use crate::analytics::{CostPeriod, CostSummary, SearchHit};
 use crate::arena::ArenaSession;
 use crate::context_budget::SpendScope;
 use crate::ids::{
-    ArenaSessionId, ConversationId, FolderId, MessageId, PresetId, ProviderId, ToolCallId, WindowId,
+    ArenaSessionId, AttachmentId, ConversationId, FolderId, MessageId, PresetId, ProviderId,
+    ToolCallId, WindowId,
 };
+use crate::image_tokens::ImageSize;
 use crate::mcp::{
     McpServerConfig, McpServerStatus, McpToolSpec, ToolCallRecord, parse_scoped_tool_key,
 };
@@ -791,6 +793,25 @@ pub enum AppCommand {
     },
 }
 
+/// Token facts that the engine works out in the background for the context gauge.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TokenMeasurement {
+    /// Sizes of attached images. Sent before the event that carries the images.
+    Images {
+        sizes: Vec<(AttachmentId, ImageSize)>,
+    },
+    /// Estimated cost of all tool definitions. Sent before [`CoreEvent::McpServersUpdated`].
+    ToolSchemas { tokens: usize },
+    /// Estimate of a finished request next to the input tokens the provider reported for it.
+    Request {
+        provider: ProviderKind,
+        model_id: String,
+        estimated_tokens: usize,
+        reported_input_tokens: u64,
+    },
+}
+
 /// Events emitted by the background engine and consumed by the UI thread.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CoreEvent {
@@ -816,6 +837,8 @@ pub enum CoreEvent {
         conversation_id: ConversationId,
         message: Box<Message>,
     },
+    /// New input for the context gauge.
+    TokensMeasured(TokenMeasurement),
     /// Incremental streamed text and/or reasoning chunk for an assistant message.
     StreamDelta {
         conversation_id: ConversationId,

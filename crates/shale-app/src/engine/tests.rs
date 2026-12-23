@@ -209,6 +209,7 @@ pub(super) fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<
         provider_cache: Mutex::new(ProviderClientCache::default()),
         http_client_pool: Arc::new(HttpClientPool::new()),
         saved_always_allow: Mutex::new(Vec::new()),
+        image_sizes: Mutex::new(HashMap::new()),
         preferences: Mutex::new(AppPreferences::default()),
         manually_renamed_conversations: Mutex::new(HashSet::new()),
         budget_alert_state: Mutex::new(BudgetAlertState::default()),

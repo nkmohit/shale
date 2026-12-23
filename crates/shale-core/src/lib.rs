@@ -12,6 +12,7 @@ pub mod error;
 pub mod events;
 pub mod filename;
 pub mod ids;
+pub mod image_tokens;
 pub mod markdown;
 pub mod math;
 pub mod mcp;
@@ -37,13 +38,15 @@ pub use context_budget::{
     BudgetStatus, BudgetThresholds, CombinedSpendEvaluation, CompactionConfig, CompactionPlan,
     ContextBudgetBreakdown, ContextWindowBudget, DEFAULT_AUTO_TITLE_MAX_CHARS,
     DEFAULT_COMPACTION_SUGGEST_PCT, DEFAULT_CRITICAL_THRESHOLD_PCT, DEFAULT_WARNING_THRESHOLD_PCT,
-    FALLBACK_CONVERSATION_TITLE, SpendEvaluation, SpendGuardrail, SpendScope, SpendStatus,
+    FALLBACK_CONVERSATION_TITLE, KNOWLEDGE_RESERVE_TOKENS, MAX_KNOWLEDGE_CONTEXT_CHARS,
+    RequestContents, SpendEvaluation, SpendGuardrail, SpendScope, SpendStatus,
     build_compaction_prompt, calculate_context_budget,
     calculate_context_budget_from_history_tokens,
     calculate_context_budget_from_history_tokens_with_thresholds,
-    calculate_context_budget_with_thresholds, evaluate_session_and_monthly_spend,
-    generate_auto_title, generate_auto_title_with_max_chars, plan_branch_compaction,
-    plan_branch_compaction_for_budget, truncate_conversation_title,
+    calculate_context_budget_with_thresholds, calibration_factor,
+    evaluate_session_and_monthly_spend, generate_auto_title, generate_auto_title_with_max_chars,
+    plan_branch_compaction, plan_branch_compaction_for_budget, reserved_output_tokens,
+    truncate_conversation_title,
 };
 pub use diff::{
     ArtifactKind, DetectedArtifact, DiffHunk, DiffLine, DiffStats, LineDiff,
@@ -58,13 +61,14 @@ pub use events::{
     DiscoveredRuntimeSummary, ExportFormat, GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary,
     IndexedFileEntry, KnowledgeCitation, KnowledgeEmbeddingConfig, KnowledgeFolderSummary,
     KnowledgePreviewHit, MAX_RESPONSE_HEADER_TIMEOUT_SECS, MIN_RESPONSE_HEADER_TIMEOUT_SECS,
-    NotificationLevel, SearchIndexStatus, SendMode, UpdateCheckStatus,
+    NotificationLevel, SearchIndexStatus, SendMode, TokenMeasurement, UpdateCheckStatus,
 };
 pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file_name};
 pub use ids::{
     ArenaSessionId, AttachmentId, ConversationId, FolderId, MessageId, PresetId, ProviderId,
     ToolCallId, WindowId,
 };
+pub use image_tokens::{ImageSize, ImageTokenRule};
 pub use markdown::{
     MarkdownBlock, MarkdownBlockKind, RichBlock, split_frozen_and_tail, split_markdown_blocks,
     split_rich_blocks, split_rich_frozen_and_tail,
@@ -111,8 +115,10 @@ pub use theme::{
 };
 pub use tokens::{
     ContextBudget, IMAGE_ATTACHMENT_ESTIMATE_TOKENS, MAX_INLINE_TEXT_ATTACHMENT_BYTES,
-    MESSAGE_OVERHEAD_TOKENS, TokenEstimator, estimate_attachment_tokens, estimate_context_usage,
-    estimate_message_tokens, estimate_next_turn_budget, estimate_tokens, estimate_turn_cost_usd,
+    MESSAGE_OVERHEAD_TOKENS, TokenEstimator, estimate_attachment_tokens,
+    estimate_attachment_tokens_for, estimate_context_usage, estimate_message_tokens,
+    estimate_message_tokens_for, estimate_message_tokens_without_images, estimate_next_turn_budget,
+    estimate_tokens, estimate_tool_schema_tokens, estimate_turn_cost_usd, inline_image_data,
 };
 pub use tree::{
     Attachment, AttachmentKind, Conversation, ConversationTree, Folder, InChatMatch, Message,

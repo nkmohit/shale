@@ -493,6 +493,9 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             let round_index = u32::try_from(round).unwrap_or(u32::MAX);
             let round_span = (round_index, round_content_start, round_content_end);
             total_usage = combine_usage(total_usage, round_usage);
+            if let Some(usage) = &round_usage {
+                state.emit_request_measurement(&chat_req, provider_kind, usage);
+            }
 
             if cancel.is_cancelled() {
                 finalize_cancelled(

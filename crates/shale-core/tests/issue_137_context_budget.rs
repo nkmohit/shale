@@ -4,9 +4,10 @@
 
 use shale_core::{
     Attachment, AttachmentId, AttachmentKind, BudgetStatus, CompactionConfig, ConversationId,
-    IMAGE_ATTACHMENT_ESTIMATE_TOKENS, MAX_INLINE_TEXT_ATTACHMENT_BYTES, Message, MessageStatus,
-    ProviderKind, calculate_context_budget, estimate_attachment_tokens, estimate_context_usage,
-    estimate_message_tokens, estimate_tokens, plan_branch_compaction_for_budget,
+    IMAGE_ATTACHMENT_ESTIMATE_TOKENS, ImageTokenRule, MAX_INLINE_TEXT_ATTACHMENT_BYTES, Message,
+    MessageStatus, ProviderKind, calculate_context_budget, estimate_attachment_tokens,
+    estimate_context_usage, estimate_message_tokens, estimate_tokens,
+    plan_branch_compaction_for_budget,
 };
 
 fn base64_encode(input: &[u8]) -> String {
@@ -244,10 +245,11 @@ fn image_attachments_use_vision_tile_estimate_not_raw_bytes() {
         None,
     );
 
-    assert_eq!(
-        estimate_attachment_tokens(&img_with_data),
-        IMAGE_ATTACHMENT_ESTIMATE_TOKENS
-    );
+    // The header is cut off, so the size is unknown and the estimate errs on the high side
+    // (#557), but it still does not follow the 15 MB of raw data.
+    let unknown_size = estimate_attachment_tokens(&img_with_data);
+    assert_eq!(unknown_size, ImageTokenRule::default().tokens(None));
+    assert!((1_000..10_000).contains(&unknown_size));
     assert_eq!(
         estimate_attachment_tokens(&img_metadata_only),
         IMAGE_ATTACHMENT_ESTIMATE_TOKENS

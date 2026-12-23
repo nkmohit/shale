@@ -19,6 +19,7 @@ mod mcp;
 mod models;
 mod providers;
 mod quick_ask;
+mod request_tokens;
 mod scheduler;
 mod secret_upgrade;
 mod settings;
@@ -100,7 +101,9 @@ const PREFERENCES_SETTING_KEY: &str = "ui.preferences.v1";
 const DEFAULT_KNOWLEDGE_TOP_K: usize = 6;
 
 /// Maximum character budget for formatted local knowledge citations injected into system context.
-const DEFAULT_KNOWLEDGE_CONTEXT_CHARS: usize = 8_000;
+///
+/// The context gauge reserves room for the same amount.
+const DEFAULT_KNOWLEDGE_CONTEXT_CHARS: usize = shale_core::MAX_KNOWLEDGE_CONTEXT_CHARS;
 
 /// Shown when a tool call is cut off by the output token limit and is not run.
 const TRUNCATED_TOOL_CALL_REASON: &str = "The model output was cut off by the token limit before the tool call finished. The tool was not executed.";
@@ -418,6 +421,8 @@ struct EngineState {
     provider_cache: Mutex<ProviderClientCache>,
     http_client_pool: Arc<HttpClientPool>,
     saved_always_allow: Mutex<Vec<String>>,
+    /// Sizes read from image headers, `None` when a header could not be read.
+    image_sizes: Mutex<HashMap<shale_core::AttachmentId, Option<shale_core::ImageSize>>>,
     preferences: Mutex<AppPreferences>,
     manually_renamed_conversations: Mutex<HashSet<ConversationId>>,
     budget_alert_state: Mutex<BudgetAlertState>,
@@ -502,6 +507,7 @@ impl ShaleEngine {
             provider_cache: Mutex::new(ProviderClientCache::default()),
             http_client_pool: Arc::new(HttpClientPool::new()),
             saved_always_allow: Mutex::new(Vec::new()),
+            image_sizes: Mutex::new(HashMap::new()),
             preferences: Mutex::new(AppPreferences::default()),
             manually_renamed_conversations: Mutex::new(HashSet::new()),
             budget_alert_state: Mutex::new(BudgetAlertState::default()),
@@ -557,6 +563,7 @@ impl ShaleEngine {
 
 impl EngineState {
     fn emit(&self, event: CoreEvent) {
+        self.emit_image_sizes_for(&event);
         if self.event_broadcast_tx.receiver_count() > 0 {
             let _ = self.event_broadcast_tx.send(event.clone());
         }

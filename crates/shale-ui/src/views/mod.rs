@@ -3671,14 +3671,18 @@ impl ShaleRootView {
                         );
                         continue;
                     };
-                    let dims = parse_image_dimensions(&img.bytes)
-                        .map(|(w, h)| format!("-{w}x{h}"))
-                        .unwrap_or_default();
+                    let id = AttachmentId::new();
+                    let size = parse_image_dimensions(&img.bytes);
+                    if let Some((width, height)) = size {
+                        self.state
+                            .record_image_size(id, shale_core::ImageSize { width, height });
+                    }
+                    let dims = size.map(|(w, h)| format!("-{w}x{h}")).unwrap_or_default();
                     let name = format!("pasted-image{dims}.{ext}");
                     let size_bytes = img.bytes.len() as u64;
                     let data_base64 = encode_base64(&img.bytes);
                     self.state.composer_attachments.push(Attachment {
-                        id: AttachmentId::new(),
+                        id,
                         name,
                         mime_type: mime_type.to_owned(),
                         kind: AttachmentKind::Image,

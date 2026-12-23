@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::MessageId;
+use crate::provider::ProviderKind;
 use crate::text::{grapheme_count, truncate_graphemes};
 use crate::tokens::{
     MESSAGE_OVERHEAD_TOKENS, estimate_attachment_tokens, estimate_message_tokens, estimate_tokens,
@@ -21,6 +22,19 @@ pub const DEFAULT_WARNING_THRESHOLD_PCT: f64 = 75.0;
 
 /// Default percentage threshold at which context utilization transitions to [`BudgetStatus::Critical`].
 pub const DEFAULT_CRITICAL_THRESHOLD_PCT: f64 = 90.0;
+
+/// Maximum characters of knowledge passages added to the system prompt of one turn.
+pub const MAX_KNOWLEDGE_CONTEXT_CHARS: usize = 8_000;
+
+/// Tokens set aside for knowledge passages, which are only looked up after sending.
+///
+/// Assumes three characters per token, denser than English prose, because notes and code
+/// contain many symbols.
+pub const KNOWLEDGE_RESERVE_TOKENS: usize = MAX_KNOWLEDGE_CONTEXT_CHARS.div_ceil(3);
+
+/// Requests below this estimate are too small to calibrate against: fixed costs that the
+/// provider adds would dominate the ratio.
+const MIN_CALIBRATION_TOKENS: usize = 1_000;
 
 /// Default utilization percentage at which UI surfaces a branch-compaction chip.
 pub const DEFAULT_COMPACTION_SUGGEST_PCT: f64 = 85.0;
@@ -69,6 +83,12 @@ pub struct ContextBudgetBreakdown {
     pub history_tokens: usize,
     pub attachment_tokens: usize,
     pub draft_tokens: usize,
+    /// Definitions of the MCP tools offered with the request.
+    #[serde(default)]
+    pub tools_tokens: usize,
+    /// Room for knowledge passages that are looked up when the request is sent.
+    #[serde(default)]
+    pub retrieval_tokens: usize,
 }
 
 impl ContextBudgetBreakdown {
@@ -79,7 +99,110 @@ impl ContextBudgetBreakdown {
             .saturating_add(self.history_tokens)
             .saturating_add(self.attachment_tokens)
             .saturating_add(self.draft_tokens)
+            .saturating_add(self.tools_tokens)
+            .saturating_add(self.retrieval_tokens)
     }
+
+    /// Multiplies every component by a factor from [`calibration_factor`].
+    #[must_use]
+    pub fn scaled(self, factor: f64) -> Self {
+        let scale = |tokens: usize| (tokens as f64 * factor).round() as usize;
+        Self {
+            system_tokens: scale(self.system_tokens),
+            history_tokens: scale(self.history_tokens),
+            attachment_tokens: scale(self.attachment_tokens),
+            draft_tokens: scale(self.draft_tokens),
+            tools_tokens: scale(self.tools_tokens),
+            retrieval_tokens: scale(self.retrieval_tokens),
+        }
+    }
+}
+
+/// Everything a request carries. The composer gauge fills it with the next request, and the
+/// engine with the one it just sent, so both are estimated by [`Self::breakdown`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RequestContents<'a> {
+    pub system_prompt: Option<&'a str>,
+    pub history_tokens: usize,
+    pub draft_text: &'a str,
+    /// Tokens of each attachment staged with the draft.
+    pub draft_attachment_tokens: &'a [usize],
+    pub tools_tokens: usize,
+    pub retrieval_tokens: usize,
+}
+
+impl RequestContents<'_> {
+    /// Estimates the prompt tokens of each part of the request.
+    #[must_use]
+    pub fn breakdown(&self) -> ContextBudgetBreakdown {
+        let system_tokens = self
+            .system_prompt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or(0, |prompt| {
+                MESSAGE_OVERHEAD_TOKENS.saturating_add(estimate_tokens(prompt))
+            });
+        let draft_tokens = if self.draft_text.is_empty() && self.draft_attachment_tokens.is_empty()
+        {
+            0
+        } else {
+            MESSAGE_OVERHEAD_TOKENS.saturating_add(estimate_tokens(self.draft_text))
+        };
+        ContextBudgetBreakdown {
+            system_tokens,
+            history_tokens: self.history_tokens,
+            attachment_tokens: self
+                .draft_attachment_tokens
+                .iter()
+                .fold(0, |total, &tokens| total.saturating_add(tokens)),
+            draft_tokens,
+            tools_tokens: self.tools_tokens,
+            retrieval_tokens: self.retrieval_tokens,
+        }
+    }
+}
+
+/// Output tokens that a request reserves in the context window.
+///
+/// Anthropic requires `max_tokens`, so Shale sends the model's maximum when the user set no
+/// limit. Other providers get a limit only when the user set one.
+#[must_use]
+pub fn reserved_output_tokens(
+    provider: ProviderKind,
+    max_tokens: Option<u32>,
+    model_max_output: u32,
+) -> usize {
+    let requested = match max_tokens {
+        Some(limit) => limit.max(1),
+        None if provider == ProviderKind::Anthropic => model_max_output,
+        None => return 0,
+    };
+    let reserved = if model_max_output == 0 {
+        requested
+    } else {
+        requested.min(model_max_output)
+    };
+    reserved as usize
+}
+
+/// Ratio between the input tokens a provider reported and Shale's estimate of that request.
+///
+/// Returns `None` for requests too small to compare. The ratio is limited to 0.5 to 2.0, so
+/// one odd report cannot make the gauge useless. Runtimes that may run locally can only
+/// raise the estimate, because they report fewer tokens when they cut the prompt or reuse
+/// a cached one.
+#[must_use]
+pub fn calibration_factor(
+    provider: ProviderKind,
+    estimated_tokens: usize,
+    reported_input_tokens: u64,
+) -> Option<f64> {
+    if estimated_tokens < MIN_CALIBRATION_TOKENS || reported_input_tokens == 0 {
+        return None;
+    }
+    let may_underreport = provider.is_local() || provider == ProviderKind::OpenAiCompatible;
+    let lowest = if may_underreport { 1.0 } else { 0.5 };
+    Some((reported_input_tokens as f64 / estimated_tokens as f64).clamp(lowest, 2.0))
 }
 
 /// Live context-window budget snapshot for the composer gauge and inspector telemetry.
@@ -87,15 +210,18 @@ impl ContextBudgetBreakdown {
 pub struct ContextWindowBudget {
     /// Total estimated tokens for the next turn.
     pub used_tokens: usize,
-    /// Active model context-window token limit.
+    /// Tokens the prompt may use: the model's context window minus `reserved_output_tokens`.
     pub limit_tokens: usize,
+    /// Part of the context window set aside for the reply.
+    #[serde(default)]
+    pub reserved_output_tokens: usize,
     /// Remaining headroom tokens (`limit_tokens.saturating_sub(used_tokens)`).
     pub remaining_tokens: usize,
-    /// Percentage of the context window used (`0.0..=100.0+`; `0.0` when `limit_tokens == 0`).
+    /// Percentage of `limit_tokens` used (`0.0..=100.0+`; `0.0` when `limit_tokens == 0`).
     pub utilization_pct: f64,
     /// Health classification derived from `utilization_pct`.
     pub status: BudgetStatus,
-    /// Per-component token breakdown (`system + history + attachments + draft`).
+    /// Per-component token breakdown.
     pub breakdown: ContextBudgetBreakdown,
 }
 
@@ -156,11 +282,35 @@ impl ContextWindowBudget {
         Self {
             used_tokens,
             limit_tokens,
+            reserved_output_tokens: 0,
             remaining_tokens,
             utilization_pct,
             status,
             breakdown,
         }
+    }
+
+    /// Constructs a [`ContextWindowBudget`] for a request that reserves part of the model's
+    /// `context_window` for its output.
+    #[must_use]
+    pub fn for_request(
+        breakdown: ContextBudgetBreakdown,
+        context_window: usize,
+        reserved_output_tokens: usize,
+    ) -> Self {
+        let reserved_output_tokens = reserved_output_tokens.min(context_window);
+        let mut budget = Self::from_breakdown(
+            breakdown,
+            context_window - reserved_output_tokens,
+            BudgetThresholds::default(),
+        );
+        budget.reserved_output_tokens = reserved_output_tokens;
+        // When the reply takes the whole window, any prompt is too much. Without this the
+        // gauge would look empty, because a limit of zero otherwise means "unknown".
+        if context_window > 0 && budget.limit_tokens == 0 && budget.used_tokens > 0 {
+            budget.utilization_pct = 100.0;
+        }
+        budget
     }
 
     /// Returns `true` when `used_tokens` strictly exceeds `limit_tokens`.
@@ -254,35 +404,18 @@ pub fn calculate_context_budget_from_history_tokens_with_thresholds(
     limit_tokens: usize,
     thresholds: BudgetThresholds,
 ) -> ContextWindowBudget {
-    let system_tokens = system_prompt
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map_or(0, |prompt| {
-            MESSAGE_OVERHEAD_TOKENS.saturating_add(estimate_tokens(prompt))
-        });
-
-    let mut attachment_tokens = 0usize;
-    for attachment in draft_attachments {
-        attachment_tokens =
-            attachment_tokens.saturating_add(estimate_attachment_tokens(attachment));
-    }
-
-    let draft_tokens = if draft_text.is_empty() && draft_attachments.is_empty() {
-        0
-    } else {
-        MESSAGE_OVERHEAD_TOKENS.saturating_add(estimate_tokens(draft_text))
+    let draft_attachment_tokens: Vec<usize> = draft_attachments
+        .iter()
+        .map(estimate_attachment_tokens)
+        .collect();
+    let contents = RequestContents {
+        system_prompt,
+        history_tokens,
+        draft_text,
+        draft_attachment_tokens: &draft_attachment_tokens,
+        ..RequestContents::default()
     };
-
-    ContextWindowBudget::from_breakdown(
-        ContextBudgetBreakdown {
-            system_tokens,
-            history_tokens,
-            attachment_tokens,
-            draft_tokens,
-        },
-        limit_tokens,
-        thresholds,
-    )
+    ContextWindowBudget::from_breakdown(contents.breakdown(), limit_tokens, thresholds)
 }
 
 /// Configuration for the deterministic branch compaction planner.
