@@ -191,7 +191,7 @@ Deep dive: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ## Installing the Linux Release Archive
 
-Extract the archive and run its installer as your normal user:
+Extract the archive and run its installer as your normal user, not with `sudo`. It installs for that user only:
 
 ```bash
 tar -xzf shale-<version>-x86_64-unknown-linux-gnu.tar.gz

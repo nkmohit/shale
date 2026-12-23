@@ -34,7 +34,9 @@ fn appimage_uses_an_rpath_instead_of_the_environment() {
 #[cfg(unix)]
 mod unix {
     use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+    use std::process::Output;
 
     use super::*;
 
@@ -76,37 +78,76 @@ mod unix {
         );
     }
 
-    /// Runs `install.sh` from a staged archive and returns the `Exec` value.
-    fn install(root: &Path, home: &Path, xdg_data_home: Option<&str>, data_dir: &Path) -> String {
-        let stage = root.join("stage");
-        let icon = "icons/hicolor/scalable/apps/shale.svg";
-        fs::create_dir_all(stage.join(icon).parent().unwrap()).expect("create stage");
-        fs::create_dir_all(home).expect("create home");
+    const ICON: &str = "icons/hicolor/scalable/apps/shale.svg";
+    const ENTRY: &str = "dev.shale.app.desktop";
+    const METAINFO: &str = "dev.shale.app.metainfo.xml";
+
+    /// Lays out the files of an extracted release archive in `stage`.
+    fn stage_archive(stage: &Path) {
+        fs::create_dir_all(stage.join(ICON).parent().unwrap()).expect("create stage");
         write_executable(&stage.join("shale"), "#!/bin/sh\necho shale\n");
         for (source, staged) in [
             ("packaging/linux/install.sh", "install.sh"),
-            (
-                "packaging/linux/dev.shale.app.desktop",
-                "dev.shale.app.desktop",
-            ),
-            (
-                "packaging/linux/dev.shale.app.metainfo.xml",
-                "dev.shale.app.metainfo.xml",
-            ),
-            ("packaging/assets/shale.svg", icon),
+            ("packaging/linux/dev.shale.app.desktop", ENTRY),
+            ("packaging/linux/dev.shale.app.metainfo.xml", METAINFO),
+            ("packaging/assets/shale.svg", ICON),
         ] {
             fs::copy(repo_root().join(source), stage.join(staged)).expect("stage file");
         }
+    }
+
+    /// A command that runs `program` with only `PATH` and a temporary `HOME` set.
+    fn isolated_command(program: &str, home: &Path) -> Command {
+        let mut command = Command::new(program);
+        command.env_clear().env("PATH", HOST_PATH).env("HOME", home);
+        command
+    }
+
+    fn run_installer(stage: &Path, home: &Path) -> Output {
+        isolated_command("bash", home)
+            .arg(stage.join("install.sh"))
+            .output()
+            .expect("run install.sh")
+    }
+
+    fn assert_installer_failed(output: &Output, message: &str) {
+        assert!(!output.status.success(), "{}", stdout(output));
+        assert!(!stdout(output).contains("Installed Shale"));
+        assert!(stderr(output).contains(message), "{}", stderr(output));
+    }
+
+    /// The paths that the installer writes under a default home.
+    fn installed_paths(home: &Path) -> [PathBuf; 4] {
+        let data = home.join(".local/share");
+        [
+            home.join(".local/bin/shale"),
+            data.join("applications").join(ENTRY),
+            data.join(ICON),
+            data.join("metainfo").join(METAINFO),
+        ]
+    }
+
+    /// Checks that each target folder holds the installed file and no temporary file.
+    fn assert_no_temporary_files(home: &Path) {
+        for path in installed_paths(home) {
+            let names: Vec<_> = fs::read_dir(path.parent().unwrap())
+                .expect("read target folder")
+                .map(|entry| entry.expect("folder entry").path())
+                .collect();
+            assert_eq!(names, [path]);
+        }
+    }
+
+    /// Runs `install.sh` from a staged archive and returns the `Exec` value.
+    fn install(root: &Path, home: &Path, xdg_data_home: Option<&str>, data_dir: &Path) -> String {
+        let stage = root.join("stage");
+        fs::create_dir_all(home).expect("create home");
+        stage_archive(&stage);
 
         // Twice, because running the installer again is how a user updates.
         for _ in 0..2 {
-            let mut command = Command::new("bash");
-            command
-                .arg(stage.join("install.sh"))
-                .current_dir(root)
-                .env_clear()
-                .env("PATH", HOST_PATH)
-                .env("HOME", home);
+            let mut command = isolated_command("bash", home);
+            command.arg(stage.join("install.sh")).current_dir(root);
             if let Some(value) = xdg_data_home {
                 command.env("XDG_DATA_HOME", value);
             }
@@ -119,7 +160,7 @@ mod unix {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o755);
-        assert!(data_dir.join(icon).is_file());
+        assert!(data_dir.join(ICON).is_file());
         assert!(
             data_dir
                 .join("metainfo/dev.shale.app.metainfo.xml")
@@ -171,5 +212,129 @@ mod unix {
                 dir.path().display()
             )
         );
+    }
+
+    #[test]
+    fn installer_replaces_symbolic_links_without_writing_through_them() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let home = dir.path().join("home");
+        // Links into the archive being installed, and into an older one.
+        let stage = dir.path().join("stage");
+        let older = dir.path().join("older");
+        stage_archive(&stage);
+        stage_archive(&older);
+        write_executable(&stage.join("shale"), "#!/bin/sh\necho newer\n");
+
+        for linked in [&stage, &older] {
+            let sources = [
+                linked.join("shale"),
+                linked.join(ENTRY),
+                linked.join(ICON),
+                linked.join(METAINFO),
+            ];
+            let targets = installed_paths(&home);
+            for (source, target) in sources.iter().zip(&targets) {
+                fs::create_dir_all(target.parent().unwrap()).expect("create target folder");
+                let _ = fs::remove_file(target);
+                symlink(source, target).expect("link target");
+            }
+            let before = sources.each_ref().map(|path| fs::read(path).unwrap());
+
+            // The second run updates the files that the first one put in place.
+            for _ in 0..2 {
+                assert_ok(&run_installer(&stage, &home));
+                let after = sources.each_ref().map(|path| fs::read(path).unwrap());
+                assert_eq!(after, before, "a linked file was changed");
+                for target in &targets {
+                    let metadata = fs::symlink_metadata(target).expect("installed file");
+                    assert!(metadata.is_file(), "{} is a link", target.display());
+                }
+                assert_eq!(
+                    fs::read(&targets[0]).unwrap(),
+                    fs::read(stage.join("shale")).unwrap()
+                );
+                let entry = fs::read_to_string(&targets[1]).unwrap();
+                assert!(entry.contains(&format!("Exec=\"{}\"", targets[0].display())));
+                assert_no_temporary_files(&home);
+            }
+        }
+    }
+
+    #[test]
+    fn installer_reports_a_failed_write_and_keeps_the_installed_files() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let home = dir.path().join("home");
+        let stage = dir.path().join("stage");
+        fs::create_dir_all(&home).expect("create home");
+        stage_archive(&stage);
+        assert_ok(&run_installer(&stage, &home));
+        let targets = installed_paths(&home);
+        let before = targets.each_ref().map(|path| fs::read(path).unwrap());
+
+        // Each file in turn grows past a file size limit, which makes its write
+        // fail part way as a full disk would.
+        write_executable(&stage.join("shale"), "#!/bin/sh\necho newer\n");
+        let padding = "# padding\n".repeat(20_000);
+        for grown in ["shale", ENTRY, ICON, METAINFO] {
+            let path = stage.join(grown);
+            let original = fs::read_to_string(&path).unwrap();
+            fs::write(&path, format!("{original}{padding}")).expect("grow staged file");
+            let output = isolated_command("bash", &home)
+                .args(["-c", "trap '' XFSZ; ulimit -f 64; exec bash \"$0\""])
+                .arg(stage.join("install.sh"))
+                .output()
+                .expect("run install.sh with a file size limit");
+            fs::write(&path, original).expect("restore staged file");
+
+            assert_installer_failed(&output, "did not finish");
+            let after = targets.each_ref().map(|path| fs::read(path).unwrap());
+            assert_eq!(after, before, "a failed write of {grown} changed a file");
+            assert_no_temporary_files(&home);
+        }
+    }
+
+    #[test]
+    fn installer_rejects_an_empty_source_and_a_directory_in_the_way() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let home = dir.path().join("home");
+        let stage = dir.path().join("stage");
+        fs::create_dir_all(&home).expect("create home");
+        stage_archive(&stage);
+        let targets = installed_paths(&home);
+
+        for emptied in ["shale", ENTRY, ICON, METAINFO] {
+            let path = stage.join(emptied);
+            let original = fs::read(&path).unwrap();
+            fs::write(&path, "").expect("empty staged file");
+            assert_installer_failed(&run_installer(&stage, &home), emptied);
+            fs::write(&path, original).expect("restore staged file");
+            assert!(targets.iter().all(|target| !target.exists()));
+        }
+
+        // Without a check, `mv` would put the binary inside the folder.
+        fs::create_dir(&targets[0]).expect("create folder in the way");
+        assert_installer_failed(&run_installer(&stage, &home), "is a directory");
+        assert_eq!(fs::read_dir(&targets[0]).unwrap().count(), 0);
+        assert!(targets[1..].iter().all(|target| !target.exists()));
+    }
+
+    #[test]
+    fn installer_refuses_to_run_as_root() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let home = dir.path().join("home");
+        let stage = dir.path().join("stage");
+        let fake_bin = dir.path().join("bin");
+        fs::create_dir_all(&home).expect("create home");
+        fs::create_dir_all(&fake_bin).expect("create fake bin");
+        stage_archive(&stage);
+        write_executable(&fake_bin.join("id"), "#!/bin/sh\necho 0\n");
+
+        let output = isolated_command("bash", &home)
+            .env("PATH", format!("{}:{HOST_PATH}", fake_bin.display()))
+            .arg(stage.join("install.sh"))
+            .output()
+            .expect("run install.sh as root");
+        assert_installer_failed(&output, "must not run as root");
+        assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
     }
 }
