@@ -1,0 +1,659 @@
+//! Asynchronous background engine decoupling GPUI UI views from all I/O.
+//!
+//! [`ShaleEngine`] owns the SQLite [`Store`], OS keychain [`SecretStore`],
+//! [`McpManager`], active LLM stream [`CancellationToken`]s, and active Arena
+//! sessions on a dedicated Tokio multi-thread runtime. The UI communicates
+//! exclusively via [`AppCommand`] and [`CoreEvent`] channels.
+
+mod arena;
+mod assistant_stream;
+mod attachments;
+mod bootstrap;
+mod compaction;
+mod conversations;
+mod costs;
+mod dispatch;
+mod import_export;
+mod knowledge;
+mod mcp;
+mod models;
+mod providers;
+mod quick_ask;
+mod scheduler;
+mod secret_upgrade;
+mod settings;
+mod streaming;
+mod titles;
+mod tree_cache;
+mod turns;
+
+#[cfg(test)]
+mod tests;
+
+pub use mcp::{clear_pause_after_tool_persist, pause_after_tool_persist};
+pub use settings::persisted_quick_ask_shortcut;
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use shale_core::{
+    AppCommand, AppPreferences, ArenaSessionId, ConversationId, CoreEvent, CostPeriod, ModelInfo,
+    NotificationLevel, ProviderId, ProviderKind, SecretStore,
+};
+use shale_mcp::{McpManager, ToolOutputBudget};
+use shale_providers::{DEFAULT_COALESCE_WINDOW, HttpClientPool, LocalRuntimeTarget};
+use shale_store::{MemorySecretStore, Store, default_secret_store};
+use tokio::runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle, Runtime};
+use tokio::sync::{broadcast, mpsc, watch};
+use tokio_util::sync::CancellationToken;
+
+use crate::hotkey::HotkeyRequestSender;
+use crate::rss::sample_process_rss_bytes;
+use crate::rss_sampler::{
+    AdaptiveRssConfig, RssSnapshot, RssTelemetryControl, rss_telemetry_channel,
+    run_adaptive_rss_sampler,
+};
+
+use self::arena::ArenaRun;
+use self::bootstrap::run_engine_loop;
+use self::costs::{BudgetAlertState, CostSummaryCache};
+use self::models::initial_model_catalog_map;
+use self::providers::ProviderClientCache;
+use self::quick_ask::QuickAskRun;
+use self::scheduler::{
+    BackgroundTaskRegistry, KeyedLaneMap, LaneKey, SearchCoordinator, run_search_worker,
+};
+use self::streaming::StreamRegistry;
+use self::tree_cache::TreeCache;
+
+/// Capacity of the multi-window [`CoreEvent`] broadcast fan-out channel.
+const EVENT_BROADCAST_CAPACITY: usize = 2048;
+
+/// Default interval between intermediate SQLite checkpoints while streaming.
+pub const DEFAULT_STREAM_PERSIST_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Default maximum number of consecutive MCP tool-calling rounds per turn.
+pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 10;
+
+/// Default interval for process RSS sampling while a focused window shows it.
+pub const DEFAULT_RSS_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Bounded timeout when draining a superseded or cancelled stream before mutating SQLite.
+const STREAM_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Maximum number of recently finished stream snapshots retained for load-tree overlay.
+const MAX_TERMINAL_SNAPSHOTS: usize = 64;
+
+/// Maximum number of conversation trees retained in the in-memory LRU cache.
+const MAX_CACHED_TREES: usize = 8;
+
+/// Key in `app_settings` storing the active assistant preset id.
+const ACTIVE_PRESET_SETTING_KEY: &str = "ui.active_preset_id";
+
+/// Key in `app_settings` storing user-imported Zed themes.
+const IMPORTED_THEMES_SETTING_KEY: &str = "ui.imported_themes_json";
+
+/// Key in `app_settings` storing versioned user workspace preferences.
+const PREFERENCES_SETTING_KEY: &str = "ui.preferences.v1";
+
+/// Maximum number of knowledge passages retrieved per RAG-enabled turn.
+const DEFAULT_KNOWLEDGE_TOP_K: usize = 6;
+
+/// Maximum character budget for formatted local knowledge citations injected into system context.
+const DEFAULT_KNOWLEDGE_CONTEXT_CHARS: usize = 8_000;
+
+/// Shown when a tool call is cut off by the output token limit and is not run.
+const TRUNCATED_TOOL_CALL_REASON: &str = "The model output was cut off by the token limit before the tool call finished. The tool was not executed.";
+
+/// Shown when tool arguments are not a JSON object and the call is not run.
+const INVALID_TOOL_ARGUMENTS_REASON: &str =
+    "Tool call arguments were incomplete or not a JSON object. The tool was not executed.";
+
+/// Shown when a content filter aborted the turn before tool calls can be trusted.
+const FILTERED_TOOL_CALL_REASON: &str =
+    "The model output was stopped by a content filter. The tool was not executed.";
+
+/// Per-probe timeout for concurrent local runtime discovery.
+const DEFAULT_LOCAL_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(1_200);
+
+/// Runtime tuning knobs for [`ShaleEngine`].
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    /// Probe local Ollama (`:11434`) and LM Studio (`:1234`) at startup.
+    pub auto_detect_local: bool,
+    /// Interval for periodic SQLite writes during long streaming responses.
+    pub stream_persist_interval: Duration,
+    /// Maximum number of consecutive MCP tool-call rounds in one turn.
+    pub max_tool_rounds: usize,
+    /// Coalescing window for streaming text/reasoning deltas (default 8 ms).
+    pub coalesce_window: Duration,
+    /// Interval for sampling process RSS off the UI thread while a focused window shows it.
+    pub rss_poll_interval: Duration,
+    /// Optional release endpoint override (used in tests against local loopback mock servers).
+    /// When `None`, manual update checks target `DEFAULT_GITHUB_RELEASE_URL`.
+    pub update_endpoint_override: Option<String>,
+    /// Optional base64 minisign public key replacing the compiled-in release
+    /// signing key (used in tests, which sign mock releases with throwaway keys).
+    pub update_public_key_override: Option<String>,
+    /// Optional custom local runtime discovery targets (used in tests against loopback servers).
+    pub local_discovery_targets: Option<Vec<LocalRuntimeTarget>>,
+    /// Optional default export directory override for bare relative export filenames.
+    pub export_dir_override: Option<PathBuf>,
+    /// Start in lightweight Quick Ask mode, skipping initial conversation tree
+    /// loading and persisted MCP server connections during bootstrap.
+    pub quick_ask_mode: bool,
+    /// Optional explicit byte budget for tool outputs sent back to the model.
+    /// When `None`, derived from the active model's context window (falling back
+    /// to [`ToolOutputBudget::default`]).
+    pub tool_output_budget: Option<ToolOutputBudget>,
+    /// Channel to the app's single global hotkey daemon. The engine never owns a
+    /// daemon itself; when `None` (headless or tests), hotkey commands report an
+    /// inactive status.
+    pub hotkey_requests: Option<HotkeyRequestSender>,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            auto_detect_local: true,
+            stream_persist_interval: DEFAULT_STREAM_PERSIST_INTERVAL,
+            max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
+            coalesce_window: DEFAULT_COALESCE_WINDOW,
+            rss_poll_interval: DEFAULT_RSS_POLL_INTERVAL,
+            update_endpoint_override: None,
+            update_public_key_override: None,
+            local_discovery_targets: None,
+            export_dir_override: None,
+            quick_ask_mode: false,
+            tool_output_budget: None,
+            hotkey_requests: None,
+        }
+    }
+}
+
+impl EngineConfig {
+    /// Sets a custom release API endpoint for manual `CheckForUpdates` commands.
+    #[must_use]
+    pub fn with_update_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        self.update_endpoint_override = Some(endpoint.into());
+        self
+    }
+
+    /// Sets the minisign public key trusted to sign the release checksum manifest.
+    #[must_use]
+    pub fn with_update_public_key(mut self, public_key: impl Into<String>) -> Self {
+        self.update_public_key_override = Some(public_key.into());
+        self
+    }
+
+    /// Sets custom loopback targets for `DiscoverLocalRuntimes` commands.
+    #[must_use]
+    pub fn with_local_discovery_targets(mut self, targets: Vec<LocalRuntimeTarget>) -> Self {
+        self.local_discovery_targets = Some(targets);
+        self
+    }
+
+    /// Sets an explicit base directory used when resolving relative export filenames.
+    #[must_use]
+    pub fn with_export_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.export_dir_override = Some(dir.into());
+        self
+    }
+
+    /// Configures whether bootstrap runs in lightweight Quick Ask mode.
+    #[must_use]
+    pub fn with_quick_ask_mode(mut self, enabled: bool) -> Self {
+        self.quick_ask_mode = enabled;
+        self
+    }
+
+    /// Overrides the per-call and total byte budget for tool outputs sent back
+    /// to the model across a turn/conversation.
+    #[must_use]
+    pub fn with_tool_output_budget(mut self, budget: ToolOutputBudget) -> Self {
+        self.tool_output_budget = Some(budget);
+        self
+    }
+}
+
+/// Resolves the platform OS keychain [`SecretStore`], falling back cleanly to
+/// an in-memory store on headless hosts where no keychain service is running.
+#[must_use]
+pub fn resolve_secret_store() -> (Arc<dyn SecretStore>, bool) {
+    match default_secret_store() {
+        Ok(store) => (store, true),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "OS keychain unavailable; falling back to volatile in-memory secret store"
+            );
+            (Arc::new(MemorySecretStore::new()), false)
+        }
+    }
+}
+
+/// Handle held by the UI (or tests) to dispatch [`AppCommand`]s to [`ShaleEngine`].
+pub struct EngineHandle {
+    cmd_tx: mpsc::UnboundedSender<AppCommand>,
+    event_broadcast_tx: broadcast::Sender<CoreEvent>,
+    rss_bytes: Arc<AtomicU64>,
+    rss_control: RssTelemetryControl,
+    rss_update_tx: watch::Sender<RssSnapshot>,
+    active_arena_count: Arc<AtomicUsize>,
+    active_background_task_count: Arc<AtomicUsize>,
+    shutdown_token: CancellationToken,
+    engine_loop_handle: Option<tokio::task::JoinHandle<()>>,
+    runtime: Option<Runtime>,
+    state: Weak<EngineState>,
+    runtime_handle: RuntimeHandle,
+}
+
+impl EngineHandle {
+    /// Enqueues a command for off-thread execution. Never blocks.
+    pub fn send(&self, cmd: AppCommand) -> Result<(), Box<mpsc::error::SendError<AppCommand>>> {
+        self.cmd_tx.send(cmd).map_err(Box::new)
+    }
+
+    /// Clones the underlying unbounded command sender (for GPUI view callbacks).
+    #[must_use]
+    pub fn command_sender(&self) -> mpsc::UnboundedSender<AppCommand> {
+        self.cmd_tx.clone()
+    }
+
+    /// Subscribes an additional consumer (such as a secondary GPUI window) to the
+    /// shared [`CoreEvent`] broadcast stream without duplicating engine tasks.
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
+        self.event_broadcast_tx.subscribe()
+    }
+
+    /// Clones the [`CoreEvent`] broadcast sender so multi-window coordinators can
+    /// subscribe newly spawned windows dynamically.
+    #[must_use]
+    pub fn event_broadcaster(&self) -> broadcast::Sender<CoreEvent> {
+        self.event_broadcast_tx.clone()
+    }
+
+    /// Returns a shared atomic holding the latest sampled process RSS in bytes.
+    #[must_use]
+    pub fn rss_bytes_atomic(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.rss_bytes)
+    }
+
+    /// Returns the control handle that pauses and resumes background RSS sampling.
+    #[must_use]
+    pub fn rss_telemetry_control(&self) -> RssTelemetryControl {
+        self.rss_control.clone()
+    }
+
+    /// Subscribes to [`RssSnapshot`]s from the engine's RSS sampler. Nothing is sent while
+    /// sampling is paused or RSS stays steady.
+    #[must_use]
+    pub fn subscribe_rss(&self) -> watch::Receiver<RssSnapshot> {
+        self.rss_update_tx.subscribe()
+    }
+
+    /// Returns whether background RSS sampling is currently active.
+    #[must_use]
+    pub fn is_rss_polling_active(&self) -> bool {
+        self.rss_control.is_active()
+    }
+
+    /// Latest sampled process resident set size in bytes (`0` if unavailable).
+    #[must_use]
+    pub fn rss_bytes(&self) -> u64 {
+        self.rss_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Latest sampled process resident set size in MiB.
+    #[must_use]
+    pub fn rss_mb(&self) -> f64 {
+        self.rss_bytes() as f64 / (1024.0 * 1024.0)
+    }
+
+    /// Returns the number of currently active Arena runs tracked in memory.
+    #[must_use]
+    pub fn active_arena_count(&self) -> usize {
+        self.active_arena_count.load(Ordering::SeqCst)
+    }
+
+    /// Returns the number of currently tracked background tasks (import, export,
+    /// model refresh, cost summary) running in the engine.
+    #[must_use]
+    pub fn active_background_task_count(&self) -> usize {
+        self.active_background_task_count.load(Ordering::SeqCst)
+    }
+
+    fn drain_and_shutdown_runtime(
+        rt: Runtime,
+        engine_loop_handle: Option<tokio::task::JoinHandle<()>>,
+    ) {
+        if let Some(handle) = engine_loop_handle {
+            match rt
+                .block_on(async move { tokio::time::timeout(Duration::from_secs(2), handle).await })
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        error = %err,
+                        "engine loop task exited with join error during shutdown"
+                    );
+                }
+                Err(_) => {
+                    tracing::warn!("timed out waiting for engine loop teardown during shutdown");
+                }
+            }
+        }
+        rt.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    /// Cancels active work and shuts down background tasks cleanly.
+    pub fn shutdown(mut self) {
+        self.shutdown_token.cancel();
+        if let Some(rt) = self.runtime.take() {
+            let handle = self.engine_loop_handle.take();
+            if tokio::runtime::Handle::try_current().is_ok() {
+                if let Ok(join) = std::thread::Builder::new()
+                    .name("shale-engine-shutdown".into())
+                    .spawn(move || Self::drain_and_shutdown_runtime(rt, handle))
+                    && join.join().is_err()
+                {
+                    tracing::warn!("dedicated runtime shutdown thread panicked");
+                }
+            } else {
+                Self::drain_and_shutdown_runtime(rt, handle);
+            }
+        }
+    }
+
+    /// Cancels active work and awaits clean engine teardown (including tracked
+    /// background tasks, active streams, arenas, and MCP transports).
+    pub async fn shutdown_and_wait(mut self) {
+        self.shutdown_token.cancel();
+        if let Some(handle) = self.engine_loop_handle.take()
+            && let Err(err) = handle.await
+        {
+            tracing::warn!(error = %err, "engine loop task exited with join error during shutdown");
+        }
+        if let Some(rt) = self.runtime.take() {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                if let Err(err) =
+                    tokio::task::spawn_blocking(move || rt.shutdown_timeout(Duration::from_secs(2)))
+                        .await
+                {
+                    tracing::warn!(
+                        error = %err,
+                        "dedicated runtime shutdown task exited with join error"
+                    );
+                }
+            } else {
+                rt.shutdown_timeout(Duration::from_secs(2));
+            }
+        }
+    }
+}
+
+impl Drop for EngineHandle {
+    fn drop(&mut self) {
+        self.shutdown_token.cancel();
+        if let Some(rt) = self.runtime.take() {
+            let handle = self.engine_loop_handle.take();
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let _ = std::thread::Builder::new()
+                    .name("shale-engine-shutdown".into())
+                    .spawn(move || Self::drain_and_shutdown_runtime(rt, handle));
+            } else {
+                Self::drain_and_shutdown_runtime(rt, handle);
+            }
+        }
+    }
+}
+
+/// Shared internal state owned by the background Tokio engine loop.
+struct EngineState {
+    store: Arc<Store>,
+    secrets: Arc<dyn SecretStore>,
+    mcp: Arc<McpManager>,
+    event_tx: mpsc::UnboundedSender<CoreEvent>,
+    event_broadcast_tx: broadcast::Sender<CoreEvent>,
+    config: EngineConfig,
+    shutdown: CancellationToken,
+    /// Lock order invariant: whenever both `streams` and `tree_cache` are acquired,
+    /// always lock `streams` before `tree_cache`.
+    streams: Mutex<StreamRegistry>,
+    tree_cache: Mutex<TreeCache>,
+    /// Runs once, right after the next tree is read from SQLite and before the caller can
+    /// cache it, so tests can place a stream's finish exactly inside that window.
+    #[cfg(test)]
+    after_tree_load_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    lanes: Arc<KeyedLaneMap>,
+    background_tasks: Mutex<BackgroundTaskRegistry>,
+    active_background_task_count: Arc<AtomicUsize>,
+    search: SearchCoordinator,
+    selection_seq: AtomicU64,
+    active_arenas: Mutex<HashMap<ArenaSessionId, ArenaRun>>,
+    active_arena_count: Arc<AtomicUsize>,
+    active_quick_ask: Mutex<Option<QuickAskRun>>,
+    model_catalog: Mutex<HashMap<ProviderKind, Vec<ModelInfo>>>,
+    model_catalog_by_provider: Mutex<HashMap<ProviderId, Vec<ModelInfo>>>,
+    provider_cache: Mutex<ProviderClientCache>,
+    http_client_pool: Arc<HttpClientPool>,
+    saved_always_allow: Mutex<Vec<String>>,
+    preferences: Mutex<AppPreferences>,
+    manually_renamed_conversations: Mutex<HashSet<ConversationId>>,
+    budget_alert_state: Mutex<BudgetAlertState>,
+    active_cost_period: Mutex<CostPeriod>,
+    cost_cache: Mutex<Option<CostSummaryCache>>,
+}
+
+/// Background application engine wiring `shale-store`, `shale-providers`, and `shale-mcp`.
+pub struct ShaleEngine;
+
+impl ShaleEngine {
+    /// Spawns the engine on a dedicated multi-thread Tokio runtime, returning
+    /// `(EngineHandle, CoreEvent receiver)`.
+    pub fn spawn_dedicated(
+        store: Arc<Store>,
+        secrets: Arc<dyn SecretStore>,
+        config: EngineConfig,
+    ) -> anyhow::Result<(EngineHandle, mpsc::UnboundedReceiver<CoreEvent>)> {
+        let runtime = RuntimeBuilder::new_multi_thread()
+            .worker_threads(4)
+            .thread_name("shale-engine")
+            .enable_all()
+            .build()?;
+
+        let (mut handle, event_rx) = Self::spawn_on(runtime.handle(), store, secrets, config);
+        handle.runtime = Some(runtime);
+        Ok((handle, event_rx))
+    }
+
+    /// Spawns the engine onto an existing Tokio runtime [`RuntimeHandle`]
+    /// (ideal for async integration tests).
+    #[must_use]
+    pub fn spawn_on(
+        rt: &RuntimeHandle,
+        store: Arc<Store>,
+        secrets: Arc<dyn SecretStore>,
+        config: EngineConfig,
+    ) -> (EngineHandle, mpsc::UnboundedReceiver<CoreEvent>) {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (event_broadcast_tx, _initial_broadcast_rx) =
+            broadcast::channel(EVENT_BROADCAST_CAPACITY);
+        let shutdown = CancellationToken::new();
+        let initial_rss_bytes = sample_process_rss_bytes().unwrap_or(0);
+        let rss_bytes = Arc::new(AtomicU64::new(initial_rss_bytes));
+        let (rss_control, rss_control_rx, rss_update_tx) = rss_telemetry_channel(initial_rss_bytes);
+        let rss_sampler_config = AdaptiveRssConfig::new(config.rss_poll_interval);
+        let active_arena_count = Arc::new(AtomicUsize::new(0));
+        let active_background_task_count = Arc::new(AtomicUsize::new(0));
+
+        let startup_max_seq = match store.max_message_seq() {
+            Ok(seq) => Some(seq),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to capture startup message seq cutoff; skipping crash recovery"
+                );
+                None
+            }
+        };
+
+        let state = Arc::new(EngineState {
+            store,
+            secrets,
+            mcp: Arc::new(McpManager::new()),
+            event_tx,
+            event_broadcast_tx: event_broadcast_tx.clone(),
+            config,
+            shutdown: shutdown.clone(),
+            streams: Mutex::new(StreamRegistry::new()),
+            tree_cache: Mutex::new(TreeCache::new(MAX_CACHED_TREES)),
+            #[cfg(test)]
+            after_tree_load_hook: Mutex::new(None),
+            lanes: Arc::new(KeyedLaneMap::new()),
+            background_tasks: Mutex::new(BackgroundTaskRegistry::new()),
+            active_background_task_count: Arc::clone(&active_background_task_count),
+            search: SearchCoordinator::new(),
+            selection_seq: AtomicU64::new(0),
+            active_arenas: Mutex::new(HashMap::new()),
+            active_arena_count: Arc::clone(&active_arena_count),
+            active_quick_ask: Mutex::new(None),
+            model_catalog: Mutex::new(initial_model_catalog_map()),
+            model_catalog_by_provider: Mutex::new(HashMap::new()),
+            provider_cache: Mutex::new(ProviderClientCache::default()),
+            http_client_pool: Arc::new(HttpClientPool::new()),
+            saved_always_allow: Mutex::new(Vec::new()),
+            preferences: Mutex::new(AppPreferences::default()),
+            manually_renamed_conversations: Mutex::new(HashSet::new()),
+            budget_alert_state: Mutex::new(BudgetAlertState::default()),
+            active_cost_period: Mutex::new(CostPeriod::Last30Days),
+            cost_cache: Mutex::new(None),
+        });
+
+        // RSS sampler task: paused, with no timer armed, until a focused, visible window
+        // shows the performance chip.
+        rt.spawn(run_adaptive_rss_sampler(
+            rss_sampler_config,
+            Arc::clone(&rss_bytes),
+            rss_control_rx,
+            rss_update_tx.clone(),
+            shutdown.clone(),
+            sample_process_rss_bytes,
+        ));
+
+        // Dedicated single-flight latest-wins search worker (caps concurrent searches to 1).
+        let search_state = Arc::clone(&state);
+        rt.spawn(async move {
+            run_search_worker(search_state).await;
+        });
+
+        // Main command loop + startup bootstrap.
+        let loop_state = Arc::clone(&state);
+        let engine_loop_handle = rt.spawn(async move {
+            run_engine_loop(loop_state, cmd_rx, startup_max_seq).await;
+        });
+
+        let handle = EngineHandle {
+            cmd_tx,
+            event_broadcast_tx,
+            rss_bytes,
+            rss_control,
+            rss_update_tx,
+            active_arena_count,
+            active_background_task_count,
+            shutdown_token: shutdown,
+            engine_loop_handle: Some(engine_loop_handle),
+            runtime: None,
+            state: Arc::downgrade(&state),
+            runtime_handle: rt.clone(),
+        };
+        (handle, event_rx)
+    }
+}
+
+impl EngineState {
+    fn emit(&self, event: CoreEvent) {
+        if self.event_broadcast_tx.receiver_count() > 0 {
+            let _ = self.event_broadcast_tx.send(event.clone());
+        }
+        if !self.event_tx.is_closed() {
+            let _ = self.event_tx.send(event);
+        }
+    }
+
+    fn notify(
+        &self,
+        level: NotificationLevel,
+        title: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        self.emit(CoreEvent::Notification {
+            level,
+            title: title.into(),
+            message: message.into(),
+        });
+    }
+
+    fn report_persistence_error(&self, context: &str, err: impl std::fmt::Display) {
+        tracing::error!(context, error = %err, "SQLite persistence failed");
+        self.notify(
+            NotificationLevel::Error,
+            "Storage Error",
+            format!("{context}: {err}"),
+        );
+    }
+
+    fn next_selection_seq(&self) -> u64 {
+        self.selection_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn current_selection_seq(&self) -> u64 {
+        self.selection_seq.load(Ordering::SeqCst)
+    }
+
+    fn enqueue_lane<F>(&self, key: LaneKey, fut: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.lanes.enqueue(key, &self.shutdown, fut);
+    }
+
+    fn enqueue_conversation_task<F>(&self, conversation_id: ConversationId, fut: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.enqueue_lane(LaneKey::Conversation(conversation_id), fut);
+    }
+
+    fn is_conversation_deleted(&self, conversation_id: ConversationId) -> bool {
+        self.streams
+            .lock()
+            .ok()
+            .is_some_and(|reg| reg.deleted_conversations.contains(&conversation_id))
+    }
+
+    fn clear_conversation_deleted(&self, conversation_id: ConversationId) {
+        if let Ok(mut reg) = self.streams.lock() {
+            reg.deleted_conversations.remove(&conversation_id);
+        }
+    }
+
+    fn mark_manually_renamed(&self, conversation_id: ConversationId) {
+        if let Ok(mut set) = self.manually_renamed_conversations.lock() {
+            set.insert(conversation_id);
+        }
+    }
+
+    fn is_manually_renamed(&self, conversation_id: ConversationId) -> bool {
+        self.manually_renamed_conversations
+            .lock()
+            .map(|set| set.contains(&conversation_id))
+            .unwrap_or(false)
+    }
+}

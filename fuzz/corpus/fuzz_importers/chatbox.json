@@ -1,0 +1,1 @@
+{"chat-sessions": [{"id": "cb-1", "name": "Chatbox Session", "messages": [{"id": "m1", "role": "user", "content": "Ping"}, {"id": "m2", "role": "assistant", "content": "Pong"}]}]}

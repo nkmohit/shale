@@ -1,0 +1,1 @@
+{"servers": {"remote-mcp": {"type": "http", "url": "https://mcp.example.com/v1", "headers": {"Authorization": "Bearer dummy-token", "X-Client": "shale"}}}}

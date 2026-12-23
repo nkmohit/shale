@@ -1,0 +1,528 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use shale_core::{
+    CoreEvent, NotificationLevel, ProviderConfig, ProviderId, ProviderKind, SecretKey,
+};
+use shale_providers::{
+    build_provider_with_pool, find_provider_preset, find_provider_preset_by_url,
+    read_api_key_from_env, sha256,
+};
+use shale_store::Store;
+use tokio::sync::watch;
+
+use super::*;
+
+/// Cache lookup key for a resolved provider client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum ProviderCacheKey {
+    ById(ProviderId),
+    DefaultKind(ProviderKind),
+}
+
+pub(super) struct CachedProviderEntry {
+    config: ProviderConfig,
+    key_fingerprint: Option<[u8; 32]>,
+    client: Arc<dyn shale_providers::LlmProvider>,
+}
+
+/// In-memory cache of provider configurations and built [`LlmProvider`] clients,
+/// invalidated on provider settings or credential mutations.
+#[derive(Default)]
+pub(super) struct ProviderClientCache {
+    pub(super) generation: u64,
+    pub(super) configs: Option<Vec<ProviderConfig>>,
+    entries: HashMap<ProviderCacheKey, CachedProviderEntry>,
+    in_flight: HashMap<ProviderCacheKey, Arc<watch::Sender<bool>>>,
+}
+
+/// RAII cleanup guard that releases an in-flight provider resolution slot and
+/// wakes any concurrent callers waiting on the same cache key.
+pub(super) struct InFlightGuard {
+    state: Arc<EngineState>,
+    key: ProviderCacheKey,
+    tx: Arc<watch::Sender<bool>>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut cache = self
+            .state
+            .provider_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache
+            .in_flight
+            .get(&self.key)
+            .is_some_and(|existing| Arc::ptr_eq(existing, &self.tx))
+        {
+            cache.in_flight.remove(&self.key);
+        }
+        drop(cache);
+        let _ = self.tx.send(true);
+    }
+}
+
+pub(super) fn select_provider_config(
+    configs: &[ProviderConfig],
+    provider_id: Option<ProviderId>,
+    provider_kind: ProviderKind,
+) -> Result<(ProviderCacheKey, ProviderConfig), shale_store::StoreError> {
+    if let Some(pid) = provider_id {
+        let cfg = configs
+            .iter()
+            .find(|c| c.id == pid)
+            .cloned()
+            .ok_or_else(|| shale_store::StoreError::NotFound {
+                entity: "provider",
+                id: pid.to_string(),
+            })?;
+        Ok((ProviderCacheKey::ById(cfg.id), cfg))
+    } else {
+        let matching: Vec<&ProviderConfig> =
+            configs.iter().filter(|c| c.kind == provider_kind).collect();
+        let chosen = matching
+            .iter()
+            .rev()
+            .find(|c| c.enabled && !c.base_url.trim().is_empty())
+            .or_else(|| {
+                matching
+                    .iter()
+                    .rev()
+                    .find(|c| !c.base_url.trim().is_empty())
+            })
+            .or_else(|| matching.last())
+            .copied()
+            .cloned();
+        match chosen {
+            Some(cfg) => Ok((ProviderCacheKey::ById(cfg.id), cfg)),
+            None => {
+                let fallback = ProviderConfig::default_configs()
+                    .into_iter()
+                    .find(|c| c.kind == provider_kind)
+                    .unwrap_or_else(|| ProviderConfig::for_kind(provider_kind));
+                Ok((ProviderCacheKey::DefaultKind(provider_kind), fallback))
+            }
+        }
+    }
+}
+
+pub(super) fn resolve_preset_for_config(
+    cfg: &ProviderConfig,
+) -> Option<shale_providers::ProviderPreset> {
+    if let Some(slug) = cfg.keychain_account.strip_prefix("provider:")
+        && let Some(preset) = find_provider_preset(slug)
+    {
+        return Some(preset);
+    }
+    find_provider_preset_by_url(&cfg.base_url).or_else(|| find_provider_preset(&cfg.display_name))
+}
+
+pub(super) fn resolve_env_api_key(cfg: &ProviderConfig) -> Option<SecretKey> {
+    if let Some(env_var) = cfg.kind.env_var_name()
+        && let Some(key) = read_api_key_from_env(env_var)
+    {
+        return Some(key);
+    }
+    if let Some(preset) = resolve_preset_for_config(cfg)
+        && let Some(key) = preset.read_env_api_key()
+    {
+        return Some(key);
+    }
+    None
+}
+
+pub(super) async fn handle_save_provider_config(
+    state: &Arc<EngineState>,
+    mut config: ProviderConfig,
+) {
+    let store = Arc::clone(&state.store);
+    let secrets = Arc::clone(&state.secrets);
+    let name = config.display_name.clone();
+    match tokio::task::spawn_blocking(move || {
+        let existing = store.list_provider_configs()?;
+        // Only coalesce onto a seeded singleton default row when the caller passed
+        // a freshly generated ProviderId with the built-in default display name and
+        // default keychain account; distinct presets/custom instances preserve their ID.
+        if !existing.iter().any(|c| c.id == config.id)
+            && config.display_name == config.kind.display_name()
+            && config.keychain_account == config.kind.default_keychain_account()
+            && let Some(matched) = existing.iter().find(|c| {
+                c.kind == config.kind
+                    && c.display_name == config.kind.display_name()
+                    && c.keychain_account == config.kind.default_keychain_account()
+            })
+        {
+            config.id = matched.id;
+        }
+        store.upsert_provider_config(&config)?;
+        // The form keeps an existing key without showing it. If the keychain
+        // rejected that key earlier, it must be written now or reported.
+        Ok::<_, shale_store::StoreError>(secrets.persist_session_change(&config.keychain_account))
+    })
+    .await
+    {
+        Ok(Ok(kept_key)) => {
+            state.invalidate_provider_cache();
+            state.emit_providers_updated().await;
+            match kept_key {
+                Ok(()) => state.notify(
+                    NotificationLevel::Success,
+                    "Provider Saved",
+                    format!("Updated {name} settings."),
+                ),
+                Err(err) => state.notify(
+                    NotificationLevel::Error,
+                    "Keychain Error",
+                    format!(
+                        "Updated {name} settings, but the last change to its API key could not be saved and will be lost on restart: {err}"
+                    ),
+                ),
+            }
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Provider Save Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "save provider task panicked"),
+    }
+}
+
+pub(super) async fn handle_save_api_key(
+    state: &Arc<EngineState>,
+    provider_id: Option<ProviderId>,
+    provider: ProviderKind,
+    account: String,
+    api_key: SecretKey,
+) {
+    let store = Arc::clone(&state.store);
+    let secrets = Arc::clone(&state.secrets);
+    match tokio::task::spawn_blocking(move || {
+        let (resolved_account, label) =
+            resolve_api_key_target(&store, provider_id, provider, account);
+        secrets.set(&resolved_account, &api_key)?;
+        Ok::<_, shale_core::CoreError>(label)
+    })
+    .await
+    {
+        Ok(Ok(label)) => {
+            state.invalidate_provider_cache();
+            state.emit_providers_updated().await;
+            state.notify(
+                NotificationLevel::Success,
+                "API Key Saved",
+                format!("Stored credential for {label} in secret store."),
+            );
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Keychain Error",
+                format!(
+                    "Could not store credential for {}: {err}",
+                    provider.display_name()
+                ),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "save api key task panicked"),
+    }
+}
+
+pub(super) async fn handle_delete_api_key(
+    state: &Arc<EngineState>,
+    provider_id: Option<ProviderId>,
+    provider: ProviderKind,
+    account: String,
+) {
+    let store = Arc::clone(&state.store);
+    let secrets = Arc::clone(&state.secrets);
+    match tokio::task::spawn_blocking(move || {
+        let (resolved_account, label) =
+            resolve_api_key_target(&store, provider_id, provider, account);
+        secrets.delete(&resolved_account)?;
+        Ok::<_, shale_core::CoreError>(label)
+    })
+    .await
+    {
+        Ok(Ok(label)) => {
+            state.invalidate_provider_cache();
+            state.emit_providers_updated().await;
+            state.notify(
+                NotificationLevel::Info,
+                "API Key Removed",
+                format!("Removed credential for {label} from secret store."),
+            );
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Keychain Error",
+                format!("Could not remove credential: {err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "delete api key task panicked"),
+    }
+}
+
+pub(super) fn resolve_api_key_target(
+    store: &Store,
+    provider_id: Option<ProviderId>,
+    provider: ProviderKind,
+    account: String,
+) -> (String, String) {
+    if let Some(pid) = provider_id
+        && let Ok(configs) = store.list_provider_configs()
+        && let Some(cfg) = configs.into_iter().find(|c| c.id == pid)
+    {
+        let acct = if account.trim().is_empty() {
+            cfg.keychain_account
+        } else {
+            account
+        };
+        return (acct, cfg.display_name);
+    }
+    let acct = if account.trim().is_empty() {
+        provider.default_keychain_account().to_owned()
+    } else {
+        account
+    };
+    (acct, provider.display_name().to_owned())
+}
+
+pub(super) async fn handle_delete_provider_config(
+    state: &Arc<EngineState>,
+    provider_id: ProviderId,
+) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || store.delete_provider_config(provider_id)).await {
+        Ok(Ok(_)) => {
+            if let Ok(mut by_id) = state.model_catalog_by_provider.lock() {
+                by_id.remove(&provider_id);
+            }
+            state.invalidate_provider_cache();
+            state.emit_providers_updated().await;
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Provider Delete Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "delete provider config panicked"),
+    }
+}
+
+pub(super) async fn handle_install_provider_preset(state: &Arc<EngineState>, preset_id: String) {
+    let Some(preset) = find_provider_preset(&preset_id) else {
+        state.notify(
+            NotificationLevel::Warning,
+            "Unknown Provider Preset",
+            format!("No built-in provider preset found for `{preset_id}`."),
+        );
+        return;
+    };
+
+    let mut cfg = preset.to_provider_config();
+    let preset_models = preset.default_models.clone();
+    let display_name = preset.display_name.clone();
+    let store = Arc::clone(&state.store);
+
+    match tokio::task::spawn_blocking(move || {
+        let existing = store.list_provider_configs()?;
+        if let Some(matched) = existing
+            .iter()
+            .find(|c| c.kind == cfg.kind && c.keychain_account == cfg.keychain_account)
+        {
+            cfg.id = matched.id;
+        }
+        store.upsert_provider_config(&cfg)?;
+        Ok::<_, shale_store::StoreError>(cfg)
+    })
+    .await
+    {
+        Ok(Ok(saved_cfg)) => {
+            if !preset_models.is_empty() {
+                if let Ok(mut by_id) = state.model_catalog_by_provider.lock() {
+                    by_id.insert(saved_cfg.id, preset_models.clone());
+                }
+                state.emit(CoreEvent::ModelsUpdated {
+                    provider_id: Some(saved_cfg.id),
+                    provider: saved_cfg.kind,
+                    models: preset_models,
+                });
+            }
+            state.invalidate_provider_cache();
+            state.emit_providers_updated().await;
+            state.notify(
+                NotificationLevel::Success,
+                "Provider Preset Installed",
+                format!("Installed {display_name} ({}).", saved_cfg.base_url),
+            );
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Provider Preset Install Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "install_provider_preset panicked"),
+    }
+}
+
+impl EngineState {
+    /// Invalidates cached provider configurations and built LLM clients.
+    ///
+    /// Called on any provider configuration or API key mutation so subsequent
+    /// turns, Arena columns, Quick Ask requests, and model refreshes observe the
+    /// updated settings and credentials immediately.
+    pub(super) fn invalidate_provider_cache(&self) {
+        let waiters: Vec<Arc<watch::Sender<bool>>> = {
+            let mut cache = self
+                .provider_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.generation = cache.generation.wrapping_add(1);
+            cache.configs = None;
+            cache.entries.clear();
+            cache.in_flight.drain().map(|(_, tx)| tx).collect()
+        };
+        for tx in waiters {
+            let _ = tx.send(true);
+        }
+    }
+
+    /// Loads or reuses the matching [`ProviderConfig`] (by explicit `provider_id`
+    /// when given, falling back to `provider_kind`) and its [`LlmProvider`] client.
+    pub(super) async fn resolve_provider_client(
+        self: &Arc<Self>,
+        provider_id: Option<ProviderId>,
+        provider_kind: ProviderKind,
+    ) -> Result<(ProviderConfig, Arc<dyn shale_providers::LlmProvider>), String> {
+        enum LookupStep {
+            Hit(ProviderConfig, Arc<dyn shale_providers::LlmProvider>),
+            LoadConfigs(u64),
+            WaitInFlight(watch::Receiver<bool>),
+            Build {
+                generation: u64,
+                cache_key: ProviderCacheKey,
+                cfg: ProviderConfig,
+                guard: InFlightGuard,
+            },
+        }
+
+        let (generation, cache_key, cfg, _guard) = loop {
+            let step = {
+                let mut cache = self
+                    .provider_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let generation = cache.generation;
+                if let Some(configs) = cache.configs.as_ref() {
+                    let (cache_key, cfg) =
+                        select_provider_config(configs, provider_id, provider_kind)
+                            .map_err(|e| format!("failed to load provider config: {e}"))?;
+                    if let Some(entry) = cache.entries.get(&cache_key)
+                        && entry.config == cfg
+                    {
+                        tracing::trace!(
+                            provider_id = %cfg.id,
+                            key_fp = ?entry.key_fingerprint.map(|fp| [fp[0], fp[1], fp[2], fp[3]]),
+                            "reusing cached provider client"
+                        );
+                        LookupStep::Hit(entry.config.clone(), Arc::clone(&entry.client))
+                    } else if let Some(tx) = cache.in_flight.get(&cache_key) {
+                        LookupStep::WaitInFlight(tx.subscribe())
+                    } else {
+                        let (tx, _rx) = watch::channel(false);
+                        let tx = Arc::new(tx);
+                        cache.in_flight.insert(cache_key, Arc::clone(&tx));
+                        LookupStep::Build {
+                            generation,
+                            cache_key,
+                            cfg,
+                            guard: InFlightGuard {
+                                state: Arc::clone(self),
+                                key: cache_key,
+                                tx,
+                            },
+                        }
+                    }
+                } else {
+                    LookupStep::LoadConfigs(generation)
+                }
+            };
+
+            match step {
+                LookupStep::Hit(cfg, client) => return Ok((cfg, client)),
+                LookupStep::WaitInFlight(mut rx) => {
+                    let _ = rx.wait_for(|done| *done).await;
+                }
+                LookupStep::LoadConfigs(generation) => {
+                    let store = Arc::clone(&self.store);
+                    let configs =
+                        tokio::task::spawn_blocking(move || store.list_provider_configs())
+                            .await
+                            .map_err(|e| format!("failed to load provider config: {e}"))?
+                            .map_err(|e| format!("failed to load provider config: {e}"))?;
+                    let mut cache = self
+                        .provider_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if cache.generation == generation && cache.configs.is_none() {
+                        cache.configs = Some(configs);
+                    }
+                }
+                LookupStep::Build {
+                    generation,
+                    cache_key,
+                    cfg,
+                    guard,
+                } => break (generation, cache_key, cfg, guard),
+            }
+        };
+
+        let secrets = Arc::clone(&self.secrets);
+        let http_pool = Arc::clone(&self.http_client_pool);
+        let cfg_for_build = cfg.clone();
+        let (key_fingerprint, client) = tokio::task::spawn_blocking(move || {
+            let mut key = secrets
+                .get(&cfg_for_build.keychain_account)
+                .ok()
+                .flatten()
+                .filter(|k| !k.is_empty());
+
+            if key.is_none() {
+                key = resolve_env_api_key(&cfg_for_build);
+            }
+            let key_fingerprint = key.as_ref().map(|k| sha256(k.expose().as_bytes()));
+            let client = build_provider_with_pool(&cfg_for_build, key, &http_pool)
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>((key_fingerprint, client))
+        })
+        .await
+        .map_err(|e| format!("failed to load provider config: {e}"))??;
+
+        {
+            let mut cache = self
+                .provider_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.generation == generation {
+                cache.entries.insert(
+                    cache_key,
+                    CachedProviderEntry {
+                        config: cfg.clone(),
+                        key_fingerprint,
+                        client: Arc::clone(&client),
+                    },
+                );
+            }
+        }
+        Ok((cfg, client))
+    }
+}

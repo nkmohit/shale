@@ -2,6 +2,7 @@
 //!
 //! Subcommands:
 //! - `shale-bench ci`          — run deterministic CI performance gates & emit Markdown/CSV
+//! - `shale-bench soak`        — run long-running memory & SQLite WAL stability soak benchmark
 //! - `shale-bench seed`        — export deterministic 1k/10k/100k SQLite, JSON, & ChatGPT datasets
 //! - `shale-bench mock-server` — run standalone OpenAI-compatible SSE server (`80 tok/s` default)
 //! - `shale-bench compare`     — run N cold-launch process-tree RSS/PSS cross-app comparisons
@@ -14,9 +15,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use shale_bench::{
     AppTargetSpec, CacheDropPolicy, CiRunConfig, CompareConfig, CompareDataset, CompareRunMode,
-    DEFAULT_SEED, MockFaultInjection, MockServerConfig, SeedConfig, SeedPreset,
+    DEFAULT_SEED, MockFaultInjection, MockServerConfig, SeedConfig, SeedPreset, SoakConfig,
     compare::apply_target_overrides, export_chatgpt_json, export_portable_json, format_ci_csv,
-    format_ci_markdown, format_compare_csv, format_compare_markdown, run_ci_suite, run_comparison,
+    format_ci_markdown, format_compare_csv, format_compare_markdown, format_soak_json,
+    format_soak_markdown, run_ci_suite, run_comparison, run_soak_benchmark,
     run_standalone_mock_server, run_working_set_probe, seed_sqlite_database,
 };
 
@@ -40,6 +42,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         "ci" => cmd_ci(&args[1..]).await,
+        "soak" => cmd_soak(&args[1..]).await,
         "seed" => cmd_seed(&args[1..]),
         "mock-server" => cmd_mock_server(&args[1..]).await,
         "compare" => cmd_compare(&args[1..]),
@@ -146,6 +149,9 @@ async fn cmd_ci(args: &[String]) -> Result<()> {
                 cfg.app_startup_timeout_ms =
                     parse_next_u64(args, &mut i, "--app-startup-timeout-ms")?.max(1_000);
             }
+            "--app-log-dir" => {
+                cfg.app_log_dir = Some(PathBuf::from(next_arg(args, &mut i, "--app-log-dir")?));
+            }
             "--seed" => {
                 cfg.seed = parse_u64_radix(next_arg(args, &mut i, "--seed")?)?;
             }
@@ -201,7 +207,7 @@ async fn cmd_ci(args: &[String]) -> Result<()> {
             "  [{:<7}] {:<34} {:<46} (budget: {})",
             g.status, g.title, summary_str, g.budget_label
         );
-        println!("            {}", g.notes);
+        println!("            {}", g.notes.replace('\n', "\n            "));
     }
     println!();
 
@@ -216,6 +222,178 @@ async fn cmd_ci(args: &[String]) -> Result<()> {
 
     if fail_on_budget && report.has_failures() {
         bail!("one or more CI performance gates exceeded budget (--fail-on-budget)");
+    }
+
+    Ok(())
+}
+
+async fn cmd_soak(args: &[String]) -> Result<()> {
+    let mut cfg = SoakConfig::default();
+    let mut explicit_warmup: Option<usize> = None;
+    let mut explicit_sample_every: Option<usize> = None;
+    let mut out_json: Option<PathBuf> = None;
+    let mut out_md: Option<PathBuf> = None;
+    let mut fail_on_budget = true;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_soak_help();
+                return Ok(());
+            }
+            "--cycles" => {
+                cfg.cycles = parse_next_usize(args, &mut i, "--cycles")?;
+            }
+            "--warmup" => {
+                explicit_warmup = Some(parse_next_usize(args, &mut i, "--warmup")?);
+            }
+            "--max-rss-growth-mib" => {
+                cfg.max_rss_growth_mib = parse_next_f64(args, &mut i, "--max-rss-growth-mib")?;
+            }
+            "--max-rss-growth-pct" => {
+                cfg.max_rss_growth_pct = parse_next_f64(args, &mut i, "--max-rss-growth-pct")?;
+            }
+            "--max-wal-mib" => {
+                cfg.max_wal_mib = parse_next_f64(args, &mut i, "--max-wal-mib")?;
+            }
+            "--sample-every" => {
+                explicit_sample_every =
+                    Some(parse_next_usize(args, &mut i, "--sample-every")?.max(1));
+            }
+            "--tokens" => {
+                cfg.tokens_per_stream = parse_next_usize(args, &mut i, "--tokens")?.max(8);
+            }
+            "--tps" => {
+                cfg.mock_tps = parse_next_f64(args, &mut i, "--tps")?.max(100.0);
+            }
+            "--ttft-ms" => {
+                cfg.mock_ttft_ms = parse_next_u64(args, &mut i, "--ttft-ms")?;
+            }
+            "--knowledge-docs" => {
+                cfg.knowledge_docs = parse_next_usize(args, &mut i, "--knowledge-docs")?.max(4);
+            }
+            "--seed" => {
+                cfg.seed = parse_u64_radix(next_arg(args, &mut i, "--seed")?)?;
+            }
+            "--out" | "--out-json" => {
+                out_json = Some(PathBuf::from(next_arg(args, &mut i, "--out")?));
+            }
+            "--out-md" => {
+                out_md = Some(PathBuf::from(next_arg(args, &mut i, "--out-md")?));
+            }
+            "--fail-on-budget" => {
+                fail_on_budget = true;
+            }
+            "--no-fail" => {
+                fail_on_budget = false;
+            }
+            unknown => bail!("unknown flag '{unknown}' for `shale-bench soak`"),
+        }
+        i += 1;
+    }
+
+    cfg.warmup_cycles = match explicit_warmup {
+        Some(w) => w,
+        None if cfg.cycles <= cfg.warmup_cycles => (cfg.cycles / 5).max(1),
+        None => cfg.warmup_cycles,
+    };
+    if let Some(every) = explicit_sample_every {
+        cfg.sample_interval = every;
+    } else if cfg.cycles < 100 {
+        cfg.sample_interval = (cfg.cycles / 10).max(1);
+    }
+
+    cfg.validate()?;
+
+    println!(
+        "Running Shale soak memory & WAL stability benchmark (cycles={}, warmup={}, max_rss_growth={:.1} MiB, max_wal={:.1} MiB, profile={}, seed=0x{:016X})...",
+        cfg.cycles,
+        cfg.warmup_cycles,
+        cfg.max_rss_growth_mib,
+        cfg.max_wal_mib,
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        },
+        cfg.seed
+    );
+
+    let report = run_soak_benchmark(&cfg).await?;
+    let json = format_soak_json(&report)?;
+    let markdown = format_soak_markdown(&report);
+
+    println!();
+    println!(
+        "  [{:<4}] Post-warmup RSS growth: {:+.2} MiB ({:+.1}%) | warmup={:.2} MiB -> final={:.2} MiB | peak={:.2} MiB | slope={:+.3} MiB/100 cycles (budget <= {:.1} MiB)",
+        if report.evaluation.rss_within_budget {
+            "PASS"
+        } else {
+            "FAIL"
+        },
+        report.rss_growth_mib,
+        report.rss_growth_pct,
+        report.warmup_rss_mib,
+        report.final_rss_mib,
+        report.peak_post_warmup_rss_mib,
+        report.rss_slope_mib_per_100_cycles,
+        cfg.max_rss_growth_mib,
+    );
+    println!(
+        "  [{:<4}] SQLite WAL bounded:     peak={:.3} MiB | final={:.3} MiB | db={:.2} MiB | checkpoints={} (budget <= {:.1} MiB)",
+        if report.evaluation.wal_within_budget {
+            "PASS"
+        } else {
+            "FAIL"
+        },
+        report.peak_wal_mib,
+        report.final_wal_mib,
+        report.final_db_mib,
+        report.workload.wal_checkpoints,
+        cfg.max_wal_mib,
+    );
+    println!(
+        "  [{:<4}] Streams & caches:       completed={} | cancelled={} | missed_cancels={} | arena={} (cancelled={}) | rag={} | dropped_tokens={} | ui_citations={}",
+        if report.evaluation.zero_dropped_tokens
+            && report.evaluation.cancellations_honored
+            && report.evaluation.caches_bounded
+        {
+            "PASS"
+        } else {
+            "FAIL"
+        },
+        report.workload.completed_streams,
+        report.workload.cancelled_streams,
+        report.workload.missed_cancellations,
+        report.workload.arena_runs,
+        report.workload.arena_cancellations,
+        report.workload.rag_queries,
+        report.workload.dropped_tokens,
+        report.final_ui_citations_cached,
+    );
+    println!();
+
+    if let Some(json_path) = out_json {
+        write_file_creating_parent(&json_path, json.as_bytes())?;
+        println!(
+            "Wrote JSON soak trajectory report to {}",
+            json_path.display()
+        );
+    }
+    if let Some(md_path) = out_md {
+        write_file_creating_parent(&md_path, markdown.as_bytes())?;
+        println!(
+            "Wrote Markdown soak trajectory report to {}",
+            md_path.display()
+        );
+    }
+
+    if fail_on_budget && !report.evaluation.passed {
+        bail!(
+            "soak stability benchmark failed: {}",
+            report.evaluation.failure_reasons.join("; ")
+        );
     }
 
     Ok(())
@@ -620,11 +798,36 @@ USAGE:
 
 SUBCOMMANDS:
     ci            Run deterministic CI performance gates & generate BENCHMARKS.md / CSV
+    soak          Run long-running memory & SQLite WAL stability soak benchmark
     seed          Generate deterministic 1k / 10k / 100k SQLite, JSON, & ChatGPT datasets
     mock-server   Run standalone OpenAI-compatible mock SSE server (default 80 tok/s)
     compare       Run N cold launches & walk full child-process tree RSS/PSS across apps
 
 Run `shale-bench <SUBCOMMAND> --help` for detailed subcommand options."
+    );
+}
+
+fn print_soak_help() {
+    println!(
+        "USAGE:
+    shale-bench soak [OPTIONS]
+
+OPTIONS:
+    --cycles <N>                  Total soak cycles to run [default: 500]
+    --warmup <W>                  Warmup cycle anchor for post-warmup RSS delta [default: 50]
+    --max-rss-growth-mib <MIB>    Max allowed post-warmup RSS growth in MiB [default: 15.0]
+    --max-rss-growth-pct <PCT>    Max allowed post-warmup RSS growth percentage [default: 15.0]
+    --max-wal-mib <MIB>           Max allowed SQLite WAL file size in MiB [default: 16.0]
+    --sample-every <N>            Record an RSS & WAL trajectory sample every N cycles [default: 10]
+    --tokens <N>                  Streamed tokens per mock SSE completion [default: 48]
+    --tps <RATE>                  Mock SSE emission rate in tokens/sec [default: 4000]
+    --ttft-ms <MS>                Mock SSE time-to-first-token latency in ms [default: 2]
+    --knowledge-docs <N>          Local knowledge documents indexed for periodic RAG [default: 40]
+    --seed <U64>                  Deterministic 64-bit PRNG seed
+    --out <PATH>                  Write full JSON soak report & RSS/WAL trajectory
+    --out-md <PATH>               Write Markdown soak stability & trajectory report
+    --fail-on-budget              Exit non-zero if any stability budget fails (default)
+    --no-fail                     Write reports and exit 0 even if budgets fail"
     );
 }
 
@@ -656,6 +859,7 @@ OPTIONS:
     --app-settle-ms <MS>       Gate 9 settle wait before sampling idle RSS/CPU [default: 5000]
     --app-idle-cpu-ms <MS>     Gate 9 background idle CPU sample window [default: 2000]
     --app-startup-timeout-ms <MS> Gate 9 max wait for SHALE_BENCH_READY_FILE [default: 15000]
+    --app-log-dir <DIR>        Keep the Gate 9 app output of each launch as DIR/run_<N>.log
     --seed <U64>               Deterministic 64-bit PRNG seed
     --out-md <PATH>            Write Markdown report (e.g. BENCHMARKS.md)
     --out-csv <PATH>           Write raw CSV gate metrics (e.g. bench_results.csv)
