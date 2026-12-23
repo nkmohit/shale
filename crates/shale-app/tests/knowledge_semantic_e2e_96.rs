@@ -819,6 +819,8 @@ async fn test_embeddings_command_reports_dimensions_or_the_error_without_saving(
     })
     .await;
 
+    // Rejected while building the client, so nothing contacts this port.
+    let native_api = "http://127.0.0.1:11434/api";
     let config = |endpoint_url: &str| KnowledgeEmbeddingConfig {
         enabled: true,
         endpoint_url: endpoint_url.to_owned(),
@@ -832,7 +834,7 @@ async fn test_embeddings_command_reports_dimensions_or_the_error_without_saving(
             format!("3-dimensional vectors from {server_root}/v1/embeddings"),
         ),
         (
-            format!("{server_root}/api"),
+            native_api.to_owned(),
             NotificationLevel::Error,
             "`/v1`".to_owned(),
         ),
@@ -863,16 +865,15 @@ async fn test_embeddings_command_reports_dimensions_or_the_error_without_saving(
 
     // Indexing with a rejected endpoint says so instead of silently producing
     // no vectors, and still indexes lexically.
-    let native_api = format!("{server_root}/api");
     handle
         .send(AppCommand::SavePreferences {
             preferences: AppPreferences {
-                knowledge_embeddings: config(&native_api),
+                knowledge_embeddings: config(native_api),
                 ..AppPreferences::default()
             },
         })
         .expect("save prefs");
-    wait_for_preferences_endpoint(&store, &native_api).await;
+    wait_for_preferences_endpoint(&store, native_api).await;
     handle
         .send(AppCommand::AddKnowledgeFolder {
             path: docs_dir.to_string_lossy().into_owned(),

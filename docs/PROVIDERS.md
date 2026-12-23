@@ -30,7 +30,7 @@ Shale connects directly from your machine to cloud APIs and local inference runt
 ### Anthropic
 
 - **Configuration**: Open **Settings → Providers → Anthropic** and add your key, or set `ANTHROPIC_API_KEY`.
-- **Base URL**: `/v1` is appended when the path does not end in a version segment, so `https://api.anthropic.com` and gateway URLs such as `https://<host>/anthropic` work as is.
+- **Base URL**: `/v1` is appended when the path does not end in a version segment, so `https://api.anthropic.com` and gateway URLs such as `https://<host>/anthropic` work as is. If the versioned URL answers 404, Shale tries the base URL as typed and remembers it if it works, so gateways that serve `{base}/messages` directly also work.
 - **Endpoints & Headers**: Streams `POST {base}/messages` with `x-api-key` and `anthropic-version: 2023-06-01`. System prompts are sent in the top-level `system` field, and consecutive same-role messages are normalized automatically.
 - **Extended thinking**: Applies only when the Inspector **Reasoning effort** is set. The wire format depends on the model (`anthropic_capabilities`):
 
@@ -50,7 +50,7 @@ Shale connects directly from your machine to cloud APIs and local inference runt
 
 - **Configuration**: Open **Settings → Providers → Google Gemini** and add your AI Studio API key, or set `GEMINI_API_KEY`.
 - **Security**: Authentication is sent strictly via the `x-goog-api-key` HTTP header—**never** as a `?key=` URL query parameter—so credentials cannot appear in proxy logs, error messages, or stack traces.
-- **Base URL**: `/v1beta` is appended when the path does not end in a version segment. Vertex AI publisher URLs (`.../v1/publishers/google`) are used as is.
+- **Base URL**: `/v1beta` is appended when the path does not end in a version segment, with the same fallback to the URL as typed after a 404. Vertex AI publisher URLs (`.../v1/publishers/google`, also behind a gateway prefix) are used as is.
 - **Endpoints**: Streams `POST {base}/models/{model_id}:streamGenerateContent?alt=sse`.
 - **Thinking & Tool Calling**: Enables `thinkingConfig: { "includeThoughts": true, "thinkingBudget": ... }` for Gemini 2.5+ thinking models (falling back to `thinkingLevel` on Gemini 3.x / 4.x), routes `thought: true` parts to reasoning disclosures, sanitizes MCP JSON Schemas to Gemini's OpenAPI subset, and preserves `thoughtSignature` across tool loops.
 - **Model catalog**: Paginates `GET /v1beta/models?pageSize=1000`, keeping `gemini-*` models supporting `generateContent`, with a built-in fallback catalog (`gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`).
