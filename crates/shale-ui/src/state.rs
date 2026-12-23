@@ -4429,21 +4429,18 @@ impl ShaleUiState {
         Some(label)
     }
 
-    /// MCP resources, then templates, matching a lowercase filter.
+    /// MCP resources, then templates, matching a filter folded with [`fold_for_match`].
     fn mcp_mention_entries(
         &self,
-        filter_lower: &str,
+        filter_key: &str,
         max_resources: usize,
         max_templates: usize,
     ) -> Vec<MentionEntry> {
         let matches = |server_id: &str, name: &str, title: Option<&str>, uri: &str| {
             [name, title.unwrap_or(""), uri]
                 .iter()
-                .any(|text| text.to_ascii_lowercase().contains(filter_lower))
-                || self
-                    .mcp_server_name(server_id)
-                    .to_ascii_lowercase()
-                    .contains(filter_lower)
+                .any(|text| fold_for_match(text).contains(filter_key))
+                || fold_for_match(&self.mcp_server_name(server_id)).contains(filter_key)
         };
         let resources = self
             .mcp_catalog
@@ -4503,7 +4500,7 @@ impl ShaleUiState {
                             enabled: folder.enabled,
                         });
                     }
-                    entries.extend(self.mcp_mention_entries(&filter_lower, 4, 2));
+                    entries.extend(self.mcp_mention_entries(&filter_key, 4, 2));
                 }
                 entries
             }
@@ -4555,7 +4552,7 @@ impl ShaleUiState {
                 };
                 vec![MentionEntry::FetchUrl(url)]
             }
-            Some(MentionCategory::Mcp) => self.mcp_mention_entries(&filter_lower, 6, 4),
+            Some(MentionCategory::Mcp) => self.mcp_mention_entries(&filter_key, 6, 4),
         }
     }
 

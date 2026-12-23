@@ -14,7 +14,8 @@ use gpui_kit::{
 };
 use shale_core::{
     AppCommand, CoreEvent, McpCompletionRef, McpPromptSpec, McpRequestId, McpResourceTemplateSpec,
-    NotificationLevel, PromptTemplate, expand_uri_template, uri_template_variables,
+    NotificationLevel, PromptTemplate, expand_uri_template, truncate_graphemes,
+    uri_template_variables,
 };
 
 use super::ShaleRootView;
@@ -28,10 +29,7 @@ const MAX_VISIBLE_SUGGESTIONS: usize = 6;
 const MAX_NOTIFICATION_TITLE_CHARS: usize = 100;
 
 fn notification_title(label: &str) -> String {
-    match label.char_indices().nth(MAX_NOTIFICATION_TITLE_CHARS) {
-        Some((end, _)) => format!("{}…", &label[..end]),
-        None => label.to_owned(),
-    }
+    truncate_graphemes(label, MAX_NOTIFICATION_TITLE_CHARS, "…")
 }
 
 /// What the inline fill form expands when it is committed.
