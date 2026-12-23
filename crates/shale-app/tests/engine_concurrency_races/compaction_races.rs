@@ -66,14 +66,13 @@ async fn flush_command_queue_barrier(
     .await;
 }
 
-/// Regression test for issue #340 (engine-level stale-leaf snapshot case):
-/// Opening a long conversation ending at message A, starting `CompactBranch` with a
-/// delayed mock summary response, and submitting a follow-up that carries the stale
-/// pre-compaction leaf `Some(A)` before compaction finishes must attach the follow-up
-/// to the new summary root, exclude original turns from the provider request, and
-/// persist the compacted path across SQLite reload and conversation reopen.
+/// Regression test for the review of issue #340:
+/// "Continue" on a stopped reply sends `SendMessage` with that reply as the explicit parent.
+/// When the stopped reply is the very leaf being compacted, Continue must still resume it:
+/// the new turn stays on the original branch and the provider request carries the partial
+/// reply, instead of asking the model to continue from the summary alone.
 #[tokio::test]
-async fn send_with_stale_leaf_during_compaction_attaches_to_summary_and_excludes_old_history() {
+async fn continue_on_cancelled_leaf_during_compaction_stays_on_that_leaf() {
     let summary_started = Arc::new(Notify::new());
     let release_summary = Arc::new(Notify::new());
 
@@ -84,15 +83,15 @@ async fn send_with_stale_leaf_during_compaction_attaches_to_summary_and_excludes
                 SseStep::Signal(Arc::clone(&summary_started)),
                 SseStep::WaitGate(Arc::clone(&release_summary)),
                 SseStep::Delta {
-                    text: "COMPACTED_SUMMARY_MARKER: Concise summary of earlier turns.",
+                    text: "SUMMARY_MUST_NOT_REPLACE_PARTIAL_REPLY",
                     reasoning: None,
                 },
             ],
         },
-        // Request 2: follow-up turn after compaction completes.
+        // Request 2: Continue on the stopped reply, run after compaction completes.
         ScriptedResponse {
             steps: vec![SseStep::Delta {
-                text: "FOLLOWUP_REPLY_ON_COMPACTED_BRANCH",
+                text: "CONTINUED_REPLY",
                 reasoning: None,
             }],
         },
@@ -101,7 +100,29 @@ async fn send_with_stale_leaf_during_compaction_attaches_to_summary_and_excludes
     let (base_url, recorded_reqs, server_task) = spawn_gated_sse_server(scripts).await;
     let secrets = Arc::new(MemorySecretStore::new());
     let store = Arc::new(Store::open_in_memory(secrets.clone()).expect("open store"));
-    let (conv_id, pairs, leaf_a) = seed_long_conversation(&store, "Compaction Race Stale Leaf", 4);
+    let (conv_id, pairs, last_complete_id) =
+        seed_long_conversation(&store, "Compaction Race Continue", 2);
+
+    // End the conversation with a reply that the user stopped midway.
+    let stopped_user = Message::user(conv_id, Some(last_complete_id), "PROMPT_OF_STOPPED_REPLY");
+    store
+        .insert_message(&stopped_user)
+        .expect("insert stopped user");
+    let stopped_reply = Message::assistant(
+        conv_id,
+        Some(stopped_user.id),
+        ProviderKind::OpenAiCompatible,
+        "gpt-4.1",
+        "PARTIAL_REPLY_SENTINEL: the first half of the answer",
+        MessageStatus::Cancelled,
+    );
+    store
+        .insert_message(&stopped_reply)
+        .expect("insert stopped reply");
+    let leaf_a = stopped_reply.id;
+    store
+        .set_active_leaf(conv_id, Some(leaf_a))
+        .expect("set active leaf");
 
     let (handle, mut rx) = ShaleEngine::spawn_on(
         &tokio::runtime::Handle::current(),
@@ -145,12 +166,12 @@ async fn send_with_stale_leaf_during_compaction_attaches_to_summary_and_excludes
         .await
         .expect("compaction summary HTTP request should start");
 
-    // Submit a follow-up BEFORE the summary arrives, carrying the stale pre-compaction leaf A.
+    // Click Continue on the stopped reply BEFORE the summary arrives.
     handle
         .send(AppCommand::SendMessage {
             conversation_id: conv_id,
             parent_id: Some(leaf_a),
-            content: "FOLLOWUP_PROMPT_AFTER_COMPACT".into(),
+            content: "Continue".into(),
             attachments: Vec::new(),
             provider_id: None,
             provider: ProviderKind::OpenAiCompatible,
@@ -158,17 +179,17 @@ async fn send_with_stale_leaf_during_compaction_attaches_to_summary_and_excludes
             params: ModelParams::default(),
             use_knowledge: false,
         })
-        .expect("send follow-up during compaction");
+        .expect("send Continue during compaction");
 
     // Ensure run_engine_loop has dispatched and queued SendMessage while compaction is still blocked.
-    flush_command_queue_barrier(&handle, &mut rx, "compaction-race-stale-leaf-barrier").await;
+    flush_command_queue_barrier(&handle, &mut rx, "compaction-race-continue-barrier").await;
 
     // Release the delayed mock summary response.
     release_summary.notify_one();
 
     let mut summary_message_id = None;
-    let mut followup_user_msg = None;
-    let followup_assistant_id = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+    let mut continue_user_msg = None;
+    let continued_reply_id = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
         CoreEvent::BranchCompacted {
             conversation_id,
             summary_message_id: sid,
@@ -182,9 +203,9 @@ async fn send_with_stale_leaf_during_compaction_attaches_to_summary_and_excludes
             message,
         } if conversation_id == conv_id
             && message.role == shale_core::Role::User
-            && message.content == "FOLLOWUP_PROMPT_AFTER_COMPACT" =>
+            && message.content == "Continue" =>
         {
-            followup_user_msg = Some(*message);
+            continue_user_msg = Some(*message);
             None
         }
         CoreEvent::StreamFinished {
@@ -202,85 +223,55 @@ async fn send_with_stale_leaf_during_compaction_attaches_to_summary_and_excludes
     .await;
 
     let summary_id = summary_message_id.expect("expected BranchCompacted event");
-    let followup_user = followup_user_msg.expect("expected follow-up user MessageAdded");
-
-    // 1. Follow-up must descend from the newly created summary node, NOT leaf A.
+    let continue_user = continue_user_msg.expect("expected Continue user MessageAdded");
     assert_eq!(
-        followup_user.parent_id,
-        Some(summary_id),
-        "follow-up sent during compaction must attach to summary root, not pre-compaction leaf A"
+        continue_user.parent_id,
+        Some(leaf_a),
+        "Continue must stay on the stopped reply, not move to summary root {summary_id}"
     );
 
-    // 2. Subsequent provider request must contain the summary + follow-up and exclude all original turns.
     {
         let reqs = recorded_reqs.lock().expect("lock recorded requests");
         assert_eq!(
             reqs.len(),
             2,
-            "expected exactly 2 provider requests (compaction summary + follow-up)"
+            "expected exactly 2 provider requests (compaction summary + Continue)"
         );
-        let followup_req_json =
-            serde_json::to_string(&reqs[1]).expect("serialize follow-up request");
+        let continue_req_json =
+            serde_json::to_string(&reqs[1]).expect("serialize Continue request");
         assert!(
-            followup_req_json.contains("COMPACTED_SUMMARY_MARKER"),
-            "follow-up provider request must include compacted summary, got: {followup_req_json}"
+            continue_req_json.contains("PARTIAL_REPLY_SENTINEL"),
+            "Continue request must include the partial reply, got: {continue_req_json}"
         );
         assert!(
-            followup_req_json.contains("FOLLOWUP_PROMPT_AFTER_COMPACT"),
-            "follow-up provider request must include follow-up prompt"
+            !continue_req_json.contains("SUMMARY_MUST_NOT_REPLACE_PARTIAL_REPLY"),
+            "Continue request must not be built from the summary, got: {continue_req_json}"
         );
-        for i in 0..pairs.len() {
-            assert!(
-                !followup_req_json.contains(&format!("OLD_USER_SENTINEL_{i}")),
-                "follow-up provider request must exclude original user turn {i}, got: {followup_req_json}"
-            );
-            assert!(
-                !followup_req_json.contains(&format!("OLD_ASST_SENTINEL_{i}")),
-                "follow-up provider request must exclude original assistant turn {i}, got: {followup_req_json}"
-            );
-        }
     }
 
-    // 3. Reloading directly from SQLite and reopening via SelectConversation must show the compacted path.
     let reloaded = store.load_tree(conv_id).expect("reload tree from SQLite");
-    assert_eq!(
-        reloaded.conversation().active_leaf,
-        Some(followup_assistant_id)
-    );
     let active_ids: Vec<shale_core::MessageId> = reloaded
         .current_active_path()
         .into_iter()
         .map(|m| m.id)
         .collect();
+    let mut expected_ids: Vec<shale_core::MessageId> = pairs
+        .iter()
+        .flat_map(|(user_id, assistant_id)| [*user_id, *assistant_id])
+        .collect();
+    expected_ids.extend([
+        stopped_user.id,
+        leaf_a,
+        continue_user.id,
+        continued_reply_id,
+    ]);
     assert_eq!(
-        active_ids,
-        vec![summary_id, followup_user.id, followup_assistant_id],
-        "persisted active branch must be [summary, follow-up user, follow-up assistant]"
+        active_ids, expected_ids,
+        "persisted active branch must extend the stopped reply"
     );
     assert!(
-        reloaded.get(leaf_a).is_some(),
-        "original pre-compaction branch must remain preserved in SQLite"
-    );
-
-    handle
-        .send(AppCommand::SelectConversation {
-            conversation_id: conv_id,
-        })
-        .expect("reopen conv");
-    let reopened = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ConversationLoaded { tree } if tree.conversation().id == conv_id => Some(tree),
-        _ => None,
-    })
-    .await;
-    let reopened_ids: Vec<shale_core::MessageId> = reopened
-        .current_active_path()
-        .into_iter()
-        .map(|m| m.id)
-        .collect();
-    assert_eq!(
-        reopened_ids,
-        vec![summary_id, followup_user.id, followup_assistant_id],
-        "reopening conversation must display the compacted path"
+        reloaded.get(summary_id).is_some(),
+        "the finished summary must remain available as its own branch"
     );
 
     handle.shutdown();
@@ -437,6 +428,27 @@ async fn send_with_none_parent_during_compaction_attaches_to_summary_and_exclude
     assert_eq!(
         active_ids,
         vec![summary_id, followup_user.id, followup_assistant_id]
+    );
+
+    handle
+        .send(AppCommand::SelectConversation {
+            conversation_id: conv_id,
+        })
+        .expect("reopen conv");
+    let reopened = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } if tree.conversation().id == conv_id => Some(tree),
+        _ => None,
+    })
+    .await;
+    let reopened_ids: Vec<shale_core::MessageId> = reopened
+        .current_active_path()
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(
+        reopened_ids,
+        vec![summary_id, followup_user.id, followup_assistant_id],
+        "reopening conversation must display the compacted path"
     );
 
     handle.shutdown();
