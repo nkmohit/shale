@@ -262,6 +262,8 @@ pub(super) async fn run_quick_ask_stream(
                 | CoalescedEvent::WebCitation(_)
                 | CoalescedEvent::ReplayState { .. },
             ) => {}
+            // The summary's latency already accounts for it.
+            Ok(CoalescedEvent::OutputStarted) => {}
             Err(ProviderError::Cancelled) => {
                 state.emit(CoreEvent::QuickAskCompleted {
                     request_id: req.request_id,

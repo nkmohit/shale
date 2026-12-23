@@ -922,7 +922,8 @@ async fn run_single_soak_stream(
                     }
                 }
                 Ok(
-                    CoalescedEvent::ToolCall { .. }
+                    CoalescedEvent::OutputStarted
+                    | CoalescedEvent::ToolCall { .. }
                     | CoalescedEvent::WebCitation(_)
                     | CoalescedEvent::ReplayState { .. },
                 ) => {}
@@ -1094,7 +1095,8 @@ async fn run_arena_soak_session(
                         }
                     }
                     Ok(
-                        CoalescedEvent::ToolCall { .. }
+                        CoalescedEvent::OutputStarted
+                        | CoalescedEvent::ToolCall { .. }
                         | CoalescedEvent::WebCitation(_)
                         | CoalescedEvent::ReplayState { .. },
                     ) => {}

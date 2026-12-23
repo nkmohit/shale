@@ -317,6 +317,8 @@ pub(super) async fn run_arena_column(
                 | CoalescedEvent::WebCitation(_)
                 | CoalescedEvent::ReplayState { .. },
             ) => {}
+            // The summary's latency already accounts for it.
+            Ok(CoalescedEvent::OutputStarted) => {}
             Err(ProviderError::Cancelled) => break MessageStatus::Cancelled,
             Err(_) if cancel.is_cancelled() => break MessageStatus::Cancelled,
             Err(err) => break MessageStatus::Error(err.to_string()),

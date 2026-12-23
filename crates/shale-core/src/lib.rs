@@ -20,6 +20,7 @@ pub mod preset;
 pub mod prompts;
 pub mod provider;
 pub mod proxy_env;
+pub mod text;
 pub mod theme;
 pub mod tokens;
 pub mod tree;
@@ -42,7 +43,7 @@ pub use context_budget::{
     calculate_context_budget_from_history_tokens_with_thresholds,
     calculate_context_budget_with_thresholds, evaluate_session_and_monthly_spend,
     generate_auto_title, generate_auto_title_with_max_chars, plan_branch_compaction,
-    plan_branch_compaction_for_budget,
+    plan_branch_compaction_for_budget, truncate_conversation_title,
 };
 pub use diff::{
     ArtifactKind, DetectedArtifact, DiffHunk, DiffLine, DiffStats, LineDiff,
@@ -102,6 +103,7 @@ pub use provider::{
     estimate_cost_for_model, estimate_cost_for_model_at, pricing_change_instants,
     scheduled_model_pricing_at,
 };
+pub use text::{fold_for_match, grapheme_count, normalize_lowercase_char, truncate_graphemes};
 pub use theme::{
     LayoutTokens, RgbaColor, ShaleThemeTokens, SyntaxColors, ThemeAppearance, TypographyTokens,
     builtin_community_themes, builtin_themes, contrasting_accent_foreground, import_zed_theme_json,
