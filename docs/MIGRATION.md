@@ -1,6 +1,6 @@
 # Migrating to Shale
 
-Switching from a browser tab, Electron wrapper, or IDE chat panel to Shale takes only a few minutes. Shale stores your entire workspace in a single local SQLite database (`shale.db`), keeps every API key and MCP secret in your **OS Keychain**, auto-detects local **Ollama**, **LM Studio**, and 6 other local runtimes, imports chat history from **8 formats** via **Settings → Data → Universal Chat Import (8 Formats)**, imports MCP/provider configs from **5 desktop apps & IDEs** via **Settings → Data** and **Settings → MCP Servers**, and loads **Zed** themes directly.
+Switching from a browser tab, Electron wrapper, or IDE chat panel to Shale takes only a few minutes. Shale stores your entire workspace in a single local SQLite database (`shale.db`), keeps every API key and MCP secret in your **OS Keychain**, auto-detects **Ollama** and **LM Studio** at startup and can discover 6 more local runtimes on demand, imports chat history from **8 formats** via **Settings → Data → Universal Chat Import (8 Formats)**, imports MCP/provider configs from **5 desktop apps & IDEs** via **Settings → Data** and **Settings → MCP Servers**, and loads **Zed** themes directly.
 
 ---
 
@@ -58,8 +58,8 @@ Cherry Studio users rely on multi-provider routing, local knowledge folders, MCP
 1. **Import Chat History**: Export your conversations from Cherry Studio (JSON or Markdown), open **Settings → Data → Universal Chat Import (8 Formats)**, enter the file path, and click **Import** (`AppCommand::ImportAuto`).
 2. **Providers & Built-In Presets**:
    - Configure **OpenAI**, **Anthropic**, **Google Gemini**, and **OpenRouter** in **Settings → Providers** (keys move out of app config files into your OS Keychain).
-   - For **Groq**, **DeepSeek**, **Together AI**, **Mistral**, and 25+ other providers, use Shale's curated [Built-In Provider Presets](PROVIDERS.md#built-in-provider-presets) with pre-validated `https://` URLs, keychain slots, and default model pricing.
-   - Local **Ollama** (`:11434`), **LM Studio** (`:1234`), and 6 other local runtimes are auto-detected on startup with a `300 ms` loopback probe.
+   - For **Groq**, **DeepSeek**, **Together AI**, **Mistral**, and 17 other cloud providers and gateways, use Shale's curated [Built-In Provider Presets](PROVIDERS.md#built-in-provider-presets), which list the base URL and environment variable for each one.
+   - Local **Ollama** (`:11434`) and **LM Studio** (`:1234`) are auto-detected on startup with a `300 ms` loopback probe. Click **Discover local models** in **Settings → Providers** to find [6 more local runtimes](PROVIDERS.md#local-runtime-discovery-8-runtimes-on-demand).
 3. **Knowledge Bases**: Add your local document folders under **Settings → Data → Local Knowledge Base (RAG)** (see [Local Folder Knowledge Base](KNOWLEDGE.md))—no separate embedding model download or external vector DB required.
 4. **Assistants → Presets**: Copy your Cherry Studio assistant system prompts and temperature/model settings into Shale's `AssistantPreset` profiles (`⌘1`–`⌘5` / `Ctrl+1`–`Ctrl+5`).
 5. **MCP Servers**: Transfer stdio and HTTP MCP definitions into **Settings → MCP Servers** (see [MCP Guide](MCP.md)). Every secret `env` value or HTTP header is automatically stripped from SQLite and stored in your OS Keychain.
@@ -73,7 +73,7 @@ Cherry Studio users rely on multi-provider routing, local knowledge folders, MCP
 2. **Providers & Local Models**:
    - Enter your OpenAI, Anthropic, Gemini, or OpenRouter keys in **Settings → Providers** (or reuse existing `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` / `OPENROUTER_API_KEY` environment variables).
    - If you use **Ollama** or **LM Studio** in Chatbox, start the local server as usual—Shale auto-detects `127.0.0.1:11434` and `127.0.0.1:1234` with zero configuration and bills local runs at `$0.00`.
-   - For custom endpoints (vLLM, `llama-server`, LiteLLM, Fireworks), configure **Settings → Providers → OpenAI-Compatible** (see [Providers Guide](PROVIDERS.md#custom-openai-compatible-endpoints)).
+   - For **Fireworks**, use its one-click card in **Settings → Providers**. For **vLLM** and `llama-server`, click **Discover local models** there. For LiteLLM and other custom endpoints, fill in the **OpenAI-Compatible** card (see [Providers Guide](PROVIDERS.md#custom-openai-compatible-endpoints)).
 3. **Copilots → Assistant Presets**: Move your Chatbox Copilot system prompts into **Settings → Presets** so you can switch personas instantaneously with `⌘1`–`⌘5` / `Ctrl+1`–`Ctrl+5`.
 4. **MCP Tools**: Migrate Chatbox MCP server entries into **Settings → MCP Servers** (`stdio` or Streamable `http`) and benefit from Shale's deny-by-default approval gate and `.env_clear()` subprocess isolation.
 5. **Quick Access**: Replace tray popups with Shale's floating **Quick Ask** (`⌘⇧Space` / `Ctrl+Shift+Space`, or bind your OS launcher to `shale --quick-ask`).
@@ -82,12 +82,13 @@ Cherry Studio users rely on multi-provider routing, local knowledge folders, MCP
 
 ## 5. Migrating from Open WebUI
 
-If you run Open WebUI locally for Ollama, vLLM, or LiteLLM and want a single `< 30 MB` native binary with zero Docker containers, Python virtualenvs, or browser tabs:
+If you run Open WebUI locally for Ollama, vLLM, or LiteLLM and want a single native binary (a ~21 MB download, 49 MB on disk) with zero Docker containers, Python virtualenvs, or browser tabs:
 
 1. **Import Chat History**: Export your Open WebUI conversations as JSON (preserving branching trees) or Markdown, open **Settings → Data → Universal Chat Import (8 Formats)**, enter the file path, and click **Import** (`AppCommand::ImportAuto`).
 2. **Connect Directly to Your Existing Local Runtime**:
    - **Ollama (`:11434`)**: Already auto-detected on startup—no Docker networking (`host.docker.internal`) workarounds needed. Remember to keep `OLLAMA_CONTEXT_LENGTH` raised (e.g., `32768`) if you rely on long multi-turn context.
-   - **vLLM / llama.cpp / LiteLLM**: Add your loopback endpoint (e.g., `http://127.0.0.1:8080/v1` or `http://127.0.0.1:4000/v1`) under **Settings → Providers → OpenAI-Compatible** (or accept auto-discovered local runtimes).
+   - **vLLM / llama.cpp**: Click **Discover local models** in **Settings → Providers**, then **Install** next to the detected runtime.
+   - **LiteLLM, or a runtime on a non-default port**: Enter its endpoint (e.g., `http://127.0.0.1:4000/v1`) in the **OpenAI-Compatible** card in **Settings → Providers**.
 3. **Replace Open WebUI Documents / RAG Collections**:
    - Register the underlying local directories in **Settings → Data → Local Knowledge Base (RAG)** (see [Local Folder Knowledge Base](KNOWLEDGE.md)). Incremental 128-bit FNV-1a hashing re-indexes only modified files, and hybrid BM25 + 256-dim `i8` RRF search runs directly in SQLite WAL.
 4. **Modelfile System Prompts → Assistant Presets**: Copy workspace prompts and sampling parameters (`temperature`, `top_p`, `max_tokens`) into `AssistantPreset` profiles; use `⌘5` / `Ctrl+5` (**Local Private**) for instant 100% offline Ollama sessions.
