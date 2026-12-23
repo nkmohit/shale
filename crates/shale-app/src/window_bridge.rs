@@ -83,7 +83,7 @@ fn rss_bytes_to_mb(bytes: u64) -> f32 {
 /// Without an id, GPUI leaves the Wayland app id and X11 `WM_CLASS` unset, so shells
 /// cannot match the window to its desktop entry, and `Window::activate_window` does
 /// nothing on Wayland. Every window Shale opens must therefore go through this.
-fn with_app_id(options: WindowOptions) -> WindowOptions {
+pub(crate) fn with_app_id(options: WindowOptions) -> WindowOptions {
     WindowOptions {
         app_id: Some(APP_ID.to_owned()),
         ..options

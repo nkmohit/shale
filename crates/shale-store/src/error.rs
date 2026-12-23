@@ -53,7 +53,8 @@ pub enum StoreError {
     #[error("import error: {0}")]
     Import(String),
 
-    /// The internal connection lock was poisoned by a panicking thread.
+    /// A thread panicked while using the connection and its transaction could not
+    /// be rolled back.
     #[error("database connection lock poisoned")]
     LockPoisoned,
 }

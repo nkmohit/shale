@@ -37,6 +37,13 @@ impl Drop for QuickAskGuard {
         {
             runs.remove(&self.window_id);
         }
+        if std::thread::panicking() {
+            self.state.emit(CoreEvent::QuickAskError {
+                window_id: self.window_id,
+                request_id: self.request_id,
+                error: STREAM_PANIC_ERROR.to_owned(),
+            });
+        }
     }
 }
 

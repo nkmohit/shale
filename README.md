@@ -5,7 +5,7 @@
   </p>
   <p align="center">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-4A55D6.svg" alt="Apache-2.0 License"></a>
-    <a href="BENCHMARKS.md"><img src="https://img.shields.io/badge/release_download-20.93_MB_gzip-1F8F55.svg" alt="Release Download 20.93 MB gzip-9"></a>
+    <a href="BENCHMARKS.md"><img src="https://img.shields.io/badge/release_download-24.12_MB_gzip-1F8F55.svg" alt="Release Download 24.12 MB gzip-9"></a>
     <a href="BENCHMARKS.md"><img src="https://img.shields.io/badge/100k_FTS5_search-21.21_ms_p50-1F8F55.svg" alt="100k FTS5 Search 21.21 ms p50"></a>
     <a href="BENCHMARKS.md"><img src="https://img.shields.io/badge/1k_local_RAG-4.20_ms_p50-1F8F55.svg" alt="1k Local RAG 4.20 ms p50"></a>
     <a href="BENCHMARKS.md"><img src="https://img.shields.io/badge/branch_switch-56.3_%C2%B5s_p50-1F8F55.svg" alt="Branch Switch 56.3 µs p50"></a>
@@ -37,17 +37,17 @@ All three apps were measured side-by-side on the **same machine** (`Ubuntu 24.04
 | **Idle Full Process-Tree PSS (`p50`)** | **153.9 MiB** | 722.7 MiB | 750.2 MiB | **4.7× less** vs Chatbox · **4.9× less** vs Cherry Studio |
 | **OS Processes (`p50`)** | **1** | 6 | 7 | **6×–7× fewer** |
 
-> **Methodology & environment disclosure:** Measured in a headless 2-vCPU Linux VM under `Xvfb` + Lavapipe software Vulkan (`shale` built at `74a632e` with `RUSTFLAGS="-C link-arg=-fuse-ld=mold -C force-unwind-tables=no"`, readiness via `SHALE_BENCH_READY_FILE`; Electron apps launched with `--no-sandbox --disable-gpu-sandbox --disable-gpu` under headless Xvfb, readiness via `xdotool` X11 window mapping; download row compares Shale's compressed standalone binary against full competitor packages). Native hardware-GPU desktop benchmarks on macOS, Windows, and Linux are tracked separately in [`BENCHMARKS.md`](BENCHMARKS.md#4-unmeasured-full-gui-desktop--cross-application-targets).
+> **Methodology & environment disclosure:** Measured in a headless 2-vCPU Linux VM under `Xvfb` + Lavapipe software Vulkan (`shale` built at `74a632e` with `RUSTFLAGS="-C link-arg=-fuse-ld=mold -C force-unwind-tables=no"`, readiness via `SHALE_BENCH_READY_FILE`; Electron apps launched with `--no-sandbox --disable-gpu-sandbox --disable-gpu` under headless Xvfb, readiness via `xdotool` X11 window mapping; download row compares Shale's compressed standalone binary against full competitor packages; current builds keep unwind tables for crash recovery and are larger, 24.12 MB compressed and 53.0 MiB unpacked). Native hardware-GPU desktop benchmarks on macOS, Windows, and Linux are tracked separately in [`BENCHMARKS.md`](BENCHMARKS.md#4-unmeasured-full-gui-desktop--cross-application-targets).
 
 ---
 
 ## Measured Performance (Deterministic Headless CI Gates)
 
-All numbers below are reproducible **headless library and storage microbenchmarks** captured by [`shale-bench`](crates/shale-bench) on a **2-vCPU Lavapipe software-Vulkan VM** (Ubuntu 24.04.5 LTS, `x86_64`, Intel Xeon @ 2.30 GHz, deterministic seed `0x5348414C455F4231`), paired with the current CI-verified release binary size from [`Performance & Size Gates`](https://github.com/nkmohit/shale/actions/runs/50271852814) (`74a632e`, `rustc 1.100.1`). See [`BENCHMARKS.md`](BENCHMARKS.md) and [`benchmarks/ci_results.csv`](benchmarks/ci_results.csv) for full host disclosure, percentiles, and methodology.
+All numbers below are reproducible **headless library and storage microbenchmarks** captured by [`shale-bench`](crates/shale-bench) on a **2-vCPU Lavapipe software-Vulkan VM** (Ubuntu 24.04.5 LTS, `x86_64`, Intel Xeon @ 2.30 GHz, deterministic seed `0x5348414C455F4231`), paired with the current CI-verified release binary size from [`Performance & Size Gates`](https://github.com/nkmohit/shale/actions/runs/51372952840) (`8f23a2a4`, `rustc 1.100.1`). See [`BENCHMARKS.md`](BENCHMARKS.md) and [`benchmarks/ci_results.csv`](benchmarks/ci_results.csv) for full host disclosure, percentiles, and methodology.
 
 | Benchmark Gate | Workload | Budget | Measured (Release) |
 | --- | --- | --- | ---: |
-| **Release Download Size (`gzip -9`)** | `target/release/shale` (`-C link-arg=-fuse-ld=mold -C force-unwind-tables=no`, stripped) | `< 30.0 MB` gzip-9 (`< 60.0 MB` raw) | **20.93 MB** (`20,932,936 B` gzip-9; **48.99 MB** / `48,991,688 B` raw) |
+| **Release Download Size (`gzip -9`)** | `target/release/shale` (`-C link-arg=-fuse-ld=mold`, stripped) | `< 30.0 MB` gzip-9 (`< 60.0 MB` raw) | **24.12 MB** (`24,118,056 B` gzip-9; **55.56 MB** / `55,561,672 B` raw) |
 | **ConversationTree Load** | 10,000 branching messages (`from_messages`) | `p50 < 25.0 ms` | **6.03 ms** (`p95 10.00 ms`) |
 | **Branch Switch** | `switch_sibling` at depth 1,000 (100 switches) | `p50 < 1.0 ms` | **0.056 ms** (`56.3 µs`) |
 | **SQLite FTS5 Search** | 100,000 messages (2,000 chats × 50), 50 `Store::search_messages` queries | `p50 < 50.0 ms` | **21.21 ms** (`358.1 MiB` DB) |
