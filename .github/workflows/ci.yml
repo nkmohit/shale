@@ -6,11 +6,11 @@ on:
       - main
   pull_request:
   schedule:
-    # Nightly full 3-OS matrix once the repository is public. Schedule events run
-    # only on the default branch. While the repo is private, every job skips
-    # schedule runs: macOS is 10x and Windows is 2x, and a nightly 3-OS matrix
-    # would exceed the 2,000 minute cap. Use workflow_dispatch with full_matrix
-    # for an on-demand 3-OS run while private.
+    # Nightly full 3-OS run on the default branch. It catches drift that no push or
+    # pull request triggers, such as runner image updates.
+    # Private copies of this repository skip it, because their macOS and Windows
+    # minutes are billed at a multiple. They can still use workflow_dispatch with
+    # full_matrix for an on-demand 3-OS run.
     - cron: "17 6 * * *"
   workflow_dispatch:
     inputs:
@@ -100,12 +100,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # While the repository is private, run ubuntu-latest only on pushes/PRs to avoid
-        # 10x macOS and 2x Windows Actions minute multipliers. Expand to the full 3-OS
-        # matrix on public pushes to main, on the nightly schedule only when the repo
-        # is public, and on manual workflow_dispatch with full_matrix (including while
-        # private).
-        os: ${{ fromJSON(((!github.event.repository.private && (github.event_name == 'push' || github.event_name == 'schedule')) || (github.event_name == 'workflow_dispatch' && inputs.full_matrix)) && '["ubuntu-latest", "macos-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
+        # This repository is public, so pull requests, pushes to main and the nightly
+        # schedule all test on Linux, macOS and Windows. Pull requests need all three
+        # because the cfg-gated platform code (hotkeys, keychain backends, portals) is
+        # not even compiled on the other hosts. A manual run uses all three when
+        # full_matrix is set. Private copies stay on ubuntu-latest otherwise, because
+        # their macOS and Windows minutes are billed at a multiple.
+        os: ${{ fromJSON(((!github.event.repository.private && (github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'schedule')) || (github.event_name == 'workflow_dispatch' && inputs.full_matrix)) && '["ubuntu-latest", "macos-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -215,7 +216,7 @@ jobs:
           echo "${RUNNER_TEMP}/supply-chain-bin" >> "${GITHUB_PATH}"
 
       - name: cargo deny check licenses advisories bans sources
-        run: cargo deny check licenses advisories bans sources
+        run: cargo deny check -D advisory-not-detected licenses advisories bans sources
 
   perf-and-size-gates:
     name: Performance & Size Gates
@@ -304,12 +305,29 @@ jobs:
               fi
             done
           fi
-          xvfb-run -a cargo run --release -p shale-bench --locked -- ci \
+          # By default Xvfb resets, and drops clients that are still connecting, whenever its last
+          # client disconnects. The app's hotkey probe opens and closes a connection while the
+          # window backend is connecting, so without `-noreset` a launch can lose its display.
+          # `-s` replaces xvfb-run's default arguments, so the default screen is repeated.
+          xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" \
+            cargo run --release -p shale-bench --locked -- ci \
             --binary target/release/shale \
             --require-binary \
             --app-gates \
             --require-app-gates \
+            --app-log-dir "${RUNNER_TEMP}/bench-report/app-gate-logs" \
+            --out-md "${RUNNER_TEMP}/bench-report/BENCHMARKS.md" \
+            --out-csv "${RUNNER_TEMP}/bench-report/ci_results.csv" \
             --fail-on-budget
+
+      # Also on failure: the app logs show why a launch missed its ready file.
+      - name: Upload benchmark report & app gate logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-report
+          path: ${{ runner.temp }}/bench-report
+          if-no-files-found: ignore
 
       - name: Run memory & WAL soak smoke (50 cycles)
         run: cargo run --release -p shale-bench --locked -- soak --cycles 50 --warmup 10 --fail-on-budget

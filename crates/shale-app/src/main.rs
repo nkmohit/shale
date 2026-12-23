@@ -1,10 +1,20 @@
 //! Entry point for the Shale desktop application.
 
+// Release builds are GUI-subsystem executables on Windows. A console-subsystem
+// build opens a console window next to the app, and closing that window kills
+// the process before `ShutdownCoordinator` can persist streams and checkpoint
+// the WAL. Debug builds keep the console so `cargo run` shows logs.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 extern crate gpui_kit as gpui;
 
 mod app_lifecycle;
 mod damaged_database_window;
+mod hotkey_router;
+#[cfg(unix)]
+mod termination_signals;
 mod window_bridge;
+mod windows_console;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -13,11 +23,12 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use shale_app::cli::{
-    DamagedDatabaseError, DbRecoveryNotice, OpenedStore, open_store_with_recovery,
+    DamagedDatabaseError, OpenedStore, StartupNotice, open_store_with_recovery,
 };
 use shale_app::{
-    CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig, HotkeyEvent, ShaleEngine, help_text,
-    parse_args, seed_demo_data, version_text,
+    APP_ID, APP_NAME, CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig, HotkeyEvent,
+    HotkeyRequest, HotkeyRequestSender, ShaleEngine, help_text, parse_args,
+    persisted_quick_ask_shortcut, seed_demo_data, version_text,
 };
 use shale_core::{AppCommand, ConversationId, CoreEvent, SecretStore};
 use shale_store::Store;
@@ -26,18 +37,23 @@ use shale_ui::{CommandCallback, NewWindowCallback, apply_shale_dark, register_ke
 use tokio::runtime::Builder as RuntimeBuilder;
 use tokio::sync::{broadcast, mpsc};
 
+#[cfg(unix)]
+use crate::app_lifecycle::quit_on_termination_signal;
 use crate::app_lifecycle::{
-    SHALE_BENCH_READY_FILE_ENV, ShutdownCoordinator, bench_ready_file_path,
+    SHALE_BENCH_READY_FILE_ENV, ShutdownCoordinator, bench_ready_file_path, install_quit_hooks,
 };
+use crate::hotkey_router::HotkeyWindowRouter;
 use crate::window_bridge::{
-    PrimaryWindowBridgeConfig, SecondaryWindowBridgeConfig, spawn_primary_window_bridge,
-    spawn_secondary_window_loop,
+    PrimaryWindowBridgeConfig, SecondaryWindowBridgeConfig, spawn_hotkey_request_loop,
+    spawn_primary_window_bridge, spawn_secondary_window_loop,
 };
+use crate::windows_console::attach_parent_console;
 
 fn main() -> ExitCode {
     let cli_action = match parse_args(std::env::args().skip(1)) {
         Ok(action) => action,
         Err(err) => {
+            attach_parent_console();
             eprintln!("error: {err}");
             return ExitCode::from(2);
         }
@@ -45,29 +61,41 @@ fn main() -> ExitCode {
 
     let config = match cli_action {
         CliAction::PrintHelp => {
+            attach_parent_console();
             print!("{}", help_text());
             return ExitCode::SUCCESS;
         }
         CliAction::PrintVersion => {
+            attach_parent_console();
             println!("{}", version_text());
             return ExitCode::SUCCESS;
         }
         CliAction::Run(cfg) => cfg,
     };
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    init_logging();
 
     if let Err(err) = run_app(config) {
+        attach_parent_console();
         eprintln!("shale failed to start: {err}");
         return ExitCode::FAILURE;
     }
 
     ExitCode::SUCCESS
+}
+
+/// Sends log lines to stdout, filtered by `RUST_LOG` or at `info` by default.
+fn init_logging() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        // By default a failed write is reported with `eprintln!`, which panics
+        // when stderr is gone too. Closing the terminal that launched Shale
+        // breaks both, so any log line would then abort the clean shutdown.
+        .log_internal_errors(false)
+        .init();
 }
 
 fn run_app(config: CliConfig) -> anyhow::Result<()> {
@@ -95,14 +123,22 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
             app.open_windows(cx);
         });
 
-    // Guarantee engine drain and SQLite WAL checkpoint complete cleanly before
-    // process exit even if GPUI's short on_app_quit grace timeout elapsed first.
+    // `run` returns only on Linux and after a normal Windows quit; macOS and a
+    // Windows session end call `exit()` first, so the quit hook above does the
+    // drain. This covers what is left where `run` does return: a hotkey thread
+    // that outlived the hook's budget, or an exit that skipped the hook.
     shutdown.shutdown_and_wait();
 
     Ok(())
 }
 
+/// Sets up what every window needs, including the damaged database question.
+///
+/// The menu bar is left to [`PreparedApp::open_windows`]: "Quit Shale" would end
+/// the process while the question window is moving files.
 fn init_ui(cx: &mut gpui::App) {
+    // GPUI requires the process identity to be set before any window opens.
+    cx.set_app_identity(APP_ID, APP_NAME);
     gpui_kit::init(cx);
     register_keybindings(cx);
     apply_shale_dark(cx);
@@ -111,7 +147,7 @@ fn init_ui(cx: &mut gpui::App) {
 /// The running engine and everything the first window needs.
 struct PreparedApp {
     quick_ask: bool,
-    recovery_notice: Option<DbRecoveryNotice>,
+    startup_notices: Vec<StartupNotice>,
     bench_ready_file: Option<PathBuf>,
     event_broadcaster: broadcast::Sender<CoreEvent>,
     primary_event_rx: mpsc::UnboundedReceiver<CoreEvent>,
@@ -120,6 +156,10 @@ struct PreparedApp {
     on_new_window: NewWindowCallback,
     rss_atomic: Arc<AtomicU64>,
     hotkey_rx: mpsc::UnboundedReceiver<HotkeyEvent>,
+    hotkey_request_rx: mpsc::UnboundedReceiver<HotkeyRequest>,
+    request_hotkey: Arc<DeferredHotkeyDaemon>,
+    #[cfg(unix)]
+    termination_signal: termination_signals::TerminationSignalReceiver,
     deferred_hotkey_inline: Option<Arc<DeferredHotkeyDaemon>>,
     deferred_secrets: Arc<DeferredSecretStore>,
     integrity_store: Weak<Store>,
@@ -137,7 +177,7 @@ impl PreparedApp {
     ) -> anyhow::Result<Self> {
         let secrets: Arc<dyn SecretStore> = Arc::clone(&deferred_secrets) as Arc<dyn SecretStore>;
         let store = opened.store;
-        let recovery_notice = opened.recovery_notice;
+        let startup_notices = opened.notices;
 
         if config.demo_seed {
             let seeded = seed_demo_data(&store)?;
@@ -146,19 +186,34 @@ impl PreparedApp {
             }
         }
 
+        // From here on SIGTERM, SIGINT and SIGHUP drain the engine instead of
+        // killing the process. A signal that arrives before the event loop starts
+        // is kept and handled on its first turn. Failing to set this up is fatal,
+        // since a half-installed handler would swallow the signal.
+        #[cfg(unix)]
+        let termination_signal = termination_signals::watch()?;
+
         let runtime = RuntimeBuilder::new_multi_thread()
             .worker_threads(4)
             .thread_name("shale-engine")
             .enable_all()
             .build()?;
 
+        // The UI owns the only global hotkey daemon; the engine reaches it through
+        // this channel, drained by `spawn_hotkey_request_loop`.
+        let quick_ask_shortcut = persisted_quick_ask_shortcut(&store);
+        let (hotkey_requests, hotkey_request_rx) = HotkeyRequestSender::channel();
+
         let engine_cfg = EngineConfig {
             rss_poll_interval: Duration::from_secs(1),
             quick_ask_mode: config.quick_ask,
+            hotkey_requests: Some(hotkey_requests),
             ..EngineConfig::default()
         };
         let (engine_handle, primary_event_rx) =
             ShaleEngine::spawn_on(runtime.handle(), Arc::clone(&store), secrets, engine_cfg);
+        // Reload credentials if the keychain probe answers after its timeout.
+        engine_handle.follow_secret_store(&deferred_secrets);
 
         let event_broadcaster = engine_handle.event_broadcaster();
         let cmd_tx = engine_handle.command_sender();
@@ -186,24 +241,27 @@ impl PreparedApp {
         // - Linux/Windows: run immediately on a dedicated background thread so slow
         //   Wayland xdg-desktop-portal IPC (up to 35s), X11, or Win32 setup never
         //   delays window creation or first-frame rendering.
-        // - macOS: Carbon HIToolbox APIs are main-thread-only, so `spawn_default()`
+        // - macOS: Carbon HIToolbox APIs are main-thread-only, so `spawn_default*()`
         //   is compile-time gated out and we wire the event channel now, triggering
         //   inline startup on the main thread right after the first GPUI frame.
         #[cfg(target_os = "macos")]
-        let (deferred_hotkey, hotkey_rx) = DeferredHotkeyDaemon::pending();
+        let (deferred_hotkey, hotkey_rx) =
+            DeferredHotkeyDaemon::pending_with_shortcut(&quick_ask_shortcut);
         #[cfg(not(target_os = "macos"))]
-        let (deferred_hotkey, hotkey_rx) = DeferredHotkeyDaemon::spawn_default();
+        let (deferred_hotkey, hotkey_rx) =
+            DeferredHotkeyDaemon::spawn_default_with_shortcut(&quick_ask_shortcut);
 
         #[cfg(target_os = "macos")]
         let deferred_hotkey_inline = Some(Arc::clone(&deferred_hotkey));
         #[cfg(not(target_os = "macos"))]
         let deferred_hotkey_inline = None;
 
+        let request_hotkey = Arc::clone(&deferred_hotkey);
         let shutdown = ShutdownCoordinator::new(engine_handle, deferred_hotkey, runtime, store);
 
         Ok(Self {
             quick_ask,
-            recovery_notice,
+            startup_notices,
             bench_ready_file,
             event_broadcaster,
             primary_event_rx,
@@ -212,6 +270,10 @@ impl PreparedApp {
             on_new_window,
             rss_atomic,
             hotkey_rx,
+            hotkey_request_rx,
+            request_hotkey,
+            #[cfg(unix)]
+            termination_signal,
             deferred_hotkey_inline,
             deferred_secrets,
             integrity_store,
@@ -222,27 +284,22 @@ impl PreparedApp {
 
     /// Opens the first window and keeps the process alive until all are closed.
     fn open_windows(self, cx: &mut gpui::App) {
-        // Trigger clean engine shutdown and app exit immediately when the
-        // last window closes (even when idle with no incoming CoreEvents).
-        let close_shutdown = Arc::clone(&self.shutdown);
-        cx.on_window_closed(move |cx, _window_id| {
-            if cx.windows().is_empty() {
-                close_shutdown.begin_shutdown();
-                cx.quit();
-            }
-        })
-        .detach();
+        // Only macOS has a system menu bar; it reads the keymap set by `init_ui`.
+        #[cfg(target_os = "macos")]
+        shale_ui::register_app_menus(cx);
 
-        // Trigger and await clean engine drain + WAL checkpoint on app quit.
-        let quit_shutdown = Arc::clone(&self.shutdown);
-        cx.on_app_quit(move |cx| {
-            quit_shutdown.begin_shutdown();
-            let waiter = Arc::clone(&quit_shutdown);
-            cx.background_executor().spawn(async move {
-                waiter.wait_finished();
-            })
-        })
-        .detach();
+        install_quit_hooks(cx, &self.shutdown);
+        #[cfg(unix)]
+        quit_on_termination_signal(cx, &self.shutdown, self.termination_signal);
+
+        spawn_hotkey_request_loop(
+            cx,
+            self.hotkey_request_rx,
+            self.request_hotkey,
+            self.shutdown.ui_stop_token(),
+        );
+
+        let hotkey_router = HotkeyWindowRouter::default();
 
         spawn_secondary_window_loop(
             cx,
@@ -253,6 +310,7 @@ impl PreparedApp {
                 on_new_window: Arc::clone(&self.on_new_window),
                 rss_atomic: Arc::clone(&self.rss_atomic),
                 deferred_secrets: Arc::clone(&self.deferred_secrets),
+                hotkey_router: hotkey_router.clone(),
                 ui_stop: self.shutdown.ui_stop_token(),
             },
         );
@@ -261,12 +319,13 @@ impl PreparedApp {
             cx,
             PrimaryWindowBridgeConfig {
                 quick_ask: self.quick_ask,
-                recovery_notice: self.recovery_notice,
+                startup_notices: self.startup_notices,
                 bench_ready_file: self.bench_ready_file,
                 on_command: self.on_command,
                 on_new_window: self.on_new_window,
                 event_rx: self.primary_event_rx,
                 hotkey_rx: self.hotkey_rx,
+                hotkey_router,
                 deferred_hotkey_inline: self.deferred_hotkey_inline,
                 deferred_secrets: self.deferred_secrets,
                 rss_atomic: self.rss_atomic,
