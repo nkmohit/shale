@@ -1,6 +1,8 @@
 use super::helpers::*;
 use super::*;
 
+use gpui_kit::test::TestInput;
+use gpui_kit::{Bounds, ElementInputHandler};
 use shale_core::{
     Attachment, AttachmentId, AttachmentKind, McpCatalog, McpCompletionRef, McpListFailure,
     McpPromptArgument, McpPromptSpec, McpRequestId, McpResourceSpec, McpResourceTemplateSpec,
@@ -211,6 +213,188 @@ fn prompt_reply_keeps_the_focus_and_selection_of_the_user(cx: &mut TestAppContex
         assert_eq!(composer.read(cx).selected_range(), 1..3);
         assert!(!composer.read(cx).focus_handle(cx).is_focused(window));
         assert!(other.read(cx).focus_handle(cx).is_focused(window));
+    })
+    .unwrap();
+}
+
+fn prompt_reply(request_id: McpRequestId, text: &str) -> CoreEvent {
+    CoreEvent::McpContextReady {
+        request_id,
+        composer_text: Some(text.into()),
+        attachments: Vec::new(),
+        warnings: Vec::new(),
+    }
+}
+
+/// Runs one input method call on the composer in its own window update.
+fn with_input_method(
+    cx: &mut TestAppContext,
+    handle: WindowHandle<Root>,
+    view: &Entity<ShaleRootView>,
+    call: impl FnOnce(&mut TestInput, &mut gpui_kit::App),
+) {
+    cx.update_window(handle.into(), |_, window, cx| {
+        let composer = view.read(cx).composer_input().clone();
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(400.), px(100.)));
+        let handler = ElementInputHandler::new(bounds, composer);
+        call(&mut TestInput::new(handler, window), cx);
+    })
+    .unwrap();
+}
+
+/// Requests a prompt and starts composing "かん" inside "see  for details".
+fn compose_while_waiting(
+    cx: &mut TestAppContext,
+) -> (WindowHandle<Root>, Entity<ShaleRootView>, McpRequestId) {
+    let (handle, view, commands) = mount_window(cx, state_with_catalog());
+    type_in_composer(cx, handle, &view, "/zz-g");
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.press("enter", cx);
+        window.input("see  for details", cx);
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| s.set_selected_range(4..4, cx));
+    })
+    .unwrap();
+    let Some(AppCommand::GetMcpPrompt { request_id, .. }) = mcp_commands(&commands).pop() else {
+        panic!("expected GetMcpPrompt");
+    };
+    with_input_method(cx, handle, &view, |ime, cx| {
+        ime.compose_text(None, "かん", None, cx);
+    });
+    (handle, view, request_id)
+}
+
+fn composer_text(cx: &mut TestAppContext, view: &Entity<ShaleRootView>) -> String {
+    cx.read(|cx| view.read(cx).composer_input().read(cx).value().to_string())
+}
+
+#[gpui_kit::test]
+fn prompt_reply_waits_until_a_composition_has_ended(cx: &mut TestAppContext) {
+    let (handle, view, request_id) = compose_while_waiting(cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.apply_core_event(prompt_reply(request_id, "hello"), window, cx);
+        });
+    })
+    .unwrap();
+    assert_eq!(composer_text(cx, &view), "see かん for details");
+
+    // The next key still replaces the marked text.
+    with_input_method(cx, handle, &view, |ime, cx| {
+        assert_eq!(ime.marked_text_range(cx), Some(4..6));
+        ime.compose_text(None, "かんじ", None, cx);
+    });
+    assert_eq!(composer_text(cx, &view), "see かんじ for details");
+    cx.read(|cx| assert_eq!(view.read(cx).state().pending_mcp_requests.len(), 1));
+
+    with_input_method(cx, handle, &view, |ime, cx| ime.commit_text("漢字", cx));
+    assert_eq!(composer_text(cx, &view), "see 漢字 for details\n\nhello");
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert!(view.read(cx).state().pending_mcp_requests.is_empty());
+        window.input("!", cx);
+    })
+    .unwrap();
+    assert_eq!(composer_text(cx, &view), "see 漢字! for details\n\nhello");
+}
+
+#[gpui_kit::test]
+fn prompt_reply_arrives_when_the_focus_leaves_a_composition(cx: &mut TestAppContext) {
+    let (handle, view, request_id) = compose_while_waiting(cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        let other = view.read(cx).inspector_system_prompt_input().clone();
+        other.update(cx, |s, cx| s.focus(window, cx));
+        view.update(cx, |v, cx| {
+            v.apply_core_event(prompt_reply(request_id, "hello"), window, cx);
+        });
+    })
+    .unwrap();
+    assert_eq!(composer_text(cx, &view), "see かん for details\n\nhello");
+}
+
+#[gpui_kit::test]
+fn typing_after_a_reply_in_an_empty_composer_stays_outside_its_label(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, state_with_catalog());
+    type_in_composer(cx, handle, &view, "/zz-g");
+    cx.update_window(handle.into(), |_, window, cx| window.press("enter", cx))
+        .unwrap();
+    let Some(AppCommand::GetMcpPrompt { request_id, .. }) = mcp_commands(&commands).pop() else {
+        panic!("expected GetMcpPrompt");
+    };
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.apply_core_event(prompt_reply(request_id, "[label]"), window, cx);
+        });
+        window.input("hi", cx);
+    })
+    .unwrap();
+    assert_eq!(composer_text(cx, &view), "[label]\n\nhi");
+}
+
+#[gpui_kit::test]
+fn slash_menu_keeps_exact_and_selected_server_prompts(cx: &mut TestAppContext) {
+    let mut state = state_with_catalog();
+    let mut alpha = state.mcp_servers[0].clone();
+    alpha.0.id = "alpha-id".into();
+    alpha.0.name = "alpha".into();
+    state.mcp_servers.push(alpha);
+    let prompt = |server_id: &str, name: &str| McpPromptSpec {
+        server_id: server_id.into(),
+        name: name.into(),
+        title: None,
+        description: String::new(),
+        arguments: Vec::new(),
+    };
+    let docs_id = state.mcp_servers[0].0.id.clone();
+    let docs_prompt = prompt(&docs_id, "review");
+    state.mcp_catalog.prompts = vec![
+        prompt("alpha-id", "docs-server:review"),
+        prompt("alpha-id", "/Docs-Server:review"),
+        docs_prompt.clone(),
+    ];
+    let items = state.filtered_slash_menu_items("/docs-server:review");
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].name(), "/Docs-Server:review");
+
+    // Servers with the same name are told apart by their id.
+    let mut same_name = state.clone();
+    same_name.mcp_servers.last_mut().unwrap().0.name = "Docs Server".into();
+    assert_eq!(
+        same_name.mcp_server_name("alpha-id"),
+        "Docs Server (alpha-id)"
+    );
+    assert_ne!(
+        same_name.mcp_prompt_command(&prompt("alpha-id", "x")),
+        same_name.mcp_prompt_command(&prompt(&docs_id, "x"))
+    );
+
+    // A list that changes under the open menu does not move the selection.
+    let (handle, view, _commands) = mount_window(cx, state);
+    type_in_composer(cx, handle, &view, "/review");
+    cx.update_window(handle.into(), |_, window, cx| {
+        let selected = |cx: &gpui_kit::App| {
+            let state = view.read(cx).state();
+            state.filtered_slash_menu_items("/review")[state.slash_menu_selected].clone()
+        };
+        let mut refresh = |prompts, cx: &mut gpui_kit::App| {
+            let mut catalog = view.read(cx).state().mcp_catalog.clone();
+            catalog.prompts = prompts;
+            view.update(cx, |v, cx| {
+                v.apply_core_event(CoreEvent::McpCatalogUpdated { catalog }, window, cx);
+            });
+        };
+        let row = view
+            .read(cx)
+            .state()
+            .filtered_slash_menu_items("/review")
+            .iter()
+            .position(|item| item.name() == "/Docs-Server:review")
+            .unwrap();
+        view.update(cx, |v, _| v.state_mut().slash_menu_selected = row);
+        let before = selected(cx);
+        refresh(vec![docs_prompt.clone()], cx);
+        assert_eq!(selected(cx), before);
+        refresh(Vec::new(), cx);
+        assert_eq!(view.read(cx).state().slash_menu_selected, 0);
     })
     .unwrap();
 }
@@ -475,6 +659,11 @@ fn mcp_mention_attaches_resources_and_fills_templates(cx: &mut TestAppContext) {
         window.press("enter", cx);
         window.render_frame(cx);
         assert_eq!(view.read(cx).active_prompt_var_inputs().len(), 2);
+        assert_eq!(
+            window.find("shale-prompt-var-bar").label(),
+            Some("Fill template variables for Docs Server: Table rows"),
+            "the form must name the server"
+        );
         window.input("a b/c", cx);
         window.press("enter", cx);
         window.render_frame(cx);

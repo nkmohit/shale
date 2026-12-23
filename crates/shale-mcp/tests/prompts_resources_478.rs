@@ -289,12 +289,12 @@ async fn dropped_parts_are_named_and_bounded() {
         .unwrap();
     assert_eq!(contents.items.len(), 16);
     // 14 parts are over the limit: eight are named and six are counted.
-    assert_eq!(contents.dropped.len(), 9);
+    assert_eq!(contents.dropped.len(), 8);
     assert_eq!(
         contents.dropped[0],
         "Left out `a://16`: only 16 parts are accepted"
     );
-    assert_eq!(contents.dropped[8], "Left out 6 more parts");
+    assert_eq!(contents.dropped_unnamed, 6);
 }
 
 #[tokio::test]

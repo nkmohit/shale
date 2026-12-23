@@ -142,6 +142,9 @@ pub struct ShaleRootView {
     pub(crate) rename_input: Entity<InputState>,
     pub(crate) composer_input: Entity<TextareaState>,
     pub(crate) active_prompt_vars: Option<ActivePromptVarFill>,
+    /// MCP replies that arrived while the user was composing a character with an
+    /// input method; applied when the composition ends.
+    pub(crate) held_mcp_replies: Vec<CoreEvent>,
     pub(crate) arena_composer_input: Entity<TextareaState>,
     pub(crate) quick_ask_input: Entity<InputState>,
     pub(crate) palette_input: Entity<InputState>,
@@ -569,6 +572,13 @@ impl ShaleRootView {
             },
         ));
 
+        // A composition can end without a change event, so watch every update.
+        subscriptions.push(
+            cx.observe_in(&composer_input, window, |this, _, window, cx| {
+                this.apply_held_mcp_replies(window, cx);
+            }),
+        );
+
         // Inline Inspector System Prompt live sync to active model_params.system_prompt
         subscriptions.push(cx.subscribe_in(
             &inspector_system_prompt_input,
@@ -959,6 +969,7 @@ impl ShaleRootView {
             rename_input,
             composer_input,
             active_prompt_vars: None,
+            held_mcp_replies: Vec::new(),
             arena_composer_input,
             quick_ask_input,
             palette_input,
@@ -1060,7 +1071,26 @@ impl ShaleRootView {
         let Some(event) = self.apply_mcp_context_event(event, window, cx) else {
             return;
         };
+        // The slash menu keeps its selection by row, and new lists move the rows.
+        let selected_slash_item = (self.state.slash_menu_open
+            && matches!(
+                event,
+                CoreEvent::McpCatalogUpdated { .. } | CoreEvent::McpServersUpdated { .. }
+            ))
+        .then(|| {
+            let draft = self.composer_input.read(cx).value();
+            let items = self.state.filtered_slash_menu_items(&draft);
+            (draft, items.get(self.state.slash_menu_selected).cloned())
+        });
         let mut effect = self.state.apply_core_event(event);
+        if let Some((draft, selected)) = selected_slash_item {
+            self.state.slash_menu_selected = self
+                .state
+                .filtered_slash_menu_items(&draft)
+                .iter()
+                .position(|item| Some(item) == selected.as_ref())
+                .unwrap_or(0);
+        }
         if let Some(text) = effect.restore_composer_text.take() {
             self.replace_composer_text(text, window, cx);
         }

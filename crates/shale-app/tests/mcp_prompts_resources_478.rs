@@ -50,7 +50,7 @@ for raw in sys.stdin:
     elif method == "completion/complete":
         reply(msg_id, result={"completion": {"values": [params["argument"]["value"] + "st"]}})
     else:
-        reply(msg_id, error={"code": -32002, "message": "no such thing, token=hunter2-secret"})
+        reply(msg_id, error={"code": -32002, "message": "no such thing, token=hunter2-secret" + " and more" * 5000})
         if method == "resources/read":
             prompts_broken = True
             print(json.dumps({"jsonrpc": "2.0", "method": "notifications/prompts/list_changed"}), flush=True)
@@ -202,6 +202,7 @@ async fn prompts_resources_and_completions_round_trip() {
     .await;
     assert!(error.contains("no such thing"));
     assert!(!error.contains("hunter2-secret"), "leaked: {error}");
+    assert!(error.len() <= 300, "{} bytes", error.len());
 
     // The server then breaks its prompt list. The catalog names the list and the
     // reason, also without credentials.

@@ -8,7 +8,10 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::{AppContext as _, Context, Entity, Subscription, Task, Window};
+use gpui_kit::{
+    AppContext as _, Context, Entity, EntityInputHandler as _, Focusable as _, Subscription, Task,
+    Window,
+};
 use shale_core::{
     AppCommand, CoreEvent, McpCompletionRef, McpPromptSpec, McpRequestId, McpResourceTemplateSpec,
     NotificationLevel, PromptTemplate, expand_uri_template, uri_template_variables,
@@ -21,6 +24,15 @@ use crate::state::{PendingMcpRequest, text_below_draft};
 const COMPLETION_DEBOUNCE: Duration = Duration::from_millis(150);
 /// Suggestions offered under the argument form at once.
 const MAX_VISIBLE_SUGGESTIONS: usize = 6;
+/// Characters of a request label shown as the title of a notification.
+const MAX_NOTIFICATION_TITLE_CHARS: usize = 100;
+
+fn notification_title(label: &str) -> String {
+    match label.char_indices().nth(MAX_NOTIFICATION_TITLE_CHARS) {
+        Some((end, _)) => format!("{}…", &label[..end]),
+        None => label.to_owned(),
+    }
+}
 
 /// What the inline fill form expands when it is committed.
 pub(crate) enum FillSource {
@@ -30,7 +42,11 @@ pub(crate) enum FillSource {
         /// `/server:prompt`, as listed in the `/` menu.
         command: String,
     },
-    McpResourceTemplate(McpResourceTemplateSpec),
+    McpResourceTemplate {
+        template: McpResourceTemplateSpec,
+        /// `server: template`, so that the name cannot pass for a command.
+        label: String,
+    },
 }
 
 impl FillSource {
@@ -39,7 +55,7 @@ impl FillSource {
         match self {
             Self::Template(template) => &template.command,
             Self::McpPrompt { command, .. } => command,
-            Self::McpResourceTemplate(template) => &template.name,
+            Self::McpResourceTemplate { label, .. } => label,
         }
     }
 
@@ -53,7 +69,7 @@ impl FillSource {
                     name: prompt.name.clone(),
                 },
             )),
-            Self::McpResourceTemplate(template) => Some((
+            Self::McpResourceTemplate { template, .. } => Some((
                 &template.server_id,
                 McpCompletionRef::ResourceTemplate {
                     uri_template: template.uri_template.clone(),
@@ -175,8 +191,13 @@ impl ShaleRootView {
                 (field, String::new())
             })
             .collect();
+        let label = format!(
+            "{}: {}",
+            self.state.mcp_server_name(&template.server_id),
+            template.name
+        );
         self.open_mcp_fill_form(
-            FillSource::McpResourceTemplate(template),
+            FillSource::McpResourceTemplate { template, label },
             fields,
             window,
             cx,
@@ -250,7 +271,7 @@ impl ShaleRootView {
         match active.source {
             FillSource::Template(_) => {}
             FillSource::McpPrompt { prompt, .. } => self.request_mcp_prompt(prompt, values),
-            FillSource::McpResourceTemplate(template) => {
+            FillSource::McpResourceTemplate { template, .. } => {
                 if let Some(uri) = expand_uri_template(&template.uri_template, &values) {
                     self.request_mcp_resource(template.server_id, uri);
                 }
@@ -418,6 +439,23 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<CoreEvent> {
+        if let CoreEvent::McpContextReady {
+            request_id,
+            composer_text: Some(_),
+            ..
+        } = &event
+            && self
+                .state
+                .pending_mcp_requests
+                .iter()
+                .any(|pending| pending.id == *request_id)
+            && self.is_composing_in_composer(window, cx)
+        {
+            // The request stays pending, so an edit that starts in the meantime
+            // still moves it to the right draft.
+            self.held_mcp_replies.push(event);
+            return None;
+        }
         match event {
             CoreEvent::McpContextReady {
                 request_id,
@@ -442,7 +480,7 @@ impl ShaleRootView {
                 if !warnings.is_empty() {
                     self.state.push_notification(
                         NotificationLevel::Warning,
-                        label,
+                        notification_title(&label),
                         warnings.join("\n"),
                     );
                 }
@@ -452,8 +490,11 @@ impl ShaleRootView {
                     self.state
                         .add_mcp_reply_to_stashed_draft(request_id, None, &mut Vec::new())
                 })?;
-                self.state
-                    .push_notification(NotificationLevel::Warning, label, error);
+                self.state.push_notification(
+                    NotificationLevel::Warning,
+                    notification_title(&label),
+                    error,
+                );
             }
             CoreEvent::McpCompletionsReady { request_id, values } => {
                 let active = self.active_prompt_vars.as_mut()?;
@@ -478,13 +519,41 @@ impl ShaleRootView {
         None
     }
 
+    /// Whether the user is composing a character with an input method. An edit
+    /// at that moment would land inside the composition and end it.
+    fn is_composing_in_composer(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        let composer = self.composer_input.read(cx);
+        composer.is_composing() && composer.focus_handle(cx).is_focused(window)
+    }
+
+    /// Applies the replies held back during a composition once it has ended.
+    /// Called whenever the composer changes.
+    pub(crate) fn apply_held_mcp_replies(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.held_mcp_replies.is_empty() || self.is_composing_in_composer(window, cx) {
+            return;
+        }
+        for reply in std::mem::take(&mut self.held_mcp_replies) {
+            // `None`: every held event is a reply that is handled there.
+            let _ = self.apply_mcp_context_event(reply, window, cx);
+        }
+    }
+
     /// Adds prompt text below whatever was typed while the request was running.
     ///
     /// The reply can arrive at any moment, so the draft, the selection, and the
-    /// focus stay as the user left them.
+    /// focus stay as the user left them. In an empty composer the caret goes
+    /// below the text, because typing in front of it would break its label.
     fn append_to_composer(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.composer_input.update(cx, |input, cx| {
+            if input.is_composing() {
+                // The focus has left the composer, which leaves the mark behind.
+                input.unmark_text(window, cx);
+            }
             let current = input.value();
+            if current.is_empty() {
+                input.insert(format!("{text}\n\n"), window, cx);
+                return;
+            }
             let selections = input.selections();
             input.set_selected_range(current.len()..current.len(), cx);
             input.insert(text_below_draft(&current, text), window, cx);

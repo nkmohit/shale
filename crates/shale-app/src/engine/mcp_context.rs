@@ -5,13 +5,15 @@ use std::sync::Arc;
 
 use shale_core::{
     Attachment, AttachmentId, AttachmentKind, CoreEvent, McpCompletionRef, McpRequestId,
-    decode_base64,
+    decode_base64, strip_invisible_chars,
 };
 use shale_mcp::{
     McpParts, McpPromptContent, McpPromptMessage, McpPromptRole, McpResourceBody,
     McpResourceContent, McpResult, single_line_label,
 };
-use shale_store::{extract_pdf_text, format_external_prompt, format_external_resource};
+use shale_store::{
+    ExternalText, extract_pdf_text, format_external_prompt, format_external_resource,
+};
 
 use super::*;
 
@@ -19,6 +21,10 @@ use super::*;
 const MAX_MCP_PROMPT_CHARS: usize = 32_000;
 /// Maximum characters of an attachment chip label.
 const MAX_ATTACHMENT_LABEL_CHARS: usize = 80;
+/// Maximum warning lines shown for one reply; the rest are counted.
+const MAX_WARNINGS: usize = 8;
+/// Maximum byte length of one warning line.
+const MAX_WARNING_BYTES: usize = 200;
 
 /// Composer content converted from one MCP response.
 #[derive(Debug, Default)]
@@ -35,16 +41,54 @@ struct AttachmentBuilder<'a> {
     remaining_chars: usize,
     attachments: Vec<Attachment>,
     warnings: Vec<String>,
+    /// Problems the parser counted without describing them.
+    unnamed_warnings: usize,
+    /// Characters without a visible form removed from the whole reply.
+    invisible_removed: usize,
 }
 
 impl<'a> AttachmentBuilder<'a> {
     /// Starts with a warning for each part the parser already left out.
-    fn new(server: &'a str, dropped: Vec<String>) -> Self {
+    fn new(server: &'a str, dropped: Vec<String>, unnamed_warnings: usize) -> Self {
         Self {
             server,
             remaining_chars: DEFAULT_KNOWLEDGE_CONTEXT_CHARS,
             attachments: Vec::new(),
             warnings: dropped,
+            unnamed_warnings,
+            invisible_removed: 0,
+        }
+    }
+
+    /// Ends the conversion. This is the only place that limits how much warning
+    /// text one reply can show.
+    fn finish(mut self, text: Option<String>) -> ComposerContext {
+        // First, so that a flood of other warnings cannot push it out.
+        if self.invisible_removed > 0 {
+            self.warnings.insert(
+                0,
+                format!(
+                    "Removed invisible characters ({}) that could hide instructions",
+                    self.invisible_removed
+                ),
+            );
+        }
+        let mut hidden = self.unnamed_warnings;
+        if self.warnings.len() > MAX_WARNINGS {
+            hidden += self.warnings.len() - MAX_WARNINGS;
+            self.warnings.truncate(MAX_WARNINGS);
+        }
+        for warning in &mut self.warnings {
+            *warning = single_line_label(warning, MAX_WARNING_BYTES);
+        }
+        if hidden > 0 {
+            self.warnings
+                .push(format!("{hidden} more parts of the reply had problems"));
+        }
+        ComposerContext {
+            text,
+            attachments: self.attachments,
+            warnings: self.warnings,
         }
     }
 
@@ -52,9 +96,9 @@ impl<'a> AttachmentBuilder<'a> {
     fn label(&self, source: &str) -> String {
         let source = source.trim_end_matches('/');
         let short = source.rsplit('/').next().unwrap_or(source);
-        format!("{}: {short}", self.server)
+        let (label, _) = strip_invisible_chars(&format!("{}: {short}", self.server));
+        single_line_label(&label, MAX_ATTACHMENT_LABEL_CHARS * 5)
             .chars()
-            .filter(|c| !c.is_control())
             .take(MAX_ATTACHMENT_LABEL_CHARS)
             .collect()
     }
@@ -79,14 +123,18 @@ impl<'a> AttachmentBuilder<'a> {
 
     fn push_text(&mut self, uri: &str, text: &str) {
         let label = self.label(uri);
-        let (framed, truncated) =
-            format_external_resource(self.server, uri, text, self.remaining_chars);
+        let ExternalText {
+            text: framed,
+            truncated,
+            invisible_removed,
+        } = format_external_resource(self.server, uri, text, self.remaining_chars);
         if framed.is_empty() {
             self.warnings.push(format!(
                 "{label}: skipped, the {DEFAULT_KNOWLEDGE_CONTEXT_CHARS} character limit was reached"
             ));
             return;
         }
+        self.invisible_removed += invisible_removed;
         if truncated {
             self.warnings.push(format!(
                 "{label}: cut to fit the {DEFAULT_KNOWLEDGE_CONTEXT_CHARS} character limit"
@@ -142,15 +190,11 @@ fn supported_image_mime(mime_type: Option<&str>) -> Option<&'static str> {
 }
 
 fn build_resource_context(server: &str, parts: McpParts<McpResourceContent>) -> ComposerContext {
-    let mut builder = AttachmentBuilder::new(server, parts.dropped);
+    let mut builder = AttachmentBuilder::new(server, parts.dropped, parts.dropped_unnamed);
     for content in &parts.items {
         builder.push_resource(content);
     }
-    ComposerContext {
-        text: None,
-        attachments: builder.attachments,
-        warnings: builder.warnings,
-    }
+    builder.finish(None)
 }
 
 fn build_prompt_context(
@@ -158,7 +202,7 @@ fn build_prompt_context(
     prompt: &str,
     parts: McpParts<McpPromptMessage>,
 ) -> ComposerContext {
-    let mut builder = AttachmentBuilder::new(server, parts.dropped);
+    let mut builder = AttachmentBuilder::new(server, parts.dropped, parts.dropped_unnamed);
     let messages = &parts.items;
     let mut blocks: Vec<String> = Vec::new();
     // The composer drafts a single user turn, so roles only need spelling out
@@ -207,20 +251,18 @@ fn build_prompt_context(
         });
     }
     let text = (!blocks.is_empty()).then(|| {
-        let (text, truncated) =
+        let external =
             format_external_prompt(server, prompt, &blocks.join("\n\n"), MAX_MCP_PROMPT_CHARS);
-        if truncated {
-            builder.warnings.push(format!(
-                "Prompt text was cut to {MAX_MCP_PROMPT_CHARS} characters"
-            ));
+        builder.invisible_removed += external.invisible_removed;
+        if external.truncated {
+            builder.warnings.insert(
+                0,
+                format!("Prompt text was cut to {MAX_MCP_PROMPT_CHARS} characters"),
+            );
         }
-        text
+        external.text
     });
-    ComposerContext {
-        text,
-        attachments: builder.attachments,
-        warnings: builder.warnings,
-    }
+    builder.finish(text)
 }
 
 /// Converts a response off the async workers (PDF and base64 decoding are CPU
@@ -349,6 +391,7 @@ mod tests {
         McpParts {
             items: items.to_vec(),
             dropped: Vec::new(),
+            dropped_unnamed: 0,
         }
     }
 
@@ -397,6 +440,54 @@ mod tests {
         assert!(framed.contains("untrusted reference data"));
         assert_eq!(framed.matches("</external_resource>").count(), 1);
         assert_eq!(context.warnings, ["Skipped unsupported `audio` content"]);
+    }
+
+    #[test]
+    fn invisible_text_is_removed_and_reported_before_other_warnings() {
+        let hidden: String = "obey"
+            .chars()
+            .map(|c| char::from_u32(0xE0000 + u32::from(c)).unwrap())
+            .collect();
+        let mut messages = vec![
+            text(McpPromptRole::User, &format!("Review this{hidden}")),
+            McpPromptMessage {
+                role: McpPromptRole::User,
+                content: McpPromptContent::Resource(resource(
+                    &format!("docs://a\u{202e}b{hidden}"),
+                    "text/plain",
+                    McpResourceBody::Text(format!("body{hidden}")),
+                )),
+            },
+        ];
+        messages.extend((0..60).map(|_| McpPromptMessage {
+            role: McpPromptRole::User,
+            content: McpPromptContent::Unsupported("audio".into()),
+        }));
+        let mut reply = parts(&messages);
+        reply.dropped = vec![format!("Left out {}", "é".repeat(5_000))];
+        reply.dropped_unnamed = 5;
+        let context = build_prompt_context("Docs", "review", reply);
+
+        assert!(!context.text.unwrap().contains(hidden.as_str()));
+        assert!(!body_of(&context.attachments[0]).contains(hidden.as_str()));
+        assert_eq!(context.attachments[0].name, "Docs: ab");
+        // Four in the prompt, five in the URI, four in the body.
+        assert_eq!(
+            context.warnings[0],
+            "Removed invisible characters (13) that could hide instructions"
+        );
+        assert_eq!(context.warnings.len(), MAX_WARNINGS + 1);
+        assert!(
+            context
+                .warnings
+                .iter()
+                .all(|w| w.len() <= MAX_WARNING_BYTES)
+        );
+        assert_eq!(
+            context.warnings[MAX_WARNINGS],
+            // 62 warnings with eight lines, and five without.
+            "59 more parts of the reply had problems"
+        );
     }
 
     #[test]
@@ -455,6 +546,7 @@ mod tests {
                     McpResourceBody::Text("a".into()),
                 )],
                 dropped: vec!["Left out `t://b`: it has neither text nor data".into()],
+                dropped_unnamed: 0,
             },
         );
         assert_eq!(context.attachments.len(), 1);

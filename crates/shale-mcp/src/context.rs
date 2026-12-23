@@ -79,8 +79,10 @@ pub struct McpPromptMessage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpParts<T> {
     pub items: Vec<T>,
-    /// One line per dropped part, or one line for the rest when there are many.
+    /// One line per dropped part, for the first few of them.
     pub dropped: Vec<String>,
+    /// Dropped parts that have no line in `dropped`.
+    pub dropped_unnamed: usize,
 }
 
 /// Collects descriptions of dropped parts without letting a server flood them.
@@ -97,14 +99,6 @@ impl DroppedParts {
         } else {
             self.unnamed += 1;
         }
-    }
-
-    fn into_lines(mut self) -> Vec<String> {
-        if self.unnamed > 0 {
-            self.named
-                .push(format!("Left out {} more parts", self.unnamed));
-        }
-        self.named
     }
 }
 
@@ -315,7 +309,8 @@ pub(crate) fn parse_prompt_messages(result: &Value) -> Option<McpParts<McpPrompt
     }
     Some(McpParts {
         items,
-        dropped: dropped.into_lines(),
+        dropped: dropped.named,
+        dropped_unnamed: dropped.unnamed,
     })
 }
 
@@ -344,7 +339,8 @@ pub(crate) fn parse_resource_contents(result: &Value) -> Option<McpParts<McpReso
     }
     Some(McpParts {
         items,
-        dropped: dropped.into_lines(),
+        dropped: dropped.named,
+        dropped_unnamed: dropped.unnamed,
     })
 }
 

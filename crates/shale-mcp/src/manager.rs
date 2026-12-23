@@ -109,7 +109,7 @@ fn scrub_server_secrets(config: &McpServerConfig, text: &str) -> String {
 }
 
 /// Maximum byte length of a list failure shown in a server's status.
-const MAX_LIST_FAILURE_BYTES: usize = 300;
+const MAX_FAILURE_TEXT_BYTES: usize = 300;
 
 /// Whether a failed request means the connection itself is unhealthy.
 fn health_for_error(err: &McpError) -> CallHealth {
@@ -540,7 +540,7 @@ impl McpManager {
                 // Scrub before shortening, so that no part of a secret is left.
                 failure.error = single_line_label(
                     &scrub_server_secrets(&entry.config, &failure.error),
-                    MAX_LIST_FAILURE_BYTES,
+                    MAX_FAILURE_TEXT_BYTES,
                 );
             }
             merged.list_failures.append(&mut catalog.list_failures);
@@ -566,16 +566,19 @@ impl McpManager {
             .unwrap_or_else(|| server_id.to_owned())
     }
 
-    /// Error text with the server's configured credentials removed, safe for
-    /// UI state and events.
+    /// Error text as one short line with the server's configured credentials
+    /// removed, safe for UI state and events.
     #[must_use]
     pub fn describe_error(&self, server_id: &str, err: &McpError) -> String {
         let text = err.to_string();
-        self.inner
+        let scrubbed = self
+            .inner
             .servers()
             .iter()
             .find(|s| s.config.id == server_id)
-            .map_or_else(|| text.clone(), |s| scrub_server_secrets(&s.config, &text))
+            .map_or_else(|| text.clone(), |s| scrub_server_secrets(&s.config, &text));
+        // Scrub before shortening, so that no part of a secret is left.
+        single_line_label(&scrubbed, MAX_FAILURE_TEXT_BYTES)
     }
 
     /// Recent diagnostics (e.g. stderr tail) for a server.

@@ -116,29 +116,6 @@ pub(crate) fn text_below_draft(draft: &str, text: &str) -> String {
     format!("{separator}{text}")
 }
 
-/// Characters that take no visible form on their own, such as zero-width
-/// spaces, direction marks, variation selectors, and blank letters.
-fn is_invisible_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{00AD}'
-            | '\u{034F}'
-            | '\u{061C}'
-            | '\u{115F}'..='\u{1160}'
-            | '\u{17B4}'..='\u{17B5}'
-            | '\u{180B}'..='\u{180F}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{206F}'
-            | '\u{2800}'
-            | '\u{3164}'
-            | '\u{FE00}'..='\u{FE0F}'
-            | '\u{FEFF}'
-            | '\u{FFA0}'
-            | '\u{E0000}'..='\u{E0FFF}'
-    )
-}
-
 /// Maximum MCP prompts listed in the `/` menu at once; typing narrows the list.
 const MAX_MCP_PROMPT_MENU_ITEMS: usize = 50;
 
@@ -4369,15 +4346,28 @@ impl ShaleUiState {
         draft_tokens.saturating_add(attachment_tokens)
     }
 
-    /// Display name of an MCP server, falling back to its id.
+    /// Display name of an MCP server, falling back to its id. The id is added
+    /// when another server has the same name.
     #[must_use]
     pub fn mcp_server_name(&self, server_id: &str) -> String {
-        self.mcp_servers
+        let Some(name) = self
+            .mcp_servers
             .iter()
             .find(|(cfg, _)| cfg.id == server_id)
-            .map(|(cfg, _)| cfg.name.clone())
+            .map(|(cfg, _)| cfg.name.as_str())
             .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| server_id.to_owned())
+        else {
+            return server_id.to_owned();
+        };
+        let is_shared = self
+            .mcp_servers
+            .iter()
+            .any(|(cfg, _)| cfg.id != server_id && cfg.name.trim() == name.trim());
+        if is_shared {
+            format!("{name} ({server_id})")
+        } else {
+            name.to_owned()
+        }
     }
 
     /// Why prompt or resource lists of a server are missing or outdated, one line
@@ -6020,7 +6010,8 @@ impl ShaleUiState {
     ///    `/clear`) whose name was typed in full,
     /// 2. saved [`PromptTemplate`]s (sorted by fuzzy relevance & `use_count`),
     /// 3. other matching built-in actions,
-    /// 4. MCP server prompts, grouped by server and always named `/server:prompt`.
+    /// 4. MCP server prompts, always named `/server:prompt`: first the one whose
+    ///    name was typed in full, then the others grouped by server.
     ///
     /// Returns matches only when `draft` starts with `/` and contains no whitespace yet.
     #[must_use]
@@ -6054,11 +6045,22 @@ impl ShaleUiState {
                 .map(|cmd| SlashMenuItem::Action(*cmd)),
         );
         // The catalog lists one server after another, so order gives the groups.
+        let prompts = &self.mcp_catalog.prompts;
+        let exact_prompt = needle
+            .contains(':')
+            .then(|| {
+                prompts.iter().position(|prompt| {
+                    self.mcp_prompt_command(prompt)
+                        .eq_ignore_ascii_case(&needle)
+                })
+            })
+            .flatten();
         items.extend(
-            self.mcp_catalog
-                .prompts
-                .iter()
-                .filter_map(|prompt| {
+            exact_prompt
+                .into_iter()
+                .chain((0..prompts.len()).filter(|idx| Some(*idx) != exact_prompt))
+                .filter_map(|idx| {
+                    let prompt = &prompts[idx];
                     let command = self.mcp_prompt_command(prompt);
                     let matched = [
                         command.as_str(),
@@ -6093,7 +6095,7 @@ impl ShaleUiState {
             prompt.name
         )
         .replace(
-            |c: char| c.is_whitespace() || c.is_control() || is_invisible_char(c),
+            |c: char| c.is_whitespace() || c.is_control() || shale_core::is_invisible_char(c),
             "-",
         )
     }
