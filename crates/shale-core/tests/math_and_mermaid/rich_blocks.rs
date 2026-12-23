@@ -277,12 +277,73 @@ fn rich_blocks_unclosed_nested_math_ends_with_its_list_item() {
     let streaming = "- a\n    $$\n    x^2 +";
     assert_eq!(math_sources(streaming), [("x^2 +".to_owned(), false)]);
 
-    let doc = "- a\n    $$\n    x^2\n\n- b\n\nAfter.\n";
-    assert_eq!(math_sources(doc), [("x^2".to_owned(), false)]);
+    // The item is over, so the delimiter cannot be closed any more and the text stays as written.
+    for doc in [
+        "- a\n    $$\n    x^2\n\n- b\n\nAfter.\n",
+        "- a\n  $$\n  x^2\n- b\n\nAfter.\n",
+        "- a\n    \\[\n    x^2\n- b\n    \\]\n\nAfter.\n",
+    ] {
+        assert_eq!(math_sources(doc), [], "{doc:?}");
+    }
+}
+
+#[test]
+fn rich_blocks_prose_with_display_delimiters_never_opens_a_nested_block() {
+    let docs = [
+        "- Shell\n    - Special variables:\n      $$ is the PID, $! the last job\n    - Others",
+        "- Shell\n  $$ is the PID, $! the last job\n- Others",
+        // Still in the item at the end of the message.
+        "- Shell\n\n    $$ is the PID, $! the last job",
+        "- Shell\n    $$ is the PID\n    - Others",
+        "- Shell\n    $$ is the PID\n\n    More about it",
+        "1. Step\n\n    \\[Optional] Do this first\n\n2. Next step",
+        "1. Step\n\n    \\[Optional] Do this first",
+        "- Shell\n    $$ is the PID\n    ```sh\n    echo $$\n    ```\n",
+    ];
+    for doc in docs {
+        assert_eq!(math_sources(doc), [], "{doc:?}");
+    }
+
+    // The next formula is not affected.
+    let doc = "- $$ is the PID\n  $$\n  x\n  $$\n- the PID is $$\n    \\[\n    y\n    \\]\n";
     assert_eq!(
-        block_texts(doc),
-        ["- a\n", "$$\n    x^2\n", "- b\n", "After.\n"]
+        math_sources(doc),
+        [("x".to_owned(), true), ("y".to_owned(), true)]
     );
+}
+
+#[test]
+fn rich_blocks_formula_from_a_marker_line_does_not_swallow_later_items() {
+    let docs = [
+        "- Solve\n    - $$\n    x = 1\n    $$\n    - next item\n    - last item\n\nAfter.",
+        "- Solve\n    - where $$\n    x = 1\n    $$\n    - next item\n\nAfter.",
+        "- Solve\n\n    - $$\n    x = 1\n    $$\n\n      More.\n\n    - next item\n\nAfter.",
+        "- $$\nx = 1\n$$\n- next item\n\nAfter.",
+        // The other half of a delimiter whose item ended first.
+        "- a\n  $$\n\nx = 1\n\n$$\n\nAfter.",
+    ];
+    for doc in docs {
+        assert_eq!(math_sources(doc), [], "{doc:?}");
+    }
+}
+
+#[test]
+fn rich_blocks_inline_math_does_not_reach_into_the_next_list_item() {
+    let text = [
+        "- $$ is the PID\n- $$ again\n",
+        "- a\n    $$ is the PID\n- b\n    $$ again\n",
+        "> - \\[a] b\n> - c \\]\n",
+    ];
+    for doc in text {
+        assert_eq!(find_math_spans(doc), [], "{doc:?}");
+    }
+    for doc in [
+        "- $$\n  a\n  - b\n  $$\n- c",
+        "- $$\n  a\n+ b\n  $$\n",
+        "$$\na\n- b\n$$",
+    ] {
+        assert_eq!(find_math_spans(doc).len(), 1, "{doc:?}");
+    }
 }
 
 #[test]
@@ -336,13 +397,8 @@ fn rich_blocks_reads_formula_lines_with_too_little_indentation() {
         math_sources("- a\n    $$\nx = 1"),
         [("x = 1".to_owned(), false)]
     );
-    // After a blank line, only the lines before the one with too little indentation are kept.
     let doc = "- a\n    $$\n    x\n\n    y\nlazy\n\n- b\n";
-    assert_eq!(math_sources(doc), [("x\n\ny".to_owned(), false)]);
-    assert_eq!(
-        block_texts(doc),
-        ["- a\n", "$$\n    x\n\n    y\n", "lazy\n", "- b\n"]
-    );
+    assert_eq!(math_sources(doc), []);
 }
 
 #[test]
@@ -373,7 +429,7 @@ fn rich_blocks_leaves_non_display_dollars_in_lists_alone() {
 }
 
 #[test]
-fn escape_math_fences_changes_only_unclosed_openers_in_containers() {
+fn escape_math_fences_changes_only_delimiters_that_would_open_a_fence() {
     let cases = [
         ("> $$x^2 +", "> \\$\\$x^2 +"),
         (
@@ -382,6 +438,14 @@ fn escape_math_fences_changes_only_unclosed_openers_in_containers() {
         ),
         ("- $$x^2 +\r\n  y", "- \\$\\$x^2 +\r\n  y"),
         ("- a\n  > $$x\n- b", "- a\n  > \\$\\$x\n- b"),
+        ("- > $$x^2 +", "- > \\$\\$x^2 +"),
+        ("$$ is the PID", "\\$\\$ is the PID"),
+        ("- a\n    $$ b\nlazy", "- a\n    \\$\\$ b\nlazy"),
+        (
+            "- where $$\n  x\n  $$ and y",
+            "- where $$\n  x\n  \\$\\$ and y",
+        ),
+        ("- a\n\n    - $$x +", "- a\n\n    - \\$\\$x +"),
     ];
     for (input, expected) in cases {
         assert_eq!(escape_math_fences(input), expected, "input: {input:?}");
@@ -393,6 +457,8 @@ fn escape_math_fences_changes_only_unclosed_openers_in_containers() {
         "> a\n>\n>     $$ in code",
         "- a\n  ```\n  $$\n  ```",
         "a $$",
+        "a\n\n    $$ in code",
+        "- a\n\n      > $$ in code",
     ];
     for input in unchanged {
         assert_eq!(escape_math_fences(input), input);
@@ -409,6 +475,9 @@ fn rich_blocks_nested_math_streaming_never_unfreezes_text() {
         "- a\n    $$\nx = 1\n    $$\n- b\n",
         "- a\n    $$\n    x\n    $$ or $$y$$\n- b\n",
         "- a\n    $$\n- b\n",
+        // Text that turns into a formula late.
+        "- a\n\n    $$\n    x\n\n    y\n\n    $$\n- b\n",
+        "- a\n  $$ is the PID, $!\n\n  b\n  $$\n- c\n",
     ];
     for doc in docs {
         let mut prev = 0usize;

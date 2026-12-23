@@ -700,13 +700,17 @@ impl RichBlock {
 /// list indentation. Math inside a blockquote stays part of the [`MarkdownBlockKind::Blockquote`]
 /// block.
 ///
-/// Unclosed display math and Mermaid fences remain classified as [`RichBlock::MathDisplay`]
+/// Display math in a list item is a block only if its closing delimiter is inside the same item.
+/// Without one its lines stay list text. While the end of the item has not arrived, the math is
+/// an unclosed block as long as the text after the delimiter can still be a formula.
+///
+/// Unclosed display math at the top level and Mermaid fences remain classified as [`RichBlock::MathDisplay`]
 /// / [`RichBlock::Mermaid`] with `closed: false` so streaming renderers can show raw source
 /// safely until the closing delimiter arrives.
 #[must_use]
 pub fn split_rich_blocks(input: &str) -> Vec<RichBlock> {
     let lines = scan_lines(input);
-    parse_rich_blocks(input, &lines)
+    parse_rich_blocks(input, &lines, &ListMathLayout::scan(input, &lines))
         .into_iter()
         .map(|pb| pb.block)
         .collect()
@@ -722,7 +726,13 @@ pub fn split_rich_frozen_and_tail(input: &str) -> (usize, &str) {
         return (0, input);
     }
     let lines = scan_lines(input);
-    let parsed = parse_rich_blocks(input, &lines);
+    let list_math = ListMathLayout::scan(input, &lines);
+    let parsed = parse_rich_blocks(input, &lines, &list_math);
+    // Text from here on can still turn into display math.
+    let undecided_start = list_math
+        .undecided_from
+        .and_then(|idx| lines.get(idx))
+        .map_or(usize::MAX, |line| line.start);
 
     if parsed.is_empty() {
         let mut frozen = 0usize;
@@ -753,14 +763,15 @@ pub fn split_rich_frozen_and_tail(input: &str) -> (usize, &str) {
                 | MarkdownBlockKind::Blockquote
                 | MarkdownBlockKind::List { .. } => {
                     pb.followed_by_newline_blank
-                        || parsed
-                            .get(idx + 1)
-                            .is_some_and(ParsedRichBlock::is_irrevocably_started)
+                        || parsed.get(idx + 1).is_some_and(|next| {
+                            next.block.byte_range().start < undecided_start
+                                && next.is_irrevocably_started()
+                        })
                 }
             },
         };
 
-        if finalized {
+        if finalized && pb.block.byte_range().end <= undecided_start {
             frozen_end = pb.trailing_blank_end;
         } else {
             break;
@@ -903,20 +914,13 @@ struct DisplayMathBody {
     source: String,
     closed: bool,
     last_idx: usize,
-    /// `false` when a nested opener turns out not to start a block of its own, so that its
-    /// lines stay ordinary list text.
-    is_block: bool,
 }
 
-/// Reads a multi-line display expression whose opening delimiter is on line `open_idx`.
+/// Reads a multi-line display expression whose opening delimiter is on line `open_idx`, up to its
+/// closing delimiter or the end of the input.
 ///
-/// Top-level math runs until its closing delimiter or the end of the input. Math nested in a
-/// list item also ends where the item ends, so that an unclosed delimiter cannot swallow the
-/// items that follow it.
-///
-/// A line that is indented less than the item still belongs to it when it continues a paragraph
-/// (`CommonMark` calls this lazy continuation). Such lines are part of the expression only if
-/// the closing delimiter follows in the same paragraph, or could still arrive in a stream.
+/// For math in a list item, [`check_nested_math`] has already made sure that all lines up to there
+/// are inside the item.
 fn read_display_math_body(
     input: &str,
     lines: &[LineSpan],
@@ -931,48 +935,10 @@ fn read_display_math_body(
     }
     let mut closed = false;
     let mut last_idx = open_idx;
-    let mut is_block = true;
-
-    let mut after_text = true;
-    let mut seen_blank = false;
-    // Number of body lines and last line index before the first lazy line of the paragraph.
-    let mut before_lazy: Option<(usize, usize)> = None;
-    let mut item_ended = false;
 
     for (idx, line) in lines.iter().enumerate().skip(open_idx + 1) {
         let mut text = line.content(input);
         if let Some(nesting) = nesting {
-            if is_blank(text) {
-                if !line.has_newline {
-                    // Still arriving: this can become the indentation of the closing delimiter.
-                    break;
-                }
-                if before_lazy.is_some() {
-                    item_ended = true;
-                    break;
-                }
-                after_text = false;
-                seen_blank = true;
-                body_lines.push("");
-                continue;
-            }
-            let before_close = match_display_math_close(text, delim);
-            // Inline math cannot span a blank line, so only the first paragraph can turn out to
-            // be prose with several formulas.
-            if !seen_blank && contains_unescaped_token(before_close.unwrap_or(text), delim.closer())
-            {
-                is_block = false;
-                break;
-            }
-            let (indent, rest) = indent_columns(text, 0);
-            if indent < nesting.content_column && !before_close.is_some_and(is_blank) {
-                if !after_text || starts_block(rest) {
-                    item_ended = true;
-                    break;
-                }
-                before_lazy.get_or_insert((body_lines.len(), last_idx));
-            }
-            after_text = true;
             text = strip_indent_columns(text, nesting.indent);
         }
         last_idx = idx;
@@ -987,22 +953,131 @@ fn read_display_math_body(
         body_lines.push(text);
     }
 
-    if item_ended {
-        if let Some((line_count, idx)) = before_lazy {
-            body_lines.truncate(line_count);
-            last_idx = idx;
-            is_block = seen_blank;
-        }
-        // The delimiter can no longer be closed, and a card without a formula helps nobody.
-        is_block &= body_lines.iter().any(|line| !is_blank(line));
-    }
-
     DisplayMathBody {
         source: body_lines.join("\n").trim().to_owned(),
         closed,
         last_idx,
-        is_block,
     }
+}
+
+/// What the lines after a multi-line display math opener in a list item say about it.
+enum NestedMath {
+    /// A block that ends on this line: closed there, or still open at the end of the input.
+    Block { last_idx: usize },
+    /// Text, because the item ended before the closing delimiter.
+    ItemEnded,
+    /// Text, because a line in the item cannot be part of the expression.
+    NotMath,
+    /// Shown as text for now, but text that arrives later can still make it a block.
+    Undecided,
+}
+
+/// Decides whether a multi-line display math opener in a list item starts a block of its own.
+///
+/// It does if its closing delimiter is inside the same item. If the input ends before either the
+/// delimiter or the end of the item, the opener is an unclosed block unless the text so far reads
+/// like prose, so that `$$ is the PID` does not swallow the rest of its item.
+///
+/// A line that is indented less than the item still belongs to it when it continues a paragraph
+/// (`CommonMark` calls this lazy continuation).
+///
+/// The scan stops at the next delimiter of the same kind, so scanning from every opener of a
+/// message stays `O(N)` overall.
+fn check_nested_math(
+    input: &str,
+    lines: &[LineSpan],
+    open_idx: usize,
+    delim: DisplayMathDelim,
+    first_line_inner: &str,
+    nesting: ListNesting,
+) -> NestedMath {
+    let is_input_end = |line: &LineSpan| line.end == input.len() && !line.has_newline;
+    let mut has_body = !first_line_inner.is_empty();
+    let mut reads_like_prose = has_stray_delimiter(
+        first_line_inner,
+        delim,
+        lines.get(open_idx).is_some_and(is_input_end),
+    ) || (delim == DisplayMathDelim::Bracket
+        && first_line_inner
+            .find(['[', ']'])
+            .is_some_and(|pos| first_line_inner[pos..].starts_with(']')));
+    let mut after_text = true;
+    let mut seen_blank = false;
+    let mut seen_lazy = false;
+
+    for (idx, line) in lines.iter().enumerate().skip(open_idx + 1) {
+        let text = line.content(input);
+        // The last line can still change while the message streams.
+        let decided = |verdict: NestedMath| {
+            if line.has_newline {
+                verdict
+            } else {
+                NestedMath::Undecided
+            }
+        };
+        if is_blank(text) {
+            if !line.has_newline {
+                // This can become the indentation of the closing delimiter.
+                break;
+            }
+            if seen_lazy {
+                return NestedMath::ItemEnded;
+            }
+            after_text = false;
+            seen_blank = true;
+            continue;
+        }
+
+        let before_close = match_display_math_close(text, delim);
+        let is_bare_close = before_close.is_some_and(is_blank);
+        let (indent, rest) = indent_columns(text, 0);
+        if indent < nesting.content_column {
+            if !after_text || (!is_bare_close && starts_block(rest)) {
+                return decided(NestedMath::ItemEnded);
+            }
+            seen_lazy = true;
+        }
+        // `+ y` is far more often a term of a formula than a list item.
+        let starts_other_block = starts_markdown_block(rest) && !rest.starts_with('+');
+        if contains_unescaped_token(before_close.unwrap_or(text), delim.closer())
+            || (delim == DisplayMathDelim::Bracket && contains_unescaped_token(text, r"\["))
+            || parse_fence_open(rest).is_some()
+            || (before_close.is_some() && starts_other_block)
+        {
+            return decided(NestedMath::NotMath);
+        }
+        has_body |= !is_bare_close;
+        if before_close.is_some() {
+            return if has_body {
+                NestedMath::Block { last_idx: idx }
+            } else {
+                decided(NestedMath::NotMath)
+            };
+        }
+        reads_like_prose |= seen_blank
+            || starts_other_block
+            || has_stray_delimiter(text, delim, is_input_end(line));
+        after_text = true;
+    }
+
+    if has_body && !reads_like_prose {
+        NestedMath::Block {
+            last_idx: lines.len() - 1,
+        }
+    } else {
+        NestedMath::Undecided
+    }
+}
+
+/// Returns `true` if `text` has a single `$`, which has no place directly in a `$$` expression.
+/// At the end of the input it can be the first half of the closing delimiter.
+fn has_stray_delimiter(text: &str, delim: DisplayMathDelim, is_input_end: bool) -> bool {
+    let text = if is_input_end {
+        text.strip_suffix('$').unwrap_or(text)
+    } else {
+        text
+    };
+    delim == DisplayMathDelim::DoubleDollar && contains_unescaped_token(text, "$")
 }
 
 /// Position of a display math opener relative to the list item that contains it.
@@ -1017,9 +1092,13 @@ struct ListNesting {
 /// Returns `true` if `rest`, a line without its indentation, starts a block and therefore cannot
 /// continue the paragraph above it.
 fn starts_block(rest: &str) -> bool {
+    starts_markdown_block(rest) || parse_display_math_open(rest).is_some()
+}
+
+/// Like [`starts_block`], for lines whose display math delimiters are known to be text.
+fn starts_markdown_block(rest: &str) -> bool {
     parse_list_marker(rest).is_some()
         || parse_fence_open(rest).is_some()
-        || parse_display_math_open(rest).is_some()
         || parse_atx_heading(rest).is_some()
         || is_thematic_break(rest)
         || is_blockquote(rest)
@@ -1041,11 +1120,11 @@ impl OpenListItems {
 
     /// Closes the items that end before a non-blank line. Returns `true` if the line is indented
     /// less than its item but continues the item's paragraph, which leaves the item open.
-    fn enter_line(&mut self, indent: usize, rest: &str) -> bool {
+    fn enter_line(&mut self, indent: usize, starts_block: bool) -> bool {
         if indent >= self.content_column() {
             return false;
         }
-        if self.after_text && !starts_block(rest) {
+        if self.after_text && !starts_block {
             return true;
         }
         while self.content_column() > indent {
@@ -1096,9 +1175,64 @@ enum ListMathLine {
     Default,
     /// Display math opens here, indented relative to a list item rather than to the document.
     NestedOpen(ListNesting),
-    /// The line is inside a nested code fence, or inside an expression that began after other
-    /// text on a list line. A delimiter that starts this line does not open a new expression.
+    /// The line is inside a nested code fence or an expression that began after other text on a
+    /// list line, or its delimiter has no partner in its list item. A delimiter that starts this
+    /// line does not open a new expression.
     Literal,
+}
+
+/// A display delimiter that is open in the text of a list item, after other text on its line or
+/// without a block of its own.
+#[derive(Clone, Copy)]
+struct TextMath {
+    delim: DisplayMathDelim,
+    /// Whether the delimiter was the last thing on its line.
+    ended_line: bool,
+    has_body: bool,
+}
+
+impl TextMath {
+    /// Returns the delimiter that is still open after `text`, given the one that was open before.
+    fn after(text: &str, before: Option<Self>) -> Option<Self> {
+        let delim = trailing_open_display_delim(text, before.map(|math| math.delim))?;
+        let opener = match delim {
+            DisplayMathDelim::DoubleDollar => "$$",
+            DisplayMathDelim::Bracket => r"\[",
+        };
+        if let Some(before) = before
+            && !text.contains(opener)
+        {
+            return Some(Self {
+                has_body: true,
+                ..before
+            });
+        }
+        let ended_line = text.trim_end_matches([' ', '\t']).ends_with(opener);
+        Some(Self {
+            delim,
+            ended_line,
+            has_body: !ended_line,
+        })
+    }
+
+    /// Returns `true` if a delimiter at the start of a line closes this expression rather than
+    /// opening the next one. `$$` is ambiguous: directly below another `$$` it is an opener. With
+    /// at most three columns of indentation it closes only a `$$` that ended its line, because
+    /// text such as `$$ is the PID` is often followed by a real formula there.
+    fn is_closed_by(self, indent: usize, rest: &str) -> bool {
+        match self.delim {
+            DisplayMathDelim::Bracket => rest.starts_with(r"\]"),
+            DisplayMathDelim::DoubleDollar => {
+                rest.starts_with("$$")
+                    && self.has_body
+                    && (indent > 3 || self.ended_line)
+                    && !matches!(
+                        parse_display_math_open(rest),
+                        Some(DisplayMathOpen::SingleLineClosed { .. })
+                    )
+            }
+        }
+    }
 }
 
 /// Classifies the lines of list items for display math detection.
@@ -1110,18 +1244,26 @@ enum ListMathLine {
 struct ListMathLayout {
     /// One entry per input line, or empty when the input has no display math delimiter.
     lines: Vec<ListMathLine>,
+    /// First line whose delimiter is text only until more of the message arrives.
+    undecided_from: Option<usize>,
 }
 
 impl ListMathLayout {
     fn scan(input: &str, lines: &[LineSpan]) -> Self {
         if !input.contains("$$") && !input.contains(r"\[") {
-            return Self { lines: Vec::new() };
+            return Self {
+                lines: Vec::new(),
+                undecided_from: None,
+            };
         }
 
         let mut kinds = vec![ListMathLine::Default; lines.len()];
         let mut items = OpenListItems::default();
-        // Delimiter left open by the text of the current list item.
-        let mut open_in_text: Option<DisplayMathDelim> = None;
+        let mut open_in_text: Option<TextMath> = None;
+        let mut undecided_from: Option<usize> = None;
+        // A `$$` on a line of its own whose item ended before the formula did. The next `$$` at
+        // the top level is its other half and must not open a block with the text after it.
+        let mut has_unpaired_dollars = false;
         let mut i = 0usize;
 
         while i < lines.len() {
@@ -1135,13 +1277,16 @@ impl ListMathLayout {
             }
 
             let (indent, rest) = indent_columns(line, 0);
-            let depth = items.columns.len();
-            items.enter_line(indent, rest);
-            if items.columns.len() < depth {
-                open_in_text = None;
+            let closes_text = open_in_text.is_some_and(|math| math.is_closed_by(indent, rest));
+            if !closes_text {
+                let depth = items.columns.len();
+                items.enter_line(indent, starts_block(rest));
+                if items.columns.len() < depth {
+                    open_in_text = None;
+                }
             }
 
-            // Top-level fences and math win over any list state, as they do in the splitter.
+            // Top-level fences win over any list state, as they do in the splitter.
             if let Some((fence_char, fence_len, _)) = parse_fence_open(line) {
                 open_in_text = None;
                 items.after_text = false;
@@ -1155,16 +1300,31 @@ impl ListMathLayout {
                 }
                 continue;
             }
+            let closes_dollars =
+                match_display_math_close(line, DisplayMathDelim::DoubleDollar).is_some();
+            let is_other_half = closes_dollars && std::mem::take(&mut has_unpaired_dollars);
             if open_in_text.is_some() {
-                kinds[i] = ListMathLine::Literal;
-                open_in_text = trailing_open_display_delim(rest, open_in_text);
-                i += 1;
-                continue;
+                let continues_text = parse_display_math_open(rest).is_none()
+                    && (!starts_markdown_block(rest) || rest.starts_with('+'));
+                if closes_text || continues_text {
+                    kinds[i] = ListMathLine::Literal;
+                    open_in_text = TextMath::after(rest, open_in_text);
+                    items.after_text = true;
+                    i += 1;
+                    continue;
+                }
+                open_in_text = None;
             }
-            if let Some(open) = parse_display_math_open(line) {
+            if items.columns.is_empty()
+                && let Some(open) = parse_display_math_open(line)
+            {
                 items.after_text = true;
                 i = match open {
                     DisplayMathOpen::SingleLineClosed { .. } => i,
+                    DisplayMathOpen::MultiLine { .. } if is_other_half => {
+                        kinds[i] = ListMathLine::Literal;
+                        i
+                    }
                     DisplayMathOpen::MultiLine { delim, .. } => {
                         read_display_math_body(input, lines, i, delim, "", None).last_idx
                     }
@@ -1187,29 +1347,31 @@ impl ListMathLayout {
                         indent,
                         content_column,
                     };
-                    let last_idx = match open {
-                        DisplayMathOpen::SingleLineClosed { .. } => Some(i),
+                    let verdict = match open {
+                        DisplayMathOpen::SingleLineClosed { .. } => {
+                            NestedMath::Block { last_idx: i }
+                        }
                         DisplayMathOpen::MultiLine {
                             delim,
                             first_line_inner,
-                        } => {
-                            let body = read_display_math_body(
-                                input,
-                                lines,
-                                i,
-                                delim,
-                                first_line_inner,
-                                Some(nesting),
-                            );
-                            body.is_block.then_some(body.last_idx)
-                        }
+                        } => check_nested_math(input, lines, i, delim, first_line_inner, nesting),
                     };
-                    if let Some(last_idx) = last_idx {
-                        kinds[i] = ListMathLine::NestedOpen(nesting);
-                        items.after_text = true;
-                        i = last_idx + 1;
-                        continue;
+                    match verdict {
+                        NestedMath::Block { last_idx } => {
+                            kinds[i] = ListMathLine::NestedOpen(nesting);
+                            items.after_text = true;
+                            i = last_idx + 1;
+                            continue;
+                        }
+                        NestedMath::ItemEnded => {
+                            has_unpaired_dollars = closes_dollars && indent <= 3;
+                        }
+                        NestedMath::NotMath => {}
+                        NestedMath::Undecided => {
+                            undecided_from.get_or_insert(i);
+                        }
                     }
+                    kinds[i] = ListMathLine::Literal;
                 }
                 // With a content column of three or less the splitter itself sees the closing
                 // fence as a top-level fence, so only deeper ones are tracked here.
@@ -1234,12 +1396,15 @@ impl ListMathLayout {
                 }
             }
 
-            open_in_text = trailing_open_display_delim(rest, None);
+            open_in_text = TextMath::after(rest, None);
             items.leave_line(column, rest);
             i += 1;
         }
 
-        Self { lines: kinds }
+        Self {
+            lines: kinds,
+            undecided_from,
+        }
     }
 
     fn nesting(&self, idx: usize) -> Option<ListNesting> {
@@ -1353,8 +1518,11 @@ fn trailing_open_display_delim(
     open
 }
 
-fn parse_rich_blocks(input: &str, lines: &[LineSpan]) -> Vec<ParsedRichBlock> {
-    let list_math = ListMathLayout::scan(input, lines);
+fn parse_rich_blocks(
+    input: &str,
+    lines: &[LineSpan],
+    list_math: &ListMathLayout,
+) -> Vec<ParsedRichBlock> {
     let mut out = Vec::new();
     let mut i = 0usize;
     let n = lines.len();
@@ -1433,9 +1601,9 @@ fn parse_rich_blocks(input: &str, lines: &[LineSpan]) -> Vec<ParsedRichBlock> {
                 }
             } else if let Some(math_open) = list_math.display_math_open(i, line_text) {
                 let nesting = list_math.nesting(i);
-                // Nested math starts at its delimiter, not at the list indentation, so that the
-                // block's own source slice parses as display math without the list around it.
-                let math_start = if nesting.is_some() {
+                // Deeply nested math starts at its delimiter, not at the list indentation, so that
+                // its own source slice parses as display math without the list around it.
+                let math_start = if parse_display_math_open(line_text).is_none() {
                     block_start + (line_text.len() - trim_indent(line_text).len())
                 } else {
                     block_start
@@ -1640,14 +1808,162 @@ fn parse_rich_blocks(input: &str, lines: &[LineSpan]) -> Vec<ParsedRichBlock> {
     out
 }
 
-/// Escapes `$$` that starts the text of a quote line or of a list item, in one Markdown block
-/// other than a code fence.
+/// A list item or quote that is open at a line, for [`escape_math_fences`].
+#[derive(Clone, Copy)]
+enum Container {
+    /// Columns from the edge of the enclosing container to the item's text.
+    Item(usize),
+    Quote,
+}
+
+/// The unread part of a line and where it starts.
+#[derive(Clone, Copy)]
+struct LineCursor<'a> {
+    /// Column where the text of the innermost entered container starts.
+    base: usize,
+    /// Column of the first character of `rest`.
+    column: usize,
+    /// The text without its indentation.
+    rest: &'a str,
+}
+
+impl<'a> LineCursor<'a> {
+    fn new(line: &'a str) -> Self {
+        let (column, rest) = indent_columns(line, 0);
+        Self {
+            base: 0,
+            column,
+            rest,
+        }
+    }
+
+    /// Indentation of the text within its container.
+    const fn indent(self) -> usize {
+        self.column.saturating_sub(self.base)
+    }
+
+    /// Returns the cursor behind the quote marker that starts the text, if there is one.
+    fn enter_quote(self) -> Option<Self> {
+        if self.indent() > 3 {
+            return None;
+        }
+        let after = self.rest.strip_prefix('>')?;
+        let marker_end = self.column + 1;
+        let (column, rest) = indent_columns(after, marker_end);
+        Some(Self {
+            base: marker_end + usize::from(column > marker_end),
+            column,
+            rest,
+        })
+    }
+
+    /// Returns the cursor behind the container markers of `self` that belong to `container`.
+    fn enter(self, container: Container) -> Option<Self> {
+        match container {
+            Container::Quote => self.enter_quote(),
+            Container::Item(width) => {
+                (self.rest.is_empty() || self.indent() >= width).then(|| Self {
+                    base: self.base + width,
+                    ..self
+                })
+            }
+        }
+    }
+
+    /// Opens the container whose marker starts the text, if there is one. `after_text` tells
+    /// whether the line would interrupt a paragraph, which not every list item can.
+    fn open(self, after_text: bool) -> Option<(Container, Self)> {
+        if let Some(inner) = self.enter_quote() {
+            return Some((Container::Quote, inner));
+        }
+        if self.indent() > 3 || is_thematic_break(self.rest) {
+            return None;
+        }
+        let digits = self.rest.bytes().take_while(u8::is_ascii_digit).count();
+        let is_empty_item = match self.rest.get(digits..) {
+            Some("." | ")") => (1..=9).contains(&digits),
+            Some("-" | "*" | "+") => digits == 0,
+            _ => false,
+        };
+        let marker_len = if is_empty_item {
+            digits + 1
+        } else {
+            list_marker_len(self.rest)?
+        };
+        let marker_end = self.column + marker_len;
+        let (column, rest) = indent_columns(self.rest.get(marker_len..)?, marker_end);
+        if after_text && (rest.is_empty() || (digits > 0 && self.rest.get(..digits) != Some("1"))) {
+            return None;
+        }
+        // As in `OpenListItems::open_items`: the item can start with indented code.
+        let base = if rest.is_empty() || column - marker_end > 4 {
+            marker_end + 1
+        } else {
+            column
+        };
+        let container = Container::Item(base - self.base);
+        Some((container, Self { base, column, rest }))
+    }
+}
+
+/// Returns the start of the first line between `start` and `end` that ends an expression in the
+/// text at `start`: it begins another list item, so that the item of the expression is over, or a
+/// code fence. A list marker that is indented at least as far as the text at `start`, or a `+`,
+/// can be a term of a formula.
+pub(crate) fn inline_math_limit(text: &str, start: usize, end: usize) -> Option<usize> {
+    // Checked first so that many single-line spans on one long line stay `O(N)` overall.
+    if !text.get(start..end).is_some_and(|span| span.contains('\n')) {
+        return None;
+    }
+    let line_start = text
+        .get(..start)
+        .and_then(|before| before.rfind('\n'))
+        .map_or(0, |newline| newline + 1);
+    let mut lines = text
+        .get(line_start..end)
+        .unwrap_or("")
+        .split_inclusive('\n');
+
+    let first_line = lines.next().unwrap_or("");
+    let mut opener = LineCursor::new(first_line.trim_end_matches(['\r', '\n']));
+    let mut quote_depth = 0usize;
+    while let Some((container, inner)) = opener.open(false) {
+        quote_depth += usize::from(matches!(container, Container::Quote));
+        opener = inner;
+    }
+    let mut offset = line_start + first_line.len();
+    for line in lines {
+        let mut cursor = LineCursor::new(line.trim_end_matches(['\r', '\n']));
+        for _ in 0..quote_depth {
+            // Quotes in list items are indented, so the indentation of the marker is ignored.
+            cursor.base = cursor.column;
+            let Some(inner) = cursor.enter_quote() else {
+                break;
+            };
+            cursor = inner;
+        }
+        let ends_item = cursor.column < opener.column
+            && list_marker_len(cursor.rest).is_some()
+            && !cursor.rest.starts_with('+');
+        while let Some((_, inner)) = cursor.open(false) {
+            cursor = inner;
+        }
+        if ends_item || parse_fence_open(cursor.rest).is_some() {
+            return Some(offset);
+        }
+        offset += line.len();
+    }
+    None
+}
+
+/// Escapes every `$$` that the Markdown parser of the message view would read as the opening
+/// fence of a code-like block.
 ///
-/// The Markdown parser of the message view reads such a delimiter as the opening fence of a
-/// code-like block and drops the text after it on the same line. That happens in quotes and
-/// after list markers, where an unclosed formula of a streaming message is not a card of its
-/// own. Escaped, it shows as the text that it is. Formulas that close on the same line and code
-/// are unchanged.
+/// The parser does so at the start of any line, also in quotes and list items, and drops the text
+/// after the delimiter on that line. Formulas are cards or rendered inline before the text gets
+/// there, so such a `$$` is ordinary text or belongs to a formula that is not complete. Escaped,
+/// it shows as it was written. Code is unchanged, and so are lines with another `$`, which cannot
+/// be a fence.
 #[must_use]
 pub fn escape_math_fences(markdown: &str) -> Cow<'_, str> {
     if !markdown.contains("$$") {
@@ -1656,49 +1972,64 @@ pub fn escape_math_fences(markdown: &str) -> Cow<'_, str> {
     let mut out = String::new();
     let mut copied = 0usize;
     let mut line_start = 0usize;
-    let mut items = OpenListItems::default();
+    let mut containers: Vec<Container> = Vec::new();
+    let mut after_text = false;
     let mut fence: Option<(char, usize)> = None;
 
     for line in markdown.split_inclusive('\n') {
         let line_end = line_start + line.trim_end_matches(['\r', '\n']).len();
-        let mut rest = markdown.get(line_start..line_end).unwrap_or("");
+        let mut cursor = LineCursor::new(markdown.get(line_start..line_end).unwrap_or(""));
         line_start += line.len();
-        let mut is_quoted = false;
-        while let Some(after) = trim_indent(rest).strip_prefix('>') {
-            rest = after.strip_prefix(' ').unwrap_or(after);
-            is_quoted = true;
+
+        let mut entered = 0usize;
+        while let Some(inner) = containers
+            .get(entered)
+            .and_then(|container| cursor.enter(*container))
+        {
+            cursor = inner;
+            entered += 1;
         }
-        if is_blank(rest) {
-            items.after_text = false;
-            continue;
+        if entered < containers.len() {
+            let is_lazy = after_text
+                && !cursor.rest.is_empty()
+                && (cursor.indent() > 3 || !starts_markdown_block(cursor.rest));
+            if !is_lazy {
+                containers.truncate(entered);
+                after_text = false;
+                fence = None;
+            }
         }
-        let (indent, rest) = indent_columns(rest, 0);
         if let Some((fence_char, fence_len)) = fence {
-            if is_fence_close(rest, fence_char, fence_len) {
+            if cursor.indent() <= 3 && is_fence_close(cursor.rest, fence_char, fence_len) {
                 fence = None;
             }
             continue;
         }
+        while let Some((container, inner)) = cursor.open(after_text) {
+            containers.push(container);
+            cursor = inner;
+            after_text = false;
+        }
 
-        let is_lazy = items.enter_line(indent, rest);
-        let (column, text) = if is_lazy {
-            (indent, rest)
-        } else {
-            items.open_items(indent, rest)
-        };
-        items.leave_line(column, text);
-        if column.saturating_sub(items.content_column()) > 3 {
+        let text = cursor.rest;
+        if text.is_empty() {
+            after_text = false;
+            continue;
+        }
+        if cursor.indent() > 3 {
+            // Indented code, or more text of the paragraph above. A fence cannot start here.
             continue;
         }
         if let Some((fence_char, fence_len, _)) = parse_fence_open(text) {
             fence = Some((fence_char, fence_len));
-            items.after_text = false;
+            after_text = false;
             continue;
         }
+        after_text = parse_atx_heading(text).is_none() && !is_thematic_break(text);
+
         let after_dollars = text.trim_start_matches('$');
         let dollar_count = text.len() - after_dollars.len();
-        let starts_item = text.len() < rest.len();
-        if dollar_count >= 2 && !after_dollars.contains('$') && (is_quoted || starts_item) {
+        if dollar_count >= 2 && !after_dollars.contains('$') {
             let dollars_start = line_end - text.len();
             out.push_str(markdown.get(copied..dollars_start).unwrap_or(""));
             out.push_str(&r"\$".repeat(dollar_count));
@@ -1772,14 +2103,14 @@ impl ListTextDedenter {
         }
         self.previous_end = range.end;
         let first_line = input.get(line_start..).and_then(|rest| rest.lines().next());
-        let (indent, first_text) = indent_columns(first_line.unwrap_or(""), 0);
+        let (indent, _) = indent_columns(first_line.unwrap_or(""), 0);
 
         if self.each_block_alone {
             self.split();
         }
         match block {
             RichBlock::MathDisplay { .. } | RichBlock::Mermaid { .. } => {
-                self.close_items(indent, first_text);
+                self.close_items(indent, true);
                 self.fence = None;
                 self.split();
                 // Text directly below a formula continues its paragraph; a fence ends it.
@@ -1790,7 +2121,7 @@ impl ListTextDedenter {
                 kind: MarkdownBlockKind::CodeFence { .. },
                 ..
             }) => {
-                self.close_items(indent, first_text);
+                self.close_items(indent, true);
                 self.items.after_text = false;
                 self.after_split = false;
                 if self.items.columns.len() == self.outer {
@@ -1847,9 +2178,9 @@ impl ListTextDedenter {
     }
 
     /// Closes the items that end before a line. Returns `true` for a lazy continuation line.
-    fn close_items(&mut self, indent: usize, rest: &str) -> bool {
+    fn close_items(&mut self, indent: usize, starts_block: bool) -> bool {
         let depth = self.items.columns.len();
-        let is_lazy = self.items.enter_line(indent, rest);
+        let is_lazy = self.items.enter_line(indent, starts_block);
         if self.items.columns.len() < depth {
             self.fence = None;
             self.outer = self.outer.min(self.items.columns.len());
@@ -1867,7 +2198,8 @@ impl ListTextDedenter {
             return None;
         }
         let (indent, rest) = indent_columns(line, 0);
-        let is_lazy = self.close_items(indent, rest);
+        // A delimiter in here is text, or it would have been a card.
+        let is_lazy = self.close_items(indent, starts_markdown_block(rest));
         let is_first = std::mem::take(&mut self.after_split);
         let base = self.items.content_column();
         let is_outer_line = self.items.columns.len() == self.outer;

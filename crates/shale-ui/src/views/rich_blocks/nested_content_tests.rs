@@ -384,3 +384,78 @@ fn mixed_content_loses_nothing_while_streaming() {
     }
     assert_no_failures(checked, &failures);
 }
+
+/// Messages whose `$$` and `\[` are prose, or belong to a formula that is not a block. All of them
+/// are text in the end.
+const TEXT_DELIMITERS: &[&str] = &[
+    // The formula starts on the marker line and its end is indented less than the item text.
+    "- #\n    - $$\n    #\n    $$\n    - #\n    - #\n\n#.",
+    "- #\n    - # $$\n    #\n    $$\n    - #\n    - #\n\n#.",
+    "- #\n\n    - $$\n    #\n    $$\n\n      #\n\n    - #\n\n#.",
+    "- $$\n#\n$$\n- #\n\n#.",
+    // Prose.
+    "1. #\n\n    \\[#] # #\n\n2. #",
+    "1. #\n\n    \\[#] # #",
+    "- #\n    - #:\n      $$ # #, $! # #\n    - #",
+    "- #\n    - #:\n      $$ # #\n    - #\n      $$ # #\n",
+    "- #\n  $$ # #, $! # #\n- #\n\n#",
+    "- #\n    $$ # #\n    - #\n    - #\n",
+    "- $$ # #\n- $$ # #\n- #\n",
+    // Text on the line of a delimiter that is left over.
+    "- # $$\n  #\n  $$ # #\n- #",
+    "- #\n    $$ # #\n#\n\n#",
+    "1. #\n\n    - $$# #",
+    "1. #\n\n    - $$# #\n\n#",
+    "- > $$# #",
+    "- > $$# #\n\n#",
+    // The item ends before the formula does.
+    "- #\n    $$\n    # #\n- #\n\n#",
+    "- #\n  $$\n  # #\n\n#\n\n  $$\n\n#",
+    "- #\n    \\[\n    # #\n\n    # #\n\n#",
+];
+
+fn text_delimiter_samples() -> impl Iterator<Item = Sample> {
+    TEXT_DELIMITERS.iter().map(|template| {
+        let mut sample = Sample {
+            name: "text with delimiters".to_owned(),
+            source: String::new(),
+            words: Vec::new(),
+        };
+        sample.push(template, &mut std::iter::repeat(Style::Prose));
+        sample
+    })
+}
+
+#[test]
+fn delimiters_without_a_block_stay_text() {
+    for sample in text_delimiter_samples() {
+        for shown in [
+            shown_in_message(&sample.source),
+            shown_in_find(&sample.source),
+        ] {
+            if let Err(error) = check_complete(&sample, &shown) {
+                panic!("{error}\n{:?}\n{shown:?}", sample.source);
+            }
+        }
+    }
+}
+
+#[test]
+fn delimiters_without_a_block_hide_nothing_while_streaming() {
+    for sample in text_delimiter_samples() {
+        for end in 1..=sample.source.len() {
+            let source = &sample.source[..end];
+            let words: Vec<&str> = sample
+                .words
+                .iter()
+                .map(|(word, _)| word.as_str())
+                .take_while(|word| source.contains(word))
+                .collect();
+            for shown in [shown_in_message(source), shown_in_find(source)] {
+                let is_right = locate_words(&words, &shown)
+                    .is_ok_and(|found| found.iter().all(|(_, seen)| *seen != Shown::Code));
+                assert!(is_right, "{words:?} in {source:?}, but shown is {shown:?}");
+            }
+        }
+    }
+}

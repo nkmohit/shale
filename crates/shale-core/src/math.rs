@@ -20,6 +20,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::markdown::inline_math_limit;
+
 /// Maximum input byte length accepted by the LaTeX math parser before truncating safely.
 pub const MAX_MATH_INPUT_BYTES: usize = 64 * 1024;
 /// Maximum number of lexer tokens processed in a single math expression.
@@ -208,13 +210,18 @@ pub enum MathSegment {
 
 /// Scans `text` in `O(N)` time and locates inline (`$...$`) and display (`$$...$$`, `\[...\]`)
 /// math spans while skipping backtick code spans, escaped `\$`, and currency literals such as
-/// `$100` or `$50 and $100`.
+/// `$100` or `$50 and $100`. A display delimiter whose partner is in another list item or
+/// behind a code fence is text.
 #[must_use]
 pub fn find_math_spans(text: &str) -> Vec<MathSpan> {
     let bytes = text.as_bytes();
     let n = bytes.len();
     let mut spans = Vec::new();
     let mut i = 0usize;
+    // The next `\]`, and the end of the text whose `\[` have no partner. Both are kept so that
+    // openers without a partner do not search again, which keeps the scan linear.
+    let mut bracket_close: Option<(usize, usize)> = None;
+    let mut unpaired_brackets_end = 0usize;
 
     while i < n {
         // Skip inline code spans (`...` or ```...```) so `$x$` inside backticks is untouched.
@@ -238,18 +245,28 @@ pub fn find_math_spans(text: &str) -> Vec<MathSpan> {
         if bytes[i] == b'\\' {
             if i + 1 < n
                 && bytes[i + 1] == b'['
+                && i >= unpaired_brackets_end
                 && !is_escaped(bytes, i)
-                && let Some((content_end, close_end)) = find_closing_bracket_math(bytes, i + 2)
             {
-                spans.push(MathSpan {
-                    display: true,
-                    start: i,
-                    end: close_end,
-                    content_start: i + 2,
-                    content_end,
+                bracket_close = bracket_close
+                    .filter(|(content_end, _)| *content_end >= i + 2)
+                    .or_else(|| find_closing_bracket_math(bytes, i + 2));
+                let limit = bracket_close.map_or(Some(n), |(content_end, _)| {
+                    inline_math_limit(text, i, content_end)
                 });
-                i = close_end;
-                continue;
+                if let Some(limit) = limit {
+                    unpaired_brackets_end = limit;
+                } else if let Some((content_end, close_end)) = bracket_close {
+                    spans.push(MathSpan {
+                        display: true,
+                        start: i,
+                        end: close_end,
+                        content_start: i + 2,
+                        content_end,
+                    });
+                    i = close_end;
+                    continue;
+                }
             }
             // Skip escaped byte (if ASCII) or just the backslash.
             i += 1;
@@ -262,7 +279,9 @@ pub fn find_math_spans(text: &str) -> Vec<MathSpan> {
         // Handle `$$...$$` display math or `$...$` inline math.
         if bytes[i] == b'$' {
             if i + 1 < n && bytes[i + 1] == b'$' {
-                if let Some((content_end, close_end)) = find_closing_double_dollar(bytes, i + 2) {
+                if let Some((content_end, close_end)) = find_closing_double_dollar(bytes, i + 2)
+                    && inline_math_limit(text, i, content_end).is_none()
+                {
                     spans.push(MathSpan {
                         display: true,
                         start: i,

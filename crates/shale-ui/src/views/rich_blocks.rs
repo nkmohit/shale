@@ -449,13 +449,12 @@ fn may_contain_inline_math(text: &str) -> bool {
     text.contains('$') || text.contains("\\[")
 }
 
-/// Returns the Markdown to show instead of `raw`, or `None` if `raw` has no math to change.
 fn render_inline_math_block(raw: &str) -> Option<SharedString> {
-    let rendered = (!find_math_spans(raw).is_empty()).then(|| render_inline_math_unicode(raw));
-    if let Cow::Owned(escaped) = escape_math_fences(rendered.as_deref().unwrap_or(raw)) {
-        return Some(SharedString::from(escaped));
+    if find_math_spans(raw).is_empty() {
+        None
+    } else {
+        Some(SharedString::from(render_inline_math_unicode(raw)))
     }
-    rendered.map(SharedString::from)
 }
 
 fn cached_parse_latex_detailed(trimmed: &str) -> CachedParsedMath {
@@ -538,7 +537,8 @@ enum RichPart {
 }
 
 /// Joins the Markdown between cards. `inline_math_rendered` replaces the source of the blocks
-/// that contain inline math, as resolved by [`analyze_rich_blocks`].
+/// that contain inline math, as resolved by [`analyze_rich_blocks`]. Delimiters that are left over
+/// after that are text, and are escaped once the Markdown around them is complete.
 fn rich_message_parts(
     content: &str,
     blocks: Vec<RichBlock>,
@@ -571,6 +571,13 @@ fn rich_message_parts(
         }
     }
     parts.push(RichPart::Markdown(md_buf));
+    for part in &mut parts {
+        if let RichPart::Markdown(text) = part
+            && let Cow::Owned(escaped) = escape_math_fences(text)
+        {
+            *text = escaped;
+        }
+    }
     parts.retain(|part| !matches!(part, RichPart::Markdown(text) if text.trim().is_empty()));
     parts
 }
@@ -619,9 +626,13 @@ pub(crate) fn render_rich_message_body(
     // Fallback fast path when delimiters appeared (e.g. `$100` currency or `mermaid` in a code
     // block body) but no actual math spans or Mermaid cards were produced.
     if !has_rich_card && !has_inline_math {
+        let escaped = match escape_math_fences(raw_content) {
+            Cow::Owned(escaped) => Some(SharedString::from(escaped)),
+            Cow::Borrowed(_) => None,
+        };
         return render_plain_markdown(
             msg_id,
-            content,
+            escaped.unwrap_or(content),
             md_style,
             bq_style,
             enable_stream_fade,
