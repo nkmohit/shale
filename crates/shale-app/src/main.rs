@@ -115,6 +115,8 @@ fn run_app(config: CliConfig, startup_trace: StartupTracer) -> anyhow::Result<()
     };
     let (engine_handle, primary_event_rx) =
         ShaleEngine::spawn_on(runtime.handle(), Arc::clone(&store), secrets, engine_cfg);
+    // Reload credentials if the keychain probe answers after its timeout.
+    engine_handle.follow_secret_store(&deferred_secrets);
 
     let event_broadcaster = engine_handle.event_broadcaster();
     let cmd_tx = engine_handle.command_sender();

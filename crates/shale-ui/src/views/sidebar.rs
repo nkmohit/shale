@@ -16,7 +16,7 @@ use shale_core::{AppCommand, FolderId};
 
 use crate::actions::NewChat;
 use crate::motion::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH, panel_spring};
-use crate::state::{AppMode, SettingsTab, SidebarDisplayRow};
+use crate::state::{AppMode, SettingsTab, SidebarDisplayRow, SidebarEmptyState};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_usd, tabular_mono_features,
 };
@@ -163,6 +163,11 @@ impl ShaleRootView {
         let rows = self.state.sidebar_display_rows();
         self.sync_sidebar_list_state(rows.len());
 
+        let empty_state = self
+            .state
+            .sidebar_empty_state()
+            .map(|reason| self.render_sidebar_empty_state(reason, p, cx));
+
         let view = cx.entity();
         let list_el = list(self.sidebar_list_state.clone(), move |ix, window, cx| {
             render_sidebar_row(&view, &rows, ix, window, cx)
@@ -281,6 +286,9 @@ impl ShaleRootView {
                             .aria_label("Filter conversations"),
                     ),
             )
+            // Sits above the list instead of replacing it: folder rows and the new-folder
+            // input can still be present when no conversation is.
+            .children(empty_state)
             .child(
                 // Virtualized scrollable conversation list
                 div()
@@ -396,6 +404,72 @@ impl ShaleRootView {
                             })),
                     ),
             )
+            .into_any_element()
+    }
+
+    fn render_sidebar_empty_state(
+        &self,
+        reason: SidebarEmptyState,
+        p: ShalePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (id, title, hint) = match reason {
+            SidebarEmptyState::NoConversations => (
+                "sidebar-empty-state",
+                "No conversations yet".to_owned(),
+                "Start one with New Chat. Your conversations will be listed here.",
+            ),
+            SidebarEmptyState::NoMatches => (
+                "sidebar-no-matches",
+                format!(
+                    "No conversations match \u{201c}{}\u{201d}",
+                    self.state.sidebar_search_query.trim()
+                ),
+                "This field filters titles. To search message text, choose \u{201c}Search conversations\u{201d} in the Command Palette.",
+            ),
+        };
+
+        v_flex()
+            .id(id)
+            .test_support()
+            .aria_label(format!("{title}. {hint}"))
+            // Laid out at the resting width and clipped by the sidebar, so the text does not
+            // rewrap on every frame while the sidebar animates open.
+            .w(px(SIDEBAR_EXPANDED_WIDTH))
+            .flex_shrink_0()
+            .px(px(16.))
+            .py(px(16.))
+            .gap(px(6.))
+            .items_center()
+            .text_center()
+            .child(
+                // A pasted query can be arbitrarily long, so cap how far it can push the list.
+                div()
+                    .w_full()
+                    .text_size(px(13.))
+                    .text_color(p.muted_foreground)
+                    .line_clamp(3)
+                    .text_ellipsis()
+                    .child(title),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(11.5))
+                    .text_color(p.tertiary)
+                    .child(hint),
+            )
+            .when(reason == SidebarEmptyState::NoMatches, |this| {
+                this.child(
+                    Button::new("sidebar-clear-search")
+                        .outline()
+                        .xsmall()
+                        .label("Clear search")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.clear_sidebar_search(window, cx);
+                        })),
+                )
+            })
             .into_any_element()
     }
 }

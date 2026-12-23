@@ -785,14 +785,8 @@ impl ShaleRootView {
                                         }
                                         this.state.sync_quick_ask_model();
                                         this.state.sync_default_arena_slots();
-                                        this.state.push_notification(
-                                            NotificationLevel::Success,
-                                            "Saved",
-                                            format!(
-                                                "Updated {} settings",
-                                                cfg_for_save.display_name
-                                            ),
-                                        );
+                                        // The engine reports success once the
+                                        // settings and key are really stored.
                                         cx.notify();
                                     }))
                             }),
@@ -4710,6 +4704,63 @@ impl ShaleRootView {
                                         "general-auto-title-fast",
                                         cx,
                                     ))
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .p(px(14.))
+                            .border_t_1()
+                            .border_color(p.border_subtle)
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.foreground)
+                                            .child("Wait for a model server to respond"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(p.muted_foreground)
+                                            .child(
+                                                "Stop a request if the server has not started its response in this time. Slow local models may need longer.",
+                                            ),
+                                    ),
+                            )
+                            .child({
+                                let current = self.state.response_header_timeout_secs;
+                                let wait_btn = |minutes: u32,
+                                                id: &'static str,
+                                                cx: &mut Context<Self>| {
+                                    let secs = minutes * 60;
+                                    let btn =
+                                        Button::new(id).xsmall().label(format!("{minutes} min"));
+                                    let btn = if current == secs {
+                                        btn.primary()
+                                    } else {
+                                        btn.outline()
+                                    };
+                                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state.response_header_timeout_secs = secs;
+                                        this.persist_preferences();
+                                        cx.notify();
+                                    }))
+                                };
+                                h_flex()
+                                    .gap(px(4.))
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .child(wait_btn(2, "general-response-wait-2", cx))
+                                    .child(wait_btn(5, "general-response-wait-5", cx))
+                                    .child(wait_btn(10, "general-response-wait-10", cx))
+                                    .child(wait_btn(30, "general-response-wait-30", cx))
                             }),
                     ),
             )
