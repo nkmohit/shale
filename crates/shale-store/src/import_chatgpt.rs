@@ -36,7 +36,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use shale_core::{
     Attachment, AttachmentId, AttachmentKind, Conversation, ConversationId, ConversationTree,
-    Message, MessageId, MessageStatus, ProviderKind, Role,
+    CoreResult, Message, MessageId, MessageStatus, ProviderKind, Role,
 };
 use uuid::Uuid;
 
@@ -1568,7 +1568,25 @@ fn convert(
         active_leaf: active_leaf.map(&message_id),
     };
 
-    ConversationTree::from_messages(conversation, messages).map_err(|e| e.to_string())
+    let mut tree =
+        ConversationTree::from_messages(conversation, messages).map_err(|e| e.to_string())?;
+    extend_active_path_to_leaf(&mut tree).map_err(|e| e.to_string())?;
+    Ok(tree)
+}
+
+/// Moves the active leaf of an imported tree down to a message without replies.
+///
+/// An export can name a message in the middle of the tree as current: directly,
+/// or because the current node was hidden and resolved to its nearest visible
+/// ancestor. Shale shows only the path that ends at the active leaf, so every
+/// reply below such a message would look missing after the import.
+pub(crate) fn extend_active_path_to_leaf(tree: &mut ConversationTree) -> CoreResult<()> {
+    if let Some(active) = tree.conversation().active_leaf
+        && !tree.children_of(Some(active)).is_empty()
+    {
+        tree.switch_to_branch(active)?;
+    }
+    Ok(())
 }
 
 /// Maps an optional kept-parent key to its [`MessageId`].

@@ -1,0 +1,12 @@
+data: {"choices":[{"index":0,"delta":{"content":"<th"}}]}
+
+data: {"choices":[{"index":0,"delta":{"content":"ink>\nstep 1"}}]}
+
+data: {"choices":[{"index":0,"delta":{"content":" -> step 2</th"}}]}
+
+data: {"choices":[{"index":0,"delta":{"content":"ink>\n\nFinal answer"}}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":null}
+
+data: [DONE]
+

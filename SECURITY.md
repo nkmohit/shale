@@ -37,9 +37,9 @@ Shale is designed as a **local-first** AI desktop client with strict credential 
 
 ### 4. Untrusted Input Hardening & Continuous Fuzzing
 
-All nine parsers that process untrusted bytes (provider SSE streams, Markdown blocks, LaTeX math, Mermaid diagrams, PDF text streams, chat history importers, external IDE/app config importers, Zed theme JSON, and MCP JSON-RPC framing) enforce strict input size, nesting depth, and allocation bounds and are paired with both `proptest` property suites and coverage-guided `cargo-fuzz` / `libFuzzer` harnesses under `fuzz/` with committed seed corpora (`fuzz/corpus/<target>/`).
+All ten parsers that process untrusted bytes (provider SSE framing, provider stream decoding, Markdown blocks, LaTeX math, Mermaid diagrams, PDF text streams, chat history importers, external IDE/app config importers, Zed theme JSON, and MCP JSON-RPC framing) enforce strict input size, nesting depth, and allocation bounds and are paired with both `proptest` property suites and coverage-guided `cargo-fuzz` / `libFuzzer` harnesses under `fuzz/` with committed seed corpora (`fuzz/corpus/<target>/`).
 
-- **Stable corpus replay:** `cargo test --manifest-path fuzz/Cargo.toml --no-default-features`
+- **Stable corpus replay:** `cargo test --manifest-path fuzz/Cargo.toml --locked --no-default-features`
 - **Coverage-guided fuzzing (nightly):** `cargo +nightly fuzz build` and `cargo +nightly fuzz run <target> -- -max_total_time=60 -rss_limit_mb=2048`
 - **Automated smoke runs:** `.github/workflows/fuzz.yml` runs both the stable corpus replay check and time-bounded nightly `libFuzzer` smoke runs on schedule and on demand. Any crasher discovered by fuzzing is fixed with a dedicated regression test and added to the seed corpus.
 

@@ -1,10 +1,11 @@
 # Shale Parser Fuzzing (`cargo-fuzz`)
 
-This standalone crate (`shale-fuzz`, excluded from the default workspace via `exclude = ["fuzz"]` in the root `Cargo.toml`) provides coverage-guided `libFuzzer` harnesses and minimal seed corpora for all nine untrusted input parsers in Shale:
+This standalone crate (`shale-fuzz`, excluded from the default workspace via `exclude = ["fuzz"]` in the root `Cargo.toml`) provides coverage-guided `libFuzzer` harnesses and minimal seed corpora for all ten untrusted input parsers in Shale:
 
 | Target | Crate | Parser / Attack Surface |
 | --- | --- | --- |
 | `fuzz_sse` | `shale-providers` | Byte-level SSE stream framing (`SseParser`) and inline `<think>` splitting (`ThinkTagSplitter`) |
+| `fuzz_provider_stream` | `shale-providers` | OpenAI-compatible, Anthropic, and Gemini stream decoders (event JSON to `StreamPart`s: tool-call reassembly, thinking blocks, usage, caps) |
 | `fuzz_markdown` | `shale-core` | Streaming Markdown & rich block splitters (`split_markdown_blocks`, `split_frozen_and_tail`, `split_rich_blocks`, `split_rich_frozen_and_tail`) |
 | `fuzz_math` | `shale-core` | LaTeX math span detection, lexer/parser AST, and Unicode rendering |
 | `fuzz_mermaid` | `shale-core` | Mermaid (`flowchart`, `sequenceDiagram`, `stateDiagram-v2`) parser and deterministic layered layout |
@@ -20,7 +21,7 @@ Coverage-guided fuzzing requires Rust **nightly** and [`cargo-fuzz`](https://git
 
 ```bash
 rustup toolchain install nightly
-cargo install cargo-fuzz
+cargo install cargo-fuzz --version 0.13.2 --locked
 ```
 
 ## Running Fuzz Targets
@@ -55,5 +56,16 @@ cargo +nightly fuzz run <target> fuzz/artifacts/<target>/<crash-file>
 Every fuzz target delegates to a shared driver function in `fuzz/src/lib.rs`. You can replay all committed seed corpora (plus a deterministic mutation smoke pass) on **stable Rust** without installing nightly or `cargo-fuzz`:
 
 ```bash
-cargo test --manifest-path fuzz/Cargo.toml --no-default-features
+cargo test --manifest-path fuzz/Cargo.toml --locked --no-default-features
+```
+
+`fuzz_importers` and `fuzz_provider_stream` check more than the absence of panics. Their invariants live in `crates/shale-store/tests/support/import_oracle.rs` and `crates/shale-providers/tests/support/stream_oracle.rs`, which the property tests of those crates share.
+
+## Dependencies
+
+`fuzz/Cargo.lock` is committed and starts from the versions in the root `Cargo.lock`, so a fuzz run exercises the dependency versions that Shale ships. After changing dependencies in the root workspace, refresh it and commit the result:
+
+```bash
+cp Cargo.lock fuzz/Cargo.lock
+cargo update --workspace --manifest-path fuzz/Cargo.toml
 ```

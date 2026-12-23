@@ -243,6 +243,42 @@ fn actions_are_pinned_to_commit_shas() {
     assert!(dependabot.contains("package-ecosystem: github-actions"));
 }
 
+/// Issue 538: `fuzz/` is a separate workspace, so the root lockfile, deny check,
+/// and Dependabot entry do not cover it.
+#[test]
+fn fuzz_dependencies_are_locked_and_checked() {
+    let ignored = read_repo("fuzz/.gitignore");
+    assert!(
+        !ignored.lines().any(|line| line.contains("Cargo.lock")),
+        "fuzz/Cargo.lock must be committed"
+    );
+    assert!(read_repo("fuzz/Cargo.lock").contains("name = \"libfuzzer-sys\""));
+
+    let fuzz = read_repo(".github/workflows/fuzz.yml");
+    assert_actions_pinned(&fuzz, "fuzz.yml");
+    for line in fuzz.lines().map(str::trim) {
+        if line.starts_with("run: cargo ")
+            && line.contains("--manifest-path fuzz/Cargo.toml")
+            && !line.contains("cargo fmt")
+        {
+            assert!(
+                line.contains("--locked"),
+                "fuzz.yml: missing --locked: {line}"
+            );
+        }
+        if line.contains("install cargo-fuzz") {
+            assert!(
+                line.contains("--version ") && line.contains("--locked"),
+                "fuzz.yml: cargo-fuzz is not pinned: {line}"
+            );
+        }
+    }
+
+    let ci = read_repo(".github/workflows/ci.yml");
+    assert!(ci.contains("cargo deny --manifest-path fuzz/Cargo.toml"));
+    assert!(read_repo(".github/dependabot.yml").contains("directory: /fuzz"));
+}
+
 #[test]
 fn release_artifacts_include_third_party_notices() {
     let release = read_repo(".github/workflows/release.yml");

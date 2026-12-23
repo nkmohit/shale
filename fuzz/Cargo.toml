@@ -35,6 +35,14 @@ bench = false
 required-features = ["libfuzzer"]
 
 [[bin]]
+name = "fuzz_provider_stream"
+path = "fuzz_targets/fuzz_provider_stream.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
 name = "fuzz_markdown"
 path = "fuzz_targets/fuzz_markdown.rs"
 test = false

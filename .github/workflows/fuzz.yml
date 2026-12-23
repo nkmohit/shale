@@ -14,7 +14,7 @@ on:
         required: false
         default: "60"
       target:
-        description: "Specific fuzz target name, or 'all' to run all 9 targets"
+        description: "Specific fuzz target name, or 'all' to run all 10 targets"
         type: string
         required: false
         default: "all"
@@ -59,10 +59,10 @@ jobs:
         run: cargo fmt --manifest-path fuzz/Cargo.toml -- --check
 
       - name: Lint fuzz crate
-        run: cargo clippy --manifest-path fuzz/Cargo.toml --no-default-features --all-targets -- -D warnings
+        run: cargo clippy --manifest-path fuzz/Cargo.toml --locked --no-default-features --all-targets -- -D warnings
 
       - name: Replay seed corpora and deterministic mutation smoke tests
-        run: cargo test --manifest-path fuzz/Cargo.toml --no-default-features
+        run: cargo test --manifest-path fuzz/Cargo.toml --locked --no-default-features
 
   libfuzzer-smoke:
     name: Coverage-Guided Fuzz Smoke (nightly)
@@ -115,7 +115,12 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-fuzz
-        run: cargo +nightly install cargo-fuzz --locked
+        run: cargo +nightly install cargo-fuzz --version 0.13.2 --locked
+
+      # `cargo fuzz` has no `--locked` flag. Fail here if fuzz/Cargo.lock is out of
+      # date, so the build below cannot resolve new dependency versions.
+      - name: Verify fuzz lockfile is up to date
+        run: cargo +nightly metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 > /dev/null
 
       - name: Build all fuzz targets
         run: cargo +nightly fuzz build

@@ -948,6 +948,11 @@ struct PendingAnthropicTool {
     provider_state: Option<Value>,
 }
 
+/// Builds the production decoder for [`crate::fuzzing`].
+pub(crate) fn sse_decoder_for_fuzzing() -> impl SseDecoder {
+    AnthropicSseDecoder::new(None)
+}
+
 struct AnthropicSseDecoder {
     secret: Option<SecretKey>,
     blocks: HashMap<usize, ActiveBlock>,

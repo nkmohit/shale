@@ -1,10 +1,17 @@
-//! Shared fuzz driver entry points for all 9 untrusted input parsers in Shale.
+//! Shared fuzz driver entry points for all 10 untrusted input parsers in Shale.
 //!
 //! Each `fuzz_targets/*.rs` binary delegates directly to its corresponding
 //! `fuzz_*` function in this library so the exact same parser paths and
 //! structural invariants can be exercised both under coverage-guided
 //! `cargo-fuzz` / libFuzzer (nightly) and under deterministic corpus replay
 //! unit tests (stable Rust).
+
+// The importer and stream-decoder checks live next to the property tests that
+// also use them, so both kinds of test enforce the same invariants.
+#[path = "../../crates/shale-store/tests/support/import_oracle.rs"]
+mod import_oracle;
+#[path = "../../crates/shale-providers/tests/support/stream_oracle.rs"]
+mod stream_oracle;
 
 use std::future::Future;
 use std::io::{Cursor, Read};
@@ -20,6 +27,7 @@ use shale_core::math::{
     split_inline_math,
 };
 use shale_core::mermaid::{MAX_MERMAID_EDGES, MAX_MERMAID_NODES, parse_and_layout_mermaid};
+use shale_core::provider::ProviderKind;
 use shale_core::theme::{RgbaColor, import_zed_theme_json};
 use shale_mcp::http::SseParser as McpSseParser;
 use shale_mcp::jsonrpc::{
@@ -30,6 +38,7 @@ use shale_mcp::stdio::extract_oversized_response_id;
 use shale_mcp::transport::{
     LineRead, OVERSIZED_PREFIX_BYTES, read_line_capped, transport_event_channel,
 };
+use shale_providers::MAX_TOOL_CALL_ARG_BYTES;
 use shale_providers::config_import::{
     detect_and_import_external_config, import_claude_desktop_mcp_json, import_continue_config_json,
     import_cursor_mcp_json, import_vscode_mcp_json, import_zed_settings_json,
@@ -41,9 +50,26 @@ use shale_store::{
 };
 use tokio::io::BufReader;
 
+use import_oracle::{StoreSnapshot, assert_import_consistent};
+use stream_oracle::check_stream;
+
 /// Upper bound on input bytes passed to heavier SQLite-backed importer fuzzing
 /// per iteration so fuzzing stays fast and memory-bounded.
 const FUZZ_IMPORTER_MAX_BYTES: usize = 256 * 1024;
+/// Upper bound on event bytes decoded per provider in stream-decoder fuzzing,
+/// after expanding `: repeat` lines. Twice the per-call argument cap, so that
+/// cap stays reachable.
+const FUZZ_STREAM_MAX_BYTES: usize = 2 * MAX_TOOL_CALL_ARG_BYTES;
+/// Upper bound on events decoded per provider in stream-decoder fuzzing.
+const FUZZ_STREAM_MAX_EVENTS: usize = 4096;
+/// One provider kind per decoder configuration: OpenAI without and with inline
+/// `<think>` splitting, Anthropic, and Gemini.
+const FUZZ_STREAM_KINDS: [ProviderKind; 4] = [
+    ProviderKind::OpenAi,
+    ProviderKind::OpenAiCompatible,
+    ProviderKind::Anthropic,
+    ProviderKind::Google,
+];
 /// Upper bound on lines read per iteration in MCP stdio line-framing fuzzing.
 const FUZZ_MCP_MAX_LINES: usize = 64;
 /// Small per-line cap used when fuzzing `read_line_capped` so both normal lines
@@ -55,9 +81,10 @@ const FUZZ_MCP_SSE_CAP: usize = 64 * 1024;
 /// Function signature shared by all fuzz target drivers.
 pub type FuzzDriver = fn(&[u8]);
 
-/// Registry of all 9 fuzz targets and their driver functions.
+/// Registry of all 10 fuzz targets and their driver functions.
 pub const TARGETS: &[(&str, FuzzDriver)] = &[
     ("fuzz_sse", fuzz_sse),
+    ("fuzz_provider_stream", fuzz_provider_stream),
     ("fuzz_markdown", fuzz_markdown),
     ("fuzz_math", fuzz_math),
     ("fuzz_mermaid", fuzz_mermaid),
@@ -150,6 +177,52 @@ fn flatten_think(segments: Vec<ThinkSegment>) -> (String, String) {
         }
     }
     (text, reasoning)
+}
+
+/// Fuzz driver for the OpenAI-compatible, Anthropic, and Gemini stream decoders.
+///
+/// The input is decoded by every provider, so seeds need no provider marker.
+pub fn fuzz_provider_stream(data: &[u8]) {
+    let events = parse_stream_events(&String::from_utf8_lossy(data));
+    for kind in FUZZ_STREAM_KINDS {
+        let _ = check_stream(kind, &events);
+    }
+}
+
+/// Splits fuzz input into provider events, one per line.
+///
+/// Lines look like an SSE capture, but every non-empty line counts, so
+/// mutations rarely lose an event: `event: <name>` names the next event, the
+/// comment `: repeat <n>` repeats it (short inputs can reach the size and count
+/// caps this way), and anything else is event data with an optional `data:`.
+fn parse_stream_events(text: &str) -> Vec<SseEvent> {
+    let mut events = Vec::new();
+    let mut budget = FUZZ_STREAM_MAX_BYTES;
+    let mut name = None;
+    let mut repeat = 1usize;
+    for line in text.split(['\r', '\n']).filter(|line| !line.is_empty()) {
+        if let Some(value) = line.strip_prefix("event: ") {
+            name = Some(value.to_owned());
+            continue;
+        }
+        if let Some(count) = line.strip_prefix(": repeat ") {
+            repeat = count.trim().parse().unwrap_or(1);
+            continue;
+        }
+        let event = SseEvent {
+            event: name.take(),
+            data: line.strip_prefix("data: ").unwrap_or(line).to_owned(),
+            ..SseEvent::default()
+        };
+        for _ in 0..std::mem::replace(&mut repeat, 1) {
+            if events.len() >= FUZZ_STREAM_MAX_EVENTS || event.data.len() > budget {
+                return events;
+            }
+            budget -= event.data.len();
+            events.push(event.clone());
+        }
+    }
+    events
 }
 
 /// Fuzz driver for `shale-core` Markdown & rich block parsers.
@@ -294,15 +367,29 @@ pub fn fuzz_importers(data: &[u8]) {
         optimize_fts: false,
     };
 
+    let before = StoreSnapshot::capture(&store);
     if let Ok(report) = import_auto(&store, data, opts) {
         let _ = report.summary();
+        assert_import_consistent(
+            &store,
+            &before,
+            report.conversations_imported,
+            report.messages_imported,
+        );
     }
 
     // Also exercise the streaming serde Visitor ChatGPT importer directly,
     // regardless of what format `detect_import_format` picked.
+    let before = StoreSnapshot::capture(&store);
     let bounded_reader = Cursor::new(data).take(FUZZ_IMPORTER_MAX_BYTES as u64);
     if let Ok(report) = import_chatgpt_reader(&store, bounded_reader) {
         let _ = report.summary();
+        assert_import_consistent(
+            &store,
+            &before,
+            report.imported_conversations,
+            report.imported_messages,
+        );
     }
 
     // Only recycle the in-memory store if nothing was written; otherwise drop it
@@ -484,6 +571,7 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
+    use shale_providers::{FinishReason, StreamPart};
     use shale_store::ImportSourceFormat;
 
     use super::*;
@@ -625,6 +713,89 @@ mod tests {
         }
     }
 
+    /// Each seed must reach the decoder path it was written for.
+    #[test]
+    fn provider_stream_seeds_exercise_intended_decoder_paths() {
+        let decode = |kind, file: &str| {
+            check_stream(
+                kind,
+                &parse_stream_events(&read_seed_str("fuzz_provider_stream", file)),
+            )
+        };
+        let tool_calls = |parts: &[StreamPart]| -> Vec<(String, String)> {
+            parts
+                .iter()
+                .filter_map(|part| match part {
+                    StreamPart::ToolCall {
+                        name, arguments, ..
+                    } => Some((name.clone(), arguments.to_string())),
+                    _ => None,
+                })
+                .collect()
+        };
+        let call = |name: &str, arguments: &str| (name.to_owned(), arguments.to_owned());
+
+        let parts = decode(ProviderKind::OpenAi, "openai_parallel_tool_calls.txt").unwrap();
+        assert_eq!(
+            tool_calls(&parts),
+            [
+                call("fs__read_file", r#"{"path":"Cargo.toml"}"#),
+                call("fs__list_dir", r#"{"dir":"."}"#),
+            ]
+        );
+        assert!(parts.iter().any(|p| matches!(p, StreamPart::Usage(_))));
+
+        let parts = decode(ProviderKind::OpenAi, "openai_reused_index.txt").unwrap();
+        assert_eq!(
+            tool_calls(&parts),
+            [call("first", r#"{"a":1}"#), call("second", r#"{"b":2}"#)]
+        );
+
+        let parts = decode(ProviderKind::OpenAi, "openai_calls_without_index.txt").unwrap();
+        assert_eq!(
+            tool_calls(&parts),
+            [call("first", r#"{"a":1}"#), call("second", r#"{"b":2}"#)]
+        );
+
+        let parts = decode(ProviderKind::OpenAi, "openai_truncated_args.txt").unwrap();
+        assert_eq!(tool_calls(&parts), [call("write", r#""{\"path\":\"a""#)]);
+        assert_eq!(
+            parts.last(),
+            Some(&StreamPart::Finish(FinishReason::Length))
+        );
+
+        let parts = decode(ProviderKind::OpenAiCompatible, "openai_think_tags.txt").unwrap();
+        assert!(parts.iter().any(|p| matches!(p, StreamPart::Reasoning(_))));
+
+        let parts = decode(ProviderKind::Anthropic, "anthropic_thinking_tool_use.txt").unwrap();
+        assert_eq!(tool_calls(&parts), [call("fs__read", r#"{"path":"a.rs"}"#)]);
+        assert!(parts.iter().any(|p| matches!(
+            p,
+            StreamPart::ToolCall {
+                provider_state: Some(_),
+                ..
+            }
+        )));
+
+        let error = decode(ProviderKind::Anthropic, "anthropic_error.txt").unwrap_err();
+        assert!(error.contains("Overloaded"), "{error}");
+
+        let parts = decode(ProviderKind::Google, "gemini_thought_and_call.txt").unwrap();
+        assert_eq!(
+            tool_calls(&parts),
+            [call("wx__get_weather", r#"{"city":"Paris"}"#)]
+        );
+
+        for (kind, file) in [
+            (ProviderKind::OpenAi, "openai_too_many_calls.txt"),
+            (ProviderKind::OpenAi, "openai_oversized_args.txt"),
+            (ProviderKind::Anthropic, "anthropic_oversized_args.txt"),
+        ] {
+            let error = decode(kind, file).unwrap_err();
+            assert!(error.contains("exceed limit"), "{file}: {error}");
+        }
+    }
+
     #[test]
     fn valid_importer_seeds_actually_import_expected_records() {
         let cases = [
@@ -635,6 +806,12 @@ mod tests {
                 1u64,
             ),
             ("chatgpt.json", ImportSourceFormat::ChatGpt, 1, 3),
+            (
+                "chatgpt_current_node_has_replies.json",
+                ImportSourceFormat::ChatGpt,
+                1,
+                2,
+            ),
             ("claude.json", ImportSourceFormat::Claude, 1, 2),
             ("cherry_studio.json", ImportSourceFormat::CherryStudio, 1, 2),
             ("chatbox.json", ImportSourceFormat::Chatbox, 1, 2),

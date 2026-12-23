@@ -6,6 +6,7 @@ use rusqlite::OptionalExtension;
 use shale_core::{ConversationId, ConversationTree, Message, MessageId};
 
 use crate::error::StoreResult;
+use crate::import_chatgpt::extend_active_path_to_leaf;
 use crate::repo::{conversation_exists_tx, insert_conversation_tx, insert_message_tx};
 
 use super::common::{derive_uuid, format_namespace};
@@ -18,6 +19,7 @@ pub(super) fn persist_tree_tx(
     skip_existing: bool,
     report: &mut ImportReport,
 ) -> StoreResult<()> {
+    extend_active_path_to_leaf(&mut tree)?;
     let orig_conv_id = tree.conversation().id;
     let exists = conversation_exists_tx(tx, orig_conv_id)?;
     let needs_remap = if exists {

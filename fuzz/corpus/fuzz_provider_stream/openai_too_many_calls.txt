@@ -1,0 +1,5 @@
+: repeat 65
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"t"}},{"index":0,"id":"b","function":{"name":"t"}}]}}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":null}
+
