@@ -1175,8 +1175,8 @@ impl ShaleRootView {
             } else {
                 b.outline()
             }
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.set_mcp_form_transport(McpFormTransport::Stdio, cx);
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.set_mcp_form_transport(McpFormTransport::Stdio, window, cx);
             }))
         };
 
@@ -1190,8 +1190,8 @@ impl ShaleRootView {
             } else {
                 b.outline()
             }
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.set_mcp_form_transport(McpFormTransport::Http, cx);
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.set_mcp_form_transport(McpFormTransport::Http, window, cx);
             }))
         };
 
