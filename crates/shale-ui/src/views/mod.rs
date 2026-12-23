@@ -1161,6 +1161,9 @@ impl ShaleRootView {
                     .update(cx, |s, cx| s.set_value(model, window, cx));
             }
         }
+        if effect.persist_preferences {
+            self.persist_preferences();
+        }
         if effect.sync_provider_urls {
             self.sync_provider_url_widgets(window, cx);
         }

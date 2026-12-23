@@ -772,6 +772,9 @@ pub struct CoreEventEffect {
     pub sync_knowledge_embeddings: bool,
     pub sync_provider_urls: bool,
     pub sync_model_params: bool,
+    /// Save the preferences, because a provider that an earlier version stored turned out
+    /// to be unreliable. Without this a restart would trust the stored ID again.
+    pub persist_preferences: bool,
     pub auto_approve_tool_call: Option<(ConversationId, MessageId, ToolCallId)>,
     pub flush_pending_send: Option<ConversationId>,
     pub open_quick_ask: bool,
@@ -1820,6 +1823,11 @@ pub struct ShaleUiState {
     pub renaming_conversation_id: Option<ConversationId>,
     pub active_tree: Option<ConversationTree>,
     pub active_provider_id: Option<ProviderId>,
+    /// See [`AppPreferences::active_provider_id_is_exact`].
+    pub active_provider_id_is_exact: bool,
+    /// `true` while `active_provider_id` was filled in by `repair_active_provider_id`
+    /// and not by the user, a preset or the stored preferences.
+    pub(crate) active_provider_id_was_repaired: bool,
     pub active_provider: ProviderKind,
     pub active_model_id: String,
     pub model_params: ModelParams,
@@ -1836,6 +1844,9 @@ pub struct ShaleUiState {
     pub last_import_summary: Option<ImportSummary>,
     pub last_external_config_import: Option<(String, usize, usize)>,
     pub presets: Vec<AssistantPreset>,
+    /// `false` until the engine has sent the stored presets. `presets` holds the
+    /// built-in ones before that.
+    pub presets_loaded: bool,
     pub active_preset_id: Option<PresetId>,
     pub prompt_library: PromptLibrary,
     pub mcp_servers: Vec<(McpServerConfig, McpServerStatus)>,
@@ -1989,6 +2000,8 @@ impl Default for ShaleUiState {
             renaming_conversation_id: None,
             active_tree: None,
             active_provider_id: None,
+            active_provider_id_is_exact: false,
+            active_provider_id_was_repaired: false,
             active_provider: ProviderKind::Anthropic,
             active_model_id: DEFAULT_MODEL_ID.into(),
             model_params: ModelParams::default(),
@@ -2003,6 +2016,7 @@ impl Default for ShaleUiState {
             last_import_summary: None,
             last_external_config_import: None,
             presets,
+            presets_loaded: false,
             active_preset_id,
             prompt_library: PromptLibrary::with_defaults(),
             mcp_servers: Vec::new(),
@@ -2763,7 +2777,7 @@ impl ShaleUiState {
             .unwrap_or(0);
         let next = &self.models[(idx + 1) % self.models.len()];
         let (provider, model_id) = (next.provider_kind, next.id.clone());
-        self.active_provider_id = Some(self.instance_for_kind(provider));
+        self.set_chosen_provider_id(Some(self.instance_for_kind(provider)));
         self.active_provider = provider;
         self.active_model_id = model_id;
         self.sync_quick_ask_model();
@@ -2786,7 +2800,7 @@ impl ShaleUiState {
         provider: ProviderKind,
         model_id: impl Into<String>,
     ) {
-        self.active_provider_id = provider_id;
+        self.set_chosen_provider_id(provider_id);
         self.active_provider = provider;
         self.active_model_id = model_id.into();
         self.sync_quick_ask_model();
@@ -2807,8 +2821,11 @@ impl ShaleUiState {
     pub fn apply_preset(&mut self, preset: &AssistantPreset) {
         self.active_preset_id = Some(preset.id);
         if let Some(provider) = preset.default_provider {
-            self.active_provider_id = Some(self.instance_for_preset(preset, provider));
+            self.set_chosen_provider_id(Some(self.instance_for_preset(preset, provider)));
             self.active_provider = provider;
+            // A model picked in Quick Ask before the switch may be hosted, so it must not
+            // outlive a switch to a preset that names a provider.
+            self.quick_ask.custom_model_selected = false;
         }
         if let Some(model) = &preset.default_model {
             self.active_model_id = model.clone();
@@ -3408,7 +3425,7 @@ impl ShaleUiState {
                 self.configured_keys = configured_keys;
                 self.configured_provider_ids = configured_provider_ids;
                 self.providers_loaded = true;
-                self.repair_active_provider_id();
+                effect.persist_preferences = self.repair_active_provider_id();
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
                 effect.sync_provider_urls = true;
@@ -3418,8 +3435,12 @@ impl ShaleUiState {
                 active_preset_id,
             } => {
                 self.presets = presets;
+                self.presets_loaded = true;
+                if self.active_preset_id != active_preset_id {
+                    self.forget_choices_of_previous_preset();
+                }
                 self.active_preset_id = active_preset_id;
-                self.repair_active_provider_id();
+                effect.persist_preferences = self.repair_active_provider_id();
                 self.sync_quick_ask_model();
                 effect.sync_model_params = true;
             }
@@ -3462,10 +3483,12 @@ impl ShaleUiState {
                     .filter(|k| parse_scoped_tool_key(k).is_some())
                     .collect();
                 self.active_provider_id = preferences.active_provider_id;
+                self.active_provider_id_is_exact = preferences.active_provider_id_is_exact;
+                self.active_provider_id_was_repaired = false;
                 self.active_provider = preferences.active_provider;
                 self.active_model_id = preferences.active_model_id;
                 self.model_params = preferences.model_params;
-                self.repair_active_provider_id();
+                effect.persist_preferences = self.repair_active_provider_id();
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
                 effect.apply_preferences_theme = Some((
@@ -4531,6 +4554,7 @@ impl ShaleUiState {
             knowledge_embeddings: self.knowledge_embeddings.clone(),
             always_allow_tools: always_allow,
             active_provider_id: self.active_provider_id,
+            active_provider_id_is_exact: self.active_provider_id_is_exact,
             active_provider: self.active_provider,
             active_model_id: self.active_model_id.clone(),
             model_params: self.model_params.clone(),
@@ -4778,11 +4802,15 @@ impl ShaleUiState {
     /// Resolves the default `(provider_id, provider, model_id)` for Quick Ask:
     /// prefers the active model when ready, otherwise the first configured/reachable provider,
     /// and finally falls back to the active model (never hardcoding OpenAI `gpt-4.1-mini`).
+    ///
+    /// Another provider stands in only for a hosted one that has no key. A local or custom
+    /// endpoint may have been chosen to keep prompts private, so it is always kept, even
+    /// when it is offline or undecided.
     #[must_use]
     pub fn resolve_quick_ask_default_model(&self) -> (Option<ProviderId>, ProviderKind, String) {
         let active_pid = self.matching_active_provider_id();
-        if active_pid == Some(ProviderId::UNRESOLVED) {
-            // Another provider must not stand in while the user has to choose one.
+        if active_pid == Some(ProviderId::UNRESOLVED) || Self::may_be_private(self.active_provider)
+        {
             return (
                 active_pid,
                 self.active_provider,

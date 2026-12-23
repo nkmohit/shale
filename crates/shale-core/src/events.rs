@@ -215,6 +215,11 @@ pub struct AppPreferences {
     pub always_allow_tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_provider_id: Option<ProviderId>,
+    /// Whether [`Self::active_provider_id`] was chosen for exactly this selection.
+    /// `false` in rows written by versions that kept the previous provider after a preset
+    /// switch, so an ID from them can point at the wrong OpenAI-compatible endpoint.
+    #[serde(default)]
+    pub active_provider_id_is_exact: bool,
     pub active_provider: ProviderKind,
     pub active_model_id: String,
     pub model_params: ModelParams,
@@ -247,6 +252,7 @@ impl Default for AppPreferences {
             knowledge_embeddings: KnowledgeEmbeddingConfig::default(),
             always_allow_tools: Vec::new(),
             active_provider_id: None,
+            active_provider_id_is_exact: false,
             active_provider: ProviderKind::Anthropic,
             active_model_id: DEFAULT_MODEL_ID.into(),
             model_params: ModelParams::default(),

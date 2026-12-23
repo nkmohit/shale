@@ -3048,7 +3048,12 @@ impl ShaleRootView {
             if prov == ProviderKind::OpenAiCompatible && !custom_endpoints.is_empty() {
                 continue;
             }
-            let is_sel = self.preset_editor_provider == Some(prov);
+            // A recorded provider that was removed or moved is not selected, which shows that
+            // it has to be chosen again.
+            let is_sel = self.preset_editor_provider == Some(prov)
+                && self.preset_editor_instance.as_ref().is_none_or(|recorded| {
+                    self.state.providers.iter().any(|c| recorded.matches(c))
+                });
             provider_row = provider_row.child(
                 Button::new(SharedString::from(format!(
                     "settings-preset-provider-{}",

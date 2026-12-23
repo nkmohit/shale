@@ -111,3 +111,83 @@ fn preset_editor_records_the_chosen_custom_endpoint(cx: &mut TestAppContext) {
                 && preset.default_instance.as_ref() == Some(&expected)
     )));
 }
+
+#[gpui_kit::test]
+fn quick_ask_with_an_offline_local_preset_never_uses_the_hosted_key(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.configured_keys = vec![ProviderKind::Anthropic];
+    let preset = shale_core::builtin_presets()
+        .into_iter()
+        .find(|p| p.default_provider == Some(ProviderKind::Ollama))
+        .expect("built-in local preset");
+    state.apply_preset(&preset);
+    let (handle, view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("titlebar-quick-ask", cx);
+        window.render_frame(cx);
+        let input = view.read(cx).quick_ask_input().clone();
+        input.update(cx, |s, cx| {
+            s.set_value("private question", window, cx);
+            s.focus(window, cx);
+        });
+        window.press("enter", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let commands = commands.lock().unwrap();
+    let providers: Vec<_> = commands
+        .iter()
+        .filter_map(|c| match c {
+            AppCommand::RunQuickAsk { provider, .. } => Some(*provider),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(providers, [ProviderKind::Ollama]);
+}
+
+#[gpui_kit::test]
+fn doubtful_provider_of_an_earlier_version_is_saved_as_undecided(cx: &mut TestAppContext) {
+    let hosted = custom_endpoint("https://llm.example.com/v1");
+    let old_preset = AssistantPreset {
+        default_provider: Some(hosted.kind),
+        default_instance: None,
+        default_model: Some("qwen".into()),
+        ..shale_core::builtin_presets().remove(0)
+    };
+    let (handle, view, commands) = mount_window(cx, shale_ui::ShaleUiState::default());
+    let events = [
+        CoreEvent::PreferencesLoaded {
+            preferences: shale_core::AppPreferences {
+                active_provider: hosted.kind,
+                active_provider_id: Some(hosted.id),
+                active_model_id: "qwen".into(),
+                ..Default::default()
+            },
+        },
+        CoreEvent::ProvidersUpdated {
+            providers: vec![hosted],
+            configured_keys: Vec::new(),
+            configured_provider_ids: Vec::new(),
+        },
+        CoreEvent::PresetsUpdated {
+            active_preset_id: Some(old_preset.id),
+            presets: vec![old_preset],
+        },
+    ];
+    cx.update_window(handle.into(), |_, window, cx| {
+        for event in events {
+            view.update(cx, |v, cx| v.apply_core_event(event, window, cx));
+        }
+    })
+    .unwrap();
+    let commands = commands.lock().unwrap();
+    let saved: Vec<_> = commands
+        .iter()
+        .filter_map(|c| match c {
+            AppCommand::SavePreferences { preferences } => Some(preferences.active_provider_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(saved, [Some(shale_core::ProviderId::UNRESOLVED)]);
+}
