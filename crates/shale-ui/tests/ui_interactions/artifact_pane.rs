@@ -313,6 +313,62 @@ fn artifact_pane_keyboard_shortcuts_and_live_streaming_update(cx: &mut TestAppCo
     .unwrap();
 }
 
+#[gpui_kit::test]
+fn artifact_version_shortcuts_work_while_the_composer_has_focus(cx: &mut TestAppContext) {
+    let mut tree = ConversationTree::new(Conversation::new("Versions"));
+    let conv_id = tree.conversation().id;
+    let mut parent = None;
+    for version in 1..=2 {
+        let user = tree
+            .insert_message(Message::user(conv_id, parent, "Write config"))
+            .expect("user message");
+        let reply = tree
+            .insert_message(Message::assistant(
+                conv_id,
+                Some(user),
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-6",
+                format!("```rust:src/cfg.rs\npub const A: usize = {version};\n```"),
+                MessageStatus::Complete,
+            ))
+            .expect("assistant message");
+        parent = Some(reply);
+    }
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(tree);
+
+    let (handle, view, _) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |input, cx| {
+            input.set_value("draft", window, cx);
+            input.focus(window, cx);
+        });
+        window.render_frame(cx);
+
+        window.press(&mod_shortcut("shift-e"), cx);
+        window.render_frame(cx);
+        composer.update(cx, |input, cx| input.focus(window, cx));
+        window.render_frame(cx);
+        assert!(view.read(cx).state().artifact_pane.open);
+        assert_eq!(view.read(cx).state().artifact_pane.selected_version_idx, 1);
+
+        // gpui-kit binds these keys to Outdent and Indent in every text input. The composer is an
+        // auto-growing textarea, which does not indent, so the keys must still reach Shale.
+        window.press(&mod_shortcut("["), cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().artifact_pane.selected_version_idx, 0);
+        assert_eq!(composer.read(cx).value().as_ref(), "draft");
+
+        window.press(&mod_shortcut("]"), cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().artifact_pane.selected_version_idx, 1);
+        assert_eq!(composer.read(cx).value().as_ref(), "draft");
+    })
+    .unwrap();
+}
+
 #[gpui::test]
 fn artifact_pane_esc_precedence_and_mode_guard(cx: &mut TestAppContext) {
     let mut tree = ConversationTree::new(Conversation::new("Esc Precedence"));

@@ -60,7 +60,12 @@ gpui_kit::actions!(
 pub fn register_keybindings(cx: &mut App) {
     let ctx = Some("Shale");
     let approval_ctx = Some("Shale && PendingApproval");
-    let approval_input_ctx = Some("(Shale && PendingApproval) > Input");
+    // gpui-kit's `Input` binds the approval keys to editing commands, and the deepest matching
+    // context wins. These bindings sit at the composer's own `Input` depth so that Shale's handler
+    // runs first and can answer from an empty composer. When the key belongs to a draft, the
+    // handler calls `cx.propagate()`, which hands it on to the editing command. Other text inputs
+    // are deliberately not matched.
+    let approval_composer_ctx = Some("(Shale && PendingApproval) > ShaleComposer > Input");
 
     #[cfg(target_os = "macos")]
     cx.bind_keys([
@@ -71,8 +76,8 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-enter", SendPrompt, ctx),
         KeyBinding::new("cmd-enter", ApprovePendingTool, approval_ctx),
         KeyBinding::new("cmd-backspace", DenyPendingTool, approval_ctx),
-        KeyBinding::new("cmd-enter", ApprovePendingTool, approval_input_ctx),
-        KeyBinding::new("cmd-backspace", DenyPendingTool, approval_input_ctx),
+        KeyBinding::new("cmd-enter", ApprovePendingTool, approval_composer_ctx),
+        KeyBinding::new("cmd-backspace", DenyPendingTool, approval_composer_ctx),
         KeyBinding::new("cmd-shift-a", ToggleArenaMode, ctx),
         KeyBinding::new("cmd-,", OpenSettings, ctx),
         KeyBinding::new("cmd-1", SelectPreset1, ctx),
@@ -123,8 +128,8 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-enter", SendPrompt, ctx),
         KeyBinding::new("ctrl-enter", ApprovePendingTool, approval_ctx),
         KeyBinding::new("ctrl-backspace", DenyPendingTool, approval_ctx),
-        KeyBinding::new("ctrl-enter", ApprovePendingTool, approval_input_ctx),
-        KeyBinding::new("ctrl-backspace", DenyPendingTool, approval_input_ctx),
+        KeyBinding::new("ctrl-enter", ApprovePendingTool, approval_composer_ctx),
+        KeyBinding::new("ctrl-backspace", DenyPendingTool, approval_composer_ctx),
         KeyBinding::new("ctrl-shift-a", ToggleArenaMode, ctx),
         KeyBinding::new("ctrl-,", OpenSettings, ctx),
         KeyBinding::new("ctrl-1", SelectPreset1, ctx),

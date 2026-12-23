@@ -1462,6 +1462,15 @@ fn render_tool_call_card(
     let mono = cx.theme().mono_font_family.clone();
     let tc_id = tc.id;
     let is_pending = tc.approval == ToolApprovalState::Pending;
+    // While a draft has focus the shortcut keys edit or send it, so do not advertise them. The
+    // chips keep their space: a click on a button moves focus, and the button must not shift
+    // between mouse down and mouse up.
+    let hide_shortcut_chips = view.read(cx).is_editing_composer_draft(window, cx);
+    let shortcut_chip = move |label: &'static str, cx: &App| {
+        div()
+            .when(hide_shortcut_chips, |this| this.invisible())
+            .child(kbd_chip(label, cx))
+    };
 
     let state_tag = match &tc.approval {
         ToolApprovalState::Pending => {
@@ -1808,7 +1817,7 @@ fn render_tool_call_card(
                                     }),
                             )
                             .when(is_primary_pending, |this| {
-                                this.child(kbd_chip(platform_shortcut("⌘⌫", "Ctrl+Bksp"), cx))
+                                this.child(shortcut_chip(platform_shortcut("⌘⌫", "Ctrl+Bksp"), cx))
                             })
                             .child(
                                 Button::new(approve_id)
@@ -1823,7 +1832,7 @@ fn render_tool_call_card(
                                     }),
                             )
                             .when(is_primary_pending, |this| {
-                                this.child(kbd_chip(platform_shortcut("⌘↵", "Ctrl+↵"), cx))
+                                this.child(shortcut_chip(platform_shortcut("⌘↵", "Ctrl+↵"), cx))
                             }),
                     ),
             )

@@ -27,9 +27,9 @@ use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{
-    AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
-    ListAlignment, ListOffset, ListState, ParentElement as _, Pixels, Render, ScrollHandle,
-    Styled as _, Subscription, Task, Window, div, point, prelude::*, px,
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
+    ListAlignment, ListOffset, ListState, ModifiersChangedEvent, ParentElement as _, Pixels,
+    Render, ScrollHandle, Styled as _, Subscription, Task, Window, div, point, prelude::*, px,
 };
 use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
@@ -147,6 +147,9 @@ pub struct ShaleRootView {
     pub(crate) new_folder_input: Entity<InputState>,
     pub(crate) rename_input: Entity<InputState>,
     pub(crate) composer_input: Entity<TextareaState>,
+    /// Set when the composer becomes empty, and cleared by the next modifier key change. See
+    /// [`Self::approval_shortcut_applies`].
+    composer_cleared_before_modifier_release: bool,
     pub(crate) active_prompt_vars: Option<ActivePromptVarFill>,
     pub(crate) arena_composer_input: Entity<TextareaState>,
     pub(crate) quick_ask_input: Entity<InputState>,
@@ -536,6 +539,9 @@ impl ShaleRootView {
                         let input = input_state.read(cx);
                         (input.value(), input.cursor())
                     };
+                    if val.is_empty() {
+                        this.composer_cleared_before_modifier_release = true;
+                    }
                     let matches = this.state.filtered_slash_menu_items(&val);
                     this.state.slash_menu_open = !matches.is_empty();
                     if this.state.slash_menu_selected >= matches.len() {
@@ -552,10 +558,6 @@ impl ShaleRootView {
                     cx.notify();
                 }
                 InputEvent::PressEnter { secondary, shift } => {
-                    if *secondary && this.state.has_active_pending_approval() {
-                        this.approve_first_pending_tool_call(cx);
-                        return;
-                    }
                     if this.state.slash_menu_open {
                         this.apply_selected_slash_command(window, cx);
                         return;
@@ -949,6 +951,7 @@ impl ShaleRootView {
             new_folder_input,
             rename_input,
             composer_input,
+            composer_cleared_before_modifier_release: false,
             active_prompt_vars: None,
             arena_composer_input,
             quick_ask_input,
@@ -5103,6 +5106,7 @@ impl ShaleRootView {
         let attachments = std::mem::take(&mut self.state.composer_attachments);
         self.composer_input
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.composer_cleared_before_modifier_release = true;
 
         let use_knowledge = self.state.knowledge_rag_enabled
             && self.state.knowledge_folders.iter().any(|f| f.enabled);
@@ -5430,6 +5434,38 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// Returns `true` when the composer has focus and holds text or attachments, so editing and
+    /// send keys belong to that draft.
+    pub(crate) fn is_editing_composer_draft(&self, window: &Window, cx: &App) -> bool {
+        let composer = self.composer_input.read(cx);
+        composer.focus_handle(cx).is_focused(window)
+            && (!composer.value().is_empty() || !self.state.composer_attachments.is_empty())
+    }
+
+    /// Decides whether the approve/deny shortcuts may answer the pending tool call. They share
+    /// their keys with text editing and sending, so a focused text input keeps them. The one
+    /// exception is an empty composer, which has nothing to edit or send and holds focus by
+    /// default.
+    ///
+    /// A composer that was emptied while the modifier key is still down does not count yet.
+    /// Otherwise holding or repeating Ctrl+Backspace to clear a draft would go on to deny the
+    /// tool call, and repeating Cmd/Ctrl+Enter after a send would approve it.
+    fn approval_shortcut_applies(&self, window: &Window, cx: &App) -> bool {
+        if self
+            .composer_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            return !self.is_editing_composer_draft(window, cx)
+                && !self.composer_cleared_before_modifier_release;
+        }
+        !window
+            .context_stack()
+            .iter()
+            .any(|context| context.contains("Input"))
+    }
+
     pub(crate) fn approve_first_pending_tool_call(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.state.has_active_pending_approval() {
             return false;
@@ -5543,6 +5579,9 @@ impl Render for ShaleRootView {
             .text_color(p.foreground)
             .font_family(sans)
             .capture_key_down(cx.listener(Self::handle_capture_key_down))
+            .on_modifiers_changed(cx.listener(|this, _: &ModifiersChangedEvent, _, _| {
+                this.composer_cleared_before_modifier_release = false;
+            }))
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
                 if this.state.command_palette_open {
                     this.close_command_palette(window, cx);
@@ -5558,19 +5597,25 @@ impl Render for ShaleRootView {
             .on_action(cx.listener(|this, _: &NewChat, window, cx| {
                 this.create_new_chat(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &ApprovePendingTool, _, cx| {
-                this.approve_first_pending_tool_call(cx);
+            .on_action(cx.listener(|this, _: &ApprovePendingTool, window, cx| {
+                if this.approval_shortcut_applies(window, cx) {
+                    this.approve_first_pending_tool_call(cx);
+                } else {
+                    cx.propagate();
+                }
             }))
-            .on_action(cx.listener(|this, _: &DenyPendingTool, _, cx| {
-                this.deny_first_pending_tool_call(cx);
+            .on_action(cx.listener(|this, _: &DenyPendingTool, window, cx| {
+                if this.approval_shortcut_applies(window, cx) {
+                    this.deny_first_pending_tool_call(cx);
+                } else {
+                    cx.propagate();
+                }
             }))
             .on_action(cx.listener(|this, _: &SendPrompt, window, cx| {
                 if this.state.quick_ask_open {
                     this.promote_quick_ask(window, cx);
                 } else if this.state.mode == AppMode::Arena {
                     this.submit_arena(window, cx);
-                } else if this.state.has_active_pending_approval() {
-                    this.approve_first_pending_tool_call(cx);
                 } else {
                     this.submit_composer(window, cx);
                 }

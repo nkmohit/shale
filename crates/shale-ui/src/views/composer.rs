@@ -1300,6 +1300,8 @@ impl ShaleRootView {
             .child(
                 div()
                     .id("composer-input-wrap")
+                    // Lets `register_keybindings` target this input and no other.
+                    .key_context("ShaleComposer")
                     .test_support()
                     .aria_label(send_hint.clone())
                     .tooltip(text_tooltip(send_hint.clone()))
