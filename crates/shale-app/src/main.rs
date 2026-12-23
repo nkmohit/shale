@@ -17,7 +17,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use shale_app::cli::open_store_with_recovery;
+use shale_app::cli::{open_store_with_recovery, shared_folder_warning};
 use shale_app::{
     CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig, ShaleEngine, help_text, parse_args,
     seed_demo_data, version_text,
@@ -88,6 +88,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
     let opened = open_store_with_recovery(&db_path, Arc::clone(&secrets))?;
     let store = opened.store;
     let recovery_notice = opened.recovery_notice;
+    let folder_warning = shared_folder_warning(&db_path);
 
     if config.demo_seed {
         let seeded = seed_demo_data(&store)?;
@@ -207,6 +208,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                 PrimaryWindowBridgeConfig {
                     quick_ask,
                     recovery_notice,
+                    folder_warning,
                     bench_ready_file,
                     on_command,
                     on_new_window,
