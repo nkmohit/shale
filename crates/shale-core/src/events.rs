@@ -530,6 +530,10 @@ pub enum AppCommand {
     CancelQuickAsk { request_id: Option<u64> },
     /// Promotes a Quick Ask (or Arena) exchange into a full persisted conversation.
     PromoteQuickAsk {
+        /// Optional pre-allocated conversation ID so the initiating window can
+        /// correlate the resulting `ConversationLoaded` event without hijacking
+        /// other open windows.
+        conversation_id: Option<ConversationId>,
         prompt: String,
         response: String,
         provider: ProviderKind,
