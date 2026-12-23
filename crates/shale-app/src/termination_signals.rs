@@ -12,6 +12,8 @@ use tokio::runtime::Builder as RuntimeBuilder;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::oneshot;
 
+use crate::app_lifecycle::LONGEST_CLEAN_SHUTDOWN_MILLIS;
+
 /// Resolves when the first termination signal arrives.
 pub(crate) type TerminationSignalReceiver = oneshot::Receiver<()>;
 
@@ -20,6 +22,19 @@ pub(crate) type TerminationSignalReceiver = oneshot::Receiver<()>;
 /// session, and a closing terminal can deliver `SIGHUP` from both the shell and
 /// the kernel.
 const DUPLICATE_SIGNAL_WINDOW: Duration = Duration::from_millis(500);
+
+/// Time from the first signal until Shale exits even if the shutdown is not done.
+///
+/// The shutdown starts on the UI thread, so a frozen UI thread would otherwise
+/// make a single `kill` do nothing. The value lies between two limits:
+/// - It is longer than a shutdown that saves the reply and stops the MCP servers
+///   can take ([`LONGEST_CLEAN_SHUTDOWN_MILLIS`], 11.5 s), so it never cuts one short.
+/// - It is shorter than the time service managers wait before they send `SIGKILL`
+///   (20 s for launchd, 90 s for systemd by default), after which nothing could
+///   stop the MCP servers any more.
+const FORCED_EXIT_DEADLINE: Duration = Duration::from_secs(15);
+
+const _: () = assert!(FORCED_EXIT_DEADLINE.as_millis() > LONGEST_CLEAN_SHUTDOWN_MILLIS);
 
 /// `SIG_IGN` from `<signal.h>`, which has this value on every Unix Shale supports.
 const SIG_IGN: usize = 1;
@@ -32,14 +47,20 @@ unsafe extern "C" {
 
 /// Installs the handlers and starts the thread that waits for signals.
 ///
-/// The first signal resolves the returned receiver. A later one, after
-/// [`DUPLICATE_SIGNAL_WINDOW`], ends the process immediately so that a hung
-/// drain or UI thread can still be stopped. The thread is independent of the
-/// engine runtime because that runtime is torn down during the drain.
+/// The first signal resolves the returned receiver. If the process is still
+/// there after [`FORCED_EXIT_DEADLINE`], or when a later signal arrives after
+/// [`DUPLICATE_SIGNAL_WINDOW`], the thread kills the MCP servers that are left and
+/// ends the process with `128 + signal`, so a hung drain or UI thread can always
+/// be stopped. The thread is independent of the engine runtime because that
+/// runtime is torn down during the drain.
 ///
 /// After an error some signals may be left without effect, so the caller must
 /// not carry on running.
 pub(crate) fn watch() -> io::Result<TerminationSignalReceiver> {
+    watch_with_deadline(FORCED_EXIT_DEADLINE)
+}
+
+fn watch_with_deadline(forced_exit_deadline: Duration) -> io::Result<TerminationSignalReceiver> {
     let runtime = RuntimeBuilder::new_current_thread().enable_all().build()?;
     let mut signals = {
         // Register before returning so there is no gap in which a signal kills us.
@@ -57,26 +78,50 @@ pub(crate) fn watch() -> io::Result<TerminationSignalReceiver> {
         .spawn(move || {
             runtime.block_on(async move {
                 let first = signals.recv().await;
+                let received_at = tokio::time::Instant::now();
                 // Before anything else, so that nothing can keep the shutdown from
                 // starting. The receiver is gone if the application is already quitting.
                 let _ = first_signal_tx.send(());
-                // A closed terminal fails this write; `init_logging` makes that harmless.
-                tracing::info!(signal = first, "termination signal received; shutting down");
+                log_signal(first);
 
-                let duplicates_end = tokio::time::Instant::now() + DUPLICATE_SIGNAL_WINDOW;
-                let repeated = loop {
-                    let signal = signals.recv().await;
-                    if tokio::time::Instant::now() >= duplicates_end {
-                        break signal;
+                let later_signal = async {
+                    loop {
+                        let signal = signals.recv().await;
+                        if received_at.elapsed() >= DUPLICATE_SIGNAL_WINDOW {
+                            break signal;
+                        }
                     }
                 };
-                // SAFETY: `_exit` takes a plain status and never returns. Unlike
-                // `exit` it runs no exit handlers, which could block on the very
-                // thread that the user is trying to get rid of.
-                unsafe { _exit(128 + repeated) }
+                let signal =
+                    tokio::time::timeout_at(received_at + forced_exit_deadline, later_signal)
+                        .await
+                        .unwrap_or(first);
+                force_exit(signal)
             });
         })?;
     Ok(first_signal_rx)
+}
+
+/// Logs from a thread of its own: if stdout is a full pipe that nobody reads, the
+/// write blocks, and that must not hold up the deadline or a later signal.
+fn log_signal(signal: i32) {
+    // Without the thread only the log line is lost.
+    let _ = thread::Builder::new()
+        .name("shale-signal-log".to_owned())
+        .spawn(move || {
+            // A closed terminal fails this write; `init_logging` makes that harmless.
+            tracing::info!(signal, "termination signal received; shutting down");
+        });
+}
+
+/// Ends the process without the clean shutdown. Must not log, see [`log_signal`].
+fn force_exit(signal: i32) -> ! {
+    // The servers run in their own process groups and may ignore `SIGTERM`, so
+    // nothing else would stop them once Shale is gone.
+    shale_mcp::stdio::kill_all_servers_before_exit();
+    // SAFETY: `_exit` takes a plain status and never returns. Unlike `exit` it
+    // runs no exit handlers, which could block on the very thread that hangs.
+    unsafe { _exit(128 + signal) }
 }
 
 struct TerminationSignals {
@@ -149,6 +194,12 @@ mod tests {
 
     const CHILD_DIR_ENV: &str = "SHALE_TEST_SIGNAL_CHILD_DIR";
     const CHILD_PROVIDER_URL_ENV: &str = "SHALE_TEST_SIGNAL_CHILD_PROVIDER_URL";
+    /// Makes the hanging child start an MCP server that ignores `SIGTERM`.
+    const CHILD_MCP_ENV: &str = "SHALE_TEST_SIGNAL_CHILD_MCP";
+    /// Makes the hanging child fill its stdout pipe, so that logging blocks.
+    const CHILD_FILL_STDOUT_ENV: &str = "SHALE_TEST_SIGNAL_CHILD_FILL_STDOUT";
+    /// Replaces [`FORCED_EXIT_DEADLINE`] in the child.
+    const CHILD_DEADLINE_MS_ENV: &str = "SHALE_TEST_SIGNAL_CHILD_DEADLINE_MS";
     const WAIT: Duration = Duration::from_secs(30);
 
     /// Kills the child if a test fails before it exits by itself.
@@ -202,6 +253,59 @@ mod tests {
             .success()
     }
 
+    /// Script of an MCP server that ignores stdin EOF and `SIGTERM`, as does its
+    /// own child. [`McpProcesses::wait_started`] reads the files it writes.
+    fn stubborn_server_script(dir: &Path) -> String {
+        format!(
+            "trap '' TERM; sleep 300 & echo $! > '{0}/grandchild.pid'; echo $$ > '{0}/server.pid'; wait",
+            dir.display()
+        )
+    }
+
+    /// The server's processes. Kills what is left of them if a test fails.
+    struct McpProcesses([u32; 2]);
+
+    impl McpProcesses {
+        fn wait_started(dir: &Path) -> Self {
+            let processes = Self(["server.pid", "grandchild.pid"].map(|name| {
+                wait_for_file(&dir.join(name))
+                    .parse::<u32>()
+                    .expect("parse pid")
+            }));
+            assert_eq!(processes.running().len(), 2);
+            processes
+        }
+
+        fn running(&self) -> Vec<u32> {
+            let pids = self.0.iter().copied();
+            pids.filter(|pid| process_exists(*pid)).collect()
+        }
+
+        /// Killed orphans exist until init has reaped them, so this polls.
+        fn assert_killed(&self) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !self.running().is_empty() {
+                assert!(
+                    Instant::now() < deadline,
+                    "orphaned MCP processes: {:?}",
+                    self.running()
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    impl Drop for McpProcesses {
+        fn drop(&mut self) {
+            for pid in self.running() {
+                // Not `send_signal`: it panics if the process has just exited.
+                let _ = Command::new("kill")
+                    .args(["-s", "KILL", &pid.to_string()])
+                    .status();
+            }
+        }
+    }
+
     fn wait_for_file(path: &Path) -> String {
         let deadline = Instant::now() + WAIT;
         loop {
@@ -251,7 +355,13 @@ mod tests {
             return;
         };
         crate::init_logging();
-        let first_signal = watch().expect("install signal handlers");
+        let first_signal = match std::env::var(CHILD_DEADLINE_MS_ENV) {
+            Ok(millis) => watch_with_deadline(Duration::from_millis(
+                millis.parse().expect("parse deadline"),
+            )),
+            Err(_) => watch(),
+        }
+        .expect("install signal handlers");
         match std::env::var(CHILD_PROVIDER_URL_ENV) {
             Ok(provider_url) => {
                 stream_until_signalled(&dir, provider_url, first_signal);
@@ -260,12 +370,66 @@ mod tests {
                 std::process::exit(0);
             }
             Err(_) => {
+                let _server = std::env::var_os(CHILD_MCP_ENV).map(|_| start_stubborn_server(&dir));
+                if std::env::var_os(CHILD_FILL_STDOUT_ENV).is_some() {
+                    fill_stdout();
+                }
                 fs::write(dir.join("ready"), "ready\n").expect("write ready");
                 first_signal.blocking_recv().expect("first signal");
                 fs::write(dir.join("signalled"), "signalled\n").expect("write signalled");
                 // Stands for a drain that never finishes.
                 thread::sleep(WAIT * 2);
             }
+        }
+    }
+
+    /// Runs the server on a runtime that is never shut down, like the engine's
+    /// when the UI thread is frozen.
+    fn start_stubborn_server(
+        dir: &Path,
+    ) -> (
+        tokio::runtime::Runtime,
+        Arc<shale_mcp::stdio::StdioTransport>,
+    ) {
+        let runtime = RuntimeBuilder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        let (events, _events_rx) = shale_mcp::transport_event_channel();
+        let transport = {
+            let _guard = runtime.enter();
+            shale_mcp::stdio::StdioTransport::spawn(
+                "sh",
+                &["-c".to_owned(), stubborn_server_script(dir)],
+                &BTreeMap::new(),
+                events,
+            )
+            .expect("start MCP server")
+        };
+        (runtime, transport)
+    }
+
+    /// Leaves a thread blocked in a write to stdout, which nobody reads.
+    fn fill_stdout() {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static WRITTEN: AtomicUsize = AtomicUsize::new(0);
+        thread::spawn(|| {
+            let mut stdout = io::stdout().lock();
+            while stdout.write_all(&[b'\n'; 1024]).is_ok() {
+                WRITTEN.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let mut before = 0;
+        loop {
+            thread::sleep(Duration::from_millis(200));
+            let written = WRITTEN.load(Ordering::Relaxed);
+            if written > 0 && written == before {
+                return;
+            }
+            before = written;
         }
     }
 
@@ -295,18 +459,13 @@ mod tests {
             ShaleEngine::spawn_on(runtime.handle(), Arc::clone(&store), secrets, config);
         let send = engine.command_sender();
 
-        // Ignores stdin EOF and SIGTERM, as does its own child.
-        let script = format!(
-            "trap '' TERM; sleep 300 & echo $! > '{0}/grandchild.pid'; echo $$ > '{0}/server.pid'; wait",
-            dir.display()
-        );
         send.send(AppCommand::SaveMcpServer {
             config: McpServerConfig {
                 id: "stubborn".into(),
                 name: "stubborn".into(),
                 transport: McpTransport::Stdio {
                     command: "sh".into(),
-                    args: vec!["-c".into(), script],
+                    args: vec!["-c".into(), stubborn_server_script(dir)],
                     env: BTreeMap::new(),
                 },
                 enabled: true,
@@ -442,12 +601,7 @@ mod tests {
         }
         let mut child = ChildGuard(command.spawn().expect("spawn child"));
         wait_for_file(&dir.path().join("ready"));
-        let mcp_pids = ["server.pid", "grandchild.pid"].map(|name| {
-            wait_for_file(&dir.path().join(name))
-                .parse::<u32>()
-                .expect("parse pid")
-        });
-        assert!(mcp_pids.iter().all(|pid| process_exists(*pid)));
+        let mcp_processes = McpProcesses::wait_started(dir.path());
         thread::sleep(Duration::from_millis(300));
 
         if close_output {
@@ -455,13 +609,7 @@ mod tests {
         }
         child.signal(signal);
         let status = child.wait_exit();
-        let survivors: Vec<u32> = mcp_pids
-            .into_iter()
-            .filter(|pid| process_exists(*pid))
-            .collect();
-        for pid in &survivors {
-            send_signal("KILL", *pid);
-        }
+        let survivors = mcp_processes.running();
         assert!(
             status.success(),
             "child did not exit cleanly after {signal}: {status}"
@@ -490,9 +638,41 @@ mod tests {
     }
 
     #[test]
+    fn one_signal_ends_a_process_whose_shutdown_never_finishes() {
+        const DEADLINE: Duration = Duration::from_secs(1);
+
+        for fill_stdout in [false, true] {
+            let dir = tempfile::tempdir().expect("create tempdir");
+            let mut command = child_command("", dir.path());
+            command
+                .env(CHILD_MCP_ENV, "1")
+                .env(CHILD_DEADLINE_MS_ENV, DEADLINE.as_millis().to_string());
+            if fill_stdout {
+                command.env(CHILD_FILL_STDOUT_ENV, "1");
+                command.stdout(Stdio::piped());
+            }
+            let mut child = ChildGuard(command.spawn().expect("spawn child"));
+            let mcp_processes = McpProcesses::wait_started(dir.path());
+            wait_for_file(&dir.path().join("ready"));
+
+            let signalled_at = Instant::now();
+            child.signal("TERM");
+            let status = child.wait_exit();
+            assert!(signalled_at.elapsed() >= DEADLINE, "exited too early");
+            assert_eq!(status.code(), Some(143), "stdout full: {fill_stdout}");
+            // The application was told to shut down before it was ended.
+            wait_for_file(&dir.path().join("signalled"));
+            mcp_processes.assert_killed();
+        }
+    }
+
+    #[test]
     fn repeated_signal_forces_exit_when_the_drain_hangs() {
         let dir = tempfile::tempdir().expect("create tempdir");
-        let mut child = ChildGuard(child_command("", dir.path()).spawn().expect("spawn child"));
+        let mut command = child_command("", dir.path());
+        command.env(CHILD_MCP_ENV, "1");
+        let mut child = ChildGuard(command.spawn().expect("spawn child"));
+        let mcp_processes = McpProcesses::wait_started(dir.path());
         wait_for_file(&dir.path().join("ready"));
 
         child.signal("TERM");
@@ -506,6 +686,7 @@ mod tests {
         let status = child.wait_exit();
         assert_eq!(status.signal(), None);
         assert_eq!(status.code(), Some(130));
+        mcp_processes.assert_killed();
     }
 
     #[test]

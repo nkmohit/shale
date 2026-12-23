@@ -32,6 +32,19 @@ const HOTKEY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// hotkey thread join, which runs after all data is persisted, can exceed it.
 const QUIT_CALLBACK_DRAIN_TIMEOUT: Duration = Duration::from_millis(4_500);
 
+/// Extra time for the shutdown worker to report that it has finished.
+const SHUTDOWN_REPORT_MARGIN: Duration = Duration::from_secs(1);
+
+/// Longest a shutdown that is making progress can take: the wait in the quit
+/// callback, then the one in [`ShutdownCoordinator::wait_finished`] after GPUI's
+/// event loop has returned.
+#[cfg(unix)]
+pub(crate) const LONGEST_CLEAN_SHUTDOWN_MILLIS: u128 = QUIT_CALLBACK_DRAIN_TIMEOUT.as_millis()
+    + ENGINE_DRAIN_TIMEOUT.as_millis()
+    + RUNTIME_SHUTDOWN_TIMEOUT.as_millis()
+    + HOTKEY_SHUTDOWN_TIMEOUT.as_millis()
+    + SHUTDOWN_REPORT_MARGIN.as_millis();
+
 /// Environment variable set by `shale-bench compare` to capture exact first-frame
 /// startup readiness without polling window managers or fabricating timers.
 pub(crate) const SHALE_BENCH_READY_FILE_ENV: &str = "SHALE_BENCH_READY_FILE";
@@ -203,7 +216,7 @@ impl ShutdownCoordinator {
             ENGINE_DRAIN_TIMEOUT
                 + RUNTIME_SHUTDOWN_TIMEOUT
                 + self.hotkey_shutdown_timeout
-                + Duration::from_secs(1),
+                + SHUTDOWN_REPORT_MARGIN,
         );
     }
 
