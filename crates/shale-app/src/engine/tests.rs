@@ -11,19 +11,21 @@ use super::mcp::{
     saved_grant_fingerprint, settle_saved_always_allow_for_tool,
 };
 use super::providers::{
-    ProviderCacheKey, resolve_env_api_key_with, resolve_preset_for_config, select_provider_config,
+    ProviderCacheKey, handle_install_provider_preset, resolve_env_api_key_with,
+    resolve_preset_for_config, select_provider_config,
 };
 use super::settings::{
     handle_delete_prompt_template, handle_record_prompt_template_use, handle_save_preferences,
     handle_save_prompt_template,
 };
+use super::titles::title_request_params;
 use super::tree_cache::reconcile_orphaned_streaming_messages;
 use super::turns::{SendMessageParams, handle_send_message, resolve_cancelled_usage};
 use super::*;
 use shale_core::{
-    AssistantPreset, Conversation, ConversationTree, ExportFormat, ExternalAppKind, Folder,
-    Message, MessageId, MessageStatus, ModelParams, PresetId, PromptTemplate, ProviderConfig,
-    SearchIndexStatus, TokenUsage, WindowId,
+    AssistantPreset, AutoTitleMode, Conversation, ConversationTree, ExportFormat, ExternalAppKind,
+    Folder, Message, MessageId, MessageStatus, ModelParams, PresetId, PromptTemplate,
+    ProviderConfig, ReasoningEffort, SearchIndexStatus, TokenUsage, WindowId,
 };
 use std::sync::atomic::AtomicBool;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -2069,4 +2071,95 @@ async fn url_context_with_little_text_is_attached_and_warned_about() {
         rx.try_recv().is_err(),
         "a normal page must not raise a notification"
     );
+}
+
+#[test]
+fn fast_model_titles_use_current_models_with_room_for_reasoning() {
+    for (provider, model) in [
+        (
+            ProviderKind::Anthropic,
+            shale_core::DEFAULT_ANTHROPIC_FAST_MODEL_ID,
+        ),
+        (
+            ProviderKind::OpenAi,
+            shale_core::DEFAULT_OPENAI_FAST_MODEL_ID,
+        ),
+        (
+            ProviderKind::Google,
+            shale_core::DEFAULT_GOOGLE_FAST_MODEL_ID,
+        ),
+    ] {
+        assert_eq!(
+            AutoTitleMode::FastModel.title_model_id(provider, "active-model"),
+            model
+        );
+        // Reasoning counts against the cap, so the 24 tokens that fit a bare title could
+        // run out before any title text.
+        let params = title_request_params(AutoTitleMode::FastModel, provider);
+        assert!(params.max_tokens.is_some_and(|cap| cap >= 1_024));
+        assert!(!matches!(
+            params.reasoning_effort,
+            Some(ReasoningEffort::Medium | ReasoningEffort::High)
+        ));
+    }
+
+    // Providers without a fast model keep the user's model and the tight cap.
+    assert_eq!(
+        AutoTitleMode::FastModel.title_model_id(ProviderKind::OpenAiCompatible, "active-model"),
+        "active-model"
+    );
+    for (mode, provider) in [
+        (AutoTitleMode::FastModel, ProviderKind::OpenAiCompatible),
+        (AutoTitleMode::ActiveModel, ProviderKind::OpenAi),
+    ] {
+        assert_eq!(title_request_params(mode, provider).max_tokens, Some(24));
+    }
+}
+
+/// The quick-add cards in `shale-ui` repeat each preset's default model because that crate
+/// cannot depend on `shale-providers`, so check here that the two lists agree.
+#[test]
+fn ui_preset_cards_match_provider_preset_defaults() {
+    for card in shale_ui::BUILTIN_PROVIDER_PRESETS {
+        let preset = shale_providers::find_provider_preset(card.id)
+            .unwrap_or_else(|| panic!("no provider preset for card {}", card.id));
+        assert_eq!(
+            card.default_model, preset.default_models[0].id,
+            "{}",
+            card.id
+        );
+        assert_eq!(card.base_url, preset.base_url, "{}", card.id);
+    }
+}
+
+/// Refreshing the curated list must not rewrite a model the user already chose, even one
+/// that the provider has retired: enterprise Groq accounts can still call this id.
+#[tokio::test]
+async fn reinstalling_a_preset_keeps_the_users_saved_model_choice() {
+    let (state, _events) = test_engine_state();
+    let chosen = "llama-3.3-70b-versatile";
+    let saved = AssistantPreset {
+        id: PresetId::new(),
+        name: "My Groq assistant".into(),
+        description: String::new(),
+        icon: String::new(),
+        system_prompt: "Be brief.".into(),
+        default_provider: Some(ProviderKind::OpenAiCompatible),
+        default_model: Some(chosen.into()),
+        default_params: ModelParams::default(),
+        enabled_mcp_servers: Vec::new(),
+        hotkey_slot: None,
+    };
+    state.store.upsert_preset(&saved).expect("save preset");
+
+    handle_install_provider_preset(&state, "groq".into()).await;
+    let installed = state.store.list_provider_configs().expect("configs");
+    handle_install_provider_preset(&state, "groq".into()).await;
+
+    let presets = state.store.list_presets().expect("presets");
+    let reloaded = presets.iter().find(|p| p.id == saved.id).expect("kept");
+    assert_eq!(reloaded.default_model.as_deref(), Some(chosen));
+    // The provider row is reused, so conversations stay attached to the same provider.
+    let reinstalled = state.store.list_provider_configs().expect("configs");
+    assert_eq!(reinstalled, installed);
 }

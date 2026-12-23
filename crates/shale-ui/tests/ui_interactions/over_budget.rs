@@ -441,7 +441,7 @@ fn assert_question(window: &gpui_kit::Window, surface: &str, expected_end: &str)
 #[gpui_kit::test]
 fn question_names_the_model_that_is_billed_for_each_action(cx: &mut TestAppContext) {
     const ACTIVE: &str = "claude-sonnet-4-20250514";
-    const FAST: &str = "claude-haiku-4-5-20251001";
+    const FAST: &str = shale_core::DEFAULT_ANTHROPIC_FAST_MODEL_ID;
     let (state, _) = over_budget_state();
     let (handle, view, commands) = mount_window(cx, state);
 

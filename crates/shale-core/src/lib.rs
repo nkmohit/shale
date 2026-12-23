@@ -99,12 +99,13 @@ pub use prompts::{
     discover_template_variables, is_builtin_variable, parse_slash_invocation, render_template_with,
 };
 pub use provider::{
-    DEFAULT_GOOGLE_MODEL_ID, DEFAULT_LOCAL_MODEL_ID, DEFAULT_MODEL_ID, DEFAULT_OPENAI_MODEL_ID,
-    DEFAULT_QUICK_ASK_MODEL_ID, ModelInfo, ModelParams, ModelPricing, ProviderConfig, ProviderKind,
-    ReasoningEffort, ResponseLatency, SecretKey, SecretStore, SecretTransaction, TokenUsage,
-    builtin_model_catalog, default_model_pricing, default_model_pricing_at,
-    estimate_cost_for_model, estimate_cost_for_model_at, pricing_change_instants,
-    scheduled_model_pricing_at,
+    DEFAULT_ANTHROPIC_FAST_MODEL_ID, DEFAULT_GOOGLE_FAST_MODEL_ID, DEFAULT_GOOGLE_MODEL_ID,
+    DEFAULT_LOCAL_MODEL_ID, DEFAULT_MODEL_ID, DEFAULT_OPENAI_FAST_MODEL_ID,
+    DEFAULT_OPENAI_MODEL_ID, DEFAULT_QUICK_ASK_MODEL_ID, ModelInfo, ModelParams, ModelPricing,
+    ProviderConfig, ProviderKind, ReasoningEffort, ResponseLatency, SecretKey, SecretStore,
+    SecretTransaction, TokenUsage, builtin_model_catalog, default_model_pricing,
+    default_model_pricing_at, estimate_cost_for_model, estimate_cost_for_model_at,
+    pricing_change_instants, scheduled_model_pricing_at,
 };
 pub use text::{fold_for_match, grapheme_count, normalize_lowercase_char, truncate_graphemes};
 pub use theme::{

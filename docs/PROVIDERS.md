@@ -92,6 +92,18 @@ A `provider_docs_sync` test compares the preset and discovery tables on this pag
 | **SiliconFlow** (`siliconflow`) | `https://api.siliconflow.cn/v1` | `provider:siliconflow` | `SILICONFLOW_API_KEY` |
 | **Novita AI** (`novita`) | `https://api.novita.ai/v3/openai` | `provider:novita` | `NOVITA_API_KEY` |
 
+### Verified Starter Models
+
+| Preset | Starter models (the first one is the default) |
+| --- | --- |
+| Groq | `openai/gpt-oss-120b`, `openai/gpt-oss-20b` |
+| DeepSeek | `deepseek-flash`, `deepseek-v4-pro` |
+| Together AI | `moonshotai/Kimi-K3.1-Pro`, `zai-org/GLM-5.3`, `deepseek-ai/DeepSeek-V4.1-Flash-1017`, `Qwen/Qwen3.5-9B` |
+| Mistral | `mistral-large-latest`, `mistral-small-latest` |
+| Cerebras | `gpt-oss-120b`, `qwen-3.8-27b` |
+
+These models, limits and prices were checked on each provider's official pages on 2026-12-23. DeepSeek charges half price outside its peak hours (01:00 to 04:00 and 06:00 to 10:00 UTC on weekdays); Shale estimates cost at the peak rate. Installing a preset again refreshes its list but never changes a model you already chose.
+
 ### Gateway Presets
 
 | Preset (`id`) | Base URL | Keychain Account | Env Var Fallback |
