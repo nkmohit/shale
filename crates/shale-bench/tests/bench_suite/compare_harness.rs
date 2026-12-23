@@ -232,7 +232,13 @@ fn compare_harness_marks_unverified_timeout_instead_of_fabricating_startup() {
         ..CompareConfig::default()
     };
 
+    let started = std::time::Instant::now();
     let report = run_comparison(&cfg).expect("run comparison on silent process");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "silent-app comparison with 120 ms startup timeout took {elapsed:?}; native window probe must not outlive startup deadline"
+    );
     assert_eq!(report.rows.len(), 1);
     let row = &report.rows[0];
     assert_eq!(
