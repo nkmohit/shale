@@ -73,7 +73,7 @@ impl ShaleRootView {
         let show_answer_pane =
             has_response || is_streaming || error_text.is_some() || ended_early.is_some();
         let is_focused = self
-            .quick_ask_input
+            .quick_ask_input()
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
@@ -147,7 +147,7 @@ impl ShaleRootView {
                     .child(shale_strata_mark(18., p.primary, p.muted_foreground))
                     .child(
                         div().flex_1().min_w_0().child(
-                            Input::new(&self.quick_ask_input)
+                            Input::new(self.quick_ask_input())
                                 .id("quick-ask-input")
                                 .appearance(false)
                                 .large()

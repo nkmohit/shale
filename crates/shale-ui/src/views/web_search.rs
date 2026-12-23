@@ -116,7 +116,12 @@ impl ShaleRootView {
     fn save_web_search_backend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let backend = self.state.web_search.backend;
         if backend.keychain_account().is_some() {
-            let raw = self.web_search_key_input.read(cx).value().trim().to_owned();
+            let raw = self
+                .ensure_web_search_key_input(window, cx)
+                .read(cx)
+                .value()
+                .trim()
+                .to_owned();
             if raw.is_empty() {
                 return;
             }
@@ -126,8 +131,11 @@ impl ShaleRootView {
             });
             self.clear_web_search_key_input(window, cx);
         } else {
-            self.state.web_search.searxng_url =
-                self.web_search_url_input.read(cx).value().to_string();
+            self.state.web_search.searxng_url = self
+                .ensure_web_search_url_input(window, cx)
+                .read(cx)
+                .value()
+                .to_string();
             self.state.web_search.sanitize();
             self.persist_preferences();
             self.state.push_notification(
@@ -153,8 +161,9 @@ impl ShaleRootView {
     }
 
     fn clear_web_search_key_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.web_search_key_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
+        if let Some(input) = &self.web_search_key_input {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
     }
 
     pub(super) fn render_web_search_settings_card(
@@ -186,11 +195,11 @@ impl ShaleRootView {
         }
 
         let credential_input = if needs_key {
-            Input::new(&self.web_search_key_input)
+            Input::new(self.web_search_key_input())
                 .id("settings-web-search-key-input")
                 .aria_label(format!("{} API key", selected.label()))
         } else {
-            Input::new(&self.web_search_url_input)
+            Input::new(self.web_search_url_input())
                 .id("settings-web-search-url-input")
                 .aria_label("SearXNG instance URL")
         };

@@ -26,6 +26,7 @@ mod recovery;
 pub mod rss;
 pub mod rss_sampler;
 pub mod startup;
+pub mod startup_trace;
 pub mod windows_console;
 mod windows_dialog;
 
@@ -55,3 +56,7 @@ pub use hotkey::{
 pub use rss::{format_rss_mb, sample_process_rss_bytes, sample_process_rss_mb};
 pub use rss_sampler::{RssDemandTracker, RssSnapshot, RssTelemetryControl, rss_bytes_to_mib};
 pub use shale_mcp::ToolOutputBudget;
+pub use startup_trace::{
+    SHALE_STARTUP_TRACE_ENV, StartupPhaseSample, StartupTracer, startup_trace_enabled_from_env,
+    startup_trace_enabled_from_value,
+};
