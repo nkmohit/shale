@@ -913,3 +913,185 @@ fn provider_key_placeholders_are_dropped_with_a_warning() {
         assert!(!imported.warnings[0].contains("OPENAI_API_KEY"));
     }
 }
+
+#[test]
+fn only_the_built_in_base_url_uses_a_built_in_key_slot() {
+    const CUSTOM: &str = "https://llm.example.com/v1";
+    // (Continue provider, Zed provider, URL): the URL is the built-in one, so a stored key fits.
+    let built_in = [
+        ("openai", "openai", "https://API.openai.com:443/v1/"),
+        ("anthropic", "anthropic", "https://api.anthropic.com/v1"),
+        (
+            "gemini",
+            "google",
+            "https://generativelanguage.googleapis.com/v1beta",
+        ),
+        ("openrouter", "open_router", "https://openrouter.ai/api/v1"),
+        ("ollama", "ollama", "http://localhost:11434"),
+        ("ollama", "ollama", "http://127.0.0.1:11434"),
+    ];
+    let accounts = |continue_name: &str, zed_name: &str, url: &str| {
+        // Whether the key is readable must make no difference.
+        ["", r#", "apiKey": "${GATEWAY_KEY}""#, r#", "apiKey": "gateway-key""#]
+            .into_iter()
+            .flat_map(|key| {
+                let continue_json = format!(
+                    r#"{{"models": [{{"provider": "{continue_name}", "model": "m", "apiBase": "{url}"{key}}}]}}"#
+                );
+                let zed_json = format!(
+                    r#"{{"language_models": {{"{zed_name}": {{"api_url": "{url}", "available_models": [{{"name": "m"}}]{key}}}}}}}"#
+                );
+                let mut models = import_continue_config_json(&continue_json).expect("continue");
+                models.extend(import_zed_settings_json(&zed_json).expect("zed").provider_models);
+                models
+            })
+            .map(|model| model.keychain_account)
+            .collect::<Vec<_>>()
+    };
+
+    for (continue_name, zed_name, url) in built_in {
+        for account in accounts(continue_name, zed_name, url) {
+            assert!(account.starts_with("provider:"), "{url}: {account}");
+        }
+        let custom = accounts(continue_name, zed_name, CUSTOM);
+        assert_eq!(custom.len(), 6);
+        for account in &custom {
+            assert!(is_endpoint_keychain_account(account), "{account}");
+            // Importing again must find the key that was entered for this address.
+            assert_eq!(account, &custom[0]);
+        }
+    }
+
+    // Lookalikes of a built-in address, and a preset host with another path or subdomain.
+    for (name, url) in [
+        ("openai", "https://api.openai.com.example.com/v1"),
+        ("openai", "https://api.openai.com:8443/v1"),
+        ("openai", "http://127.0.0.1:9999/v1"),
+        ("groq", CUSTOM),
+        ("groq", "https://api.groq.com/other"),
+        ("azure", "https://mine.openai.azure.com/openai/v1"),
+        ("acme", CUSTOM),
+    ] {
+        let raw = format!(
+            r#"{{"models": [{{"provider": "{name}", "model": "m", "apiBase": "{url}"}}]}}"#
+        );
+        let models = import_continue_config_json(&raw).expect(url);
+        assert!(
+            is_endpoint_keychain_account(&models[0].keychain_account),
+            "{url}: {}",
+            models[0].keychain_account
+        );
+    }
+
+    // A custom Zed provider named like a built-in one is still a different endpoint.
+    let zed = import_zed_settings_json(
+        r#"{"language_models": {"openai_compatible": {
+            "OpenAI": {"api_url": "https://one.example.com/v1", "api_key": "k1", "available_models": [{"name": "m"}]},
+            "Groq": {"api_url": "https://two.example.com/v1", "api_key": "k2", "available_models": [{"name": "m"}]}
+        }}}"#,
+    )
+    .expect("zed");
+    let accounts: Vec<&str> = zed
+        .provider_models
+        .iter()
+        .map(|model| model.keychain_account.as_str())
+        .collect();
+    assert!(accounts.iter().all(|a| is_endpoint_keychain_account(a)));
+    assert_ne!(accounts[0], accounts[1]);
+}
+
+#[test]
+fn custom_endpoint_without_a_usable_key_asks_for_one() {
+    let raw = r#"{"models": [
+        {"title": "Placeholder", "provider": "openai", "model": "m",
+         "apiBase": "https://a.example.com/v1", "apiKey": "${GATEWAY_KEY}"},
+        {"title": "Absent", "provider": "openai", "model": "m", "apiBase": "https://b.example.com/v1"},
+        {"title": "Present", "provider": "openai", "model": "m",
+         "apiBase": "https://c.example.com/v1", "apiKey": "real-key"},
+        {"title": "Local", "provider": "openai", "model": "m", "apiBase": "http://127.0.0.1:9999/v1"}
+    ]}"#;
+    let imported = detect_and_import_external_config(None, raw).expect("continue");
+    assert_eq!(imported.provider_models.len(), 4);
+    assert_eq!(imported.warnings.len(), 2, "{:?}", imported.warnings);
+    for (warning, title) in imported.warnings.iter().zip(["`Placeholder`", "`Absent`"]) {
+        assert!(warning.contains(title), "{warning}");
+        assert!(warning.contains("enter one in Shale settings"), "{warning}");
+        assert!(!warning.contains("GATEWAY_KEY"), "{warning}");
+    }
+}
+
+#[test]
+fn provider_entries_that_cannot_work_are_skipped_without_their_siblings() {
+    let continue_config = r#"{"models": [
+        {"provider": "openai", "model": "m", "apiBase": "https://gw.example.com/${ACCOUNT}/v1"},
+        {"provider": "acme", "model": "m"},
+        {"provider": "openai"},
+        "not-an-object",
+        {"title": "Good", "provider": "openai", "model": "gpt-4o"}
+    ]}"#;
+    let imported = detect_and_import_external_config(None, continue_config).expect("continue");
+    assert_eq!(imported.provider_models.len(), 1);
+    assert_eq!(imported.provider_models[0].title, "Good");
+    assert_eq!(imported.warnings.len(), 4, "{:?}", imported.warnings);
+    for (warning, expected) in imported.warnings.iter().zip([
+        "base URL contains an unresolved placeholder",
+        "`acme` has no `apiBase`",
+        "non-empty `model`",
+        "must be a JSON object",
+    ]) {
+        assert!(warning.starts_with("Skipped"), "{warning}");
+        assert!(warning.contains(expected), "{warning}");
+        assert!(!warning.contains("imported as"), "{warning}");
+    }
+
+    let zed = r#"{"language_models": {
+        "openai_compatible": {
+            "Gateway": {"api_url": "https://gw.example.com/${ACCOUNT}/v1", "available_models": [{"name": "m"}]},
+            "No URL": {"available_models": [{"name": "m"}]}
+        },
+        "openai": {"available_models": [{"name": "gpt-4o"}]}
+    }}"#;
+    let imported = detect_and_import_external_config(None, zed).expect("zed");
+    assert_eq!(imported.provider_models.len(), 1);
+    assert_eq!(imported.warnings.len(), 2, "{:?}", imported.warnings);
+    assert!(imported.warnings.iter().any(|w| w.contains("`Gateway`")));
+    assert!(imported.warnings.iter().any(|w| w.contains("`No URL`")));
+}
+
+#[test]
+fn launch_reference_warnings_name_the_reference_but_not_its_default_value() {
+    let raw = r#"{"mcpServers": {
+        "shell": {
+            "command": "sh",
+            "args": ["-c", "exec srv --port ${PORT:-80} --key ${KEY-s3cret} ${HOME} ${PORT:-81}"],
+            "env": { "PORT": "8080" }
+        },
+        "command": { "command": "${SERVER_BIN}", "env": { "SERVER_BIN": "/opt/server" } }
+    }}"#;
+    let imported =
+        detect_and_import_external_config(Some(".cursor/mcp.json"), raw).expect("cursor");
+    let server = |id: &str| {
+        let found = imported.mcp_servers.iter().find(|s| s.id == id);
+        found.expect("server")
+    };
+    const SHELL_HINT: &str =
+        "If a shell in this command expands it, you can enable the server as it is.";
+
+    let shell = server("shell");
+    assert!(!shell.enabled);
+    assert_eq!(shell.warnings.len(), 1, "{:?}", shell.warnings);
+    assert!(
+        shell.warnings[0].contains("`${PORT…}`, `${KEY…}`, `${HOME}`, which"),
+        "{}",
+        shell.warnings[0]
+    );
+    assert!(shell.warnings[0].contains(SHELL_HINT));
+    assert!(!shell.warnings[0].contains("s3cret"));
+
+    // Nothing expands `command`, even when `env` defines the name.
+    let command = server("command");
+    assert!(!command.enabled);
+    assert_eq!(command.warnings.len(), 1, "{:?}", command.warnings);
+    assert!(command.warnings[0].contains("`${SERVER_BIN}`"));
+    assert!(!command.warnings[0].contains(SHELL_HINT));
+}

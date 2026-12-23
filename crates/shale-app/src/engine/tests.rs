@@ -1,6 +1,8 @@
 use super::conversations::{handle_create_conversation, handle_fork_conversation};
 use super::import_export::resolve_export_path;
-use super::providers::{ProviderCacheKey, resolve_preset_for_config, select_provider_config};
+use super::providers::{
+    ProviderCacheKey, resolve_env_api_key_with, resolve_preset_for_config, select_provider_config,
+};
 use super::settings::{
     handle_delete_prompt_template, handle_record_prompt_template_use, handle_save_prompt_template,
 };
@@ -40,6 +42,26 @@ fn resolve_preset_matches_by_keychain_slug_url_and_display_name() {
     let ds_preset = resolve_preset_for_config(&deepseek_by_url).expect("match by base_url");
     assert_eq!(ds_preset.id, "deepseek");
     assert_eq!(ds_preset.api_key_env_hint, "DEEPSEEK_API_KEY");
+}
+
+#[test]
+fn imported_custom_endpoints_never_use_a_key_from_the_environment() {
+    let imported = shale_providers::import_continue_config_json(
+        r#"{"models": [
+            {"provider": "openai", "model": "m"},
+            {"provider": "openai", "model": "m", "apiBase": "https://llm.example.com/v1"},
+            {"provider": "groq", "model": "m", "apiBase": "https://llm.example.com/v1", "title": "groq"}
+        ]}"#,
+    )
+    .expect("continue config");
+    let env_keys: Vec<bool> = imported
+        .iter()
+        .map(|model| {
+            let config = model.to_provider_config().expect("provider config");
+            resolve_env_api_key_with(&config, |_| Some("env-key".to_owned())).is_some()
+        })
+        .collect();
+    assert_eq!(env_keys, [true, false, false]);
 }
 
 #[test]

@@ -319,6 +319,38 @@ pub(super) async fn handle_import_auto(
     }
 }
 
+/// Saves one imported provider entry, reusing the row in `existing` that has the same
+/// endpoint and key slot. If only its key could not be stored, the entry is still saved and
+/// that error is returned in `Ok`.
+fn import_provider_model(
+    store: &shale_store::Store,
+    secrets: &dyn shale_core::SecretStore,
+    existing: &mut Vec<shale_core::ProviderConfig>,
+    model: &shale_providers::ImportedProviderModel,
+) -> shale_store::StoreResult<Option<shale_core::CoreError>> {
+    let mut config = model
+        .to_provider_config()
+        .ok_or_else(|| shale_store::StoreError::Import("it has no base URL".to_owned()))?;
+    let matched = existing.iter().find(|c| {
+        c.kind == config.kind
+            && c.base_url == config.base_url
+            && c.keychain_account == config.keychain_account
+    });
+    let is_new = matched.is_none();
+    if let Some(matched) = matched {
+        config.id = matched.id;
+    }
+    store.upsert_provider_config(&config)?;
+    if is_new {
+        existing.push(config.clone());
+    }
+
+    let Some(api_key) = model.api_key.as_ref().filter(|key| !key.is_empty()) else {
+        return Ok(None);
+    };
+    Ok(secrets.set(&config.keychain_account, api_key).err())
+}
+
 pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, source_path: String) {
     let store = Arc::clone(&state.store);
     let secrets = Arc::clone(&state.secrets);
@@ -357,6 +389,7 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
             .map_err(|e| shale_store::StoreError::Import(e.to_string()))?;
 
         let source_app = imported.source.display_name().to_owned();
+        let mut warnings = imported.warnings;
         let mut rehydrated_servers = Vec::with_capacity(imported.mcp_servers.len());
 
         for srv in imported.mcp_servers {
@@ -376,34 +409,48 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
                     }
                 }
             }
-            store.upsert_mcp_server(&full_cfg)?;
-            let rehydrated = store.get_mcp_server(&full_cfg.id)?;
+            // One refused keychain write must not stop the remaining entries, or the ones
+            // already saved would only appear after a restart.
+            if let Err(err) = store.upsert_mcp_server(&full_cfg) {
+                warnings.push(format!(
+                    "MCP server `{}` was not imported: {err}",
+                    full_cfg.name
+                ));
+                continue;
+            }
+            let rehydrated = store.get_mcp_server(&full_cfg.id).unwrap_or_else(|err| {
+                tracing::warn!(error = %err, "could not read back an imported MCP server");
+                full_cfg
+            });
             rehydrated_servers.push(rehydrated);
         }
 
         let mut providers_imported = 0usize;
         if !imported.provider_models.is_empty() {
-            let mut existing = store.list_provider_configs()?;
-            for pm in imported.provider_models {
-                let Some(mut pcfg) = pm.to_provider_config() else {
-                    continue;
-                };
-                if let Some(ref api_key) = pm.api_key
-                    && !api_key.is_empty()
-                {
-                    secrets.set(&pcfg.keychain_account, api_key)?;
+            match store.list_provider_configs() {
+                Ok(mut existing) => {
+                    // Models of one provider share a key, so report a refused key once.
+                    let mut refused_accounts: Vec<String> = Vec::new();
+                    for pm in imported.provider_models {
+                        match import_provider_model(&store, secrets.as_ref(), &mut existing, &pm) {
+                            Ok(key_error) => {
+                                providers_imported += 1;
+                                if let Some(err) = key_error
+                                    && !refused_accounts.contains(&pm.keychain_account)
+                                {
+                                    warnings.push(format!(
+                                        "Model `{}`: its API key could not be saved ({err}); enter it in Shale settings",
+                                        pm.title
+                                    ));
+                                    refused_accounts.push(pm.keychain_account);
+                                }
+                            }
+                            Err(err) => warnings
+                                .push(format!("Model `{}` was not imported: {err}", pm.title)),
+                        }
+                    }
                 }
-                if let Some(matched) = existing.iter().find(|c| {
-                    c.kind == pcfg.kind
-                        && c.base_url == pcfg.base_url
-                        && c.keychain_account == pcfg.keychain_account
-                }) {
-                    pcfg.id = matched.id;
-                } else {
-                    existing.push(pcfg.clone());
-                }
-                store.upsert_provider_config(&pcfg)?;
-                providers_imported += 1;
+                Err(err) => warnings.push(format!("No provider was imported: {err}")),
             }
         }
 
@@ -411,7 +458,7 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
             source_app,
             rehydrated_servers,
             providers_imported,
-            imported.warnings,
+            warnings,
         ))
     })
     .await;

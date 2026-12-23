@@ -16,6 +16,9 @@
 //!   exclusively in the OS keychain.
 //! - **No unresolved placeholders**: environment variables and headers whose value
 //!   still contains an IDE `${...}` reference are left unset with a warning.
+//! - **One key slot per endpoint**: a provider entry with its own base URL never shares
+//!   the keychain account of a built-in provider, so a key saved for one address is never
+//!   sent to another.
 //! - **Redacted diagnostics**: Every struct's [`fmt::Debug`] implementation and
 //!   every returned [`ProviderError`] scrubs credentials.
 //! - **SSRF & scheme guards**: Remote HTTP/SSE MCP endpoints and imported
@@ -37,6 +40,7 @@ use url::Url;
 use crate::error::{ProviderError, REDACTED, redact};
 use crate::http::validate_base_url;
 use crate::presets::{find_provider_preset, find_provider_preset_by_url};
+use crate::updater::sha256_hex;
 
 /// Maximum input JSON/JSONC byte length accepted by any config importer (4 MiB).
 pub const MAX_CONFIG_IMPORT_BYTES: usize = 4 * 1024 * 1024;
@@ -227,7 +231,8 @@ pub struct ImportedProviderModel {
     pub base_url: Option<String>,
     /// Model identifier (e.g. `"llama-3.3-70b-versatile"`).
     pub model_id: String,
-    /// Recommended OS keychain account identifier for storing [`Self::api_key`].
+    /// OS keychain account for [`Self::api_key`]. It is the account of a built-in provider
+    /// only if the entry uses that provider's base URL, otherwise one of its own.
     pub keychain_account: String,
     /// Isolated API key wrapped in [`SecretKey`] (never serialized or logged).
     pub api_key: Option<SecretKey>,
@@ -491,28 +496,119 @@ fn quoted_list(names: &[&str]) -> String {
         .join(", ")
 }
 
+/// Prefix of keychain accounts that belong to one imported base URL.
+const ENDPOINT_ACCOUNT_PREFIX: &str = "endpoint:";
+
+/// Returns `true` if `account` belongs to a single imported base URL instead of a built-in
+/// provider. Such an entry must only use the key saved for it, never one from the
+/// environment, because `OPENAI_API_KEY` and similar variables belong to the provider's
+/// own address.
+#[must_use]
+pub fn is_endpoint_keychain_account(account: &str) -> bool {
+    account.starts_with(ENDPOINT_ACCOUNT_PREFIX)
+}
+
+/// Normalizes a base URL (host case, default port, trailing slashes) for comparison.
+fn endpoint_identity(base_url: &str) -> String {
+    match Url::parse(base_url.trim()) {
+        Ok(url) => format!(
+            "{}{}",
+            url.origin().ascii_serialization(),
+            url.path().trim_end_matches('/')
+        ),
+        Err(_) => base_url.trim().to_owned(),
+    }
+}
+
+/// Selects the keychain account for an imported provider entry.
+///
+/// A key belongs to one endpoint. `built_in` is the `(account, base URL)` of the matching
+/// built-in provider, and its account is used only when the entry has that same base URL.
+/// Any other URL gets an account derived from the URL itself, so that a stored key is never
+/// sent to a different address and an imported key never replaces a built-in one.
+fn keychain_account_for_endpoint(
+    kind: ProviderKind,
+    built_in: Option<(&str, &str)>,
+    base_url: &str,
+) -> String {
+    let endpoint = endpoint_identity(base_url);
+    if let Some((account, built_in_url)) = built_in {
+        // Ollama and LM Studio have two spellings: `127.0.0.1` in the preset and
+        // `localhost` in the provider default.
+        let default_url = if account == kind.default_keychain_account() {
+            kind.default_base_url()
+        } else {
+            ""
+        };
+        if [built_in_url, default_url]
+            .into_iter()
+            .any(|url| !url.is_empty() && endpoint_identity(url) == endpoint)
+        {
+            return account.to_owned();
+        }
+    }
+    let kind_slug = kind
+        .default_keychain_account()
+        .trim_start_matches("provider:");
+    format!(
+        "{ENDPOINT_ACCOUNT_PREFIX}{kind_slug}:{}",
+        sha256_hex(endpoint.as_bytes())
+    )
+}
+
+/// Validates an imported provider base URL. Like an MCP `url`, it cannot be used while it
+/// still contains a placeholder.
+fn validate_imported_base_url(kind: ProviderKind, raw: &str) -> Result<String, ProviderError> {
+    if contains_placeholder(raw) {
+        return Err(ProviderError::InvalidConfig(
+            "the base URL contains an unresolved placeholder; add this provider in Shale settings with its real URL"
+                .to_owned(),
+        ));
+    }
+    Ok(validate_base_url(kind, raw, false)?.url)
+}
+
 /// Reads an API key from the first of `fields` that is present. An unresolved placeholder
 /// is not a key: it is dropped with a warning, because saving it would replace a working
-/// key in the keychain.
+/// key in the keychain. `account` and `base_url` are those the entry will be saved with.
 fn import_api_key(
     obj: &Map<String, Value>,
     fields: [&str; 2],
+    account: &str,
+    base_url: &str,
     warnings: &mut Vec<String>,
 ) -> Option<SecretKey> {
-    let (field, value) = fields
+    const OWN_KEY_HINT: &str = "it has its own base URL, so Shale does not send it a key saved for another address; if it needs a key and none is stored for it yet, enter one in Shale settings";
+
+    let has_own_account = is_endpoint_keychain_account(account);
+    let source = fields
         .into_iter()
-        .find_map(|field| obj.get(field).map(|value| (field, value)))?;
-    let key = value.as_str()?.trim();
-    if key.is_empty() {
-        return None;
+        .find_map(|field| obj.get(field).map(|value| (field, value)))
+        .and_then(|(field, value)| Some((field, value.as_str()?.trim())))
+        .filter(|(_, key)| !key.is_empty());
+    match source {
+        Some((field, key)) if contains_placeholder(key) => {
+            warnings.push(if has_own_account {
+                format!(
+                    "`{field}` is an unresolved placeholder and was not saved; {OWN_KEY_HINT}"
+                )
+            } else {
+                format!(
+                    "`{field}` is an unresolved placeholder and was not saved; if no key is stored yet, enter it in Shale settings"
+                )
+            });
+            None
+        }
+        Some((_, key)) => Some(SecretKey::new(key)),
+        None => {
+            // Servers on this computer usually need no key.
+            let is_local = Url::parse(base_url).is_ok_and(|url| is_loopback_url(&url));
+            if has_own_account && !is_local {
+                warnings.push(format!("imported without an API key; {OWN_KEY_HINT}"));
+            }
+            None
+        }
     }
-    if contains_placeholder(key) {
-        warnings.push(format!(
-            "`{field}` is an unresolved placeholder and was not saved; if no key is stored yet, enter it in Shale settings"
-        ));
-        return None;
-    }
-    Some(SecretKey::new(key))
 }
 
 fn slugify(raw: &str) -> String {
@@ -995,14 +1091,30 @@ fn remote_transport_is_supported(transport_type: Option<&str>, warnings: &mut Ve
     false
 }
 
-/// Returns `false`, with a warning, when `command` or `args` contain an unresolved
-/// placeholder. Unlike an env var these cannot be left unset, and launching with the
+/// Names a reference for a warning. Only the leading variable name is shown, because the
+/// rest of a shell form such as `${TOKEN:-default}` can be a secret.
+fn reference_label(reference: &str) -> String {
+    let name: String = reference
+        .trim_start()
+        .chars()
+        .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+        .collect();
+    if name.len() == reference.len() {
+        format!("${{{name}}}")
+    } else {
+        format!("${{{name}\u{2026}}}")
+    }
+}
+
+/// Returns `false`, with a warning, when `command` or `args` contain a reference that Shale
+/// does not expand. Unlike an env var these cannot be left unset, and launching with the
 /// literal text would run the server against the wrong path or argument.
 ///
-/// `${NAME}` is not a placeholder when the entry's own `env` defines `NAME`: the server or
+/// In `args`, `${NAME}` is accepted when the entry's own `env` defines `NAME`: the server or
 /// its shell expands it from the environment (`mcp-remote` documents this for headers), and
 /// that keeps the secret out of `args`. This also holds when the variable was left unset
-/// during import, because it works again once its value is set in Shale.
+/// during import, because it works again once its value is set in Shale. Nothing expands
+/// `command`, so any reference there is unresolved.
 fn launch_command_is_resolved(
     command: &str,
     args: &[String],
@@ -1011,17 +1123,42 @@ fn launch_command_is_resolved(
 ) -> bool {
     let env = env.and_then(Value::as_object);
     let is_defined = |name: &str| env.is_some_and(|env| env.keys().any(|key| key.trim() == name));
-    let is_unresolved = |value: &str| {
-        is_env_reference(value) || braced_references(value).any(|name| !is_defined(name))
+
+    let mut unresolved: Vec<String> = Vec::new();
+    let mut note = |label: String| {
+        if !unresolved.contains(&label) {
+            unresolved.push(label);
+        }
     };
-    if !is_unresolved(command) && !args.iter().any(|arg| is_unresolved(arg)) {
+    let command_is_resolved = !contains_placeholder(command);
+    braced_references(command).for_each(|name| note(reference_label(name)));
+    for arg in args {
+        braced_references(arg)
+            .filter(|name| !is_defined(name))
+            .for_each(|name| note(reference_label(name)));
+    }
+    if std::iter::once(command)
+        .chain(args.iter().map(String::as_str))
+        .any(is_env_reference)
+    {
+        note("$env:\u{2026}".to_owned());
+    }
+    if unresolved.is_empty() {
         return true;
     }
+
+    let labels: Vec<&str> = unresolved.iter().map(String::as_str).collect();
+    // A shell can only expand `args`; `command` is the program that Shale starts itself.
+    let shell_hint = if command_is_resolved {
+        " If a shell in this command expands it, you can enable the server as it is."
+    } else {
+        ""
+    };
     // `args` are stored in plain text, so this must not suggest typing a secret there.
-    warnings.push(
-        "`command` or `args` contain an unresolved IDE placeholder such as `${workspaceFolder}`; imported disabled. Correct paths before enabling it, and put secrets only in env vars, never in `args`"
-            .to_owned(),
-    );
+    warnings.push(format!(
+        "`command` or `args` contain {}, which Shale does not expand; imported disabled.{shell_hint} Otherwise correct paths before enabling it, and put secrets only in env vars, never in `args`",
+        quoted_list(&labels)
+    ));
     false
 }
 
@@ -1529,59 +1666,62 @@ fn extract_zed_provider_models(
         .unwrap_or(fallback_kind);
 
     let validated_url = if let Some(raw_url) = raw_api_url {
-        let checked = validate_base_url(provider_kind, raw_url, false)?;
-        Some(checked.url)
+        validate_imported_base_url(provider_kind, raw_url)?
     } else if let Some(preset) = &matched_preset {
-        Some(preset.base_url.clone())
+        preset.base_url.clone()
     } else {
         let def = provider_kind.default_base_url();
         if def.is_empty() {
-            None
-        } else {
-            Some(def.to_owned())
+            return Err(ProviderError::InvalidConfig(
+                "requires a non-empty `api_url`".to_owned(),
+            ));
         }
+        def.to_owned()
     };
 
+    let built_in = match &matched_preset {
+        Some(preset) => (preset.keychain_account.as_str(), preset.base_url.as_str()),
+        None => (
+            provider_kind.default_keychain_account(),
+            provider_kind.default_base_url(),
+        ),
+    };
+    let keychain_account =
+        keychain_account_for_endpoint(provider_kind, Some(built_in), &validated_url);
+
     let mut key_warnings = Vec::new();
-    let api_key = import_api_key(cfg_obj, ["api_key", "apiKey"], &mut key_warnings);
+    let api_key = import_api_key(
+        cfg_obj,
+        ["api_key", "apiKey"],
+        &keychain_account,
+        &validated_url,
+        &mut key_warnings,
+    );
     top_warnings.extend(
         key_warnings
             .into_iter()
             .map(|warning| format!("Zed language model provider `{provider_label}`: {warning}")),
     );
 
-    let keychain_account = matched_preset
-        .as_ref()
-        .map(|p| p.keychain_account.clone())
-        .unwrap_or_else(|| {
-            if provider_kind == ProviderKind::OpenAiCompatible {
-                format!("provider:{}", slugify(provider_label))
-            } else {
-                provider_kind.default_keychain_account().to_owned()
-            }
-        });
-
     let preset_id = matched_preset.as_ref().map(|p| p.id.clone());
 
     let Some(models_val) = cfg_obj.get("available_models") else {
-        // Provider configured without explicit model list — emit one placeholder entry if URL exists.
-        if validated_url.is_some() {
-            let default_model = matched_preset
-                .as_ref()
-                .and_then(|p| p.default_models.first().map(|m| m.id.clone()))
-                .unwrap_or_default();
-            out.push(ImportedProviderModel {
-                title: provider_label.to_owned(),
-                source: ExternalAppKind::Zed,
-                preset_id,
-                provider_kind,
-                base_url: validated_url,
-                model_id: default_model,
-                keychain_account,
-                api_key,
-                warnings: Vec::new(),
-            });
-        }
+        // Provider configured without explicit model list: emit one placeholder entry.
+        let default_model = matched_preset
+            .as_ref()
+            .and_then(|p| p.default_models.first().map(|m| m.id.clone()))
+            .unwrap_or_default();
+        out.push(ImportedProviderModel {
+            title: provider_label.to_owned(),
+            source: ExternalAppKind::Zed,
+            preset_id,
+            provider_kind,
+            base_url: Some(validated_url),
+            model_id: default_model,
+            keychain_account,
+            api_key,
+            warnings: Vec::new(),
+        });
         return Ok(out);
     };
 
@@ -1628,7 +1768,7 @@ fn extract_zed_provider_models(
             source: ExternalAppKind::Zed,
             preset_id: preset_id.clone(),
             provider_kind,
-            base_url: validated_url.clone(),
+            base_url: Some(validated_url.clone()),
             model_id: model_id.to_owned(),
             keychain_account: keychain_account.clone(),
             api_key: api_key.clone(),
@@ -1648,12 +1788,22 @@ fn extract_zed_provider_models(
 /// presets and isolating every `apiKey` inside a [`SecretKey`]. An `apiKey` that is an
 /// unresolved placeholder is left out, with a warning on the model.
 ///
+/// Models that cannot be imported are skipped. Use [`detect_and_import_external_config`]
+/// to also receive one warning per skipped model.
+///
 /// # Errors
 /// Returns [`ProviderError::InvalidConfig`] on malformed JSON, missing `models`
-/// array, or invalid model/URL entries.
+/// array, or if no model could be imported.
 pub fn import_continue_config_json(
     json_str: &str,
 ) -> Result<Vec<ImportedProviderModel>, ProviderError> {
+    parse_continue_config_json(json_str).map(|(models, _)| models)
+}
+
+/// Parses every model independently and returns one warning per skipped model.
+fn parse_continue_config_json(
+    json_str: &str,
+) -> Result<(Vec<ImportedProviderModel>, Vec<String>), ProviderError> {
     let root = parse_config_root("Continue config", json_str, true)?;
     let Some(models_val) = root.get("models") else {
         return Err(ProviderError::InvalidConfig(
@@ -1666,80 +1816,99 @@ pub fn import_continue_config_json(
         ));
     };
 
-    let mut out = Vec::with_capacity(models_arr.len());
+    let mut models = Vec::with_capacity(models_arr.len());
+    let mut skipped = Vec::new();
     for (idx, item) in models_arr.iter().enumerate() {
-        let Some(obj) = item.as_object() else {
-            return Err(ProviderError::InvalidConfig(format!(
-                "Continue config: `models[{idx}]` must be a JSON object"
-            )));
-        };
-        let Some(provider_raw) = obj
-            .get("provider")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return Err(ProviderError::InvalidConfig(format!(
-                "Continue config: `models[{idx}]` requires a non-empty `provider` string"
-            )));
-        };
-        let Some(model_id) = obj
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return Err(ProviderError::InvalidConfig(format!(
-                "Continue config: `models[{idx}]` requires a non-empty `model` string"
-            )));
-        };
-        let title = obj
-            .get("title")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map_or_else(|| format!("{provider_raw} / {model_id}"), ToOwned::to_owned);
-
-        let api_base_raw = obj
-            .get("apiBase")
-            .or_else(|| obj.get("api_base"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-
-        let mut warnings = Vec::new();
-        let api_key = import_api_key(obj, ["apiKey", "api_key"], &mut warnings);
-        let (provider_kind, preset_id, default_base, keychain_account) =
-            resolve_continue_provider(provider_raw, api_base_raw, &mut warnings);
-
-        let base_url = if let Some(custom_url) = api_base_raw {
-            let validated = validate_base_url(provider_kind, custom_url, api_key.is_some())?;
-            Some(validated.url)
-        } else {
-            default_base
-        };
-
-        out.push(ImportedProviderModel {
-            title,
-            source: ExternalAppKind::Continue,
-            preset_id,
-            provider_kind,
-            base_url,
-            model_id: model_id.to_owned(),
-            keychain_account,
-            api_key,
-            warnings,
-        });
+        match parse_continue_model(item) {
+            Ok(model) => models.push(model),
+            Err(err) => skipped.push(format!(
+                "Skipped Continue model `models[{idx}]`: {}",
+                entry_error_message(err)
+            )),
+        }
     }
-
-    Ok(out)
+    if models.is_empty() && !skipped.is_empty() {
+        return Err(nothing_importable_error("Continue config", &skipped));
+    }
+    Ok((models, skipped))
 }
 
+fn parse_continue_model(item: &Value) -> Result<ImportedProviderModel, ProviderError> {
+    let Some(obj) = item.as_object() else {
+        return Err(ProviderError::InvalidConfig(
+            "must be a JSON object".to_owned(),
+        ));
+    };
+    let non_empty_string = |field: &str| {
+        obj.get(field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let required_string = |field: &str| {
+        non_empty_string(field).ok_or_else(|| {
+            ProviderError::InvalidConfig(format!("requires a non-empty `{field}` string"))
+        })
+    };
+    let provider_raw = required_string("provider")?;
+    let model_id = required_string("model")?;
+    let title = non_empty_string("title")
+        .map_or_else(|| format!("{provider_raw} / {model_id}"), ToOwned::to_owned);
+    let api_base_raw = obj
+        .get("apiBase")
+        .or_else(|| obj.get("api_base"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut warnings = Vec::new();
+    let (provider_kind, preset_id, built_in) =
+        resolve_continue_provider(provider_raw, api_base_raw, &mut warnings);
+
+    let base_url = match (api_base_raw, &built_in) {
+        (Some(custom_url), _) => validate_imported_base_url(provider_kind, custom_url)?,
+        (None, Some((_, default_url))) => default_url.clone(),
+        (None, None) => {
+            return Err(ProviderError::InvalidConfig(format!(
+                "unrecognized provider `{provider_raw}` has no `apiBase`; add this provider in Shale settings with its URL"
+            )));
+        }
+    };
+    let keychain_account = keychain_account_for_endpoint(
+        provider_kind,
+        built_in
+            .as_ref()
+            .map(|(account, url)| (account.as_str(), url.as_str())),
+        &base_url,
+    );
+    let api_key = import_api_key(
+        obj,
+        ["apiKey", "api_key"],
+        &keychain_account,
+        &base_url,
+        &mut warnings,
+    );
+
+    Ok(ImportedProviderModel {
+        title,
+        source: ExternalAppKind::Continue,
+        preset_id,
+        provider_kind,
+        base_url: Some(base_url),
+        model_id: model_id.to_owned(),
+        keychain_account,
+        api_key,
+        warnings,
+    })
+}
+
+/// Maps a Continue provider name to a kind, a preset ID, and the keychain account and base
+/// URL of the matching built-in provider (`None` for an unrecognized provider).
 fn resolve_continue_provider(
     provider_raw: &str,
     api_base: Option<&str>,
     warnings: &mut Vec<String>,
-) -> (ProviderKind, Option<String>, Option<String>, String) {
+) -> (ProviderKind, Option<String>, Option<(String, String)>) {
     let norm = provider_raw.trim().to_ascii_lowercase();
 
     // If a custom `apiBase` matches a curated preset (e.g. provider="openai" + apiBase="https://api.deepseek.com/v1"),
@@ -1748,50 +1917,24 @@ fn resolve_continue_provider(
         return (
             preset.kind,
             Some(preset.id),
-            Some(preset.base_url),
-            preset.keychain_account,
+            Some((preset.keychain_account, preset.base_url)),
         );
     }
 
     // Native Shale providers first.
-    match norm.as_str() {
-        "openai" => {
-            return (
-                ProviderKind::OpenAi,
-                None,
-                Some(ProviderKind::OpenAi.default_base_url().to_owned()),
-                ProviderKind::OpenAi.default_keychain_account().to_owned(),
-            );
-        }
-        "anthropic" => {
-            return (
-                ProviderKind::Anthropic,
-                None,
-                Some(ProviderKind::Anthropic.default_base_url().to_owned()),
-                ProviderKind::Anthropic
-                    .default_keychain_account()
-                    .to_owned(),
-            );
-        }
-        "gemini" | "google" | "google-studio" => {
-            return (
-                ProviderKind::Google,
-                None,
-                Some(ProviderKind::Google.default_base_url().to_owned()),
-                ProviderKind::Google.default_keychain_account().to_owned(),
-            );
-        }
-        "openrouter" | "open-router" => {
-            return (
-                ProviderKind::OpenRouter,
-                None,
-                Some(ProviderKind::OpenRouter.default_base_url().to_owned()),
-                ProviderKind::OpenRouter
-                    .default_keychain_account()
-                    .to_owned(),
-            );
-        }
-        _ => {}
+    let native_kind = match norm.as_str() {
+        "openai" => Some(ProviderKind::OpenAi),
+        "anthropic" => Some(ProviderKind::Anthropic),
+        "gemini" | "google" | "google-studio" => Some(ProviderKind::Google),
+        "openrouter" | "open-router" => Some(ProviderKind::OpenRouter),
+        _ => None,
+    };
+    if let Some(kind) = native_kind {
+        let built_in = (
+            kind.default_keychain_account().to_owned(),
+            kind.default_base_url().to_owned(),
+        );
+        return (kind, None, Some(built_in));
     }
 
     // Check Shale's expanded preset registry (Groq, DeepSeek, Ollama, LM Studio, vLLM, Azure, etc.).
@@ -1799,8 +1942,7 @@ fn resolve_continue_provider(
         return (
             preset.kind,
             Some(preset.id),
-            Some(preset.base_url),
-            preset.keychain_account,
+            Some((preset.keychain_account, preset.base_url)),
         );
     }
 
@@ -1816,20 +1958,14 @@ fn resolve_continue_provider(
         return (
             preset.kind,
             Some(preset.id),
-            Some(preset.base_url),
-            preset.keychain_account,
+            Some((preset.keychain_account, preset.base_url)),
         );
     }
 
     warnings.push(format!(
         "unrecognized Continue provider `{provider_raw}`; imported as OpenAI-compatible"
     ));
-    (
-        ProviderKind::OpenAiCompatible,
-        None,
-        None,
-        format!("provider:{}", slugify(provider_raw)),
-    )
+    (ProviderKind::OpenAiCompatible, None, None)
 }
 
 // ---------------------------------------------------------------------------
@@ -1905,9 +2041,12 @@ fn collect_import_warnings(
     config_warnings
 }
 
-/// Lists model warnings once per distinct text with every model it applies to, because
-/// models of one provider usually share the same problem.
-fn collect_model_warnings(models: &[ImportedProviderModel]) -> Vec<String> {
+/// Appends model warnings to `config_warnings`, once per distinct text with every model it
+/// applies to, because models of one provider usually share the same problem.
+fn collect_model_warnings(
+    mut config_warnings: Vec<String>,
+    models: &[ImportedProviderModel],
+) -> Vec<String> {
     let mut titles_by_warning: Vec<(&str, Vec<&str>)> = Vec::new();
     for model in models {
         for warning in &model.warnings {
@@ -1920,10 +2059,12 @@ fn collect_model_warnings(models: &[ImportedProviderModel]) -> Vec<String> {
             }
         }
     }
-    titles_by_warning
-        .into_iter()
-        .map(|(warning, titles)| format!("Model {}: {warning}", quoted_list(&titles)))
-        .collect()
+    config_warnings.extend(
+        titles_by_warning
+            .into_iter()
+            .map(|(warning, titles)| format!("Model {}: {warning}", quoted_list(&titles))),
+    );
+    config_warnings
 }
 
 /// Unified external config dispatcher that detects the source format from an
@@ -1935,8 +2076,7 @@ fn collect_model_warnings(models: &[ImportedProviderModel]) -> Vec<String> {
 /// # Errors
 /// Returns [`ProviderError::InvalidConfig`] if the JSON is malformed, exceeds
 /// [`MAX_CONFIG_IMPORT_BYTES`], cannot be recognized as a supported format, or
-/// has entries none of which can be imported. A Continue config is still rejected
-/// if any one of its models is invalid.
+/// has entries none of which can be imported.
 pub fn detect_and_import_external_config(
     path_hint: Option<&str>,
     json_str: &str,
@@ -1993,11 +2133,11 @@ pub fn detect_and_import_external_config(
             })
         }
         ExternalAppKind::Continue => {
-            let provider_models = import_continue_config_json(json_str)?;
+            let (provider_models, skipped) = parse_continue_config_json(json_str)?;
             Ok(ExternalConfigImport {
                 source,
                 mcp_servers: Vec::new(),
-                warnings: collect_model_warnings(&provider_models),
+                warnings: collect_model_warnings(skipped, &provider_models),
                 provider_models,
             })
         }

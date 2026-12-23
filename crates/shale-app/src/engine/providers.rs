@@ -6,7 +6,7 @@ use shale_core::{
 };
 use shale_providers::{
     build_provider_with_pool, find_provider_preset, find_provider_preset_by_url,
-    read_api_key_from_env, sha256,
+    is_endpoint_keychain_account, read_api_key_with, sha256,
 };
 use shale_store::Store;
 use tokio::sync::watch;
@@ -119,17 +119,25 @@ pub(super) fn resolve_preset_for_config(
 }
 
 pub(super) fn resolve_env_api_key(cfg: &ProviderConfig) -> Option<SecretKey> {
+    resolve_env_api_key_with(cfg, |name| std::env::var(name).ok())
+}
+
+/// Variant of [`resolve_env_api_key`] with a caller-supplied lookup, so that tests do not
+/// change the process environment.
+pub(super) fn resolve_env_api_key_with(
+    cfg: &ProviderConfig,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Option<SecretKey> {
+    // An imported entry with its own base URL is not the provider the variable is meant for.
+    if is_endpoint_keychain_account(&cfg.keychain_account) {
+        return None;
+    }
     if let Some(env_var) = cfg.kind.env_var_name()
-        && let Some(key) = read_api_key_from_env(env_var)
+        && let Some(key) = read_api_key_with(env_var, &lookup)
     {
         return Some(key);
     }
-    if let Some(preset) = resolve_preset_for_config(cfg)
-        && let Some(key) = preset.read_env_api_key()
-    {
-        return Some(key);
-    }
-    None
+    resolve_preset_for_config(cfg)?.read_env_api_key_with(&lookup)
 }
 
 pub(super) async fn handle_save_provider_config(

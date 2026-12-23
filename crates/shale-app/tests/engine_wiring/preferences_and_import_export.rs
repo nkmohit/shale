@@ -578,6 +578,258 @@ async fn external_config_import_keeps_a_working_provider_key_over_a_placeholder(
     handle.shutdown();
 }
 
+/// Sends one import and returns the level and message of its final notification.
+async fn import_external_config(
+    handle: &shale_app::EngineHandle,
+    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    path: &std::path::Path,
+    json: &str,
+) -> (NotificationLevel, String) {
+    std::fs::write(path, json).unwrap();
+    handle
+        .send(AppCommand::ImportExternalConfig {
+            source_path: path.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    recv_until(rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::Notification {
+            level,
+            title,
+            message,
+        } if title.contains("Config") => Some((level, message)),
+        _ => None,
+    })
+    .await
+}
+
+#[tokio::test]
+async fn external_config_import_never_sends_the_stored_openai_key_to_another_address() {
+    const STORED_KEY: &str = "stored-openai-key";
+    let (base_url, captured, mock) = spawn_capturing_openai_mock("m", "hi").await;
+    let dir = tempdir().unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets.clone(),
+        base_test_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    let openai_account = ProviderKind::OpenAi.default_keychain_account();
+    secrets
+        .set(openai_account, &SecretKey::new(STORED_KEY))
+        .unwrap();
+    let configs_before = store.list_provider_configs().unwrap();
+
+    // Claude Desktop, Cursor and VS Code files hold MCP servers only.
+    let server = r#"{ "tool": { "command": "shale-test-no-such-command", "disabled": true,
+        "env": { "OPENAI_API_KEY": "${OPENAI_API_KEY}", "OPENAI_BASE_URL": "https://llm.example.com/v1" } } }"#;
+    for (file_name, root) in [
+        ("claude_desktop_config.json", "mcpServers"),
+        ("cursor.json", "mcpServers"),
+        ("vscode.json", "servers"),
+    ] {
+        let json = format!(r#"{{ "{root}": {server} }}"#);
+        import_external_config(&handle, &mut rx, &dir.path().join(file_name), &json).await;
+        assert_eq!(store.list_provider_configs().unwrap(), configs_before);
+        let imported = serde_json::to_string(&store.list_mcp_servers().unwrap()).unwrap();
+        assert!(!imported.contains(STORED_KEY), "{file_name}: {imported}");
+    }
+
+    // Each case uses its own path below the mock address, so each is a different endpoint.
+    let url = |case: usize| format!("{base_url}/case-{case}");
+    let continue_config = |case: usize, key: &str| {
+        let url = url(case);
+        format!(
+            r#"{{ "models": [{{ "provider": "openai", "model": "m", "apiBase": "{url}"{key} }}] }}"#
+        )
+    };
+    let zed_config = |case: usize, key: &str| {
+        let url = url(case);
+        format!(
+            r#"{{ "language_models": {{ "openai": {{ "api_url": "{url}", "available_models": [{{ "name": "m" }}]{key} }} }} }}"#
+        )
+    };
+    let zed_named_like_openai = format!(
+        r#"{{ "language_models": {{ "openai_compatible": {{ "OpenAI": {{
+            "api_url": "{}", "api_key": "${{GATEWAY_KEY}}", "available_models": [{{ "name": "m" }}]
+        }} }} }} }}"#,
+        url(6)
+    );
+    let cases = [
+        (continue_config(0, r#", "apiKey": "${GATEWAY_KEY}""#), None),
+        (continue_config(1, ""), None),
+        (
+            continue_config(2, r#", "apiKey": "gateway-key""#),
+            Some("Bearer gateway-key"),
+        ),
+        (zed_config(3, r#", "api_key": "${GATEWAY_KEY}""#), None),
+        (zed_config(4, ""), None),
+        (
+            zed_config(5, r#", "api_key": "gateway-key""#),
+            Some("Bearer gateway-key"),
+        ),
+        (zed_named_like_openai, None),
+    ];
+    for (case, (json, expected_auth)) in cases.into_iter().enumerate() {
+        let path = dir.path().join("providers.json");
+        let (_, message) = import_external_config(&handle, &mut rx, &path, &json).await;
+        assert!(message.contains("1 provider"), "case {case}: {message}");
+        assert_eq!(
+            message.contains("enter one in Shale settings"),
+            json.contains("${"),
+            "case {case}: {message}"
+        );
+
+        let config = store
+            .list_provider_configs()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.base_url == url(case))
+            .expect("imported provider");
+        captured.lock().unwrap().clear();
+        handle
+            .send(AppCommand::RefreshModels {
+                provider_id: Some(config.id),
+                provider: config.kind,
+            })
+            .unwrap();
+        recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::ModelsUpdated { provider_id, .. } if provider_id == Some(config.id) => {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+        let requests = captured.lock().unwrap();
+        assert!(!requests.is_empty(), "case {case}");
+        for request in requests.iter() {
+            assert_eq!(request.auth_header.as_deref(), expected_auth, "case {case}");
+        }
+        drop(requests);
+
+        // The built-in provider keeps its address and its key.
+        assert_eq!(
+            secrets.get(openai_account).unwrap().unwrap().expose(),
+            STORED_KEY,
+            "case {case}"
+        );
+    }
+    let configs_after = store.list_provider_configs().unwrap();
+    for config in &configs_before {
+        assert!(configs_after.contains(config), "{}", config.display_name);
+    }
+
+    // A key entered for the imported address is used there and survives another import.
+    let entered = configs_after
+        .iter()
+        .find(|c| c.base_url == url(0))
+        .expect("imported provider");
+    secrets
+        .set(&entered.keychain_account, &SecretKey::new("entered-key"))
+        .unwrap();
+    let json = continue_config(0, r#", "apiKey": "${GATEWAY_KEY}""#);
+    import_external_config(&handle, &mut rx, &dir.path().join("providers.json"), &json).await;
+    assert_eq!(
+        store.list_provider_configs().unwrap().len(),
+        configs_after.len()
+    );
+    assert_eq!(
+        secrets
+            .get(&entered.keychain_account)
+            .unwrap()
+            .unwrap()
+            .expose(),
+        "entered-key"
+    );
+
+    handle.shutdown();
+    mock.abort();
+}
+
+/// Refuses values longer than `MAX_LEN`, like the Windows credential store.
+struct SizeLimitedSecretStore(MemorySecretStore);
+
+impl SizeLimitedSecretStore {
+    const MAX_LEN: usize = 64;
+}
+
+impl SecretStore for SizeLimitedSecretStore {
+    fn get(&self, account: &str) -> shale_core::CoreResult<Option<SecretKey>> {
+        self.0.get(account)
+    }
+
+    fn set(&self, account: &str, secret: &SecretKey) -> shale_core::CoreResult<()> {
+        if secret.expose().len() > Self::MAX_LEN {
+            return Err(shale_core::CoreError::SecretStoreUnavailable(
+                "value is too long".into(),
+            ));
+        }
+        self.0.set(account, secret)
+    }
+
+    fn delete(&self, account: &str) -> shale_core::CoreResult<()> {
+        self.0.delete(account)
+    }
+}
+
+#[tokio::test]
+async fn external_config_import_continues_after_a_refused_keychain_write() {
+    let dir = tempdir().unwrap();
+    let secrets = Arc::new(SizeLimitedSecretStore(MemorySecretStore::new()));
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets.clone(),
+        base_test_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    let long_value = "x".repeat(SizeLimitedSecretStore::MAX_LEN + 1);
+    let json = serde_json::json!({
+        "context_servers": {
+            "a-refused": { "command": "no-such-command", "enabled": false, "env": { "TOKEN": &long_value } },
+            "b-good": { "command": "no-such-command", "enabled": false, "env": { "TOKEN": "short" } }
+        },
+        "language_models": {
+            "openai": {
+                "api_key": &long_value,
+                "available_models": [{ "name": "gpt-4o" }, { "name": "gpt-4o-mini" }]
+            },
+            "anthropic": { "api_key": "short", "available_models": [{ "name": "claude" }] }
+        }
+    })
+    .to_string();
+    let (level, message) =
+        import_external_config(&handle, &mut rx, &dir.path().join("zed.json"), &json).await;
+
+    assert_eq!(level, NotificationLevel::Warning);
+    assert!(
+        message.starts_with("Imported 1 MCP server and 3 providers"),
+        "{message}"
+    );
+    // One line for the server, and one for the key that both OpenAI models share.
+    assert_eq!(message.lines().count(), 3, "{message}");
+    assert!(
+        message.contains("`a-refused` was not imported"),
+        "{message}"
+    );
+    assert!(message.contains("API key could not be saved"), "{message}");
+    assert!(!message.contains(&long_value), "{message}");
+
+    let servers = store.list_mcp_servers().unwrap();
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0].id, "b-good");
+    let anthropic = secrets
+        .get(ProviderKind::Anthropic.default_keychain_account())
+        .unwrap();
+    assert_eq!(anthropic.unwrap().expose(), "short");
+
+    handle.shutdown();
+}
+
 #[tokio::test]
 async fn safe_atomic_private_export_resolves_relative_paths_and_rejects_symlinks() {
     let export_dir = tempdir().unwrap();
