@@ -1,17 +1,16 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::StreamExt as _;
 use shale_core::{
     AutoTitleMode, ConversationId, CoreEvent, FALLBACK_CONVERSATION_TITLE, Message, ModelParams,
     NotificationLevel, ProviderId, ProviderKind, ReasoningEffort, Role, TokenUsage, UsageRecord,
     UsageSource, truncate_conversation_title,
 };
-use shale_providers::{ChatRequest, PromptReuse};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use super::scheduler::BackgroundTaskKey;
+use super::utility_completion::{UtilityCompletion, run_utility_completion};
 use super::*;
 
 /// Longest time the provider gets to answer before the heuristic title is used.
@@ -104,23 +103,26 @@ pub(super) struct CompletionRequest {
     pub(super) model_id: String,
     pub(super) prompt: String,
     pub(super) params: ModelParams,
-    /// Limit for the whole request, including the provider lookup, which may wait for the
-    /// OS keychain.
+    /// Limit for the request, and separately for the provider lookup before it, which may wait
+    /// for the OS keychain.
     pub(super) timeout: Duration,
 }
 
 /// Outcome of [`collect_provider_completion`].
 pub(super) struct ProviderCompletion {
-    /// Collected text, or `None` when the request failed, was cancelled, or
-    /// timed out.
-    pub(super) text: Option<String>,
-    /// Usage to record. Present even without text if the provider reported it.
-    pub(super) usage: Option<UsageRecord>,
+    /// Collected text, or a user-facing reason why the model produced no usable text.
+    pub(super) text: Result<String, String>,
+    /// Usage to record, one entry per billed request. Present even without text if the
+    /// provider reported it.
+    pub(super) usage: Vec<UsageRecord>,
 }
 
 /// Runs a lightweight non-streaming text collection against a resolved provider client
 /// (used for background auto-titling and branch compaction). Callers must pass
 /// the returned usage to [`EngineState::record_ledger_usage`].
+///
+/// A model that is known to reason gets twice `timeout`, because it may think even when asked
+/// not to.
 ///
 /// Returns no text as soon as `cancel` fires, on timeout, and if the provider is unavailable.
 pub(super) async fn collect_provider_completion(
@@ -140,45 +142,60 @@ pub(super) async fn collect_provider_completion(
 
     // Both live outside the future so a timeout or a stop does not lose usage already reported.
     let mut resolved_provider_id: Option<ProviderId> = None;
-    let mut reported: Option<TokenUsage> = None;
+    let mut reported: Vec<TokenUsage> = Vec::new();
     let fut = async {
-        let (cfg, client) = state
-            .resolve_provider_client(provider_id, provider)
-            .await
-            .ok()?;
+        let (cfg, client) = tokio::time::timeout(
+            timeout,
+            state.resolve_provider_client(provider_id, provider),
+        )
+        .await
+        .map_err(|_| "the API key could not be read in time".to_owned())??;
         resolved_provider_id = Some(cfg.id);
-        let synthetic_conv = ConversationId::new();
-        let user_msg = Message::user(synthetic_conv, None, prompt);
-        let chat_req = ChatRequest::new(model_id.clone(), vec![user_msg], params)
-            .with_prompt_reuse(PromptReuse::OneOff);
-        let mut part_stream = client.stream_chat(chat_req, cancel.clone()).await.ok()?;
-        let mut collected = String::new();
-        while let Some(item) = part_stream.next().await {
-            match item {
-                Ok(shale_providers::StreamPart::Text(delta)) => collected.push_str(&delta),
-                // Usage parts are cumulative, so the last one wins.
-                Ok(shale_providers::StreamPart::Usage(usage)) => reported = Some(usage),
-                _ => {}
-            }
-        }
-        Some(collected)
+        let is_reasoning_model = state
+            .cached_model_info(cfg.id, provider, &model_id)
+            .is_some_and(|model| model.supports_reasoning);
+        let timeout = if is_reasoning_model {
+            timeout * 2
+        } else {
+            timeout
+        };
+        let request = UtilityCompletion {
+            model_id: model_id.clone(),
+            prompt,
+            params,
+            is_reasoning_model,
+        };
+        tokio::time::timeout(
+            timeout,
+            run_utility_completion(client.as_ref(), request, cancel, &mut reported),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(format!(
+                "the model did not answer within {} seconds",
+                timeout.as_secs()
+            ))
+        })
     };
 
     let text = tokio::select! {
         biased;
-        _ = cancel.cancelled() => None,
-        result = tokio::time::timeout(timeout, fut) => result.ok().flatten(),
+        _ = cancel.cancelled() => Err("the request was cancelled".to_owned()),
+        result = fut => result,
     };
-    let usage = reported
-        .zip(resolved_provider_id)
-        .map(|(usage, provider_id)| UsageRecord {
-            source,
-            provider_kind: provider,
-            occurred_at: chrono::Utc::now(),
-            usage,
-            cost_usd: state.discovered_cost(provider_id, provider, &model_id, &usage),
-            model_id,
-        });
+    let usage = resolved_provider_id.map_or_else(Vec::new, |provider_id| {
+        reported
+            .into_iter()
+            .map(|usage| UsageRecord {
+                source,
+                provider_kind: provider,
+                occurred_at: chrono::Utc::now(),
+                usage,
+                cost_usd: state.discovered_cost(provider_id, provider, &model_id, &usage),
+                model_id: model_id.clone(),
+            })
+            .collect()
+    });
     ProviderCompletion { text, usage }
 }
 
@@ -281,10 +298,13 @@ pub(super) fn maybe_spawn_background_auto_title(
             &state.shutdown,
         )
         .await;
-        if let Some(usage) = completion.usage {
+        for usage in completion.usage {
             state.record_ledger_usage(usage).await;
         }
-        let Some(raw) = completion.text else {
+        let Ok(raw) = completion
+            .text
+            .inspect_err(|reason| tracing::debug!(%reason, "background auto-title skipped"))
+        else {
             return;
         };
 
@@ -485,7 +505,7 @@ async fn run_title_regeneration(
         &cancel,
     )
     .await;
-    if let Some(usage) = completion.usage {
+    for usage in completion.usage {
         state.record_ledger_usage(usage).await;
     }
     if cancel.is_cancelled() {
@@ -493,6 +513,7 @@ async fn run_title_regeneration(
     }
     let new_title = completion
         .text
+        .ok()
         .and_then(|raw| sanitize_llm_title(&raw))
         .or_else(|| derive_conversation_title(&source.first_user))
         .unwrap_or_else(|| FALLBACK_CONVERSATION_TITLE.to_owned());

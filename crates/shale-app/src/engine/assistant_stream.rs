@@ -5,9 +5,10 @@ use std::time::Instant;
 
 use futures::StreamExt as _;
 use serde_json::Value;
+use shale_core::mcp::McpToolSpec;
 use shale_core::{
-    ConversationId, CoreEvent, Message, MessageStatus, ModelParams, NotificationLevel, ProviderId,
-    ProviderKind, Role, TokenUsage,
+    BUILTIN_WEB_SERVER_ID, ConversationId, CoreEvent, Message, MessageStatus, ModelParams,
+    NotificationLevel, ProviderId, ProviderKind, Role, TokenUsage, ToolRefusal,
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
@@ -30,7 +31,9 @@ use super::turns::{
     combine_usage, finalize_cancelled, persist_and_emit_stream_error, record_discarded_usage,
     status_for_finish,
 };
-use super::web_tools::{NATIVE_SEARCH_REFUSED_HINT, WebTurn, is_native_search_refusal};
+use super::web_tools::{
+    NATIVE_SEARCH_REFUSED_HINT, WebTurn, is_native_search_refusal, notify_web_search_left_out,
+};
 use super::{EngineState, FILTERED_TOOL_CALL_REASON, TRUNCATED_TOOL_CALL_REASON};
 
 pub(super) struct AssistantStreamParams {
@@ -363,16 +366,30 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
 
         // Recorded before the first delta so partial replies keep it too.
         assistant_msg.reasoning_origin = client.reasoning_origin();
-        let web = WebTurn::prepare(
-            &state,
-            client.as_ref(),
-            &model_id,
-            state.cached_supports_tools(effective_provider_id, provider_kind, &model_id),
-            &assistant_msg,
-            &history,
-            knowledge_citations,
-        )
-        .await;
+        // Servers such as Ollama refuse the whole request when it offers tools to a model that
+        // cannot use them. The composer tells the user when tools are left out.
+        let lacks_tools = state.model_lacks_tools(resolved_cfg.id, provider_kind, &model_id);
+        let mut offer_tools = params.tools_enabled && !lacks_tools;
+        let web = if params.tools_enabled {
+            let supports_tools = if lacks_tools {
+                Some(false)
+            } else {
+                state.cached_supports_tools(effective_provider_id, provider_kind, &model_id)
+            };
+            WebTurn::prepare(
+                &state,
+                client.as_ref(),
+                &model_id,
+                supports_tools,
+                &assistant_msg,
+                &history,
+                knowledge_citations,
+            )
+            .await
+        } else {
+            notify_web_search_left_out(&state);
+            None
+        };
 
         let mut replay_state: HashMap<String, Value> = HashMap::new();
         let mut last_persist = Instant::now();
@@ -415,9 +432,12 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 );
             }
 
-            let mut tools = state.mcp.tools();
-            if let Some(web) = &web {
-                tools.extend(web.tool_specs());
+            let mut tools = Vec::new();
+            if offer_tools {
+                tools = state.mcp.tools();
+                if let Some(web) = &web {
+                    tools.extend(web.tool_specs());
+                }
             }
             let prompt_reuse = if has_turn_only_context {
                 PromptReuse::Turn {
@@ -442,7 +462,37 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 ));
 
             let round_started = Instant::now();
-            let part_stream = match client.stream_chat(chat_req.clone(), cancel.clone()).await {
+            let stream_result = client.stream_chat(chat_req.clone(), cancel.clone()).await;
+            if chat_req.tools_were_rejected() {
+                offer_tools = false;
+                state.remember_tool_refusal(ToolRefusal {
+                    provider_id: resolved_cfg.id,
+                    provider: provider_kind,
+                    model_id: model_id.clone(),
+                });
+                let is_web_tool = |tool: &McpToolSpec| tool.server_id == BUILTIN_WEB_SERVER_ID;
+                let sent_web_tools = chat_req.tools.iter().any(is_web_tool);
+                let mcp_tools = chat_req.tools.iter().filter(|t| !is_web_tool(t)).count();
+                let (title, tools) = match (mcp_tools, sent_web_tools) {
+                    (0, _) => ("Web Search Unavailable", "web search was".to_owned()),
+                    (1, false) => ("MCP Tools Not Sent", "1 MCP tool was".to_owned()),
+                    (count, false) => ("MCP Tools Not Sent", format!("{count} MCP tools were")),
+                    (1, true) => (
+                        "MCP Tools Not Sent",
+                        "1 MCP tool and web search were".to_owned(),
+                    ),
+                    (count, true) => (
+                        "MCP Tools Not Sent",
+                        format!("{count} MCP tools and web search were"),
+                    ),
+                };
+                state.notify(
+                    NotificationLevel::Warning,
+                    title,
+                    format!("{model_id} can't use tools; {tools} not sent."),
+                );
+            }
+            let part_stream = match stream_result {
                 Ok(s) => s,
                 Err(ProviderError::Cancelled) => {
                     finalize_cancelled(

@@ -67,7 +67,7 @@ pub use events::{
     ImportSummary, IndexedFileEntry, KnowledgeCitation, KnowledgeEmbeddingConfig,
     KnowledgeFolderProposal, KnowledgeFolderSummary, KnowledgePreviewHit,
     MAX_RESPONSE_HEADER_TIMEOUT_SECS, MIN_RESPONSE_HEADER_TIMEOUT_SECS, NotificationLevel,
-    SearchIndexStatus, SendMode, UpdateCheckStatus,
+    SearchIndexStatus, SendMode, ToolRefusal, UpdateCheckStatus,
 };
 pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file_name};
 pub use hidden_text::{is_invisible_char, strip_invisible_chars};

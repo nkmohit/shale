@@ -636,6 +636,15 @@ pub struct ModelParams {
     pub max_tokens: Option<u32>,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub system_prompt: Option<String>,
+    /// Whether MCP tools are offered to the model. Turning it off keeps every MCP server
+    /// connected but leaves the tool schemas out of the request.
+    #[serde(default = "default_tools_enabled")]
+    pub tools_enabled: bool,
+}
+
+/// Presets and preferences saved before the toggle existed always sent tools.
+const fn default_tools_enabled() -> bool {
+    true
 }
 
 impl Default for ModelParams {
@@ -646,6 +655,7 @@ impl Default for ModelParams {
             max_tokens: None,
             reasoning_effort: None,
             system_prompt: None,
+            tools_enabled: default_tools_enabled(),
         }
     }
 }
@@ -2076,6 +2086,21 @@ mod catalog_tests {
         assert_eq!(legacy.cache_creation_tokens, 0);
         let combined = legacy + usage;
         assert_eq!(combined.cache_creation_tokens, 400_000);
+    }
+    #[test]
+    fn model_params_saved_before_the_tools_toggle_still_send_tools() {
+        let legacy = r#"{"temperature":0.7,"top_p":null,"max_tokens":null,"reasoning_effort":null,"system_prompt":null}"#;
+        let mut params: super::ModelParams =
+            serde_json::from_str(legacy).expect("legacy ModelParams");
+        assert_eq!(params, super::ModelParams::default());
+        assert!(params.tools_enabled);
+
+        params.tools_enabled = false;
+        let json = serde_json::to_string(&params).expect("serialize");
+        assert_eq!(
+            serde_json::from_str::<super::ModelParams>(&json).expect("round trip"),
+            params
+        );
     }
 
     fn utc(year: i32, month: u32, day: u32) -> DateTime<Utc> {

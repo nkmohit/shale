@@ -736,6 +736,46 @@ impl ShaleRootView {
                 Some(format!("{} tools", self.state.connected_mcp_tool_count())),
             ));
 
+        if !self.state.mcp_servers.is_empty() {
+            mcp_section = mcp_section.child(
+                h_flex()
+                    .h(if compact { px(22.) } else { px(25.) })
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.muted_foreground)
+                            .truncate()
+                            .child("Send tools to the model"),
+                    )
+                    .child(
+                        Switch::new("inspector-send-tools-switch")
+                            .small()
+                            .checked(self.state.model_params.tools_enabled)
+                            .on_change(cx.listener(|this, checked, _, cx| {
+                                this.state.model_params.tools_enabled = *checked;
+                                this.persist_preferences();
+                                cx.notify();
+                            })),
+                    ),
+            );
+            // The switch is on, but the selected model gets no tools anyway.
+            if self.state.model_params.tools_enabled
+                && let Some(notice) = self.state.unsent_mcp_tools_notice()
+            {
+                mcp_section = mcp_section.child(
+                    div()
+                        .id("inspector-tools-not-sent")
+                        .test_support()
+                        .text_size(px(11.))
+                        .text_color(p.warning)
+                        .child(notice),
+                );
+            }
+        }
+
         let server_names = self.state.distinct_mcp_server_names();
         for (idx, ((cfg, status), name)) in
             self.state.mcp_servers.iter().zip(server_names).enumerate()

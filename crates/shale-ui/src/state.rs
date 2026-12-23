@@ -28,10 +28,11 @@ use shale_core::{
     ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary, PromptTemplate,
     ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit,
     SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator,
-    TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog,
-    builtin_presets, calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
-    estimate_cost_for_model, estimate_message_tokens, estimate_tokens, estimate_turn_cost_usd,
-    extract_tree_artifacts, fold_for_match, is_builtin_theme_name, normalize_lowercase_char,
+    TokenUsage, ToolCallId, ToolCallRecord, ToolRefusal, UpdateCheckStatus, WindowId,
+    builtin_model_catalog, builtin_presets, calculate_context_budget_from_history_tokens,
+    estimate_attachment_tokens, estimate_cost_for_model, estimate_message_tokens, estimate_tokens,
+    estimate_turn_cost_usd, extract_tree_artifacts, fold_for_match, is_builtin_theme_name,
+    normalize_lowercase_char,
 };
 
 use crate::distinct_names::distinct_names;
@@ -2139,6 +2140,8 @@ pub struct ShaleUiState {
     /// Image support that providers reported in an earlier session, used until their model list
     /// is loaded again.
     pub saved_model_vision: HashMap<ProviderId, ModelVisionSupport>,
+    /// Models whose server refused tools. They may be in no loaded list.
+    pub tool_refusals: Vec<ToolRefusal>,
     pub providers: Vec<ProviderConfig>,
     pub configured_keys: Vec<ProviderKind>,
     pub configured_provider_ids: Vec<ProviderId>,
@@ -2341,6 +2344,7 @@ impl Default for ShaleUiState {
             models: builtin_model_catalog(),
             models_by_provider_id: HashMap::new(),
             saved_model_vision: HashMap::new(),
+            tool_refusals: Vec::new(),
             providers: ProviderConfig::default_configs(),
             configured_keys: Vec::new(),
             configured_provider_ids: Vec::new(),
@@ -3172,6 +3176,70 @@ impl ShaleUiState {
             .iter()
             .any(Attachment::has_image_data)
             && self.active_model_vision_support() == Some(false)
+    }
+
+    /// Explains why connected MCP tools are not sent with the next message, or returns `None`
+    /// when they are sent or when there are none.
+    #[must_use]
+    pub fn unsent_mcp_tools_notice(&self) -> Option<String> {
+        let count = self.connected_mcp_tool_count();
+        if count == 0 {
+            return None;
+        }
+        let tools = if count == 1 { "tool is" } else { "tools are" };
+        if !self.model_params.tools_enabled {
+            return Some(format!("Tools are off; {count} MCP {tools} not sent"));
+        }
+        self.active_model_lacks_tools().then(|| {
+            format!(
+                "This model can't use tools; {count} MCP {tools} not sent. \
+                 If you updated the model, refresh the provider's models in Settings."
+            )
+        })
+    }
+
+    /// Whether the engine leaves tools out for the selected model: its server refused them, or
+    /// its listing says no. Mirrors the engine's `model_lacks_tools`.
+    fn active_model_lacks_tools(&self) -> bool {
+        let model = self.composer_model();
+        let provider_id = model
+            .provider_id
+            .or_else(|| self.default_provider_id(model.provider));
+        let refused = self.tool_refusals.iter().any(|refusal| {
+            refusal.model_id == model.model_id
+                && provider_id.map_or(refusal.provider == model.provider, |id| {
+                    refusal.provider_id == id
+                })
+        });
+        if refused {
+            return true;
+        }
+        let own = provider_id
+            .and_then(|id| self.models_by_provider_id.get(&id))
+            .and_then(|models| models.iter().find(|m| m.id == model.model_id));
+        // Custom endpoints are different servers, so another one's listing says nothing.
+        own.or_else(|| {
+            self.models.iter().find(|m| {
+                m.id == model.model_id
+                    && m.provider_kind == model.provider
+                    && m.provider_kind != ProviderKind::OpenAiCompatible
+            })
+        })
+        .is_some_and(|listed| !listed.supports_tools)
+    }
+
+    /// The provider the engine uses for a request that names only a kind. Mirrors its
+    /// `select_provider_config`.
+    fn default_provider_id(&self, kind: ProviderKind) -> Option<ProviderId> {
+        // `max_by_key` returns the last of several equal candidates, as the engine does.
+        self.providers
+            .iter()
+            .filter(|c| c.kind == kind)
+            .max_by_key(|c| {
+                let has_url = !c.base_url.trim().is_empty();
+                (has_url, has_url && c.enabled)
+            })
+            .map(|c| c.id)
     }
 
     /// Returns a compact display label for the currently selected model.
@@ -4242,6 +4310,7 @@ impl ShaleUiState {
             CoreEvent::ModelVisionSupportLoaded { support } => {
                 self.saved_model_vision = support;
             }
+            CoreEvent::ToolRefusalsUpdated { refusals } => self.tool_refusals = refusals,
             CoreEvent::ProvidersUpdated {
                 providers,
                 configured_keys,
@@ -8442,6 +8511,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
                 "You are a senior Rust and systems engineer. Prefer zero-copy, idiomatic, benchmark-backed answers."
                     .into(),
             ),
+            tools_enabled: true,
         },
         configured_keys: vec![
             ProviderKind::Anthropic,

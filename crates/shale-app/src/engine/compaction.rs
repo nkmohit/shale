@@ -370,9 +370,17 @@ struct BranchSnapshot {
     active_leaf: Option<MessageId>,
 }
 
+/// Why a summary is a basic outline instead of the text of a model.
+struct OutlineFallback {
+    model_id: String,
+    reason: String,
+}
+
 /// Summary text ready to be written, with what is needed to announce it.
 struct PendingSummary {
     text: String,
+    /// Set if the model wrote no summary.
+    fallback: Option<OutlineFallback>,
     compacted_count: usize,
     tokens_before: usize,
     /// Active leaf when compaction started, to notice a branch switch during the run.
@@ -495,6 +503,7 @@ async fn run_branch_compaction(
         ..ModelParams::default()
     };
 
+    let model_id = req.model_id.clone();
     let completion = collect_provider_completion(
         &state,
         CompletionRequest {
@@ -510,21 +519,24 @@ async fn run_branch_compaction(
     )
     .await;
     // Recorded before the stop check below: the request was billed either way.
-    if let Some(usage) = completion.usage {
+    for usage in completion.usage {
         state.record_ledger_usage(usage).await;
     }
     // Checked before the offline fallback: a stopped compaction must not write any summary.
     if run.cancel.is_cancelled() {
         return;
     }
-    let text = completion
-        .text
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| build_offline_compaction_summary(&snapshot.path));
+    let (text, fallback) = match completion.text {
+        Ok(summary) => (summary, None),
+        Err(reason) => (
+            build_offline_compaction_summary(&snapshot.path),
+            Some(OutlineFallback { model_id, reason }),
+        ),
+    };
 
     let summary = PendingSummary {
         text,
+        fallback,
         compacted_count,
         tokens_before,
         active_leaf: snapshot.active_leaf,
@@ -553,6 +565,7 @@ async fn persist_summary(
     }
     let PendingSummary {
         text,
+        fallback,
         compacted_count,
         tokens_before,
         active_leaf: leaf_at_start,
@@ -640,15 +653,30 @@ async fn persist_summary(
     state
         .emit_conversation_summary_updated(conversation_id)
         .await;
+    let (level, title, done) = match fallback {
+        Some(OutlineFallback { model_id, reason }) => (
+            NotificationLevel::Warning,
+            "Branch Compacted Without AI Summary",
+            format!(
+                "{model_id} did not write a summary: {}. Shale used a basic outline of {compacted_count} messages instead",
+                reason.trim_end_matches('.')
+            ),
+        ),
+        None => (
+            NotificationLevel::Success,
+            "Branch Compacted",
+            format!("Summarized {compacted_count} messages"),
+        ),
+    };
     let message = if activated {
         format!(
-            "Summarized {compacted_count} messages ({tokens_before} -> {tokens_after} est. tokens). Original branch preserved in Branch Map."
+            "{done} ({tokens_before} -> {tokens_after} est. tokens). Original branch preserved in Branch Map."
         )
     } else {
         format!(
-            "Summarized {compacted_count} messages. You switched branches in the meantime, so the summary was saved to the Branch Map without opening it."
+            "{done}. You switched branches in the meantime, so the summary was saved to the Branch Map without opening it."
         )
     };
-    state.notify(NotificationLevel::Success, "Branch Compacted", message);
+    state.notify(level, title, message);
     Ok(())
 }

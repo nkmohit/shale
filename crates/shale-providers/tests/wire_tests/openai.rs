@@ -169,6 +169,7 @@ async fn openai_reasoning_model_request_shape_and_stream_options_fallback() {
             max_tokens: Some(4096),
             reasoning_effort: Some(ReasoningEffort::High),
             system_prompt: None,
+            tools_enabled: true,
         },
     );
 

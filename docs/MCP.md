@@ -122,6 +122,12 @@ Shale's own commands always come first. Typing the full name of a built-in comma
 
 Shale does not subscribe to resource updates; an attachment is a snapshot taken when you pick it.
 
+### Turning Tools Off
+
+Tool definitions are sent with every message and can fill much of a small context window. To leave them out while the servers stay connected, turn off **Send tools to the model** under **MCP Servers** in the Inspector, or set **Tools** to **Off** in an assistant preset. Activating a preset applies its setting. The composer shows how many tools are not sent. The built-in [web search](WEB_SEARCH.md) tools are left out as well, and a notification says so.
+
+Tools are also left out for [models that cannot use them](PROVIDERS.md#model-capabilities-of-local-runtimes).
+
 ---
 
 ## Explicit Approve / Deny Gate

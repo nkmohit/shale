@@ -267,6 +267,20 @@ impl GeminiProvider {
                 }
                 ThinkingMode::Disabled => {}
             }
+        } else if req.minimize_reasoning && gemini_supports_thinking(&req.model) {
+            // Gemini thinks by default and counts it toward `maxOutputTokens`.
+            match thinking_mode {
+                ThinkingMode::Budget => {
+                    // 2.5 Pro cannot turn thinking off. 128 is its lowest budget.
+                    let is_pro = bare_model(&req.model).starts_with("gemini-2.5-pro");
+                    let budget = if is_pro { 128 } else { 0 };
+                    gen_cfg.insert("thinkingConfig".into(), json!({ "thinkingBudget": budget }));
+                }
+                ThinkingMode::Level => {
+                    gen_cfg.insert("thinkingConfig".into(), json!({ "thinkingLevel": "low" }));
+                }
+                ThinkingMode::Disabled => {}
+            }
         }
         if !gen_cfg.is_empty() {
             body.insert("generationConfig".into(), Value::Object(gen_cfg));
