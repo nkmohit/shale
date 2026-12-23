@@ -97,6 +97,17 @@ pub fn redact_url(raw: &str) -> String {
     out
 }
 
+/// Returns `url` without its query if that query is only the redaction marker
+/// that [`redact_url`] leaves behind, or `None` for any other URL.
+///
+/// Such a URL says "a query is saved, but its value is not known here". The
+/// marker must survive a round trip through an edit form, so that saving the
+/// form keeps the saved query, but it must never be sent to a server.
+#[must_use]
+pub fn strip_redacted_query(url: &str) -> Option<&str> {
+    url.strip_suffix(REDACTED_PLACEHOLDER)?.strip_suffix('?')
+}
+
 /// Transport configuration for connecting to an MCP server.
 ///
 /// Environment variables, HTTP headers, and URL credentials/query/fragment
@@ -446,6 +457,23 @@ mod tests {
             "https://[REDACTED]@mcp.example.com/café?[REDACTED]#[REDACTED]"
         );
         assert_eq!(redact_url(&once), once);
+    }
+
+    #[test]
+    fn strip_redacted_query_matches_only_the_bare_marker() {
+        let redacted = redact_url("https://mcp.example.com/v1?token=secret");
+        assert_eq!(
+            strip_redacted_query(&redacted),
+            Some("https://mcp.example.com/v1")
+        );
+        for url in [
+            "https://mcp.example.com/v1",
+            "https://mcp.example.com/v1?token=secret",
+            "https://mcp.example.com/v1?token=[REDACTED]",
+            "https://mcp.example.com/v1#[REDACTED]",
+        ] {
+            assert_eq!(strip_redacted_query(url), None, "{url}");
+        }
     }
 
     #[test]

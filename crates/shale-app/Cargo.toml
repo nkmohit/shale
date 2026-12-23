@@ -47,4 +47,5 @@ embed-resource = "3.0"
 gpui-kit = { workspace = true, features = ["test-support"] }
 rusqlite.workspace = true
 shale-bench = { path = "../shale-bench" }
+minisign.workspace = true
 tempfile.workspace = true

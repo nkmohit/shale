@@ -58,6 +58,16 @@ pub enum SendMode {
 /// Default portable accelerator for toggling the system-wide Quick Ask overlay.
 pub const DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT: &str = "CmdOrCtrl+Shift+Space";
 
+/// Default seconds to wait for a model server to send response headers.
+///
+/// Local servers can take minutes to load a model or process a long prompt
+/// before they answer, so this is far longer than a cloud provider needs.
+pub const DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS: u32 = 300;
+/// Smallest accepted [`AppPreferences::response_header_timeout_secs`].
+pub const MIN_RESPONSE_HEADER_TIMEOUT_SECS: u32 = 30;
+/// Largest accepted [`AppPreferences::response_header_timeout_secs`].
+pub const MAX_RESPONSE_HEADER_TIMEOUT_SECS: u32 = 3600;
+
 /// Lifecycle state of the native global hotkey daemon surfaced to Settings UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -197,6 +207,9 @@ pub struct AppPreferences {
     pub global_quick_ask_shortcut: String,
     /// Whether closing the main window keeps Shale resident in the system tray / menu bar.
     pub keep_in_tray: bool,
+    /// Seconds a chat request may wait for response headers before it fails.
+    /// Separate from the idle timeout, which only starts once headers arrive.
+    pub response_header_timeout_secs: u32,
     #[serde(default)]
     pub knowledge_embeddings: KnowledgeEmbeddingConfig,
     /// Canonical server-scoped `"{server_id}::{tool_name}"` allowlist keys.
@@ -241,6 +254,7 @@ impl Default for AppPreferences {
             knowledge_rag_enabled: true,
             global_quick_ask_shortcut: DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
             keep_in_tray: false,
+            response_header_timeout_secs: DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
             knowledge_embeddings: KnowledgeEmbeddingConfig::default(),
             always_allow_tools: Vec::new(),
             always_allow_schema_fingerprints: BTreeMap::new(),
@@ -305,6 +319,10 @@ impl AppPreferences {
         } else if trimmed_shortcut.len() != self.global_quick_ask_shortcut.len() {
             self.global_quick_ask_shortcut = trimmed_shortcut.to_owned();
         }
+        self.response_header_timeout_secs = self.response_header_timeout_secs.clamp(
+            MIN_RESPONSE_HEADER_TIMEOUT_SECS,
+            MAX_RESPONSE_HEADER_TIMEOUT_SECS,
+        );
         self.knowledge_embeddings.sanitize();
 
         let mut deduped = Vec::with_capacity(self.always_allow_tools.len());
@@ -343,6 +361,9 @@ pub struct KnowledgeCitation {
     pub citation_index: usize,
     /// Owning knowledge folder identifier.
     pub folder_id: String,
+    /// Display name of the owning knowledge folder.
+    #[serde(default)]
+    pub folder_name: String,
     /// Forward-slash-normalized path relative to the knowledge folder root.
     pub relative_path: String,
     /// 1-indexed inclusive starting line number.
