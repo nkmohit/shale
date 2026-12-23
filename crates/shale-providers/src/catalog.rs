@@ -348,12 +348,15 @@ pub fn anthropic_supports_thinking(id: &str) -> bool {
 
 /// Anthropic context window by family.
 ///
-/// Claude 4.6+, 5.x, and Fable support 1M context; Claude 2.0/Instant are 100K;
+/// Claude 4.6+, 5.x, Fable, and Mythos support 1M context; Claude 2.0/Instant are 100K;
 /// other earlier families stay at 200K.
 #[must_use]
 pub fn anthropic_context_window(id: &str) -> u32 {
     let id = bare_model(id);
-    if is_claude_5_family(&id) || claude_4_minor_version(&id).is_some_and(|minor| minor >= 6) {
+    if is_claude_5_family(&id)
+        || id.starts_with("claude-mythos-5")
+        || claude_4_minor_version(&id).is_some_and(|minor| minor >= 6)
+    {
         1_000_000
     } else if id.starts_with("claude-2.0") || id.starts_with("claude-instant") {
         100_000
@@ -375,7 +378,7 @@ const DEFAULT_UNKNOWN_ANTHROPIC_MAX_OUTPUT: u32 = 64_000;
 
 /// Anthropic maximum output tokens by family.
 ///
-/// - Claude 5.x, Fable, Opus 4.6+ (including 4.6, 4.7, 4.8), and Sonnet 4.6+: 128,000.
+/// - Claude 5.x, Fable, Mythos, Opus 4.6+ (including 4.6, 4.7, 4.8), and Sonnet 4.6+: 128,000.
 /// - Claude Opus 4.5, Sonnet 4.0 to 4.5, Haiku 4.x, and Claude 3.7: 64,000.
 /// - Claude Opus 4.0 and 4.1: 32,000.
 /// - Legacy Claude 3.5: 8,192.
@@ -384,7 +387,7 @@ const DEFAULT_UNKNOWN_ANTHROPIC_MAX_OUTPUT: u32 = 64_000;
 #[must_use]
 pub fn anthropic_max_output(id: &str) -> u32 {
     let id = bare_model(id);
-    if is_claude_5_family(&id) {
+    if is_claude_5_family(&id) || id.starts_with("claude-mythos-5") {
         128_000
     } else if id.starts_with("claude-opus-4") {
         match claude_4_minor_version(&id) {
@@ -540,10 +543,10 @@ mod tests {
     use shale_core::DEFAULT_MODEL_ID;
 
     use super::{
-        AnthropicThinkingMode, anthropic_capabilities, anthropic_fallback_catalog,
-        anthropic_max_output, anthropic_supports_thinking, compat_meta, emits_inline_think,
-        gemini_fallback_catalog, gemini_supports_thinking, is_gemini_3_or_newer,
-        is_openai_chat_model,
+        AnthropicThinkingMode, anthropic_capabilities, anthropic_context_window,
+        anthropic_fallback_catalog, anthropic_max_output, anthropic_supports_thinking, compat_meta,
+        emits_inline_think, gemini_fallback_catalog, gemini_supports_thinking,
+        is_gemini_3_or_newer, is_openai_chat_model,
     };
 
     #[test]
@@ -562,6 +565,8 @@ mod tests {
         }
         assert_eq!(anthropic_max_output("claude-opus-5-5"), 128_000);
         assert_eq!(anthropic_max_output("claude-fable-5.2"), 128_000);
+        assert_eq!(anthropic_max_output("claude-mythos-5-2"), 128_000);
+        assert_eq!(anthropic_context_window("claude-mythos-5-2"), 1_000_000);
         assert_eq!(anthropic_max_output("claude-opus-4-8"), 128_000);
         assert_eq!(anthropic_max_output("claude-opus-4-20250514"), 32_000);
         assert_eq!(anthropic_max_output("claude-opus-4-5-20251101"), 64_000);
