@@ -29,6 +29,9 @@ mod macos;
 #[cfg(target_os = "macos")]
 mod macos_carbon;
 mod mock;
+#[cfg(target_os = "linux")]
+mod portal_ashpd;
+mod portal_transport;
 mod registry;
 mod shortcut;
 mod status;
@@ -56,6 +59,7 @@ pub use macos::{
     macos_permission_guidance,
 };
 pub use mock::{MockHotkeyBackend, MockHotkeyController};
+pub use portal_transport::LinuxDbusPortalTransport;
 pub use registry::{DaemonStartOutcome, DaemonState, HotkeyDaemon};
 pub use shortcut::{GlobalShortcut, ShortcutParseError, parse_shortcut, parse_xdg_trigger};
 pub use status::probe_default_hotkey_status;
@@ -65,8 +69,8 @@ pub use types::{
     hotkey_event_to_core_event,
 };
 pub use wayland::{
-    LinuxDbusPortalTransport, LinuxSessionKind, PortalSignal, PortalSignalCallback,
-    PortalTransport, SessionEnv, WaylandPortalBackend, parse_dbus_unix_path,
+    LinuxSessionKind, PortalSignal, PortalSignalCallback, PortalTransport, SessionEnv,
+    WaylandPortalBackend, parse_dbus_unix_path,
 };
 pub use wayland_session::{
     BoundPortalShortcut, PortalRequest, PortalSessionState, PortalShortcutSpec, XdgPortalSession,
