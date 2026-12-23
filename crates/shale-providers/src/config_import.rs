@@ -302,7 +302,8 @@ pub struct ExternalConfigImport {
     /// Imported LLM provider/model definitions (API keys isolated).
     pub provider_models: Vec<ImportedProviderModel>,
     /// Non-fatal warnings across the imported config: one per skipped entry, plus every
-    /// [`ImportedMcpServer::warnings`] item prefixed with its server name.
+    /// [`ImportedMcpServer::warnings`] and [`ImportedProviderModel::warnings`] item
+    /// prefixed with its server or model name.
     pub warnings: Vec<String>,
 }
 
@@ -459,11 +460,59 @@ pub fn is_secret_header_name(name: &str) -> bool {
 /// or is a `$env:NAME` reference. Shale does not expand these, so such a value is
 /// never usable as a credential or setting.
 fn contains_placeholder(value: &str) -> bool {
-    let has_braced_reference = value
-        .split_once("${")
-        .is_some_and(|(_, rest)| rest.contains('}'));
-    let trimmed = value.trim();
-    has_braced_reference || (trimmed.starts_with("$env:") && trimmed.len() > 5)
+    braced_references(value).next().is_some() || is_env_reference(value)
+}
+
+/// Yields the text between the braces of every `${...}` reference in `value`.
+fn braced_references(value: &str) -> impl Iterator<Item = &str> {
+    let mut rest = value;
+    std::iter::from_fn(move || {
+        let (_, after_open) = rest.split_once("${")?;
+        let (reference, after_close) = after_open.split_once('}')?;
+        rest = after_close;
+        Some(reference)
+    })
+}
+
+/// Returns `true` if the whole of `value` is a `$env:NAME` reference.
+fn is_env_reference(value: &str) -> bool {
+    value
+        .trim()
+        .strip_prefix("$env:")
+        .is_some_and(|name| !name.is_empty())
+}
+
+/// Formats names for a warning as `` `A`, `B` ``.
+fn quoted_list(names: &[&str]) -> String {
+    names
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Reads an API key from the first of `fields` that is present. An unresolved placeholder
+/// is not a key: it is dropped with a warning, because saving it would replace a working
+/// key in the keychain.
+fn import_api_key(
+    obj: &Map<String, Value>,
+    fields: [&str; 2],
+    warnings: &mut Vec<String>,
+) -> Option<SecretKey> {
+    let (field, value) = fields
+        .into_iter()
+        .find_map(|field| obj.get(field).map(|value| (field, value)))?;
+    let key = value.as_str()?.trim();
+    if key.is_empty() {
+        return None;
+    }
+    if contains_placeholder(key) {
+        warnings.push(format!(
+            "`{field}` is an unresolved placeholder and was not saved; if no key is stored yet, enter it in Shale settings"
+        ));
+        return None;
+    }
+    Some(SecretKey::new(key))
 }
 
 fn slugify(raw: &str) -> String {
@@ -793,6 +842,9 @@ fn partition_env_map(
             "MCP server `{server_name}`: `env` must be a JSON object"
         )));
     };
+    // Reported as one warning per reason, so that a server with many variables stays readable.
+    let mut null_names = Vec::new();
+    let mut placeholder_names = Vec::new();
     for (k, v) in obj {
         let key = k.trim();
         if key.is_empty() || has_control_chars(key) {
@@ -806,7 +858,7 @@ fn partition_env_map(
             Value::Bool(b) => b.to_string(),
             // VS Code uses `null` for "do not set this variable".
             Value::Null => {
-                warnings.push(format!("env var `{key}` is null; left unset"));
+                null_names.push(key);
                 continue;
             }
             _ => {
@@ -816,9 +868,7 @@ fn partition_env_map(
             }
         };
         if contains_placeholder(&val_str) {
-            warnings.push(format!(
-                "env var `{key}` uses an unresolved IDE placeholder; left unset, configure its value in Shale settings"
-            ));
+            placeholder_names.push(key);
             continue;
         }
         if is_secret_env_key(key) || looks_like_secret_value(&val_str) {
@@ -826,6 +876,18 @@ fn partition_env_map(
         } else {
             plain.insert(key.to_owned(), val_str);
         }
+    }
+    if !null_names.is_empty() {
+        warnings.push(format!(
+            "env {} left unset (null in the source file)",
+            quoted_list(&null_names)
+        ));
+    }
+    if !placeholder_names.is_empty() {
+        warnings.push(format!(
+            "env {} left unset (unresolved IDE placeholder); set the value in Shale settings",
+            quoted_list(&placeholder_names)
+        ));
     }
     Ok((plain, secrets))
 }
@@ -845,6 +907,7 @@ fn partition_headers_map(
             "MCP server `{server_name}`: `headers` must be a JSON object"
         )));
     };
+    let mut placeholder_names = Vec::new();
     for (k, v) in obj {
         let name = k.trim();
         if name.is_empty() || has_control_chars(name) {
@@ -863,9 +926,7 @@ fn partition_headers_map(
             )));
         }
         if contains_placeholder(val_str) {
-            warnings.push(format!(
-                "header `{name}` uses an unresolved IDE placeholder; left unset, configure its value in Shale settings"
-            ));
+            placeholder_names.push(name);
             continue;
         }
         if is_secret_header_name(name) || looks_like_secret_value(val_str) {
@@ -873,6 +934,12 @@ fn partition_headers_map(
         } else {
             plain.insert(name.to_owned(), val_str.to_owned());
         }
+    }
+    if !placeholder_names.is_empty() {
+        warnings.push(format!(
+            "header {} left unset (unresolved IDE placeholder); set the value in Shale settings",
+            quoted_list(&placeholder_names)
+        ));
     }
     Ok((plain, secrets))
 }
@@ -931,12 +998,28 @@ fn remote_transport_is_supported(transport_type: Option<&str>, warnings: &mut Ve
 /// Returns `false`, with a warning, when `command` or `args` contain an unresolved
 /// placeholder. Unlike an env var these cannot be left unset, and launching with the
 /// literal text would run the server against the wrong path or argument.
-fn launch_command_is_resolved(command: &str, args: &[String], warnings: &mut Vec<String>) -> bool {
-    if !contains_placeholder(command) && !args.iter().any(|arg| contains_placeholder(arg)) {
+///
+/// `${NAME}` is not a placeholder when the entry's own `env` defines `NAME`: the server or
+/// its shell expands it from the environment (`mcp-remote` documents this for headers), and
+/// that keeps the secret out of `args`. This also holds when the variable was left unset
+/// during import, because it works again once its value is set in Shale.
+fn launch_command_is_resolved(
+    command: &str,
+    args: &[String],
+    env: Option<&Value>,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let env = env.and_then(Value::as_object);
+    let is_defined = |name: &str| env.is_some_and(|env| env.keys().any(|key| key.trim() == name));
+    let is_unresolved = |value: &str| {
+        is_env_reference(value) || braced_references(value).any(|name| !is_defined(name))
+    };
+    if !is_unresolved(command) && !args.iter().any(|arg| is_unresolved(arg)) {
         return true;
     }
+    // `args` are stored in plain text, so this must not suggest typing a secret there.
     warnings.push(
-        "`command` or `args` contain an unresolved IDE placeholder such as `${workspaceFolder}`; imported disabled, replace it before enabling"
+        "`command` or `args` contain an unresolved IDE placeholder such as `${workspaceFolder}`; imported disabled. Correct paths before enabling it, and put secrets only in env vars, never in `args`"
             .to_owned(),
     );
     false
@@ -1030,7 +1113,8 @@ fn parse_mcp_entry(
     };
     let args = parse_string_vec(name, "args", obj.get("args"))?;
     let (env, secret_env_vars) = partition_env_map(name, obj.get("env"), &mut warnings)?;
-    let enabled = launch_command_is_resolved(&command, &args, &mut warnings) && enabled;
+    let enabled =
+        launch_command_is_resolved(&command, &args, obj.get("env"), &mut warnings) && enabled;
 
     Ok(ImportedMcpServer {
         id: slugify(name),
@@ -1350,7 +1434,7 @@ fn parse_zed_context_server(name: &str, entry: &Value) -> Result<ImportedMcpServ
         let env_source = cmd_obj.get("env").or_else(|| obj.get("env"));
         let (env, secret_env_vars) = partition_env_map(name, env_source, &mut warnings)?;
         warn_unsupported_fields(obj, &mut warnings);
-        let enabled = launch_command_is_resolved(path, &args, &mut warnings) && enabled;
+        let enabled = launch_command_is_resolved(path, &args, env_source, &mut warnings) && enabled;
         return Ok(ImportedMcpServer {
             id: slugify(name),
             name: name.to_owned(),
@@ -1458,13 +1542,13 @@ fn extract_zed_provider_models(
         }
     };
 
-    let api_key = cfg_obj
-        .get("api_key")
-        .or_else(|| cfg_obj.get("apiKey"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(SecretKey::new);
+    let mut key_warnings = Vec::new();
+    let api_key = import_api_key(cfg_obj, ["api_key", "apiKey"], &mut key_warnings);
+    top_warnings.extend(
+        key_warnings
+            .into_iter()
+            .map(|warning| format!("Zed language model provider `{provider_label}`: {warning}")),
+    );
 
     let keychain_account = matched_preset
         .as_ref()
@@ -1561,7 +1645,8 @@ fn extract_zed_provider_models(
 
 /// Parses a Continue `~/.continue/config.json` document (`models` array) into
 /// Shale provider/model configurations, mapping recognized providers to built-in
-/// presets and isolating every `apiKey` inside a [`SecretKey`].
+/// presets and isolating every `apiKey` inside a [`SecretKey`]. An `apiKey` that is an
+/// unresolved placeholder is left out, with a warning on the model.
 ///
 /// # Errors
 /// Returns [`ProviderError::InvalidConfig`] on malformed JSON, missing `models`
@@ -1622,15 +1707,8 @@ pub fn import_continue_config_json(
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let api_key = obj
-            .get("apiKey")
-            .or_else(|| obj.get("api_key"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(SecretKey::new);
-
         let mut warnings = Vec::new();
+        let api_key = import_api_key(obj, ["apiKey", "api_key"], &mut warnings);
         let (provider_kind, preset_id, default_base, keychain_account) =
             resolve_continue_provider(provider_raw, api_base_raw, &mut warnings);
 
@@ -1827,6 +1905,27 @@ fn collect_import_warnings(
     config_warnings
 }
 
+/// Lists model warnings once per distinct text with every model it applies to, because
+/// models of one provider usually share the same problem.
+fn collect_model_warnings(models: &[ImportedProviderModel]) -> Vec<String> {
+    let mut titles_by_warning: Vec<(&str, Vec<&str>)> = Vec::new();
+    for model in models {
+        for warning in &model.warnings {
+            match titles_by_warning
+                .iter_mut()
+                .find(|(text, _)| *text == warning.as_str())
+            {
+                Some((_, titles)) => titles.push(model.title.as_str()),
+                None => titles_by_warning.push((warning, vec![model.title.as_str()])),
+            }
+        }
+    }
+    titles_by_warning
+        .into_iter()
+        .map(|(warning, titles)| format!("Model {}: {warning}", quoted_list(&titles)))
+        .collect()
+}
+
 /// Unified external config dispatcher that detects the source format from an
 /// optional `path_hint` and/or JSON structure and parses MCP servers and/or
 /// model configurations with strict secret separation.
@@ -1898,8 +1997,8 @@ pub fn detect_and_import_external_config(
             Ok(ExternalConfigImport {
                 source,
                 mcp_servers: Vec::new(),
+                warnings: collect_model_warnings(&provider_models),
                 provider_models,
-                warnings: Vec::new(),
             })
         }
     }

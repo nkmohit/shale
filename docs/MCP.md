@@ -17,10 +17,12 @@ An import reads each entry on its own and ends with a notification that lists wh
 | Invalid or unsupported entry, or a Zed extension server (`settings` only) | Skipped with a warning; the other entries are imported. If no entry can be imported, the import fails with the reasons |
 | `"type": "sse"` (legacy HTTP+SSE transport) | Imported disabled with a warning, because Shale supports only Streamable HTTP |
 | Env var or header containing `${input:…}`, `${env:…}`, or any other `${…}` | Left unset with a warning that names it; enter the real value in Shale |
-| `command` or `args` containing `${…}`, such as `${workspaceFolder}` | Imported disabled with a warning; replace the placeholder before enabling |
+| `command` or `args` containing `${NAME}`, where the entry's own `env` defines `NAME` | Kept as is and imported enabled: the server expands it from its environment, as `mcp-remote` does for `--header "Authorization: Bearer ${AUTH_TOKEN}"` |
+| `command` or `args` containing any other `${…}`, such as `${workspaceFolder}` | Imported disabled with a warning. Correct paths before enabling, and put secrets in env vars: `args` are stored in plain text |
 | `url` containing `${…}` | Skipped with a warning |
 | Env var set to `null` | Left unset with a warning |
 | `envFile` or `cwd` | Ignored with a warning |
+| Zed or Continue provider API key containing `${…}` | Not saved, with a warning; a key already stored in Shale is kept |
 
 Each server is represented by `shale_core::mcp::McpServerConfig`:
 

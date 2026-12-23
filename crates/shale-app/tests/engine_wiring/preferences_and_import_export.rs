@@ -489,13 +489,18 @@ async fn external_config_import_reports_warnings_and_never_stores_placeholders()
     })
     .await;
     assert!(message.starts_with("Imported 3 MCP servers"), "{message}");
-    // Six warnings: five are listed and the rest are counted.
+    // Every one of the six warnings is listed, after the summary line.
     assert_eq!(message.lines().count(), 7, "{message}");
-    assert!(message.contains("`broken`"), "{message}");
-    assert!(
-        message.ends_with("1 more warning is in the log."),
-        "{message}"
-    );
+    for expected in [
+        "`broken`",
+        "`envFile`",
+        "`cwd`",
+        "`PERPLEXITY_API_KEY`",
+        "`Authorization`",
+        "legacy SSE",
+    ] {
+        assert!(message.contains(expected), "{expected}: {message}");
+    }
 
     let servers = store.list_mcp_servers().unwrap();
     assert_eq!(servers.len(), 3);
@@ -509,6 +514,65 @@ async fn external_config_import_reports_warnings_and_never_stores_placeholders()
         shale_store::repo::mcp_header_account("remote", "Authorization"),
     ] {
         assert!(secrets.get(&account).unwrap().is_none(), "{account}");
+    }
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn external_config_import_keeps_a_working_provider_key_over_a_placeholder() {
+    let dir = tempdir().unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets.clone(),
+        base_test_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    let account = shale_core::ProviderKind::OpenAi.default_keychain_account();
+    secrets
+        .set(account, &shale_core::SecretKey::new("working-key"))
+        .unwrap();
+
+    for (file_name, json) in [
+        (
+            "config.json",
+            r#"{ "models": [{ "provider": "openai", "model": "gpt-4o", "apiKey": "${OPENAI_API_KEY}" }] }"#,
+        ),
+        (
+            "settings.json",
+            r#"{ "language_models": { "openai": {
+                "api_key": "${OPENAI_API_KEY}", "available_models": [{ "name": "gpt-4o" }]
+            } } }"#,
+        ),
+    ] {
+        let config_path = dir.path().join(file_name);
+        std::fs::write(&config_path, json).unwrap();
+        handle
+            .send(AppCommand::ImportExternalConfig {
+                source_path: config_path.to_string_lossy().into_owned(),
+            })
+            .unwrap();
+        let message = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::Notification {
+                level,
+                title,
+                message,
+            } if title.contains("Config") => {
+                assert_eq!(level, NotificationLevel::Warning, "{title}: {message}");
+                Some(message)
+            }
+            _ => None,
+        })
+        .await;
+        assert!(message.contains("was not saved"), "{file_name}: {message}");
+        assert_eq!(
+            secrets.get(account).unwrap().unwrap().expose(),
+            "working-key",
+            "{file_name}"
+        );
     }
 
     handle.shutdown();

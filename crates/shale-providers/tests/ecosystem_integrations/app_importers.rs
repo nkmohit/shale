@@ -738,7 +738,8 @@ fn unresolved_placeholders_are_never_stored_and_dropped_fields_are_reported() {
         ImportedMcpTransport::Stdio { env, .. } if env.len() == 1 && env.contains_key("LITERAL")
     ));
 
-    assert_eq!(imported.warnings.len(), 5, "{:?}", imported.warnings);
+    // The two env vars share one warning.
+    assert_eq!(imported.warnings.len(), 4, "{:?}", imported.warnings);
     for expected in [
         "`PERPLEXITY_API_KEY`",
         "`CACHE_DIR`",
@@ -783,4 +784,132 @@ fn placeholders_in_launch_command_disable_and_in_url_skip_the_server() {
     .expect("zed nested");
     assert!(!zed.mcp_servers[0].enabled);
     assert_eq!(zed.mcp_servers[0].warnings.len(), 1);
+}
+
+#[test]
+fn launch_references_to_the_servers_own_env_are_kept_and_stay_enabled() {
+    // `remote-example` is the custom header example of the mcp-remote README: the tool
+    // expands `${AUTH_TOKEN}` from its environment, so the secret stays out of `args`.
+    let raw = r#"{
+        "mcpServers": {
+            "remote-example": {
+                "command": "npx",
+                "args": [
+                    "mcp-remote", "https://remote.mcp.server/sse",
+                    "--header", "Authorization: Bearer ${AUTH_TOKEN}"
+                ],
+                "env": { "AUTH_TOKEN": "s3cret-value" }
+            },
+            "shell": {
+                "command": "sh",
+                "args": ["-c", "exec ${SERVER_BIN} --port ${PORT}"],
+                "env": { "SERVER_BIN": "/opt/server", "PORT": 8080 }
+            }
+        }
+    }"#;
+    for path in ["claude_desktop_config.json", ".cursor/mcp.json"] {
+        let imported = detect_and_import_external_config(Some(path), raw).expect(path);
+        assert_eq!(imported.mcp_servers.len(), 2);
+        assert!(imported.warnings.is_empty(), "{:?}", imported.warnings);
+        assert!(imported.mcp_servers.iter().all(|s| s.enabled));
+        let remote = &imported.mcp_servers[0];
+        assert_eq!(
+            remote.secret_env_vars["AUTH_TOKEN"].expose(),
+            "s3cret-value"
+        );
+        assert!(matches!(
+            &remote.transport,
+            ImportedMcpTransport::Stdio { args, .. }
+                if args[3] == "Authorization: Bearer ${AUTH_TOKEN}"
+        ));
+    }
+
+    let zed = import_zed_settings_json(
+        r#"{"context_servers": {"nested": {"command": {
+            "path": "npx", "args": ["--header", "X: ${TOKEN}"], "env": {"TOKEN": "t"}
+        }}}}"#,
+    )
+    .expect("zed nested");
+    assert!(zed.mcp_servers[0].enabled);
+    assert!(zed.mcp_servers[0].warnings.is_empty());
+}
+
+#[test]
+fn launch_reference_warnings_never_ask_for_a_secret_in_args() {
+    let raw = r#"{
+        "mcpServers": {
+            "unset": {
+                "command": "npx",
+                "args": ["--header", "Authorization: Bearer ${AUTH_TOKEN}"],
+                "env": { "AUTH_TOKEN": "${input:tok}" }
+            },
+            "undefined": {
+                "command": "npx",
+                "args": ["${AUTH_TOKEN}", "${OTHER_TOKEN}"],
+                "env": { "AUTH_TOKEN": "t" }
+            }
+        }
+    }"#;
+    let imported =
+        detect_and_import_external_config(Some(".cursor/mcp.json"), raw).expect("cursor");
+    let server = |id: &str| {
+        imported
+            .mcp_servers
+            .iter()
+            .find(|s| s.id == id)
+            .expect("id")
+    };
+
+    // Only the variable needs a value; the reference to it in `args` is correct.
+    let unset = server("unset");
+    assert!(unset.enabled);
+    assert!(unset.secret_env_vars.is_empty());
+    assert_eq!(unset.warnings.len(), 1, "{:?}", unset.warnings);
+    assert!(unset.warnings[0].starts_with("env `AUTH_TOKEN` left unset"));
+
+    let undefined = server("undefined");
+    assert!(!undefined.enabled);
+    assert_eq!(undefined.warnings.len(), 1, "{:?}", undefined.warnings);
+    assert!(undefined.warnings[0].contains("never in `args`"));
+}
+
+#[test]
+fn provider_key_placeholders_are_dropped_with_a_warning() {
+    let zed = r#"{
+        "language_models": {
+            "openai": {
+                "api_key": "${env:OPENAI_API_KEY}",
+                "available_models": [{ "name": "gpt-4o" }, { "name": "gpt-4o-mini" }]
+            }
+        }
+    }"#;
+    let continue_config = r#"{
+        "models": [
+            { "title": "A", "provider": "openai", "model": "gpt-4o", "apiKey": "${OPENAI_API_KEY}" },
+            { "title": "B", "provider": "openai", "model": "gpt-4o-mini", "apiKey": "${{ secrets.OPENAI_API_KEY }}" },
+            { "title": "C", "provider": "anthropic", "model": "claude", "apiKey": "real-key" }
+        ]
+    }"#;
+    for (path, raw, names) in [
+        ("~/.config/zed/settings.json", zed, "`openai`"),
+        ("~/.continue/config.json", continue_config, "`A`, `B`"),
+    ] {
+        let imported = detect_and_import_external_config(Some(path), raw).expect(path);
+        for model in &imported.provider_models {
+            assert_eq!(model.api_key.is_some(), model.title == "C", "{path}");
+        }
+        assert_eq!(
+            imported.warnings.len(),
+            1,
+            "{path}: {:?}",
+            imported.warnings
+        );
+        assert!(
+            imported.warnings[0].contains(names),
+            "{:?}",
+            imported.warnings
+        );
+        assert!(imported.warnings[0].contains("was not saved"));
+        assert!(!imported.warnings[0].contains("OPENAI_API_KEY"));
+    }
 }
