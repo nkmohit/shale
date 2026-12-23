@@ -90,6 +90,15 @@ define_id!(
     /// Unique identifier for a configured model provider.
     ProviderId
 );
+
+impl ProviderId {
+    /// Marks a selection whose provider card is not decided, such as a model of a scanned server
+    /// that has no card.
+    ///
+    /// It never names a card, so requests that carry it are refused, also after a restart. A
+    /// missing ID would instead allow the only card of the same kind to stand in.
+    pub const UNRESOLVED: Self = Self::from_uuid(Uuid::nil());
+}
 define_id!(
     /// Unique identifier for an MCP tool invocation record.
     ToolCallId

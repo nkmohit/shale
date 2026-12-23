@@ -1055,7 +1055,10 @@ impl ShaleRootView {
                 let is_highlighted = idx == selected_idx;
                 let is_active = opt.provider == current_provider
                     && opt.model_id == current_model_id
-                    && (opt.provider_id == current_pid || current_pid.is_none());
+                    && (opt.provider_id == current_pid
+                        || current_pid.is_none()
+                        || (opt.provider_id.is_none()
+                            && current_pid == Some(ProviderId::UNRESOLVED)));
                 let opt_cloned = opt.clone();
                 let show_raw_id = opt.display_name != opt.model_id;
 

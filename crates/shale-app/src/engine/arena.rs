@@ -5,8 +5,8 @@ use std::time::Instant;
 use futures::StreamExt as _;
 use shale_core::{
     ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget, ConversationId, CoreEvent,
-    MAX_ARENA_COLUMNS, Message, MessageStatus, ModelPricing, NotificationLevel, ResponseLatency,
-    ReturnedPromptSource, TokenUsage, estimate_cost_for_model,
+    MAX_ARENA_COLUMNS, Message, MessageStatus, ModelPricing, NotificationLevel, ProviderId,
+    ResponseLatency, ReturnedPromptSource, TokenUsage, estimate_cost_for_model,
 };
 use shale_providers::{
     ChatRequest, CoalesceConfig, CoalescedEvent, PromptReuse, ProviderError, coalesce_stream,
@@ -60,23 +60,34 @@ pub(super) async fn handle_run_arena(
         return;
     }
 
-    // One unclear column holds back the whole comparison, so no column runs without the others.
-    for target in &mut targets {
+    // An unclear column holds back only itself: it keeps its ID, is refused again when it starts
+    // and shows the reason. If no column has a card, nothing runs and the prompt goes back.
+    let mut refused = Vec::new();
+    for (index, target) in targets.iter_mut().enumerate() {
         match state
             .choose_provider(target.provider_id, target.provider_kind)
             .await
         {
             Ok(id) => target.provider_id = id,
             Err(reason) => {
-                state.emit(CoreEvent::PromptReturned {
-                    source: ReturnedPromptSource::Arena,
-                    content: prompt,
-                    attachments: Vec::new(),
-                });
-                state.ask_for_provider(reason);
-                return;
+                // Without this, a card added in the meantime could take a column that named none.
+                target.provider_id.get_or_insert(ProviderId::UNRESOLVED);
+                refused.push(format!(
+                    "Column {} ({}): {reason}",
+                    index + 1,
+                    target.model_id
+                ));
             }
         }
+    }
+    if refused.len() == targets.len() {
+        state.emit(CoreEvent::PromptReturned {
+            source: ReturnedPromptSource::Arena,
+            content: prompt,
+            attachments: Vec::new(),
+        });
+        state.ask_for_provider(refused.join("\n"));
+        return;
     }
 
     let columns: Vec<ArenaColumn> = targets

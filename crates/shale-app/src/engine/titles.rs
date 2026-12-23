@@ -253,7 +253,7 @@ pub(super) async fn handle_regenerate_title(
     let provider_id = match state.choose_provider(provider_id, provider).await {
         Ok(id) => id,
         Err(reason) => {
-            state.ask_for_provider(reason);
+            state.ask_for_provider(format!("{model_id}: {reason}"));
             return;
         }
     };

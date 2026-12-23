@@ -112,7 +112,7 @@ pub(super) async fn handle_compact_branch(
                 conversation_id,
                 reason: reason.clone(),
             });
-            state.ask_for_provider(reason);
+            state.ask_for_provider(format!("{model_id}: {reason}"));
             return;
         }
     };

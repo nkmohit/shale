@@ -1,33 +1,85 @@
 //! Links models to provider cards for the pickers, Arena and outgoing requests.
 //!
 //! The rule itself is [`shale_core::resolve_provider_card`]. The UI also knows which card lists
-//! which model, and uses that only when it leaves a single answer. Everything else stays without
-//! an ID, and the request is held back until the user chooses.
+//! which model and which local servers a scan found, and uses that only when it leaves a single
+//! answer. Any other choice is stored as [`ProviderId::UNRESOLVED`], and the request is held back
+//! until the user chooses.
 
 use shale_core::{
-    EndpointClass, ProviderChoiceError, ProviderConfig, ProviderId, ProviderKind,
-    only_card_of_kind, resolve_provider_card,
+    DiscoveredRuntimeSummary, EndpointClass, LOCAL_PRIVATE_PRESET_ID, ProviderChoiceError,
+    ProviderConfig, ProviderId, ProviderKind, only_card_of_kind, resolve_provider_card,
 };
 
-use crate::state::{ShaleUiState, normalize_endpoint_url};
+use crate::state::ShaleUiState;
+
+/// Returns whether two endpoint URLs reach the same server.
+///
+/// `localhost` and `127.0.0.1` are the same machine, and a trailing `/v1` names the same server.
+fn is_same_endpoint(a: &str, b: &str) -> bool {
+    normalize_endpoint_url(a) == normalize_endpoint_url(b)
+}
+
+fn normalize_endpoint_url(url: &str) -> String {
+    let url = url.trim().trim_end_matches('/').to_ascii_lowercase();
+    let url = url.strip_suffix("/v1").unwrap_or(&url);
+    if let Some((scheme, rest)) = url.split_once("://")
+        && let Some(tail) = rest.strip_prefix("localhost")
+        && (tail.is_empty() || tail.starts_with([':', '/']))
+    {
+        return format!("{scheme}://127.0.0.1{tail}");
+    }
+    url.to_owned()
+}
+
+/// Returns whether a scan result is the server that requests to `card` reach.
+fn is_runtime_of_card(runtime: &DiscoveredRuntimeSummary, card: &ProviderConfig) -> bool {
+    let address = match runtime.base_url.trim() {
+        "" => runtime.kind.default_base_url(),
+        url => url,
+    };
+    runtime.kind == card.kind
+        && !address.is_empty()
+        && is_same_endpoint(address, card.effective_base_url())
+}
 
 impl ShaleUiState {
+    /// Returns the running server that the last scan found at the address of `card`.
+    pub(crate) fn online_runtime_of_card(
+        &self,
+        card: &ProviderConfig,
+    ) -> Option<&DiscoveredRuntimeSummary> {
+        self.discovered_runtimes
+            .iter()
+            .find(|r| r.online && is_runtime_of_card(r, card))
+    }
+
+    /// Returns the card for a server that a scan found, if the user has set one up.
+    pub(crate) fn card_of_runtime(
+        &self,
+        runtime: &DiscoveredRuntimeSummary,
+    ) -> Option<&ProviderConfig> {
+        self.providers
+            .iter()
+            .find(|card| is_runtime_of_card(runtime, card))
+    }
+
     /// Returns whether the model is known to be served by `card`.
     fn card_lists_model(&self, card: &ProviderConfig, model_id: &str) -> bool {
-        if self
-            .models_by_provider_id
+        self.models_by_provider_id
             .get(&card.id)
             .is_some_and(|list| list.iter().any(|m| m.id == model_id))
-        {
-            return true;
-        }
-        self.discovered_runtimes.iter().any(|r| {
-            r.online
-                && r.kind == card.kind
-                && r.models.iter().any(|m| m.id == model_id)
-                && normalize_endpoint_url(&r.base_url)
-                    == normalize_endpoint_url(card.effective_base_url())
-        })
+            || self
+                .online_runtime_of_card(card)
+                .is_some_and(|r| r.models.iter().any(|m| m.id == model_id))
+    }
+
+    /// Returns whether a scan found the model only on servers other than that of `card`.
+    pub(crate) fn is_model_of_another_server(&self, card: &ProviderConfig, model_id: &str) -> bool {
+        // Runtimes first: they rule out hosted kinds without a search in their long model lists.
+        self.discovered_runtimes
+            .iter()
+            .any(|r| r.online && r.kind == card.kind && r.models.iter().any(|m| m.id == model_id))
+            && !self.card_lists_model(card, model_id)
     }
 
     /// Returns the one card of `kind` that lists the model.
@@ -47,20 +99,103 @@ impl ShaleUiState {
     /// Returns the card a model of `kind` belongs to, or `None` if that is unclear.
     #[must_use]
     pub fn card_for_model(&self, kind: ProviderKind, model_id: &str) -> Option<&ProviderConfig> {
+        // The model may be meant to run on a scanned server that has no card. Such a request may
+        // go to no other card, local or hosted.
+        let is_on_server_without_card = self.discovered_runtimes.iter().any(|r| {
+            r.online
+                && r.kind == kind
+                && r.models.iter().any(|m| m.id == model_id)
+                && self.card_of_runtime(r).is_none()
+        });
+        if is_on_server_without_card {
+            return None;
+        }
         if let Some(card) = self.card_listing_model(kind, model_id) {
             return Some(card);
         }
         let card = only_card_of_kind(&self.providers, kind)?;
-        // A scan can find a server on this machine that has no card. Its models are in the
-        // catalog, but no card lists them. They must not be linked to a hosted card.
-        let may_be_a_scanned_server = kind == ProviderKind::OpenAiCompatible
-            && card.endpoint_class() == EndpointClass::Hosted
+        // Additional windows receive the models of a scan, but not the addresses. A model in the
+        // catalog that the only card does not list may come from such a server.
+        let may_be_of_another_server = kind == ProviderKind::OpenAiCompatible
             && !self.card_lists_model(card, model_id)
             && self
                 .models
                 .iter()
                 .any(|m| m.provider_kind == kind && m.id == model_id);
-        (!may_be_a_scanned_server).then_some(card)
+        (!may_be_of_another_server).then_some(card)
+    }
+
+    /// Returns the ID to store when the user picks a model, given the card the picker showed.
+    ///
+    /// An unclear card is stored as [`ProviderId::UNRESOLVED`] and not as a missing ID. After a
+    /// restart the scan result is gone, and a missing ID would then fall to the only card left.
+    pub(crate) fn picked_provider_id(
+        &self,
+        provider_id: Option<ProviderId>,
+        kind: ProviderKind,
+        model_id: &str,
+    ) -> Option<ProviderId> {
+        if provider_id.is_some() || !self.providers.iter().any(|c| c.kind == kind) {
+            return provider_id;
+        }
+        Some(
+            self.card_for_model(kind, model_id)
+                .map_or(ProviderId::UNRESOLVED, |c| c.id),
+        )
+    }
+
+    /// Returns the ID to store when a preset switches to `kind`.
+    ///
+    /// The active card stays if it fits. Otherwise there must be exactly one that does. "Local
+    /// Private" accepts only cards on this computer or the local network. Which OpenAI-compatible
+    /// card a preset means is not recorded yet (#571), so for those the ID stays as it is.
+    pub(crate) fn provider_id_for_preset(&self, kind: ProviderKind) -> Option<ProviderId> {
+        if kind == ProviderKind::OpenAiCompatible || !self.providers.iter().any(|c| c.kind == kind)
+        {
+            return self.active_provider_id;
+        }
+        let fitting: Vec<ProviderId> = self
+            .providers
+            .iter()
+            .filter(|c| {
+                c.kind == kind
+                    && (!self.must_stay_local(kind) || c.endpoint_class() == EndpointClass::Local)
+            })
+            .map(|c| c.id)
+            .collect();
+        match (self.active_provider_id, fitting.as_slice()) {
+            (Some(active), _) if fitting.contains(&active) => Some(active),
+            (_, [only]) => Some(*only),
+            _ => Some(ProviderId::UNRESOLVED),
+        }
+    }
+
+    /// Whether "Local Private" is active and `kind` is a local runtime, so that a hosted address
+    /// would break the promise of the preset.
+    pub(crate) fn must_stay_local(&self, kind: ProviderKind) -> bool {
+        kind.is_local() && self.active_preset_id == Some(LOCAL_PRIVATE_PRESET_ID)
+    }
+
+    /// Refuses a hosted card while "Local Private" is active.
+    fn check_stays_local(
+        &self,
+        provider_id: Option<ProviderId>,
+        kind: ProviderKind,
+    ) -> Result<Option<ProviderId>, ProviderChoiceError> {
+        if !self.must_stay_local(kind) {
+            return Ok(provider_id);
+        }
+        if !self.providers_loaded {
+            return Err(ProviderChoiceError::StillLoading);
+        }
+        let is_hosted = self
+            .providers
+            .iter()
+            .any(|c| Some(c.id) == provider_id && c.endpoint_class() == EndpointClass::Hosted);
+        if is_hosted {
+            return Err(ProviderChoiceError::NotLocal(kind));
+        }
+        Ok(provider_id)
     }
 
     /// Returns the cards under which a picker offers a catalog model that no card lists.
@@ -77,7 +212,11 @@ impl ShaleUiState {
         }
         self.providers
             .iter()
-            .filter(|c| c.kind == kind && kind != ProviderKind::OpenAiCompatible)
+            .filter(|c| {
+                c.kind == kind
+                    && kind != ProviderKind::OpenAiCompatible
+                    && !self.is_model_of_another_server(c, model_id)
+            })
             .collect()
     }
 
@@ -91,6 +230,9 @@ impl ShaleUiState {
         kind: ProviderKind,
         model_id: &str,
     ) -> Result<Option<ProviderId>, ProviderChoiceError> {
+        if provider_id == Some(ProviderId::UNRESOLVED) {
+            return Err(ProviderChoiceError::NotSetUp(kind));
+        }
         // Until the engine has reported the stored cards, only the engine can decide. It applies
         // the same rule and returns the prompt if the card is unclear.
         if !self.providers_loaded || !self.providers.iter().any(|c| c.kind == kind) {
@@ -117,11 +259,9 @@ impl ShaleUiState {
     /// # Errors
     /// Returns [`ProviderChoiceError`] if the user has to choose.
     pub fn active_request_provider_id(&self) -> Result<Option<ProviderId>, ProviderChoiceError> {
-        self.request_provider_id(
-            self.active_provider_id,
-            self.active_provider,
-            &self.active_model_id,
-        )
+        let kind = self.active_provider;
+        let id = self.request_provider_id(self.active_provider_id, kind, &self.active_model_id)?;
+        self.check_stays_local(id, kind)
     }
 
     /// [`Self::request_provider_id`] for the model selected in Quick Ask.
@@ -134,11 +274,10 @@ impl ShaleUiState {
         let chat_id = self.active_provider_id.filter(|_| {
             self.active_provider == quick_ask.provider && self.active_model_id == quick_ask.model_id
         });
-        self.request_provider_id(
-            quick_ask.provider_id.or(chat_id),
-            quick_ask.provider,
-            &quick_ask.model_id,
-        )
+        let kind = quick_ask.provider;
+        let id =
+            self.request_provider_id(quick_ask.provider_id.or(chat_id), kind, &quick_ask.model_id)?;
+        self.check_stays_local(id, kind)
     }
 }
 
@@ -214,9 +353,10 @@ mod tests {
             state.select_model(COMPATIBLE, "shared");
             assert_eq!(state.active_request_provider_id(), Ok(Some(hosted.id)));
             state.select_model(COMPATIBLE, "unlisted");
+            assert_eq!(state.active_provider_id, Some(ProviderId::UNRESOLVED));
             assert_eq!(
                 state.active_request_provider_id(),
-                Err(ProviderChoiceError::Unclear(COMPATIBLE))
+                Err(ProviderChoiceError::NotSetUp(COMPATIBLE))
             );
         }
     }
@@ -301,9 +441,215 @@ mod tests {
             state.select_quick_ask_model(None, COMPATIBLE, "vllm-model");
             assert_eq!(
                 state.quick_ask_request_provider_id(),
-                Err(ProviderChoiceError::Unclear(COMPATIBLE))
+                Err(ProviderChoiceError::NotSetUp(COMPATIBLE))
             );
         }
+    }
+
+    fn scanned(kind: ProviderKind, base_url: &str, model_id: &str) -> DiscoveredRuntimeSummary {
+        DiscoveredRuntimeSummary {
+            preset_id: "scanned".into(),
+            display_name: format!("Server at {base_url}"),
+            kind,
+            base_url: base_url.into(),
+            online: true,
+            models: vec![ModelInfo {
+                provider_kind: kind,
+                ..model(model_id)
+            }],
+            detected_server: None,
+        }
+    }
+
+    /// Reports a scan as the engine does: the models of each server, then all servers.
+    fn scan(state: &mut ShaleUiState, runtimes: Vec<DiscoveredRuntimeSummary>) {
+        for runtime in &runtimes {
+            let _ = state.apply_core_event(CoreEvent::ModelsUpdated {
+                provider_id: None,
+                provider: runtime.kind,
+                models: runtime.models.clone(),
+            });
+        }
+        let _ = state.apply_core_event(CoreEvent::LocalRuntimesDiscovered { runtimes });
+    }
+
+    /// Picks a model as the model picker does.
+    fn pick(state: &mut ShaleUiState, model_id: &str) {
+        let options = state.model_picker_options();
+        let option = options.iter().find(|o| o.model_id == model_id);
+        let option = option.expect("model is offered");
+        assert_eq!(option.status_label, "Local · Online");
+        state.select_model_with_provider(option.provider_id, option.provider, model_id);
+    }
+
+    #[test]
+    fn scanned_servers_without_a_card_are_refused_also_after_a_restart() {
+        // The only card is hosted, on another machine, or a proxy on this one.
+        for only_url in [HOSTED_URL, "https://gpu.lan/v1", "http://127.0.0.1:4000/v1"] {
+            let only = compatible_card(only_url);
+            for picked in ["llama-model", "vllm-model"] {
+                let mut state = state_with(&[&only]);
+                scan(
+                    &mut state,
+                    vec![
+                        scanned(COMPATIBLE, "http://127.0.0.1:8080/v1", "llama-model"),
+                        scanned(COMPATIBLE, LOCAL_URL, "vllm-model"),
+                    ],
+                );
+                // Neither server may take a default Arena column.
+                assert!(
+                    state
+                        .default_arena_targets()
+                        .iter()
+                        .all(|t| t.provider_kind != COMPATIBLE || t.provider_id == Some(only.id))
+                );
+                pick(&mut state, picked);
+                let refused = Err(ProviderChoiceError::NotSetUp(COMPATIBLE));
+                assert_eq!(state.active_request_provider_id(), refused);
+                assert_eq!(state.quick_ask_request_provider_id(), refused);
+
+                let preferences = state.to_preferences();
+                let mut restarted = state_with(&[&only]);
+                let _ = restarted.apply_core_event(CoreEvent::PreferencesLoaded { preferences });
+                assert_eq!(restarted.active_model_id, picked);
+                assert_eq!(restarted.active_request_provider_id(), refused);
+                assert_eq!(restarted.quick_ask_request_provider_id(), refused);
+            }
+        }
+    }
+
+    #[test]
+    fn localhost_and_the_loopback_address_are_the_same_server() {
+        let local = compatible_card("http://localhost:8000/v1/");
+        let hosted = compatible_card(HOSTED_URL);
+        let mut state = state_with(&[&hosted, &local]);
+        scan(
+            &mut state,
+            vec![scanned(COMPATIBLE, LOCAL_URL, "vllm-model")],
+        );
+        pick(&mut state, "vllm-model");
+        assert_eq!(state.active_request_provider_id(), Ok(Some(local.id)));
+
+        assert!(!is_same_endpoint(
+            "http://localhost:8000",
+            "http://localhost:8001"
+        ));
+        assert!(!is_same_endpoint(
+            "http://localhost.example.com",
+            "http://127.0.0.1.example.com"
+        ));
+    }
+
+    #[test]
+    fn removed_card_is_not_replaced_by_the_only_one_left() {
+        let vllm = compatible_card(LOCAL_URL);
+        let proxy = compatible_card("http://127.0.0.1:4000/v1");
+        let mut state = state_with(&[&vllm, &proxy]);
+        list_models(&mut state, Some(vllm.id), "vllm-model");
+        state.select_model_with_provider(Some(vllm.id), COMPATIBLE, "vllm-model");
+        assert_eq!(state.active_request_provider_id(), Ok(Some(vllm.id)));
+        state.providers.retain(|c| c.id != vllm.id);
+        assert_eq!(
+            state.active_request_provider_id(),
+            Err(ProviderChoiceError::Unavailable(COMPATIBLE))
+        );
+    }
+
+    fn set_ollama_url(state: &mut ShaleUiState, base_url: &str) -> ProviderId {
+        let mut providers = state.providers.clone();
+        let ollama = providers
+            .iter_mut()
+            .find(|c| c.kind == ProviderKind::Ollama)
+            .expect("Ollama card");
+        ollama.base_url = base_url.into();
+        let id = ollama.id;
+        let _ = state.apply_core_event(CoreEvent::ProvidersUpdated {
+            providers,
+            configured_keys: Vec::new(),
+            configured_provider_ids: Vec::new(),
+        });
+        id
+    }
+
+    #[test]
+    fn local_ollama_models_are_not_offered_on_a_hosted_ollama_card() {
+        let mut state = ShaleUiState::default();
+        let hosted = set_ollama_url(&mut state, "https://ollama.example.com");
+        scan(
+            &mut state,
+            vec![scanned(
+                ProviderKind::Ollama,
+                "http://127.0.0.1:11434",
+                "local-model",
+            )],
+        );
+        let quick_ask = state.quick_ask_model_options();
+        assert!(
+            quick_ask
+                .iter()
+                .all(|o| o.model_id != "local-model" || o.provider_id != Some(hosted))
+        );
+        let options = state.model_picker_options();
+        for option in options.iter().filter(|o| o.provider_id == Some(hosted)) {
+            assert_ne!(option.model_id, "local-model");
+            assert!(option.status_label.starts_with("Hosted"));
+        }
+        let card = state.providers.iter().find(|c| c.id == hosted).unwrap();
+        assert!(state.provider_status_badge(card).starts_with("Hosted"));
+
+        pick(&mut state, "local-model");
+        assert_eq!(
+            state.active_request_provider_id(),
+            Err(ProviderChoiceError::NotSetUp(ProviderKind::Ollama))
+        );
+
+        // With the card on this computer, the same pick goes there.
+        let local = set_ollama_url(&mut state, "http://localhost:11434");
+        pick(&mut state, "local-model");
+        assert_eq!(state.active_request_provider_id(), Ok(Some(local)));
+    }
+
+    #[test]
+    fn local_private_never_uses_a_hosted_card() {
+        let kind = ProviderKind::Ollama;
+        let presets = shale_core::builtin_presets();
+        let preset = presets
+            .iter()
+            .find(|p| p.id == LOCAL_PRIVATE_PRESET_ID)
+            .expect("Local Private");
+        let model_id = preset.default_model.clone().expect("model");
+
+        let mut state = state_with(&[]);
+        let ollama = set_ollama_url(&mut state, "https://ollama.example.com");
+        // The hosted card lists the model of the preset, and Chat is already on it.
+        let _ = state.apply_core_event(CoreEvent::ModelsUpdated {
+            provider_id: Some(ollama),
+            provider: kind,
+            models: vec![ModelInfo {
+                provider_kind: kind,
+                ..model(&model_id)
+            }],
+        });
+        state.select_model_with_provider(Some(ollama), kind, model_id.clone());
+        assert_eq!(state.active_request_provider_id(), Ok(Some(ollama)));
+        state.apply_preset(preset);
+        assert_eq!(state.active_provider_id, Some(ProviderId::UNRESOLVED));
+        assert!(state.active_request_provider_id().is_err());
+        assert!(state.quick_ask_request_provider_id().is_err());
+
+        // Settings saved before cards had IDs, and a card whose address changed later.
+        for saved in [None, Some(ollama)] {
+            state.active_provider_id = saved;
+            state.sync_quick_ask_model();
+            let refused = Err(ProviderChoiceError::NotLocal(kind));
+            assert_eq!(state.active_request_provider_id(), refused);
+            assert_eq!(state.quick_ask_request_provider_id(), refused);
+        }
+
+        set_ollama_url(&mut state, "http://192.168.1.20:11434");
+        state.apply_preset(preset);
+        assert_eq!(state.active_request_provider_id(), Ok(Some(ollama)));
+        assert_eq!(state.quick_ask_request_provider_id(), Ok(Some(ollama)));
     }
 
     #[test]
@@ -349,6 +695,7 @@ mod tests {
         let ollama = only_card_of_kind(&state.providers, ProviderKind::Ollama).map(|c| c.id);
         assert_eq!(state.active_request_provider_id(), Ok(ollama));
 
+        // A custom endpoint is never guessed from the ID of another kind.
         state.active_provider_id = ollama;
         state.active_provider = COMPATIBLE;
         assert_eq!(

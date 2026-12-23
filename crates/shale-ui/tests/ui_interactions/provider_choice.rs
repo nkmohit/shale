@@ -1,5 +1,7 @@
 use shale_core::{ProviderConfig, ReturnedPromptSource};
 
+use shale_ui::state::SubmittedPrompt;
+
 use super::helpers::*;
 use super::*;
 
@@ -48,6 +50,12 @@ fn unclear_provider_sends_nothing_and_keeps_the_prompts(cx: &mut TestAppContext)
                 .any(|n| n.title == "Choose a Provider")
         };
         assert!(asked(cx), "the user must be asked to choose");
+        let notifications = &view.read(cx).state().notifications;
+        assert!(
+            notifications
+                .iter()
+                .any(|n| n.message.contains("some-model"))
+        );
 
         window.click("titlebar-quick-ask", cx);
         window.render_frame(cx);
@@ -94,7 +102,11 @@ fn returned_prompt_goes_back_only_to_the_window_that_sent_it(cx: &mut TestAppCon
             .unwrap()
             .conversation()
             .active_leaf;
-        state.submitted_chat_prompt = submitted_here.then(|| "secret".to_owned());
+        state.submitted_chat_prompt = submitted_here.then(|| SubmittedPrompt {
+            conversation_id: Some(conversation_id),
+            editing_message_id: edited,
+            content: "secret".to_owned(),
+        });
         let (handle, view, _commands) = mount_window(cx, state);
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -129,4 +141,123 @@ fn returned_prompt_goes_back_only_to_the_window_that_sent_it(cx: &mut TestAppCon
         })
         .unwrap();
     }
+}
+
+/// The engine accepted the prompt, so the same text from another window is not this one's.
+#[gpui_kit::test]
+fn accepted_prompt_is_not_taken_from_another_window(cx: &mut TestAppContext) {
+    let state = state_with_unclear_model();
+    let conversation_id = state.active_tree.as_ref().unwrap().conversation().id;
+    let tree = state.active_tree.clone().unwrap();
+    let edited = tree.conversation().active_leaf.unwrap();
+    let mut edited_tree = tree.clone();
+    edited_tree
+        .edit_and_branch(edited, "secret".to_owned(), Vec::new())
+        .expect("edit");
+    let (handle, view, _commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        for editing_message_id in [None, Some(edited)] {
+            let submit = |cx: &mut gpui_kit::App| {
+                view.update(cx, |v, _| {
+                    v.state_mut().submitted_chat_prompt = Some(SubmittedPrompt {
+                        conversation_id: Some(conversation_id),
+                        editing_message_id,
+                        content: "secret".into(),
+                    });
+                });
+            };
+            submit(cx);
+            // A refused edit reloads the stored chat first. That is no acceptance.
+            let reloaded = CoreEvent::ConversationLoaded {
+                tree: Box::new(tree.clone()),
+            };
+            view.update(cx, |v, cx| v.apply_core_event(reloaded, window, cx));
+            assert!(view.read(cx).state().submitted_chat_prompt.is_some());
+
+            let accepted = if editing_message_id.is_some() {
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(edited_tree.clone()),
+                }
+            } else {
+                CoreEvent::MessageAdded {
+                    conversation_id,
+                    message: Box::new(Message::user(conversation_id, Some(edited), "secret")),
+                }
+            };
+            view.update(cx, |v, cx| {
+                v.apply_core_event(accepted, window, cx);
+                v.apply_core_event(
+                    CoreEvent::PromptReturned {
+                        source: ReturnedPromptSource::Chat {
+                            conversation_id,
+                            editing_message_id,
+                        },
+                        content: "secret".into(),
+                        attachments: Vec::new(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+            assert_eq!(
+                view.read(cx).composer_input().read(cx).value().to_string(),
+                ""
+            );
+            assert_eq!(view.read(cx).state().editing_message_id, None);
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn unclear_arena_column_holds_back_only_itself(cx: &mut TestAppContext) {
+    let mut state = state_with_unclear_model();
+    let known = state
+        .providers
+        .iter()
+        .find(|c| c.base_url.contains("127.0.0.1:8000"))
+        .unwrap()
+        .id;
+    let column = |provider_id| shale_core::ArenaTarget {
+        provider_id,
+        provider_kind: ProviderKind::OpenAiCompatible,
+        model_id: "some-model".into(),
+        params: shale_core::ModelParams::default(),
+    };
+    state.mode = AppMode::Arena;
+    state.arena_slots_customized = true;
+    state.arena_slots = vec![column(None), column(None)];
+    let (handle, view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        let input = view.read(cx).arena_composer_input().clone();
+        input.update(cx, |s, cx| s.set_value("secret", window, cx));
+        window.render_frame(cx);
+        let runs = || {
+            let commands = commands.lock().unwrap();
+            let runs = commands.iter().filter_map(|c| match c {
+                AppCommand::RunArena { targets, .. } => Some(targets.clone()),
+                _ => None,
+            });
+            runs.collect::<Vec<_>>()
+        };
+        window.click("arena-run-btn", cx);
+        window.render_frame(cx);
+        assert!(runs().is_empty(), "no column has a card");
+        assert_eq!(input.read(cx).value().to_string(), "secret");
+
+        view.update(cx, |v, _| {
+            v.state_mut().arena_slots[0] = column(Some(known));
+        });
+        window.click("arena-run-btn", cx);
+        window.render_frame(cx);
+        let ids: Vec<_> = runs()[0].iter().map(|t| t.provider_id).collect();
+        assert_eq!(ids, [Some(known), Some(shale_core::ProviderId::UNRESOLVED)]);
+        let notifications = &view.read(cx).state().notifications;
+        assert!(
+            notifications
+                .iter()
+                .any(|n| n.message.starts_with("Column 2 (some-model)"))
+        );
+    })
+    .unwrap();
 }

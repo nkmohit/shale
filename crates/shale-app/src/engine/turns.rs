@@ -72,7 +72,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
                 content,
                 attachments,
             });
-            state.ask_for_provider(reason);
+            state.ask_for_provider(format!("{model_id}: {reason}"));
             return;
         }
     };
@@ -242,7 +242,7 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
                 content: new_content,
                 attachments,
             });
-            state.ask_for_provider(reason);
+            state.ask_for_provider(format!("{model_id}: {reason}"));
             return;
         }
     };
@@ -342,7 +342,7 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
     let provider_id = match state.choose_provider(provider_id, provider).await {
         Ok(id) => id,
         Err(reason) => {
-            state.ask_for_provider(reason);
+            state.ask_for_provider(format!("{model_id}: {reason}"));
             return;
         }
     };

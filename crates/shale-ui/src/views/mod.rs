@@ -57,7 +57,7 @@ use crate::actions::{
 use crate::state::{
     AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, MentionEntry,
     ModelPickerOption, ModelPickerTarget, PendingSend, ProviderPreset, ReturnedPrompt, SendMode,
-    SettingsTab, ShaleUiState, SlashMenuItem,
+    SettingsTab, ShaleUiState, SlashMenuItem, SubmittedPrompt,
 };
 use crate::theme::{
     ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_typography,
@@ -1179,6 +1179,9 @@ impl ShaleRootView {
         if let Some(persisted_conv_id) = effect.flush_pending_send
             && let Some(pending) = self.state.pending_send.take()
         {
+            if let Some(sent) = &mut self.state.submitted_chat_prompt {
+                sent.conversation_id = Some(persisted_conv_id);
+            }
             self.emit_command(AppCommand::SendMessage {
                 conversation_id: persisted_conv_id,
                 parent_id: None,
@@ -3822,17 +3825,15 @@ impl ShaleRootView {
     ) -> Result<Option<ProviderId>, ProviderChoiceError> {
         let choice = self.state.active_request_provider_id();
         if let Err(err) = choice {
-            self.ask_for_provider(err, cx);
+            let message = format!("{}: {err}", self.state.active_model_id);
+            self.ask_for_provider(message, cx);
         }
         choice
     }
 
-    fn ask_for_provider(&mut self, err: ProviderChoiceError, cx: &mut Context<Self>) {
-        self.state.push_notification(
-            NotificationLevel::Warning,
-            "Choose a Provider",
-            err.to_string(),
-        );
+    fn ask_for_provider(&mut self, message: String, cx: &mut Context<Self>) {
+        self.state
+            .push_notification(NotificationLevel::Warning, "Choose a Provider", message);
         cx.notify();
     }
 
@@ -3918,7 +3919,8 @@ impl ShaleRootView {
             Ok(id) => id,
             Err(err) => {
                 self.state.quick_ask.prompt = prompt;
-                self.state.quick_ask.error = Some(err.to_string());
+                self.state.quick_ask.error =
+                    Some(format!("{}: {err}", self.state.quick_ask.model_id));
                 cx.notify();
                 return;
             }
@@ -3988,7 +3990,8 @@ impl ShaleRootView {
             Err(_) if can_promote_answer => None,
             Err(err) => {
                 self.state.quick_ask.prompt = prompt;
-                self.state.quick_ask.error = Some(err.to_string());
+                self.state.quick_ask.error =
+                    Some(format!("{}: {err}", self.state.quick_ask.model_id));
                 cx.notify();
                 return;
             }
@@ -4019,7 +4022,11 @@ impl ShaleRootView {
         if response.trim().is_empty() {
             // Queue pending send so the engine creates a persisted conversation and immediately streams a reply
             let title: String = prompt.chars().take(48).collect();
-            self.state.submitted_chat_prompt = Some(prompt.clone());
+            self.state.submitted_chat_prompt = Some(SubmittedPrompt {
+                conversation_id: None,
+                editing_message_id: None,
+                content: prompt.clone(),
+            });
             self.state.pending_send = Some(PendingSend {
                 content: prompt,
                 attachments: Vec::new(),
@@ -5304,7 +5311,11 @@ impl ShaleRootView {
         let Ok(provider_id) = self.chat_request_provider(cx) else {
             return;
         };
-        self.state.submitted_chat_prompt = Some(content.clone());
+        self.state.submitted_chat_prompt = Some(SubmittedPrompt {
+            conversation_id: self.state.active_tree.as_ref().map(|t| t.conversation().id),
+            editing_message_id: self.state.editing_message_id,
+            content: content.clone(),
+        });
         self.state.slash_menu_open = false;
         self.state.mention_menu_open = false;
         self.state.mention_trigger = None;
@@ -5499,7 +5510,9 @@ impl ShaleRootView {
             return;
         }
         self.state.pending_arena_over_budget_confirm = false;
-        for target in &mut targets {
+        // An unclear column holds back only itself. The engine shows the reason in that column.
+        let mut refused = Vec::new();
+        for (index, target) in targets.iter_mut().enumerate() {
             match self.state.request_provider_id(
                 target.provider_id,
                 target.provider_kind,
@@ -5507,9 +5520,17 @@ impl ShaleRootView {
             ) {
                 Ok(id) => target.provider_id = id,
                 Err(err) => {
-                    self.ask_for_provider(err, cx);
-                    return;
+                    // The engine cannot see which card lists the model and might accept a
+                    // missing ID, so the column must say that it is undecided.
+                    target.provider_id.get_or_insert(ProviderId::UNRESOLVED);
+                    refused.push(format!("Column {} ({}): {err}", index + 1, target.model_id));
                 }
+            }
+        }
+        if !refused.is_empty() {
+            self.ask_for_provider(refused.join("\n"), cx);
+            if refused.len() == targets.len() {
+                return;
             }
         }
         self.state.submitted_arena_prompt = Some(prompt.clone());

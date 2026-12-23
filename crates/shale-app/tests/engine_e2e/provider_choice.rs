@@ -30,7 +30,6 @@ fn all_requests(
     conversation_id: ConversationId,
     user_id: MessageId,
     assistant_id: MessageId,
-    known: ProviderId,
     provider_id: Option<ProviderId>,
 ) -> Vec<(&'static str, AppCommand, HeldBack)> {
     let model_id = || "mock-model".to_owned();
@@ -125,10 +124,9 @@ fn all_requests(
         ),
         (
             "arena",
-            // The clear column must not run without the unclear one.
             AppCommand::RunArena {
                 prompt: "secret".into(),
-                targets: vec![arena_target(Some(known)), arena_target(provider_id)],
+                targets: vec![arena_target(provider_id), arena_target(provider_id)],
             },
             HeldBack::Returned(ReturnedPromptSource::Arena, "secret".into()),
         ),
@@ -191,14 +189,10 @@ async fn unclear_card_holds_back_every_kind_of_request() {
         let assistant_id = before.conversation().active_leaf.unwrap();
         let user_id = before.get(assistant_id).unwrap().parent_id.unwrap();
 
-        for provider_id in [None, Some(ProviderId::new())] {
-            for (label, command, expected) in all_requests(
-                conversation_id,
-                user_id,
-                assistant_id,
-                cards[0].id,
-                provider_id,
-            ) {
+        for provider_id in [None, Some(ProviderId::new()), Some(ProviderId::UNRESOLVED)] {
+            for (label, command, expected) in
+                all_requests(conversation_id, user_id, assistant_id, provider_id)
+            {
                 handle.send(command).unwrap();
                 let mut returned = None;
                 let outcome = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
@@ -226,6 +220,57 @@ async fn unclear_card_holds_back_every_kind_of_request() {
             "a held back request must not leave messages behind"
         );
         assert_eq!(after.conversation().active_leaf, Some(assistant_id));
+
+        // In Arena, an unclear column holds back only itself and says why.
+        handle
+            .send(AppCommand::RunArena {
+                prompt: "hello".into(),
+                targets: vec![arena_target(None), arena_target(Some(cards[1].id))],
+            })
+            .unwrap();
+        let mut statuses = [None, None];
+        recv_until(&mut rx, Duration::from_secs(5), |ev| {
+            if let CoreEvent::ArenaColumnFinished {
+                column_index,
+                status,
+                ..
+            } = ev
+            {
+                statuses[column_index] = Some(status);
+            }
+            statuses.iter().all(Option::is_some).then_some(())
+        })
+        .await;
+        assert!(matches!(
+            statuses,
+            [Some(MessageStatus::Error(_)), Some(MessageStatus::Complete)]
+        ));
+        assert_eq!(served(), [1, 1]);
+
+        // Once the other card is removed, the one that is left must not take over.
+        handle
+            .send(AppCommand::DeleteProviderConfig {
+                provider_id: cards[1].id,
+            })
+            .unwrap();
+        recv_until(&mut rx, Duration::from_secs(5), |ev| {
+            matches!(ev, CoreEvent::ProvidersUpdated { .. }).then_some(())
+        })
+        .await;
+        handle
+            .send(AppCommand::RegenerateTitle {
+                conversation_id,
+                provider_id: Some(cards[1].id),
+                provider: KIND,
+                model_id: "mock-model".into(),
+            })
+            .unwrap();
+        recv_until(&mut rx, Duration::from_secs(5), |ev| {
+            matches!(ev, CoreEvent::Notification { title, .. } if title == "Choose a Provider")
+                .then_some(())
+        })
+        .await;
+        assert_eq!(served(), [1, 1]);
 
         handle.shutdown();
         for server in servers {
