@@ -1,0 +1,3 @@
+{"role":"user","content":"Line 1"}
+{"role":"assistant","content":"Line 2"}
+{"messages":[{"role":"user","content":"Fine-tune Q"},{"role":"assistant","content":"Fine-tune A"}]}

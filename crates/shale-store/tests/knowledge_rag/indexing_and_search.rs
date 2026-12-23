@@ -335,21 +335,121 @@ fn line_aware_chunking_and_unicode_citation_formatting() {
         },
     ];
 
-    let full = format_cited_context(&passages, 2_000);
+    let full = format_cited_context(&passages, 2_000).text;
     assert!(full.contains("[1] src/engine.rs:42-78"));
     assert!(full.contains("[2] docs/spec.md:10"));
     assert!(full.contains("Cite sources inline"));
 
     // Tight max_chars budgets with multi-byte UTF-8 must never panic or exceed limit.
     for budget in [0, 1, 5, 16, 40, 120, 220, 260] {
-        let formatted = format_cited_context(&passages, budget);
+        let formatted = format_cited_context(&passages, budget).text;
         assert!(
             formatted.chars().count() <= budget,
             "budget {budget} exceeded: {} chars",
             formatted.chars().count()
         );
     }
-    assert!(format_cited_context(&[], 500).is_empty());
+    assert!(format_cited_context(&[], 500).text.is_empty());
+}
+
+/// `(citation_index, header line range)` for every passage header in a prompt block.
+fn prompt_headers(text: &str) -> Vec<(usize, String)> {
+    text.lines()
+        .filter_map(|line| {
+            let (index, location) = line.strip_prefix('[')?.split_once("] src/")?;
+            let (_, range) = location.rsplit_once(':')?;
+            Some((index.parse().ok()?, range.to_owned()))
+        })
+        .collect()
+}
+
+#[test]
+fn cited_context_reports_only_emitted_passages_with_their_real_ranges() {
+    // Forty 50-character lines per passage, with characters that grow when escaped.
+    let excerpt = (0..40)
+        .map(|n| format!("line {n:02} <T> && {}", "x".repeat(35)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(excerpt.chars().count() >= 2_000);
+    let passages: Vec<CitedPassage> = (1..=6)
+        .map(|index| CitedPassage {
+            citation_index: index,
+            folder_id: "f1".into(),
+            relative_path: format!("src/file{index}.rs"),
+            start_line: 101,
+            end_line: 140,
+            excerpt: excerpt.clone(),
+            score: 0.5,
+        })
+        .collect();
+
+    for budget in [1_000, 3_000, 5_500, 8_000] {
+        let cited = format_cited_context(&passages, budget);
+        assert!(cited.text.chars().count() <= budget);
+        assert!(!cited.passages.is_empty() && cited.passages.len() < passages.len());
+
+        let reported: Vec<(usize, String)> = cited
+            .passages
+            .iter()
+            .map(|p| (p.citation_index, format!("{}-{}", p.start_line, p.end_line)))
+            .collect();
+        assert_eq!(prompt_headers(&cited.text), reported, "budget {budget}");
+
+        let (last, whole) = cited.passages.split_last().unwrap();
+        assert_eq!(whole, &passages[..whole.len()]);
+        if last.excerpt != excerpt {
+            assert!(last.excerpt.ends_with('…'));
+            assert_eq!(
+                last.end_line,
+                101 + last.excerpt.lines().count() - 1,
+                "range must match the shortened excerpt"
+            );
+            // The text cut never leaves a partial entity such as `&am` behind.
+            let body = cited.text.split("…\n</retrieved_document>").next().unwrap();
+            let tail = &body[body.rfind('&').unwrap()..];
+            assert!(tail.contains(';'), "split entity: {tail}");
+        }
+    }
+
+    // A small budget holds only the first few lines of the first passage.
+    assert!(format_cited_context(&passages, 1_000).passages[0].end_line < 115);
+
+    let all = format_cited_context(&passages, 100_000);
+    assert_eq!(all.passages, passages);
+}
+
+#[test]
+fn query_narrows_line_range_when_a_stored_chunk_exceeds_the_excerpt_cap() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("wide");
+    fs::create_dir_all(&root).unwrap();
+    // 30 lines of about 200 characters: one 6,000-character chunk, over the 4,000 cap.
+    let doc = (1..=30)
+        .map(|n| format!("L{n:02} zirconium {}", "y".repeat(185)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(root.join("wide.md"), &doc).unwrap();
+
+    let store = mem_store();
+    let folder = store.add_knowledge_folder("Wide", &root).unwrap();
+    assert_eq!(
+        store
+            .index_knowledge_folder(&folder.id)
+            .unwrap()
+            .chunks_written,
+        1
+    );
+
+    let result = store.query_knowledge(None, "zirconium", 5).unwrap();
+    let passage = &result.passages[0];
+    let last_line = passage.excerpt.lines().last().unwrap();
+    assert_eq!(passage.start_line, 1);
+    assert!(passage.end_line < 30);
+    assert!(
+        last_line.starts_with(&format!("L{:02} ", passage.end_line)),
+        "end_line {} does not match last excerpt line {last_line}",
+        passage.end_line
+    );
 }
 
 #[test]
@@ -516,4 +616,59 @@ Hybrid local retrieval combines BM25 lexical matching with 256-dim quantized emb
         let res = store.query_knowledge(None, nasty, 5);
         assert!(res.is_ok(), "adversarial query {nasty:?} failed: {res:?}");
     }
+}
+
+#[test]
+fn issue_294_out_of_domain_queries_rejected_while_preserving_vector_recall() {
+    let dir = tempdir().unwrap();
+    let docs_dir = dir.path().join("docs");
+    fs::create_dir_all(&docs_dir).unwrap();
+
+    fs::write(
+        docs_dir.join("ssrf_protection.md"),
+        "# SSRF Verification & Redirect Isolation\n\nValidate resolved DNS addresses before connecting to prevent cloud metadata leaks.\n",
+    )
+    .unwrap();
+    fs::write(
+        docs_dir.join("backup_restore.md"),
+        "# Quiescent Profile Backup\n\nClose Shale before copying shale.db to preserve transactional integrity.\n",
+    )
+    .unwrap();
+    fs::write(
+        docs_dir.join("scorer.rs"),
+        "pub fn computeHybridScore(rank: usize, cosine: f32) -> f32 {\n    // Cryptographic authentication and trigram quantization\n    1.0 / (60.0 + rank as f32) + cosine\n}\n",
+    )
+    .unwrap();
+
+    let store = mem_store();
+    let folder = store.add_knowledge_folder("Precision", &docs_dir).unwrap();
+    store.index_knowledge_folder(&folder.id).unwrap();
+
+    // Out-of-domain queries that share common English character trigrams
+    // (-ation, -ent, -er, -ure) must return zero false-positive citations.
+    for negative in [
+        "sourdough bread fermentation hydration temperature",
+        "kubernetes helm chart ingress controller tls",
+        "apollo lunar module descent propulsion telemetry",
+        "medieval gothic cathedral flying buttress limestone",
+    ] {
+        let res = store.query_knowledge(None, negative, 5).unwrap();
+        assert!(
+            res.passages.is_empty(),
+            "out-of-domain query {negative:?} should be rejected, got {:?}",
+            res.passages
+        );
+    }
+
+    // Legitimate pure lexical-vector queries (camelCase sub-token & partial stem)
+    // still retrieve the exact target document even without FTS5 exact token hits.
+    let camel = store.query_knowledge(None, "HybridScore", 5).unwrap();
+    assert_eq!(camel.passages.len(), 1);
+    assert_eq!(camel.passages[0].relative_path, "scorer.rs");
+
+    let morph = store
+        .query_knowledge(None, "authenticat cryptograph", 5)
+        .unwrap();
+    assert_eq!(morph.passages.len(), 1);
+    assert_eq!(morph.passages[0].relative_path, "scorer.rs");
 }
