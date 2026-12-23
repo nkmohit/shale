@@ -418,7 +418,7 @@ impl ShaleRootView {
                 }
                 ArtifactViewMode::Preview => (
                     "artifact-preview-view",
-                    self.render_preview_body(&rev, p, mono, cx),
+                    self.render_preview_body(&rev, effective_w, p, mono, cx),
                 ),
             };
 
@@ -1265,6 +1265,7 @@ impl ShaleRootView {
     fn render_preview_body(
         &self,
         rev: &ArtifactRevision,
+        pane_width: f32,
         p: ShalePalette,
         mono: SharedString,
         cx: &mut Context<Self>,
@@ -1303,10 +1304,13 @@ impl ShaleRootView {
                 rev.version,
                 rev.block_index
             );
+            // Account for container padding (`p(14)` -> 28px) and card border (2px).
+            let available_card_width = (pane_width - 30.0).max(180.0);
             container = container.child(render_mermaid_diagram_card_with_id_suffix(
                 &id_suffix,
                 &rev.content,
                 rev.closed,
+                Some(available_card_width),
                 p,
                 cx,
             ));

@@ -482,6 +482,65 @@ fn issue_57_zoom_5_percent_focus_rings_and_markdown_typography_wiring(cx: &mut T
 }
 
 #[gpui_kit::test]
+fn issue_351_theme_mono_and_prose_fonts_stay_resolved_across_switches_and_diffs(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Arena;
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Toggle Arena diff mode so both markdown code blocks and Myers diff rows render.
+        if window.try_find("arena-diff-toggle").is_some() {
+            window.click("arena-diff-toggle", cx);
+            window.render_frame(cx);
+        }
+
+        let initial_mono = cx.theme().mono_font_family.clone();
+        let initial_sans = cx.theme().font_family.clone();
+        assert!(!initial_mono.is_empty());
+        assert!(!initial_sans.is_empty());
+        assert_ne!(initial_mono.as_ref(), "Helvetica");
+        assert_eq!(
+            gpui_kit::base::Theme::global(cx).tokens.typography.mono,
+            initial_mono
+        );
+        assert_eq!(
+            gpui_kit::base::Theme::global(cx).tokens.typography.sans,
+            initial_sans
+        );
+
+        // Applying a custom theme with a missing mono/prose font resolves to fallbacks
+        // and propagates to both Theme and Base typography tokens.
+        let mut missing_font_theme = shale_ui::shale_light_tokens();
+        missing_font_theme.typography.mono_font = "Nonexistent Monospace Family".into();
+        missing_font_theme.typography.sans_font = "Nonexistent Prose Family".into();
+        view.update(cx, |v, cx| {
+            v.apply_named_theme(missing_font_theme, cx);
+        });
+        window.render_frame(cx);
+
+        assert_ne!(
+            cx.theme().mono_font_family.as_ref(),
+            "Nonexistent Monospace Family"
+        );
+        assert_ne!(cx.theme().mono_font_family.as_ref(), "Helvetica");
+        assert_ne!(cx.theme().font_family.as_ref(), "Nonexistent Prose Family");
+        assert_eq!(
+            gpui_kit::base::Theme::global(cx).tokens.typography.mono,
+            cx.theme().mono_font_family
+        );
+        assert_eq!(
+            gpui_kit::base::Theme::global(cx).tokens.typography.sans,
+            cx.theme().font_family
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn issue_358_all_builtin_themes_satisfy_wcag_aa_contrast_on_composited_surfaces(
     cx: &mut TestAppContext,
 ) {

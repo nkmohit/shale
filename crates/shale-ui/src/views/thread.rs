@@ -23,14 +23,43 @@ use shale_core::{
     ToolCallRecord,
 };
 
-use crate::motion::render_streaming_caret;
-use crate::state::{InChatFindField, estimate_tokens, strip_markdown_plain, word_count};
+use crate::motion::{
+    INSPECTOR_EXPANDED_WIDTH, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH,
+    render_streaming_caret,
+};
+use crate::state::{AppMode, InChatFindField, estimate_tokens, strip_markdown_plain, word_count};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut,
     popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features,
 };
+use crate::views::artifact_pane::compute_artifact_pane_effective_width;
 use crate::views::rich_blocks::uuid_element_key;
 use crate::views::{ShaleRootView, approval_args, keyed_focus_handle, tool_output_preview};
+
+/// Estimates the inner width available to full-width Mermaid cards inside
+/// the active chat thread column, accounting for the sidebar, inspector, artifact pane,
+/// row horizontal padding (`px_4`), the `760px` thread column cap, and the card border.
+#[must_use]
+pub(crate) fn estimate_thread_card_inner_width(
+    viewport_w: f32,
+    sidebar_collapsed: bool,
+    inspector_visible: bool,
+    artifact_pane_width: f32,
+) -> f32 {
+    let sidebar_w = if sidebar_collapsed {
+        SIDEBAR_COLLAPSED_WIDTH
+    } else {
+        SIDEBAR_EXPANDED_WIDTH
+    };
+    let inspector_w = if inspector_visible {
+        INSPECTOR_EXPANDED_WIDTH
+    } else {
+        0.0
+    };
+    let thread_pane_w = (viewport_w - sidebar_w - inspector_w - artifact_pane_width).max(200.0);
+    let row_inner_w = (thread_pane_w - 32.0).min(760.0);
+    (row_inner_w - 2.0).max(180.0)
+}
 
 impl ShaleRootView {
     pub(crate) fn render_thread(
@@ -567,6 +596,28 @@ fn render_message_row(
         let reduced_motion = root.is_reduced_motion(cx);
         let prose_size_px = root.state.prose_size_px;
         let line_height = root.state.line_height;
+        let viewport_w: f32 = window.viewport_size().width.into();
+        let show_artifact_pane = root.state.mode == AppMode::Chat && root.state.artifact_pane.open;
+        let inspector_visible = root.state.mode == AppMode::Chat
+            && !(show_artifact_pane
+                && viewport_w < crate::state::ARTIFACT_PANE_AUTO_COLLAPSE_WIDTH)
+            && !root.effective_inspector_collapsed(window);
+        let artifact_w = if show_artifact_pane {
+            compute_artifact_pane_effective_width(
+                viewport_w,
+                root.state.sidebar_collapsed,
+                inspector_visible,
+                root.state.artifact_pane.width_px,
+            )
+        } else {
+            0.0
+        };
+        let available_card_width = estimate_thread_card_inner_width(
+            viewport_w,
+            root.state.sidebar_collapsed,
+            inspector_visible,
+            artifact_w,
+        );
         let raw_body_el = if content_find_matches.is_empty() {
             let shared_content: SharedString = if msg.content.is_empty() {
                 SharedString::new_static("")
@@ -583,6 +634,7 @@ fn render_message_row(
                 Some(view.downgrade()),
                 prose_size_px,
                 line_height,
+                Some(available_card_width),
                 p,
                 cx,
             )
@@ -598,6 +650,7 @@ fn render_message_row(
                 reduced_motion,
                 prose_size_px,
                 line_height,
+                Some(available_card_width),
                 p,
                 cx,
             )
@@ -2476,6 +2529,7 @@ fn render_highlighted_message_body(
     reduced_motion: bool,
     prose_size_px: f32,
     line_height: f32,
+    available_width: Option<f32>,
     p: ShalePalette,
     cx: &App,
 ) -> gpui_kit::AnyElement {
@@ -2678,6 +2732,7 @@ fn render_highlighted_message_body(
                         None,
                         prose_size_px,
                         line_height,
+                        available_width,
                         p,
                         cx,
                     ));

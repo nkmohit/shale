@@ -13,11 +13,13 @@ use std::sync::Arc;
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, ClipboardItem, ElementId, FontWeight, Hsla, IntoElement, ParentElement as _,
-    PathBuilder, SharedString, Styled as _, WeakEntity, canvas, div, point, prelude::*, px,
+    PathBuilder, ScrollHandle, SharedString, Styled as _, WeakEntity, Window, canvas, div, point,
+    prelude::*, px,
 };
 use shale_core::MessageId;
 use shale_core::markdown::{MarkdownBlockKind, RichBlock, split_rich_blocks};
@@ -537,6 +539,7 @@ pub(crate) fn render_rich_message_body(
     workspace: Option<WeakEntity<ShaleRootView>>,
     prose_size_px: f32,
     line_height: f32,
+    available_width: Option<f32>,
     p: ShalePalette,
     cx: &App,
 ) -> AnyElement {
@@ -642,8 +645,16 @@ pub(crate) fn render_rich_message_body(
             RichBlock::Mermaid { source, closed, .. } => {
                 flush_markdown(&mut md_buf, &mut md_chunk_idx, &mut children);
                 children.push(
-                    render_mermaid_diagram_card(row_ix, block_idx, &source, closed, p, cx)
-                        .into_any_element(),
+                    render_mermaid_diagram_card(
+                        row_ix,
+                        block_idx,
+                        &source,
+                        closed,
+                        available_width,
+                        p,
+                        cx,
+                    )
+                    .into_any_element(),
                 );
             }
         }
@@ -1126,6 +1137,60 @@ fn render_math_node(
     }
 }
 
+/// Minimum readable scale factor for Mermaid diagrams so node labels stay crisp
+/// (`>= 10.5px`) rather than shrinking to illegible truncated text.
+pub(crate) const MERMAID_MIN_READABLE_SCALE: f32 = 0.76;
+/// Fallback target fit width when no narrower viewport width is supplied.
+const MERMAID_DEFAULT_MAX_FIT_WIDTH: f32 = 680.0;
+/// Horizontal padding inside the Mermaid scroll viewport on each side of the canvas.
+const MERMAID_CANVAS_PAD_X: f32 = 12.0;
+/// Top padding inside the Mermaid scroll viewport.
+const MERMAID_CANVAS_PAD_TOP: f32 = 12.0;
+/// Bottom padding inside the Mermaid scroll viewport (leaves room for the horizontal scrollbar).
+const MERMAID_CANVAS_PAD_BOTTOM: f32 = 16.0;
+
+/// Computed rendering geometry for a laid-out Mermaid diagram inside its card viewport.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct MermaidCanvasMetrics {
+    /// Applied scale factor in `[MERMAID_MIN_READABLE_SCALE, 1.0]`.
+    pub(crate) scale: f32,
+    /// Rendered stage width in logical pixels.
+    pub(crate) canvas_w: f32,
+    /// Rendered stage height in logical pixels.
+    pub(crate) canvas_h: f32,
+    /// True when the scaled canvas exceeds the viewport's inner width and requires
+    /// horizontal scrolling.
+    pub(crate) needs_horizontal_scroll: bool,
+}
+
+/// Computes the readable scale factor, stage dimensions, and horizontal-overflow flag
+/// for a Mermaid [`LayoutGraph`] inside a card of `available_width` inner pixels.
+#[must_use]
+pub(crate) fn compute_mermaid_canvas_metrics(
+    graph_width: f32,
+    graph_height: f32,
+    available_width: Option<f32>,
+) -> MermaidCanvasMetrics {
+    let target_fit_w = available_width
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .map(|w| (w - MERMAID_CANVAS_PAD_X * 2.0).max(180.0))
+        .unwrap_or(MERMAID_DEFAULT_MAX_FIT_WIDTH);
+    let scale = if graph_width > target_fit_w {
+        (target_fit_w / graph_width).clamp(MERMAID_MIN_READABLE_SCALE, 1.0)
+    } else {
+        1.0
+    };
+    let canvas_w = (graph_width * scale).max(180.0);
+    let canvas_h = (graph_height * scale).max(96.0);
+    let needs_horizontal_scroll = canvas_w > target_fit_w + 0.5;
+    MermaidCanvasMetrics {
+        scale,
+        canvas_w,
+        canvas_h,
+        needs_horizontal_scroll,
+    }
+}
+
 /// Renders a Mermaid fenced block natively in GPUI using [`parse_and_layout_mermaid`],
 /// painting directional edges/arrowheads on a GPUI `canvas` and placing styled `LayoutNode`
 /// cards/pills at deterministic coordinates. Degrades cleanly on malformed syntax.
@@ -1134,6 +1199,7 @@ pub(crate) fn render_mermaid_diagram_card(
     block_idx: usize,
     source: &str,
     closed: bool,
+    available_width: Option<f32>,
     p: ShalePalette,
     cx: &App,
 ) -> impl IntoElement {
@@ -1141,6 +1207,7 @@ pub(crate) fn render_mermaid_diagram_card(
         &format!("r{row_ix}-b{block_idx}"),
         source,
         closed,
+        available_width,
         p,
         cx,
     )
@@ -1153,6 +1220,7 @@ pub(crate) fn render_mermaid_diagram_card_with_id_suffix(
     id_suffix: &str,
     source: &str,
     closed: bool,
+    available_width: Option<f32>,
     p: ShalePalette,
     cx: &App,
 ) -> impl IntoElement + use<> {
@@ -1197,8 +1265,11 @@ pub(crate) fn render_mermaid_diagram_card_with_id_suffix(
         (DiagramKind::State, _) => "stateDiagram-v2",
     };
     let stats_label = format!("{} nodes · {} edges", graph.nodes.len(), graph.edges.len());
+    let metrics = compute_mermaid_canvas_metrics(graph.width, graph.height, available_width);
+    let scroll_hint_id: SharedString = format!("mermaid-scroll-hint-{id_suffix}").into();
 
-    let diagram_body = render_mermaid_canvas(graph, id_suffix, p, &mono);
+    let diagram_body = render_mermaid_canvas(graph, metrics, id_suffix, p, &mono);
+    let mono_hint = mono.clone();
 
     v_flex()
         .id(card_id)
@@ -1261,14 +1332,42 @@ pub(crate) fn render_mermaid_diagram_card_with_id_suffix(
                         ),
                 )
                 .child(
-                    Button::new(copy_id)
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Copy)
-                        .label("Copy source")
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_source.clone()));
-                        }),
+                    h_flex()
+                        .gap(px(6.))
+                        .items_center()
+                        .flex_shrink_0()
+                        .when(metrics.needs_horizontal_scroll, |this| {
+                            this.child(
+                                div()
+                                    .id(scroll_hint_id)
+                                    .test_support()
+                                    .aria_label("Scroll horizontally to view full diagram")
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(p.elevated)
+                                    .border_1()
+                                    .border_color(p.border_subtle)
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_family(mono_hint)
+                                    .text_color(p.muted_foreground)
+                                    .whitespace_nowrap()
+                                    .child("Scroll →"),
+                            )
+                        })
+                        .child(
+                            Button::new(copy_id)
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Copy)
+                                .label("Copy source")
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_source.clone(),
+                                    ));
+                                }),
+                        ),
                 ),
         )
         .child(diagram_body)
@@ -1353,20 +1452,96 @@ fn render_mermaid_fallback_card(
         )
 }
 
+/// Horizontal scroll viewport for Mermaid diagrams that centers diagrams that fit while
+/// left-aligning wider diagrams at `scroll_offset.x = 0` with an always-visible horizontal
+/// scrollbar whenever overflow is present.
+struct MermaidScrollViewport {
+    scroll_id: SharedString,
+    surface: Hsla,
+    stage: AnyElement,
+}
+
+impl IntoElement for MermaidScrollViewport {
+    type Element = gpui_kit::ViewElement<Self>;
+
+    fn into_element(self) -> Self::Element {
+        gpui_kit::ViewElement::new(self)
+    }
+}
+
+impl gpui_kit::RenderOnce for MermaidScrollViewport {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let scroll_handle = window
+            .use_keyed_state(self.scroll_id.clone(), cx, |_, _| ScrollHandle::default())
+            .read(cx)
+            .clone();
+        let area_id: SharedString = format!("{}-area", self.scroll_id).into();
+        let content_id: SharedString = format!("{}-content", self.scroll_id).into();
+        let scrollbar_id: SharedString = format!("{}-scrollbar", self.scroll_id).into();
+
+        // Safe horizontal centering:
+        // Applying `justify_center()` directly on an `overflow_x_scroll()` container causes
+        // Flexbox/Taffy to place oversized children at negative X offsets, cropping both the
+        // start and end nodes on initial paint and making the left edge unreachable because
+        // GPUI clamps `scroll_offset.x <= 0`.
+        //
+        // Placing a `flex_none().w_auto().min_w_full()` wrapper inside a start-aligned
+        // horizontal scroll area centers diagrams that fit while starting wider diagrams
+        // flush at the left padding edge so the entry node is completely visible and
+        // horizontal scrolling reaches the end node.
+        div()
+            .id(self.scroll_id)
+            .test_support()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .bg(self.surface)
+            .overflow_hidden()
+            .child(
+                div()
+                    .id(area_id)
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&scroll_handle)
+                    .child(
+                        div()
+                            .id(content_id)
+                            .flex_none()
+                            .w_auto()
+                            .min_w_full()
+                            .px(px(MERMAID_CANVAS_PAD_X))
+                            .pt(px(MERMAID_CANVAS_PAD_TOP))
+                            .pb(px(MERMAID_CANVAS_PAD_BOTTOM))
+                            .flex()
+                            .justify_center()
+                            .child(self.stage),
+                    ),
+            )
+            .child(
+                div().absolute().inset_0().child(
+                    Scrollbar::horizontal(&scroll_handle)
+                        .id(scrollbar_id)
+                        .mode(ScrollbarMode::Always)
+                        .viewport_from_layout(),
+                ),
+            )
+    }
+}
+
 fn render_mermaid_canvas(
     graph: Arc<LayoutGraph>,
+    metrics: MermaidCanvasMetrics,
     id_suffix: &str,
     p: ShalePalette,
     mono: &SharedString,
 ) -> impl IntoElement + use<> {
-    let max_fit_w = 680.0_f32;
-    let scale = if graph.width > max_fit_w {
-        (max_fit_w / graph.width).clamp(0.76, 1.0)
-    } else {
-        1.0
-    };
-    let canvas_w = (graph.width * scale).max(180.0);
-    let canvas_h = (graph.height * scale).max(96.0);
+    let scale = metrics.scale;
+    let canvas_w = metrics.canvas_w;
+    let canvas_h = metrics.canvas_h;
 
     let graph_for_paint = Arc::clone(&graph);
     let lifelines: Vec<(f32, f32, f32)> = if graph.kind == DiagramKind::Sequence {
@@ -1495,6 +1670,8 @@ fn render_mermaid_canvas(
                 .id(SharedString::from(format!(
                     "mermaid-node-{id_suffix}-{n_idx}"
                 )))
+                .test_support()
+                .aria_label("Start state")
                 .absolute()
                 .left(px(nx))
                 .top(px(ny))
@@ -1509,6 +1686,8 @@ fn render_mermaid_canvas(
                 .id(SharedString::from(format!(
                     "mermaid-node-{id_suffix}-{n_idx}"
                 )))
+                .test_support()
+                .aria_label("End state")
                 .absolute()
                 .left(px(nx))
                 .top(px(ny))
@@ -1557,6 +1736,8 @@ fn render_mermaid_canvas(
                     .id(SharedString::from(format!(
                         "mermaid-node-{id_suffix}-{n_idx}"
                     )))
+                    .test_support()
+                    .aria_label(node.label.clone())
                     .absolute()
                     .left(px(nx))
                     .top(px(ny))
@@ -1635,15 +1816,11 @@ fn render_mermaid_canvas(
         );
     }
 
-    div()
-        .id(SharedString::from(format!("mermaid-scroll-{id_suffix}")))
-        .w_full()
-        .overflow_x_scroll()
-        .p(px(12.))
-        .bg(p.surface)
-        .flex()
-        .justify_center()
-        .child(stage)
+    MermaidScrollViewport {
+        scroll_id: SharedString::from(format!("mermaid-scroll-{id_suffix}")),
+        surface: p.surface,
+        stage: stage.into_any_element(),
+    }
 }
 
 fn polyline_midpoint(points: &[LayoutPoint]) -> Option<LayoutPoint> {
@@ -2080,5 +2257,83 @@ mod tests {
             assert!(cache.inner.len() <= cache.inner.max_entries());
         }
         assert!(cache.inner.len() <= cache.inner.max_entries());
+    }
+
+    #[test]
+    fn mermaid_canvas_metrics_fit_narrow_and_medium_diagrams_without_scroll() {
+        // Narrow diagram fits natively at 1.0 scale.
+        let narrow = compute_mermaid_canvas_metrics(380.0, 140.0, Some(626.0));
+        assert!((narrow.scale - 1.0).abs() < 1e-4);
+        assert!((narrow.canvas_w - 380.0).abs() < 1e-3);
+        assert!(!narrow.needs_horizontal_scroll);
+
+        // Medium diagram (680px) inside a 900x600 chat card (626px inner -> 602px target)
+        // scales smoothly above MERMAID_MIN_READABLE_SCALE (602/680 = 0.885) and fits cleanly.
+        let medium = compute_mermaid_canvas_metrics(680.0, 160.0, Some(626.0));
+        assert!(medium.scale >= MERMAID_MIN_READABLE_SCALE);
+        assert!(medium.scale < 1.0);
+        assert!((medium.canvas_w - 602.0).abs() < 0.5);
+        assert!(!medium.needs_horizontal_scroll);
+    }
+
+    #[test]
+    fn mermaid_canvas_metrics_clamp_wide_diagrams_to_readable_scale_and_enable_scroll() {
+        let demo_lr = concat!(
+            "flowchart LR\n",
+            "    Prompt([User Prompt]) --> Hybrid{Hybrid Search}\n",
+            "    Hybrid -->|BM25| FTS[SQLite FTS5]\n",
+            "    Hybrid -->|Cosine| Vec[Chunk Vectors]\n",
+            "    FTS --> RRF[RRF Ranker]\n",
+            "    Vec --> RRF\n",
+            "    RRF --> Cite([Cited Context])"
+        );
+        let graph = parse_and_layout_mermaid(demo_lr).expect("demo LR flowchart lays out");
+        assert!(
+            graph.width > 800.0,
+            "expected wide LR flowchart, got width {}",
+            graph.width
+        );
+
+        // At 900x600 with sidebar open (626px card inner width -> 602px target), the diagram
+        // stays at MERMAID_MIN_READABLE_SCALE and enables horizontal scrolling instead of
+        // shrinking to illegible text.
+        let narrow_w =
+            crate::views::thread::estimate_thread_card_inner_width(900.0, false, false, 0.0);
+        let narrow_metrics =
+            compute_mermaid_canvas_metrics(graph.width, graph.height, Some(narrow_w));
+        assert!((narrow_metrics.scale - MERMAID_MIN_READABLE_SCALE).abs() < 1e-4);
+        assert!(narrow_metrics.needs_horizontal_scroll);
+        assert!(narrow_metrics.canvas_w > narrow_w - MERMAID_CANVAS_PAD_X * 2.0);
+
+        // At 1440x900 (758px card inner width -> 734px target), the demo diagram fits cleanly
+        // without horizontal scrolling.
+        let wide_w =
+            crate::views::thread::estimate_thread_card_inner_width(1440.0, false, true, 0.0);
+        let wide_metrics = compute_mermaid_canvas_metrics(graph.width, graph.height, Some(wide_w));
+        assert!(wide_metrics.scale >= MERMAID_MIN_READABLE_SCALE);
+        assert!(!wide_metrics.needs_horizontal_scroll);
+        assert!(wide_metrics.canvas_w <= wide_w - MERMAID_CANVAS_PAD_X * 2.0 + 0.5);
+
+        // Extra-wide diagrams clamp cleanly to MERMAID_MIN_READABLE_SCALE even on wide windows.
+        let extra_wide = compute_mermaid_canvas_metrics(1800.0, 180.0, Some(wide_w));
+        assert!((extra_wide.scale - MERMAID_MIN_READABLE_SCALE).abs() < 1e-4);
+        assert!(extra_wide.needs_horizontal_scroll);
+    }
+
+    #[test]
+    fn estimate_thread_card_inner_width_accounts_for_side_panes_and_max_column() {
+        let w_900_open =
+            crate::views::thread::estimate_thread_card_inner_width(900.0, false, false, 0.0);
+        let w_900_collapsed =
+            crate::views::thread::estimate_thread_card_inner_width(900.0, true, false, 0.0);
+        let w_1440 =
+            crate::views::thread::estimate_thread_card_inner_width(1440.0, false, true, 0.0);
+        let w_with_artifact =
+            crate::views::thread::estimate_thread_card_inner_width(1440.0, false, false, 460.0);
+
+        assert!((w_900_open - 626.0).abs() < 1.0, "got {w_900_open}");
+        assert!(w_900_collapsed > w_900_open);
+        assert!((w_1440 - 758.0).abs() < 1.0, "got {w_1440}");
+        assert!(w_with_artifact < w_1440);
     }
 }

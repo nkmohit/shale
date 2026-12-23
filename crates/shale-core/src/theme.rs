@@ -275,7 +275,7 @@ pub struct ShaleThemeTokens {
 }
 
 impl ShaleThemeTokens {
-    /// Built-in paper-stone light theme with Shale Indigo accent.
+    /// Built-in paper-stone light theme with unified warm-stone ink and Shale Indigo accent.
     #[must_use]
     pub fn shale_light() -> Self {
         Self {
@@ -286,26 +286,26 @@ impl ShaleThemeTokens {
             elevated_surface: RgbaColor::rgb(0xE9, 0xE9, 0xE6),
             border: RgbaColor::rgb(0xE3, 0xE3, 0xDF),
             border_subtle: RgbaColor::rgb(0xED, 0xED, 0xEA),
-            text: RgbaColor::rgb(0x17, 0x18, 0x1C),
-            text_muted: RgbaColor::rgb(0x63, 0x65, 0x6E),
+            text: RgbaColor::rgb(0x1B, 0x1A, 0x17),
+            text_muted: RgbaColor::rgb(0x57, 0x56, 0x51),
             text_accent: RgbaColor::rgb(0x3B, 0x45, 0xC2),
             accent: RgbaColor::rgb(0x4A, 0x55, 0xD6),
             accent_foreground: RgbaColor::rgb(0xFF, 0xFF, 0xFF),
             selection: RgbaColor::rgba(0x4A, 0x55, 0xD6, 0x26),
-            success: RgbaColor::rgb(0x1A, 0x76, 0x46),
-            warning: RgbaColor::rgb(0x8D, 0x5E, 0x18),
-            error: RgbaColor::rgb(0xC3, 0x2E, 0x2E),
+            success: RgbaColor::rgb(0x1A, 0x76, 0x45),
+            warning: RgbaColor::rgb(0x90, 0x5C, 0x15),
+            error: RgbaColor::rgb(0xBF, 0x33, 0x33),
             syntax: SyntaxColors {
-                keyword: RgbaColor::rgb(0x70, 0x46, 0xD6),
-                string: RgbaColor::rgb(0x2B, 0x75, 0x4A),
-                comment: RgbaColor::rgb(0x63, 0x65, 0x6E),
+                keyword: RgbaColor::rgb(0x69, 0x3F, 0xCC),
+                string: RgbaColor::rgb(0x28, 0x73, 0x47),
+                comment: RgbaColor::rgb(0x66, 0x65, 0x60),
                 function: RgbaColor::rgb(0x30, 0x46, 0xC9),
-                type_name: RgbaColor::rgb(0x0D, 0x74, 0x6B),
-                number: RgbaColor::rgb(0xA4, 0x50, 0x19),
-                operator: RgbaColor::rgb(0x4A, 0x4D, 0x57),
-                constant: RgbaColor::rgb(0x96, 0x59, 0x10),
-                variable: RgbaColor::rgb(0x1E, 0x20, 0x26),
-                punctuation: RgbaColor::rgb(0x63, 0x65, 0x6E),
+                type_name: RgbaColor::rgb(0x0E, 0x74, 0x6A),
+                number: RgbaColor::rgb(0xA6, 0x4F, 0x16),
+                operator: RgbaColor::rgb(0x4A, 0x49, 0x44),
+                constant: RgbaColor::rgb(0x98, 0x58, 0x0F),
+                variable: RgbaColor::rgb(0x1B, 0x1A, 0x17),
+                punctuation: RgbaColor::rgb(0x65, 0x64, 0x5E),
             },
             typography: TypographyTokens::default(),
             layout: LayoutTokens::default(),
