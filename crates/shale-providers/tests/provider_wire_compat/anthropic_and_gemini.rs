@@ -491,3 +491,101 @@ async fn gemini_thinking_fallback_loops_budget_to_level_to_disabled() {
             .is_none()
     );
 }
+
+/// Gemini 3 and newer take `thinkingLevel` on the first request and reject replayed function calls
+/// without a `thoughtSignature`. Gemini 2.5 takes `thinkingBudget` and accepts unsigned calls.
+#[tokio::test]
+async fn gemini_generation_selects_thinking_field_and_unsigned_tool_replay() {
+    let bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let bodies_srv = Arc::clone(&bodies);
+    let app = Router::new().route(
+        "/v1beta/models/{model_action}",
+        post(move |body: String| {
+            let bodies = Arc::clone(&bodies_srv);
+            async move {
+                bodies
+                    .lock()
+                    .await
+                    .push(serde_json::from_str(&body).expect("json"));
+                sse_response(vec![Bytes::from_static(
+                    b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"done\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+                )])
+            }
+        }),
+    );
+    let base = spawn_mock(app).await;
+    let provider = build_provider(
+        &provider_cfg(ProviderKind::Google, format!("{base}/v1beta")),
+        Some(SecretKey::new("AIza-test-generation")),
+    )
+    .expect("build gemini");
+
+    for (model, gemini_3_or_newer) in [
+        ("gemini-2.5-flash", false),
+        ("gemini-3-pro", true),
+        ("gemini-4-hydrogen", true),
+        ("gemini-5-future", true),
+    ] {
+        bodies.lock().await.clear();
+
+        // History from another model, so the tool round has no signature to replay.
+        let conv = ConversationId::new();
+        let question = user_msg(conv, "Weather in Paris?");
+        let mut answer = Message::assistant(
+            conv,
+            Some(question.id),
+            ProviderKind::Google,
+            "gemini-2.5-pro",
+            "",
+            MessageStatus::Complete,
+        );
+        let mut call = ToolCallRecord::pending("wx", "get_weather", json!({"city": "Paris"}));
+        call.provider_call_id = Some("call_w1".into());
+        call.approval = ToolApprovalState::Approved;
+        call.output = Some(ToolCallOutput {
+            content: "22C sunny".into(),
+            is_error: false,
+            structured_content: None,
+        });
+        answer.tool_calls.push(call);
+
+        let req = ChatRequest::new(
+            model,
+            vec![question, answer, user_msg(conv, "And tomorrow?")],
+            ModelParams {
+                reasoning_effort: Some(ReasoningEffort::High),
+                ..ModelParams::default()
+            },
+        );
+        let mut stream = provider
+            .stream_chat(req, CancellationToken::new())
+            .await
+            .expect("stream");
+        while let Some(part) = stream.next().await {
+            part.expect("part");
+        }
+
+        let bodies = bodies.lock().await;
+        assert_eq!(bodies.len(), 1, "{model} must succeed on the first request");
+        let body = &bodies[0];
+
+        let thinking = &body["generationConfig"]["thinkingConfig"];
+        let contents = body["contents"].to_string();
+        if gemini_3_or_newer {
+            assert_eq!(thinking["thinkingLevel"], "high", "{model}");
+            assert!(thinking.get("thinkingBudget").is_none(), "{model}");
+            assert!(!contents.contains("functionCall"), "{model}: {contents}");
+            assert!(
+                !contents.contains("functionResponse"),
+                "{model}: {contents}"
+            );
+            assert!(contents.contains("<tool_result"), "{model}: {contents}");
+        } else {
+            assert_eq!(thinking["thinkingBudget"], 24_576, "{model}");
+            assert!(thinking.get("thinkingLevel").is_none(), "{model}");
+            assert!(contents.contains("functionCall"), "{model}: {contents}");
+            assert!(contents.contains("functionResponse"), "{model}: {contents}");
+        }
+        assert!(contents.contains("22C sunny"), "{model}: {contents}");
+    }
+}
