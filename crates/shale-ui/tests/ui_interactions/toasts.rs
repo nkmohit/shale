@@ -733,3 +733,388 @@ fn issue_460_knowledge_disclosure_stays_until_closed_and_records_it(cx: &mut Tes
     .unwrap();
     assert_eq!(acknowledgements(), 1);
 }
+
+fn notify(
+    view: &Entity<ShaleRootView>,
+    level: NotificationLevel,
+    title: &str,
+    message: &str,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) {
+    view.update(cx, |v, cx| {
+        v.apply_core_event(
+            CoreEvent::Notification {
+                level,
+                title: title.into(),
+                message: message.into(),
+            },
+            window,
+            cx,
+        );
+    });
+    window.render_frame(cx);
+}
+
+fn advance_ms(cx: &mut TestAppContext, ms: u64) {
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(ms));
+    cx.run_until_parked();
+}
+
+/// Moves focus with Tab, as a keyboard user would, until `id` has it.
+fn tab_to(id: &'static str, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+    for _ in 0..300 {
+        if window.find(id).focused() == Some(true) {
+            return;
+        }
+        window.press("tab", cx);
+    }
+    panic!("{id} is not reachable with Tab");
+}
+
+#[gpui_kit::test]
+fn focused_dismiss_button_pauses_timers_and_dismissing_keeps_focus_in_the_stack(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view, _) = mount_window(cx, shale_ui::ShaleUiState::default());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        for title in ["First failure", "Second failure"] {
+            notify(
+                &view,
+                NotificationLevel::Error,
+                title,
+                "Invalid base URL",
+                window,
+                cx,
+            );
+        }
+        tab_to("toast-dismiss-0", window, cx);
+    })
+    .unwrap();
+
+    advance_ms(cx, shale_ui::TOAST_ERROR_DURATION_MS * 3);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().notifications.len(),
+            2,
+            "toasts must not expire while a dismiss button has keyboard focus"
+        );
+
+        // The focused toast goes away; focus lands on the one that remains, not on nothing.
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().notifications.len(), 1);
+        assert_eq!(
+            view.read(cx).state().notifications[0].title,
+            "Second failure"
+        );
+        assert_eq!(window.find("toast-dismiss-0").focused(), Some(true));
+
+        // Leaving the stack resumes the countdown.
+        let root_focus = view.read(cx).focus_handle(cx);
+        root_focus.focus(window, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    advance_ms(cx, shale_ui::TOAST_ERROR_DURATION_MS);
+    cx.update(|cx| assert!(view.read(cx).state().notifications.is_empty()));
+}
+
+#[gpui_kit::test]
+fn toast_timers_pause_while_the_window_is_inactive(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, shale_ui::ShaleUiState::default());
+    cx.update_window(handle.into(), |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert!(window.is_window_active());
+        notify(
+            &view,
+            NotificationLevel::Error,
+            "Export failed",
+            "Disk full",
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+
+    gpui_kit::VisualTestContext::from_window(handle.into(), cx).deactivate_window();
+    advance_ms(cx, shale_ui::TOAST_ERROR_DURATION_MS * 3);
+    cx.update(|cx| assert_eq!(view.read(cx).state().notifications.len(), 1));
+
+    cx.update_window(handle.into(), |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    advance_ms(cx, shale_ui::TOAST_ERROR_DURATION_MS);
+    cx.update(|cx| assert!(view.read(cx).state().notifications.is_empty()));
+}
+
+#[gpui_kit::test]
+fn recent_notifications_open_from_the_palette_and_list_expired_errors(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, shale_ui::ShaleUiState::default());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        notify(
+            &view,
+            NotificationLevel::Error,
+            "Model Refresh Failed",
+            "Invalid base URL",
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    advance_ms(cx, shale_ui::TOAST_ERROR_DURATION_MS);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(view.read(cx).state().notifications.is_empty());
+
+        window.press(&mod_shortcut("k"), cx);
+        let palette_input = view.read(cx).palette_input().clone();
+        palette_input.update(cx, |s, cx| s.set_value("Recent Notifications", window, cx));
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+
+        assert!(view.read(cx).state().notification_history_open);
+        let label = window
+            .find(("notification-history-entry", 0usize))
+            .label()
+            .expect("entry has an accessible name")
+            .to_owned();
+        assert!(
+            label.starts_with("Error, Model Refresh Failed: Invalid base URL"),
+            "{label}"
+        );
+
+        window.press("down", cx);
+        assert!(view.read(cx).state().notification_history_open);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().notification_history_open);
+        assert!(window.try_find("shale-notification-history").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn notification_duration_setting_applies_and_persists(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::General;
+    let (handle, view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("general-notification-duration-until-dismissed", cx);
+        assert!(commands.lock().unwrap().iter().any(|c| matches!(
+            c,
+            AppCommand::SavePreferences { preferences }
+                if preferences.notification_duration
+                    == shale_core::NotificationDuration::UntilDismissed
+        )));
+        notify(
+            &view,
+            NotificationLevel::Info,
+            "Saved",
+            "Settings saved",
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    advance_ms(cx, shale_ui::TOAST_ERROR_DURATION_MS * 20);
+    cx.update(|cx| assert_eq!(view.read(cx).state().notifications.len(), 1));
+}
+
+/// Texts of the two live regions as drawn, polite first.
+fn region_texts(
+    handle: gpui_kit::AnyWindowHandle,
+    view: &Entity<ShaleRootView>,
+    cx: &mut TestAppContext,
+) -> (String, String) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let state = view.read(cx).state();
+        (
+            state.polite_announcements.region_text().to_owned(),
+            state.assertive_announcements.region_text().to_owned(),
+        )
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn only_the_active_window_announces_a_toast_shown_in_every_window(cx: &mut TestAppContext) {
+    let (first, first_view, _) = mount_window(cx, shale_ui::ShaleUiState::default());
+    let (second, second_view, _) = mount_window(cx, shale_ui::ShaleUiState::default());
+    let broadcast = |title: &str, cx: &mut TestAppContext| {
+        for (handle, view) in [(first, &first_view), (second, &second_view)] {
+            cx.update_window(handle.into(), |_, window, cx| {
+                view.update(cx, |v, cx| {
+                    v.apply_broadcast_core_event(
+                        CoreEvent::Notification {
+                            level: NotificationLevel::Success,
+                            title: title.into(),
+                            message: "Done".into(),
+                        },
+                        window,
+                        cx,
+                    );
+                });
+            })
+            .unwrap();
+        }
+    };
+    for handle in [first, second] {
+        cx.update_window(handle.into(), |_, window, _| window.activate_window())
+            .unwrap();
+        gpui_kit::VisualTestContext::from_window(handle.into(), cx)
+            .simulate_accessibility_activation();
+        cx.run_until_parked();
+    }
+
+    broadcast("Export complete", cx);
+    assert_eq!(region_texts(first.into(), &first_view, cx).0, "");
+    assert_eq!(
+        region_texts(second.into(), &second_view, cx).0,
+        "Export complete: Done"
+    );
+    cx.update(|cx| {
+        for view in [&first_view, &second_view] {
+            assert_eq!(view.read(cx).state().notifications.len(), 1);
+            assert_eq!(view.read(cx).state().notification_log.len(), 1);
+        }
+    });
+
+    // While another application is in front, the window used last still announces.
+    gpui_kit::VisualTestContext::from_window(second.into(), cx).deactivate_window();
+    broadcast("Import complete", cx);
+    assert_eq!(region_texts(first.into(), &first_view, cx).0, "");
+    assert_eq!(
+        region_texts(second.into(), &second_view, cx).0,
+        "Import complete: Done"
+    );
+
+    // An event for one window only is announced there, active or not.
+    cx.update_window(first.into(), |_, window, cx| {
+        notify(
+            &first_view,
+            NotificationLevel::Error,
+            "Database",
+            "Needs attention",
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    assert_eq!(
+        region_texts(first.into(), &first_view, cx).1,
+        "Database: Needs attention"
+    );
+}
+
+#[gpui_kit::test]
+fn live_regions_expose_status_changes_to_the_accessibility_tree(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+    // Without a screen reader the regions stay empty, so one that starts later finds no old text.
+    cx.update_window(handle.into(), |_, window, cx| {
+        notify(
+            &view,
+            NotificationLevel::Success,
+            "Saved",
+            "Done",
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    assert_eq!(
+        region_texts(handle.into(), &view, cx),
+        (String::new(), String::new())
+    );
+    gpui_kit::VisualTestContext::from_window(handle.into(), cx).simulate_accessibility_activation();
+    cx.run_until_parked();
+    assert_eq!(
+        region_texts(handle.into(), &view, cx).0,
+        "Saved: Done",
+        "it does hear what happened just before"
+    );
+
+    // Returns the text of the `Status` node rendered for a region.
+    let region = |id: &str, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+        window.render_frame(cx);
+        let tree = window.debug_a11y_tree_json().expect("accessibility tree");
+        let marker = format!(r#""element_id": "Name(\"{id}\")""#);
+        assert_eq!(tree.matches(&marker).count(), 1, "one node for {id}");
+        let node = tree.split(&marker).nth(1).expect("region node").to_owned();
+        let node = node.split("\"accesskit_id\"").next().unwrap().to_owned();
+        assert!(node.contains(r#""role": "Status""#), "{node}");
+        node
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let (conversation_id, message_id) = {
+            let state = view.read(cx).state();
+            let reply = state
+                .active_messages()
+                .into_iter()
+                .rfind(|m| m.role == Role::Assistant)
+                .expect("assistant reply");
+            (reply.conversation_id, reply.id)
+        };
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::StreamFinished {
+                    conversation_id,
+                    message_id,
+                    usage: None,
+                    latency: None,
+                    status: MessageStatus::Complete,
+                },
+                window,
+                cx,
+            );
+        });
+        let polite = region("shale-status-announcer", window, cx);
+        assert!(polite.contains("Response complete — "), "{polite}");
+
+        notify(
+            &view,
+            NotificationLevel::Error,
+            "Stream error",
+            "HTTP 401",
+            window,
+            cx,
+        );
+        let assertive = region("shale-error-announcer", window, cx);
+        assert!(assertive.contains("Stream error: HTTP 401"), "{assertive}");
+
+        // So is a copy button turning into "Copied".
+        let copy_ix = (0..view.read(cx).state().active_messages().len())
+            .find(|ix| {
+                window
+                    .try_find(("msg-copy", *ix))
+                    .is_some_and(|button| button.visible())
+            })
+            .expect("a visible message has a copy button");
+        window.click(("msg-copy", copy_ix), cx);
+        let polite = region("shale-status-announcer", window, cx);
+        assert!(polite.contains("Copied"), "{polite}");
+
+        // Find counter changes are announced too.
+        window.press(&mod_shortcut("f"), cx);
+        let find_input = view.read(cx).in_chat_find_input().clone();
+        find_input.update(cx, |s, cx| s.set_value("no such text anywhere", window, cx));
+        window.render_frame(cx);
+        let polite = region("shale-status-announcer", window, cx);
+        assert!(polite.contains("No matches"), "{polite}");
+    })
+    .unwrap();
+}

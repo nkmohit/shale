@@ -65,6 +65,7 @@ pub(crate) enum PaletteAction {
     OpenQuickAsk,
     OpenGlobalSearch,
     OpenKeyboardCheatSheet,
+    OpenNotificationHistory,
     OpenSettings(SettingsTab),
     ToggleSidebar,
     TogglePerfChip,
@@ -378,6 +379,14 @@ static PALETTE_COMMANDS: &[PaletteCommand] = &[
         subtitle: Some("Switch between dark and light"),
         gpui_action: Some(build::<ToggleTheme>),
         action: PaletteAction::Dispatch(build::<ToggleTheme>),
+    },
+    PaletteCommand {
+        group: "ACTIONS",
+        icon: IconName::Bell,
+        label: "Recent Notifications",
+        subtitle: Some("Review messages and errors after their toasts are gone"),
+        gpui_action: None,
+        action: PaletteAction::OpenNotificationHistory,
     },
     PaletteCommand {
         group: "ACTIONS",
@@ -2691,6 +2700,7 @@ impl ShaleRootView {
             PaletteAction::OpenQuickAsk => self.open_quick_ask(window, cx),
             PaletteAction::OpenGlobalSearch => self.open_global_search(window, cx),
             PaletteAction::OpenKeyboardCheatSheet => self.open_keyboard_cheatsheet(window, cx),
+            PaletteAction::OpenNotificationHistory => self.open_notification_history(window, cx),
             PaletteAction::OpenSettings(tab) => {
                 self.state.settings_tab = tab;
                 self.set_mode(AppMode::Settings, window, cx);

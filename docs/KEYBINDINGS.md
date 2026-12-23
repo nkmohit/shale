@@ -95,6 +95,8 @@ These tables are generated from the `SHORTCUTS` table in `crates/shale-ui/src/ac
 
 <!-- END GENERATED SHORTCUTS -->
 
+**Recent Notifications** has no shortcut. Open it from the Command Palette. It lists the last 50 notifications of this session, including errors whose toasts are gone. Scroll with `↑` / `↓`, `Page Up` / `Page Down`, `Home` / `End`.
+
 > **Exporting conversations:** Export the active thread to Markdown or lossless branched JSON from **Settings → Data** (`⌘,` / `Ctrl+,`), or run **Export Conversation** in the Command Palette. An existing file is never replaced: if the name is taken, the export is saved as `name (2).md`. Individual named themes can also be switched from the Command Palette or **Settings → Appearance**.
 
 ### macOS menu bar
