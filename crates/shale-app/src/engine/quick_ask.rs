@@ -255,6 +255,8 @@ pub(super) async fn run_quick_ask_stream(
                 }
                 final_latency = Some(summary.latency);
             }
+            // The summary's latency already accounts for it.
+            Ok(CoalescedEvent::OutputStarted) => {}
             Ok(CoalescedEvent::ToolCall { .. }) => {}
             Err(ProviderError::Cancelled) => {
                 state.emit(CoreEvent::QuickAskCompleted {

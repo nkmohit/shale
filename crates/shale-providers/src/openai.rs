@@ -556,8 +556,10 @@ impl LlmProvider for OpenAiProvider {
         };
 
         let bytes = byte_stream(resp, self.label(), self.api_key.clone());
-        let think =
-            inline_think_splitter(self.kind, &req.model, req.params.reasoning_effort.is_some());
+        // A level that the server rejected above says nothing about this response.
+        let reasoning_requested =
+            opts.include_reasoning_effort && req.params.reasoning_effort.is_some();
+        let think = inline_think_splitter(self.kind, &req.model, reasoning_requested);
         let decoder = OpenAiSseDecoder::new(self.label(), self.api_key.clone(), think);
         Ok(drive_sse(
             bytes,
@@ -813,10 +815,11 @@ fn should_split_inline_think(kind: ProviderKind, model: &str) -> bool {
 /// Selects the inline `<think>` splitter for one response, if any.
 ///
 /// Accepting a `</think>` without its opening tag means holding back the start
-/// of the response, so an answer without reasoning would not stream. That is
-/// limited to responses expected to contain reasoning: known think-tag model
-/// families, or an unrecognized model (such as a custom served alias) for which
-/// the user set a reasoning effort.
+/// of the response, so an answer without reasoning would not stream.
+/// [`uses_implicit_open_think`] limits that to responses expected to contain
+/// reasoning. `reasoning_requested` must be `true` only if the server accepted a
+/// reasoning level. `OpenRouter` is exempt because it returns reasoning in a
+/// separate field.
 fn inline_think_splitter(
     kind: ProviderKind,
     model: &str,
@@ -825,7 +828,9 @@ fn inline_think_splitter(
     if !should_split_inline_think(kind, model) {
         return None;
     }
-    Some(if uses_implicit_open_think(model, reasoning_requested) {
+    let may_omit_open_tag =
+        kind != ProviderKind::OpenRouter && uses_implicit_open_think(model, reasoning_requested);
+    Some(if may_omit_open_tag {
         ThinkTagSplitter::with_implicit_open()
     } else {
         ThinkTagSplitter::new()
@@ -836,6 +841,8 @@ struct OpenAiSseDecoder {
     label: &'static str,
     secret: Option<SecretKey>,
     think: Option<ThinkTagSplitter>,
+    /// Whether [`StreamPart::OutputStarted`] was sent for held-back text.
+    reported_held_output: bool,
     tool_calls: ToolCallAccumulator,
     last_usage: Option<TokenUsage>,
     finish_reason: Option<FinishReason>,
@@ -852,6 +859,7 @@ impl OpenAiSseDecoder {
             label,
             secret,
             think,
+            reported_held_output: false,
             tool_calls: ToolCallAccumulator::default(),
             last_usage: None,
             finish_reason: None,
@@ -994,6 +1002,10 @@ impl SseDecoder for OpenAiSseDecoder {
                     if let Some(think) = self.think.as_mut() {
                         let mut segs = Vec::new();
                         think.push(&content, &mut segs);
+                        if think.is_holding_back() && !self.reported_held_output {
+                            self.reported_held_output = true;
+                            out.push_back(StreamPart::OutputStarted);
+                        }
                         Self::emit_think_segments(segs, out);
                     } else {
                         out.push_back(StreamPart::Text(content));
@@ -1317,13 +1329,28 @@ mod tests {
         for (model, by_name, with_effort) in [
             ("Qwen/Qwen3-235B-A22B-Thinking-2507", true, true),
             ("deepseek-ai/DeepSeek-R1-0528", true, true),
-            ("qwen3:8b", true, true),
-            ("Qwen/Qwen3-Coder-30B-A3B-Instruct", false, true),
+            ("deepseek-r1:8b", true, true),
+            ("deepseek-r1-distill-llama-70b", true, true),
+            ("MiniMaxAI/MiniMax-M2", true, true),
+            ("moonshotai/Kimi-K2-Thinking", true, true),
+            // Reasoning can be off on the server, so the name is not enough.
+            ("zai-org/GLM-4.7", false, true),
+            ("moonshotai/Kimi-K2.5", false, true),
+            ("deepseek-ai/DeepSeek-V3.1", false, true),
+            ("nvidia/Nemotron-3-Nano-30B-A3B", false, true),
+            ("qwen3:8b", false, true),
             ("prod-reasoner", false, true),
-            ("llama3.2", false, true),
+            // Never held back, even with a level left over from another model.
+            ("qwen/qwen3-235b-a22b-2507", false, false),
+            ("Qwen/Qwen3-Coder-30B-A3B-Instruct", false, false),
+            ("qwen3-8b-nothink", false, false),
+            ("llama3.2", false, false),
+            ("llama-3.3-70b-versatile", false, false),
+            ("mistral-large-latest", false, false),
             ("openai/gpt-5", false, false),
             ("o3", false, false),
             ("anthropic/claude-sonnet-4", false, false),
+            ("anthropic/claude-3.7-sonnet:thinking", false, false),
         ] {
             assert_eq!(uses_implicit_open_think(model, false), by_name, "{model}");
             assert_eq!(

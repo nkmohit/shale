@@ -181,7 +181,7 @@ ollama serve
 1. Load a model in LM Studio and enable **Local Server** on port `1234` (default).
 2. Shale detects `http://127.0.0.1:1234/v1/models` automatically, filtering out embedding models.
 3. Reasoning models that emit inline `<think>...</think>` tags (such as DeepSeek-R1 distills) are parsed incrementally across chunk boundaries (`ThinkTagSplitter`) and rendered in collapsible reasoning blocks.
-4. Some chat templates inject the opening tag, so a server without a reasoning parser streams only `reasoning...</think>answer`. Shale recognizes this for model names that indicate a think-tag family (such as `Qwen3-*-Thinking-2507` or `DeepSeek-R1-0528`). For a custom model alias, pick a **Reasoning** level (Low, Med or High) in the Inspector to enable it. Text is held back until `</think>`, the end of the response, or 64 KiB, so an answer without reasoning from such a model appears all at once. This also applies to OpenAI-compatible endpoints.
+4. Some chat templates inject the opening tag, so a server without a reasoning parser streams only `reasoning...</think>answer`. On local runtimes and OpenAI-compatible endpoints, Shale recognizes this by name for models that always reason (`*-Thinking*`, DeepSeek-R1, QwQ, MiniMax-M2). For models whose reasoning can be switched off (GLM-4.7, Kimi-K2.5, DeepSeek-V3.1, Nemotron-3-Nano, Qwen3 hybrids) and for custom model aliases, pick a **Reasoning** level (Low, Med or High) in the Inspector to enable it; without a level, their reasoning appears as part of the answer. While it is enabled, text is held back until `</think>`, the end of the response, or 64 KiB, so an answer without reasoning appears all at once.
 
 ---
 

@@ -279,6 +279,13 @@ impl ThinkTagSplitter {
         }
     }
 
+    /// Returns `true` while text is held back because it may be reasoning
+    /// without an opening tag.
+    #[must_use]
+    pub fn is_holding_back(&self) -> bool {
+        self.state == ThinkState::ImplicitOpen
+    }
+
     /// Returns `true` while inside an open `<think>` block.
     #[must_use]
     pub const fn is_inside(&self) -> bool {
@@ -451,9 +458,11 @@ enum CloseTagRole {
 
 /// Classifies the first `</think>` of a response from the text around it.
 ///
-/// Models put the closing tag on its own line or directly after a sentence.
-/// Anything else (code, quotes, mid-sentence) reads as a mention and stays
-/// visible: showing reasoning is a smaller fault than hiding part of an answer.
+/// Models put the closing tag on its own line, directly after a sentence, or
+/// directly after other text and before a line break. Anything else (code,
+/// quotes, mid-sentence, or a line that ends with the tag as a separate word)
+/// reads as a mention and stays visible: showing reasoning is a smaller fault
+/// than hiding part of an answer.
 fn close_tag_role(before: &str, after: &str, at_end: bool) -> CloseTagRole {
     let line_start = before.rfind('\n').map_or(0, |pos| pos + 1);
     let (previous_lines, line) = before.split_at(line_start);
@@ -463,10 +472,16 @@ fn close_tag_role(before: &str, after: &str, at_end: bool) -> CloseTagRole {
         return CloseTagRole::Literal;
     }
     if !line.trim().is_empty() {
-        return if line.ends_with(['.', '!', '?', '…', '。', '！', '？']) {
-            CloseTagRole::Delimiter
-        } else {
-            CloseTagRole::Literal
+        if line.ends_with(['.', '!', '?', '…', '。', '！', '？']) {
+            return CloseTagRole::Delimiter;
+        }
+        if line.ends_with(char::is_whitespace) {
+            return CloseTagRole::Literal;
+        }
+        return match after.chars().next() {
+            Some('\n' | '\r') => CloseTagRole::Delimiter,
+            None if !at_end => CloseTagRole::Undecided,
+            _ => CloseTagRole::Literal,
         };
     }
     // Four spaces or a tab make an indented code block.
@@ -736,6 +751,16 @@ mod tests {
             ("\nPlan.\r\n</think>\r\n\r\nDone", "Plan.\r\n", "Done"),
             ("reasoning...</think>answer", "reasoning...", "answer"),
             ("Plan\n</think>answer", "Plan\n", "answer"),
+            // Without final punctuation, a line break after the tag decides.
+            (
+                "So it is 42</think>\n\nIt is 42.",
+                "So it is 42",
+                "It is 42.",
+            ),
+            ("a\n(b)</think>\r\nc", "a\n(b)", "c"),
+            ("**Plan:**</think>\nDone", "**Plan:**", "Done"),
+            ("答案是四十二</think>\n\n四十二", "答案是四十二", "四十二"),
+            ("Ready 🤔</think>\nDone", "Ready 🤔", "Done"),
             ("Cut off\n</think>", "Cut off\n", ""),
             ("</think>\n\nNo reasoning", "", "No reasoning"),
             (
@@ -763,6 +788,11 @@ mod tests {
             "1. Example:\n   ````md\n   ```\n   </think>\n   ````",
             "Example:\n\n    </think>\n\nDone.",
             "Stop at\n</think> when parsing.",
+            "Reasoning ends with </think>\nand the answer follows.",
+            "Use `a</think>\n` here.",
+            "Example:\n```\nstep 1</think>\n```\nDone.",
+            "Write <b>x</b></think> to close it.",
+            "It ends in x</think>",
             "</think> is the closing tag.",
             "</think>",
             "Wrap it in <think>\nstep 1\n</think>\ntags.",

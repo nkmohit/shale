@@ -4,11 +4,11 @@
 //! leading `<think>` tag at the start of the response. Reasoning models may also
 //! omit that tag when the chat template injects it (issue #447).
 
-use axum::Router;
 use axum::body::Body;
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::post;
+use axum::{Json, Router};
 use bytes::Bytes;
 use futures::StreamExt;
 use serde_json::json;
@@ -341,6 +341,17 @@ async fn reasoning_with_only_a_closing_think_tag_is_split() {
             "qwen3-4b-thinking-2507",
             ModelParams::default(),
         ),
+        (
+            ProviderKind::OpenAiCompatible,
+            "MiniMaxAI/MiniMax-M2",
+            ModelParams::default(),
+        ),
+        // Reasoning can be switched off for this one, so it needs the setting.
+        (
+            ProviderKind::OpenAiCompatible,
+            "zai-org/GLM-4.7",
+            with_effort.clone(),
+        ),
         // A custom served alias opts in through the reasoning effort setting.
         (ProviderKind::OpenAiCompatible, "prod-reasoner", with_effort),
     ] {
@@ -393,20 +404,45 @@ async fn held_back_text_is_limited_to_reasoning_models_and_survives_errors() {
     );
     let base = spawn_mock(app).await;
 
-    for (model, expected_parts) in [
-        ("llama3.2", vec!["Partial ", "answer"]),
-        ("qwen3-coder:30b", vec!["Partial ", "answer"]),
-        ("deepseek-r1-0528", vec!["Partial answer"]),
-    ] {
-        let provider = build_provider(
-            &provider_cfg(ProviderKind::OpenAiCompatible, format!("{base}/v1")),
+    let compat = ProviderKind::OpenAiCompatible;
+    for (kind, model, reasoning_effort, is_held) in [
+        (compat, "llama3.2", None, false),
+        (compat, "llama3.2", Some(ReasoningEffort::Medium), false),
+        (compat, "qwen3-coder:30b", None, false),
+        (compat, "qwen3:8b", None, false),
+        (compat, "zai-org/GLM-4.7", None, false),
+        (compat, "deepseek-r1-0528", None, true),
+        // OpenRouter returns reasoning in its own field, so it never holds text.
+        (
+            ProviderKind::OpenRouter,
+            "qwen/qwen3-235b-a22b-2507",
             None,
+            false,
+        ),
+        (
+            ProviderKind::OpenRouter,
+            "deepseek/deepseek-r1-0528",
+            Some(ReasoningEffort::Medium),
+            false,
+        ),
+    ] {
+        let expected_parts = if is_held {
+            vec!["Partial answer"]
+        } else {
+            vec!["Partial ", "answer"]
+        };
+        let provider = build_provider(
+            &provider_cfg(kind, format!("{base}/v1")),
+            (kind == ProviderKind::OpenRouter).then(|| SecretKey::new("sk-or-test")),
         )
         .expect("build provider");
         let req = ChatRequest::new(
             model,
             vec![Message::user(ConversationId::new(), None, "hi")],
-            ModelParams::default(),
+            ModelParams {
+                reasoning_effort,
+                ..ModelParams::default()
+            },
         );
         let mut stream = provider
             .stream_chat(req, CancellationToken::new())
@@ -414,14 +450,71 @@ async fn held_back_text_is_limited_to_reasoning_models_and_survives_errors() {
             .expect("stream chat");
         let mut parts = Vec::new();
         let mut failed = false;
+        let mut reported_start = false;
         while let Some(part) = stream.next().await {
             match part {
+                Ok(StreamPart::OutputStarted) => {
+                    assert!(parts.is_empty() && !reported_start, "{model}");
+                    reported_start = true;
+                }
                 Ok(StreamPart::Text(t)) => parts.push(t),
                 Ok(other) => panic!("{model}: unexpected part {other:?}"),
                 Err(_) => failed = true,
             }
         }
         assert_eq!(parts, expected_parts, "{model}");
+        assert_eq!(reported_start, is_held, "{model}");
         assert!(failed, "{model} must still report the stream error");
     }
+}
+
+/// A reasoning level that the server rejects must not hold back the answer of
+/// the retried request.
+#[tokio::test]
+async fn rejected_reasoning_level_does_not_hold_text_back() {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<serde_json::Value>| async move {
+            if body.get("reasoning_effort").is_some() {
+                return Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"error":{"message":"`reasoning_effort` is not supported"}}"#,
+                    ))
+                    .expect("error response");
+            }
+            sse_chunks(&["Partial ", "answer"])
+        }),
+    );
+    let base = spawn_mock(app).await;
+    let provider = build_provider(
+        &provider_cfg(ProviderKind::OpenAiCompatible, format!("{base}/v1")),
+        None,
+    )
+    .expect("build provider");
+    // An unrecognized name, so only the level could hold the text back.
+    let req = ChatRequest::new(
+        "prod-chat",
+        vec![Message::user(ConversationId::new(), None, "hi")],
+        ModelParams {
+            reasoning_effort: Some(ReasoningEffort::Medium),
+            ..ModelParams::default()
+        },
+    );
+    let parts: Vec<StreamPart> = provider
+        .stream_chat(req, CancellationToken::new())
+        .await
+        .expect("retry without the level succeeds")
+        .map(|part| part.expect("stream part ok"))
+        .collect()
+        .await;
+    assert_eq!(
+        parts,
+        [
+            StreamPart::Text("Partial ".into()),
+            StreamPart::Text("answer".into()),
+            StreamPart::Finish(FinishReason::Stop),
+        ]
+    );
 }
