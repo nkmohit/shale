@@ -756,6 +756,7 @@ impl LlmProvider for AnthropicProvider {
                 &ctx,
                 &cancel,
                 &mut attempts,
+                Some(req.response_header_timeout),
             )
             .await
             {
@@ -868,6 +869,7 @@ impl LlmProvider for AnthropicProvider {
             label: self.label(),
             secret: self.api_key.clone(),
             attempts,
+            header_timeout: req.response_header_timeout,
         };
         let secret = self.api_key.clone();
         Ok(drive_sse(

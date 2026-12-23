@@ -34,6 +34,8 @@ enum Reply {
     },
     /// Close without answering.
     Drop,
+    /// Accept the request and never answer.
+    Silent,
     /// Send part of a chunked `200` event stream, then close mid-body.
     Cut(String),
     /// Send part of a chunked `200` event stream, then go silent.
@@ -107,6 +109,7 @@ async fn serve(script: Vec<Reply>) -> (String, Arc<AtomicUsize>) {
                         let _ = sock.write_all(body.as_bytes()).await;
                     }
                     Reply::Drop => {}
+                    Reply::Silent => tokio::time::sleep(Duration::from_secs(60)).await,
                     Reply::Cut(part) => write_partial(&mut sock, &part).await,
                     Reply::Stall(part) => {
                         write_partial(&mut sock, &part).await;
@@ -172,11 +175,20 @@ async fn run_with(
     hits: &AtomicUsize,
     cancel: CancellationToken,
 ) -> Outcome {
+    run_request(provider, request(), hits, cancel).await
+}
+
+async fn run_request(
+    provider: &dyn LlmProvider,
+    request: ChatRequest,
+    hits: &AtomicUsize,
+    cancel: CancellationToken,
+) -> Outcome {
     let started = Instant::now();
     let mut text = String::new();
     let mut finish = None;
     let mut error = None;
-    match provider.stream_chat(request(), cancel).await {
+    match provider.stream_chat(request, cancel).await {
         Ok(mut stream) => {
             while let Some(item) = stream.next().await {
                 match item {
@@ -440,6 +452,43 @@ async fn idle_timeout_is_not_retried() {
     .with_idle_timeout(Duration::from_millis(200));
     let out = run_with(&provider, &hits, CancellationToken::new()).await;
     assert!(matches!(out.error(1), ProviderError::Network(_)), "{out:?}");
+}
+
+/// Runs `script` with header and idle timeouts of 400 ms.
+async fn run_with_short_timeouts(script: Vec<Reply>) -> Outcome {
+    let (base, hits) = serve(script).await;
+    let limit = Duration::from_millis(400);
+    let provider = OpenAiProvider::new(
+        &config(ProviderKind::OpenAi, &base),
+        Some(SecretKey::new("sk-test-559")),
+    )
+    .expect("build")
+    .with_idle_timeout(limit);
+    let request = request().with_response_header_timeout(limit);
+    run_request(&provider, request, &hits, CancellationToken::new()).await
+}
+
+#[tokio::test]
+async fn header_deadline_covers_repeated_requests_and_is_not_retried() {
+    for (script, requests) in [
+        (vec![Reply::Silent, sse(OPENAI_OK)], 1),
+        (vec![sse(OPENAI_502), Reply::Silent, sse(OPENAI_OK)], 2),
+    ] {
+        let out = run_with_short_timeouts(script).await;
+        let err = out.error(requests).to_string();
+        assert!(err.contains("no response headers"), "{err}");
+        assert!(out.elapsed < Duration::from_secs(10), "{out:?}");
+    }
+}
+
+#[tokio::test]
+async fn waiting_to_retry_does_not_count_as_server_silence() {
+    let in_band = format!("data: {}\n\n", gemini_error(429, "1s"));
+    for failure in [status(429, "retry-after: 1\r\n", "{}"), sse(&in_band)] {
+        let out = run_with_short_timeouts(vec![failure, sse(OPENAI_OK)]).await;
+        out.assert_reply("hello", 2);
+        assert!(out.elapsed >= Duration::from_secs(1), "{out:?}");
+    }
 }
 
 #[tokio::test]

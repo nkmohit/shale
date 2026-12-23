@@ -2,7 +2,9 @@
 //! headers, status/error mapping with bounded transient retries (`Retry-After`
 //! and jittered exponential backoff), strict JSON body reading, and the generic
 //! SSE → [`StreamPart`] driver with idle timeout, cancellation, and replay of
-//! streams that fail before producing any output.
+//! streams that fail before producing any output. Streaming requests also get a
+//! response-header deadline, since the idle timeout only starts once headers
+//! have arrived.
 
 use std::collections::VecDeque;
 use std::error::Error as StdError;
@@ -1353,21 +1355,41 @@ pub(crate) struct ReqCtx<'a> {
 ///
 /// `attempts` counts retries already used. Callers that send the same request
 /// more than once pass the same counter so the limit covers all of them.
+///
+/// `header_timeout` bounds each attempt from the start of the send until the
+/// response headers arrive, and expiry is not retried. Streaming clients have
+/// no total timeout, so callers must pass `Some` for them: a server that
+/// accepts the connection and never answers would otherwise hang the turn.
+/// `None` is for clients that already carry a total timeout.
 pub(crate) async fn send_request<F>(
     make: F,
     ctx: &ReqCtx<'_>,
     cancel: &CancellationToken,
     attempts: &mut u32,
+    header_timeout: Option<Duration>,
 ) -> Result<reqwest::Response, ProviderError>
 where
     F: Fn() -> HardenedRequest,
 {
     loop {
-        let fut = make().send();
+        let send = make().send();
+        let fut = async {
+            match header_timeout {
+                Some(limit) => tokio::time::timeout(limit, send).await.map_err(|_| {
+                    ProviderError::Network(format!(
+                        "{}: no response headers within {}s. If the server needs longer, raise \
+                         \"Wait for a model server to respond\" in Settings → General.",
+                        ctx.label,
+                        limit.as_secs()
+                    ))
+                }),
+                None => Ok(send.await),
+            }
+        };
         let resp = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(ProviderError::Cancelled),
-            result = fut => match result {
+            result = fut => match result? {
                 Ok(resp) => resp,
                 Err(HttpSendError::Preflight(err)) => {
                     return Err(ProviderError::Network(format!("{}: {err}", ctx.label)));
@@ -1450,7 +1472,7 @@ where
     F: Fn() -> HardenedRequest,
 {
     let cancel = CancellationToken::new();
-    let resp = send_request(make, ctx, &cancel, &mut 0).await?;
+    let resp = send_request(make, ctx, &cancel, &mut 0, None).await?;
     let body = read_body_strict(resp, MAX_JSON_BODY_BYTES, ctx).await?;
     serde_json::from_slice(&body).map_err(|e| {
         ProviderError::Protocol(format!(
@@ -1520,6 +1542,8 @@ pub(crate) struct StreamRequest {
     pub secret: Option<SecretKey>,
     /// Retries already used from [`MAX_TRANSIENT_RETRIES`].
     pub attempts: u32,
+    /// Response-header deadline, applied afresh to every attempt.
+    pub header_timeout: Duration,
 }
 
 impl StreamRequest {
@@ -1543,6 +1567,7 @@ impl StreamRequest {
             &ctx,
             cancel,
             &mut self.attempts,
+            Some(self.header_timeout),
         )
         .await
     }

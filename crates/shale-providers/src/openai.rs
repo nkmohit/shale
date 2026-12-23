@@ -494,6 +494,7 @@ impl LlmProvider for OpenAiProvider {
                 &ctx,
                 &cancel,
                 &mut attempts,
+                Some(req.response_header_timeout),
             )
             .await
             {
@@ -565,6 +566,7 @@ impl LlmProvider for OpenAiProvider {
             label: self.label(),
             secret: self.api_key.clone(),
             attempts,
+            header_timeout: req.response_header_timeout,
         };
         let (label, secret) = (self.label(), self.api_key.clone());
         let split_think = should_split_inline_think(self.kind, &req.model);
