@@ -14,8 +14,9 @@ use super::records::{
     read_local,
 };
 use super::state::{
-    ChangeOp, Segment, Shadow, SyncProfile, Version, all_shadows, forget_conversation_children,
-    get_shadow, load_profile, newest_own_file_id, put_shadow, save_profile, seen_clock,
+    ChangeOp, Origin, Segment, Shadow, SyncProfile, Version, all_shadows,
+    forget_conversation_children, get_shadow, load_profile, newest_own_file_id, put_origin,
+    put_shadow, save_profile, seen_clock,
 };
 use super::target::segment_name;
 use super::vault::{MAX_PLAINTEXT_BYTES, Vault, blob_id};
@@ -28,6 +29,12 @@ use crate::repo;
 /// memory and the time one transaction holds the write lock.
 const SEGMENT_TARGET_BYTES: usize = 4 * 1024 * 1024;
 const SEGMENT_MAX_OPS: usize = 1_000;
+
+/// The first change of an ordinary segment gets a timestamp whose low bits are
+/// zero. The numbers in between stay free for restored content, which must be
+/// later than what the backup knew and earlier than what was written after it,
+/// also if a clock was wrong.
+const RESERVED_TICKS: i64 = 0xffff;
 
 #[cfg(test)]
 thread_local! {
@@ -201,8 +208,8 @@ fn capture_record(
     }
 
     profile.last_hlc = if profile.joining {
-        // Data that predates joining carries no usable edit time. Dating it at
-        // the start of time lets the existing vault win every disagreement.
+        // Data that predates joining carries no usable edit time. Dating it as
+        // early as possible lets the existing vault win every disagreement.
         profile.last_hlc + 1
     } else {
         (profile.last_hlc + 1).max(Utc::now().timestamp_millis() << 16)
@@ -246,9 +253,15 @@ pub(crate) fn capture_changes(
     vault: &Vault,
     cancelled: &dyn Fn() -> bool,
 ) -> StoreResult<()> {
+    // Taken before looking, so that a write in the meantime is not missed.
+    let (state, nothing_new) = store.database_state()?;
+    if nothing_new {
+        return Ok(());
+    }
     #[cfg(test)]
     SCANS.with(|scans| scans.set(scans.get() + 1));
     let keys = store.with_read_snapshot(changed_keys)?;
+    let nothing_to_send = keys.is_empty();
     let mut keys = keys.into_iter().peekable();
     while keys.peek().is_some() {
         if cancelled() {
@@ -256,6 +269,9 @@ pub(crate) fn capture_changes(
         }
         store.with_tx(|tx| {
             let mut profile = load_profile(tx)?.ok_or(SyncError::NotConfigured)?;
+            if !profile.joining {
+                profile.last_hlc |= RESERVED_TICKS;
+            }
             let mut ops = Vec::new();
             let mut bytes = 0;
             while bytes < SEGMENT_TARGET_BYTES && ops.len() < SEGMENT_MAX_OPS {
@@ -269,11 +285,26 @@ pub(crate) fn capture_changes(
                 return Ok(());
             };
             let last_hlc = last.hlc;
+            let restored_from = profile
+                .joining
+                .then(|| profile.restored_from.clone())
+                .flatten();
+            if let Some(origin) = &restored_from {
+                put_origin(
+                    tx,
+                    &profile.device_id,
+                    &Origin {
+                        device_id: origin.clone(),
+                        last_hlc,
+                    },
+                )?;
+            }
             let segment = Segment {
                 version: SEGMENT_VERSION,
                 device_id: profile.device_id.clone(),
                 seq: profile.next_seq,
                 previous: newest_own_file_id(tx, &profile.device_id)?,
+                restored_from,
                 file_id: String::new(),
                 seen: seen_clock(tx, &profile.device_id)?,
                 ops,
@@ -308,8 +339,13 @@ pub(crate) fn capture_changes(
             && profile.joining
         {
             profile.joining = false;
+            profile.restored_from = None;
             save_profile(tx, &profile)?;
         }
         Ok(())
-    })
+    })?;
+    if nothing_to_send {
+        store.set_synced_state(state)?;
+    }
+    Ok(())
 }

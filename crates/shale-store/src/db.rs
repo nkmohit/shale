@@ -483,6 +483,25 @@ pub struct Store {
     pub(crate) mcp_change_lock: Mutex<()>,
     path: Option<PathBuf>,
     load_tree_calls: AtomicU64,
+    /// State of the database in which sync last found nothing to send.
+    synced_state: Mutex<Option<DatabaseState>>,
+}
+
+/// Changes with every write to the database: rows written through the primary
+/// connection, and SQLite's counter of commits by any other connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DatabaseState {
+    own_changes: u64,
+    data_version: i64,
+}
+
+impl DatabaseState {
+    fn read(conn: &Connection) -> StoreResult<Self> {
+        Ok(Self {
+            own_changes: conn.total_changes(),
+            data_version: conn.query_row("PRAGMA data_version", [], |r| r.get(0))?,
+        })
+    }
 }
 
 impl std::fmt::Debug for Store {
@@ -565,6 +584,7 @@ impl Store {
             mcp_change_lock: Mutex::new(()),
             path,
             load_tree_calls: AtomicU64::new(0),
+            synced_state: Mutex::new(None),
         };
         store.seed_defaults()?;
         Ok(store)
@@ -680,6 +700,50 @@ impl Store {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let out = f(&tx)?;
             tx.commit()?;
+            Ok(out)
+        })
+    }
+
+    /// Current [`DatabaseState`], and whether sync has already found nothing to
+    /// send in it.
+    pub(crate) fn database_state(&self) -> StoreResult<(DatabaseState, bool)> {
+        let state = self.with_conn(|conn| DatabaseState::read(conn))?;
+        let synced = self
+            .synced_state
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        Ok((state, *synced == Some(state)))
+    }
+
+    /// Remembers that sync found nothing to send in `state`.
+    pub(crate) fn set_synced_state(&self, state: DatabaseState) -> StoreResult<()> {
+        *self
+            .synced_state
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)? = Some(state);
+        Ok(())
+    }
+
+    /// Like [`Self::with_tx`], for writes that touch nothing that is synced.
+    /// They do not count as a change that sync has to look for.
+    pub(crate) fn with_bookkeeping_tx<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> StoreResult<T>,
+    ) -> StoreResult<T> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // Nothing else can write between these two reads.
+            let before = DatabaseState::read(&tx)?;
+            let out = f(&tx)?;
+            let after = DatabaseState::read(&tx)?;
+            tx.commit()?;
+            let mut synced = self
+                .synced_state
+                .lock()
+                .map_err(|_| StoreError::LockPoisoned)?;
+            if *synced == Some(before) {
+                *synced = Some(after);
+            }
             Ok(out)
         })
     }

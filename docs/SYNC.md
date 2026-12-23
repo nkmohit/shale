@@ -20,7 +20,7 @@ A forgotten passphrase cannot be recovered. Your local data is not affected: tur
 | Conversation title, pin, folder, preset | Provider configurations and base URLs |
 | Folders, assistant presets, prompt templates | "Always allow" tool permissions |
 | Send mode, reduced motion, focus rings, budget settings, auto-title mode | Theme, fonts, layout, shortcut, tray, and active model |
-| | Knowledge folders and indexes, Arena sessions, local attachment paths, prompt use counts |
+| | Knowledge folders and indexes, Arena sessions, local attachment paths and web addresses (only the host of an attached page is sent), prompt use counts |
 
 The left column is an allowlist in code (`RecordKind` and `SYNCED_PREFERENCES` in `crates/shale-store/src/sync/records.rs`). Text that you paste into a chat is part of the chat, so a secret inside a message is synced, encrypted, with that message.
 
@@ -31,7 +31,8 @@ The left column is an allowlist in code (`RecordKind` and `SYNCED_PREFERENCES` i
 - **The same field edited on two devices:** the later change is used on every device. The other value is kept in the `sync_conflicts` table until the chat is deleted, also if sync has been turned off since. For messages, presets, and prompt templates it is also kept as a visible copy.
 - **Deletions never remove work the deleting device had not seen.** If a chat was deleted on one device while another added a reply, the whole chat stays and returns to the device that deleted it.
 - **Settings merge one by one.** Changing one setting sends only that setting. A window that still shows older values does not send those back.
-- **Joining does not override.** Where a joining device disagrees with the existing data, the existing data is used and your version is kept as described above.
+- **Joining does not override.** Where a joining device disagrees with the existing data, the existing data is used and your version is kept as described above. If your version is an earlier state that the sync folder already contains, it is not a conflict and no copy is made. Copies are therefore made only after the whole folder has been read.
+- **A reply that was cut off never replaces the finished one**, and is not kept as a copy if the finished one contains all of it.
 
 "Later" is the time at which a device recorded the change, which is its next sync after the edit. A recorded time is always later than every change the device had already received, so clocks that disagree only affect which of two independent edits counts as the later one.
 
@@ -56,7 +57,12 @@ The left column is an allowlist in code (`RecordKind` and `SYNCED_PREFERENCES` i
 
 A database that is restored from a backup, or copied to another machine, must not continue the log it had written, because newer files with the same numbers may exist. Shale therefore remembers which database file owns its device id. A restored or copied file is a different one, so it rejoins under a **new device id** before it writes anything, even if the newer files have not been downloaded yet. It follows its old log like that of any other device and sends its own unsent changes again under the new id.
 
-Two checks cover a backup tool that writes into the existing file, where the database looks unchanged: the last file written is compared with the one in the folder, and the files of other devices show how much of the log they have read.
+Everything in the restored database counts as older than what the same computer sent after the backup:
+
+- Later values win. A restored text that differs and was never sent before is kept as a visible copy, because nobody can tell whether it was edited before or after the restore.
+- Later deletions stay. **Restoring a backup does not bring a deleted chat back while sync is on:** the first sync at startup deletes it again. To get it back, disconnect the sync folder (for example, rename it) before you start Shale with the restored database, turn sync off, and export the chat. A chat in which you wrote something new after the restore and before the first sync is kept.
+
+Two checks cover a backup tool that writes into the existing file, where the database looks unchanged: the newest 16 files of the log are compared with the ones in the folder, and the files of other devices show how much of the log they have read. If the newer files arrive only after the restored computer has used their numbers itself, the folder can hold a mix of both logs. The computer then changes its id and sends its part again, and all devices skip what is left of the old part. Until it has done so, other devices report a damaged file. A replaced file that is further back than 16 files is not noticed. In that case, start over as described under Limits.
 
 **What the folder's host can still see:** the number of devices, the number, size, and time of change files, and the vault id. It can also withhold files, which looks like a device that has not synced yet.
 
@@ -67,4 +73,6 @@ Two checks cover a backup tool that writes into the existing file, where the dat
 - If one change file is permanently damaged, the only way past it is to start over in the same way. No local data is lost.
 - **Do not delete single directories from `shale-sync/devices`**, also not that of a device you no longer use. Its files hold changes that newer files build on, and a new device needs all of them. If one was deleted, the other devices report that they are waiting. Restore it, or start over as described above.
 - Turning sync off and on again in the same folder writes a full copy of this device's data under a new device id.
+- **A chat, preset, or prompt that you delete while sync is off comes back when you turn sync on again**, because the folder still contains it and nothing recorded the deletion. Delete it again afterwards.
+- Finding local changes means reading all messages once. This happens only if the database was written to since the last run that found nothing, and once after each start. An idle run reads only the folder.
 - Without an OS keychain (Linux without a Secret Service), the passphrase is needed again after every start.

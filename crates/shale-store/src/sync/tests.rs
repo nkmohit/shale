@@ -656,7 +656,8 @@ fn no_secret_reaches_the_folder_or_the_database() {
         assert!(!contains(&bytes, PASSPHRASE));
     }
 
-    // The author keeps the attachment path, also after remote edits.
+    // The other device never learns the path, and an edit that comes back does
+    // not save it again.
     let b = rig.device("b");
     sync(&b);
     assert_eq!(
@@ -668,7 +669,92 @@ fn no_secret_reaches_the_folder_or_the_database() {
     settle(&[&a, &b]);
     let local = a.get_message(with_file.id).unwrap();
     assert_eq!(local.content, "edited");
+    with_file.attachments[0].path = None;
     assert_eq!(local.attachments, with_file.attachments);
+}
+
+#[test]
+fn attachments_do_not_reveal_where_they_came_from() {
+    let rig = Rig::new();
+    let a = rig.device("a");
+    let (conversation, _) = chat(&a, "Sources");
+    // Rows as older versions wrote them.
+    let old_rows = [
+        (
+            "files.example.com/s/link-secret/a.txt",
+            "https://user:pw-secret@files.example.com:8443/s/link-secret/a.txt?key=query-secret",
+        ),
+        ("notes.txt", "/home/somebody/private-folder/notes.txt"),
+        ("plan.txt", r"C:\Users\somebody\private-folder\plan.txt"),
+        (
+            "relative/part.md",
+            "file:///home/somebody/private-folder/part.md",
+        ),
+    ];
+    let mut message = Message::user(conversation.id, None, "see files");
+    message.attachments = old_rows
+        .iter()
+        .map(|(name, path)| Attachment {
+            id: AttachmentId::new(),
+            name: (*name).into(),
+            mime_type: "text/plain".into(),
+            kind: AttachmentKind::File,
+            size_bytes: 2,
+            path: Some((*path).into()),
+            data_base64: Some("aGk=".into()),
+        })
+        .collect();
+    a.insert_message(&message).unwrap();
+    sync(&a);
+
+    let log = rig.decrypted_log(&a);
+    assert!(log.contains("notes.txt") && log.contains("aGk="));
+    for hidden in [
+        "\"path\"",
+        "link-secret",
+        "pw-secret",
+        "query-secret",
+        "somebody",
+        "private-folder",
+    ] {
+        assert!(!log.contains(hidden), "{hidden} was sent");
+    }
+
+    let b = rig.device("b");
+    sync(&b);
+    let received = b.get_message(message.id).unwrap().attachments;
+    let names: Vec<&str> = received.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "files.example.com/\u{2026}",
+            "notes.txt",
+            "plan.txt",
+            "relative/part.md"
+        ]
+    );
+    assert!(received.iter().all(|a| a.path.is_none()));
+
+    // An edit that comes back does not save the old sources again.
+    b.update_message_content(message.id, "edited", None)
+        .unwrap();
+    assert_converged(&[&a, &b]);
+    let paths: Vec<Option<String>> = a
+        .get_message(message.id)
+        .unwrap()
+        .attachments
+        .into_iter()
+        .map(|a| a.path)
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            Some("https://files.example.com:8443".to_owned()),
+            None,
+            None,
+            None
+        ]
+    );
 }
 
 #[test]

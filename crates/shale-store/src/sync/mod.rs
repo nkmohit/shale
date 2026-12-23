@@ -30,7 +30,7 @@ use shale_core::{ConversationId, SecretKey};
 pub use error::SyncError;
 pub use vault::MIN_PASSPHRASE_CHARS;
 
-use self::apply::{ApplyOutcome, Changes, apply_segment};
+use self::apply::{ApplyOutcome, Changes, apply_segment, settle_losers};
 use self::capture::capture_changes;
 use self::state::{
     KnownSegment, Segment, SyncProfile, clear_state, followed_devices, fork_identity, last_segment,
@@ -58,6 +58,11 @@ const MANIFEST_NAME: &str = "vault.json";
 /// How often one segment may be retried because the user edited a record in it
 /// between capture and apply. The next run continues where this one stopped.
 const MAX_CAPTURE_RETRIES: usize = 3;
+
+/// How many of the newest files of each log are compared with the target in
+/// every run. Comparing all of them would make a cloud client download files it
+/// has moved off the disk.
+const CHECKED_FILES: usize = 16;
 
 /// How long a device may wait for missing files before that is reported as a
 /// problem. Until then a slow download is the likely reason.
@@ -93,6 +98,20 @@ enum PullEnd {
     OtherVault,
     /// See [`ApplyOutcome::OwnLogContinued`].
     OwnLogContinued,
+    /// See [`ApplyOutcome::Discontinued`]. Another log may still explain it.
+    Discontinued,
+    /// See [`ApplyOutcome::Superseded`].
+    Superseded,
+}
+
+/// How far reading the target got.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PullProgress {
+    /// Everything that is known to exist has been read.
+    Complete,
+    Partial,
+    /// Partial for so long that waiting any longer is pointless.
+    Overdue,
 }
 
 /// Current sync setup.
@@ -282,6 +301,8 @@ impl Store {
                     next_seq: 1,
                     last_hlc: 0,
                     joining,
+                    rereading: joining,
+                    restored_from: None,
                     last_synced_at: None,
                     database_file: self.file_identity(),
                 },
@@ -363,8 +384,9 @@ impl Store {
         // reported next to them. Returning an error would leave the caller
         // unaware that its view of the database is out of date.
         let mut failure = None;
+        let mut has_copies = false;
         if !cancelled() {
-            failure = self
+            let settled = self
                 .pull_segments(
                     &target,
                     &vault,
@@ -373,7 +395,11 @@ impl Store {
                     &mut changes,
                     &mut report,
                 )
-                .err();
+                .and_then(|progress| self.settle(progress, &mut changes));
+            match settled {
+                Ok(settled) => has_copies = settled,
+                Err(err) => failure = Some(err),
+            }
         }
         // Send what was captured even if reading from others failed.
         if may_send
@@ -381,7 +407,7 @@ impl Store {
             && let Err(err) = self.send_changes(
                 &target,
                 &vault,
-                changes.received > 0,
+                changes.received > 0 || has_copies,
                 cancelled,
                 &mut report,
             )
@@ -392,7 +418,7 @@ impl Store {
             Some(err) => report.issues.push(err.to_string()),
             // "Last synced" must mean that nothing is known to be outstanding.
             None if cancelled() || !report.issues.is_empty() || report.waiting_devices > 0 => {}
-            None => self.with_tx(|tx| {
+            None => self.with_bookkeeping_tx(|tx| {
                 if let Some(mut profile) = load_profile(tx)? {
                     profile.last_synced_at = Some(Utc::now().timestamp_micros());
                     save_profile(tx, &profile)?;
@@ -451,12 +477,18 @@ impl Store {
                 Slot::Free => break,
             }
         }
-        let Some(last) = self.with_read_conn(|conn| last_segment(conn, own_id))? else {
-            return Ok(OwnLog::Intact);
-        };
-        if was_replaced(target, vault, own_id, &last)? {
+        // Has to be known before the next capture, which would otherwise date the
+        // content of the backup as new.
+        if !profile.rereading && self.has_unknown_readers(target, vault, listing, own_id)? {
             return Ok(OwnLog::Shared);
         }
+        let last = self.with_read_conn(|conn| last_segment(conn, own_id))?;
+        if self.last_undisputed_segment(target, vault, own_id)? != last {
+            return Ok(OwnLog::Shared);
+        }
+        let Some(last) = last else {
+            return Ok(OwnLog::Intact);
+        };
         let header = target.read_segment_header(own_id, last.seq)?;
         let is_there = header.and_then(|header| blob_id(&header)) == Some(last.file_id);
         Ok(if is_there {
@@ -466,20 +498,61 @@ impl Store {
         })
     }
 
-    /// Newest known segment of `device` that the target does not contradict.
+    /// Whether another device has read files under this device's id that this
+    /// database never wrote. Only files that were not applied yet can show it.
+    fn has_unknown_readers(
+        &self,
+        target: &dyn SyncTarget,
+        vault: &Vault,
+        listing: &SegmentListing,
+        own_id: &str,
+    ) -> StoreResult<bool> {
+        let sent = self
+            .with_read_conn(|conn| last_segment(conn, own_id))?
+            .map_or(0, |known| known.last_hlc);
+        for (device, segments) in listing.iter().filter(|(id, _)| *id != own_id) {
+            let known = self.with_read_conn(|conn| last_segment(conn, device))?;
+            let mut next = known.map_or(1, |known| known.seq + 1);
+            while segments.contains(&next) {
+                // Problems with a file are reported when it is applied.
+                let segment = target
+                    .read_segment(device, next)
+                    .ok()
+                    .flatten()
+                    .and_then(|bytes| open_segment(vault, device, next, &bytes).ok());
+                let Some(segment) = segment else { break };
+                if segment.seen.get(own_id).is_some_and(|seen| *seen > sent) {
+                    return Ok(true);
+                }
+                next += 1;
+            }
+        }
+        Ok(false)
+    }
+
+    /// Newest known segment of `device` before the first one that the target
+    /// contradicts. Looks at [`CHECKED_FILES`] files, and further back as long
+    /// as it finds replaced ones.
     fn last_undisputed_segment(
         &self,
         target: &dyn SyncTarget,
         vault: &Vault,
         device: &str,
     ) -> StoreResult<Option<KnownSegment>> {
-        let mut known = self.with_read_conn(|conn| last_segment(conn, device))?;
-        while let Some(segment) = &known
-            && was_replaced(target, vault, device, segment)?
+        let mut undisputed = self.with_read_conn(|conn| last_segment(conn, device))?;
+        let mut next = undisputed.clone();
+        let mut checked = 0;
+        while checked < CHECKED_FILES
+            && let Some(segment) = next
         {
-            known = self.with_read_conn(|conn| segment_before(conn, device, segment.seq))?;
+            next = self.with_read_conn(|conn| segment_before(conn, device, segment.seq))?;
+            checked += 1;
+            if was_replaced(target, vault, device, &segment)? {
+                undisputed.clone_from(&next);
+                checked = 0;
+            }
         }
-        Ok(known)
+        Ok(undisputed)
     }
 
     /// Reads a pending segment and the number of changes in it.
@@ -502,8 +575,6 @@ impl Store {
         cancelled: &dyn Fn() -> bool,
         report: &mut SyncReport,
     ) -> StoreResult<()> {
-        // Looking for changes reads the whole history, so an idle run does it
-        // only once.
         if merged {
             capture_changes(self, vault, cancelled)?;
         }
@@ -528,6 +599,22 @@ impl Store {
         })
     }
 
+    /// Settles the losing values of this device, unless files that can still show
+    /// that they were no conflicts are outstanding. Returns whether anything changed.
+    fn settle(&self, progress: PullProgress, changes: &mut Changes) -> StoreResult<bool> {
+        self.with_tx(|tx| {
+            let mut profile = load_profile(tx)?.ok_or(SyncError::NotConfigured)?;
+            if profile.rereading {
+                if progress == PullProgress::Partial {
+                    return Ok(false);
+                }
+                profile.rereading = false;
+                save_profile(tx, &profile)?;
+            }
+            Ok(settle_losers(tx, changes)? > 0)
+        })
+    }
+
     /// Applies everything that can be applied and records who is waiting.
     fn pull_segments(
         &self,
@@ -537,8 +624,8 @@ impl Store {
         cancelled: &dyn Fn() -> bool,
         changes: &mut Changes,
         report: &mut SyncReport,
-    ) -> StoreResult<()> {
-        let (own_id, ends) = loop {
+    ) -> StoreResult<PullProgress> {
+        let (own_id, ends, unread) = loop {
             let own_id = self
                 .with_read_conn(load_profile)?
                 .ok_or(SyncError::NotConfigured)?
@@ -554,7 +641,7 @@ impl Store {
                 &mut issues,
             )?;
             if cancelled() {
-                return Ok(());
+                return Ok(PullProgress::Partial);
             }
             if ends.values().any(|end| *end == PullEnd::OwnLogContinued) {
                 // The new id is in nobody's files, so this happens only once.
@@ -562,8 +649,9 @@ impl Store {
                 capture_changes(self, vault, cancelled)?;
                 continue;
             }
+            let unread = !issues.is_empty();
             report.issues.extend(issues);
-            break (own_id, ends);
+            break (own_id, ends, unread);
         };
 
         let followed = self.with_read_conn(|conn| followed_devices(conn, &own_id))?;
@@ -575,7 +663,7 @@ impl Store {
             let is_waiting = match ends.get(device) {
                 // The log could not be read; that is reported as an issue instead.
                 None if listing.contains_key(device) => false,
-                Some(PullEnd::OtherVault) => false,
+                Some(PullEnd::OtherVault | PullEnd::Superseded | PullEnd::Discontinued) => false,
                 Some(PullEnd::WaitingForPeers) => true,
                 _ => {
                     let listed = listing.get(device).and_then(|segments| segments.last());
@@ -594,13 +682,18 @@ impl Store {
         }
         report.waiting_devices = waiting.len();
         let now = Utc::now().timestamp_micros();
-        let since = self.with_tx(|tx| update_waiting(tx, &waiting, now))?;
+        let since = self.with_bookkeeping_tx(|tx| update_waiting(tx, &waiting, now))?;
         if since.is_some_and(|since| now - since > LONG_WAIT_MICROS) {
             report
                 .issues
                 .push(SyncError::FilesOverdue(waiting.len()).to_string());
+            return Ok(PullProgress::Overdue);
         }
-        Ok(())
+        Ok(if unread || !waiting.is_empty() {
+            PullProgress::Partial
+        } else {
+            PullProgress::Complete
+        })
     }
 
     /// Applies remote segments until nothing more can be applied. Devices can
@@ -621,7 +714,7 @@ impl Store {
     ) -> StoreResult<BTreeMap<String, PullEnd>> {
         let mut ends = BTreeMap::new();
         let mut devices: Vec<&String> = listing.keys().filter(|id| *id != own_id).collect();
-        loop {
+        while !devices.is_empty() {
             let mut progress = false;
             let mut waiting = Vec::new();
             for device in devices {
@@ -631,9 +724,11 @@ impl Store {
                         progress |= applied;
                         ends.insert(device.clone(), end);
                         match end {
-                            PullEnd::WaitingForPeers => waiting.push(device),
+                            PullEnd::WaitingForPeers | PullEnd::Discontinued => {
+                                waiting.push(device);
+                            }
                             PullEnd::OwnLogContinued => return Ok(ends),
-                            PullEnd::EndOfFiles | PullEnd::OtherVault => {}
+                            PullEnd::EndOfFiles | PullEnd::OtherVault | PullEnd::Superseded => {}
                         }
                     }
                     Err(err) if is_file_problem(&err) => {
@@ -647,10 +742,22 @@ impl Store {
                 }
             }
             devices = waiting;
-            if !progress || devices.is_empty() {
-                return Ok(ends);
+            if !progress {
+                break;
             }
         }
+        for (device, _) in ends
+            .iter()
+            .filter(|(_, end)| **end == PullEnd::Discontinued)
+        {
+            let known = self.with_read_conn(|conn| last_segment(conn, device))?;
+            let err = SyncError::CorruptFile {
+                file: segment_name(device, known.map_or(1, |known| known.seq + 1)),
+                reason: "it does not continue the file before it, which was replaced".to_owned(),
+            };
+            issues.push(err.to_string());
+        }
+        Ok(ends)
     }
 
     /// Applies consecutive segments of one device. Returns whether any was
@@ -710,6 +817,12 @@ impl Store {
                     }
                     ApplyOutcome::OwnLogContinued => {
                         return Ok((progress, PullEnd::OwnLogContinued));
+                    }
+                    ApplyOutcome::Discontinued => {
+                        return Ok((progress, PullEnd::Discontinued));
+                    }
+                    ApplyOutcome::Superseded { newly } => {
+                        return Ok((progress || newly, PullEnd::Superseded));
                     }
                     ApplyOutcome::LocalEditsPending if retries < MAX_CAPTURE_RETRIES => {
                         retries += 1;

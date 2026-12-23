@@ -9,10 +9,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use shale_core::{
     AppPreferences, AssistantPreset, Attachment, Conversation, ConversationId, Folder, FolderId,
-    Message, MessageId, PresetId, PromptTemplate,
+    Message, MessageId, MessageStatus, PresetId, PromptTemplate,
 };
 
 use super::PREFERENCES_SETTING_KEY;
+use super::state::Version;
 use super::vault::sha256_hex;
 use crate::error::{StoreError, StoreResult};
 use crate::repo;
@@ -149,16 +150,40 @@ pub(crate) fn payload_hash(payload: &Value) -> StoreResult<String> {
     Ok(sha256_hex(&serde_json::to_vec(payload)?))
 }
 
-/// Local file paths mean nothing on another device and reveal the user's
-/// directory layout, so they are not sent.
+/// Returns `scheme://host[:port]` of a web address, or `None` for anything else.
+fn web_origin(source: &str) -> Option<String> {
+    let (scheme, rest) = source.trim().split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority = rest.split(['/', '\\', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?;
+    (!host.is_empty()).then(|| format!("{scheme}://{host}"))
+}
+
+/// Removes everything that says where an attachment came from.
+///
+/// A local path means nothing on another device and reveals the user's
+/// directory layout. The name of an attached web page repeats the path of its
+/// address, which can be a secret link. Only `path` tells such a name from an
+/// ordinary one, so the receiver could not filter it any more.
+fn strip_source(attachment: &mut Attachment) {
+    if attachment.path.as_deref().and_then(web_origin).is_some()
+        && let Some((host, _)) = attachment.name.split_once('/')
+    {
+        attachment.name = format!("{host}/\u{2026}");
+    }
+    attachment.path = None;
+}
+
+/// The message as other devices may see it. See [`strip_source`].
 fn message_payload(message: &Message) -> StoreResult<Value> {
     if message.attachments.iter().all(|a| a.path.is_none()) {
         return Ok(serde_json::to_value(message)?);
     }
     let mut stripped = message.clone();
-    for attachment in &mut stripped.attachments {
-        attachment.path = None;
-    }
+    stripped.attachments.iter_mut().for_each(strip_source);
     Ok(serde_json::to_value(&stripped)?)
 }
 
@@ -410,10 +435,11 @@ fn write_message(conn: &Connection, id: &str, payload: &Value) -> StoreResult<()
                     && existing.role == message.role,
                 "message moved within its conversation",
             )?;
-            keep_attachment_paths(&existing.attachments, &mut message.attachments);
+            keep_web_origins(&existing.attachments, &mut message.attachments);
             repo::update_message_tx(conn, &message)
         }
         None => {
+            message.attachments.iter_mut().for_each(strip_source);
             if let Some(parent) = message.parent_id {
                 repo::validate_parent_in_conversation(
                     conn,
@@ -428,13 +454,43 @@ fn write_message(conn: &Connection, id: &str, payload: &Value) -> StoreResult<()
     }
 }
 
-fn keep_attachment_paths(existing: &[Attachment], incoming: &mut [Attachment]) {
+/// Keeps what this device knows about the site an attached page came from.
+/// Local paths and full addresses are not written again.
+fn keep_web_origins(existing: &[Attachment], incoming: &mut [Attachment]) {
     for attachment in incoming {
         attachment.path = existing
             .iter()
             .find(|a| a.id == attachment.id)
-            .and_then(|a| a.path.clone());
+            .and_then(|a| web_origin(a.path.as_deref()?));
     }
+}
+
+/// Whether `part` is an unfinished state of the finished message `whole`, so
+/// that dropping it loses nothing. A backup made while a reply is written holds
+/// such a state.
+pub(crate) fn is_unfinished_part(part: &Value, whole: &Value) -> StoreResult<bool> {
+    let part: Message = parse_payload(part)?;
+    let whole: Message = parse_payload(whole)?;
+    let starts_with = |whole: &Option<String>, part: &Option<String>| {
+        whole
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with(part.as_deref().unwrap_or_default())
+    };
+    Ok(part.status != MessageStatus::Complete
+        && whole.status == MessageStatus::Complete
+        && whole.content.starts_with(&part.content)
+        && starts_with(&whole.reasoning, &part.reasoning)
+        && part.tool_calls.iter().all(|call| {
+            whole
+                .tool_calls
+                .iter()
+                .any(|w| w.id == call.id && (call.output.is_none() || call.output == w.output))
+        })
+        && part
+            .attachments
+            .iter()
+            .all(|a| whole.attachments.iter().any(|w| w.id == a.id)))
 }
 
 /// Appends a short suffix derived from `seed`, so every device picks the same one.
@@ -476,54 +532,71 @@ fn write_template(conn: &Connection, id: &str, payload: &Value) -> StoreResult<b
     Ok(renamed)
 }
 
+/// Whether a losing value of this kind is also kept as a visible copy. The other
+/// kinds have no room for a second value, so theirs stays in `sync_conflicts`.
+pub(crate) const fn has_conflict_copies(kind: RecordKind) -> bool {
+    matches!(
+        kind,
+        RecordKind::Message | RecordKind::Preset | RecordKind::PromptTemplate
+    )
+}
+
+fn conflict_copy_uuid(key: &RecordKey, version: &Version) -> StoreResult<uuid::Uuid> {
+    let Version { hlc, device_id } = version;
+    let seed = format!("{}|{}|{device_id}|{hlc}", key.kind.as_str(), key.id);
+    uuid::Uuid::parse_str(&sha256_hex(seed.as_bytes())[..32])
+        .map_err(|e| StoreError::corrupt("conflict copy id", e))
+}
+
+/// Identity of the copy of a losing value. It depends only on that value, so a
+/// copy that was already made, and perhaps deleted since, is recognised.
+pub(crate) fn conflict_copy_key(key: &RecordKey, version: &Version) -> StoreResult<RecordKey> {
+    let id = conflict_copy_uuid(key, version)?.to_string();
+    Ok(RecordKey::new(
+        key.kind,
+        match key.kind {
+            RecordKind::PromptTemplate => format!("conflict:{id}"),
+            _ => id,
+        },
+    ))
+}
+
 /// Stores the losing side of a concurrent edit as a new, ordinary record.
 ///
 /// Only the device that authored the losing value calls this, so exactly one
-/// copy is made and then synced like anything else. Kinds without room for a
-/// second value return `None`; their loser stays in `sync_conflicts`.
+/// copy is made and then synced like anything else.
 pub(crate) fn save_conflict_copy(
     conn: &Connection,
     key: &RecordKey,
     payload: &Value,
-    seed: &str,
-) -> StoreResult<Option<RecordKey>> {
-    let derived = || {
-        let digest = sha256_hex(format!("{}|{}|{seed}", key.kind.as_str(), key.id).as_bytes());
-        uuid::Uuid::parse_str(&digest[..32]).map_err(|e| StoreError::corrupt("conflict copy id", e))
-    };
-    let copy = match key.kind {
+    version: &Version,
+) -> StoreResult<()> {
+    match key.kind {
         RecordKind::Message => {
             let mut message: Message = parse_payload(payload)?;
-            message.id = MessageId::from_uuid(derived()?);
+            message.id = MessageId::from_uuid(conflict_copy_uuid(key, version)?);
             // The original already accounts for this spend.
             message.usage = None;
             message.latency = None;
-            let id = message.id.to_string();
-            if repo::message_by_id(conn, &id)?.is_none() {
-                repo::insert_message_tx(conn, &message)?;
-            }
-            id
+            repo::insert_message_tx(conn, &message)?;
         }
         RecordKind::Preset => {
             let mut preset: AssistantPreset = parse_payload(payload)?;
-            preset.id = PresetId::from_uuid(derived()?);
+            preset.id = PresetId::from_uuid(conflict_copy_uuid(key, version)?);
             preset.name = format!("{} (conflict copy)", preset.name);
             preset.hotkey_slot = None;
             let order = repo::next_sort(conn, "presets")?;
             repo::upsert_preset_tx(conn, &preset, order)?;
-            preset.id.to_string()
         }
         RecordKind::PromptTemplate => {
             let mut template: PromptTemplate = parse_payload(payload)?;
-            template.id = format!("conflict:{}", derived()?);
+            template.id = conflict_copy_key(key, version)?.id;
             template.title = format!("{} (conflict copy)", template.title);
             template.command = suffixed_command(&template.command, &template.id);
             template.is_builtin = false;
-            let id = template.id.clone();
             repo::upsert_prompt_template_tx(conn, &template)?;
-            id
         }
-        _ => return Ok(None),
-    };
-    Ok(Some(RecordKey::new(key.kind, copy)))
+        _ => {}
+    }
+    Ok(())
 }

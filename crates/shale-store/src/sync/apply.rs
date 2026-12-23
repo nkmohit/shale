@@ -5,7 +5,8 @@
 //! * Of two concurrent edits the later one wins on every device. The other is
 //!   kept in `sync_conflicts` and, for content, as a visible copy.
 //! * A deletion never removes something its author had not seen. The record
-//!   stays and is announced again.
+//!   stays and is announced again. The content of a restored backup counts as
+//!   seen by everyone who has read later changes of the backed-up device.
 
 use std::collections::BTreeSet;
 
@@ -15,15 +16,16 @@ use serde_json::Value;
 use super::capture::has_unsent_change;
 use super::error::SyncError;
 use super::records::{
-    CONVERSATION_FIELDS, LocalRecord, RecordKey, RecordKind, SYNCED_PREFERENCES, delete_local,
-    is_pristine_builtin, payload_hash, read_local, save_conflict_copy, write_local,
+    CONVERSATION_FIELDS, LocalRecord, RecordKey, RecordKind, SYNCED_PREFERENCES, conflict_copy_key,
+    delete_local, has_conflict_copies, is_pristine_builtin, is_unfinished_part, payload_hash,
+    read_local, save_conflict_copy, write_local,
 };
 use super::state::{
-    ChangeOp, KnownSegment, SeenClock, Segment, Shadow, SyncProfile, Version, add_segment,
-    conversation_shadows, forget_conversation_children, get_shadow, last_segment, load_profile,
+    ChangeOp, KnownSegment, Origin, SeenClock, Segment, Shadow, SyncProfile, Version, add_segment,
+    conversation_shadows, end_log, forget_conversation_children, get_shadow, has_log_ended,
+    is_continued_elsewhere, is_own_id, last_segment, load_profile, origin_of, put_origin,
     put_shadow, save_profile,
 };
-use super::target::segment_name;
 use crate::error::{StoreError, StoreResult};
 use crate::repo;
 
@@ -38,6 +40,14 @@ pub(crate) enum ApplyOutcome {
     /// The author has read files under this device's id that this database never
     /// wrote, so another copy of the database continued its log.
     OwnLogContinued,
+    /// The segment follows a file that was replaced by another one.
+    Discontinued,
+    /// The same, but the author sends its content again under a new id, so
+    /// nothing is missing.
+    Superseded {
+        /// Whether that was not known before.
+        newly: bool,
+    },
 }
 
 /// What a sync run changed locally.
@@ -94,8 +104,8 @@ struct Merge<'a> {
     conn: &'a Connection,
     /// Author of the segment being applied.
     author: &'a str,
-    /// This device.
-    own_id: &'a str,
+    /// See [`SyncProfile::rereading`].
+    rereading: bool,
     seen: &'a SeenClock,
     changes: &'a mut Changes,
     /// Messages inserted by this segment, as `(conversation, parent)`.
@@ -139,6 +149,11 @@ fn describe(key: &RecordKey, payload: &Value) -> String {
     }
 }
 
+fn changed_on_two_devices(key: &RecordKey, payload: &Value) -> String {
+    let what = describe(key, payload);
+    format!("{what} was changed on two devices; the later change was used")
+}
+
 impl Merge<'_> {
     /// Whether the author of the segment knew about `version`.
     fn author_knew(&self, version: &Version) -> bool {
@@ -147,6 +162,26 @@ impl Merge<'_> {
                 .seen
                 .get(&version.device_id)
                 .is_some_and(|seen| version.hlc <= *seen)
+    }
+
+    /// Whether the author of `deletion` meant to delete `version` as well.
+    ///
+    /// Content of a restored backup counts as written by the backed-up device,
+    /// which had newer states of it when it went on. See [`Origin`].
+    fn deletion_covers(&self, deletion: &Version, version: &Version) -> StoreResult<bool> {
+        if self.author_knew(version) {
+            return Ok(true);
+        }
+        // Without the first condition, a device that got the content after the
+        // deletion would decide differently.
+        Ok(version < deletion
+            && origin_of(self.conn, &version.device_id)?.is_some_and(|origin| {
+                version.hlc <= origin.last_hlc
+                    && self.author_knew(&Version {
+                        hlc: version.hlc,
+                        device_id: origin.device_id,
+                    })
+            }))
     }
 
     fn apply(&mut self, op: &ChangeOp) -> StoreResult<()> {
@@ -180,11 +215,29 @@ impl Merge<'_> {
             }
         }
 
+        let hash = payload_hash(&op.payload)?;
+        if self.rereading {
+            self.conn
+                .prepare_cached(
+                    "INSERT INTO sync_history (kind, id, hash, hlc, device_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(kind, id, hash) DO UPDATE SET
+                         hlc = excluded.hlc, device_id = excluded.device_id
+                     WHERE (excluded.hlc, excluded.device_id)
+                         > (sync_history.hlc, sync_history.device_id)",
+                )?
+                .execute(params![
+                    key.kind.as_str(),
+                    key.id,
+                    hash,
+                    op.hlc,
+                    self.author
+                ])?;
+        }
         let shadow = get_shadow(self.conn, &key)?;
         let Some(current) = shadow else {
             return self.write(&key, conversation_id.as_deref(), &op.payload, incoming);
         };
-        let hash = payload_hash(&op.payload)?;
         if !current.deleted && current.hash == hash {
             let version = current.version.max(incoming);
             return self.put(&key, conversation_id.as_deref(), hash, version, false);
@@ -208,27 +261,40 @@ impl Merge<'_> {
         let local = read_local(self.conn, &key)?;
         if incoming_wins {
             if let Some(local) = &local {
-                self.keep_loser(&key, &local.payload, &current.version)?;
+                self.keep_loser(&key, &local.payload, &current.version, &op.payload)?;
             }
             self.write(&key, conversation_id.as_deref(), &op.payload, incoming)
         } else {
-            self.keep_loser(&key, &op.payload, &incoming)
+            let winner = local.map_or(Value::Null, |local| local.payload);
+            self.keep_loser(&key, &op.payload, &incoming, &winner)
         }
     }
 
+    /// Records a losing value. While the log is read again, later files can show
+    /// that it was no conflict, so it stays unsettled until the end. The same
+    /// goes for values that this device wrote, under whatever id, because it
+    /// makes a visible copy of them. See [`settle_losers`].
     fn keep_loser(
         &mut self,
         key: &RecordKey,
         payload: &Value,
         version: &Version,
+        winner: &Value,
     ) -> StoreResult<()> {
-        if is_pristine_builtin(key, payload)? {
+        if is_pristine_builtin(key, payload)?
+            || (key.kind == RecordKind::Message
+                && !winner.is_null()
+                && is_unfinished_part(payload, winner)?)
+        {
             return Ok(());
         }
-        self.conn.execute(
+        let unsettled = self.rereading
+            || (has_conflict_copies(key.kind) && is_own_id(self.conn, &version.device_id)?);
+        let added = self.conn.execute(
             "INSERT OR IGNORE INTO sync_conflicts
-                 (kind, record_id, device_id, hlc, conversation_id, payload_json, recorded_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 (kind, record_id, device_id, hlc, conversation_id, payload_json, recorded_at,
+                  unsettled, hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 key.kind.as_str(),
                 key.id,
@@ -236,27 +302,17 @@ impl Merge<'_> {
                 version.hlc,
                 conversation_of(key, payload),
                 serde_json::to_string(payload)?,
-                chrono::Utc::now().timestamp_micros()
+                chrono::Utc::now().timestamp_micros(),
+                unsettled,
+                payload_hash(payload)?
             ],
         )?;
-        if key.kind == RecordKind::Preference {
-            return Ok(());
+        // Reading a log again finds conflicts that were reported before.
+        if added > 0 && !unsettled && key.kind != RecordKind::Preference {
+            self.changes
+                .conflicts
+                .push(changed_on_two_devices(key, payload));
         }
-        let mut copied = false;
-        if version.device_id == self.own_id {
-            let seed = format!("{}|{}", version.device_id, version.hlc);
-            if let Some(copy) = save_conflict_copy(self.conn, key, payload, &seed)? {
-                copied = true;
-                let conversation = payload.get("conversation_id").and_then(Value::as_str);
-                self.changes.note(&copy, conversation);
-            }
-        }
-        let what = describe(key, payload);
-        self.changes.conflicts.push(if copied {
-            format!("{what} was also changed on another device; your version was kept as a copy")
-        } else {
-            format!("{what} was changed on two devices; the later change was used")
-        });
         Ok(())
     }
 
@@ -313,19 +369,18 @@ impl Merge<'_> {
         let shadow = get_shadow(self.conn, key)?;
         let local = read_local(self.conn, key)?;
         let known = match &shadow {
-            Some(shadow) => self.author_knew(&shadow.version),
+            Some(shadow) => self.deletion_covers(&incoming, &shadow.version)?,
             None => local.is_none(),
         };
-        let version = match shadow {
-            Some(shadow) => shadow.version.max(incoming),
-            None => incoming,
-        };
         let is_conversation = key.kind == RecordKind::Conversation;
+        if !is_conversation {
+            self.drop_covered_losers(key, &incoming)?;
+        }
         if let Some(local) = &local {
             // An unmodified built-in holds nothing of the user's. Without this,
             // every newly joined device would bring back deleted built-ins.
             let known = known || is_pristine_builtin(key, &local.payload)?;
-            if known && !(is_conversation && self.has_unknown_content(&key.id)?) {
+            if known && !(is_conversation && self.has_unknown_content(&key.id, &incoming)?) {
                 delete_local(self.conn, key)?;
                 if is_conversation {
                     self.changes.conversations.remove(&key.id);
@@ -345,17 +400,56 @@ impl Merge<'_> {
         if is_conversation {
             forget_conversation_children(self.conn, &key.id)?;
         }
+        let version = match shadow {
+            Some(shadow) => shadow.version.max(incoming),
+            None => incoming,
+        };
         self.put(key, None, String::new(), version, true)
+    }
+
+    /// Losing values of this device that [`settle_losers`] still has to deal with.
+    fn unsettled_losers(&self, column: &str, id: &str) -> StoreResult<Vec<Version>> {
+        let sql = format!(
+            "SELECT hlc, device_id FROM sync_conflicts
+             WHERE {column} = ?1 AND unsettled = 1
+               AND device_id IN (SELECT device_id FROM sync_own_ids)
+               AND NOT {IS_EARLIER_STATE}"
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(params![id], |r| {
+            Ok(Version {
+                hlc: r.get(0)?,
+                device_id: r.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Without this, the copy of an old value would bring back a deleted record.
+    fn drop_covered_losers(&self, key: &RecordKey, deletion: &Version) -> StoreResult<()> {
+        for version in self.unsettled_losers("record_id", &key.id)? {
+            if self.deletion_covers(deletion, &version)? {
+                self.conn.execute(
+                    "DELETE FROM sync_conflicts
+                     WHERE kind = ?1 AND record_id = ?2 AND device_id = ?3 AND hlc = ?4",
+                    params![key.kind.as_str(), key.id, version.device_id, version.hlc],
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Whether a conversation holds anything the deleting device had not seen,
     /// including edits that were never captured and replies still streaming.
-    fn has_unknown_content(&self, conversation_id: &str) -> StoreResult<bool> {
-        if conversation_shadows(self.conn, conversation_id)?
-            .iter()
-            .any(|shadow| !self.author_knew(&shadow.version))
-        {
-            return Ok(true);
+    fn has_unknown_content(&self, conversation_id: &str, deletion: &Version) -> StoreResult<bool> {
+        let versions = conversation_shadows(self.conn, conversation_id)?
+            .into_iter()
+            .map(|shadow| shadow.version)
+            .chain(self.unsettled_losers("conversation_id", conversation_id)?);
+        for version in versions {
+            if !self.deletion_covers(deletion, &version)? {
+                return Ok(true);
+            }
         }
         for field in CONVERSATION_FIELDS {
             let key = RecordKey::new(field, conversation_id);
@@ -369,12 +463,17 @@ impl Merge<'_> {
             if !unknown {
                 let key = RecordKey::new(RecordKind::Message, message.id.to_string());
                 let record = LocalRecord::message(&message)?;
-                unknown = message.status.is_in_progress()
-                    || has_unsent_change(
-                        &key,
-                        Some(&record),
-                        get_shadow(self.conn, &key)?.as_ref(),
-                    )?;
+                let shadow = get_shadow(self.conn, &key)?;
+                // A restored database can have been used before its first sync.
+                // What was written after the deletion did not come from the
+                // backup.
+                let written_later = shadow.as_ref().is_some_and(|shadow| {
+                    !self.author_knew(&shadow.version)
+                        && message.created_at.timestamp_millis() > deletion.hlc >> 16
+                });
+                unknown = written_later
+                    || message.status.is_in_progress()
+                    || has_unsent_change(&key, Some(&record), shadow.as_ref())?;
             }
             Ok(())
         })?;
@@ -436,13 +535,93 @@ impl Merge<'_> {
     }
 }
 
+/// Condition for a losing value that the log also contains as a later change.
+/// Such a value is an earlier state of its record and was no conflict.
+const IS_EARLIER_STATE: &str = "EXISTS (
+    SELECT 1 FROM sync_history AS h
+    WHERE h.kind = sync_conflicts.kind AND h.id = sync_conflicts.record_id
+      AND h.hash = sync_conflicts.hash
+      AND (h.hlc, h.device_id) > (sync_conflicts.hlc, sync_conflicts.device_id))";
+
+/// Reports the losing values that were not dealt with yet and makes the visible
+/// copies of those that this device wrote. Returns the number of changed records.
+pub(crate) fn settle_losers(conn: &Connection, changes: &mut Changes) -> StoreResult<usize> {
+    conn.execute(
+        &format!("DELETE FROM sync_conflicts WHERE unsettled = 1 AND {IS_EARLIER_STATE}"),
+        [],
+    )?;
+    conn.execute("DELETE FROM sync_history", [])?;
+    let mut stmt = conn.prepare(
+        "SELECT rowid, kind, record_id, device_id, hlc, payload_json FROM sync_conflicts
+         WHERE unsettled = 1 ORDER BY recorded_at, kind, record_id, hlc",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut pending = Vec::new();
+    while let Some(r) = rows.next()? {
+        let key = RecordKey::new(
+            RecordKind::parse(&r.get::<_, String>(1)?)?,
+            r.get::<_, String>(2)?,
+        );
+        let version = Version {
+            device_id: r.get(3)?,
+            hlc: r.get(4)?,
+        };
+        let payload: Value = repo::parse_json("sync conflict", &r.get::<_, String>(5)?)?;
+        pending.push((r.get::<_, i64>(0)?, key, version, payload));
+    }
+    let mut changed = 0;
+    for (row, key, version, payload) in pending {
+        let conversation = payload.get("conversation_id").and_then(Value::as_str);
+        let is_own = is_own_id(conn, &version.device_id)?;
+        if is_own
+            && key.kind == RecordKind::Message
+            && let Some(current) = read_local(conn, &key)?
+            && is_unfinished_part(&current.payload, &payload)?
+        {
+            // Every device now has the cut-off state of a message that is
+            // complete here. The next capture sends the complete one.
+            write_local(conn, &key, &payload)?;
+            conn.execute("DELETE FROM sync_conflicts WHERE rowid = ?1", params![row])?;
+            changes.note(&key, conversation);
+            changed += 1;
+            continue;
+        }
+        conn.execute(
+            "UPDATE sync_conflicts SET unsettled = 0 WHERE rowid = ?1",
+            params![row],
+        )?;
+        if !is_own || !has_conflict_copies(key.kind) {
+            if key.kind != RecordKind::Preference {
+                changes
+                    .conflicts
+                    .push(changed_on_two_devices(&key, &payload));
+            }
+            continue;
+        }
+        let copy = conflict_copy_key(&key, &version)?;
+        // If it is known, it was made before, and may have been deleted since.
+        if get_shadow(conn, &copy)?.is_none() && read_local(conn, &copy)?.is_none() {
+            save_conflict_copy(conn, &key, &payload, &version)?;
+            changes.note(&copy, conversation);
+            changes.conflicts.push(format!(
+                "{} was also changed on another device; your version was kept as a copy",
+                describe(&key, &payload)
+            ));
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
 /// Whether every change the author relied on has been applied here.
 fn caught_up(conn: &Connection, profile: &SyncProfile, seen: &SeenClock) -> StoreResult<bool> {
     for (device, hlc) in seen {
         if *device == profile.device_id {
             continue;
         }
-        if last_segment(conn, device)?.is_none_or(|known| known.last_hlc < *hlc) {
+        if last_segment(conn, device)?.is_none_or(|known| known.last_hlc < *hlc)
+            && !has_log_ended(conn, device)?
+        {
             return Ok(false);
         }
     }
@@ -462,11 +641,13 @@ pub(crate) fn apply_segment(
         return Ok(ApplyOutcome::Applied);
     }
     if segment.previous.as_ref() != previous.as_ref().map(|known| &known.file_id) {
-        return Err(SyncError::CorruptFile {
-            file: segment_name(&segment.device_id, segment.seq),
-            reason: "it does not continue the file before it, which was replaced".to_owned(),
-        }
-        .into());
+        return Ok(if is_continued_elsewhere(conn, &segment.device_id)? {
+            ApplyOutcome::Superseded {
+                newly: end_log(conn, &segment.device_id)?,
+            }
+        } else {
+            ApplyOutcome::Discontinued
+        });
     }
     let own_sent = last_segment(conn, &profile.device_id)?.map_or(0, |known| known.last_hlc);
     if segment
@@ -496,11 +677,10 @@ pub(crate) fn apply_segment(
         }
     }
 
-    let own_id = profile.device_id.clone();
     let mut merge = Merge {
         conn,
         author: &segment.device_id,
-        own_id: &own_id,
+        rereading: profile.rereading,
         seen: &segment.seen,
         changes,
         inserted: Vec::new(),
@@ -516,6 +696,16 @@ pub(crate) fn apply_segment(
     }
     merge.advance_active_leaves()?;
     changes.received += segment.ops.len();
+    if let Some(origin) = &segment.restored_from {
+        put_origin(
+            conn,
+            &segment.device_id,
+            &Origin {
+                device_id: origin.clone(),
+                last_hlc,
+            },
+        )?;
+    }
     add_segment(
         conn,
         &segment.device_id,

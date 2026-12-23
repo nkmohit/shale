@@ -25,8 +25,14 @@ pub(crate) struct SyncProfile {
     pub(crate) next_seq: i64,
     /// Highest hybrid logical timestamp issued or received.
     pub(crate) last_hlc: i64,
-    /// Set until the first full capture after joining an existing vault.
+    /// Set until the first full capture after joining an existing vault or
+    /// restoring a backup. What is captured until then counts as old.
     pub(crate) joining: bool,
+    /// Set after that until everything on the target has been read once. Only
+    /// then is it known which local values the log does not contain.
+    pub(crate) rereading: bool,
+    /// Former id of a restored database while it is `joining`.
+    pub(crate) restored_from: Option<String>,
     pub(crate) last_synced_at: Option<i64>,
     /// [`crate::Store::file_identity`] of the database that owns `device_id`.
     pub(crate) database_file: Option<String>,
@@ -49,6 +55,18 @@ pub(crate) struct KnownSegment {
 pub(crate) struct Version {
     pub(crate) hlc: i64,
     pub(crate) device_id: String,
+}
+
+/// Device whose restored database another device continues.
+///
+/// The backup is older than everything the origin wrote after it, although no
+/// file says so. Whoever has read further in the origin's log has therefore
+/// seen newer states of what the backup contained.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Origin {
+    pub(crate) device_id: String,
+    /// Last change that came out of the backup. Later ones are ordinary.
+    pub(crate) last_hlc: i64,
 }
 
 /// Last synced state of a record.
@@ -79,6 +97,10 @@ pub(crate) struct Segment {
     pub(crate) seq: i64,
     /// File id of the author's segment before this one, `None` for the first.
     pub(crate) previous: Option<String>,
+    /// Set if the author is a restored copy of this device's database and the
+    /// segment holds what the backup contained. See [`Origin`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) restored_from: Option<String>,
     /// File id of this segment. It exists only once the segment is sealed.
     #[serde(skip)]
     pub(crate) file_id: String,
@@ -92,7 +114,7 @@ pub(crate) fn load_profile(conn: &Connection) -> StoreResult<Option<SyncProfile>
     Ok(conn
         .query_row(
             "SELECT folder, vault_id, device_id, next_seq, last_hlc, joining, last_synced_at,
-                    database_file
+                    database_file, rereading, restored_from
              FROM sync_profile",
             [],
             |r| {
@@ -105,6 +127,8 @@ pub(crate) fn load_profile(conn: &Connection) -> StoreResult<Option<SyncProfile>
                     joining: r.get(5)?,
                     last_synced_at: r.get(6)?,
                     database_file: r.get(7)?,
+                    rereading: r.get(8)?,
+                    restored_from: r.get(9)?,
                 })
             },
         )
@@ -115,14 +139,16 @@ pub(crate) fn save_profile(conn: &Connection, p: &SyncProfile) -> StoreResult<()
     conn.execute(
         "INSERT INTO sync_profile
              (id, folder, vault_id, device_id, next_seq, last_hlc, joining, last_synced_at,
-              database_file)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+              database_file, rereading, restored_from)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(id) DO UPDATE SET
              folder = excluded.folder, vault_id = excluded.vault_id,
              device_id = excluded.device_id, next_seq = excluded.next_seq,
              last_hlc = excluded.last_hlc, joining = excluded.joining,
              last_synced_at = excluded.last_synced_at,
-             database_file = excluded.database_file",
+             database_file = excluded.database_file,
+             rereading = excluded.rereading,
+             restored_from = excluded.restored_from",
         params![
             p.folder,
             p.vault_id,
@@ -131,18 +157,85 @@ pub(crate) fn save_profile(conn: &Connection, p: &SyncProfile) -> StoreResult<()
             p.last_hlc,
             p.joining,
             p.last_synced_at,
-            p.database_file
+            p.database_file,
+            p.rereading,
+            p.restored_from
         ],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO sync_own_ids (device_id) VALUES (?1)",
+        params![p.device_id],
     )?;
     Ok(())
 }
 
-/// Forgets everything except recorded conflict losers.
+/// Whether this database wrote under `device_id`, now or in the past.
+pub(crate) fn is_own_id(conn: &Connection, device_id: &str) -> StoreResult<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sync_own_ids WHERE device_id = ?1)",
+        params![device_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// Records that `device_id` continues the restored database of `origin`.
+pub(crate) fn put_origin(conn: &Connection, device_id: &str, origin: &Origin) -> StoreResult<()> {
+    conn.execute(
+        "INSERT INTO sync_origins (device_id, origin_id, last_hlc) VALUES (?1, ?2, ?3)
+         ON CONFLICT(device_id) DO UPDATE SET
+             origin_id = excluded.origin_id, last_hlc = excluded.last_hlc",
+        params![device_id, origin.device_id, origin.last_hlc],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn origin_of(conn: &Connection, device_id: &str) -> StoreResult<Option<Origin>> {
+    Ok(conn
+        .prepare_cached("SELECT origin_id, last_hlc FROM sync_origins WHERE device_id = ?1")?
+        .query_row(params![device_id], |r| {
+            Ok(Origin {
+                device_id: r.get(0)?,
+                last_hlc: r.get(1)?,
+            })
+        })
+        .optional()?)
+}
+
+/// Whether a restored copy of `device_id` sends its content under a new id.
+pub(crate) fn is_continued_elsewhere(conn: &Connection, device_id: &str) -> StoreResult<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sync_origins WHERE origin_id = ?1)",
+        params![device_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// Notes that the rest of a log is left over from a replaced one. Returns
+/// whether that is new.
+pub(crate) fn end_log(conn: &Connection, device_id: &str) -> StoreResult<bool> {
+    Ok(conn.execute(
+        "UPDATE sync_origins SET log_ended = 1 WHERE origin_id = ?1 AND log_ended = 0",
+        params![device_id],
+    )? > 0)
+}
+
+pub(crate) fn has_log_ended(conn: &Connection, device_id: &str) -> StoreResult<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sync_origins WHERE origin_id = ?1 AND log_ended = 1)",
+        params![device_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// Forgets everything except recorded conflict losers and the ids this
+/// database has used, which tell which of those losers were written here.
 pub(crate) fn clear_state(conn: &Connection) -> StoreResult<()> {
     conn.execute_batch(
         "DELETE FROM sync_profile;
          DELETE FROM sync_segments;
          DELETE FROM sync_waiting;
+         DELETE FROM sync_origins;
+         DELETE FROM sync_history;
          DELETE FROM sync_records;
          DELETE FROM sync_outbox;",
     )?;
@@ -375,6 +468,11 @@ pub(crate) fn mark_sent(conn: &Connection, own_id: &str, seq: i64) -> StoreResul
 /// `last_good` is the newest segment that this database and the target agree
 /// on. The old identity becomes a peer that is followed from there like any
 /// other, and local changes made after it are captured again.
+///
+/// Whatever the backup contains is older than what the old identity wrote after
+/// it. Nobody can tell when a restored value was edited, so all of them are
+/// dated right after the last change the backup knew (`joining`), and lose
+/// against everything that came later.
 pub(crate) fn fork_identity(
     conn: &Connection,
     profile: &mut SyncProfile,
@@ -392,7 +490,14 @@ pub(crate) fn fork_identity(
     )?;
     conn.execute("DELETE FROM sync_outbox", [])?;
     rewind_device(conn, &old, seq)?;
+    // A copy that never wrote anything leaves no log to be compared with.
+    let has_written = !profile.joining;
+    if has_written || profile.restored_from.is_none() {
+        profile.restored_from = Some(old);
+    }
     profile.next_seq = 1;
+    profile.joining = true;
+    profile.rereading = true;
     profile.database_file = database_file;
     save_profile(conn, profile)
 }

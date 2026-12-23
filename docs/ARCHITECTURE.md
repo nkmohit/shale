@@ -141,7 +141,7 @@ All user data—conversations, full branch histories, folders, presets, provider
   - **V6 (`perf_sidebar_and_cost_indexes`)**: Sidebar summary columns on `conversations`, `status` and token-count columns on `messages`, and partial indexes for startup recovery and cost aggregation.
   - **V7 (`knowledge_semantic_embeddings`)**: The optional `semantic_vector_blob` and `semantic_model` columns on `knowledge_chunks` described above.
   - **V8 (`prompt_templates`)**: The `prompt_templates` table, which stores the `/` slash-command prompt template library.
-  - **V9 (`sync`)**: Bookkeeping for opt-in multi-device sync (`sync_profile`, `sync_segments`, `sync_waiting`, `sync_records`, `sync_outbox`, `sync_conflicts`) and a trigger that removes the conflict values of a deleted conversation. The tables stay empty while sync is off. Local changes are found by comparing the data tables with `sync_records`, so ordinary writes do no extra work. See [Multi-Device Sync](SYNC.md).
+  - **V9 (`sync`)**: Bookkeeping for opt-in multi-device sync (`sync_profile`, `sync_own_ids`, `sync_origins`, `sync_segments`, `sync_waiting`, `sync_records`, `sync_outbox`, `sync_history`, `sync_conflicts`) and a trigger that removes the conflict values of a deleted conversation. The tables stay empty while sync is off. Local changes are found by comparing the data tables with `sync_records`, so ordinary writes do no extra work. See [Multi-Device Sync](SYNC.md).
 - User search input is sanitized and quoted before reaching FTS5 so punctuation or operators (`"`, `*`, `-`, `:`, `OR`, `NEAR(`) never trigger `fts5: syntax error`.
 
 ### OS Keychain Secret Isolation

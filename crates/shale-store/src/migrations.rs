@@ -396,11 +396,14 @@ CREATE INDEX idx_prompt_templates_usage ON prompt_templates(use_count DESC, slug
 /// empty until the user turns sync on, and none of them holds key material.
 ///
 /// * `sync_profile`: the single row describing this device's setup.
+/// * `sync_own_ids`: every device id this database has ever used.
+/// * `sync_origins`: devices that continue the restored database of another one.
 /// * `sync_segments`: every change file sent by this device or applied from
 ///   another one. The newest row of a device is how far its log was followed.
 /// * `sync_waiting`: devices whose changes wait for missing files, and since when.
 /// * `sync_records`: last synced version of every record.
 /// * `sync_outbox`: sealed segments not uploaded yet.
+/// * `sync_history`: values found while the log is read again, until that is done.
 /// * `sync_conflicts`: losing values of concurrent edits, kept for recovery.
 const V9_SYNC: &str = r#"
 CREATE TABLE sync_profile (
@@ -411,8 +414,21 @@ CREATE TABLE sync_profile (
     next_seq       INTEGER NOT NULL,
     last_hlc       INTEGER NOT NULL,
     joining        INTEGER NOT NULL,
+    rereading      INTEGER NOT NULL,
+    restored_from  TEXT,
     last_synced_at INTEGER,
     database_file  TEXT
+);
+
+CREATE TABLE sync_own_ids (
+    device_id TEXT PRIMARY KEY NOT NULL
+);
+
+CREATE TABLE sync_origins (
+    device_id TEXT PRIMARY KEY NOT NULL,
+    origin_id TEXT NOT NULL,
+    last_hlc  INTEGER NOT NULL,
+    log_ended INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE sync_segments (
@@ -450,6 +466,15 @@ CREATE TABLE sync_outbox (
     sealed    BLOB NOT NULL
 );
 
+CREATE TABLE sync_history (
+    kind      TEXT NOT NULL,
+    id        TEXT NOT NULL,
+    hash      TEXT NOT NULL,
+    hlc       INTEGER NOT NULL,
+    device_id TEXT NOT NULL,
+    PRIMARY KEY (kind, id, hash)
+) WITHOUT ROWID;
+
 CREATE TABLE sync_conflicts (
     kind            TEXT NOT NULL,
     record_id       TEXT NOT NULL,
@@ -457,7 +482,9 @@ CREATE TABLE sync_conflicts (
     hlc             INTEGER NOT NULL,
     conversation_id TEXT,
     payload_json    TEXT NOT NULL,
+    hash            TEXT NOT NULL,
     recorded_at     INTEGER NOT NULL,
+    unsettled       INTEGER NOT NULL,
     PRIMARY KEY (kind, record_id, device_id, hlc)
 );
 CREATE INDEX idx_sync_conflicts_conversation
