@@ -126,9 +126,80 @@ impl ArenaSession {
         self.winner.and_then(|idx| self.columns.get(idx))
     }
 
+    /// Marks columns that were still pending or streaming as cancelled.
+    ///
+    /// A run cut short by a crash or forced quit is persisted mid-stream. No task will ever finish
+    /// those columns, so a reopened session must not present them as live.
+    pub fn cancel_interrupted_columns(&mut self) {
+        for col in &mut self.columns {
+            if col.status.is_in_progress() {
+                col.status = MessageStatus::Cancelled;
+            }
+        }
+    }
+
     /// Total estimated USD cost across all columns in the session.
     #[must_use]
     pub fn total_cost_usd(&self) -> f64 {
         self.columns.iter().filter_map(|c| c.cost_usd).sum()
+    }
+}
+
+/// Longest prompt excerpt, in characters, carried by an [`ArenaSessionSummary`].
+const ARENA_PROMPT_PREVIEW_CHARS: usize = 160;
+
+/// Lightweight row describing one persisted [`ArenaSession`] in the Arena history list.
+///
+/// Response text stays in the store until the session is reopened, so listing many runs does not
+/// copy every column's output into the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArenaSessionSummary {
+    pub id: ArenaSessionId,
+    /// First non-empty prompt line, shortened for display.
+    pub prompt_preview: String,
+    /// Model identifiers in column order.
+    pub model_ids: Vec<String>,
+    /// Index into `model_ids` of the picked winner, if any.
+    pub winner: Option<usize>,
+    pub created_at: DateTime<Utc>,
+    /// Whether the engine is still streaming this session. A running session can be neither
+    /// reopened nor deleted.
+    pub is_running: bool,
+}
+
+impl ArenaSessionSummary {
+    /// Summarizes `session`. `is_running` comes from the engine because a persisted column can
+    /// still read as streaming after a crash.
+    #[must_use]
+    pub fn new(session: &ArenaSession, is_running: bool) -> Self {
+        let first_line = session
+            .prompt
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or_default();
+        let mut prompt_preview: String = first_line
+            .chars()
+            .take(ARENA_PROMPT_PREVIEW_CHARS)
+            .collect();
+        if prompt_preview.len() < first_line.len() {
+            prompt_preview.push('…');
+        }
+        Self {
+            id: session.id,
+            prompt_preview,
+            model_ids: session.columns.iter().map(|c| c.model_id.clone()).collect(),
+            winner: session.winner.filter(|&idx| idx < session.columns.len()),
+            created_at: session.created_at,
+            is_running,
+        }
+    }
+
+    /// Returns the picked winner's model identifier, if any.
+    #[must_use]
+    pub fn winner_model_id(&self) -> Option<&str> {
+        self.winner
+            .and_then(|idx| self.model_ids.get(idx))
+            .map(String::as_str)
     }
 }
