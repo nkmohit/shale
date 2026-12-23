@@ -12,6 +12,7 @@ use shale_providers::{UpdateChecker, UpdateStatus};
 use crate::cli::APP_VERSION;
 
 use super::mcp::reconcile_mcp_always_allow_from_preferences;
+use super::preferences::{ensure_preferences_loaded, read_preferences, write_preferences};
 use super::*;
 
 pub(super) async fn handle_select_preset(state: &Arc<EngineState>, preset_id: PresetId) {
@@ -92,6 +93,27 @@ pub(super) async fn handle_check_for_updates(state: &Arc<EngineState>) {
     }
 }
 
+/// Saves a full preferences snapshot sent by the UI.
+///
+/// `based_on_loaded` tells whether the stored preferences had been loaded when the UI sent
+/// the snapshot. If not, the snapshot is made of defaults plus one change, and saving it
+/// would wipe the stored settings, so the stored ones are (re)loaded instead.
+pub(super) async fn handle_save_preferences_snapshot(
+    state: &Arc<EngineState>,
+    preferences: AppPreferences,
+    based_on_loaded: bool,
+) {
+    if based_on_loaded {
+        handle_save_preferences(state, preferences).await;
+    } else if ensure_preferences_loaded(state).await {
+        state.notify(
+            NotificationLevel::Warning,
+            "Setting Not Saved",
+            "It was changed before your saved settings were loaded. Please change it again.",
+        );
+    }
+}
+
 pub(super) async fn handle_save_preferences(
     state: &Arc<EngineState>,
     mut preferences: AppPreferences,
@@ -99,11 +121,7 @@ pub(super) async fn handle_save_preferences(
     preferences.sanitize();
     let store = Arc::clone(&state.store);
     let to_save = preferences.clone();
-    match tokio::task::spawn_blocking(move || {
-        store.set_setting_json(PREFERENCES_SETTING_KEY, &to_save)
-    })
-    .await
-    {
+    match tokio::task::spawn_blocking(move || write_preferences(&store, &to_save)).await {
         Ok(Ok(())) => {
             state.set_cached_preferences(&preferences);
             reconcile_mcp_always_allow_from_preferences(state, &preferences.always_allow_tools);
@@ -426,11 +444,10 @@ pub(super) fn dispatch_refresh_global_hotkey_status(state: &Arc<EngineState>) {
     tokio::spawn(async move {
         let store = Arc::clone(&s.store);
         let status = tokio::task::spawn_blocking(move || {
-            let configured = store
-                .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
+            let configured = read_preferences(&store)
                 .ok()
                 .flatten()
-                .map(|p| p.global_quick_ask_shortcut)
+                .map(|decoded| decoded.preferences.global_quick_ask_shortcut)
                 .unwrap_or_else(|| shale_core::DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into());
             match daemon.lock() {
                 Ok(mut guard) => {

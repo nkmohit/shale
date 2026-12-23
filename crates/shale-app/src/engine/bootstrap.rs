@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::conversations::handle_select_conversation;
 use super::dispatch::dispatch_command;
+use super::preferences::{load_preferences, read_preferences};
 use super::*;
 
 pub(super) async fn run_engine_loop(
@@ -195,37 +196,11 @@ pub(super) fn spawn_bootstrap(
             if !wait_for_bootstrap_signal(&mut ready_rx, &pref_state.shutdown).await {
                 return;
             }
-            let store = Arc::clone(&pref_state.store);
-            match tokio::task::spawn_blocking(move || {
-                store.get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
-            })
-            .await
-            {
-                Ok(Ok(opt_prefs)) => {
-                    let mut prefs = opt_prefs.unwrap_or_default();
-                    prefs.sanitize();
-                    if let Ok(mut saved) = pref_state.saved_always_allow.lock() {
-                        saved.clone_from(&prefs.always_allow_tools);
-                    }
-                    pref_state.set_cached_preferences(&prefs);
-                    pref_state.sync_saved_always_allow_to_mcp();
-                    pref_state.emit(CoreEvent::PreferencesLoaded { preferences: prefs });
-                }
-                Ok(Err(err)) => {
-                    tracing::warn!(
-                        error = %err,
-                        "failed to load AppPreferences during bootstrap; using defaults"
-                    );
-                    pref_state.emit(CoreEvent::PreferencesLoaded {
-                        preferences: AppPreferences::default(),
-                    });
-                }
-                Err(err) => {
-                    tracing::error!(
-                        error = %err,
-                        "blocking task panicked while loading AppPreferences"
-                    );
-                }
+            if !load_preferences(&pref_state).await {
+                // Show usable defaults. Saving stays blocked until a later load succeeds.
+                pref_state.emit(CoreEvent::PreferencesLoaded {
+                    preferences: AppPreferences::default(),
+                });
             }
         });
     }
@@ -475,14 +450,20 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
             return;
         }
         let store = Arc::clone(&s.store);
+        let cached_preferences = s.current_preferences();
         let snapshot = tokio::task::spawn_blocking(move || {
             let conversations = store.list_conversations().unwrap_or_default();
             let folders = store.list_folders().unwrap_or_default();
-            let preferences = store
-                .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
-                .ok()
-                .flatten()
-                .unwrap_or_default();
+            let preferences = match read_preferences(&store) {
+                Ok(Some(decoded)) => decoded.preferences,
+                Ok(None) => AppPreferences::default(),
+                Err(err) => {
+                    // The new window saves what it is given, so never hand it bare defaults
+                    // when the engine still holds the loaded preferences.
+                    tracing::warn!(error = %err, "failed to read preferences for a new window");
+                    cached_preferences
+                }
+            };
             let presets = store.list_presets().unwrap_or_default();
             let active_preset_id = store
                 .get_setting(ACTIVE_PRESET_SETTING_KEY)
@@ -504,13 +485,12 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
             )
         })
         .await;
-        if let Ok((conversations, folders, mut preferences, presets, active_preset_id, themes)) =
+        if let Ok((conversations, folders, preferences, presets, active_preset_id, themes)) =
             snapshot
         {
             if s.shutdown.is_cancelled() {
                 return;
             }
-            preferences.sanitize();
             s.emit(CoreEvent::ConversationsLoaded {
                 conversations,
                 folders,

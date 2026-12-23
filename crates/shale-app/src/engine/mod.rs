@@ -17,6 +17,7 @@ mod import_export;
 mod knowledge;
 mod mcp;
 mod models;
+mod preferences;
 mod providers;
 mod quick_ask;
 mod scheduler;
@@ -34,7 +35,7 @@ pub use mcp::{clear_pause_after_tool_persist, pause_after_tool_persist};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -89,9 +90,6 @@ const ACTIVE_PRESET_SETTING_KEY: &str = "ui.active_preset_id";
 
 /// Key in `app_settings` storing user-imported Zed themes.
 const IMPORTED_THEMES_SETTING_KEY: &str = "ui.imported_themes_json";
-
-/// Key in `app_settings` storing versioned user workspace preferences.
-const PREFERENCES_SETTING_KEY: &str = "ui.preferences.v1";
 
 /// Maximum number of knowledge passages retrieved per RAG-enabled turn.
 const DEFAULT_KNOWLEDGE_TOP_K: usize = 6;
@@ -394,6 +392,9 @@ struct EngineState {
     http_client_pool: Arc<HttpClientPool>,
     saved_always_allow: Mutex<Vec<String>>,
     preferences: Mutex<AppPreferences>,
+    /// Set once the stored preferences were read. Until then the UI only shows defaults, so
+    /// a snapshot of its state must not replace the stored blob.
+    preferences_loaded: AtomicBool,
     manually_renamed_conversations: Mutex<HashSet<ConversationId>>,
     budget_alert_state: Mutex<BudgetAlertState>,
     active_cost_period: Mutex<CostPeriod>,
@@ -478,6 +479,7 @@ impl ShaleEngine {
             http_client_pool: Arc::new(HttpClientPool::new()),
             saved_always_allow: Mutex::new(Vec::new()),
             preferences: Mutex::new(AppPreferences::default()),
+            preferences_loaded: AtomicBool::new(false),
             manually_renamed_conversations: Mutex::new(HashSet::new()),
             budget_alert_state: Mutex::new(BudgetAlertState::default()),
             active_cost_period: Mutex::new(CostPeriod::Last30Days),

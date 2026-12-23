@@ -164,8 +164,12 @@ impl KnowledgeEmbeddingConfig {
     }
 }
 
-/// Versioned, forward-compatible user preferences persisted across restarts
-/// under `ui.preferences.v1`.
+/// Versioned user preferences persisted across restarts under `ui.preferences.v1`.
+///
+/// Missing and unknown *fields* are tolerated by serde, but one unrecognized *value*
+/// (such as a provider kind written by a newer build) fails a plain deserialize of the
+/// whole struct. Read the stored blob with [`Self::decode_stored`], which keeps every
+/// field that is still readable.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppPreferences {
@@ -240,7 +244,129 @@ impl Default for AppPreferences {
     }
 }
 
+/// Preferences recovered from a stored blob by [`AppPreferences::decode_stored`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedPreferences {
+    /// Sanitized preferences holding every value that could be read.
+    pub preferences: AppPreferences,
+    /// Names of the settings that were reset because their stored value could not be
+    /// trusted (nested ones as `parent.child`). Empty exactly when the blob decoded cleanly.
+    pub unreadable_fields: Vec<String>,
+}
+
 impl AppPreferences {
+    /// Decodes a stored preferences blob, falling back per field instead of discarding
+    /// everything when one value is unreadable.
+    ///
+    /// Unreadable fields take their default, except those that guard permissions, spend, or
+    /// what is sent to a provider: these take their restrictive value
+    /// (see [`Self::restrict_unreadable_field`]).
+    #[must_use]
+    pub fn decode_stored(raw: &str) -> DecodedPreferences {
+        // Serde also reads a struct from a JSON array, so `[]` would pass as all defaults.
+        // Shale only ever writes an object: anything else is damage.
+        let decoded = raw
+            .trim_start()
+            .starts_with('{')
+            .then(|| serde_json::from_str::<Self>(raw).ok())
+            .flatten();
+        let (mut preferences, unreadable_fields) = match decoded {
+            Some(preferences) => (preferences, Vec::new()),
+            None => Self::recover_fields(raw),
+        };
+        preferences.sanitize();
+        DecodedPreferences {
+            preferences,
+            unreadable_fields,
+        }
+    }
+
+    /// Slow path of [`Self::decode_stored`] for a blob that failed a plain deserialize.
+    fn recover_fields(raw: &str) -> (Self, Vec<String>) {
+        use serde_json::{Map, Value};
+
+        let decodes = |key: &str, value: &Value| {
+            let single = Map::from_iter([(key.to_owned(), value.clone())]);
+            serde_json::from_value::<Self>(Value::Object(single)).is_ok()
+        };
+
+        let mut merged = match serde_json::to_value(Self::default()) {
+            Ok(Value::Object(defaults)) => defaults,
+            _ => Map::new(),
+        };
+        let mut unreadable = Vec::new();
+
+        if let Ok(Value::Object(stored)) = serde_json::from_str::<Value>(raw) {
+            for (key, value) in stored {
+                if decodes(&key, &value) {
+                    merged.insert(key, value);
+                    continue;
+                }
+                // Recover inside nested structs too, so that an unknown reasoning effort
+                // does not take the custom system prompt with it.
+                if let (Value::Object(mut nested), Some(Value::Object(nested_defaults))) =
+                    (value, merged.get(&key))
+                {
+                    let mut nested_unreadable = Vec::new();
+                    for (sub_key, sub_value) in &mut nested {
+                        let mut candidate = nested_defaults.clone();
+                        candidate.insert(sub_key.clone(), sub_value.clone());
+                        if !decodes(&key, &Value::Object(candidate)) {
+                            *sub_value = nested_defaults.get(sub_key).cloned().unwrap_or_default();
+                            nested_unreadable.push(format!("{key}.{sub_key}"));
+                        }
+                    }
+                    let nested = Value::Object(nested);
+                    if !nested_unreadable.is_empty() && decodes(&key, &nested) {
+                        merged.insert(key, nested);
+                        unreadable.append(&mut nested_unreadable);
+                        continue;
+                    }
+                }
+                unreadable.push(key);
+            }
+        } else {
+            // Not a JSON object at all: nothing can be recovered.
+            unreadable.extend(merged.keys().cloned());
+        }
+
+        if unreadable.is_empty() {
+            // Every value is readable by itself, yet the blob as a whole is not (for example a
+            // duplicated key). The culprit is unknown, so do not trust the guarded settings.
+            unreadable.extend(Self::GUARDED_FIELDS.iter().map(|&field| field.to_owned()));
+        }
+
+        // Map order depends on serde_json's `preserve_order` feature, so report a fixed one.
+        unreadable.sort();
+
+        let mut preferences =
+            serde_json::from_value::<Self>(Value::Object(merged)).unwrap_or_default();
+        for field in &unreadable {
+            preferences.restrict_unreadable_field(field);
+        }
+        (preferences, unreadable)
+    }
+
+    /// Fields whose fallback must not grant more than the user agreed to.
+    const GUARDED_FIELDS: &'static [&'static str] = &[
+        "always_allow_tools",
+        "confirm_over_budget_send",
+        "knowledge_rag_enabled",
+    ];
+
+    /// Fails closed for a guarded field that could not be read. The regular defaults of
+    /// `confirm_over_budget_send` and `knowledge_rag_enabled` are the permissive choice, so
+    /// using them could undo a protection that the user had turned on.
+    fn restrict_unreadable_field(&mut self, field: &str) {
+        match field {
+            // Drop the whole list rather than guess which grants were meant.
+            "always_allow_tools" => self.always_allow_tools.clear(),
+            "confirm_over_budget_send" => self.confirm_over_budget_send = true,
+            "knowledge_rag_enabled" => self.knowledge_rag_enabled = false,
+            _ => {}
+        }
+    }
+
     /// Clamps numeric fields to safe ranges and strips any unscoped or duplicate
     /// entries from [`Self::always_allow_tools`].
     pub fn sanitize(&mut self) {

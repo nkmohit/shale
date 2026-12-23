@@ -1,8 +1,15 @@
 use super::conversations::{handle_create_conversation, handle_fork_conversation};
+use super::costs::handle_update_monthly_budget;
 use super::import_export::resolve_export_path;
+use super::mcp::handle_set_tool_always_allow;
+use super::preferences::{
+    PREFERENCES_SETTING_KEY, UNREADABLE_PREFERENCES_BACKUP_KEY, load_preferences, read_preferences,
+    write_preferences,
+};
 use super::providers::{ProviderCacheKey, resolve_preset_for_config, select_provider_config};
 use super::settings::{
-    handle_delete_prompt_template, handle_record_prompt_template_use, handle_save_prompt_template,
+    handle_delete_prompt_template, handle_record_prompt_template_use,
+    handle_save_preferences_snapshot, handle_save_prompt_template,
 };
 use super::turns::resolve_cancelled_usage;
 use super::*;
@@ -10,7 +17,6 @@ use shale_core::{
     AssistantPreset, Conversation, ConversationTree, ExportFormat, Folder, Message, MessageStatus,
     ModelParams, PresetId, PromptTemplate, ProviderConfig, TokenUsage,
 };
-use std::sync::atomic::AtomicBool;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
 #[test]
@@ -187,6 +193,7 @@ fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>)
         http_client_pool: Arc::new(HttpClientPool::new()),
         saved_always_allow: Mutex::new(Vec::new()),
         preferences: Mutex::new(AppPreferences::default()),
+        preferences_loaded: AtomicBool::new(false),
         manually_renamed_conversations: Mutex::new(HashSet::new()),
         budget_alert_state: Mutex::new(BudgetAlertState::default()),
         active_cost_period: Mutex::new(CostPeriod::Last30Days),
@@ -500,4 +507,144 @@ async fn prompt_template_handlers_persist_and_emit_events() {
         }
         other => panic!("expected PromptTemplatesUpdated, got {other:?}"),
     }
+}
+
+/// A stored blob with one value from a newer build next to settings worth keeping.
+const PARTLY_UNREADABLE_PREFERENCES: &str = r#"{"is_dark":false,"monthly_budget_usd":500.0,"always_allow_tools":["s::t"],"active_provider":"some_future_provider"}"#;
+
+fn drain_events(rx: &mut mpsc::UnboundedReceiver<CoreEvent>) -> Vec<CoreEvent> {
+    std::iter::from_fn(|| rx.try_recv().ok()).collect()
+}
+
+fn loaded_preferences(events: &[CoreEvent]) -> Option<&AppPreferences> {
+    events.iter().rev().find_map(|ev| match ev {
+        CoreEvent::PreferencesLoaded { preferences } => Some(preferences),
+        _ => None,
+    })
+}
+
+fn has_warning(events: &[CoreEvent], expected_title: &str) -> bool {
+    events.iter().any(|ev| {
+        matches!(ev, CoreEvent::Notification { level: NotificationLevel::Warning, title, .. }
+            if title == expected_title)
+    })
+}
+
+#[tokio::test]
+async fn partly_unreadable_preferences_are_recovered_and_backed_up_before_replacement() {
+    let (state, mut event_rx) = test_engine_state();
+    let stored = |key: &str| state.store.get_setting(key).expect("read setting");
+    state
+        .store
+        .set_setting(PREFERENCES_SETTING_KEY, PARTLY_UNREADABLE_PREFERENCES)
+        .expect("seed preferences");
+
+    assert!(load_preferences(&state).await);
+    let events = drain_events(&mut event_rx);
+    let mut prefs = loaded_preferences(&events).expect("loaded").clone();
+    assert!((prefs.monthly_budget_usd - 500.0).abs() < 1e-9);
+    assert_eq!(prefs.always_allow_tools, vec!["s::t"]);
+    assert!(!prefs.is_dark);
+    assert!(has_warning(&events, "Some Settings Could Not Be Read"));
+    assert!((state.current_preferences().monthly_budget_usd - 500.0).abs() < 1e-9);
+
+    // Loading alone changes nothing on disk.
+    assert_eq!(
+        stored(PREFERENCES_SETTING_KEY).as_deref(),
+        Some(PARTLY_UNREADABLE_PREFERENCES)
+    );
+    assert_eq!(stored(UNREADABLE_PREFERENCES_BACKUP_KEY), None);
+
+    // The first edit replaces the blob and keeps the original; the next one leaves it alone.
+    for collapsed in [true, false] {
+        prefs.sidebar_collapsed = collapsed;
+        handle_save_preferences_snapshot(&state, prefs.clone(), true).await;
+        let saved = read_preferences(&state.store).unwrap().expect("saved");
+        assert!(saved.unreadable_fields.is_empty());
+        assert_eq!(saved.preferences, prefs);
+        assert_eq!(
+            stored(UNREADABLE_PREFERENCES_BACKUP_KEY).as_deref(),
+            Some(PARTLY_UNREADABLE_PREFERENCES)
+        );
+    }
+}
+
+#[tokio::test]
+async fn tool_grant_update_keeps_other_settings_of_a_partly_unreadable_blob() {
+    let (state, _event_rx) = test_engine_state();
+    state
+        .store
+        .set_setting(PREFERENCES_SETTING_KEY, PARTLY_UNREADABLE_PREFERENCES)
+        .expect("seed preferences");
+    state
+        .mcp
+        .upsert_server(shale_core::McpServerConfig {
+            id: "s".into(),
+            name: "s".into(),
+            transport: shale_core::McpTransport::Stdio {
+                command: "unused".into(),
+                args: Vec::new(),
+                env: Default::default(),
+            },
+            enabled: false,
+            tool_timeout_secs: None,
+        })
+        .await;
+
+    handle_set_tool_always_allow(&state, "s".into(), "t".into(), false).await;
+
+    let saved = read_preferences(&state.store).unwrap().expect("saved");
+    assert!(saved.preferences.always_allow_tools.is_empty());
+    assert!((saved.preferences.monthly_budget_usd - 500.0).abs() < 1e-9);
+    assert_eq!(
+        state
+            .store
+            .get_setting(UNREADABLE_PREFERENCES_BACKUP_KEY)
+            .unwrap()
+            .as_deref(),
+        Some(PARTLY_UNREADABLE_PREFERENCES)
+    );
+}
+
+#[tokio::test]
+async fn preferences_are_not_overwritten_before_they_were_loaded() {
+    let (state, mut event_rx) = test_engine_state();
+    let original = AppPreferences {
+        monthly_budget_usd: 500.0,
+        always_allow_tools: vec!["s::t".into()],
+        ..AppPreferences::default()
+    };
+    write_preferences(&state.store, &original).expect("seed preferences");
+
+    // The UI toggled something while it still showed defaults.
+    let from_defaults = AppPreferences {
+        sidebar_collapsed: true,
+        ..AppPreferences::default()
+    };
+    handle_save_preferences_snapshot(&state, from_defaults, false).await;
+    let saved = read_preferences(&state.store).unwrap().expect("saved");
+    assert_eq!(saved.preferences, original);
+    let events = drain_events(&mut event_rx);
+    assert_eq!(loaded_preferences(&events), Some(&original));
+    assert!(has_warning(&events, "Setting Not Saved"));
+}
+
+#[tokio::test]
+async fn budget_update_before_the_load_edits_the_stored_preferences() {
+    let (state, _event_rx) = test_engine_state();
+    let original = AppPreferences {
+        always_allow_tools: vec!["s::t".into()],
+        ..AppPreferences::default()
+    };
+    write_preferences(&state.store, &original).expect("seed preferences");
+
+    handle_update_monthly_budget(&state, 75.0, None, None).await;
+    let saved = read_preferences(&state.store).unwrap().expect("saved");
+    assert_eq!(
+        saved.preferences,
+        AppPreferences {
+            monthly_budget_usd: 75.0,
+            ..original
+        }
+    );
 }

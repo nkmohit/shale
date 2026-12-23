@@ -3,14 +3,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use shale_core::{
-    AppPreferences, ConversationId, CoreEvent, KnowledgeCitation, KnowledgeFolderSummary, Message,
-    MessageId, ModelParams, NotificationLevel, Role,
+    ConversationId, CoreEvent, KnowledgeCitation, KnowledgeFolderSummary, Message, MessageId,
+    ModelParams, NotificationLevel, Role,
 };
 use shale_providers::OpenAiEmbeddingClient;
 use shale_store::{KnowledgeEmbedder, format_cited_context};
 use tokio::runtime::Handle as RuntimeHandle;
 use tokio_util::sync::CancellationToken;
 
+use super::preferences::read_preferences;
 use super::*;
 
 pub(super) fn knowledge_folder_to_summary(
@@ -86,11 +87,10 @@ pub(super) async fn resolve_knowledge_embedder(
     let http_pool = Arc::clone(&state.http_client_pool);
 
     let resolved = tokio::task::spawn_blocking(move || {
-        let Ok(Some(mut prefs)) = store.get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
-        else {
+        let Ok(Some(decoded)) = read_preferences(&store) else {
             return None;
         };
-        prefs.sanitize();
+        let prefs = decoded.preferences;
         if !prefs.knowledge_embeddings.is_configured() {
             return None;
         }

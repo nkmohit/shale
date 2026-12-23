@@ -567,3 +567,44 @@ async fn safe_atomic_private_export_resolves_relative_paths_and_rejects_symlinks
 
     handle.shutdown();
 }
+
+/// Issue #503: one unknown enum value must not wipe the other settings on the next toggle.
+#[tokio::test]
+async fn unknown_preference_value_survives_restart_and_first_ui_toggle() {
+    const KEY: &str = "ui.preferences.v1";
+    let raw = r#"{"monthly_budget_usd":500.0,"always_allow_tools":["s::t"],"active_provider":"some_future_provider"}"#;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    store.set_setting(KEY, raw).unwrap();
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        base_test_config(),
+    );
+    let mut prefs = wait_bootstrap(&mut rx).await;
+    assert!((prefs.monthly_budget_usd - 500.0).abs() < 1e-9);
+    assert_eq!(prefs.always_allow_tools, vec!["s::t".to_owned()]);
+    assert_eq!(store.get_setting(KEY).unwrap().as_deref(), Some(raw));
+
+    prefs.sidebar_collapsed = true;
+    handle
+        .send(AppCommand::SavePreferences { preferences: prefs })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::PreferencesLoaded { preferences } => preferences.sidebar_collapsed.then_some(()),
+        _ => None,
+    })
+    .await;
+    let saved: AppPreferences = store.get_setting_json(KEY).unwrap().unwrap();
+    assert!((saved.monthly_budget_usd - 500.0).abs() < 1e-9);
+    assert_eq!(saved.always_allow_tools, vec!["s::t".to_owned()]);
+    assert_eq!(
+        store
+            .get_setting("ui.preferences.v1.unreadable")
+            .unwrap()
+            .as_deref(),
+        Some(raw)
+    );
+}

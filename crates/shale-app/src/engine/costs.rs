@@ -8,6 +8,7 @@ use shale_core::{
     SpendScope, SpendStatus, TokenUsage, estimate_cost_for_model,
 };
 
+use super::preferences::ensure_preferences_loaded;
 use super::scheduler::{
     BackgroundTaskCancel, BackgroundTaskGuard, BackgroundTaskKey, TrackedBackgroundTask,
 };
@@ -44,6 +45,10 @@ pub(super) async fn handle_update_monthly_budget(
     warning_pct: Option<f64>,
     confirm_over_budget: Option<bool>,
 ) {
+    // This edits the cached preferences, which are bare defaults until a load succeeded.
+    if !ensure_preferences_loaded(state).await {
+        return;
+    }
     let mut prefs = state.current_preferences();
     prefs.monthly_budget_usd = monthly_budget_usd;
     if let Some(pct) = warning_pct {

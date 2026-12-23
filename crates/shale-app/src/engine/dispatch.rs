@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use shale_core::{AppCommand, Conversation, NotificationLevel};
 
@@ -40,7 +41,8 @@ use super::settings::{
     dispatch_rebind_global_shortcut, dispatch_refresh_global_hotkey_status,
     handle_check_for_updates, handle_delete_preset, handle_delete_prompt_template,
     handle_import_prompt_templates, handle_import_zed_theme, handle_record_prompt_template_use,
-    handle_save_preferences, handle_save_preset, handle_save_prompt_template, handle_select_preset,
+    handle_save_preferences_snapshot, handle_save_preset, handle_save_prompt_template,
+    handle_select_preset,
 };
 use super::streaming::dispatch_stop_generation;
 use super::titles::handle_regenerate_title;
@@ -532,8 +534,10 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
         }
         AppCommand::SavePreferences { preferences } => {
             let s = Arc::clone(state);
+            // Sampled now, not in the lane: what matters is what the UI knew when it sent this.
+            let based_on_loaded = state.preferences_loaded.load(Ordering::SeqCst);
             state.enqueue_lane(LaneKey::Preferences, async move {
-                handle_save_preferences(&s, preferences).await;
+                handle_save_preferences_snapshot(&s, preferences, based_on_loaded).await;
             });
         }
         AppCommand::SelectPreset { preset_id } => {
