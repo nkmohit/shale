@@ -1,6 +1,6 @@
 //! Diagnostics that survive launches without a terminal.
 //!
-//! Finder, Start menu, and `.desktop` launches discard stderr, so Shale also
+//! Finder, Start menu, and `.desktop` launches discard terminal output, so Shale also
 //! writes two kinds of files into its log directory (see [`log_directory`]):
 //!
 //! - `shale.log`, a small rotating log of Shale's own `INFO` and above events.
@@ -8,7 +8,7 @@
 //!
 //! These files are meant to be attached to public bug reports. They must never
 //! contain API keys or conversation text, so everything written here goes
-//! through the deny-by-default rules in [`redact`]. Stderr output is unchanged.
+//! through the deny-by-default rules in [`redact`]. The console log on stdout does not.
 
 mod crash;
 mod log_file;
@@ -119,16 +119,16 @@ impl Diagnostics {
     }
 }
 
-/// Installs stderr logging, the log file, and the panic hook for this process.
+/// Installs console logging (stdout), the log file, and the panic hook for this process.
 ///
-/// `RUST_LOG` only affects stderr. The log file keeps a fixed level so that a
+/// `RUST_LOG` only affects the console log. The log file keeps a fixed level so that a
 /// debugging session cannot persist protocol payloads by accident.
 #[must_use]
 pub fn init() -> Diagnostics {
     let log =
         open_first_writable(&log_directory_candidates(std::env::var_os(LOG_DIR_ENV))).map(Arc::new);
 
-    let stderr_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+    let console_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     let file_layer = log.clone().map(|log| {
         FileLogLayer::new(log).with_filter(
@@ -137,7 +137,7 @@ pub fn init() -> Diagnostics {
         )
     });
     tracing_subscriber::registry()
-        .with(tracing_subscriber::fmt::layer().with_filter(stderr_filter))
+        .with(tracing_subscriber::fmt::layer().with_filter(console_filter))
         .with(file_layer)
         .init();
 

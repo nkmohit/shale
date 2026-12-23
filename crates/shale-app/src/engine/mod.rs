@@ -22,11 +22,14 @@ mod quick_ask;
 mod scheduler;
 mod secret_upgrade;
 mod settings;
+mod stream_recovery;
 mod streaming;
 mod titles;
 mod tree_cache;
 mod turns;
 
+#[cfg(test)]
+mod panic_tests;
 #[cfg(test)]
 mod tests;
 

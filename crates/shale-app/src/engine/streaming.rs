@@ -9,8 +9,8 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::mcp::upsert_tool_call_record;
+use super::stream_recovery::recover_panicked_stream;
 use super::tree_cache::reconcile_orphaned_streaming_messages;
-use super::turns::persist_and_emit_stream_error;
 use super::*;
 
 /// Live in-memory state for an actively streaming assistant message.
@@ -82,7 +82,7 @@ pub(super) struct ActiveStreamGuard {
 }
 
 impl ActiveStreamGuard {
-    /// Saves the text received so far and reports `StreamError` after a panic.
+    /// Settles the message after a panic, unless it was already finished.
     ///
     /// Without this the message would stay in its streaming state until restart.
     /// The registry entry is kept until then so that a follow-up command still
@@ -90,15 +90,15 @@ impl ActiveStreamGuard {
     fn finish_after_panic(&self, runtime: &tokio::runtime::Handle) {
         let state = Arc::clone(&self.state);
         let mut message = self.initial_message.clone();
-        state.copy_active_stream_into(&mut message);
+        let was_live = state.copy_active_stream_into(&mut message);
         let suppress_events = Arc::clone(&self.suppress_events);
         let persist_lock = Arc::clone(&self.persist_lock);
         let done_tx = self.done_tx.clone();
         runtime.spawn(async move {
-            persist_and_emit_stream_error(
+            recover_panicked_stream(
                 &state,
                 &mut message,
-                STREAM_PANIC_ERROR.to_owned(),
+                was_live,
                 &suppress_events,
                 &persist_lock,
             )
@@ -252,7 +252,10 @@ impl EngineState {
     }
 
     /// Overwrites `message` with the content streamed for it so far.
-    fn copy_active_stream_into(&self, message: &mut Message) {
+    ///
+    /// Returns `false` and leaves `message` alone if its stream is not registered
+    /// any more, so the caller cannot mistake an outdated copy for the live text.
+    fn copy_active_stream_into(&self, message: &mut Message) -> bool {
         if let Ok(reg) = self.streams.lock()
             && let Some(active) = reg.active.get(&message.conversation_id)
             && active.message_id == message.id
@@ -260,7 +263,9 @@ impl EngineState {
             message.content.clone_from(&active.content);
             message.reasoning.clone_from(&active.reasoning);
             message.tool_calls.clone_from(&active.tool_calls);
+            return true;
         }
+        false
     }
 
     pub(super) fn remove_active_stream(
