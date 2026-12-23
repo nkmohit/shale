@@ -1971,7 +1971,7 @@ impl ShaleRootView {
                 self.active_prompt_vars = None;
                 self.state.mode = AppMode::Chat;
                 self.state.pending_conversation_id = Some(conversation_id);
-                self.emit_command(AppCommand::SelectConversation { conversation_id });
+                self.emit_navigation(AppCommand::SelectConversation { conversation_id });
             }
             PaletteAction::SelectModel(provider, model_id) => {
                 if self.state.quick_ask_open {

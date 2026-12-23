@@ -255,6 +255,66 @@ fn global_search_hit_on_active_branch_keeps_its_highlight_after_reload(cx: &mut 
     .unwrap();
 }
 
+/// The reload that a search jump asked for never arrives when the user moves on first. The
+/// leftover target must not pull the view back to the hit's branch.
+#[gpui_kit::test]
+fn navigating_after_a_search_jump_is_not_undone_by_the_next_reload(cx: &mut TestAppContext) {
+    for edits_message in [false, true] {
+        let context = format!("edits_message={edits_message}");
+        let (original_id, mut tree) = edited_conversation_tree();
+        tree.switch_to_branch(original_id).unwrap();
+        let mut state = demo_showcase_state();
+        state.active_tree = Some(tree.clone());
+        state.invalidate_active_path_cache();
+        let (handle, view, commands) = mount_window(cx, state);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            open_only_search_hit(&view, hit_for(&tree, original_id), window, cx);
+            window.render_frame(cx);
+            assert_eq!(
+                view.read(cx).state().pending_scroll_message_id,
+                Some(original_id),
+                "{context}"
+            );
+
+            if edits_message {
+                window.press(&mod_shortcut("e"), cx);
+                window.render_frame(cx);
+                window.press("enter", cx);
+            } else {
+                window.click("branch-next", cx);
+            }
+            let sent = commands.lock().unwrap().iter().any(|c| match c {
+                AppCommand::EditAndBranch { .. } => edits_message,
+                AppCommand::SwitchBranch { .. } => !edits_message,
+                _ => false,
+            });
+            assert!(sent, "{context}: the navigation command must be sent");
+
+            // The engine answers the navigation with the branch the user moved to.
+            let navigated = view.read(cx).state().active_tree.clone().expect("tree");
+            let leaf = navigated.conversation().active_leaf;
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::ConversationLoaded {
+                        tree: Box::new(navigated),
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            let state = view.read(cx).state();
+            let shown = state.active_tree.as_ref().expect("tree");
+            assert_eq!(shown.conversation().active_leaf, leaf, "{context}");
+            assert_eq!(state.active_row_index(original_id), None, "{context}");
+            assert_eq!(reveals(&commands, original_id), 0, "{context}");
+        })
+        .unwrap();
+    }
+}
+
 #[gpui_kit::test]
 fn in_chat_find_bar_match_counting_and_next_prev_navigation(cx: &mut TestAppContext) {
     let (handle, view, _) = mount_window(cx, demo_showcase_state());

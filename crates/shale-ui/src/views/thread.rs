@@ -971,7 +971,7 @@ fn render_message_row(
                         view_regen.update(cx, |this, _cx| {
                             let use_knowledge = this.state.knowledge_rag_enabled
                                 && this.state.knowledge_folders.iter().any(|f| f.enabled);
-                            this.emit_command(AppCommand::Regenerate {
+                            this.emit_navigation(AppCommand::Regenerate {
                                 conversation_id: conv_id,
                                 assistant_message_id: msg_id,
                                 provider_id: this.state.active_provider_id,

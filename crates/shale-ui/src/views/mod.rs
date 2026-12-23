@@ -4537,7 +4537,7 @@ impl ShaleRootView {
             self.state.highlighted_message_id = None;
             self.active_prompt_vars = None;
         }
-        self.emit_command(AppCommand::SelectConversation {
+        self.emit_navigation(AppCommand::SelectConversation {
             conversation_id: conv_id,
         });
         cx.notify();
@@ -5105,6 +5105,15 @@ impl ShaleRootView {
         (self.on_command)(command);
     }
 
+    /// Emits a command by which the user moves to another conversation or branch.
+    ///
+    /// Forgets the target of an earlier search jump first. Its reload may never arrive, and a
+    /// leftover target would make the next `ConversationLoaded` switch back to the hit's branch.
+    pub(crate) fn emit_navigation(&mut self, command: AppCommand) {
+        self.state.pending_scroll_message_id = None;
+        self.emit_command(command);
+    }
+
     pub(crate) fn create_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_quick_ask_state(cx);
         self.active_prompt_vars = None;
@@ -5116,7 +5125,7 @@ impl ShaleRootView {
         self.state.pending_send = None;
         self.state.awaiting_new_conversation = true;
         self.scroller.update(cx, |s, cx| s.reset(0, cx));
-        self.emit_command(AppCommand::CreateConversation {
+        self.emit_navigation(AppCommand::CreateConversation {
             title: None,
             folder_id: None,
             preset_id: self.state.active_preset_id,
@@ -5184,7 +5193,7 @@ impl ShaleRootView {
                 s.reset(count, cx);
                 s.scroll_to_end(cx);
             });
-            self.emit_command(AppCommand::EditAndBranch {
+            self.emit_navigation(AppCommand::EditAndBranch {
                 conversation_id: conv_id,
                 target_message_id: target_id,
                 new_content: content,
@@ -5407,7 +5416,7 @@ impl ShaleRootView {
             let count = self.state.active_message_count();
             self.scroller.update(cx, |s, cx| s.reset(count, cx));
         }
-        self.emit_command(AppCommand::SwitchBranch {
+        self.emit_navigation(AppCommand::SwitchBranch {
             conversation_id,
             message_id,
             delta,
@@ -5429,7 +5438,7 @@ impl ShaleRootView {
             let count = self.state.active_message_count();
             self.scroller.update(cx, |s, cx| s.reset(count, cx));
         }
-        self.emit_command(AppCommand::SelectBranchNode {
+        self.emit_navigation(AppCommand::SelectBranchNode {
             conversation_id,
             message_id,
         });
