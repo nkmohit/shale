@@ -97,7 +97,7 @@ struct TestEngine {
     rx: mpsc::UnboundedReceiver<CoreEvent>,
     store: Arc<Store>,
     // Holds the crash flag of the mock MCP server.
-    _tmp: tempfile::TempDir,
+    tmp: tempfile::TempDir,
 }
 
 impl TestEngine {
@@ -116,12 +116,12 @@ impl TestEngine {
             handle,
             rx,
             store,
-            _tmp: tempfile::tempdir().unwrap(),
+            tmp: tempfile::tempdir().unwrap(),
         }
     }
 
     async fn connect_mcp_tools(&mut self) {
-        let crash_flag = self._tmp.path().join("never-created");
+        let crash_flag = self.tmp.path().join("never-created");
         self.handle
             .send(AppCommand::SaveMcpServer {
                 config: mock_stdio_mcp_config("mock", &crash_flag),

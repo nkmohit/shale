@@ -264,7 +264,8 @@ pub(crate) async fn load_model_capabilities(
     match kind {
         ProviderKind::Ollama => {
             let url = join_url(root, "api/show");
-            let mut answers = futures::stream::iter(models.iter_mut())
+            let requests: Vec<_> = models
+                .iter_mut()
                 .map(|model| {
                     let request = client
                         .post(&url)
@@ -275,7 +276,9 @@ pub(crate) async fn load_model_capabilities(
                         (model, answer)
                     }
                 })
-                .buffer_unordered(MAX_CONCURRENT_SHOW_REQUESTS);
+                .collect();
+            let mut answers =
+                futures::stream::iter(requests).buffer_unordered(MAX_CONCURRENT_SHOW_REQUESTS);
             while let Some((model, answer)) = answers.next().await {
                 if let Some(answer) = answer {
                     ollama_capabilities(&answer).apply_to(model);

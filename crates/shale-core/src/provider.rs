@@ -1344,14 +1344,15 @@ mod catalog_tests {
     #[test]
     fn model_params_saved_before_the_tools_toggle_still_send_tools() {
         let legacy = r#"{"temperature":0.7,"top_p":null,"max_tokens":null,"reasoning_effort":null,"system_prompt":null}"#;
-        let mut params: ModelParams = serde_json::from_str(legacy).expect("legacy ModelParams");
-        assert_eq!(params, ModelParams::default());
+        let mut params: super::ModelParams =
+            serde_json::from_str(legacy).expect("legacy ModelParams");
+        assert_eq!(params, super::ModelParams::default());
         assert!(params.tools_enabled);
 
         params.tools_enabled = false;
         let json = serde_json::to_string(&params).expect("serialize");
         assert_eq!(
-            serde_json::from_str::<ModelParams>(&json).expect("round trip"),
+            serde_json::from_str::<super::ModelParams>(&json).expect("round trip"),
             params
         );
     }
