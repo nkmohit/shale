@@ -76,6 +76,11 @@ fn math_in_blockquotes_drops_quote_markers_from_latex() {
         (">$$\n>x^2\n>$$", ">x²"),
         ("> > $$\n> > x^2\n> > $$", "> > x²"),
         ("- item\n    > $$\n    > x^2\n    > $$", "- item\n    > x²"),
+        // A list inside a quote.
+        (
+            "> - item\n>     $$\n>     x^2\n>     $$\n> - next",
+            "> - item\n>     x²\n> - next",
+        ),
         // Inline math that wraps onto the next quoted line.
         ("> so $x^2 +\n> y^2$ holds", "> so x² + y² holds"),
     ];

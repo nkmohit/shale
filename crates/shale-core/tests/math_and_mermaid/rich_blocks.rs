@@ -210,3 +210,116 @@ fn markdown_split_blocks_remains_100_percent_backward_compatible() {
     assert_eq!(frozen, doc.len());
     assert!(tail.is_empty());
 }
+
+/// Source of every display math block in `doc`, with whether it was closed.
+fn math_sources(doc: &str) -> Vec<(String, bool)> {
+    split_rich_blocks(doc)
+        .into_iter()
+        .filter_map(|b| match b {
+            RichBlock::MathDisplay { source, closed, .. } => Some((source, closed)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn block_texts(doc: &str) -> Vec<&str> {
+    split_rich_blocks(doc)
+        .iter()
+        .map(|b| &doc[b.byte_range()])
+        .collect()
+}
+
+#[test]
+fn rich_blocks_promotes_display_math_in_indented_list_items() {
+    let cases = [
+        // The reported case.
+        ("- item\n    $$\n    \\frac{a}{b}\n    $$", r"\frac{a}{b}"),
+        ("- item\r\n    $$\r\n    x^2\r\n    $$\r\n", "x^2"),
+        ("- a\n    - b\n        $$\n        x^2\n        $$\n", "x^2"),
+        ("1. a\n   - b\n     \\[\n     x^2\n     \\]\n", "x^2"),
+        ("10. a\n\n    $$x^2$$\n", "x^2"),
+        ("- a\n  - b\n    - c\n\n      $$ x^2 $$\n", "x^2"),
+        ("-\ta\n\t$$\n\tx^2\n\t$$\n", "x^2"),
+        // Relative indentation of the body is kept, the list indentation is not.
+        ("- a\n    $$\n    x\n\n      + y\n    $$", "x\n\n  + y"),
+    ];
+    for (doc, expected) in cases {
+        assert_eq!(
+            math_sources(doc),
+            [(expected.to_owned(), true)],
+            "input: {doc:?}"
+        );
+        // The slice of a nested block parses on its own, as the find view relies on.
+        for block in split_rich_blocks(doc) {
+            if matches!(block, RichBlock::MathDisplay { .. }) {
+                assert_eq!(math_sources(block.as_str(doc)).len(), 1, "input: {doc:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn rich_blocks_keeps_list_text_around_nested_display_math() {
+    let doc = "- a\n    - b\n      $$x^2$$\n      more b\n    - c\n- d\n";
+    assert_eq!(
+        block_texts(doc),
+        [
+            "- a\n    - b\n",
+            "$$x^2$$\n",
+            "      more b\n    - c\n",
+            "- d\n",
+        ]
+    );
+}
+
+#[test]
+fn rich_blocks_unclosed_nested_math_ends_with_its_list_item() {
+    let streaming = "- a\n    $$\n    x^2 +";
+    assert_eq!(math_sources(streaming), [("x^2 +".to_owned(), false)]);
+
+    let doc = "- a\n    $$\n    x^2\n\n- b\n\nAfter.\n";
+    assert_eq!(math_sources(doc), [("x^2".to_owned(), false)]);
+    assert_eq!(
+        block_texts(doc),
+        ["- a\n", "$$\n    x^2\n", "- b\n", "After.\n"]
+    );
+}
+
+#[test]
+fn rich_blocks_leaves_non_display_dollars_in_lists_alone() {
+    let cases = [
+        // Fenced and indented code inside list items.
+        "- a\n    ```latex\n    $$\n    x\n    $$\n    ```\n- b\n",
+        "- a\n    - ```latex\n      $$\n      x\n      $$\n      ```\n",
+        "- a\n\n          $$x$$\n",
+        // Expressions that start after other text on the line: the last line closes them.
+        "- a\n    - where $$\n      x\n      $$\n    - c\n",
+        "- where $$\n  x\n  $$\n- b\n",
+        "- $$\n  x\n  $$\n- b\n",
+        // Indented text outside any list.
+        "para\n    $$\n    x\n    $$\n",
+    ];
+    for doc in cases {
+        assert_eq!(math_sources(doc), [], "input: {doc:?}");
+    }
+
+    // A delimiter in a code span is not an opener, so the display math after it still is.
+    let doc = "- write `$$` first\n    $$\n    x\n    $$\n";
+    assert_eq!(math_sources(doc), [("x".to_owned(), true)]);
+
+    // List state does not leak past a top-level fence or into top-level math.
+    let doc = "- a\n```text\n- $$\n```\n$$\nx\n$$\n";
+    assert_eq!(math_sources(doc), [("x".to_owned(), true)]);
+}
+
+#[test]
+fn rich_blocks_nested_math_streaming_never_unfreezes_text() {
+    let doc = "- a\n    - b\n      $$\n      x^2\n      $$\n      more\n    - c\n\n      \\[\n      y\n\nDone.\n";
+    let mut prev = 0usize;
+    for len in 0..=doc.len() {
+        let (frozen, tail) = split_rich_frozen_and_tail(&doc[..len]);
+        assert!(frozen >= prev, "regressed from {prev} to {frozen} at {len}");
+        assert_eq!(tail, &doc[frozen..len]);
+        prev = frozen;
+    }
+}

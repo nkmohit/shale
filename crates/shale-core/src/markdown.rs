@@ -694,6 +694,11 @@ impl RichBlock {
 /// display math (`$$...$$`, `\[...\]`) and `mermaid` fenced diagrams alongside standard
 /// Markdown blocks.
 ///
+/// Display math on its own lines inside a list item, at any nesting depth, is a separate block
+/// between the list text before and after it, and starts at its delimiter rather than at the
+/// list indentation. Math inside a blockquote stays part of the [`MarkdownBlockKind::Blockquote`]
+/// block.
+///
 /// Unclosed display math and Mermaid fences remain classified as [`RichBlock::MathDisplay`]
 /// / [`RichBlock::Mermaid`] with `closed: false` so streaming renderers can show raw source
 /// safely until the closing delimiter arrives.
@@ -877,7 +882,339 @@ fn contains_unescaped_token(s: &str, token: &str) -> bool {
     false
 }
 
+struct DisplayMathBody {
+    source: String,
+    closed: bool,
+    last_idx: usize,
+}
+
+/// Reads a multi-line display expression whose opening delimiter is on line `open_idx`.
+///
+/// Top-level math runs until its closing delimiter or the end of the input. Math nested in a
+/// list item also ends where the item ends, so that an unclosed delimiter cannot swallow the
+/// items that follow it.
+fn read_display_math_body(
+    input: &str,
+    lines: &[LineSpan],
+    open_idx: usize,
+    delim: DisplayMathDelim,
+    first_line_inner: &str,
+    nesting: Option<ListNesting>,
+) -> DisplayMathBody {
+    let mut body_lines: Vec<&str> = Vec::new();
+    if !first_line_inner.is_empty() {
+        body_lines.push(first_line_inner);
+    }
+    let mut closed = false;
+    let mut last_idx = open_idx;
+
+    for (idx, line) in lines.iter().enumerate().skip(open_idx + 1) {
+        let mut text = line.content(input);
+        if let Some(nesting) = nesting {
+            if is_blank(text) {
+                body_lines.push("");
+                continue;
+            }
+            if indent_columns(text, 0).0 < nesting.content_column
+                && !match_display_math_close(text, delim).is_some_and(is_blank)
+            {
+                break;
+            }
+            text = strip_indent_columns(text, nesting.indent);
+        }
+        last_idx = idx;
+        if let Some(before_close) = match_display_math_close(text, delim) {
+            let trimmed = before_close.trim();
+            if !trimmed.is_empty() {
+                body_lines.push(trimmed);
+            }
+            closed = true;
+            break;
+        }
+        body_lines.push(text);
+    }
+
+    DisplayMathBody {
+        source: body_lines.join("\n").trim().to_owned(),
+        closed,
+        last_idx,
+    }
+}
+
+/// Position of a display math opener relative to the list item that contains it.
+#[derive(Clone, Copy)]
+struct ListNesting {
+    /// Column of the opening delimiter.
+    indent: usize,
+    /// Column where the containing item's content starts. A line indented less ends the item.
+    content_column: usize,
+}
+
+#[derive(Clone, Copy)]
+enum ListMathLine {
+    /// The general rule applies: display math opens with at most three leading spaces.
+    Default,
+    /// Display math opens here, indented relative to a list item rather than to the document.
+    NestedOpen(ListNesting),
+    /// The line is inside a nested code fence, or inside an expression that began after other
+    /// text on a list line. A delimiter that starts this line does not open a new expression.
+    Literal,
+}
+
+/// Classifies the lines of list items for display math detection.
+///
+/// `CommonMark` measures indentation from the content of the enclosing container. The block
+/// splitter only looks at document columns, where math in a nested list item is always indented
+/// too far to open, so this pass tracks the open list items and applies the "at most three
+/// spaces" rule relative to the innermost one.
+struct ListMathLayout {
+    /// One entry per input line, or empty when the input has no display math delimiter.
+    lines: Vec<ListMathLine>,
+}
+
+impl ListMathLayout {
+    fn scan(input: &str, lines: &[LineSpan]) -> Self {
+        if !input.contains("$$") && !input.contains(r"\[") {
+            return Self { lines: Vec::new() };
+        }
+
+        let mut kinds = vec![ListMathLine::Default; lines.len()];
+        // Content columns of the open list items, outermost first.
+        let mut items: Vec<usize> = Vec::new();
+        // Delimiter left open by the text of the current list item.
+        let mut open_in_text: Option<DisplayMathDelim> = None;
+        let mut i = 0usize;
+
+        while i < lines.len() {
+            let line = lines[i].content(input);
+            if is_blank(line) {
+                // Inline content cannot continue past a blank line.
+                open_in_text = None;
+                i += 1;
+                continue;
+            }
+
+            let (indent, mut rest) = indent_columns(line, 0);
+            while items.last().is_some_and(|&content| content > indent) {
+                items.pop();
+                open_in_text = None;
+            }
+
+            // Top-level fences and math win over any list state, as they do in the splitter.
+            if let Some((fence_char, fence_len, _)) = parse_fence_open(line) {
+                open_in_text = None;
+                i += 1;
+                while i < lines.len() {
+                    let closes = is_fence_close(lines[i].content(input), fence_char, fence_len);
+                    i += 1;
+                    if closes {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if open_in_text.is_some() {
+                kinds[i] = ListMathLine::Literal;
+                open_in_text = trailing_open_display_delim(rest, open_in_text);
+                i += 1;
+                continue;
+            }
+            if let Some(open) = parse_display_math_open(line) {
+                i = match open {
+                    DisplayMathOpen::SingleLineClosed { .. } => i,
+                    DisplayMathOpen::MultiLine { delim, .. } => {
+                        read_display_math_body(input, lines, i, delim, "", None).last_idx
+                    }
+                } + 1;
+                continue;
+            }
+
+            let mut column = indent;
+            let mut starts_item = false;
+            if !is_thematic_break(rest) {
+                while column - items.last().copied().unwrap_or(0) <= 3
+                    && let Some(marker_len) = list_marker_len(rest)
+                {
+                    let marker_end = column + marker_len;
+                    let (text_column, text) =
+                        indent_columns(rest.get(marker_len..).unwrap_or(""), marker_end);
+                    // More than four columns after the marker means that the item starts with
+                    // indented code, one column after the marker.
+                    let content = if text.is_empty() || text_column - marker_end > 4 {
+                        marker_end + 1
+                    } else {
+                        text_column
+                    };
+                    items.push(content);
+                    column = text_column;
+                    rest = text;
+                    starts_item = true;
+                }
+            }
+
+            let Some(&content_column) = items.last() else {
+                i += 1;
+                continue;
+            };
+
+            if column.saturating_sub(content_column) <= 3 {
+                if !starts_item && let Some(open) = parse_display_math_open(rest) {
+                    let nesting = ListNesting {
+                        indent,
+                        content_column,
+                    };
+                    kinds[i] = ListMathLine::NestedOpen(nesting);
+                    i = match open {
+                        DisplayMathOpen::SingleLineClosed { .. } => i,
+                        DisplayMathOpen::MultiLine { delim, .. } => {
+                            read_display_math_body(input, lines, i, delim, "", Some(nesting))
+                                .last_idx
+                        }
+                    } + 1;
+                    continue;
+                }
+                // With a content column of three or less the splitter itself sees the closing
+                // fence as a top-level fence, so only deeper ones are tracked here.
+                if column > 3
+                    && let Some((fence_char, fence_len, _)) = parse_fence_open(rest)
+                {
+                    i += 1;
+                    while i < lines.len() {
+                        let text = lines[i].content(input);
+                        let (text_indent, text_rest) = indent_columns(text, 0);
+                        if !is_blank(text) && text_indent < content_column {
+                            break;
+                        }
+                        kinds[i] = ListMathLine::Literal;
+                        i += 1;
+                        if is_fence_close(text_rest, fence_char, fence_len) {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            open_in_text = trailing_open_display_delim(rest, None);
+            i += 1;
+        }
+
+        Self { lines: kinds }
+    }
+
+    fn nesting(&self, idx: usize) -> Option<ListNesting> {
+        match self.lines.get(idx) {
+            Some(ListMathLine::NestedOpen(nesting)) => Some(*nesting),
+            _ => None,
+        }
+    }
+
+    /// Returns the display math opener on line `idx`, whose text is `line`.
+    fn display_math_open<'a>(&self, idx: usize, line: &'a str) -> Option<DisplayMathOpen<'a>> {
+        match self.lines.get(idx) {
+            Some(ListMathLine::Literal) => None,
+            Some(ListMathLine::NestedOpen(_)) => parse_display_math_open(trim_indent(line)),
+            Some(ListMathLine::Default) | None => parse_display_math_open(line),
+        }
+    }
+}
+
+fn trim_indent(line: &str) -> &str {
+    line.trim_start_matches([' ', '\t'])
+}
+
+const fn next_tab_stop(column: usize) -> usize {
+    column + 4 - column % 4
+}
+
+/// Measures the indentation of `text`, which starts at `column`, with tab stops of four.
+/// Returns the column of the first other character and the text from there on.
+fn indent_columns(text: &str, mut column: usize) -> (usize, &str) {
+    let rest = trim_indent(text);
+    for b in text.bytes().take(text.len() - rest.len()) {
+        column = if b == b'\t' {
+            next_tab_stop(column)
+        } else {
+            column + 1
+        };
+    }
+    (column, rest)
+}
+
+/// Removes up to `max_columns` columns of leading indentation.
+fn strip_indent_columns(line: &str, max_columns: usize) -> &str {
+    let mut column = 0usize;
+    let mut stripped = 0usize;
+    for b in line.bytes() {
+        let next = match b {
+            b' ' => column + 1,
+            b'\t' => next_tab_stop(column),
+            _ => break,
+        };
+        if next > max_columns {
+            break;
+        }
+        column = next;
+        stripped += 1;
+    }
+    line.get(stripped..).unwrap_or("")
+}
+
+/// Returns the length of the list marker (`-`, `1.`, ...) that starts `text`, if there is one.
+fn list_marker_len(text: &str) -> Option<usize> {
+    let ordered = parse_list_marker(text)?;
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    Some(if ordered { digits + 1 } else { 1 })
+}
+
+/// Returns the display delimiter that is still open at the end of `text`, given the one that
+/// was `open` at its start. Code spans and escaped characters are skipped.
+fn trailing_open_display_delim(
+    text: &str,
+    mut open: Option<DisplayMathDelim>,
+) -> Option<DisplayMathDelim> {
+    let bytes = text.as_bytes();
+    let run_len = |from: usize| bytes[from..].iter().take_while(|&&b| b == b'`').count();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match (bytes[i], bytes.get(i + 1)) {
+            (b'`', _) if open.is_none() => {
+                let ticks = run_len(i);
+                i += ticks;
+                let mut close = i;
+                while close < bytes.len() {
+                    let run = run_len(close);
+                    if run == ticks {
+                        i = close + run;
+                        break;
+                    }
+                    close += run.max(1);
+                }
+            }
+            (b'\\', next) => {
+                match (open, next) {
+                    (None, Some(b'[')) => open = Some(DisplayMathDelim::Bracket),
+                    (Some(DisplayMathDelim::Bracket), Some(b']')) => open = None,
+                    _ => {}
+                }
+                i += 2;
+            }
+            (b'$', Some(b'$')) => {
+                match open {
+                    None => open = Some(DisplayMathDelim::DoubleDollar),
+                    Some(DisplayMathDelim::DoubleDollar) => open = None,
+                    Some(DisplayMathDelim::Bracket) => {}
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    open
+}
+
 fn parse_rich_blocks(input: &str, lines: &[LineSpan]) -> Vec<ParsedRichBlock> {
+    let list_math = ListMathLayout::scan(input, lines);
     let mut out = Vec::new();
     let mut i = 0usize;
     let n = lines.len();
@@ -954,56 +1291,46 @@ fn parse_rich_blocks(input: &str, lines: &[LineSpan]) -> Vec<ParsedRichBlock> {
                         second_nl,
                     )
                 }
-            } else if let Some(math_open) = parse_display_math_open(line_text) {
+            } else if let Some(math_open) = list_math.display_math_open(i, line_text) {
+                let nesting = list_math.nesting(i);
+                // Nested math starts at its delimiter, not at the list indentation, so that the
+                // block's own source slice parses as display math without the list around it.
+                let math_start = if nesting.is_some() {
+                    block_start + (line_text.len() - trim_indent(line_text).len())
+                } else {
+                    block_start
+                };
                 match math_open {
-                    DisplayMathOpen::SingleLineClosed { inner } => {
-                        let block_end = lines[i].end;
-                        (
-                            RichBlock::MathDisplay {
-                                source: inner.to_owned(),
-                                closed: true,
-                                start: block_start,
-                                end: block_end,
-                            },
-                            i,
-                            false,
-                        )
-                    }
+                    DisplayMathOpen::SingleLineClosed { inner } => (
+                        RichBlock::MathDisplay {
+                            source: inner.to_owned(),
+                            closed: true,
+                            start: math_start,
+                            end: lines[i].end,
+                        },
+                        i,
+                        false,
+                    ),
                     DisplayMathOpen::MultiLine {
                         delim,
                         first_line_inner,
                     } => {
-                        let mut body_lines: Vec<&str> = Vec::new();
-                        if !first_line_inner.is_empty() {
-                            body_lines.push(first_line_inner);
-                        }
-                        let mut closed = false;
-                        let mut j = i + 1;
-                        while j < n {
-                            let cur = lines[j].content(input);
-                            if let Some(before_close) = match_display_math_close(cur, delim) {
-                                let trimmed = before_close.trim();
-                                if !trimmed.is_empty() {
-                                    body_lines.push(trimmed);
-                                }
-                                closed = true;
-                                j += 1;
-                                break;
-                            }
-                            body_lines.push(cur);
-                            j += 1;
-                        }
-                        let last_idx = j - 1;
-                        let block_end = lines[last_idx].end;
-                        let source = body_lines.join("\n").trim().to_owned();
+                        let body = read_display_math_body(
+                            input,
+                            lines,
+                            i,
+                            delim,
+                            first_line_inner,
+                            nesting,
+                        );
                         (
                             RichBlock::MathDisplay {
-                                source,
-                                closed,
-                                start: block_start,
-                                end: block_end,
+                                source: body.source,
+                                closed: body.closed,
+                                start: math_start,
+                                end: lines[body.last_idx].end,
                             },
-                            last_idx,
+                            body.last_idx,
                             lines.get(start_idx + 1).is_some_and(|l| l.has_newline),
                         )
                     }
@@ -1051,7 +1378,7 @@ fn parse_rich_blocks(input: &str, lines: &[LineSpan]) -> Vec<ParsedRichBlock> {
                     if is_blank(next_text)
                         || !next_text.as_bytes().contains(&b'|')
                         || parse_fence_open(next_text).is_some()
-                        || parse_display_math_open(next_text).is_some()
+                        || list_math.display_math_open(j, next_text).is_some()
                         || parse_atx_heading(next_text).is_some()
                         || is_thematic_break(next_text)
                         || is_blockquote(next_text)
@@ -1081,7 +1408,7 @@ fn parse_rich_blocks(input: &str, lines: &[LineSpan]) -> Vec<ParsedRichBlock> {
                     let next_text = lines[j].content(input);
                     if is_blank(next_text)
                         || parse_fence_open(next_text).is_some()
-                        || parse_display_math_open(next_text).is_some()
+                        || list_math.display_math_open(j, next_text).is_some()
                         || parse_atx_heading(next_text).is_some()
                         || is_thematic_break(next_text)
                         || is_blockquote(next_text)
@@ -1118,7 +1445,7 @@ fn parse_rich_blocks(input: &str, lines: &[LineSpan]) -> Vec<ParsedRichBlock> {
                     let next_text = lines[j].content(input);
                     if is_blank(next_text)
                         || parse_fence_open(next_text).is_some()
-                        || parse_display_math_open(next_text).is_some()
+                        || list_math.display_math_open(j, next_text).is_some()
                         || parse_atx_heading(next_text).is_some()
                         || is_thematic_break(next_text)
                         || is_blockquote(next_text)

@@ -235,6 +235,43 @@ fn native_math_display_and_mermaid_diagram_render_and_degrade_cleanly(cx: &mut T
 }
 
 #[gpui_kit::test]
+fn display_math_in_nested_list_item_renders_as_card(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, shale_ui::demo_math_mermaid_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let (conv_id, parent_id) = {
+            let state = view.read(cx).state();
+            (
+                state.active_tree.as_ref().unwrap().conversation().id,
+                state.active_messages().last().map(|m| m.id),
+            )
+        };
+        let message = shale_core::Message::assistant(
+            conv_id,
+            parent_id,
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            "- a\n    - b\n      $$\n      x^2\n      $$\n      more b\n    - c\n",
+            MessageStatus::Complete,
+        );
+        view.update(cx, |v, cx| {
+            if let Some(tree) = &mut v.state_mut().active_tree {
+                tree.insert_message(message).unwrap();
+            }
+            let count = v.state().active_message_count();
+            v.scroller().update(cx, |s, cx| {
+                s.reset(count, cx);
+                s.scroll_to_end(cx);
+            });
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("math-card-r2-b1").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn hover_revealed_message_actions_and_user_header_edit_branch(cx: &mut TestAppContext) {
     let (handle, view, _) = mount_window(cx, demo_showcase_state());
 

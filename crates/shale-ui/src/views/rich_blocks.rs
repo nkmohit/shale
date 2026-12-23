@@ -523,6 +523,56 @@ fn analyze_rich_blocks(
     (has_rich_card, has_inline_math, inline_math_rendered)
 }
 
+/// Width of `line`'s leading indentation in columns, with tab stops of four.
+fn indent_width(line: &str) -> usize {
+    let mut width = 0usize;
+    for b in line.bytes() {
+        match b {
+            b' ' => width += 1,
+            b'\t' => width += 4 - width % 4,
+            _ => break,
+        }
+    }
+    width
+}
+
+/// Returns the indentation of a display math block that sits in a list item, or 0 for a
+/// top-level one. Only nested blocks start after their line's indentation.
+fn nested_card_indent(content: &str, block_start: usize) -> usize {
+    let before = content.get(..block_start).unwrap_or("");
+    indent_width(before.rsplit_once('\n').map_or(before, |(_, line)| line))
+}
+
+/// Removes list indentation from the Markdown that follows a card nested in a list item.
+///
+/// The card splits the list, so the text after it is parsed without its list item and would
+/// become an indented code block. At most `card_indent` columns are removed, and never more
+/// than from any earlier line, so later lines keep their indentation relative to each other
+/// and everything after the list is unchanged.
+fn dedent_after_nested_card(chunk: &mut String, card_indent: usize) {
+    let mut remove = card_indent;
+    if remove == 0 {
+        return;
+    }
+    let mut out = String::with_capacity(chunk.len());
+    for line in chunk.split_inclusive('\n') {
+        if line.trim().is_empty() {
+            out.push_str(line);
+            continue;
+        }
+        let width = indent_width(line);
+        remove = remove.min(width);
+        if remove == 0 {
+            out.push_str(line);
+            continue;
+        }
+        // Rebuilt from spaces because a tab can straddle the removed columns.
+        out.extend(std::iter::repeat_n(' ', width - remove));
+        out.push_str(line.trim_start_matches([' ', '\t']));
+    }
+    *chunk = out;
+}
+
 /// Renders a message body, seamlessly mixing Markdown, native LaTeX math display cards,
 /// inline Unicode math, and native GPUI Mermaid vector diagrams.
 #[must_use]
@@ -580,6 +630,9 @@ pub(crate) fn render_rich_message_body(
     let mut md_buf = String::new();
     let mut md_chunk_idx = 0usize;
 
+    // Indentation of the display math card before the current chunk, when it is in a list item.
+    let mut card_indent = 0usize;
+
     let flush_markdown = |buf: &mut String, chunk_idx: &mut usize, out: &mut Vec<AnyElement>| {
         if buf.trim().is_empty() {
             buf.clear();
@@ -632,15 +685,24 @@ pub(crate) fn render_rich_message_body(
                     md_buf.push_str(raw);
                 }
             }
-            RichBlock::MathDisplay { source, closed, .. } => {
+            RichBlock::MathDisplay {
+                source,
+                closed,
+                start,
+                ..
+            } => {
+                dedent_after_nested_card(&mut md_buf, card_indent);
                 flush_markdown(&mut md_buf, &mut md_chunk_idx, &mut children);
+                card_indent = nested_card_indent(raw_content, start);
                 children.push(
                     render_math_display_card(row_ix, block_idx, &source, closed, p, cx)
                         .into_any_element(),
                 );
             }
             RichBlock::Mermaid { source, closed, .. } => {
+                dedent_after_nested_card(&mut md_buf, card_indent);
                 flush_markdown(&mut md_buf, &mut md_chunk_idx, &mut children);
+                card_indent = 0;
                 children.push(
                     render_mermaid_diagram_card(row_ix, block_idx, &source, closed, p, cx)
                         .into_any_element(),
@@ -649,6 +711,7 @@ pub(crate) fn render_rich_message_body(
         }
     }
 
+    dedent_after_nested_card(&mut md_buf, card_indent);
     flush_markdown(&mut md_buf, &mut md_chunk_idx, &mut children);
 
     v_flex()
@@ -1872,6 +1935,31 @@ mod tests {
             rendered[0].as_ref().map(SharedString::as_ref),
             Some("> **Theorem.**\n> a² + b² = c²")
         );
+    }
+
+    #[test]
+    fn markdown_after_nested_math_card_is_dedented_out_of_its_list() {
+        let content = "- a\n    - b\n      $$x^2$$\n      more b\n    - c\n        - e\n- d\n";
+        let blocks = split_rich_blocks(content);
+        let RichBlock::MathDisplay { start, end, .. } = &blocks[1] else {
+            panic!("expected a math card, got {blocks:?}");
+        };
+        let indent = nested_card_indent(content, *start);
+        assert_eq!(indent, 6);
+        assert_eq!(nested_card_indent("a\n$$x$$\n", 2), 0);
+
+        let cases = [
+            (&content[*end..], indent, "more b\n- c\n    - e\n- d\n"),
+            ("\tmore\n", 2, "  more\n"),
+            // Code after a top-level card, or after the list has ended, stays indented.
+            ("    let x = 1;\n", 0, "    let x = 1;\n"),
+            ("Done.\n\n    code\n", 4, "Done.\n\n    code\n"),
+        ];
+        for (input, card_indent, expected) in cases {
+            let mut chunk = input.to_owned();
+            dedent_after_nested_card(&mut chunk, card_indent);
+            assert_eq!(chunk, expected, "input: {input:?}");
+        }
     }
 
     #[test]
