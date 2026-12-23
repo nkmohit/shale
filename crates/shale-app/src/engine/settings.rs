@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use shale_core::{
-    AppPreferences, AssistantPreset, CoreEvent, CostPeriod, NotificationLevel, PresetId,
-    PromptImportMode, PromptLibrary, PromptTemplate, SpendGuardrail, SpendScope, UpdateCheckStatus,
+    AppPreferences, AssistantPreset, CoreEvent, NotificationLevel, PresetId, PromptImportMode,
+    PromptLibrary, PromptTemplate, SpendGuardrail, SpendScope, UpdateCheckStatus,
     import_zed_theme_json,
 };
 use shale_providers::{UpdateChecker, UpdateStatus};
@@ -383,13 +383,7 @@ impl EngineState {
         }
         // Reset monthly alert floor if the user raised their budget above current spend,
         // so future crossings against the new budget fire cleanly.
-        let cached_monthly_spend = self.cost_cache.lock().ok().and_then(|guard| {
-            guard
-                .as_ref()
-                .and_then(|cache| cache.summaries.get(&CostPeriod::Last30Days))
-                .map(|s| s.total_cost_usd)
-        });
-        if let Some(spend) = cached_monthly_spend {
+        if let Some(spend) = self.cached_monthly_spend() {
             let warning_ratio = (prefs.budget_warning_pct / 100.0).clamp(0.01, 1.0);
             let guardrail =
                 SpendGuardrail::from_budget_ratio(prefs.monthly_budget_usd, warning_ratio);

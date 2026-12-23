@@ -246,39 +246,37 @@ async fn single_conversation_turns_and_mutations_emit_incremental_sidebar_and_co
     .await;
     assert!(pinned.pinned);
 
-    // 4. DeleteConversation -> emits ConversationDeleted + incremental CostSummaryUpdated (back to 0),
-    //    ZERO ConversationsLoaded.
+    // 4. DeleteConversation -> emits ConversationDeleted, ZERO ConversationsLoaded, and
+    //    keeps the deleted chat's spend (issue #465).
     handle
         .send(AppCommand::DeleteConversation {
             conversation_id: conv_id,
         })
         .unwrap();
-    let mut got_deleted = false;
-    let mut after_delete_cost = None;
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while !(got_deleted && after_delete_cost.is_some()) {
-            match rx.recv().await.expect("channel closed") {
-                CoreEvent::ConversationsLoaded { .. } => {
-                    panic!("DeleteConversation must not resend full ConversationsLoaded");
-                }
-                CoreEvent::ConversationDeleted { conversation_id }
-                    if conversation_id == conv_id =>
-                {
-                    got_deleted = true;
-                }
-                CoreEvent::CostSummaryUpdated { summary, .. } => {
-                    after_delete_cost = Some(summary);
-                }
-                _ => {}
-            }
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationsLoaded { .. } => {
+            panic!("DeleteConversation must not resend full ConversationsLoaded");
         }
+        CoreEvent::ConversationDeleted { conversation_id } if conversation_id == conv_id => {
+            Some(())
+        }
+        _ => None,
     })
-    .await
-    .expect("timed out waiting for delete and incremental cost decrement");
-
-    let after_delete_cost = after_delete_cost.expect("cost summary after delete");
-    assert_eq!(after_delete_cost.total_requests, 0);
-    assert!((after_delete_cost.total_cost_usd - 0.0).abs() < 1e-12);
+    .await;
+    handle
+        .send(AppCommand::RequestCostSummary {
+            period: CostPeriod::Last30Days,
+        })
+        .unwrap();
+    let after_delete_cost = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationsLoaded { .. } => {
+            panic!("DeleteConversation must not resend full ConversationsLoaded");
+        }
+        CoreEvent::CostSummaryUpdated { summary, .. } => Some(summary),
+        _ => None,
+    })
+    .await;
+    assert_eq!(after_delete_cost, db_cost);
 
     handle.shutdown();
     mock.shutdown().await;

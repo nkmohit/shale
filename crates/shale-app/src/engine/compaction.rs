@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use shale_core::{
     ConversationId, CoreEvent, Message, MessageId, ModelParams, NotificationLevel, ProviderId,
-    ProviderKind, Role, build_compaction_prompt, estimate_context_usage,
+    ProviderKind, Role, UsageSource, build_compaction_prompt, estimate_context_usage,
 };
 
 use super::titles::collect_provider_completion;
@@ -164,8 +164,9 @@ pub(super) async fn handle_compact_branch(
         ..ModelParams::default()
     };
 
-    let summary_text = collect_provider_completion(
+    let completion = collect_provider_completion(
         state,
+        UsageSource::Compaction,
         provider_id,
         provider,
         &model_id,
@@ -173,10 +174,16 @@ pub(super) async fn handle_compact_branch(
         summary_params,
         Duration::from_secs(30),
     )
-    .await
-    .map(|s| s.trim().to_owned())
-    .filter(|s| !s.is_empty())
-    .unwrap_or_else(|| build_offline_compaction_summary(&snapshot));
+    .await;
+    // Recorded before the deletion guard below: the request was billed either way.
+    if let Some(usage) = completion.usage {
+        state.record_ledger_usage(usage).await;
+    }
+    let summary_text = completion
+        .text
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| build_offline_compaction_summary(&snapshot));
 
     // Guard against conversation deletion or app shutdown while the provider summary was in flight.
     if state.shutdown.is_cancelled() || state.is_conversation_deleted(conversation_id) {

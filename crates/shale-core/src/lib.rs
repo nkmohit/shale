@@ -26,7 +26,9 @@ pub mod theme;
 pub mod tokens;
 pub mod tree;
 
-pub use analytics::{CostPeriod, CostSummary, ModelCostBreakdown, SearchHit};
+pub use analytics::{
+    CostPeriod, CostSummary, ModelCostBreakdown, SearchHit, UsageRecord, UsageSource,
+};
 pub use arena::{ArenaColumn, ArenaSession, MAX_ARENA_COLUMNS};
 pub use artifact::{
     ArtifactHistory, ArtifactRevision, DEFAULT_DIFF_CONTEXT_LINES, MIN_STRUCTURED_BLOCK_LINES,
