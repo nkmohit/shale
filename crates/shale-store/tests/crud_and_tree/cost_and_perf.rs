@@ -752,3 +752,61 @@ fn load_tree_call_count_and_fast_path_message_decoding() {
     let _ = store.load_tree(conv_id).unwrap();
     assert_eq!(store.load_tree_call_count(), 2);
 }
+
+/// Gemini 3.8 Flash doubles in price on 2027-01-01. Usage must be costed at the rates of
+/// its own date, whenever the summary is computed, and not from one summed group.
+#[test]
+fn compute_cost_summary_prices_usage_at_the_rates_of_its_own_date() {
+    let store = mem_store();
+    let conv = Conversation::new("Price change");
+    store.create_conversation(&conv).unwrap();
+
+    let change = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
+    let usage = TokenUsage {
+        input_tokens: 1_000_000,
+        output_tokens: 1_000_000,
+        ..TokenUsage::default()
+    };
+    for created_at in [
+        change - Duration::days(1),
+        change - Duration::microseconds(1),
+        change,
+    ] {
+        let mut msg = Message::assistant(
+            conv.id,
+            None,
+            ProviderKind::Google,
+            "gemini-3.8-flash",
+            "reply",
+            MessageStatus::Complete,
+        );
+        msg.created_at = created_at;
+        msg.usage = Some(usage);
+        store.insert_message(&msg).unwrap();
+    }
+
+    // Two requests at $0.75 + $3.75 and one at $1.50 + $7.50, still one row per model.
+    let summary = store.compute_cost_summary().unwrap();
+    assert_eq!(summary.by_model.len(), 1);
+    assert_eq!(summary.total_requests, 3);
+    assert!((summary.total_cost_usd - 18.00).abs() < 1e-9);
+
+    let since_change = store.compute_cost_summary_since(Some(change)).unwrap();
+    assert_eq!(since_change.total_requests, 1);
+    assert!((since_change.total_cost_usd - 9.00).abs() < 1e-9);
+
+    // An Arena column without a recorded cost uses the date of its session.
+    for (created_at, expected_total) in [(change - Duration::days(1), 22.50), (change, 31.50)] {
+        let mut column = ArenaColumn::new(
+            ProviderKind::Google,
+            "gemini-3.8-flash",
+            ModelParams::default(),
+        );
+        column.usage = Some(usage);
+        let mut session = ArenaSession::new("Compare", vec![column]).unwrap();
+        session.created_at = created_at;
+        store.save_arena_session(&session).unwrap();
+        let total = store.compute_cost_summary().unwrap().total_cost_usd;
+        assert!((total - expected_total).abs() < 1e-9, "got {total}");
+    }
+}
