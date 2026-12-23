@@ -23,6 +23,8 @@ pub mod repo;
 pub mod search;
 mod search_matches;
 pub mod secrets;
+#[cfg(feature = "system-keyring")]
+mod split_secrets;
 
 pub use db::{Store, write_private_file, write_private_file_atomic};
 pub use error::{StoreError, StoreResult};
