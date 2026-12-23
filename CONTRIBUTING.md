@@ -30,7 +30,7 @@ sudo apt-get install -y \
   libvulkan1 mesa-vulkan-drivers
 ```
 
-For running headless UI rendering or benchmark tests on a machine without a physical GPU or display server, also install `xvfb` and run with `xvfb-run -a`.
+For running headless UI rendering or benchmark tests on a machine without a physical GPU or display server, also install `xvfb` and run with `xvfb-run -a`. For `shale-bench ci --app-gates`, use `xvfb-run -a -s "-screen 0 1280x1024x24 -noreset"`: without `-noreset`, Xvfb resets whenever its last client disconnects and can drop an app that is still connecting.
 
 ### Windows
 
