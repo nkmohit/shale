@@ -13,7 +13,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    App, ClipboardItem, Context, ElementId, Entity, FontWeight, HighlightStyle, Hsla,
+    App, ClipboardItem, Context, Div, ElementId, Entity, FontWeight, HighlightStyle, Hsla,
     InteractiveElement as _, IntoElement, Overflow, ParentElement as _, PathBuilder, SharedString,
     StyleRefinement, Styled as _, StyledText, Window, canvas, div, point, prelude::*, px,
 };
@@ -23,14 +23,45 @@ use shale_core::{
     ToolCallRecord,
 };
 
-use crate::motion::render_streaming_caret;
-use crate::state::{InChatFindField, estimate_tokens, strip_markdown_plain, word_count};
+use crate::motion::{
+    INSPECTOR_EXPANDED_WIDTH, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH,
+    render_streaming_caret,
+};
+use crate::state::{
+    AppMode, InChatFindField, KnowledgeCitation, estimate_tokens, strip_markdown_plain, word_count,
+};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut,
-    popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features,
+    popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features, text_tooltip,
 };
+use crate::views::artifact_pane::compute_artifact_pane_effective_width;
 use crate::views::rich_blocks::uuid_element_key;
 use crate::views::{ShaleRootView, approval_args, keyed_focus_handle, tool_output_preview};
+
+/// Estimates the inner width available to full-width Mermaid cards inside
+/// the active chat thread column, accounting for the sidebar, inspector, artifact pane,
+/// row horizontal padding (`px_4`), the `760px` thread column cap, and the card border.
+#[must_use]
+pub(crate) fn estimate_thread_card_inner_width(
+    viewport_w: f32,
+    sidebar_collapsed: bool,
+    inspector_visible: bool,
+    artifact_pane_width: f32,
+) -> f32 {
+    let sidebar_w = if sidebar_collapsed {
+        SIDEBAR_COLLAPSED_WIDTH
+    } else {
+        SIDEBAR_EXPANDED_WIDTH
+    };
+    let inspector_w = if inspector_visible {
+        INSPECTOR_EXPANDED_WIDTH
+    } else {
+        0.0
+    };
+    let thread_pane_w = (viewport_w - sidebar_w - inspector_w - artifact_pane_width).max(200.0);
+    let row_inner_w = (thread_pane_w - 32.0).min(760.0);
+    (row_inner_w - 2.0).max(180.0)
+}
 
 impl ShaleRootView {
     pub(crate) fn render_thread(
@@ -563,6 +594,28 @@ fn render_message_row(
         let reduced_motion = root.is_reduced_motion(cx);
         let prose_size_px = root.state.prose_size_px;
         let line_height = root.state.line_height;
+        let viewport_w: f32 = window.viewport_size().width.into();
+        let show_artifact_pane = root.state.mode == AppMode::Chat && root.state.artifact_pane.open;
+        let inspector_visible = root.state.mode == AppMode::Chat
+            && !(show_artifact_pane
+                && viewport_w < crate::state::ARTIFACT_PANE_AUTO_COLLAPSE_WIDTH)
+            && !root.effective_inspector_collapsed(window);
+        let artifact_w = if show_artifact_pane {
+            compute_artifact_pane_effective_width(
+                viewport_w,
+                root.state.sidebar_collapsed,
+                inspector_visible,
+                root.state.artifact_pane.width_px,
+            )
+        } else {
+            0.0
+        };
+        let available_card_width = estimate_thread_card_inner_width(
+            viewport_w,
+            root.state.sidebar_collapsed,
+            inspector_visible,
+            artifact_w,
+        );
         let raw_body_el = if content_find_matches.is_empty() {
             let shared_content: SharedString = if msg.content.is_empty() {
                 SharedString::new_static("")
@@ -579,6 +632,7 @@ fn render_message_row(
                 Some(view.downgrade()),
                 prose_size_px,
                 line_height,
+                Some(available_card_width),
                 p,
                 cx,
             )
@@ -594,6 +648,7 @@ fn render_message_row(
                 reduced_motion,
                 prose_size_px,
                 line_height,
+                Some(available_card_width),
                 p,
                 cx,
             )
@@ -730,6 +785,30 @@ fn render_message_row(
         // for older messages while remaining immediately visible on the latest or stopped assistant message.
         let always_show_secondary = is_assistant && (is_last || is_cancelled);
 
+        // Set when a sibling of this row leads to a reply that is still generating. The approval
+        // card lives on that branch, so say when the reply is waiting for one.
+        let generating_sibling = root
+            .state
+            .generating_branch()
+            .filter(|(row, _)| *row == ix)
+            .map(|(_, reply)| {
+                if reply
+                    .tool_calls
+                    .iter()
+                    .any(|tc| tc.approval == ToolApprovalState::Pending)
+                {
+                    (
+                        "approval needed",
+                        "A reply on another branch is waiting for tool approval",
+                    )
+                } else {
+                    (
+                        "generating…",
+                        "A reply is still generating on another branch",
+                    )
+                }
+            });
+
         let branch_switcher = (sib_total > 1).then(|| {
             let view_prev = view.clone();
             let view_next = view.clone();
@@ -798,6 +877,21 @@ fn render_message_row(
                             });
                         }),
                 )
+                .when_some(generating_sibling, |this, (label, tooltip)| {
+                    this.child(
+                        div()
+                            .id("branch-generating")
+                            .test_support()
+                            .aria_label(label)
+                            .px(px(4.))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.primary)
+                            .whitespace_nowrap()
+                            .tooltip(text_tooltip(tooltip))
+                            .child(label),
+                    )
+                })
         });
 
         let mut secondary_left = h_flex().items_center().gap(px(4.)).flex_wrap();
@@ -1233,7 +1327,11 @@ fn render_message_row(
                         ("citation-pill", ix * 32 + cite_idx).into()
                     })
                     .test_support()
-                    .aria_label(format!("Citation [{cite_idx}] {}", cite.path))
+                    .aria_label(format!(
+                        "Citation [{cite_idx}] {}, {}",
+                        cite.location(),
+                        cite.folder_name
+                    ))
                     .track_focus(&cite_focus)
                     .tab_index(0)
                     .tab_stop(true)
@@ -1270,14 +1368,12 @@ fn render_message_row(
                             .child(format!("[{cite_idx}]")),
                     )
                     .child(
-                        div()
+                        render_citation_location(cite)
                             .text_size(px(11.))
                             .font_weight(FontWeight::MEDIUM)
                             .font_family(mono.clone())
                             .text_color(p.muted_foreground)
-                            .max_w(px(180.))
-                            .truncate()
-                            .child(format!("{}:{}", cite.path, cite.line)),
+                            .max_w(px(180.)),
                     ),
             );
         }
@@ -1326,14 +1422,20 @@ fn render_message_row(
                                         .child(format!("[{}]", cite.index)),
                                 )
                                 .child(
-                                    div()
+                                    render_citation_location(cite)
                                         .text_size(px(11.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .font_family(mono.clone())
                                         .font_features(tabular_mono_features())
-                                        .text_color(p.foreground)
+                                        .text_color(p.foreground),
+                                )
+                                // Tells apart equal relative paths in different folders.
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(p.muted_foreground)
                                         .truncate()
-                                        .child(format!("{}:{}", cite.path, cite.line)),
+                                        .child(cite.folder_name.clone()),
                                 ),
                         )
                         .child(
@@ -1420,6 +1522,28 @@ fn render_message_row(
         .bg(row_bg)
         .child(inner)
         .into_any_element()
+}
+
+/// Path and line range of a citation. When space is short, the path loses its start, so
+/// the file name and the whole line range stay visible.
+fn render_citation_location(cite: &KnowledgeCitation) -> Div {
+    h_flex()
+        .min_w_0()
+        .whitespace_nowrap()
+        .child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .text_ellipsis_start()
+                .child(cite.path.clone()),
+        )
+        .child(
+            div()
+                .id(("citation-lines", cite.index))
+                .test_support()
+                .flex_shrink_0()
+                .child(cite.line_suffix()),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2485,6 +2609,7 @@ fn render_highlighted_message_body(
     reduced_motion: bool,
     prose_size_px: f32,
     line_height: f32,
+    available_width: Option<f32>,
     p: ShalePalette,
     cx: &App,
 ) -> gpui_kit::AnyElement {
@@ -2687,6 +2812,7 @@ fn render_highlighted_message_body(
                         None,
                         prose_size_px,
                         line_height,
+                        available_width,
                         p,
                         cx,
                     ));
