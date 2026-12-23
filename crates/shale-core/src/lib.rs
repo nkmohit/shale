@@ -1239,4 +1239,52 @@ mod tests {
         assert!((non_finite.code_size_px - 13.0).abs() < 1e-6);
         assert!((non_finite.line_height - 1.55).abs() < 1e-6);
     }
+
+    #[test]
+    fn create_conversation_request_id_serde_is_backwards_compatible() {
+        let tree = ConversationTree::new(Conversation::new("Created"));
+        let created_ev = CoreEvent::ConversationCreated {
+            request_id: Some(77),
+            tree: Box::new(tree.clone()),
+        };
+        let created_json = serde_json::to_string(&created_ev).unwrap();
+        let created_back: CoreEvent = serde_json::from_str(&created_json).unwrap();
+        assert_eq!(created_back, created_ev);
+
+        let legacy_created: CoreEvent = serde_json::from_value(json!({
+            "ConversationCreated": {
+                "tree": tree
+            }
+        }))
+        .expect("ConversationCreated without request_id deserializes");
+        assert!(matches!(
+            legacy_created,
+            CoreEvent::ConversationCreated {
+                request_id: None,
+                ..
+            }
+        ));
+
+        let failed_ev = CoreEvent::ConversationCreateFailed {
+            request_id: Some(77),
+            error: "disk full".into(),
+        };
+        let failed_json = serde_json::to_string(&failed_ev).unwrap();
+        let failed_back: CoreEvent = serde_json::from_str(&failed_json).unwrap();
+        assert_eq!(failed_back, failed_ev);
+
+        let legacy_failed: CoreEvent = serde_json::from_value(json!({
+            "ConversationCreateFailed": {
+                "error": "disk full"
+            }
+        }))
+        .expect("ConversationCreateFailed without request_id deserializes");
+        assert_eq!(
+            legacy_failed,
+            CoreEvent::ConversationCreateFailed {
+                request_id: None,
+                error: "disk full".into(),
+            }
+        );
+    }
 }

@@ -253,6 +253,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             title,
             folder_id,
             preset_id,
+            request_id,
         } => {
             state.next_selection_seq();
             let mut conv = Conversation::new(
@@ -265,7 +266,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             let cid = conv.id;
             let s = Arc::clone(state);
             state.enqueue_conversation_task(cid, async move {
-                handle_create_conversation(&s, conv).await;
+                handle_create_conversation(&s, conv, request_id).await;
             });
         }
         AppCommand::RenameConversation {

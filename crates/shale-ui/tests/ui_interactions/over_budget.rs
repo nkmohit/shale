@@ -413,7 +413,7 @@ fn quick_ask_holds_ask_and_open_in_chat_until_confirmed(cx: &mut TestAppContext)
             state.quick_ask.pending_over_budget_confirm,
             Some(QuickAskPaidAction::OpenInChat)
         );
-        assert!(state.quick_ask.is_streaming && state.pending_send.is_none());
+        assert!(state.quick_ask.is_streaming && state.pending_sends.is_empty());
         assert!(drain(&commands).is_empty());
 
         window.click("quick-ask-over-budget-confirm", cx);
@@ -424,7 +424,7 @@ fn quick_ask_holds_ask_and_open_in_chat_until_confirmed(cx: &mut TestAppContext)
                 .any(|c| matches!(c, AppCommand::CreateConversation { .. })),
             "unexpected commands: {emitted:?}"
         );
-        assert!(view.read(cx).state().pending_send.is_some());
+        assert!(!view.read(cx).state().pending_sends.is_empty());
         assert!(!view.read(cx).state().quick_ask_open);
     })
     .unwrap();

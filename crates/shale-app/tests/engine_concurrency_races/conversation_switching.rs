@@ -55,11 +55,14 @@ async fn mid_stream_conversation_switch_away_and_back_drops_zero_tokens() {
             title: Some("Conv A".into()),
             folder_id: None,
             preset_id: None,
+            request_id: None,
         })
         .expect("create A");
     let conv_a = recv_until(&mut rx, Duration::from_secs(3), |ev| {
         let found = match &ev {
-            CoreEvent::ConversationLoaded { tree } if tree.conversation().title == "Conv A" => {
+            CoreEvent::ConversationCreated { tree, .. }
+                if tree.conversation().title == "Conv A" =>
+            {
                 Some(tree.conversation().id)
             }
             _ => None,
@@ -74,11 +77,14 @@ async fn mid_stream_conversation_switch_away_and_back_drops_zero_tokens() {
             title: Some("Conv B".into()),
             folder_id: None,
             preset_id: None,
+            request_id: None,
         })
         .expect("create B");
     let conv_b = recv_until(&mut rx, Duration::from_secs(3), |ev| {
         let found = match &ev {
-            CoreEvent::ConversationLoaded { tree } if tree.conversation().title == "Conv B" => {
+            CoreEvent::ConversationCreated { tree, .. }
+                if tree.conversation().title == "Conv B" =>
+            {
                 Some(tree.conversation().id)
             }
             _ => None,
