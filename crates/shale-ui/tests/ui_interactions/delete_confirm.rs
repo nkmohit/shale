@@ -234,3 +234,139 @@ fn settings_deletes_wait_for_confirmation(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+/// The global shortcut arrives as a core event, so it reaches the window whatever overlay is open.
+fn trigger_global_quick_ask(
+    view: &Entity<ShaleRootView>,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) {
+    view.update(cx, |v, cx| {
+        v.apply_core_event(CoreEvent::QuickAskTriggered, window, cx);
+    });
+    window.render_frame(cx);
+    assert!(view.read(cx).state().quick_ask_open);
+}
+
+#[gpui_kit::test]
+fn global_quick_ask_over_the_delete_dialog_returns_focus_to_the_delete_button(
+    cx: &mut TestAppContext,
+) {
+    // `true` moves focus to the dialog's Delete button first; `false` leaves it on Cancel.
+    for focus_accept_button in [false, true] {
+        let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.hover("sidebar-thread-0", cx);
+            window.click("sidebar-thread-menu-0", cx);
+            window.click("thread-action-delete", cx);
+            if focus_accept_button {
+                window.press("tab", cx);
+            }
+
+            trigger_global_quick_ask(&view, window, cx);
+            assert!(view.read(cx).state().pending_delete.is_none());
+            assert!(window.try_find("shale-delete-confirm").is_none());
+
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(!view.read(cx).state().quick_ask_open);
+            assert!(deletes(&commands).is_empty());
+            window.press(&mod_shortcut("k"), cx);
+            assert!(
+                view.read(cx).state().command_palette_open,
+                "shortcuts must work after Quick Ask replaced the delete dialog"
+            );
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn shortcuts_work_after_global_quick_ask_replaces_any_other_overlay(cx: &mut TestAppContext) {
+    type OpenOverlay =
+        fn(&mut ShaleRootView, &mut gpui_kit::Window, &mut gpui_kit::Context<ShaleRootView>);
+    let overlays: [(&str, OpenOverlay); 5] = [
+        ("shale-command-palette", |v, window, cx| {
+            v.open_command_palette(window, cx);
+        }),
+        ("model-picker-popover", |v, window, cx| {
+            v.open_model_picker(shale_ui::ModelPickerTarget::ActiveChat, window, cx);
+        }),
+        ("shale-global-search", |v, window, cx| {
+            v.open_global_search(window, cx);
+        }),
+        ("shale-keyboard-cheatsheet", |v, window, cx| {
+            v.toggle_keyboard_cheatsheet(window, cx);
+        }),
+        ("shale-quick-ask-card", |v, window, cx| {
+            v.open_quick_ask(window, cx);
+        }),
+    ];
+    for (overlay_id, open_overlay) in overlays {
+        // With and without a Tab press, which may move focus off the overlay's search input.
+        for press_tab in [false, true] {
+            let (handle, view, _commands) = mount_window(cx, demo_showcase_state());
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                view.update(cx, |v, cx| open_overlay(v, window, cx));
+                window.render_frame(cx);
+                assert!(window.try_find(overlay_id).is_some(), "{overlay_id}");
+                if press_tab {
+                    window.press("tab", cx);
+                }
+
+                trigger_global_quick_ask(&view, window, cx);
+                window.press("escape", cx);
+                window.render_frame(cx);
+                assert!(!view.read(cx).state().quick_ask_open, "{overlay_id}");
+                window.press(&mod_shortcut("k"), cx);
+                assert!(
+                    view.read(cx).state().command_palette_open,
+                    "{overlay_id}, Tab pressed: {press_tab}"
+                );
+            })
+            .unwrap();
+        }
+    }
+}
+
+/// Menu bar items dispatch their action directly, so the dialog's key context does not stop them.
+#[gpui_kit::test]
+fn menu_bar_actions_do_not_change_the_workspace_behind_the_delete_dialog(cx: &mut TestAppContext) {
+    use shale_ui::actions::{
+        OpenSettings, ToggleInspector, ToggleKeyboardCheatSheet, ToggleSidebar,
+    };
+
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+    let actions: [Box<dyn gpui_kit::Action>; 4] = [
+        Box::new(OpenSettings),
+        Box::new(ToggleInspector),
+        Box::new(ToggleKeyboardCheatSheet),
+        Box::new(ToggleSidebar),
+    ];
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.hover("sidebar-thread-0", cx);
+        window.click("sidebar-thread-menu-0", cx);
+        window.click("thread-action-delete", cx);
+        window.render_frame(cx);
+        for action in &actions {
+            assert!(
+                !window.is_action_available(action.as_ref(), cx),
+                "{} must be disabled behind the dialog",
+                action.name()
+            );
+        }
+
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().pending_delete.is_none());
+        assert!(deletes(&commands).is_empty());
+        for action in &actions {
+            assert!(window.is_action_available(action.as_ref(), cx));
+        }
+    })
+    .unwrap();
+}

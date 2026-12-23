@@ -1457,6 +1457,11 @@ impl ShaleRootView {
     /// Opens the in-window Quick Ask floating overlay over the current workspace mode,
     /// capturing the previously focused element so dismissing restores focus.
     pub fn open_quick_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.pending_delete.is_some() {
+            // Return focus to the control that opened the dialog before it is captured below.
+            // The dialog's own buttons are not rendered once Quick Ask replaces it.
+            self.cancel_pending_delete(window, cx);
+        }
         if !self.state.quick_ask_open {
             let qa_fh = self.quick_ask_input.read(cx).focus_handle(cx);
             let palette_fh = self.palette_input.read(cx).focus_handle(cx);
@@ -1469,7 +1474,6 @@ impl ShaleRootView {
         self.close_command_palette(window, cx);
         self.close_model_picker(window, cx);
         self.state.recording_global_shortcut = false;
-        self.state.pending_delete = None;
         self.state.global_search_open = false;
         self.state.keyboard_cheatsheet_open = false;
         self.state.quick_ask_open = true;
@@ -5678,9 +5682,6 @@ impl Render for ShaleRootView {
                     this.set_mode(next, window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
-                this.set_mode(AppMode::Settings, window, cx);
-            }))
             .on_action(cx.listener(|this, _: &SelectPreset1, window, cx| {
                 this.select_preset_hotkey(1, window, cx);
             }))
@@ -5730,11 +5731,6 @@ impl Render for ShaleRootView {
             .on_action(cx.listener(|this, _: &OpenGlobalSearch, window, cx| {
                 this.open_global_search(window, cx);
             }))
-            .on_action(
-                cx.listener(|this, _: &ToggleKeyboardCheatSheet, window, cx| {
-                    this.toggle_keyboard_cheatsheet(window, cx);
-                }),
-            )
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
                 this.step_ui_font_scale(0.05, cx);
                 let pct = (this.state.ui_font_scale * 100.0).round() as u32;
@@ -5790,14 +5786,6 @@ impl Render for ShaleRootView {
             }))
             .on_action(cx.listener(|this, _: &StopGeneration, _, cx| {
                 this.stop_generation(cx);
-            }))
-            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
-                this.state.sidebar_collapsed = !this.state.sidebar_collapsed;
-                this.persist_preferences();
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &ToggleInspector, window, cx| {
-                this.toggle_inspector(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleArtifactPane, window, cx| {
                 this.toggle_artifact_pane(window, cx);
@@ -5940,6 +5928,28 @@ impl Render for ShaleRootView {
                 this.focus_handle.focus(window, cx);
                 cx.notify();
             }))
+            // The menu bar dispatches these without going through the key context, so they are left
+            // out while the delete dialog is open. macOS then disables their menu items.
+            .when(self.state.pending_delete.is_none(), |root| {
+                root.on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                    this.set_mode(AppMode::Settings, window, cx);
+                }))
+                .on_action(
+                    cx.listener(|this, _: &ToggleKeyboardCheatSheet, window, cx| {
+                        this.toggle_keyboard_cheatsheet(window, cx);
+                    }),
+                )
+                .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                    this.state.sidebar_collapsed = !this.state.sidebar_collapsed;
+                    this.persist_preferences();
+                    cx.notify();
+                }))
+                .on_action(cx.listener(
+                    |this, _: &ToggleInspector, window, cx| {
+                        this.toggle_inspector(window, cx);
+                    },
+                ))
+            })
             .on_mouse_move(
                 cx.listener(|this, event: &gpui_kit::MouseMoveEvent, _, cx| {
                     if let Some((start_x, start_w)) = this.state.artifact_pane.resizing_anchor {
