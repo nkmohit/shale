@@ -433,7 +433,9 @@ impl ShaleRootView {
             .id(id)
             .test_support()
             .aria_label(format!("{title}. {hint}"))
-            .w_full()
+            // Laid out at the resting width and clipped by the sidebar, so the text does not
+            // rewrap on every frame while the sidebar animates open.
+            .w(px(SIDEBAR_EXPANDED_WIDTH))
             .flex_shrink_0()
             .px(px(16.))
             .py(px(16.))

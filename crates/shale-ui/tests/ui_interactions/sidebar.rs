@@ -954,3 +954,34 @@ fn sidebar_shows_first_run_hint_only_after_an_empty_profile_has_loaded(cx: &mut 
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn sidebar_empty_state_does_not_rewrap_while_the_sidebar_animates_open(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.conversations_loaded = true;
+    state.sidebar_collapsed = true;
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("toggle-sidebar", cx);
+        window.render_frame(cx);
+        let animating_width = window.find("shale-sidebar").bounds().size.width;
+        assert!(
+            animating_width < px(shale_ui::motion::SIDEBAR_EXPANDED_WIDTH / 2.),
+            "sidebar must still be opening: {animating_width:?}"
+        );
+        let animating = window.find("sidebar-empty-state").bounds().size;
+
+        // Reduced motion snaps the sidebar to its resting width.
+        view.update(cx, |view, cx| view.set_reduced_motion(true, cx));
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("shale-sidebar").bounds().size.width,
+            px(shale_ui::motion::SIDEBAR_EXPANDED_WIDTH)
+        );
+        let resting = window.find("sidebar-empty-state").bounds().size;
+        assert_eq!(animating, resting);
+    })
+    .unwrap();
+}
