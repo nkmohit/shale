@@ -1255,7 +1255,11 @@ fn render_message_row(
                         ("citation-pill", ix * 32 + cite_idx).into()
                     })
                     .test_support()
-                    .aria_label(format!("Citation [{cite_idx}] {}", cite.path))
+                    .aria_label(format!(
+                        "Citation [{cite_idx}] {}, {}",
+                        cite.location(),
+                        cite.folder_name
+                    ))
                     .track_focus(&cite_focus)
                     .tab_index(0)
                     .tab_stop(true)
@@ -1299,7 +1303,7 @@ fn render_message_row(
                             .text_color(p.muted_foreground)
                             .max_w(px(180.))
                             .truncate()
-                            .child(format!("{}:{}", cite.path, cite.line)),
+                            .child(cite.location()),
                     ),
             );
         }
@@ -1355,7 +1359,17 @@ fn render_message_row(
                                         .font_features(tabular_mono_features())
                                         .text_color(p.foreground)
                                         .truncate()
-                                        .child(format!("{}:{}", cite.path, cite.line)),
+                                        .child(cite.location()),
+                                )
+                                // Tells apart equal relative paths in different folders.
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(p.muted_foreground)
+                                        .max_w(px(180.))
+                                        .flex_shrink_0()
+                                        .truncate()
+                                        .child(cite.folder_name.clone()),
                                 ),
                         )
                         .child(

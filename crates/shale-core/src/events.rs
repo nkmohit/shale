@@ -327,6 +327,9 @@ pub struct KnowledgeCitation {
     pub citation_index: usize,
     /// Owning knowledge folder identifier.
     pub folder_id: String,
+    /// Display name of the owning knowledge folder.
+    #[serde(default)]
+    pub folder_name: String,
     /// Forward-slash-normalized path relative to the knowledge folder root.
     pub relative_path: String,
     /// 1-indexed inclusive starting line number.

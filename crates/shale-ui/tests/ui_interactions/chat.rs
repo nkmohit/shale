@@ -841,6 +841,7 @@ fn active_citation_eviction_remeasures_both_evicted_and_incoming_scroller_rows(
             .map(|c_ix| shale_core::KnowledgeCitation {
                 citation_index: c_ix,
                 folder_id: "docs".into(),
+                folder_name: "docs".into(),
                 relative_path: format!("notes/source-{ix}-{c_ix}.md"),
                 start_line: 10 * c_ix,
                 end_line: 10 * c_ix + 12,
@@ -924,6 +925,7 @@ fn active_citation_eviction_remeasures_both_evicted_and_incoming_scroller_rows(
                         citations: vec![shale_core::KnowledgeCitation {
                             citation_index: 1,
                             folder_id: "docs".into(),
+                            folder_name: "docs".into(),
                             relative_path: "notes/incoming-257.md".into(),
                             start_line: 1,
                             end_line: 20,

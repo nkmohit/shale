@@ -186,6 +186,10 @@ fn knowledge_sources_drawer_provider_presets_update_check_and_copy_plain(cx: &mu
 
         // Clicking `[1]` citation pill expands Sources (2) drawer
         assert!(window.try_find("sources-drawer-panel").is_none());
+        assert_eq!(
+            window.find("citation-pill-1").label(),
+            Some("Citation [1] crates/shale-ui/src/views/thread.rs:44-78, shale")
+        );
         window.click("citation-pill-1", cx);
         assert!(window.try_find("sources-drawer-panel").is_some());
 

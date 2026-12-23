@@ -27,9 +27,32 @@ pub(super) fn knowledge_folder_to_summary(
     }
 }
 
-pub(super) fn cited_passage_to_citation(p: shale_store::CitedPassage) -> KnowledgeCitation {
+/// Maps knowledge folder ids to display names. Performs a blocking SQLite read.
+fn knowledge_folder_names(store: &shale_store::Store) -> HashMap<String, String> {
+    match store.list_knowledge_folders() {
+        Ok(folders) => folders.into_iter().map(|f| (f.id, f.name)).collect(),
+        Err(err) => {
+            tracing::warn!(error = %err, "could not read knowledge folder names");
+            HashMap::new()
+        }
+    }
+}
+
+/// Display name for `folder_id`, or a generic label if the folder is no longer registered.
+fn knowledge_folder_name(names: &HashMap<String, String>, folder_id: &str) -> String {
+    names
+        .get(folder_id)
+        .cloned()
+        .unwrap_or_else(|| "Knowledge".into())
+}
+
+fn cited_passage_to_citation(
+    p: shale_store::CitedPassage,
+    folder_names: &HashMap<String, String>,
+) -> KnowledgeCitation {
     KnowledgeCitation {
         citation_index: p.citation_index,
+        folder_name: knowledge_folder_name(folder_names, &p.folder_id),
         folder_id: p.folder_id,
         relative_path: p.relative_path,
         start_line: p.start_line,
@@ -287,12 +310,7 @@ pub(super) async fn handle_search_knowledge_preview(
     match tokio::task::spawn_blocking(move || {
         let filter = (!folder_ids.is_empty()).then_some(folder_ids.as_slice());
         let res = store.query_knowledge(filter, &q, capped)?;
-        let folder_names: HashMap<String, String> = store
-            .list_knowledge_folders()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|f| (f.id, f.name))
-            .collect();
+        let folder_names = knowledge_folder_names(&store);
         Ok::<_, shale_store::StoreError>((res, folder_names))
     })
     .await
@@ -302,10 +320,7 @@ pub(super) async fn handle_search_knowledge_preview(
                 .passages
                 .into_iter()
                 .map(|p| {
-                    let folder_name = folder_names
-                        .get(&p.folder_id)
-                        .cloned()
-                        .unwrap_or_else(|| "Knowledge".into());
+                    let folder_name = knowledge_folder_name(&folder_names, &p.folder_id);
                     shale_core::KnowledgePreviewHit {
                         folder_id: p.folder_id,
                         folder_name,
@@ -474,36 +489,40 @@ pub(super) async fn inject_knowledge_context(
         let sem_ref = semantic_query
             .as_ref()
             .map(|(model, vec)| (model.as_str(), vec.as_slice()));
-        store.query_knowledge_with_semantic_vector(
+        let search_res = store.query_knowledge_with_semantic_vector(
             None,
             &query_text,
             DEFAULT_KNOWLEDGE_TOP_K,
             sem_ref,
-        )
+        )?;
+        let cited = format_cited_context(&search_res.passages, DEFAULT_KNOWLEDGE_CONTEXT_CHARS);
+        let folder_names = if cited.passages.is_empty() {
+            HashMap::new()
+        } else {
+            knowledge_folder_names(&store)
+        };
+        Ok::<_, shale_store::StoreError>((cited, folder_names))
     })
     .await
     {
-        Ok(Ok(search_res)) if !search_res.passages.is_empty() => {
-            let cited_block =
-                format_cited_context(&search_res.passages, DEFAULT_KNOWLEDGE_CONTEXT_CHARS);
-            if !cited_block.is_empty() {
-                match &mut params.system_prompt {
-                    Some(existing) if !existing.trim().is_empty() => {
-                        existing.push_str("\n\n");
-                        existing.push_str(&cited_block);
-                    }
-                    _ => {
-                        params.system_prompt = Some(cited_block);
-                    }
+        Ok(Ok((cited, folder_names))) if !cited.passages.is_empty() => {
+            match &mut params.system_prompt {
+                Some(existing) if !existing.trim().is_empty() => {
+                    existing.push_str("\n\n");
+                    existing.push_str(&cited.text);
+                }
+                _ => {
+                    params.system_prompt = Some(cited.text);
                 }
             }
             if !suppress_events.load(Ordering::SeqCst)
                 && !state.is_conversation_deleted(conversation_id)
             {
-                let citations: Vec<KnowledgeCitation> = search_res
+                // Only passages that made it into the prompt are sources of the answer.
+                let citations: Vec<KnowledgeCitation> = cited
                     .passages
                     .into_iter()
-                    .map(cited_passage_to_citation)
+                    .map(|p| cited_passage_to_citation(p, &folder_names))
                     .collect();
                 state.emit(CoreEvent::KnowledgeCitationsLoaded {
                     conversation_id,
