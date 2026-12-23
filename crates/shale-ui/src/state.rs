@@ -24,7 +24,7 @@ use shale_core::{
     ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary, PromptTemplate,
     ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit,
     ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenUsage, ToolCallId,
-    ToolCallRecord, UpdateCheckStatus, builtin_model_catalog, builtin_presets,
+    ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog, builtin_presets,
     calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
     estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
     extract_tree_artifacts,
@@ -635,6 +635,8 @@ pub struct QuickAskState {
     pub latency: Option<ResponseLatency>,
     pub usage: Option<TokenUsage>,
     pub response_status: Option<MessageStatus>,
+    /// Request this window is waiting on. Unique only together with
+    /// [`ShaleUiState::window_id`], because every window counts from 1.
     pub active_request_id: Option<u64>,
     pub next_request_id: u64,
     pub error: Option<String>,
@@ -1591,6 +1593,8 @@ pub struct ShaleUiState {
     pub line_height: f32,
     pub compact_density: bool,
     pub send_mode: SendMode,
+    /// Stable per-window scope identifier used to isolate window-local commands and results.
+    pub window_id: WindowId,
     /// When true (multi-window mode), ignores broadcast `ConversationLoaded` events for
     /// conversations this window did not explicitly request.
     pub multi_window_scoped: bool,
@@ -1755,6 +1759,7 @@ impl Default for ShaleUiState {
             line_height: 1.55,
             compact_density: false,
             send_mode: SendMode::EnterSends,
+            window_id: WindowId::new(),
             multi_window_scoped: false,
             accept_initial_conversation: false,
             preferences_hydrated: false,
@@ -2572,6 +2577,14 @@ impl ShaleUiState {
         self.sync_quick_ask_model();
     }
 
+    /// Returns `true` when a Quick Ask event answers the request this window is waiting on.
+    ///
+    /// Quick Ask events reach every window and request ids repeat across windows, so the
+    /// window id must match too.
+    fn owns_quick_ask_request(&self, window_id: WindowId, request_id: u64) -> bool {
+        window_id == self.window_id && self.quick_ask.active_request_id == Some(request_id)
+    }
+
     /// Applies an incoming [`CoreEvent`] from the background engine.
     pub fn apply_core_event(&mut self, event: CoreEvent) -> CoreEventEffect {
         let mut effect = CoreEventEffect::default();
@@ -2937,23 +2950,25 @@ impl ShaleUiState {
                 }
             }
             CoreEvent::QuickAskDelta {
+                window_id,
                 request_id,
                 text_delta,
                 reasoning_delta: _,
             } => {
-                if self.quick_ask.active_request_id == Some(request_id) {
+                if self.owns_quick_ask_request(window_id, request_id) {
                     self.quick_ask.response.push_str(&text_delta);
                     self.quick_ask.is_streaming = true;
                     self.quick_ask.error = None;
                 }
             }
             CoreEvent::QuickAskCompleted {
+                window_id,
                 request_id,
                 usage,
                 latency,
                 status,
             } => {
-                if self.quick_ask.active_request_id == Some(request_id) {
+                if self.owns_quick_ask_request(window_id, request_id) {
                     self.quick_ask.is_streaming = false;
                     self.quick_ask.active_request_id = None;
                     self.quick_ask.response_status = Some(status.clone());
@@ -2968,8 +2983,12 @@ impl ShaleUiState {
                     }
                 }
             }
-            CoreEvent::QuickAskError { request_id, error } => {
-                if self.quick_ask.active_request_id == Some(request_id) {
+            CoreEvent::QuickAskError {
+                window_id,
+                request_id,
+                error,
+            } => {
+                if self.owns_quick_ask_request(window_id, request_id) {
                     self.quick_ask.is_streaming = false;
                     self.quick_ask.active_request_id = None;
                     self.quick_ask.response_status = Some(MessageStatus::Error(error.clone()));

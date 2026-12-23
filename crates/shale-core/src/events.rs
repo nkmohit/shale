@@ -10,7 +10,7 @@ use crate::analytics::{CostPeriod, CostSummary, SearchHit};
 use crate::arena::ArenaSession;
 use crate::context_budget::SpendScope;
 use crate::ids::{
-    ArenaSessionId, ConversationId, FolderId, MessageId, PresetId, ProviderId, ToolCallId,
+    ArenaSessionId, ConversationId, FolderId, MessageId, PresetId, ProviderId, ToolCallId, WindowId,
 };
 use crate::mcp::{
     McpServerConfig, McpServerStatus, McpToolSpec, ToolCallRecord, parse_scoped_tool_key,
@@ -516,6 +516,7 @@ pub enum AppCommand {
     },
     /// Streams an ephemeral Quick Ask response in place inside the Quick Ask overlay.
     RunQuickAsk {
+        window_id: WindowId,
         request_id: u64,
         prompt: String,
         provider_id: Option<ProviderId>,
@@ -523,10 +524,17 @@ pub enum AppCommand {
         model_id: String,
         params: ModelParams,
     },
-    /// Cancels the active in-place Quick Ask stream, if any.
-    CancelQuickAsk { request_id: Option<u64> },
+    /// Cancels `window_id`'s active in-place Quick Ask stream, if any. Other windows'
+    /// streams are never affected, even when `request_id` is `None`.
+    CancelQuickAsk {
+        window_id: WindowId,
+        request_id: Option<u64>,
+    },
     /// Promotes a Quick Ask (or Arena) exchange into a full persisted conversation.
+    ///
+    /// Also cancels `window_id`'s own in-flight Quick Ask stream, if any.
     PromoteQuickAsk {
+        window_id: WindowId,
         prompt: String,
         response: String,
         provider: ProviderKind,
@@ -798,19 +806,25 @@ pub enum CoreEvent {
     },
     /// Incremental streamed text delta for an in-place Quick Ask request.
     QuickAskDelta {
+        window_id: WindowId,
         request_id: u64,
         text_delta: String,
         reasoning_delta: Option<String>,
     },
     /// An in-place Quick Ask stream finished (completed or cancelled).
     QuickAskCompleted {
+        window_id: WindowId,
         request_id: u64,
         usage: Option<TokenUsage>,
         latency: Option<ResponseLatency>,
         status: MessageStatus,
     },
     /// An in-place Quick Ask stream failed with an actionable, secret-free error message.
-    QuickAskError { request_id: u64, error: String },
+    QuickAskError {
+        window_id: WindowId,
+        request_id: u64,
+        error: String,
+    },
     /// A global hotkey or external trigger requested opening and focusing Quick Ask.
     QuickAskTriggered,
     /// An MCP tool call requires explicit user approval before execution.

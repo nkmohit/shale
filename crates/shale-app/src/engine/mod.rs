@@ -40,7 +40,7 @@ use std::time::Duration;
 
 use shale_core::{
     AppCommand, AppPreferences, ArenaSessionId, ConversationId, CoreEvent, CostPeriod, ModelInfo,
-    NotificationLevel, ProviderId, ProviderKind, SecretStore,
+    NotificationLevel, ProviderId, ProviderKind, SecretStore, WindowId,
 };
 use shale_mcp::{McpManager, ToolOutputBudget};
 use shale_providers::{DEFAULT_COALESCE_WINDOW, HttpClientPool, LocalRuntimeTarget};
@@ -387,7 +387,8 @@ struct EngineState {
     selection_seq: AtomicU64,
     active_arenas: Mutex<HashMap<ArenaSessionId, ArenaRun>>,
     active_arena_count: Arc<AtomicUsize>,
-    active_quick_ask: Mutex<Option<QuickAskRun>>,
+    /// In-flight Quick Ask streams, at most one per window.
+    active_quick_asks: Mutex<HashMap<WindowId, QuickAskRun>>,
     model_catalog: Mutex<HashMap<ProviderKind, Vec<ModelInfo>>>,
     model_catalog_by_provider: Mutex<HashMap<ProviderId, Vec<ModelInfo>>>,
     provider_cache: Mutex<ProviderClientCache>,
@@ -471,7 +472,7 @@ impl ShaleEngine {
             selection_seq: AtomicU64::new(0),
             active_arenas: Mutex::new(HashMap::new()),
             active_arena_count: Arc::clone(&active_arena_count),
-            active_quick_ask: Mutex::new(None),
+            active_quick_asks: Mutex::new(HashMap::new()),
             model_catalog: Mutex::new(initial_model_catalog_map()),
             model_catalog_by_provider: Mutex::new(HashMap::new()),
             provider_cache: Mutex::new(ProviderClientCache::default()),

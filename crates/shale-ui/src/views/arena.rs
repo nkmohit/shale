@@ -217,6 +217,7 @@ impl ShaleRootView {
                                         && !col.content.trim().is_empty()
                                     {
                                         this.emit_command(AppCommand::PromoteQuickAsk {
+                                            window_id: this.state.window_id,
                                             prompt: s.prompt.clone(),
                                             response: col.content.clone(),
                                             provider: col.provider_kind,
@@ -1038,6 +1039,7 @@ impl ShaleRootView {
                                             && !c.content.trim().is_empty()
                                         {
                                             this.emit_command(AppCommand::PromoteQuickAsk {
+                                                window_id: this.state.window_id,
                                                 prompt: s.prompt.clone(),
                                                 response: c.content.clone(),
                                                 provider: c.provider_kind,
