@@ -203,7 +203,7 @@ pub(super) fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<
         selection_seq: AtomicU64::new(0),
         active_arenas: Mutex::new(HashMap::new()),
         active_arena_count: Arc::new(AtomicUsize::new(0)),
-        active_quick_ask: Mutex::new(None),
+        active_quick_asks: Mutex::new(HashMap::new()),
         model_catalog: Mutex::new(HashMap::new()),
         model_catalog_by_provider: Mutex::new(HashMap::new()),
         provider_cache: Mutex::new(ProviderClientCache::default()),
@@ -1177,12 +1177,15 @@ async fn silent_server_ends_chat_arena_and_quick_ask_at_the_preferred_header_dea
     .await;
     super::quick_ask::dispatch_run_quick_ask(
         &state,
-        7,
-        "ping".into(),
-        Some(cfg.id),
-        cfg.kind,
-        "local".into(),
-        ModelParams::default(),
+        super::quick_ask::QuickAskStreamRequest {
+            window_id: WindowId::new(),
+            request_id: 7,
+            prompt: "ping".into(),
+            provider_id: Some(cfg.id),
+            provider: cfg.kind,
+            model_id: "local".into(),
+            params: ModelParams::default(),
+        },
     );
 
     let (mut chat, mut arena, mut quick_ask) = (None, None, None);

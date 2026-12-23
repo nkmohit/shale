@@ -227,7 +227,10 @@ impl Drop for ShaleRootView {
         if self.state.quick_ask.is_streaming || self.state.quick_ask.active_request_id.is_some() {
             let request_id = self.state.quick_ask.active_request_id.take();
             self.state.quick_ask.is_streaming = false;
-            (self.on_command)(AppCommand::CancelQuickAsk { request_id });
+            (self.on_command)(AppCommand::CancelQuickAsk {
+                window_id: self.state.window_id,
+                request_id,
+            });
         }
     }
 }
@@ -3868,6 +3871,7 @@ impl ShaleRootView {
         self.state.quick_ask.active_request_id = Some(request_id);
 
         self.emit_command(AppCommand::RunQuickAsk {
+            window_id: self.state.window_id,
             request_id,
             prompt,
             provider_id,
@@ -3884,7 +3888,10 @@ impl ShaleRootView {
             let request_id = self.state.quick_ask.active_request_id.take();
             self.state.quick_ask.is_streaming = false;
             self.state.quick_ask.response_status = Some(shale_core::MessageStatus::Cancelled);
-            self.emit_command(AppCommand::CancelQuickAsk { request_id });
+            self.emit_command(AppCommand::CancelQuickAsk {
+                window_id: self.state.window_id,
+                request_id,
+            });
             cx.notify();
         }
     }
@@ -3987,6 +3994,7 @@ impl ShaleRootView {
             self.active_prompt_vars = None;
         }
         self.emit_command(AppCommand::PromoteQuickAsk {
+            window_id: self.state.window_id,
             conversation_id: Some(conversation_id),
             prompt,
             response,
