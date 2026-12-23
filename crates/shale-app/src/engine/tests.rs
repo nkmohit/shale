@@ -1383,6 +1383,45 @@ async fn revocation_applies_at_once_while_older_changes_are_still_being_written(
     app.state.mcp.shutdown().await;
 }
 
+#[tokio::test]
+async fn reconnecting_a_server_during_its_edit_does_not_restore_its_grant() {
+    let app = UnreliableStorage::new().await;
+    app.set_allowed("notes", true).await;
+
+    // The keychain upgrade waits to restore grants behind a slow change.
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    app.state.enqueue_lane(LaneKey::Preferences, async move {
+        let _ = release_rx.await;
+    });
+    let state = Arc::clone(&app.state);
+    let restore = tokio::spawn(async move { reconcile_saved_always_allow(&state).await });
+    tokio::task::yield_now().await;
+
+    // The transport stays the same, so its fingerprint cannot stop the grant.
+    let mut edited = write_note_server(&app.widened_flag);
+    edited.tool_timeout_secs = Some(30);
+    let state = Arc::clone(&app.state);
+    let config = edited.clone();
+    let edit = tokio::spawn(async move { handle_save_mcp_server(&state, config).await });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !app.state.mcp.has_exact_config(&edited) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("server is edited");
+
+    // It reconnects the edited server before the edit has withdrawn the grant.
+    app.state.mcp.connect("notes").await.expect("reconnect");
+    release_tx.send(()).expect("release the lane");
+    restore.await.expect("restore task");
+    assert!(app.state.mcp.always_allowed_canonical_keys().is_empty());
+    edit.await.expect("edit task");
+    assert!(app.state.mcp.always_allowed_canonical_keys().is_empty());
+    assert!(app.stored_grants().is_empty());
+    app.state.mcp.shutdown().await;
+}
+
 const PARTIAL_REPLY: &str = "PARTIAL-";
 const FULL_REPLY: &str = "PARTIAL-REST-OF-ANSWER";
 

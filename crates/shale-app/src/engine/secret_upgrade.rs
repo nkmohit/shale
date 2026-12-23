@@ -9,6 +9,7 @@ use shale_core::NotificationLevel;
 use shale_core::mcp::McpServerStatus;
 use shale_store::secrets::{DeferredSecretStore, LateProbeReport};
 
+use super::mcp::reconcile_saved_always_allow;
 use super::scheduler::LaneKey;
 use super::{EngineHandle, EngineState};
 use crate::cli::secret_store_status_event;
@@ -130,8 +131,9 @@ async fn reconnect_mcp_server(state: &Arc<EngineState>, server_id: &str) {
         }
     }
     match state.mcp.connect(server_id).await {
-        // `upsert_server` revoked the grants; restore the persisted ones.
-        Ok(()) => state.sync_saved_always_allow_to_mcp(),
+        // `upsert_server` revoked the grants. Restore the saved ones that still
+        // hold. This task runs on no lane, so it can wait for the preferences lane.
+        Ok(()) => reconcile_saved_always_allow(state).await,
         Err(err) => state.notify(
             NotificationLevel::Warning,
             "MCP Connection Failed",

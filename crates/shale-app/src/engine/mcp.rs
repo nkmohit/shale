@@ -30,6 +30,7 @@ pub(super) async fn handle_delete_mcp_server(state: &Arc<EngineState>, server_id
     let sid = server_id.clone();
     match tokio::task::spawn_blocking(move || store.delete_mcp_server(&sid)).await {
         Ok(Ok(_)) => {
+            state.begin_always_allow_revocation(&server_id);
             state.mcp.remove_server(&server_id).await;
             prune_saved_always_allow_for_server(state, &server_id).await;
             state.emit_mcp_snapshot();
@@ -642,8 +643,12 @@ async fn run_on_preferences_lane(
     let _ = done_rx.await;
 }
 
-/// Withdraws every saved grant for a server that was edited or deleted.
-/// Resolves once that is finished.
+/// Withdraws every grant for a server that was edited or deleted. Resolves once
+/// that is finished.
+///
+/// The caller announces it with [`EngineState::begin_always_allow_revocation`]
+/// before it changes the server. Older work on the lane could otherwise restore a
+/// grant if another task reconnects the server before this has its turn.
 pub(super) async fn prune_saved_always_allow_for_server(state: &Arc<EngineState>, server_id: &str) {
     let lane_state = Arc::clone(state);
     let server_id = server_id.to_owned();
@@ -652,6 +657,7 @@ pub(super) async fn prune_saved_always_allow_for_server(state: &Arc<EngineState>
             parse_scoped_tool_key(key).is_some_and(|(sid, _)| sid == server_id)
         })
         .await;
+        lane_state.finish_always_allow_revocation(&server_id);
     })
     .await;
 }
@@ -687,10 +693,17 @@ pub(super) async fn settle_saved_always_allow_for_tool(
         .is_ok_and(|saved| saved.keys.contains(&key));
     if is_saved
         && !state.mcp.is_always_allowed(server_id, tool_name)
-        && !state.is_always_allow_revocation_pending(&key)
+        && !is_always_allow_revocation_pending(&state.pending_always_allow_revocations(), &key)
     {
         reconcile_saved_always_allow(state).await;
     }
+}
+
+/// Returns whether the tool behind a scoped key, or its whole server, is waiting
+/// for a withdrawal to finish.
+fn is_always_allow_revocation_pending(pending: &HashMap<String, usize>, key: &str) -> bool {
+    pending.contains_key(key)
+        || parse_scoped_tool_key(key).is_some_and(|(server_id, _)| pending.contains_key(server_id))
 }
 
 /// Queues a change to one tool's `Always allow` grant.
@@ -706,21 +719,14 @@ pub(super) fn dispatch_set_tool_always_allow(
 ) {
     let revoked_key = (!allowed).then(|| scoped_tool_key(&server_id, &tool_name));
     if let Some(key) = &revoked_key {
-        let mut pending = state.pending_always_allow_revocations();
-        *pending.entry(key.clone()).or_default() += 1;
+        state.begin_always_allow_revocation(key);
         state.mcp.revoke_always_allow(&server_id, &tool_name);
     }
     let s = Arc::clone(state);
     state.enqueue_lane(LaneKey::Preferences, async move {
         handle_set_tool_always_allow(&s, server_id, tool_name, allowed).await;
         if let Some(key) = revoked_key {
-            let mut pending = s.pending_always_allow_revocations();
-            if let Some(count) = pending.get_mut(&key) {
-                *count -= 1;
-                if *count == 0 {
-                    pending.remove(&key);
-                }
-            }
+            s.finish_always_allow_revocation(&key);
         }
     });
 }
@@ -748,12 +754,19 @@ pub(super) async fn handle_set_tool_always_allow(
         let grant = {
             // Held so that a revocation cannot arrive between check and grant.
             let pending = state.pending_always_allow_revocations();
-            if pending.contains_key(&canonical) {
-                // The user has revoked it again since. That change is next in line
-                // and saves the result.
-                return;
+            if is_always_allow_revocation_pending(&pending, &canonical) {
+                None
+            } else {
+                Some(state.mcp.grant_always_allow(&server_id, &tool_name))
             }
-            state.mcp.grant_always_allow(&server_id, &tool_name)
+        };
+        let Some(grant) = grant else {
+            // The user has revoked it, or changed the server, since. That change
+            // is still in line and saves the result.
+            state.emit(CoreEvent::PreferencesLoaded {
+                preferences: state.preferences_with_saved_always_allow(),
+            });
+            return;
         };
         match grant {
             Ok(binding) => {
@@ -819,6 +832,7 @@ pub(super) async fn handle_save_mcp_server(state: &Arc<EngineState>, config: Mcp
     {
         Ok(Ok(rehydrated)) => {
             let should_connect = rehydrated.enabled;
+            state.begin_always_allow_revocation(&server_id);
             state.mcp.upsert_server(rehydrated).await;
             prune_saved_always_allow_for_server(state, &server_id).await;
             state.emit_mcp_snapshot();
@@ -908,8 +922,23 @@ impl EngineState {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn is_always_allow_revocation_pending(&self, key: &str) -> bool {
-        self.pending_always_allow_revocations().contains_key(key)
+    /// Blocks grants for `scope`, a scoped tool key or a server id, until
+    /// [`Self::finish_always_allow_revocation`] is called for it.
+    fn begin_always_allow_revocation(&self, scope: &str) {
+        *self
+            .pending_always_allow_revocations()
+            .entry(scope.to_owned())
+            .or_default() += 1;
+    }
+
+    fn finish_always_allow_revocation(&self, scope: &str) {
+        let mut pending = self.pending_always_allow_revocations();
+        if let Some(count) = pending.get_mut(scope) {
+            *count -= 1;
+            if *count == 0 {
+                pending.remove(scope);
+            }
+        }
     }
 
     pub(super) fn saved_always_allow(&self) -> SavedAlwaysAllow {
@@ -1000,7 +1029,7 @@ impl EngineState {
                 };
                 // Held so that a revocation cannot arrive between check and grant.
                 let pending = self.pending_always_allow_revocations();
-                if pending.contains_key(*key) {
+                if is_always_allow_revocation_pending(&pending, key) {
                     return false;
                 }
                 let approved = saved.fingerprints.get(*key);

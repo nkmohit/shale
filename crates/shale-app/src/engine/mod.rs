@@ -412,8 +412,9 @@ struct EngineState {
     provider_cache: Mutex<ProviderClientCache>,
     http_client_pool: Arc<HttpClientPool>,
     saved_always_allow: Mutex<SavedAlwaysAllow>,
-    /// `Always allow` keys the user revoked, with the number of revocations whose
-    /// turn on the preferences lane has not finished. None of them can be granted.
+    /// What the user withdrew `Always allow` from, either one tool key or the id of
+    /// an edited or deleted server, with the number of withdrawals whose turn on
+    /// the preferences lane has not finished. None of these can be granted.
     pending_always_allow_revocations: Mutex<HashMap<String, usize>>,
     preferences: Mutex<AppPreferences>,
     manually_renamed_conversations: Mutex<HashSet<ConversationId>>,
