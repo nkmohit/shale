@@ -19,7 +19,9 @@
 //! has a random tag, repeated in each part, so parts of two writes never combine.
 //!
 //! The slot names are fixed so that parts left by an interrupted operation can be
-//! found and removed by the next `set` or `delete` of the account.
+//! found and removed by the next `set` or `delete` of the account. That search stops at
+//! the first missing part. If a part was removed from outside, only the manifest tells
+//! how many there are, so the others are removed before the manifest is.
 
 use std::sync::{PoisonError, RwLock};
 
@@ -33,6 +35,10 @@ const TAG_OVERHEAD_UNITS: usize = 33;
 
 /// Reads repeated because another process replaced the secret in between.
 const MAX_READ_ATTEMPTS: usize = 3;
+
+/// Most parts removed on the word of a manifest, so that a damaged count cannot keep
+/// an operation busy forever. Enough for a secret of more than a million characters.
+const MAX_PARTS_TO_REMOVE: usize = 1024;
 
 /// Serializes the multi-entry operations of this process. It is global because
 /// every store handle for a service addresses the same OS credentials.
@@ -87,15 +93,23 @@ impl Manifest {
     }
 }
 
+/// Single OS credentials, as [`SplitSecretStore`] needs them.
+pub(crate) trait CredentialEntries: SecretStore {
+    /// Like `get`, but a value that is not text is `None` instead of an error. Shale
+    /// did not write it, so it is no manifest, and it must stay possible to replace
+    /// or delete it.
+    fn get_text(&self, account: &str) -> CoreResult<Option<SecretKey>>;
+}
+
 /// [`SecretStore`] over `entries`, each of which holds at most `max_units`
 /// UTF-16 code units.
 pub(crate) struct SplitSecretStore<'a> {
-    entries: &'a dyn SecretStore,
+    entries: &'a dyn CredentialEntries,
     max_units: usize,
 }
 
 impl<'a> SplitSecretStore<'a> {
-    pub(crate) fn new(entries: &'a dyn SecretStore, max_units: usize) -> Self {
+    pub(crate) fn new(entries: &'a dyn CredentialEntries, max_units: usize) -> Self {
         Self { entries, max_units }
     }
 
@@ -121,7 +135,32 @@ impl<'a> SplitSecretStore<'a> {
         Ok(Some(SecretKey::new(joined)))
     }
 
-    /// Removes every part in `slot`.
+    /// Returns the manifest in the account entry, if the secret is split.
+    fn current_manifest(&self, account: &str) -> CoreResult<Option<Manifest>> {
+        let value = self.entries.get_text(account)?;
+        Ok(value.and_then(|value| Manifest::parse(value.expose())))
+    }
+
+    /// Removes the remaining parts of a secret that lost some of them.
+    ///
+    /// Must run before the account entry changes: [`Self::clear_slot`] does not see
+    /// parts behind a gap, and an interruption can only be recovered from while the
+    /// manifest exists. The secret is unreadable already, so nothing is lost.
+    fn clear_incomplete_parts(&self, account: &str, manifest: &Manifest) -> CoreResult<()> {
+        for index in 0..manifest.parts {
+            let part_account = manifest.slot.part_account(account, index);
+            if self.entries.get(&part_account)?.is_none() {
+                for index in (0..manifest.parts.min(MAX_PARTS_TO_REMOVE)).rev() {
+                    self.entries
+                        .delete(&manifest.slot.part_account(account, index))?;
+                }
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes every part in `slot`, up to the first gap.
     ///
     /// Parts are written in ascending and removed in descending order, so what an
     /// interruption leaves is always a run starting at 0 that this can find again.
@@ -163,20 +202,31 @@ impl<'a> SplitSecretStore<'a> {
             tagged.push_str(&tag);
             tagged.push(':');
             tagged.push_str(part);
+            let part_account = slot.part_account(account, parts);
             self.entries
-                .set(&slot.part_account(account, parts), &SecretKey::new(tagged))?;
+                .set(&part_account, &SecretKey::new(tagged))
+                .map_err(|err| match err {
+                    // Report the limit for the name that the user can change.
+                    CoreError::SecretAccountTooLong { max_bytes } => {
+                        let suffix_bytes = part_account.len() - account.len();
+                        CoreError::SecretAccountTooLong {
+                            max_bytes: max_bytes.saturating_sub(suffix_bytes),
+                        }
+                    }
+                    err => err,
+                })?;
             parts += 1;
             rest = remainder;
         }
         Ok(Manifest { slot, tag, parts })
     }
 
-    fn set_split(&self, account: &str, secret: &SecretKey) -> CoreResult<()> {
-        // A failed read must stop here: guessing could overwrite the parts in use.
-        let current = self.entries.get(account)?;
-        let old_slot = current
-            .and_then(|value| Manifest::parse(value.expose()))
-            .map(|manifest| manifest.slot);
+    fn set_split(
+        &self,
+        account: &str,
+        secret: &SecretKey,
+        old_slot: Option<Slot>,
+    ) -> CoreResult<()> {
         let (new_slot, unused_slot) = match old_slot {
             Some(Slot::A) => (Slot::B, Slot::A),
             Some(Slot::B) | None => (Slot::A, Slot::B),
@@ -226,10 +276,15 @@ impl SecretStore for SplitSecretStore<'_> {
 
     fn set(&self, account: &str, secret: &SecretKey) -> CoreResult<()> {
         let _exclusive = ENTRY_LOCK.write().unwrap_or_else(PoisonError::into_inner);
+        // A failed read must stop here: guessing could overwrite the parts in use.
+        let current = self.current_manifest(account)?;
+        if let Some(manifest) = &current {
+            self.clear_incomplete_parts(account, manifest)?;
+        }
         let value = secret.expose();
         // A secret that looks like a manifest is split so that it reads back verbatim.
         if value.encode_utf16().count() > self.max_units || value.starts_with(MANIFEST_PREFIX) {
-            return self.set_split(account, secret);
+            return self.set_split(account, secret, current.map(|manifest| manifest.slot));
         }
         self.entries.set(account, secret)?;
         for slot in Slot::ALL {
@@ -238,10 +293,14 @@ impl SecretStore for SplitSecretStore<'_> {
         Ok(())
     }
 
-    /// Removes the account entry first, so the secret is unreadable from then on. An
-    /// error after that means that parts remain; deleting again removes them.
+    /// Removes the account entry before the parts of a readable secret, so that it is
+    /// unreadable from then on. An error after that means that parts remain; deleting
+    /// again removes them.
     fn delete(&self, account: &str) -> CoreResult<()> {
         let _exclusive = ENTRY_LOCK.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(manifest) = self.current_manifest(account)? {
+            self.clear_incomplete_parts(account, &manifest)?;
+        }
         self.entries.delete(account)?;
         for slot in Slot::ALL {
             self.clear_slot(account, slot)?;
@@ -253,7 +312,7 @@ impl SecretStore for SplitSecretStore<'_> {
 /// Maps a value that exceeds a platform length limit to an error that says so.
 pub(crate) fn too_long(what: &str, limit: u32) -> CoreError {
     CoreError::SecretTooLong(format!(
-        "{what} exceeds the limit of {limit} in the OS credential store; use a shorter value or name"
+        "{what} exceeds the limit of {limit} in the OS credential store; use a shorter value"
     ))
 }
 
@@ -329,6 +388,12 @@ mod tests {
         fn delete(&self, account: &str) -> CoreResult<()> {
             self.spend()?;
             self.entries.delete(account)
+        }
+    }
+
+    impl CredentialEntries for LimitedEntries {
+        fn get_text(&self, account: &str) -> CoreResult<Option<SecretKey>> {
+            self.get(account)
         }
     }
 
@@ -449,6 +514,68 @@ mod tests {
 
         store.set(ACCOUNT, &long("y", 4096)).unwrap();
         assert!(read(&entries) == Some(long("y", 4096)));
+    }
+
+    /// Removes each part in turn from outside, then interrupts every kind of change
+    /// after each possible number of steps and repeats it.
+    #[test]
+    fn parts_behind_a_gap_are_removed_by_every_change() {
+        let changes = [None, Some(SecretKey::new("new")), Some(long("n", 6000))];
+        for change in &changes {
+            for gap in 0..4 {
+                let mut steps = 0;
+                loop {
+                    let entries = LimitedEntries::new();
+                    let store = SplitSecretStore::new(&entries, MAX_UNITS);
+                    store.set(ACCOUNT, &long("o", 4096)).unwrap();
+                    assert_eq!(entries.entries.len(), 5, "a manifest and four parts");
+                    entries.delete(&Slot::A.part_account(ACCOUNT, gap)).unwrap();
+
+                    let apply = || match change {
+                        Some(secret) => store.set(ACCOUNT, secret),
+                        None => store.delete(ACCOUNT),
+                    };
+                    entries.allow_mutations(steps);
+                    let _ = apply();
+                    let interrupted = *entries.budget.lock().unwrap() == 0;
+                    entries.allow_mutations(usize::MAX);
+                    if interrupted {
+                        apply().unwrap();
+                    }
+
+                    assert!(read(&entries) == *change);
+                    for account in entries.entries.accounts() {
+                        let value = entries.get(&account).unwrap().unwrap();
+                        assert!(
+                            !value.expose().contains("ooo"),
+                            "gap {gap}, step {steps}: {account} holds a piece of the old secret"
+                        );
+                    }
+                    store.delete(ACCOUNT).unwrap();
+                    assert!(entries.entries.is_empty(), "delete left entries behind");
+
+                    if !interrupted {
+                        break;
+                    }
+                    steps += 1;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_damaged_part_count_does_not_block_deleting() {
+        let entries = LimitedEntries::new();
+        let manifest = Manifest {
+            slot: Slot::A,
+            tag: "tag".to_owned(),
+            parts: usize::MAX,
+        };
+        entries.set(ACCOUNT, &manifest.encode()).unwrap();
+        SplitSecretStore::new(&entries, MAX_UNITS)
+            .delete(ACCOUNT)
+            .unwrap();
+        assert!(entries.entries.is_empty());
     }
 
     #[test]
