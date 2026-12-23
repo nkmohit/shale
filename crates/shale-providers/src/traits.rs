@@ -2,11 +2,13 @@
 
 use std::collections::HashMap;
 use std::pin::Pin;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use shale_core::events::DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS;
 use shale_core::mcp::McpToolSpec;
 use shale_core::provider::{ModelInfo, ModelParams, ProviderKind, TokenUsage};
 use shale_core::tree::Message;
@@ -58,7 +60,7 @@ impl FinishReason {
     pub fn from_openai(reason: &str) -> Self {
         match reason {
             "stop" | "end_turn" | "eos" => Self::Stop,
-            "length" | "max_tokens" => Self::Length,
+            "length" | "max_tokens" | "model_context_window_exceeded" => Self::Length,
             "tool_calls" | "function_call" | "tool_use" => Self::ToolCalls,
             "content_filter" | "safety" | "refusal" => Self::ContentFilter,
             other => Self::Other(other.to_owned()),
@@ -73,6 +75,10 @@ impl FinishReason {
 /// successful stream.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamPart {
+    /// The model has started to answer, but the text is held back until it is
+    /// known whether it is reasoning. Sent at most once, before that text, so
+    /// that latency is measured from the arrival of the first token.
+    OutputStarted,
     /// Visible answer text delta.
     Text(String),
     /// Reasoning / thinking text delta.
@@ -98,6 +104,28 @@ pub enum StreamPart {
     Finish(FinishReason),
 }
 
+/// Which parts of a request a later request can repeat.
+///
+/// Providers that bill cache writes above the normal input price (Anthropic) use
+/// this to skip writes that nothing could read. Others may ignore it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PromptReuse {
+    /// The next turn repeats the whole prompt.
+    #[default]
+    Conversation,
+    /// The system prompt ends in text chosen for this turn, such as retrieved
+    /// passages, so the next turn repeats only what comes before that text.
+    Turn {
+        /// Length of the leading part of `params.system_prompt` that later turns repeat.
+        stable_system_bytes: usize,
+        /// Whether the messages are worth caching for another request of this turn's
+        /// tool loop.
+        cache_messages: bool,
+    },
+    /// Nothing follows this request (Quick Ask, Arena, title generation).
+    OneOff,
+}
+
 /// A provider-agnostic chat completion request.
 #[derive(Debug, Clone)]
 pub struct ChatRequest {
@@ -120,6 +148,11 @@ pub struct ChatRequest {
     /// `max_tokens` field on every wire request (such as Anthropic) prefer this
     /// over hardcoded family heuristics when `params.max_tokens` is unset.
     pub discovered_max_output_tokens: Option<u32>,
+    /// How much of this prompt later requests can repeat.
+    pub prompt_reuse: PromptReuse,
+    /// Longest wait for response headers on each HTTP attempt. Separate from
+    /// the per-chunk idle timeout, which only starts once headers arrive.
+    pub response_header_timeout: Duration,
 }
 
 impl ChatRequest {
@@ -134,6 +167,10 @@ impl ChatRequest {
             tool_names: ToolNameMap::default(),
             replay_state: HashMap::new(),
             discovered_max_output_tokens: None,
+            prompt_reuse: PromptReuse::default(),
+            response_header_timeout: Duration::from_secs(u64::from(
+                DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
+            )),
         }
     }
 
@@ -152,6 +189,13 @@ impl ChatRequest {
         self
     }
 
+    /// Declares how much of this prompt later requests can repeat.
+    #[must_use]
+    pub const fn with_prompt_reuse(mut self, reuse: PromptReuse) -> Self {
+        self.prompt_reuse = reuse;
+        self
+    }
+
     /// Attaches a discovered per-model output token limit from model discovery.
     /// Zero values are treated as unknown (`None`).
     #[must_use]
@@ -160,6 +204,13 @@ impl ChatRequest {
             Some(n) if n > 0 => Some(n),
             _ => None,
         };
+        self
+    }
+
+    /// Overrides how long each HTTP attempt may wait for response headers.
+    #[must_use]
+    pub const fn with_response_header_timeout(mut self, timeout: Duration) -> Self {
+        self.response_header_timeout = timeout;
         self
     }
 

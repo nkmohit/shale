@@ -70,20 +70,28 @@ proptest! {
                 Just("</think>".to_owned()),
                 Just("<th".to_owned()),
                 Just("ink>".to_owned()),
+                Just("\n".to_owned()),
+                Just("```\n".to_owned()),
                 Just("hello 🦀 ".to_owned()),
                 ".{0,32}",
             ],
             0..30
-        )
+        ),
+        implicit_open in any::<bool>()
     ) {
         let full = parts.concat();
+        let new_splitter = || if implicit_open {
+            ThinkTagSplitter::with_implicit_open()
+        } else {
+            ThinkTagSplitter::new()
+        };
 
-        let mut single = ThinkTagSplitter::new();
+        let mut single = new_splitter();
         let mut single_out = Vec::new();
         single.push(&full, &mut single_out);
         single.finish(&mut single_out);
 
-        let mut incremental = ThinkTagSplitter::new();
+        let mut incremental = new_splitter();
         let mut inc_out = Vec::new();
         for p in &parts {
             incremental.push(p, &mut inc_out);

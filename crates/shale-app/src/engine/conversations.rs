@@ -1,0 +1,533 @@
+use std::sync::Arc;
+
+use shale_core::{
+    Conversation, ConversationId, ConversationTree, CoreEvent, Folder, FolderId, MessageId,
+    MessageStatus, NotificationLevel,
+};
+
+use super::*;
+
+pub(super) async fn handle_select_conversation(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    selection_seq: u64,
+) {
+    if state.current_selection_seq() != selection_seq {
+        return;
+    }
+
+    // Flush dirty buffered tokens from any active stream before reading SQLite so
+    // switching away never risks losing up to 500 ms of streamed content.
+    state.flush_dirty_active_streams().await;
+
+    if state.current_selection_seq() != selection_seq {
+        return;
+    }
+
+    let pre_load_terminal_seq = state.current_terminal_seq();
+    if let Some(tree) = state.cached_tree_clone(conversation_id) {
+        state.overlay_and_emit_selected_conversation(
+            tree,
+            conversation_id,
+            selection_seq,
+            pre_load_terminal_seq,
+        );
+        return;
+    }
+
+    // The stream may finish while the tree is being read. The stamp then no longer matches,
+    // so the snapshot is shown (overlaid with the terminal message) but not cached.
+    let stamp = state.tree_cache_stamp(conversation_id);
+    let task_state = Arc::clone(state);
+    match tokio::task::spawn_blocking(move || task_state.load_tree_blocking(conversation_id)).await
+    {
+        Ok(Ok(tree)) => {
+            state.cache_loaded_tree_if_fresh(tree.clone(), stamp);
+            state.overlay_and_emit_selected_conversation(
+                tree,
+                conversation_id,
+                selection_seq,
+                pre_load_terminal_seq,
+            );
+        }
+        Ok(Err(shale_store::StoreError::NotFound { .. }))
+            if state.is_conversation_deleted(conversation_id) => {}
+        Ok(Err(err)) => {
+            if state.current_selection_seq() == selection_seq {
+                state.notify(
+                    NotificationLevel::Error,
+                    "Load Failed",
+                    format!("Could not load conversation: {err}"),
+                );
+            }
+        }
+        Err(err) => tracing::error!(error = %err, "load_tree panicked"),
+    }
+}
+
+pub(super) async fn handle_create_conversation(state: &Arc<EngineState>, conv: Conversation) {
+    let epoch = state.tree_cache_epoch();
+    let store = Arc::clone(&state.store);
+    let conv_id = conv.id;
+    let conv_clone = conv.clone();
+    match tokio::task::spawn_blocking(move || store.create_conversation(&conv_clone)).await {
+        Ok(Ok(())) => {
+            let tree = ConversationTree::new(conv);
+            state.cache_tree_if_fresh(tree.clone(), epoch);
+            state.emit(CoreEvent::ConversationLoaded {
+                tree: Box::new(tree),
+            });
+            state.emit_conversation_summary_updated(conv_id).await;
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Create Failed",
+                format!("Could not create conversation: {err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "create conversation panicked"),
+    }
+}
+
+pub(super) async fn handle_rename_conversation(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    title: String,
+) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        match store.rename_conversation(conversation_id, &title) {
+            Ok(()) => {}
+            Err(shale_store::StoreError::NotFound { .. }) => {
+                let mut conv = Conversation::new(title);
+                conv.id = conversation_id;
+                store.create_conversation(&conv)?;
+            }
+            Err(err) => return Err(err),
+        }
+        store.get_conversation(conversation_id)
+    })
+    .await
+    {
+        Ok(Ok(conversation)) => {
+            state.mark_manually_renamed(conversation_id);
+            state.clear_conversation_deleted(conversation_id);
+            state.update_cached_conversation(&conversation);
+            state.emit(CoreEvent::ConversationUpdated { conversation });
+            state
+                .emit_conversation_summary_updated(conversation_id)
+                .await;
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Rename Failed",
+                format!("Could not rename conversation: {err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "rename task panicked"),
+    }
+}
+
+pub(super) async fn handle_delete_conversation(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+) {
+    state
+        .cancel_and_drain_conversation_stream(conversation_id, None, true, "conversation deleted")
+        .await;
+    state.invalidate_cached_tree(conversation_id);
+
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        store.delete_conversation_returning_usage(conversation_id)
+    })
+    .await
+    {
+        Ok(Ok((_deleted, removed_usage))) => {
+            state.invalidate_cached_tree(conversation_id);
+            state.emit(CoreEvent::ConversationDeleted { conversation_id });
+            state.remove_incremental_cost(&removed_usage).await;
+        }
+        Ok(Err(err)) => {
+            state.clear_conversation_deleted(conversation_id);
+            state.notify(
+                NotificationLevel::Error,
+                "Delete Failed",
+                format!("Could not delete conversation: {err}"),
+            );
+        }
+        Err(err) => {
+            state.clear_conversation_deleted(conversation_id);
+            tracing::error!(error = %err, "delete task panicked");
+        }
+    }
+}
+
+pub(super) async fn handle_pin_conversation(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    pinned: bool,
+) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        match store.set_conversation_pinned(conversation_id, pinned) {
+            Ok(()) => {}
+            Err(shale_store::StoreError::NotFound { .. }) => {
+                let mut conv = Conversation::new("New Chat");
+                conv.id = conversation_id;
+                conv.pinned = pinned;
+                store.create_conversation(&conv)?;
+            }
+            Err(err) => return Err(err),
+        }
+        store.get_conversation(conversation_id)
+    })
+    .await
+    {
+        Ok(Ok(conversation)) => {
+            state.clear_conversation_deleted(conversation_id);
+            state.update_cached_conversation(&conversation);
+            state.emit(CoreEvent::ConversationUpdated { conversation });
+            state
+                .emit_conversation_summary_updated(conversation_id)
+                .await;
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Pin Failed",
+                format!("Could not update pin state: {err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "pin task panicked"),
+    }
+}
+
+pub(super) async fn handle_switch_branch(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    message_id: MessageId,
+    delta: isize,
+) {
+    activate_branch(
+        state,
+        conversation_id,
+        "Branch Switch Failed",
+        move |tree| tree.switch_sibling(message_id, delta),
+    )
+    .await;
+}
+
+pub(super) async fn handle_select_branch_node(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    message_id: MessageId,
+) {
+    activate_branch(
+        state,
+        conversation_id,
+        "Branch Selection Failed",
+        move |tree| tree.switch_to_branch(message_id),
+    )
+    .await;
+}
+
+/// Moves the viewed branch of a conversation to the leaf chosen by `select_leaf`.
+///
+/// Navigation only changes `active_leaf`, so a reply streaming on any branch keeps running
+/// and keeps persisting to its own message, and its pending tool approvals stay open. Tree
+/// structure cannot change underneath this function because every command that inserts
+/// messages runs on the same per-conversation lane. The live stream only rewrites the
+/// contents of its own message, which the two paths below account for:
+///
+/// - Cached tree: the entry stays in the cache, so checkpoints keep landing in it, and only
+///   its `active_leaf` is updated once SQLite has accepted the change.
+/// - Cache miss: the stream's persist lock is held from the SQLite read until the loaded tree
+///   is cached, so no checkpoint can fall between the two and be missing from the cache.
+async fn activate_branch<F>(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    failure_title: &'static str,
+    select_leaf: F,
+) where
+    F: FnOnce(&mut ConversationTree) -> shale_core::CoreResult<MessageId> + Send + 'static,
+{
+    let cached = state.cached_tree_clone(conversation_id);
+    let loads_from_store = cached.is_none();
+    let _persist_guard = match state.active_stream_persist_lock(conversation_id) {
+        Some(persist_lock) if loads_from_store => Some(persist_lock.lock_owned().await),
+        _ => None,
+    };
+    // Captured only once the persist lock is held: a checkpoint that finishes during the wait
+    // changes the stamp, although the SQLite read below already includes it.
+    let stamp = state.tree_cache_stamp(conversation_id);
+
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        let mut tree = match cached {
+            Some(tree) => tree,
+            None => store.load_tree(conversation_id)?,
+        };
+        let leaf = select_leaf(&mut tree)?;
+        store.set_active_leaf(conversation_id, Some(leaf))?;
+        Ok::<_, shale_store::StoreError>((tree, leaf))
+    })
+    .await
+    {
+        Ok(Ok((tree, leaf))) => {
+            if loads_from_store {
+                state.cache_loaded_tree_if_fresh(tree.clone(), stamp);
+            } else {
+                state.set_cached_active_branch(conversation_id, leaf);
+            }
+            state.overlay_and_emit_activated_branch(conversation_id, tree);
+        }
+        Ok(Err(err)) => {
+            state.notify(NotificationLevel::Warning, failure_title, format!("{err}"));
+        }
+        Err(err) => tracing::error!(error = %err, "activate_branch panicked"),
+    }
+}
+
+pub(super) async fn handle_fork_conversation(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    pivot_message_id: MessageId,
+    new_title: Option<String>,
+) {
+    state.flush_dirty_active_streams().await;
+    let epoch = state.tree_cache_epoch();
+    let source_stamp = state.tree_cache_stamp(conversation_id);
+    let cached = state.cached_tree_clone(conversation_id);
+    let task_state = Arc::clone(state);
+    match tokio::task::spawn_blocking(move || {
+        let (mut tree, loaded_from_store) = match cached {
+            Some(tree) => (tree, false),
+            None => (task_state.load_tree_blocking(conversation_id)?, true),
+        };
+        let source_for_cache = loaded_from_store.then(|| tree.clone());
+        task_state.overlay_live_stream_onto_tree(conversation_id, &mut tree);
+        let title = new_title.unwrap_or_else(|| format!("{} (Fork)", tree.conversation().title));
+        let mut forked = tree.fork_from(pivot_message_id, title)?;
+        let in_progress_ids: Vec<MessageId> = forked
+            .all_messages()
+            .filter(|m| m.status.is_in_progress())
+            .map(|m| m.id)
+            .collect();
+        for mid in in_progress_ids {
+            if let Some(msg) = forked.get_mut(mid) {
+                msg.status = MessageStatus::Cancelled;
+            }
+        }
+        task_state.store.save_tree(&forked)?;
+        Ok::<_, shale_store::StoreError>((source_for_cache, forked))
+    })
+    .await
+    {
+        Ok(Ok((source_for_cache, forked))) => {
+            let forked_id = forked.conversation().id;
+            if let Some(source) = source_for_cache {
+                state.cache_loaded_tree_if_fresh(source, source_stamp);
+            }
+            state.cache_tree_if_fresh(forked.clone(), epoch);
+            state.emit(CoreEvent::ConversationLoaded {
+                tree: Box::new(forked),
+            });
+            state.emit_conversation_summary_updated(forked_id).await;
+        }
+        Ok(Err(err)) => {
+            state.notify(NotificationLevel::Error, "Fork Failed", format!("{err}"));
+        }
+        Err(err) => tracing::error!(error = %err, "fork task panicked"),
+    }
+}
+
+pub(super) async fn handle_create_folder(state: &Arc<EngineState>, name: String) {
+    let trimmed = name.trim().to_owned();
+    if trimmed.is_empty() {
+        state.notify(
+            NotificationLevel::Warning,
+            "Invalid Folder Name",
+            "Folder name cannot be empty.",
+        );
+        return;
+    }
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        let existing = store.list_folders()?;
+        let next_order = existing
+            .iter()
+            .map(|f| f.sort_order)
+            .max()
+            .map_or(0, |m| m.saturating_add(1));
+        let folder = Folder {
+            id: FolderId::new(),
+            name: trimmed,
+            sort_order: next_order,
+        };
+        store.create_folder(&folder)
+    })
+    .await
+    {
+        Ok(Ok(())) => {
+            state.emit_conversations_loaded().await;
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Folder Create Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "create_folder panicked"),
+    }
+}
+
+pub(super) async fn handle_rename_folder(
+    state: &Arc<EngineState>,
+    folder_id: FolderId,
+    name: String,
+) {
+    let trimmed = name.trim().to_owned();
+    if trimmed.is_empty() {
+        state.notify(
+            NotificationLevel::Warning,
+            "Invalid Folder Name",
+            "Folder name cannot be empty.",
+        );
+        return;
+    }
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || store.rename_folder(folder_id, &trimmed)).await {
+        Ok(Ok(())) => {
+            state.emit_conversations_loaded().await;
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Folder Rename Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "rename_folder panicked"),
+    }
+}
+
+pub(super) async fn handle_delete_folder(state: &Arc<EngineState>, folder_id: FolderId) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || store.delete_folder(folder_id)).await {
+        Ok(Ok(_)) => {
+            state.clear_cached_folder(folder_id);
+            state.emit_conversations_loaded().await;
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Folder Delete Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "delete_folder panicked"),
+    }
+}
+
+pub(super) async fn handle_move_conversation_to_folder(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    folder_id: Option<FolderId>,
+) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        store.move_conversation_to_folder(conversation_id, folder_id)?;
+        store.get_conversation(conversation_id)
+    })
+    .await
+    {
+        Ok(Ok(conversation)) => {
+            state.update_cached_conversation(&conversation);
+            state.emit(CoreEvent::ConversationUpdated { conversation });
+            state
+                .emit_conversation_summary_updated(conversation_id)
+                .await;
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Move Conversation Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "move_conversation_to_folder panicked"),
+    }
+}
+
+impl EngineState {
+    pub(super) async fn emit_conversations_loaded(self: &Arc<Self>) -> Option<ConversationId> {
+        let store = Arc::clone(&self.store);
+        match tokio::task::spawn_blocking(move || {
+            let conversations = store.list_conversations()?;
+            let folders = store.list_folders()?;
+            Ok::<_, shale_store::StoreError>((conversations, folders))
+        })
+        .await
+        {
+            Ok(Ok((conversations, folders))) => {
+                let first_id = conversations.first().map(|c| c.id);
+                self.emit(CoreEvent::ConversationsLoaded {
+                    conversations,
+                    folders,
+                });
+                first_id
+            }
+            Ok(Err(err)) => {
+                self.notify(
+                    NotificationLevel::Error,
+                    "Storage Error",
+                    format!("Failed to load conversations: {err}"),
+                );
+                None
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "blocking task panicked while loading conversations");
+                None
+            }
+        }
+    }
+
+    /// Queries a single conversation's denormalized sidebar summary by primary
+    /// key and emits [`CoreEvent::ConversationSummaryUpdated`], avoiding a full
+    /// sidebar table scan and full list resend.
+    pub(super) async fn emit_conversation_summary_updated(
+        self: &Arc<Self>,
+        conversation_id: ConversationId,
+    ) {
+        let store = Arc::clone(&self.store);
+        match tokio::task::spawn_blocking(move || store.get_conversation_summary(conversation_id))
+            .await
+        {
+            Ok(Ok(summary)) => {
+                if !self.is_conversation_deleted(conversation_id) {
+                    self.emit(CoreEvent::ConversationSummaryUpdated { summary });
+                }
+            }
+            Ok(Err(shale_store::StoreError::NotFound { .. }))
+                if self.is_conversation_deleted(conversation_id) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    error = %err,
+                    conversation_id = %conversation_id,
+                    "failed to load conversation summary"
+                );
+            }
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    conversation_id = %conversation_id,
+                    "blocking task panicked while loading conversation summary"
+                );
+            }
+        }
+    }
+}
