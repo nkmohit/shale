@@ -659,28 +659,38 @@ async fn external_config_import_never_sends_the_stored_openai_key_to_another_add
         }} }} }} }}"#,
         url(6)
     );
+    // `Refused` means that the client asks for a key and sends nothing.
+    #[derive(Debug, PartialEq)]
+    enum Outcome {
+        Refused,
+        Sent(Option<&'static str>),
+    }
+    let gateway_key = Outcome::Sent(Some("Bearer gateway-key"));
     let cases = [
-        (continue_config(0, r#", "apiKey": "${GATEWAY_KEY}""#), None),
-        (continue_config(1, ""), None),
+        (
+            continue_config(0, r#", "apiKey": "${GATEWAY_KEY}""#),
+            &Outcome::Refused,
+        ),
+        (continue_config(1, ""), &Outcome::Refused),
         (
             continue_config(2, r#", "apiKey": "gateway-key""#),
-            Some("Bearer gateway-key"),
+            &gateway_key,
         ),
-        (zed_config(3, r#", "api_key": "${GATEWAY_KEY}""#), None),
-        (zed_config(4, ""), None),
         (
-            zed_config(5, r#", "api_key": "gateway-key""#),
-            Some("Bearer gateway-key"),
+            zed_config(3, r#", "api_key": "${GATEWAY_KEY}""#),
+            &Outcome::Refused,
         ),
-        (zed_named_like_openai, None),
+        (zed_config(4, ""), &Outcome::Refused),
+        (zed_config(5, r#", "api_key": "gateway-key""#), &gateway_key),
+        (zed_named_like_openai, &Outcome::Sent(None)),
     ];
-    for (case, (json, expected_auth)) in cases.into_iter().enumerate() {
+    for (case, (json, expected)) in cases.into_iter().enumerate() {
         let path = dir.path().join("providers.json");
         let (_, message) = import_external_config(&handle, &mut rx, &path, &json).await;
         assert!(message.contains("1 provider"), "case {case}: {message}");
         assert_eq!(
             message.contains("enter one in Shale settings"),
-            json.contains("${"),
+            *expected != gateway_key,
             "case {case}: {message}"
         );
 
@@ -697,17 +707,35 @@ async fn external_config_import_never_sends_the_stored_openai_key_to_another_add
                 provider: config.kind,
             })
             .unwrap();
-        recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        let was_sent = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
             CoreEvent::ModelsUpdated { provider_id, .. } if provider_id == Some(config.id) => {
-                Some(())
+                Some(true)
+            }
+            CoreEvent::Notification { title, message, .. }
+                if title.contains("Model Refresh Failed") =>
+            {
+                assert!(message.contains("API key is not configured"), "{message}");
+                Some(false)
             }
             _ => None,
         })
         .await;
         let requests = captured.lock().unwrap();
-        assert!(!requests.is_empty(), "case {case}");
-        for request in requests.iter() {
-            assert_eq!(request.auth_header.as_deref(), expected_auth, "case {case}");
+        match expected {
+            Outcome::Refused => {
+                assert!(!was_sent, "case {case}");
+                assert!(requests.is_empty(), "case {case}");
+            }
+            Outcome::Sent(expected_auth) => {
+                assert!(was_sent && !requests.is_empty(), "case {case}");
+                for request in requests.iter() {
+                    assert_eq!(
+                        request.auth_header.as_deref(),
+                        *expected_auth,
+                        "case {case}"
+                    );
+                }
+            }
         }
         drop(requests);
 

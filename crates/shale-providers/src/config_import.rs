@@ -581,10 +581,11 @@ fn validate_imported_base_url(kind: ProviderKind, raw: &str) -> Result<String, P
 
 /// Reads an API key from the first of `fields` that is present. An unresolved placeholder
 /// is not a key: it is dropped with a warning, because saving it would replace a working
-/// key in the keychain. `account` and `base_url` are those the entry will be saved with.
+/// key in the keychain. `kind`, `account` and `base_url` are those the entry is saved with.
 fn import_api_key(
     obj: &Map<String, Value>,
     fields: [&str; 2],
+    kind: ProviderKind,
     account: &str,
     base_url: &str,
     warnings: &mut Vec<String>,
@@ -612,9 +613,13 @@ fn import_api_key(
         }
         Some((_, key)) => Some(SecretKey::new(key)),
         None => {
-            // Servers on this computer usually need no key.
-            let is_local = Url::parse(base_url).is_ok_and(|url| is_loopback_url(&url));
-            if has_own_account && !is_local {
+            // Local servers usually need no key, but the client of a cloud provider such as
+            // OpenAI refuses to send a request without one, even to a loopback address.
+            let is_keyless = matches!(
+                kind,
+                ProviderKind::OpenAiCompatible | ProviderKind::Ollama | ProviderKind::LmStudio
+            ) && Url::parse(base_url).is_ok_and(|url| is_loopback_url(&url));
+            if has_own_account && !is_keyless {
                 warnings.push(format!("imported without an API key; {OWN_KEY_HINT}"));
             }
             None
@@ -1704,6 +1709,7 @@ fn extract_zed_provider_models(
     let api_key = import_api_key(
         cfg_obj,
         ["api_key", "apiKey"],
+        provider_kind,
         &keychain_account,
         &validated_url,
         &mut key_warnings,
@@ -1895,6 +1901,7 @@ fn parse_continue_model(item: &Value) -> Result<ImportedProviderModel, ProviderE
     let api_key = import_api_key(
         obj,
         ["apiKey", "api_key"],
+        provider_kind,
         &keychain_account,
         &base_url,
         &mut warnings,

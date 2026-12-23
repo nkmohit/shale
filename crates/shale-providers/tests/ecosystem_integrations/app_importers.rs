@@ -1008,12 +1008,17 @@ fn custom_endpoint_without_a_usable_key_asks_for_one() {
         {"title": "Absent", "provider": "openai", "model": "m", "apiBase": "https://b.example.com/v1"},
         {"title": "Present", "provider": "openai", "model": "m",
          "apiBase": "https://c.example.com/v1", "apiKey": "real-key"},
-        {"title": "Local", "provider": "openai", "model": "m", "apiBase": "http://127.0.0.1:9999/v1"}
+        {"title": "Local OpenAI", "provider": "openai", "model": "m", "apiBase": "http://127.0.0.1:9999/v1"},
+        {"title": "Local vLLM", "provider": "vllm", "model": "m", "apiBase": "http://127.0.0.1:9999/v1"}
     ]}"#;
     let imported = detect_and_import_external_config(None, raw).expect("continue");
-    assert_eq!(imported.provider_models.len(), 4);
+    assert_eq!(imported.provider_models.len(), 5);
     assert_eq!(imported.warnings.len(), 2, "{:?}", imported.warnings);
-    for (warning, title) in imported.warnings.iter().zip(["`Placeholder`", "`Absent`"]) {
+    for (warning, title) in imported
+        .warnings
+        .iter()
+        .zip(["`Placeholder`", "`Absent`, `Local OpenAI`:"])
+    {
         assert!(warning.contains(title), "{warning}");
         assert!(warning.contains("enter one in Shale settings"), "{warning}");
         assert!(!warning.contains("GATEWAY_KEY"), "{warning}");
