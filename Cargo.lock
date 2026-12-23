@@ -7534,6 +7534,7 @@ name = "shale-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ashpd 0.13.13",
  "axum",
  "chrono",
  "cpal",
@@ -7558,6 +7559,7 @@ dependencies = [
  "tracing-subscriber",
  "windows 0.62.2",
  "x11rb",
+ "zbus 5.19.0",
 ]
 
 [[package]]
@@ -7592,10 +7594,12 @@ name = "shale-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "icu_normalizer",
  "proptest",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "unicode-segmentation",
  "uuid",
 ]
 

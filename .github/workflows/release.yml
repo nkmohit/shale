@@ -300,6 +300,7 @@ jobs:
             mesa-vulkan-drivers \
             appstream \
             desktop-file-utils \
+            patchelf \
             zsync \
             file
 
@@ -354,6 +355,7 @@ jobs:
           test -s dist/notices/THIRD_PARTY_LICENSES
           cp dist/notices/THIRD_PARTY_LICENSES "${STAGE}/THIRD_PARTY_LICENSES"
           cp packaging/linux/dev.shale.app.desktop "${STAGE}/dev.shale.app.desktop"
+          bash packaging/linux/stage-tarball.sh "${STAGE}" "${VERSION}"
 
           tar -C dist -czf "dist/artifacts/shale-${VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
             "shale-${VERSION}-x86_64-unknown-linux-gnu"
@@ -366,6 +368,7 @@ jobs:
 
           test -s "${APPIMAGE_OUT}"
           test -s "${APPIMAGE_OUT}.zsync"
+          bash packaging/linux/smoke-appimage.sh "${APPIMAGE_OUT}"
 
       - name: Upload Linux release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

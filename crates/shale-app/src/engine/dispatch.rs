@@ -431,6 +431,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             conversation_id,
             format,
             destination_path,
+            overwrite_existing,
         } => {
             let s = Arc::clone(state);
             if !state.try_spawn_background_task(
@@ -441,6 +442,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                         conversation_id,
                         format,
                         destination_path,
+                        overwrite_existing,
                         cancel,
                     )
                     .await;
