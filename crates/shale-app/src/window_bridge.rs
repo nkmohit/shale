@@ -11,8 +11,8 @@ use shale_app::cli::{
     DbRecoveryNotice, adjust_event_for_secret_status, integrity_check_notification,
     secret_store_status_event,
 };
-use shale_app::{DeferredHotkeyDaemon, HotkeyEvent, hotkey_event_to_core_event};
-use shale_core::{AppCommand, ConversationId, CoreEvent, NotificationLevel};
+use shale_app::{CommandSender, DeferredHotkeyDaemon, HotkeyEvent, hotkey_event_to_core_event};
+use shale_core::{AppCommand, ConversationId, CoreEvent, NotificationLevel, WindowId};
 use shale_store::Store;
 use shale_store::secrets::{
     DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS, DeferredSecretStore, IntegrityCheckOutcome,
@@ -30,7 +30,7 @@ const MAX_EVENTS_PER_TICK: usize = 64;
 pub(crate) struct SecondaryWindowBridgeConfig {
     pub(crate) event_broadcaster: broadcast::Sender<CoreEvent>,
     pub(crate) new_window_rx: mpsc::UnboundedReceiver<Option<ConversationId>>,
-    pub(crate) on_command: CommandCallback,
+    pub(crate) command_sender: CommandSender,
     pub(crate) on_new_window: NewWindowCallback,
     pub(crate) rss_atomic: Arc<AtomicU64>,
     pub(crate) deferred_secrets: Arc<DeferredSecretStore>,
@@ -93,7 +93,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
     let SecondaryWindowBridgeConfig {
         event_broadcaster,
         mut new_window_rx,
-        on_command,
+        command_sender,
         on_new_window,
         rss_atomic,
         deferred_secrets,
@@ -112,6 +112,15 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             };
 
             let mut win_rx = event_broadcaster.subscribe();
+            // Tag everything this window sends (including its own lag resyncs) so its
+            // selections never supersede another window's in-flight load.
+            let window_id = WindowId::new();
+            let window_sender = command_sender.clone();
+            let on_command: CommandCallback = Arc::new(move |cmd: AppCommand| {
+                if let Err(err) = window_sender.send_from_window(window_id, cmd) {
+                    tracing::warn!(error = %err, "engine command channel closed");
+                }
+            });
             let win_cmd = Arc::clone(&on_command);
             let win_new_win = Arc::clone(&on_new_window);
             let win_rss = Arc::clone(&rss_atomic);
@@ -254,10 +263,10 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
                             "secondary window CoreEvent broadcast receiver lagged; resyncing workspace state"
                         );
                         (resync_cmd)(AppCommand::SyncWindowState);
-                        let active_conv = win_handle.update(cx, |_, _, cx| {
-                            win_view.read(cx).state().active_conversation_id()
+                        let resync_conv = win_handle.update(cx, |_, _, cx| {
+                            win_view.read(cx).state().resync_conversation_id()
                         });
-                        match active_conv {
+                        match resync_conv {
                             Ok(Some(conv_id)) => {
                                 (resync_cmd)(AppCommand::SelectConversation {
                                     conversation_id: conv_id,

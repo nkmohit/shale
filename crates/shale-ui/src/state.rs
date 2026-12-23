@@ -1601,6 +1601,7 @@ pub struct ShaleUiState {
     /// Tracks whether this window has already hydrated persisted preferences at least once,
     /// so subsequent `PreferencesLoaded` broadcasts do not clobber window-local pane collapse state.
     pub preferences_hydrated: bool,
+    /// Conversation this window selected and is still waiting to load.
     pub pending_conversation_id: Option<ConversationId>,
     pub awaiting_new_conversation: bool,
     pub auto_title_conversations: bool,
@@ -2362,6 +2363,16 @@ impl ShaleUiState {
         self.active_tree.as_ref().map(|t| t.conversation().id)
     }
 
+    /// Conversation to reload after this window missed engine events.
+    ///
+    /// Prefers a selection still in flight: reloading the old active conversation
+    /// instead would supersede that selection and lose the user's click.
+    #[must_use]
+    pub fn resync_conversation_id(&self) -> Option<ConversationId> {
+        self.pending_conversation_id
+            .or_else(|| self.active_conversation_id())
+    }
+
     /// Returns the active conversation title, or `"New chat"` when empty.
     #[must_use]
     pub fn active_conversation_title(&self) -> &str {
@@ -2692,6 +2703,9 @@ impl ShaleUiState {
                 self.prune_conversation_citations(conversation_id);
                 self.conversations.retain(|c| c.id != conversation_id);
                 self.bump_sidebar_generation();
+                if self.pending_conversation_id == Some(conversation_id) {
+                    self.pending_conversation_id = None;
+                }
                 if self.compacting_conversation_id == Some(conversation_id) {
                     self.compacting_conversation_id = None;
                 }
@@ -8929,6 +8943,31 @@ mod tests {
             ArtifactPaneState::effective_view_mode(ArtifactViewMode::Preview, false, true),
             ArtifactViewMode::Preview
         );
+    }
+
+    #[test]
+    fn resync_targets_in_flight_selection_before_active_conversation() {
+        let active = Conversation::new("Active");
+        let active_id = active.id;
+        let pending_id = ConversationId::new();
+        let mut state = ShaleUiState {
+            multi_window_scoped: true,
+            ..ShaleUiState::default()
+        };
+        assert_eq!(state.resync_conversation_id(), None);
+
+        state.active_tree = Some(ConversationTree::new(active));
+        assert_eq!(state.resync_conversation_id(), Some(active_id));
+
+        state.pending_conversation_id = Some(pending_id);
+        assert_eq!(state.resync_conversation_id(), Some(pending_id));
+
+        // The engine never loads a deleted conversation, so stop waiting for it.
+        state.apply_core_event(CoreEvent::ConversationDeleted {
+            conversation_id: pending_id,
+        });
+        assert_eq!(state.pending_conversation_id, None);
+        assert_eq!(state.resync_conversation_id(), Some(active_id));
     }
 
     #[test]

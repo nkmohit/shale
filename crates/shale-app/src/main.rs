@@ -97,9 +97,10 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
         ShaleEngine::spawn_on(runtime.handle(), Arc::clone(&store), secrets, engine_cfg);
 
     let event_broadcaster = engine_handle.event_broadcaster();
-    let cmd_tx = engine_handle.command_sender();
+    let command_sender = engine_handle.command_sender();
+    let primary_sender = command_sender.clone();
     let on_command: CommandCallback = Arc::new(move |cmd: AppCommand| {
-        if let Err(err) = cmd_tx.send(cmd) {
+        if let Err(err) = primary_sender.send(cmd) {
             tracing::warn!(error = %err, "engine command channel closed");
         }
     });
@@ -172,7 +173,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                 SecondaryWindowBridgeConfig {
                     event_broadcaster,
                     new_window_rx,
-                    on_command: Arc::clone(&on_command),
+                    command_sender,
                     on_new_window: Arc::clone(&on_new_window),
                     rss_atomic: Arc::clone(&rss_atomic),
                     deferred_secrets: Arc::clone(&deferred_secrets),

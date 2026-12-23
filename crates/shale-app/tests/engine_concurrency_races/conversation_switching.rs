@@ -479,3 +479,271 @@ async fn rapid_select_conversation_enforces_latest_selection_wins() {
 
     handle.shutdown();
 }
+
+/// Every command that supersedes a selection within its own window, aimed at `other`.
+fn selection_superseding_commands(
+    other: ConversationId,
+    user_id: MessageId,
+    assistant_id: MessageId,
+) -> Vec<(&'static str, AppCommand)> {
+    let model_id = "gpt-4.1".to_owned();
+    vec![
+        (
+            // Also what a lagging window sends to resync itself.
+            "SelectConversation",
+            AppCommand::SelectConversation {
+                conversation_id: other,
+            },
+        ),
+        (
+            "CreateConversation",
+            AppCommand::CreateConversation {
+                title: Some("Created by B".into()),
+                folder_id: None,
+                preset_id: None,
+            },
+        ),
+        (
+            "EditAndBranch",
+            AppCommand::EditAndBranch {
+                conversation_id: other,
+                target_message_id: user_id,
+                new_content: "Edited by B".into(),
+                attachments: Vec::new(),
+                provider_id: None,
+                provider: ProviderKind::OpenAiCompatible,
+                model_id: model_id.clone(),
+                params: ModelParams::default(),
+                use_knowledge: false,
+            },
+        ),
+        (
+            "Regenerate",
+            AppCommand::Regenerate {
+                conversation_id: other,
+                assistant_message_id: assistant_id,
+                provider_id: None,
+                provider: ProviderKind::OpenAiCompatible,
+                model_id: model_id.clone(),
+                params: ModelParams::default(),
+                use_knowledge: false,
+            },
+        ),
+        (
+            "SwitchBranch",
+            AppCommand::SwitchBranch {
+                conversation_id: other,
+                message_id: assistant_id,
+                delta: 1,
+            },
+        ),
+        (
+            "SelectBranchNode",
+            AppCommand::SelectBranchNode {
+                conversation_id: other,
+                message_id: assistant_id,
+            },
+        ),
+        (
+            "ForkConversation",
+            AppCommand::ForkConversation {
+                conversation_id: other,
+                pivot_message_id: assistant_id,
+                new_title: None,
+            },
+        ),
+        (
+            "PromoteQuickAsk",
+            AppCommand::PromoteQuickAsk {
+                prompt: "Asked by B".into(),
+                response: "Answer".into(),
+                provider: ProviderKind::OpenAiCompatible,
+                model_id,
+                usage: None,
+                latency: None,
+            },
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn select_conversation_survives_superseding_commands_from_another_window() {
+    // A local mock keeps EditAndBranch and Regenerate off the network.
+    let (base_url, _reqs, server_task) = spawn_gated_sse_server(Vec::new()).await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).expect("open store"));
+
+    let target = Conversation::new("Window A target");
+    let target_id = target.id;
+    store.create_conversation(&target).expect("create target");
+    let other = Conversation::new("Window B thread");
+    let other_id = other.id;
+    store.create_conversation(&other).expect("create other");
+    let user = Message::user(other_id, None, "Question");
+    store.insert_message(&user).expect("insert user");
+    let assistant = Message::assistant(
+        other_id,
+        Some(user.id),
+        ProviderKind::OpenAiCompatible,
+        "gpt-4.1",
+        "Answer",
+        MessageStatus::Complete,
+    );
+    store.insert_message(&assistant).expect("insert assistant");
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        // Quick Ask mode skips the automatic initial load, so every load of the
+        // target below was requested by window A.
+        EngineConfig {
+            quick_ask_mode: true,
+            ..test_engine_config(Duration::from_secs(60))
+        },
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(&handle, &mut rx, base_url).await;
+
+    let commands = handle.command_sender();
+    let secondary = WindowId::new();
+    for window_a_is_primary in [true, false] {
+        for (name, command) in selection_superseding_commands(other_id, user.id, assistant.id) {
+            assert!(command.supersedes_selection(), "{name}");
+            let select = AppCommand::SelectConversation {
+                conversation_id: target_id,
+            };
+            if window_a_is_primary {
+                commands.send(select).expect("select from A");
+                commands
+                    .send_from_window(secondary, command)
+                    .expect("command from B");
+            } else {
+                commands
+                    .send_from_window(secondary, select)
+                    .expect("select from A");
+                commands.send(command).expect("command from B");
+            }
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let event = rx.recv().await.expect("engine event channel closed");
+                    if matches!(
+                        &event,
+                        CoreEvent::ConversationLoaded { tree }
+                            if tree.conversation().id == target_id
+                    ) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "{name} in window B dropped window A's load (A primary: {window_a_is_primary})"
+                )
+            });
+        }
+    }
+
+    handle.shutdown();
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn newer_selection_in_the_same_secondary_window_still_supersedes_older_ones() {
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).expect("open store"));
+    let ids: Vec<ConversationId> = (0..8)
+        .map(|i| {
+            let conv = Conversation::new(format!("Target {i}"));
+            store.create_conversation(&conv).expect("create conv");
+            conv.id
+        })
+        .collect();
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        EngineConfig {
+            quick_ask_mode: true,
+            ..test_engine_config(Duration::from_secs(60))
+        },
+    );
+    wait_bootstrap(&mut rx).await;
+
+    let commands = handle.command_sender();
+    let window = WindowId::new();
+    for &conversation_id in &ids {
+        commands
+            .send_from_window(window, AppCommand::SelectConversation { conversation_id })
+            .expect("select");
+    }
+
+    let last = *ids.last().expect("last id");
+    recv_until(&mut rx, Duration::from_secs(3), |ev| {
+        matches!(
+            ev,
+            CoreEvent::ConversationLoaded { tree } if tree.conversation().id == last
+        )
+        .then_some(())
+    })
+    .await;
+    let late_load = tokio::time::timeout(Duration::from_millis(100), async {
+        loop {
+            match rx.recv().await {
+                Some(CoreEvent::ConversationLoaded { tree }) => break tree.conversation().id,
+                Some(_) => {}
+                None => std::future::pending().await,
+            }
+        }
+    })
+    .await;
+    assert!(
+        late_load.is_err(),
+        "stale load {late_load:?} arrived after the newest selection"
+    );
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn secondary_window_selection_does_not_cancel_primary_bootstrap_load() {
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).expect("open store"));
+    let newest = Conversation::new("Newest");
+    let newest_id = newest.id;
+    store.create_conversation(&newest).expect("create newest");
+    // Clearly older, so bootstrap always picks `newest` as the initial tree.
+    let mut older = Conversation::new("Older");
+    older.updated_at -= chrono::Duration::hours(1);
+    store.create_conversation(&older).expect("create older");
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        test_engine_config(Duration::from_secs(60)),
+    );
+    // The single-threaded test runtime has not polled the engine yet, so this
+    // command is dispatched while bootstrap is still running.
+    handle
+        .command_sender()
+        .send_from_window(
+            WindowId::new(),
+            AppCommand::SelectConversation {
+                conversation_id: older.id,
+            },
+        )
+        .expect("select from secondary window");
+
+    recv_until(&mut rx, Duration::from_secs(3), |ev| {
+        matches!(
+            ev,
+            CoreEvent::ConversationLoaded { tree } if tree.conversation().id == newest_id
+        )
+        .then_some(())
+    })
+    .await;
+
+    handle.shutdown();
+}

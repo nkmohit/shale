@@ -1318,7 +1318,7 @@ impl ShaleRootView {
     }
 
     /// Emits [`AppCommand::SavePreferences`] with the current sanitized workspace preferences.
-    pub(crate) fn persist_preferences(&self) {
+    pub(crate) fn persist_preferences(&mut self) {
         self.emit_command(AppCommand::SavePreferences {
             preferences: self.state.to_preferences(),
         });
@@ -5037,7 +5037,15 @@ impl ShaleRootView {
         &mut self.state
     }
 
-    pub(crate) fn emit_command(&self, command: AppCommand) {
+    pub(crate) fn emit_command(&mut self, command: AppCommand) {
+        // Keep the awaited conversation in step with the engine, which drops this
+        // window's pending load on the same commands. A leftover pending id would let
+        // another window's later load of that conversation switch this window to it.
+        if let AppCommand::SelectConversation { conversation_id } = &command {
+            self.state.pending_conversation_id = Some(*conversation_id);
+        } else if command.supersedes_selection() {
+            self.state.pending_conversation_id = None;
+        }
         (self.on_command)(command);
     }
 

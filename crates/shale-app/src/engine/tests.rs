@@ -177,7 +177,7 @@ fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>)
         background_tasks: Mutex::new(BackgroundTaskRegistry::new()),
         active_background_task_count: Arc::new(AtomicUsize::new(0)),
         search: SearchCoordinator::new(),
-        selection_seq: AtomicU64::new(0),
+        selection_seqs: Mutex::new(HashMap::new()),
         active_arenas: Mutex::new(HashMap::new()),
         active_arena_count: Arc::new(AtomicUsize::new(0)),
         active_quick_ask: Mutex::new(None),

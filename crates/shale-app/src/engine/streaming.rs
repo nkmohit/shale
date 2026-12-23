@@ -439,13 +439,13 @@ impl EngineState {
         &self,
         mut tree: ConversationTree,
         conversation_id: ConversationId,
-        selection_seq: u64,
+        selection: SelectionToken,
         pre_load_terminal_seq: u64,
     ) {
         let Ok(reg) = self.streams.lock() else {
             return;
         };
-        if self.current_selection_seq() != selection_seq
+        if !self.is_current_selection(selection)
             || reg.deleted_conversations.contains(&conversation_id)
         {
             return;

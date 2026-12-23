@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use shale_core::{AppCommand, Conversation, NotificationLevel};
 
-use super::EngineState;
 use super::arena::{dispatch_stop_arena, handle_pick_arena_winner, handle_run_arena};
 use super::attachments::{handle_attach_files, handle_fetch_url_context};
 use super::bootstrap::dispatch_sync_window_state;
@@ -48,13 +47,23 @@ use super::turns::{
     EditAndBranchParams, RegenerateParams, SendMessageParams, handle_edit_and_branch,
     handle_regenerate, handle_send_message,
 };
+use super::{EngineState, WindowCommand};
 
 /// Dispatches an [`AppCommand`] without ever awaiting I/O inside `run_engine_loop`.
 ///
 /// Urgent control commands (`StopGeneration`, `StopArena`, `ApproveToolCall`, `DenyToolCall`,
 /// `SearchConversations`) complete synchronously in microseconds; all SQLite,
 /// keychain, filesystem, and MCP lifecycle commands run off-loop in keyed FIFO lanes.
-pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
+pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowCommand) {
+    let WindowCommand {
+        window_id,
+        command: cmd,
+    } = window_cmd;
+    let selection = if cmd.supersedes_selection() {
+        state.begin_selection(window_id)
+    } else {
+        state.current_selection(window_id)
+    };
     match cmd {
         AppCommand::SendMessage {
             conversation_id,
@@ -97,7 +106,6 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             params,
             use_knowledge,
         } => {
-            state.next_selection_seq();
             let s = Arc::clone(state);
             state.enqueue_conversation_task(conversation_id, async move {
                 handle_edit_and_branch(
@@ -126,7 +134,6 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             params,
             use_knowledge,
         } => {
-            state.next_selection_seq();
             let s = Arc::clone(state);
             state.enqueue_conversation_task(conversation_id, async move {
                 handle_regenerate(
@@ -200,7 +207,6 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             // Stop any in-flight ephemeral Quick Ask stream before promoting to a persisted thread.
             // Arena's "Continue →" reuses PromoteQuickAsk; Arena and Quick Ask modes are mutually exclusive.
             dispatch_cancel_quick_ask(state, None);
-            state.next_selection_seq();
             let s = Arc::clone(state);
             tokio::spawn(async move {
                 handle_promote_quick_ask(&s, prompt, response, provider, model_id, usage, latency)
@@ -211,10 +217,9 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             state.enqueue_search(query, limit);
         }
         AppCommand::SelectConversation { conversation_id } => {
-            let selection_seq = state.next_selection_seq();
             let s = Arc::clone(state);
             state.enqueue_conversation_task(conversation_id, async move {
-                handle_select_conversation(&s, conversation_id, selection_seq).await;
+                handle_select_conversation(&s, conversation_id, selection).await;
             });
         }
         AppCommand::CreateConversation {
@@ -222,7 +227,6 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             folder_id,
             preset_id,
         } => {
-            state.next_selection_seq();
             let mut conv = Conversation::new(
                 title
                     .filter(|t| !t.trim().is_empty())
@@ -292,7 +296,6 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             message_id,
             delta,
         } => {
-            state.next_selection_seq();
             let s = Arc::clone(state);
             state.enqueue_conversation_task(conversation_id, async move {
                 handle_switch_branch(&s, conversation_id, message_id, delta).await;
@@ -302,7 +305,6 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             conversation_id,
             message_id,
         } => {
-            state.next_selection_seq();
             let s = Arc::clone(state);
             state.enqueue_conversation_task(conversation_id, async move {
                 handle_select_branch_node(&s, conversation_id, message_id).await;
@@ -313,7 +315,6 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             pivot_message_id,
             new_title,
         } => {
-            state.next_selection_seq();
             let s = Arc::clone(state);
             state.enqueue_conversation_task(conversation_id, async move {
                 handle_fork_conversation(&s, conversation_id, pivot_message_id, new_title).await;

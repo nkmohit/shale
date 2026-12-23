@@ -727,6 +727,30 @@ pub enum AppCommand {
     },
 }
 
+impl AppCommand {
+    /// Whether issuing this command supersedes the issuing window's in-flight
+    /// [`AppCommand::SelectConversation`].
+    ///
+    /// Shared by the engine (which drops the superseded load) and the UI (which
+    /// forgets the conversation it was waiting for) so the two cannot disagree.
+    /// Never applies across windows: one window's command must not cancel
+    /// another window's selection.
+    #[must_use]
+    pub const fn supersedes_selection(&self) -> bool {
+        matches!(
+            self,
+            Self::SelectConversation { .. }
+                | Self::CreateConversation { .. }
+                | Self::EditAndBranch { .. }
+                | Self::Regenerate { .. }
+                | Self::SwitchBranch { .. }
+                | Self::SelectBranchNode { .. }
+                | Self::ForkConversation { .. }
+                | Self::PromoteQuickAsk { .. }
+        )
+    }
+}
+
 /// Events emitted by the background engine and consumed by the UI thread.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CoreEvent {

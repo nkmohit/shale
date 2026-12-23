@@ -894,7 +894,6 @@ fn render_sidebar_row(
                             this.state.mode = AppMode::Chat;
                             this.state.sidebar_focused_index = Some(row_idx);
                             this.sidebar_list_focus.focus(window, cx);
-                            this.state.pending_conversation_id = Some(conv_id);
                             this.emit_command(AppCommand::SelectConversation {
                                 conversation_id: conv_id,
                             });

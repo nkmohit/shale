@@ -10,9 +10,9 @@ use super::*;
 pub(super) async fn handle_select_conversation(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,
-    selection_seq: u64,
+    selection: SelectionToken,
 ) {
-    if state.current_selection_seq() != selection_seq {
+    if !state.is_current_selection(selection) {
         return;
     }
 
@@ -20,7 +20,7 @@ pub(super) async fn handle_select_conversation(
     // switching away never risks losing up to 500 ms of streamed content.
     state.flush_dirty_active_streams().await;
 
-    if state.current_selection_seq() != selection_seq {
+    if !state.is_current_selection(selection) {
         return;
     }
 
@@ -29,7 +29,7 @@ pub(super) async fn handle_select_conversation(
         state.overlay_and_emit_selected_conversation(
             tree,
             conversation_id,
-            selection_seq,
+            selection,
             pre_load_terminal_seq,
         );
         return;
@@ -43,14 +43,14 @@ pub(super) async fn handle_select_conversation(
             state.overlay_and_emit_selected_conversation(
                 tree,
                 conversation_id,
-                selection_seq,
+                selection,
                 pre_load_terminal_seq,
             );
         }
         Ok(Err(shale_store::StoreError::NotFound { .. }))
             if state.is_conversation_deleted(conversation_id) => {}
         Ok(Err(err)) => {
-            if state.current_selection_seq() == selection_seq {
+            if state.is_current_selection(selection) {
                 state.notify(
                     NotificationLevel::Error,
                     "Load Failed",
