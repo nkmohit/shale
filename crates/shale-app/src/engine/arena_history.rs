@@ -18,23 +18,48 @@ pub(super) async fn handle_list_arena_sessions(state: &Arc<EngineState>, limit: 
     let store = Arc::clone(&state.store);
     // One extra row tells the UI whether there is an older page to offer.
     let fetch = limit.saturating_add(1);
-    match tokio::task::spawn_blocking(move || store.list_arena_sessions(fetch)).await {
-        Ok(Ok(sessions)) => {
-            let has_more = sessions.len() > limit;
-            let sessions = sessions
-                .iter()
-                .take(limit)
-                .map(|s| ArenaSessionSummary::new(s, state.is_arena_session_active(s.id)))
-                .collect();
+    let error = match tokio::task::spawn_blocking(move || store.list_arena_sessions(fetch)).await {
+        Ok(Ok(rows)) => {
+            let has_more = rows.len() > limit;
+            let mut sessions = Vec::with_capacity(rows.len().min(limit));
+            let mut unreadable = 0_usize;
+            for row in rows.into_iter().take(limit) {
+                match row {
+                    Ok(s) => sessions.push(ArenaSessionSummary::new(
+                        &s,
+                        state.is_arena_session_active(s.id),
+                    )),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "skipping unreadable arena session");
+                        unreadable += 1;
+                    }
+                }
+            }
             state.emit(CoreEvent::ArenaSessionsListed { sessions, has_more });
+            if unreadable > 0 {
+                let runs = if unreadable == 1 {
+                    "1 past Arena run".to_owned()
+                } else {
+                    format!("{unreadable} past Arena runs")
+                };
+                state.notify(
+                    NotificationLevel::Warning,
+                    "Arena History",
+                    format!("{runs} could not be read and will not be listed."),
+                );
+            }
+            return;
         }
-        Ok(Err(err)) => state.notify(
-            NotificationLevel::Error,
-            "Arena History",
-            format!("Could not list past Arena runs: {err}"),
-        ),
-        Err(err) => tracing::error!(error = %err, "list_arena_sessions panicked"),
-    }
+        Ok(Err(err)) => err.to_string(),
+        Err(err) => err.to_string(),
+    };
+    tracing::error!(%error, "listing arena sessions failed");
+    state.emit(CoreEvent::ArenaSessionsListFailed);
+    state.notify(
+        NotificationLevel::Error,
+        "Arena History",
+        format!("Could not list past Arena runs: {error}"),
+    );
 }
 
 pub(super) async fn handle_open_arena_session(

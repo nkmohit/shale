@@ -41,6 +41,8 @@ pub struct ArenaHistoryState {
     pub open: bool,
     /// Past runs, newest first. `None` until the engine has answered the first request.
     pub sessions: Option<Vec<ArenaSessionSummary>>,
+    /// Whether the latest request failed, so that the list stops waiting for an answer.
+    pub load_failed: bool,
     /// Whether the store holds runs older than the ones in `sessions`.
     pub has_more: bool,
     /// Number of runs requested so far; grows by [`ARENA_HISTORY_PAGE_SIZE`].
@@ -3021,6 +3023,10 @@ impl ShaleUiState {
             CoreEvent::ArenaSessionsListed { sessions, has_more } => {
                 self.arena_history.sessions = Some(sessions);
                 self.arena_history.has_more = has_more;
+                self.arena_history.load_failed = false;
+            }
+            CoreEvent::ArenaSessionsListFailed => {
+                self.arena_history.load_failed = true;
             }
             CoreEvent::ArenaSessionLoaded { session } => {
                 if self.arena_history.pending_reopen == Some(session.id)

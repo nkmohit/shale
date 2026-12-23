@@ -7,8 +7,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _,
-    px, uniform_list,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px, uniform_list,
 };
 use shale_core::{AppCommand, ArenaSessionId, ArenaSessionSummary};
 
@@ -26,6 +26,7 @@ impl ShaleRootView {
         history.confirm_delete = None;
         if history.open {
             history.limit = ARENA_HISTORY_PAGE_SIZE;
+            history.load_failed = false;
             let limit = history.limit;
             self.emit_command(AppCommand::ListArenaSessions { limit });
         }
@@ -48,6 +49,26 @@ impl ShaleRootView {
         self.state.arena_history.pending_reopen = Some(session_id);
         self.emit_command(AppCommand::OpenArenaSession { session_id });
         cx.notify();
+    }
+
+    /// Puts a reopened run's prompt back into the composer so that it can be run again.
+    ///
+    /// Text the user typed is kept. Only an empty composer, or one still holding the untouched
+    /// prompt of the previously reopened run, is filled.
+    pub(crate) fn restore_arena_prompt(
+        &mut self,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.arena_composer_input.read(cx).value().to_string();
+        if !current.trim().is_empty() && self.arena_restored_prompt.as_ref() != Some(&current) {
+            return;
+        }
+        self.arena_composer_input
+            .update(cx, |s, cx| s.set_value(prompt, window, cx));
+        // Read back rather than stored directly, because the input may normalize the text.
+        self.arena_restored_prompt = Some(self.arena_composer_input.read(cx).value().to_string());
     }
 
     pub(crate) fn render_arena_history_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -89,12 +110,18 @@ impl ShaleRootView {
                 .child(text)
         };
         let count = match &history.sessions {
+            None if history.load_failed => {
+                return panel
+                    .child(message("Past runs could not be loaded."))
+                    .into_any_element();
+            }
             None => {
                 return panel
                     .child(message("Loading past runs…"))
                     .into_any_element();
             }
-            Some(sessions) if sessions.is_empty() => {
+            // With older runs left, an empty page only means that its rows were unreadable.
+            Some(sessions) if sessions.is_empty() && !history.has_more => {
                 return panel
                     .child(message("No past Arena runs yet."))
                     .into_any_element();

@@ -812,6 +812,8 @@ pub enum CoreEvent {
         /// Whether older sessions exist beyond the requested limit.
         has_more: bool,
     },
+    /// [`AppCommand::ListArenaSessions`] failed, so no list will follow.
+    ArenaSessionsListFailed,
     /// A persisted arena session was loaded in reply to [`AppCommand::OpenArenaSession`].
     ArenaSessionLoaded { session: Box<ArenaSession> },
     /// A persisted arena session no longer exists.

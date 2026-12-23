@@ -151,6 +151,8 @@ pub struct ShaleRootView {
     pub(crate) composer_input: Entity<TextareaState>,
     pub(crate) active_prompt_vars: Option<ActivePromptVarFill>,
     pub(crate) arena_composer_input: Entity<TextareaState>,
+    /// Composer text put there by reopening a run, as opposed to typed by the user.
+    pub(crate) arena_restored_prompt: Option<String>,
     pub(crate) arena_param_form: arena_params::ArenaParamForm,
     pub(crate) quick_ask_input: Entity<InputState>,
     pub(crate) palette_input: Entity<InputState>,
@@ -963,6 +965,7 @@ impl ShaleRootView {
             composer_input,
             active_prompt_vars: None,
             arena_composer_input,
+            arena_restored_prompt: None,
             arena_param_form,
             quick_ask_input,
             palette_input,
@@ -1061,10 +1064,22 @@ impl ShaleRootView {
         if matches!(event, CoreEvent::ArenaStarted { .. }) {
             self.bump_arena_entrance_generation();
         }
-        let arena_session_loaded = matches!(event, CoreEvent::ArenaSessionLoaded { .. });
+        // Loaded sessions reach every window, but only the one that asked for it reopens it.
+        let requested_arena_prompt = match &event {
+            CoreEvent::ArenaSessionLoaded { session }
+                if self.state.arena_history.pending_reopen == Some(session.id) =>
+            {
+                Some(session.prompt.clone())
+            }
+            _ => None,
+        };
         let effect = self.state.apply_core_event(event);
-        if arena_session_loaded && self.state.arena_history.pending_reopen.is_none() {
+        // The state keeps the request pending when it refuses the session.
+        if let Some(prompt) = requested_arena_prompt
+            && self.state.arena_history.pending_reopen.is_none()
+        {
             self.reset_arena_scroll();
+            self.restore_arena_prompt(prompt, window, cx);
         }
         if let Some(ref edit_id) = self.editing_mcp_server_id
             && !self.state.mcp_servers.iter().any(|(c, _)| c.id == *edit_id)
@@ -5360,6 +5375,7 @@ impl ShaleRootView {
         self.state.pending_arena_over_budget_confirm = false;
         self.arena_composer_input
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.arena_restored_prompt = None;
         self.state.arena_slots = targets.clone();
         self.state.arena_history.open = false;
 

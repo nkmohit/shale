@@ -472,7 +472,8 @@ fn presets_providers_arena_and_settings_crud() {
     store.save_arena_session(&session).unwrap();
     let loaded = store.load_arena_session(session.id).unwrap();
     assert_eq!(loaded, session);
-    assert_eq!(store.list_arena_sessions(10).unwrap().len(), 1);
+    let listed = store.list_arena_sessions(10).unwrap();
+    assert!(matches!(&listed[..], [Ok(only)] if *only == session));
     assert!(store.delete_arena_session(session.id).unwrap());
     assert!(store.list_arena_sessions(10).unwrap().is_empty());
 

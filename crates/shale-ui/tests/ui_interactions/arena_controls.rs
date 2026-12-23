@@ -623,3 +623,93 @@ fn arena_history_lists_reopens_and_deletes_past_runs(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn reopening_an_arena_run_restores_its_prompt_only_in_the_window_that_asked(
+    cx: &mut TestAppContext,
+) {
+    let past_run = |prompt: &str| {
+        let mut col = ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default());
+        col.status = MessageStatus::Complete;
+        col.content = "A long answer line.\n\n".repeat(200);
+        ArenaSession::new(prompt, vec![col.clone(), col]).expect("valid arena session")
+    };
+    let shown = past_run("Shown question");
+    let first = past_run("First question\nwith a second line");
+    let second = past_run("Second question");
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Arena;
+    state.arena_session = Some(shown.clone());
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let composer = view.read(cx).arena_composer_input().clone();
+        let scroll = view.read(cx).arena_scroll_handle(0).unwrap().clone();
+        let load = |session: &ArenaSession,
+                    asked: bool,
+                    window: &mut gpui_kit::Window,
+                    cx: &mut gpui_kit::App| {
+            view.update(cx, |v, cx| {
+                if asked {
+                    v.state_mut().arena_history.pending_reopen = Some(session.id);
+                }
+                let session = Box::new(session.clone());
+                v.apply_core_event(CoreEvent::ArenaSessionLoaded { session }, window, cx);
+            });
+        };
+        window.render_frame(cx);
+        scroll.set_offset(point(px(0.), px(-120.)));
+        window.render_frame(cx);
+        let scrolled = scroll.offset().y;
+        assert!(scrolled < px(-10.));
+
+        // Another window asked for this run: nothing here may move.
+        load(&first, false, window, cx);
+        assert_eq!(scroll.offset().y, scrolled);
+        assert_eq!(composer.read(cx).value().to_string(), "");
+        assert_eq!(
+            view.read(cx).state().arena_session.as_ref().unwrap().id,
+            shown.id
+        );
+
+        load(&first, true, window, cx);
+        assert_eq!(scroll.offset().y, px(0.));
+        assert_eq!(composer.read(cx).value().to_string(), first.prompt);
+
+        // An untouched restored prompt follows the run on screen.
+        load(&second, true, window, cx);
+        assert_eq!(composer.read(cx).value().to_string(), second.prompt);
+
+        // Text the user wrote stays.
+        composer.update(cx, |s, cx| s.set_value("My own draft", window, cx));
+        load(&first, true, window, cx);
+        assert_eq!(composer.read(cx).value().to_string(), "My own draft");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn arena_history_stops_loading_when_the_list_fails(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Arena;
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("arena-history-toggle", cx);
+        view.update(cx, |v, cx| {
+            assert!(!v.state().arena_history.load_failed);
+            v.apply_core_event(CoreEvent::ArenaSessionsListFailed, window, cx);
+            assert!(v.state().arena_history.load_failed);
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("arena-history").is_some());
+
+        // Opening the list again asks again and waits for the new answer.
+        window.click("arena-history-toggle", cx);
+        window.render_frame(cx);
+        window.click("arena-history-toggle", cx);
+        assert!(!view.read(cx).state().arena_history.load_failed);
+    })
+    .unwrap();
+}
