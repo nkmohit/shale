@@ -52,8 +52,8 @@ pub use diff::{
 pub use error::{CoreError, CoreResult};
 pub use events::{
     AppCommand, AppPreferences, ArenaTarget, AutoTitleMode, ConversationSummary, CoreEvent,
-    DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DiscoveredRuntimeSummary, ExportFormat, GlobalHotkeyState,
-    GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgeCitation,
+    DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DiscoveredRuntimeSummary, ExportFormat, ExternalAppKind,
+    GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgeCitation,
     KnowledgeEmbeddingConfig, KnowledgeFolderSummary, KnowledgePreviewHit, NotificationLevel,
     SendMode, UpdateCheckStatus,
 };

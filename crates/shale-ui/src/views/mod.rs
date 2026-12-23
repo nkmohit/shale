@@ -33,9 +33,9 @@ use gpui_kit::{
 };
 use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
-    ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, Folder, FolderId, MAX_ARENA_COLUMNS,
-    MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpTransport,
-    MentionCategory, Message, MessageId, ModelParams, NotificationLevel, PresetId,
+    ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, ExternalAppKind, Folder, FolderId,
+    MAX_ARENA_COLUMNS, MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig,
+    McpTransport, MentionCategory, Message, MessageId, ModelParams, NotificationLevel, PresetId,
     PromptBuiltinContext, PromptCategory, PromptImportMode, PromptTemplate, PromptVariable,
     ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ShaleThemeTokens, ThemeAppearance,
     ToolApprovalState, ToolCallId, builtin_presets, decode_base64_utf8, encode_base64,
@@ -88,15 +88,6 @@ pub enum McpFormTransport {
     Stdio,
     /// Remote or local HTTP / SSE MCP server.
     Http,
-}
-
-/// External AI tools supported for direct one-click MCP config import.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum McpExternalImportSource {
-    ClaudeDesktop,
-    Cursor,
-    VsCode,
-    Zed,
 }
 
 /// A single key + masked-value secret row in the `Settings → MCP Servers` add/edit form.
@@ -2995,23 +2986,14 @@ impl ShaleRootView {
         cx.notify();
     }
 
-    /// Emits [`AppCommand::ImportExternalConfig`] for a platform-standard external AI tool config
-    /// path (metadata-only path construction; zero disk I/O in `shale-ui`).
-    pub(crate) fn import_mcp_from_external_source(
+    /// Emits [`AppCommand::ImportDefaultExternalConfig`]; the engine resolves the app's
+    /// platform-standard config path, which depends on the process environment.
+    pub(crate) fn import_mcp_from_external_app(
         &mut self,
-        source: McpExternalImportSource,
+        app: ExternalAppKind,
         cx: &mut Context<Self>,
     ) {
-        let Some(source_path) = default_external_config_path_for(source) else {
-            self.state.push_notification(
-                NotificationLevel::Warning,
-                "Home directory unavailable",
-                "Could not locate your home directory. Enter the config file path manually below.",
-            );
-            cx.notify();
-            return;
-        };
-        self.emit_command(AppCommand::ImportExternalConfig { source_path });
+        self.emit_command(AppCommand::ImportDefaultExternalConfig { app });
         cx.notify();
     }
 
@@ -5934,73 +5916,6 @@ impl Render for ShaleRootView {
 
         root.into_any_element()
     }
-}
-
-/// Computes the platform-standard external config path for an AI tool without performing any
-/// filesystem I/O. Returns `None` if no home / roaming config directory environment variable is set.
-pub(crate) fn default_external_config_path_for(source: McpExternalImportSource) -> Option<String> {
-    let home = || {
-        std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(std::path::PathBuf::from)
-    };
-    let windows_roaming_dir = || {
-        std::env::var_os("APPDATA")
-            .map(std::path::PathBuf::from)
-            .or_else(|| home().map(|h| h.join("AppData").join("Roaming")))
-    };
-
-    let path = match source {
-        McpExternalImportSource::ClaudeDesktop => {
-            if cfg!(target_os = "macos") {
-                home()?
-                    .join("Library")
-                    .join("Application Support")
-                    .join("Claude")
-                    .join("claude_desktop_config.json")
-            } else if cfg!(target_os = "windows") {
-                windows_roaming_dir()?
-                    .join("Claude")
-                    .join("claude_desktop_config.json")
-            } else {
-                home()?
-                    .join(".config")
-                    .join("Claude")
-                    .join("claude_desktop_config.json")
-            }
-        }
-        McpExternalImportSource::Cursor => home()?.join(".cursor").join("mcp.json"),
-        McpExternalImportSource::VsCode => {
-            if cfg!(target_os = "macos") {
-                home()?
-                    .join("Library")
-                    .join("Application Support")
-                    .join("Code")
-                    .join("User")
-                    .join("mcp.json")
-            } else if cfg!(target_os = "windows") {
-                windows_roaming_dir()?
-                    .join("Code")
-                    .join("User")
-                    .join("mcp.json")
-            } else {
-                home()?
-                    .join(".config")
-                    .join("Code")
-                    .join("User")
-                    .join("mcp.json")
-            }
-        }
-        McpExternalImportSource::Zed => {
-            if cfg!(target_os = "windows") {
-                windows_roaming_dir()?.join("Zed").join("settings.json")
-            } else {
-                home()?.join(".config").join("zed").join("settings.json")
-            }
-        }
-    };
-
-    Some(path.to_string_lossy().into_owned())
 }
 
 /// Extracts the `scheme://authority` prefix from an HTTP(S) URL for target-change comparison.

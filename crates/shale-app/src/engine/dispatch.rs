@@ -16,7 +16,7 @@ use super::conversations::{
 use super::costs::handle_update_monthly_budget;
 use super::import_export::{
     dispatch_export_artifact, handle_export_conversation, handle_import_auto,
-    handle_import_chatgpt, handle_import_external_config,
+    handle_import_chatgpt, handle_import_default_external_config, handle_import_external_config,
 };
 use super::knowledge::{
     handle_add_knowledge_folder, handle_list_indexed_files, handle_reindex_knowledge_folder,
@@ -464,6 +464,12 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Mcp, async move {
                 handle_import_external_config(&s, source_path).await;
+            });
+        }
+        AppCommand::ImportDefaultExternalConfig { app } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Mcp, async move {
+                handle_import_default_external_config(&s, app, |name| std::env::var_os(name)).await;
             });
         }
         AppCommand::DiscoverLocalRuntimes => {

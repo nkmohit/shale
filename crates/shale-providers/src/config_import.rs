@@ -8,8 +8,9 @@
 //! - Continue (`~/.continue/config.json` — `models`)
 //!
 //! # Security Guarantees
-//! - **Read-only & explicit**: [`default_external_config_paths`] only returns
-//!   candidate file locations as metadata and never touches the filesystem.
+//! - **Read-only & explicit**: [`default_external_config_paths`] and
+//!   [`external_config_path_from_env`] only compute candidate file locations
+//!   and never touch the filesystem.
 //! - **Zero plaintext secret persistence**: Secret-looking environment variables,
 //!   HTTP headers, and provider `apiKey` fields are stripped from non-secret
 //!   configs and isolated inside [`SecretKey`] wrappers so callers persist them
@@ -21,12 +22,14 @@
 //!   embedded URL credentials, and plaintext non-loopback `http://`.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fmt;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+pub use shale_core::events::ExternalAppKind;
 use shale_core::ids::ProviderId;
 use shale_core::mcp::{McpServerConfig, McpTransport};
 use shale_core::provider::{ProviderConfig, ProviderKind, SecretKey};
@@ -38,31 +41,6 @@ use crate::presets::{find_provider_preset, find_provider_preset_by_url};
 
 /// Maximum input JSON/JSONC byte length accepted by any config importer (4 MiB).
 pub const MAX_CONFIG_IMPORT_BYTES: usize = 4 * 1024 * 1024;
-
-/// External desktop app or IDE configuration format supported for import.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExternalAppKind {
-    ClaudeDesktop,
-    Cursor,
-    VsCode,
-    Zed,
-    Continue,
-}
-
-impl ExternalAppKind {
-    /// Human-readable application name.
-    #[must_use]
-    pub const fn display_name(self) -> &'static str {
-        match self {
-            Self::ClaudeDesktop => "Claude Desktop",
-            Self::Cursor => "Cursor",
-            Self::VsCode => "VS Code",
-            Self::Zed => "Zed",
-            Self::Continue => "Continue",
-        }
-    }
-}
 
 /// Target operating system for resolving standard external config locations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1725,17 +1703,74 @@ pub const fn current_target_platform() -> TargetPlatform {
     }
 }
 
+/// Resolves the default config file of `app` on `platform` from environment variables.
+///
+/// Taking the environment as a lookup function keeps this independent of process-wide
+/// state, so every platform's rules can be exercised on any host. Empty variables count
+/// as unset. Returns `None` when no variable identifies the required directory.
+///
+/// - **Linux**: `$XDG_CONFIG_HOME` when it is absolute, otherwise `$HOME/.config`.
+/// - **macOS**: `$HOME/Library/Application Support`, except Zed, which uses `$HOME/.config`.
+/// - **Windows**: `%APPDATA%`, otherwise `AppData\Roaming` in the user profile.
+///
+/// Cursor and Continue keep their config in a dot directory in the home directory on
+/// every platform.
+///
+/// Strictly metadata-only: performs zero filesystem I/O.
+#[must_use]
+pub fn external_config_path_from_env(
+    app: ExternalAppKind,
+    platform: TargetPlatform,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> Option<PathBuf> {
+    let dir_var = |name: &str| {
+        env(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    let home = || match platform {
+        // Git for Windows and MSYS2 shells export a `HOME` that can differ from the profile
+        // directory native apps use, so `USERPROFILE` is authoritative on Windows.
+        TargetPlatform::Windows => dir_var("USERPROFILE").or_else(|| dir_var("HOME")),
+        TargetPlatform::MacOs | TargetPlatform::Linux => dir_var("HOME"),
+    };
+    let app_config_dir = || match platform {
+        TargetPlatform::MacOs => Some(home()?.join("Library").join("Application Support")),
+        // The XDG Base Directory spec requires relative values to be ignored. `has_root`
+        // equals `is_absolute` on Unix, and also accepts `/dir` when tests run on Windows.
+        TargetPlatform::Linux => dir_var("XDG_CONFIG_HOME")
+            .filter(|dir| dir.has_root())
+            .or_else(|| Some(home()?.join(".config"))),
+        TargetPlatform::Windows => {
+            dir_var("APPDATA").or_else(|| Some(home()?.join("AppData").join("Roaming")))
+        }
+    };
+
+    let path = match app {
+        ExternalAppKind::ClaudeDesktop => app_config_dir()?
+            .join("Claude")
+            .join("claude_desktop_config.json"),
+        ExternalAppKind::Cursor => home()?.join(".cursor").join("mcp.json"),
+        ExternalAppKind::VsCode => app_config_dir()?.join("Code").join("User").join("mcp.json"),
+        ExternalAppKind::Zed => match platform {
+            TargetPlatform::MacOs => home()?.join(".config").join("zed"),
+            TargetPlatform::Linux => app_config_dir()?.join("zed"),
+            TargetPlatform::Windows => app_config_dir()?.join("Zed"),
+        }
+        .join("settings.json"),
+        ExternalAppKind::Continue => home()?.join(".continue").join("config.json"),
+    };
+    Some(path)
+}
+
 /// Returns platform-standard candidate external config paths for the current OS.
+///
+/// Apps whose location cannot be determined from the environment are omitted.
 ///
 /// Strictly metadata-only: **never** opens, stats, or reads any file from disk.
 #[must_use]
 pub fn default_external_config_paths() -> Vec<ExternalConfigCandidate> {
-    let platform = current_target_platform();
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("~"));
-    external_config_paths_for_platform(platform, &home)
+    external_config_candidates(current_target_platform(), |name| std::env::var_os(name))
 }
 
 /// Returns deterministic candidate external config paths for any target
@@ -1747,93 +1782,46 @@ pub fn external_config_paths_for_platform(
     platform: TargetPlatform,
     home_dir: &Path,
 ) -> Vec<ExternalConfigCandidate> {
-    let claude_path = match platform {
-        TargetPlatform::MacOs => home_dir
-            .join("Library")
-            .join("Application Support")
-            .join("Claude")
-            .join("claude_desktop_config.json"),
-        TargetPlatform::Linux => home_dir
-            .join(".config")
-            .join("Claude")
-            .join("claude_desktop_config.json"),
-        TargetPlatform::Windows => home_dir
-            .join("AppData")
-            .join("Roaming")
-            .join("Claude")
-            .join("claude_desktop_config.json"),
-    };
+    external_config_candidates(platform, |name| {
+        matches!(name, "HOME" | "USERPROFILE").then(|| home_dir.as_os_str().to_owned())
+    })
+}
 
-    let cursor_path = home_dir.join(".cursor").join("mcp.json");
-
-    let vscode_path = match platform {
-        TargetPlatform::MacOs => home_dir
-            .join("Library")
-            .join("Application Support")
-            .join("Code")
-            .join("User")
-            .join("mcp.json"),
-        TargetPlatform::Linux => home_dir
-            .join(".config")
-            .join("Code")
-            .join("User")
-            .join("mcp.json"),
-        TargetPlatform::Windows => home_dir
-            .join("AppData")
-            .join("Roaming")
-            .join("Code")
-            .join("User")
-            .join("mcp.json"),
-    };
-
-    let zed_path = match platform {
-        TargetPlatform::MacOs | TargetPlatform::Linux => {
-            home_dir.join(".config").join("zed").join("settings.json")
-        }
-        TargetPlatform::Windows => home_dir
-            .join("AppData")
-            .join("Roaming")
-            .join("Zed")
-            .join("settings.json"),
-    };
-
-    let continue_path = home_dir.join(".continue").join("config.json");
-
-    vec![
-        ExternalConfigCandidate {
-            app: ExternalAppKind::ClaudeDesktop,
-            display_name: "Claude Desktop".to_owned(),
-            platform,
-            path: claude_path,
-            description: "MCP stdio server definitions (`mcpServers`)".to_owned(),
-        },
-        ExternalConfigCandidate {
-            app: ExternalAppKind::Cursor,
-            display_name: "Cursor".to_owned(),
-            platform,
-            path: cursor_path,
-            description: "MCP stdio and HTTP/SSE server definitions (`mcpServers`)".to_owned(),
-        },
-        ExternalConfigCandidate {
-            app: ExternalAppKind::VsCode,
-            display_name: "VS Code".to_owned(),
-            platform,
-            path: vscode_path,
-            description: "User MCP server definitions (`servers`)".to_owned(),
-        },
-        ExternalConfigCandidate {
-            app: ExternalAppKind::Zed,
-            display_name: "Zed".to_owned(),
-            platform,
-            path: zed_path,
-            description: "MCP `context_servers` and OpenAI-compatible `language_models`".to_owned(),
-        },
-        ExternalConfigCandidate {
-            app: ExternalAppKind::Continue,
-            display_name: "Continue".to_owned(),
-            platform,
-            path: continue_path,
-            description: "Provider and model configurations (`models`)".to_owned(),
-        },
+fn external_config_candidates(
+    platform: TargetPlatform,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> Vec<ExternalConfigCandidate> {
+    [
+        (
+            ExternalAppKind::ClaudeDesktop,
+            "MCP stdio server definitions (`mcpServers`)",
+        ),
+        (
+            ExternalAppKind::Cursor,
+            "MCP stdio and HTTP/SSE server definitions (`mcpServers`)",
+        ),
+        (
+            ExternalAppKind::VsCode,
+            "User MCP server definitions (`servers`)",
+        ),
+        (
+            ExternalAppKind::Zed,
+            "MCP `context_servers` and OpenAI-compatible `language_models`",
+        ),
+        (
+            ExternalAppKind::Continue,
+            "Provider and model configurations (`models`)",
+        ),
     ]
+    .into_iter()
+    .filter_map(|(app, description)| {
+        Some(ExternalConfigCandidate {
+            app,
+            display_name: app.display_name().to_owned(),
+            platform,
+            path: external_config_path_from_env(app, platform, &env)?,
+            description: description.to_owned(),
+        })
+    })
+    .collect()
 }

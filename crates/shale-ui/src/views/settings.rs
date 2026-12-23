@@ -15,10 +15,10 @@ use gpui_kit::{
     Styled as _, Window, div, prelude::*, px, relative,
 };
 use shale_core::{
-    AppCommand, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat, GlobalHotkeyState,
-    McpServerStatus, McpTransport, NotificationLevel, PromptCategory, PromptImportMode,
-    ProviderKind, ReasoningEffort, SecretKey, ShaleThemeTokens, ThemeAppearance, UpdateCheckStatus,
-    builtin_presets, discover_template_variables,
+    AppCommand, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat, ExternalAppKind,
+    GlobalHotkeyState, McpServerStatus, McpTransport, NotificationLevel, PromptCategory,
+    PromptImportMode, ProviderKind, ReasoningEffort, SecretKey, ShaleThemeTokens, ThemeAppearance,
+    UpdateCheckStatus, builtin_presets, discover_template_variables,
 };
 
 use crate::state::{
@@ -30,7 +30,7 @@ use crate::theme::{
     core_rgba_to_hsla, format_number, format_usd, kbd_chip, platform_shortcut, provider_dot,
     provider_dot_color, tabular_mono_features,
 };
-use crate::views::{McpExternalImportSource, McpFormTransport, ShaleRootView, keyed_focus_handle};
+use crate::views::{McpFormTransport, ShaleRootView, keyed_focus_handle};
 
 impl ShaleRootView {
     pub(crate) fn render_settings(
@@ -1416,8 +1416,8 @@ impl ShaleRootView {
                             .icon(IconName::FolderOpen)
                             .label("Claude Desktop")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.import_mcp_from_external_source(
-                                    McpExternalImportSource::ClaudeDesktop,
+                                this.import_mcp_from_external_app(
+                                    ExternalAppKind::ClaudeDesktop,
                                     cx,
                                 );
                             })),
@@ -1429,8 +1429,8 @@ impl ShaleRootView {
                             .icon(IconName::FolderOpen)
                             .label("Cursor")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.import_mcp_from_external_source(
-                                    McpExternalImportSource::Cursor,
+                                this.import_mcp_from_external_app(
+                                    ExternalAppKind::Cursor,
                                     cx,
                                 );
                             })),
@@ -1442,8 +1442,8 @@ impl ShaleRootView {
                             .icon(IconName::FolderOpen)
                             .label("VS Code")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.import_mcp_from_external_source(
-                                    McpExternalImportSource::VsCode,
+                                this.import_mcp_from_external_app(
+                                    ExternalAppKind::VsCode,
                                     cx,
                                 );
                             })),
@@ -1455,8 +1455,8 @@ impl ShaleRootView {
                             .icon(IconName::FolderOpen)
                             .label("Zed")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.import_mcp_from_external_source(
-                                    McpExternalImportSource::Zed,
+                                this.import_mcp_from_external_app(
+                                    ExternalAppKind::Zed,
                                     cx,
                                 );
                             })),

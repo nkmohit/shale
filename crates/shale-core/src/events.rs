@@ -32,6 +32,31 @@ pub enum ExportFormat {
     Json,
 }
 
+/// External desktop app or IDE configuration format supported for import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalAppKind {
+    ClaudeDesktop,
+    Cursor,
+    VsCode,
+    Zed,
+    Continue,
+}
+
+impl ExternalAppKind {
+    /// Human-readable application name.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::ClaudeDesktop => "Claude Desktop",
+            Self::Cursor => "Cursor",
+            Self::VsCode => "VS Code",
+            Self::Zed => "Zed",
+            Self::Continue => "Continue",
+        }
+    }
+}
+
 /// Severity level for transient UI toast notifications.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -641,6 +666,10 @@ pub enum AppCommand {
     ImportAuto { source_path: String },
     /// Imports MCP servers and/or provider configs from an external app/IDE JSON file.
     ImportExternalConfig { source_path: String },
+    /// Imports an external app's config from its default location on this platform.
+    ///
+    /// The engine resolves the path because it depends on environment variables.
+    ImportDefaultExternalConfig { app: ExternalAppKind },
     /// Concurrently probes local loopback inference runtimes (Ollama, LM Studio, vLLM, etc.).
     DiscoverLocalRuntimes,
     /// Registers and indexes a local folder into the offline knowledge base.
