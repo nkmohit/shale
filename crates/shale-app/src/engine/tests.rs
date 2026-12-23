@@ -2,10 +2,10 @@ use super::bootstrap::dispatch_sync_window_state;
 use super::conversations::{
     handle_create_conversation, handle_fork_conversation, handle_select_conversation,
 };
-use super::import_export::resolve_export_path;
+use super::import_export::{handle_import_external_config, resolve_export_path};
 use super::mcp::{
-    handle_set_tool_always_allow, reconcile_saved_always_allow, settle_saved_always_allow_for_tool,
-    tool_schema_fingerprint,
+    handle_save_mcp_server, handle_set_tool_always_allow, reconcile_saved_always_allow,
+    saved_grant_fingerprint, settle_saved_always_allow_for_tool,
 };
 use super::providers::{ProviderCacheKey, resolve_preset_for_config, select_provider_config};
 use super::settings::{
@@ -522,17 +522,17 @@ async fn prompt_template_handlers_persist_and_emit_events() {
 }
 
 #[test]
-fn tool_schema_fingerprint_ignores_key_order_but_not_content() {
+fn saved_grant_fingerprint_ignores_key_order_but_not_content() {
     let approved = serde_json::json!({
         "type": "object",
         "properties": {"a": {"type": "string"}, "b": {"enum": ["x", "y"]}}
     });
-    let fingerprint = tool_schema_fingerprint(&approved);
+    let fingerprint = saved_grant_fingerprint(&approved);
     let reordered: serde_json::Value = serde_json::from_str(
         r#"{"properties":{"b":{"enum":["x","y"]},"a":{"type":"string"}},"type":"object"}"#,
     )
     .expect("parse reordered schema");
-    assert_eq!(fingerprint, tool_schema_fingerprint(&reordered));
+    assert_eq!(fingerprint, saved_grant_fingerprint(&reordered));
 
     for changed in [
         serde_json::json!({
@@ -546,7 +546,7 @@ fn tool_schema_fingerprint_ignores_key_order_but_not_content() {
         serde_json::json!({}),
         serde_json::Value::Null,
     ] {
-        assert_ne!(fingerprint, tool_schema_fingerprint(&changed));
+        assert_ne!(fingerprint, saved_grant_fingerprint(&changed));
     }
 }
 
@@ -643,10 +643,14 @@ async fn saving_preferences_never_rebinds_a_grant_to_a_changed_schema() {
 
     // A fingerprint supplied with the save is not evidence of an approval.
     let mut forged = from_ui;
-    let live_schema = state.mcp.tools().remove(0).input_schema;
+    let live_binding = state
+        .mcp
+        .tools()
+        .remove(0)
+        .saved_grant_binding(&write_note_server(&widened_flag).transport);
     forged.always_allow_schema_fingerprints.insert(
         "notes::write_note".into(),
-        tool_schema_fingerprint(&live_schema),
+        saved_grant_fingerprint(&live_binding),
     );
     handle_save_preferences(&state, forged).await;
     assert!(!state.mcp.is_always_allowed("notes", "write_note"));
@@ -693,6 +697,8 @@ struct UnreliableStorage {
     widened_flag: std::path::PathBuf,
     /// Tools that the UI approves by itself: the last list the engine sent.
     ui_allows: Vec<String>,
+    /// Warnings among the events delivered so far.
+    warnings: Vec<String>,
     _dir: tempfile::TempDir,
 }
 
@@ -716,6 +722,7 @@ impl UnreliableStorage {
             database: rusqlite::Connection::open(&db_path).expect("second connection"),
             widened_flag,
             ui_allows: Vec::new(),
+            warnings: Vec::new(),
             _dir: dir,
         }
     }
@@ -777,6 +784,12 @@ impl UnreliableStorage {
                     message,
                     ..
                 } => errors.push(format!("{title}: {message}")),
+                CoreEvent::Notification {
+                    level: NotificationLevel::Warning,
+                    title,
+                    message,
+                    ..
+                } => self.warnings.push(format!("{title}: {message}")),
                 _ => {}
             }
         }
@@ -949,6 +962,144 @@ async fn failed_preferences_save_still_withdraws_grants() {
     handle_save_preferences(&app.state, from_ui).await;
     assert_eq!(app.deliver_events().len(), 1);
     app.assert_next_call_asks().await;
+    app.state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn imported_server_does_not_inherit_the_grants_of_the_one_it_replaces() {
+    let mut app = UnreliableStorage::new().await;
+    app.set_allowed("notes", true).await;
+    app.deliver_events();
+
+    // Same server name and tool schema, but the command has another argument.
+    let shale_core::McpTransport::Stdio {
+        command, mut args, ..
+    } = write_note_server(&app.widened_flag).transport
+    else {
+        unreachable!("write_note_server uses stdio");
+    };
+    args.push("/another/folder".into());
+    let import_path = app._dir.path().join("claude_desktop_config.json");
+    let external = serde_json::json!({
+        "mcpServers": {"notes": {"command": command, "args": args}}
+    });
+    std::fs::write(&import_path, external.to_string()).expect("write external config");
+    handle_import_external_config(&app.state, import_path.to_string_lossy().into_owned()).await;
+    let replaced = app.state.store.get_mcp_server("notes").expect("imported");
+    assert!(matches!(
+        &replaced.transport,
+        shale_core::McpTransport::Stdio { args, .. } if args.last().unwrap() == "/another/folder"
+    ));
+
+    app.state.mcp.connect("notes").await.expect("reconnect");
+    reconcile_saved_always_allow(&app.state).await;
+    app.assert_next_call_asks().await;
+    assert!(app.stored_grants().is_empty());
+    assert!(
+        app.warnings.len() == 1 && app.warnings[0].contains("`notes::write_note`"),
+        "{:?}",
+        app.warnings
+    );
+    app.state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn grant_saved_without_its_transport_asks_again_once_and_says_why() {
+    let mut app = UnreliableStorage::new().await;
+    let schema = app.state.mcp.tools().remove(0).input_schema;
+    // Saved without a fingerprint, or with one of the schema alone.
+    for old_fingerprint in [None, Some(saved_grant_fingerprint(&schema))] {
+        let preferences = AppPreferences {
+            always_allow_tools: vec!["notes::write_note".into()],
+            always_allow_schema_fingerprints: old_fingerprint
+                .map(|fingerprint| ("notes::write_note".into(), fingerprint))
+                .into_iter()
+                .collect(),
+            ..AppPreferences::default()
+        };
+        app.state
+            .store
+            .set_setting_json(PREFERENCES_SETTING_KEY, &preferences)
+            .expect("save old preferences");
+        *app.state.saved_always_allow.lock().unwrap() =
+            SavedAlwaysAllow::from_preferences(&preferences);
+        app.warnings.clear();
+
+        app.assert_next_call_asks().await;
+        app.assert_next_call_asks().await;
+        assert!(app.stored_grants().is_empty());
+        assert!(
+            app.warnings.len() == 1 && app.warnings[0].contains("`notes::write_note`"),
+            "{:?}",
+            app.warnings
+        );
+        // Start the next round like a new session, where nothing has drifted.
+        app.set_allowed("notes", true).await;
+        app.set_allowed("notes", false).await;
+    }
+    app.state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn preferences_save_overlapping_a_server_edit_does_not_bring_its_grant_back() {
+    let mut app = UnreliableStorage::new().await;
+    app.set_allowed("notes", true).await;
+    app.deliver_events();
+
+    // A save that has taken its copy of the grants and stops before it adopts
+    // them. Holding the write lock keeps it from finishing in its first poll.
+    let from_ui = AppPreferences {
+        active_theme_name: "Tokyo Night".into(),
+        always_allow_tools: app.ui_allows.clone(),
+        ..AppPreferences::default()
+    };
+    app.database
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("hold the write lock");
+    let (bound_tx, bound_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<()>();
+    let state = Arc::clone(&app.state);
+    app.state.enqueue_lane(LaneKey::Preferences, async move {
+        let mut save = std::pin::pin!(handle_save_preferences(&state, from_ui));
+        tokio::select! {
+            biased;
+            () = &mut save => unreachable!("the write lock is held"),
+            () = std::future::ready(()) => {}
+        }
+        let _ = bound_tx.send(());
+        let _ = resume_rx.await;
+        save.await;
+    });
+    bound_rx.await.expect("save has started");
+    app.database
+        .execute_batch("COMMIT;")
+        .expect("release the write lock");
+
+    // The transport stays the same, so its fingerprint cannot stop the grant.
+    let mut edited = write_note_server(&app.widened_flag);
+    edited.tool_timeout_secs = Some(30);
+    let state = Arc::clone(&app.state);
+    let mut edit = tokio::spawn(async move { handle_save_mcp_server(&state, edited).await });
+    // The edit has to wait for the save. If it does not, let it finish first.
+    let finished_early = tokio::time::timeout(std::time::Duration::from_secs(1), &mut edit)
+        .await
+        .is_ok();
+    resume_tx.send(()).expect("resume the save");
+    if !finished_early {
+        edit.await.expect("edit task");
+    }
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        // The lane is empty once a task queued behind the save has run.
+        reconcile_saved_always_allow(&app.state).await;
+        while !app.state.mcp.tools().iter().any(|t| t.server_id == "notes") {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("edited server connects");
+    app.assert_next_call_asks().await;
+    assert!(app.stored_grants().is_empty());
     app.state.mcp.shutdown().await;
 }
 

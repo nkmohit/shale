@@ -202,8 +202,9 @@ pub struct AppPreferences {
     /// Canonical server-scoped `"{server_id}::{tool_name}"` allowlist keys.
     /// Bare tool names without a server scope are rejected by [`Self::sanitize`].
     pub always_allow_tools: Vec<String>,
-    /// SHA-256 fingerprint of the tool input schema the user approved, per
-    /// [`Self::always_allow_tools`] key.
+    /// SHA-256 fingerprint of what the user approved, per
+    /// [`Self::always_allow_tools`] key: the tool input schema and the server
+    /// transport, as in [`crate::McpToolSpec::saved_grant_binding`].
     ///
     /// Owned by the engine, which ignores the value in
     /// [`AppCommand::SavePreferences`]. A key without a fingerprint (saved by an

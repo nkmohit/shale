@@ -487,13 +487,13 @@ pub(super) async fn persist_tool_calls(
     }
 }
 
-/// Persisted `Always allow` keys with the schema each one was approved for.
+/// Persisted `Always allow` keys with what each one was approved for.
 #[derive(Debug, Clone, Default)]
 pub(super) struct SavedAlwaysAllow {
     keys: Vec<String>,
     /// Missing for keys saved before fingerprints existed. Such a key can never
     /// be matched to a live tool, so it does not grant anything.
-    schema_fingerprints: BTreeMap<String, String>,
+    fingerprints: BTreeMap<String, String>,
     /// Keys withdrawn here whose removal has not reached the disk yet. A failed
     /// write leaves the old entry there, so later writes must drop it instead of
     /// reading the grant back in.
@@ -504,7 +504,7 @@ impl SavedAlwaysAllow {
     pub(super) fn from_preferences(preferences: &AppPreferences) -> Self {
         Self {
             keys: preferences.always_allow_tools.clone(),
-            schema_fingerprints: preferences.always_allow_schema_fingerprints.clone(),
+            fingerprints: preferences.always_allow_schema_fingerprints.clone(),
             unsaved_withdrawals: HashSet::new(),
         }
     }
@@ -513,29 +513,29 @@ impl SavedAlwaysAllow {
         self.keys
     }
 
-    fn record_grant(&mut self, key: &str, schema_fingerprint: String) {
+    fn record_grant(&mut self, key: &str, fingerprint: String) {
         self.unsaved_withdrawals.remove(key);
         if !self.keys.iter().any(|saved| saved == key) {
             self.keys.push(key.to_owned());
         }
-        self.schema_fingerprints
-            .insert(key.to_owned(), schema_fingerprint);
+        self.fingerprints.insert(key.to_owned(), fingerprint);
     }
 
     fn withdraw(&mut self, key: &str) {
         self.keys.retain(|saved| saved != key);
-        self.schema_fingerprints.remove(key);
+        self.fingerprints.remove(key);
         self.unsaved_withdrawals.insert(key.to_owned());
     }
 }
 
-/// SHA-256 of `schema` serialized with object keys in sorted order.
+/// SHA-256 of a [`shale_core::McpToolSpec::saved_grant_binding`] serialized with
+/// object keys in sorted order.
 ///
 /// `serde_json` keeps the key order the server sent, and a server may list the
 /// same properties in a different order after a restart, so keys are sorted to
 /// agree with the order-insensitive comparison in the approval gate. Array order
 /// stays significant there and here.
-pub(super) fn tool_schema_fingerprint(schema: &Value) -> String {
+pub(super) fn saved_grant_fingerprint(binding: &Value) -> String {
     fn with_sorted_keys(value: &Value) -> Value {
         match value {
             Value::Object(map) => {
@@ -552,12 +552,15 @@ pub(super) fn tool_schema_fingerprint(schema: &Value) -> String {
             scalar => scalar.clone(),
         }
     }
-    sha256_hex(with_sorted_keys(schema).to_string().as_bytes())
+    sha256_hex(with_sorted_keys(binding).to_string().as_bytes())
 }
 
-/// Writes the pending withdrawals, plus `granted` as a key with its schema
-/// fingerprint, to the saved preferences. Returns the preferences on disk, less
-/// any grants withdrawn during the write.
+/// Writes the pending withdrawals, plus `granted` as a key with its
+/// fingerprint, to the saved preferences. Returns the preferences on disk.
+///
+/// Must run on the preferences lane, like every change to the saved grants. A
+/// save that is in progress would otherwise adopt its older list afterwards and
+/// bring a withdrawn grant back.
 ///
 /// On failure nothing on disk changed and the withdrawals stay pending for the
 /// next write. The caller decides what that means for a new grant.
@@ -567,14 +570,13 @@ async fn write_always_allow_change(
 ) -> Result<AppPreferences, String> {
     let withdrawals = state.saved_always_allow().unsaved_withdrawals;
     let store = Arc::clone(&state.store);
-    let removed = withdrawals.clone();
-    let mut preferences = tokio::task::spawn_blocking(move || {
+    let preferences = tokio::task::spawn_blocking(move || {
         let mut prefs = store
             .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)?
             .unwrap_or_default();
         prefs
             .always_allow_tools
-            .retain(|key| !removed.contains(key));
+            .retain(|key| !withdrawals.contains(key));
         if let Some((key, fingerprint)) = granted {
             prefs.always_allow_tools.push(key.clone());
             prefs
@@ -591,19 +593,7 @@ async fn write_always_allow_change(
     .map_err(|err| err.to_string())?;
 
     if let Ok(mut saved) = state.saved_always_allow.lock() {
-        // Server edits withdraw grants outside the preferences lane, so more
-        // withdrawals may have arrived during the write.
-        let arrived_during_write: Vec<String> = saved
-            .unsaved_withdrawals
-            .difference(&withdrawals)
-            .cloned()
-            .collect();
         *saved = SavedAlwaysAllow::from_preferences(&preferences);
-        for key in arrived_during_write {
-            saved.withdraw(&key);
-        }
-        preferences.always_allow_tools.clone_from(&saved.keys);
-        preferences.sanitize();
     }
     Ok(preferences)
 }
@@ -640,29 +630,48 @@ async fn prune_saved_always_allow(state: &Arc<EngineState>, is_removed: impl Fn(
     state.emit(CoreEvent::PreferencesLoaded { preferences });
 }
 
-pub(super) async fn prune_saved_always_allow_for_server(state: &Arc<EngineState>, server_id: &str) {
-    prune_saved_always_allow(state, |key| {
-        parse_scoped_tool_key(key).is_some_and(|(sid, _)| sid == server_id)
-    })
-    .await;
-}
-
-/// Re-applies saved grants whose tool still has the approved schema, and prunes
-/// the ones whose tool changed.
+/// Runs `work` on the preferences lane, so that it cannot interleave with a
+/// preferences save or a new grant, and waits until it is finished.
 ///
-/// Runs on the preferences lane so that it cannot interleave with a preferences
-/// save or a new grant. Resolves once the reconciliation is finished.
-pub(super) async fn reconcile_saved_always_allow(state: &Arc<EngineState>) {
+/// Must not be called from that lane, which would wait for itself.
+async fn run_on_preferences_lane(
+    state: &Arc<EngineState>,
+    work: impl Future<Output = ()> + Send + 'static,
+) {
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let lane_state = Arc::clone(state);
     state.enqueue_lane(LaneKey::Preferences, async move {
-        let saved = lane_state.saved_always_allow();
-        let stale = lane_state.restore_verified_always_allow(&saved);
-        prune_saved_always_allow(&lane_state, |key| stale.contains(key)).await;
+        work.await;
         let _ = done_tx.send(());
     });
     // An error means that the engine is shutting down and dropped the task.
     let _ = done_rx.await;
+}
+
+/// Withdraws every saved grant for a server that was edited or deleted.
+/// Resolves once that is finished.
+pub(super) async fn prune_saved_always_allow_for_server(state: &Arc<EngineState>, server_id: &str) {
+    let lane_state = Arc::clone(state);
+    let server_id = server_id.to_owned();
+    run_on_preferences_lane(state, async move {
+        prune_saved_always_allow(&lane_state, |key| {
+            parse_scoped_tool_key(key).is_some_and(|(sid, _)| sid == server_id)
+        })
+        .await;
+    })
+    .await;
+}
+
+/// Re-applies saved grants whose tool and server are still the approved ones.
+/// Prunes the others and tells the user. Resolves once that is finished.
+pub(super) async fn reconcile_saved_always_allow(state: &Arc<EngineState>) {
+    let lane_state = Arc::clone(state);
+    run_on_preferences_lane(state, async move {
+        let saved = lane_state.saved_always_allow();
+        let stale = lane_state.restore_verified_always_allow(&saved);
+        prune_saved_always_allow(&lane_state, |key| stale.contains(key)).await;
+        lane_state.notify_stale_always_allow(&stale);
+    })
+    .await;
 }
 
 /// Settles the saved grant for one tool before its approval is requested.
@@ -707,8 +716,8 @@ pub(super) async fn handle_set_tool_always_allow(
     // a drifted grant.
     let granted = if allowed {
         match state.mcp.grant_always_allow(&server_id, &tool_name) {
-            Ok(schema) => {
-                let fingerprint = tool_schema_fingerprint(&schema);
+            Ok(binding) => {
+                let fingerprint = saved_grant_fingerprint(&binding);
                 if let Ok(mut saved) = state.saved_always_allow.lock() {
                     saved.record_grant(&canonical, fingerprint.clone());
                 }
@@ -883,7 +892,7 @@ impl EngineState {
         let saved = self.saved_always_allow();
         let mut preferences = self.current_preferences();
         preferences.always_allow_tools = saved.keys;
-        preferences.always_allow_schema_fingerprints = saved.schema_fingerprints;
+        preferences.always_allow_schema_fingerprints = saved.fingerprints;
         preferences
     }
 
@@ -897,10 +906,30 @@ impl EngineState {
         })
     }
 
-    /// Re-applies the grants in `saved` whose live tool still has the approved
-    /// schema and returns the keys that are stale: the tool changed, is gone, or
-    /// was saved without a fingerprint. Tools on servers that are not connected
-    /// cannot be checked yet, so they are neither granted nor returned.
+    /// Tells the user that saved grants were withdrawn without them asking for it.
+    fn notify_stale_always_allow(&self, stale: &HashSet<String>) {
+        if stale.is_empty() {
+            return;
+        }
+        let mut tools: Vec<String> = stale.iter().map(|key| format!("`{key}`")).collect();
+        tools.sort();
+        self.notify(
+            NotificationLevel::Warning,
+            "\"Always Allow\" Turned Off",
+            format!(
+                "Shale will ask again before it runs {}. The tool or its server is no longer the \
+                 one you allowed, or the permission was saved by an older version of Shale. You \
+                 can choose \"Always allow\" again the next time you are asked.",
+                tools.join(", ")
+            ),
+        );
+    }
+
+    /// Re-applies the grants in `saved` whose live tool and server are still the
+    /// approved ones and returns the keys that are stale: the tool or its server
+    /// changed, the tool is gone, or the key was saved without a fingerprint.
+    /// Tools on servers that are not connected cannot be checked yet, so they are
+    /// neither granted nor returned.
     pub(super) fn restore_verified_always_allow(
         &self,
         saved: &SavedAlwaysAllow,
@@ -912,12 +941,12 @@ impl EngineState {
                 let Some((server_id, tool_name)) = parse_scoped_tool_key(key) else {
                     return true;
                 };
-                let approved = saved.schema_fingerprints.get(*key);
+                let approved = saved.fingerprints.get(*key);
                 let restored = self
                     .mcp
-                    .restore_always_allow(server_id, tool_name, |schema| {
+                    .restore_always_allow(server_id, tool_name, |binding| {
                         approved
-                            .is_some_and(|expected| *expected == tool_schema_fingerprint(schema))
+                            .is_some_and(|expected| *expected == saved_grant_fingerprint(binding))
                     });
                 matches!(restored, Ok(false))
             })
@@ -931,14 +960,21 @@ impl EngineState {
     /// The list in a save is a snapshot held by the UI and may be out of date, so
     /// it can only withdraw grants. Fingerprints always come from the engine.
     pub(super) fn bind_always_allow_preferences(&self, preferences: &mut AppPreferences) {
-        preferences.always_allow_schema_fingerprints =
-            self.saved_always_allow().schema_fingerprints;
+        let saved = self.saved_always_allow();
+        preferences.always_allow_schema_fingerprints = saved.fingerprints;
         let stale =
             self.restore_verified_always_allow(&SavedAlwaysAllow::from_preferences(preferences));
         preferences
             .always_allow_tools
             .retain(|key| !stale.contains(key));
         preferences.sanitize();
+        // An out-of-date list can name tools that were withdrawn before. The user
+        // has already heard of those.
+        let newly_stale = stale
+            .into_iter()
+            .filter(|key| saved.keys.contains(key))
+            .collect();
+        self.notify_stale_always_allow(&newly_stale);
     }
 
     /// Adopts just-persisted preferences as the saved grants, revoking active

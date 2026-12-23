@@ -253,6 +253,22 @@ impl McpToolSpec {
     pub fn scoped_key(&self) -> String {
         scoped_tool_key(&self.server_id, &self.name)
     }
+
+    /// Everything a saved `Always allow` grant is bound to: this tool's input
+    /// schema and the `transport` of the server that offers it.
+    ///
+    /// The only place that decides this. Without the transport, a server that
+    /// replaces another one under the same id would inherit its grants by
+    /// offering the same schema. The transport is reduced to its secret-free
+    /// form: command, arguments and variable names, or URL without credentials
+    /// and query, and header names. A new secret value alone is not noticed.
+    #[must_use]
+    pub fn saved_grant_binding(&self, transport: &McpTransport) -> Value {
+        serde_json::json!({
+            "transport": transport.redacted_for_ui(),
+            "input_schema": self.input_schema,
+        })
+    }
 }
 
 /// Reason on `notifications/cancelled` and on [`ToolApprovalState::Cancelled`]
@@ -441,6 +457,57 @@ mod tests {
         }
         assert!(dbg.contains("mcp.example.com/v1"));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn saved_grant_binding_covers_the_transport_without_its_secrets() {
+        let tool = McpToolSpec {
+            server_id: "fs".into(),
+            name: "write_file".into(),
+            description: String::new(),
+            input_schema: serde_json::json!({"type": "object"}),
+        };
+        let stdio = |command: &str, arg: &str, token: &str| McpTransport::Stdio {
+            command: command.into(),
+            args: vec![arg.into()],
+            env: BTreeMap::from([("TOKEN".into(), token.into())]),
+        };
+        let http = |url: &str, token: &str| McpTransport::Http {
+            url: url.into(),
+            headers: BTreeMap::from([("Authorization".into(), token.into())]),
+        };
+
+        let local = tool.saved_grant_binding(&stdio("npx", "~/notes", "secret_1"));
+        let remote = tool.saved_grant_binding(&http("https://a.example/mcp?key=secret_1", "t1"));
+        assert!(!format!("{local}{remote}").contains("secret_1"));
+        assert_eq!(
+            local,
+            tool.saved_grant_binding(&stdio("npx", "~/notes", "secret_2"))
+        );
+        assert_eq!(
+            remote,
+            tool.saved_grant_binding(&http("https://a.example/mcp?key=secret_2", "t2"))
+        );
+
+        for other in [
+            stdio("npx", "~", "secret_1"),
+            stdio("other", "~/notes", "secret_1"),
+            http("https://a.example/mcp?key=secret_1", "t1"),
+        ] {
+            assert_ne!(local, tool.saved_grant_binding(&other));
+        }
+        assert_ne!(
+            remote,
+            tool.saved_grant_binding(&http("https://b.example/mcp?key=secret_1", "t1"))
+        );
+        let widened = McpToolSpec {
+            input_schema: serde_json::json!({}),
+            ..tool
+        };
+        assert_ne!(
+            local,
+            widened.saved_grant_binding(&stdio("npx", "~/notes", "secret_1"))
+        );
     }
 
     #[test]
