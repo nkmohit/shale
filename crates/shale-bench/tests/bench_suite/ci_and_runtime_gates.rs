@@ -276,7 +276,7 @@ fn readme_gallery_caption_matches_the_builtin_presets() {
     let readme = read_repo_doc("README.md");
     assert!(readme.contains(&format!("{total} Provider Presets")));
     assert!(readme.contains(&format!("{local} local runtimes")));
-    assert!(readme.contains(&format!("{} cloud and gateway presets", total - local)));
+    assert!(readme.contains(&format!("({} cloud + {local} local)", total - local)));
 }
 
 #[test]
