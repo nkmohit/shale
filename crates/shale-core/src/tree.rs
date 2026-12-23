@@ -372,6 +372,17 @@ pub struct Message {
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
+    /// Opaque fingerprint of the provider card and endpoint that wrote
+    /// [`reasoning`](Self::reasoning) and the reasoning in
+    /// [`ToolCallRecord::provider_state`]. Every provider sends stored reasoning
+    /// only to the same origin. `None` means unknown (older or imported
+    /// messages), and such reasoning is never sent.
+    ///
+    /// Never part of an exported or imported file: the value could reveal the
+    /// endpoint, and a file must not choose where reasoning goes. SQLite stores it
+    /// in its own column.
+    #[serde(skip)]
+    pub reasoning_origin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -403,6 +414,7 @@ impl Message {
             role: Role::User,
             content: content.into(),
             reasoning: None,
+            reasoning_origin: None,
             model_id: None,
             provider_id: None,
             attachments: Vec::new(),
@@ -431,6 +443,7 @@ impl Message {
             role: Role::Assistant,
             content: content.into(),
             reasoning: None,
+            reasoning_origin: None,
             model_id: Some(model_id.into()),
             provider_id: Some(provider_id),
             attachments: Vec::new(),
@@ -456,6 +469,7 @@ impl Message {
             role: Role::System,
             content: content.into(),
             reasoning: None,
+            reasoning_origin: None,
             model_id: None,
             provider_id: None,
             attachments: Vec::new(),
@@ -481,6 +495,7 @@ impl Message {
             role: Role::Tool,
             content: content.into(),
             reasoning: None,
+            reasoning_origin: None,
             model_id: None,
             provider_id: None,
             attachments: Vec::new(),
@@ -1024,6 +1039,7 @@ impl ConversationTree {
             role: target.role,
             content: new_content,
             reasoning: None,
+            reasoning_origin: None,
             model_id: target.model_id.clone(),
             provider_id: target.provider_id,
             attachments,

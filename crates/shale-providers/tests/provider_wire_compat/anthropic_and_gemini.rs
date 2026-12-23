@@ -115,6 +115,7 @@ async fn anthropic_interleaved_thinking_and_content_block_start_input() {
         "",
         MessageStatus::Complete,
     );
+    asst.reasoning_origin = provider.reasoning_origin();
     for (cid, args, out_text) in [
         ("toolu_1", json!({"path": "lib.rs", "line": 42}), "lib"),
         ("toolu_2", json!({"path": "main.rs"}), "main"),

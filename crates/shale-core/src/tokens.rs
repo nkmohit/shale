@@ -304,17 +304,23 @@ pub fn estimate_attachment_tokens(attachment: &Attachment) -> usize {
 /// payloads, and attachment estimates.
 ///
 /// Prior-turn reasoning (`message.reasoning` on completed, cancelled, or errored
-/// messages) is excluded because no provider re-sends historical reasoning blocks
-/// in subsequent turns. Reasoning is only counted while a message is actively
-/// in-flight (`message.status.is_in_progress()`).
+/// messages) is excluded because most requests do not re-send it. Reasoning that
+/// OpenAI-compatible providers replay on tool rounds is counted from
+/// [`ToolCallRecord::provider_state`](crate::mcp::ToolCallRecord::provider_state).
+/// While a message is in-flight (`message.status.is_in_progress()`),
+/// `message.reasoning` already covers all of its rounds and is counted instead.
+///
+/// The estimate depends on the message alone, so it cannot see the target of the
+/// next request. It stays too high after a switch to another model or provider, which
+/// gets no replayed reasoning, and too low for DeepSeek's API with tools enabled, which
+/// also gets the reasoning of messages without tool calls.
 #[must_use]
 pub fn estimate_message_tokens(message: &Message) -> usize {
     let mut total = MESSAGE_OVERHEAD_TOKENS;
     total = total.saturating_add(estimate_tokens(&message.content));
 
-    if message.status.is_in_progress()
-        && let Some(reasoning) = message.reasoning.as_deref()
-    {
+    let in_progress = message.status.is_in_progress();
+    if in_progress && let Some(reasoning) = message.reasoning.as_deref() {
         total = total.saturating_add(estimate_tokens(reasoning));
     }
 
@@ -326,6 +332,10 @@ pub fn estimate_message_tokens(message: &Message) -> usize {
         if let Some(output) = &tool_call.output {
             total = total.saturating_add(estimate_tokens(&output.content));
         }
+        // Only one call of each round holds the state, so a round counts once.
+        if !in_progress && let Some(state) = &tool_call.provider_state {
+            total = total.saturating_add(estimate_replayed_reasoning_tokens(state));
+        }
     }
 
     for attachment in &message.attachments {
@@ -333,6 +343,28 @@ pub fn estimate_message_tokens(message: &Message) -> usize {
     }
 
     total
+}
+
+/// Estimates the reasoning that OpenAI-compatible providers replay from `state`.
+///
+/// Servers may stream the same reasoning both as plain text and as structured
+/// `reasoning_details`, so the larger of the two is counted, not their sum.
+fn estimate_replayed_reasoning_tokens(state: &Value) -> usize {
+    let text_tokens = |value: &Value, key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .map_or(0, estimate_tokens)
+    };
+    let plain = text_tokens(state, "reasoning_content").max(text_tokens(state, "reasoning"));
+    let details = state
+        .get("reasoning_details")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .flat_map(|detail| ["text", "summary", "data"].map(|key| text_tokens(detail, key)))
+        .fold(0usize, usize::saturating_add);
+    plain.max(details)
 }
 
 /// Estimates aggregate context-window utilization across an ordered message `path`.

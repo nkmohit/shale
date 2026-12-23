@@ -101,7 +101,7 @@ async fn anthropic_prefix_mismatch_400_retries_with_prior_thinking_stripped() {
             { "type": "redacted_thinking", "data": "opaque_redacted_blob" }
         ]
     });
-    let a1 = build_multi_round_assistant_msg(
+    let mut a1 = build_multi_round_assistant_msg(
         conv,
         u1.id,
         ProviderKind::Anthropic,
@@ -109,6 +109,7 @@ async fn anthropic_prefix_mismatch_400_retries_with_prior_thinking_stripped() {
         Some(thinking_r0),
         Some(thinking_r1),
     );
+    a1.reasoning_origin = provider.reasoning_origin();
     let u2 = Message::user(conv, Some(a1.id), "Follow-up with RAG context");
 
     // Case 1: Subsequent turn with changed system prompt (e.g. RAG citations)
@@ -149,6 +150,7 @@ async fn anthropic_prefix_mismatch_400_retries_with_prior_thinking_stripped() {
         "Checking another file.",
         MessageStatus::Complete,
     );
+    a2_r0.reasoning_origin = provider.reasoning_origin();
     let live_thinking = json!({
         "thinking_blocks": [
             { "type": "thinking", "thinking": "Active turn thought", "signature": "sig_live_t2" }
@@ -280,7 +282,7 @@ async fn anthropic_model_and_provider_switch_skips_foreign_thinking_blocks() {
 
     // Case A: Model switch Claude 4.x -> Claude 3.5 (non-thinking model).
     let u1 = Message::user(conv, None, "Read Cargo.toml then grep");
-    let a1_claude4 = build_multi_round_assistant_msg(
+    let mut a1_claude4 = build_multi_round_assistant_msg(
         conv,
         u1.id,
         ProviderKind::Anthropic,
@@ -288,6 +290,7 @@ async fn anthropic_model_and_provider_switch_skips_foreign_thinking_blocks() {
         Some(thinking_r0.clone()),
         Some(thinking_r1.clone()),
     );
+    a1_claude4.reasoning_origin = provider.reasoning_origin();
     let u2 = Message::user(conv, Some(a1_claude4.id), "Continue on Claude 3.5");
     let mut s1 = provider
         .stream_chat(
@@ -321,7 +324,7 @@ async fn anthropic_model_and_provider_switch_skips_foreign_thinking_blocks() {
     }
 
     // Case C: Provider switch (message produced by non-Anthropic provider).
-    let a1_foreign_provider = build_multi_round_assistant_msg(
+    let mut a1_foreign_provider = build_multi_round_assistant_msg(
         conv,
         u1.id,
         ProviderKind::OpenAi,
@@ -329,6 +332,7 @@ async fn anthropic_model_and_provider_switch_skips_foreign_thinking_blocks() {
         Some(thinking_r0),
         Some(thinking_r1),
     );
+    a1_foreign_provider.reasoning_origin = provider.reasoning_origin();
     let mut s3 = provider
         .stream_chat(
             ChatRequest::new(
@@ -407,7 +411,7 @@ async fn gemini_model_and_provider_switch_skips_foreign_thought_signatures() {
 
     let conv = ConversationId::new();
     let u1 = Message::user(conv, None, "Read Cargo.toml then grep");
-    let a1_pro = build_multi_round_assistant_msg(
+    let mut a1_pro = build_multi_round_assistant_msg(
         conv,
         u1.id,
         ProviderKind::Google,
@@ -415,6 +419,7 @@ async fn gemini_model_and_provider_switch_skips_foreign_thought_signatures() {
         Some(json!({ "thoughtSignature": "sig_pro_r0" })),
         Some(json!({ "thoughtSignature": "sig_pro_r1" })),
     );
+    a1_pro.reasoning_origin = provider.reasoning_origin();
     let u2 = Message::user(conv, Some(a1_pro.id), "Continue on Flash");
 
     // Case A: Model switch gemini-3-pro-preview -> gemini-3-flash-preview.
@@ -434,7 +439,7 @@ async fn gemini_model_and_provider_switch_skips_foreign_thought_signatures() {
     }
 
     // Case B: Provider switch (Anthropic message replayed to Gemini 3 Pro).
-    let a1_anthropic = build_multi_round_assistant_msg(
+    let mut a1_anthropic = build_multi_round_assistant_msg(
         conv,
         u1.id,
         ProviderKind::Anthropic,
@@ -442,6 +447,7 @@ async fn gemini_model_and_provider_switch_skips_foreign_thought_signatures() {
         Some(json!({ "thoughtSignature": "sig_foreign_provider" })),
         None,
     );
+    a1_anthropic.reasoning_origin = provider.reasoning_origin();
     let mut s2 = provider
         .stream_chat(
             ChatRequest::new(

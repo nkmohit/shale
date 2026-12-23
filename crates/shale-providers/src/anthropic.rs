@@ -23,9 +23,9 @@ use crate::catalog::{
 };
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, args_object, assistant_has_payload,
-    assistant_replay_rounds, attachment_text, bare_model, call_id, inline_image,
+    assistant_replay_rounds, attachment_text, bare_model, call_id, has_origin, inline_image,
     message_matches_provider_model, next_synthetic_call_id, object_schema, parse_tool_arguments,
-    system_text, tool_replay_state, tool_result,
+    reasoning_origin, system_text, tool_replay_state, tool_result,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -76,6 +76,8 @@ fn replays_web_search(req: &ChatRequest) -> bool {
 
 /// Client for the Anthropic Messages API.
 pub struct AnthropicProvider {
+    /// See [`LlmProvider::reasoning_origin`].
+    reasoning_origin: String,
     chat_base: FallbackUrl,
     models_base: FallbackUrl,
     api_key: Option<SecretKey>,
@@ -160,6 +162,7 @@ impl AnthropicProvider {
             (_, resolver) => build_provider_clients(bypass_proxy, None, dns_policy, resolver)?,
         };
         Ok(Self {
+            reasoning_origin: reasoning_origin(config, &base_url),
             chat_base,
             models_base,
             api_key,
@@ -314,7 +317,7 @@ impl AnthropicProvider {
             body.insert("system".into(), system);
         }
 
-        let mut serialized = serialize_messages(req, opts)?;
+        let mut serialized = serialize_messages(req, opts, &self.reasoning_origin)?;
         let cache_messages = match req.prompt_reuse {
             PromptReuse::Conversation => true,
             PromptReuse::Turn { cache_messages, .. } => cache_messages,
@@ -588,9 +591,12 @@ fn tool_result_blocks(tool_calls: &[ToolCallRecord]) -> Vec<Value> {
 }
 
 /// Converts conversation history into Anthropic's strict alternating user/assistant messages.
+///
+/// Only thinking blocks written by `origin` are replayed.
 fn serialize_messages(
     req: &ChatRequest,
     opts: RequestOptions,
+    origin: &str,
 ) -> Result<SerializedMessages, ProviderError> {
     struct Turn {
         role: &'static str,
@@ -632,6 +638,7 @@ fn serialize_messages(
                 }
                 let is_prior_turn = last_user_idx.is_some_and(|u| msg_idx < u);
                 let allow_thinking_for_msg = model_supports_thinking
+                    && has_origin(msg, origin)
                     && opts.allow_thinking_blocks
                     && (!is_prior_turn || opts.allow_prior_turn_thinking);
 
@@ -821,6 +828,10 @@ impl LlmProvider for AnthropicProvider {
         url::Url::parse(self.chat_base.current())
             .is_ok_and(|url| url.host_str() == Some("api.anthropic.com"))
             && anthropic_supports_web_search(model)
+    }
+
+    fn reasoning_origin(&self) -> Option<String> {
+        Some(self.reasoning_origin.clone())
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {

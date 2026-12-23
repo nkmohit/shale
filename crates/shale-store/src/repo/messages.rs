@@ -19,7 +19,7 @@ use super::{
 };
 
 pub(super) const MESSAGE_COLUMNS: &str = "id, conversation_id, parent_id, role, content, reasoning, model_id, \
-     provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json, created_at";
+     provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json, created_at, reasoning_origin";
 
 pub(super) struct MessageRow {
     id: String,
@@ -36,6 +36,7 @@ pub(super) struct MessageRow {
     latency_json: Option<String>,
     status_json: String,
     created_at: i64,
+    reasoning_origin: Option<String>,
 }
 
 impl MessageRow {
@@ -55,6 +56,7 @@ impl MessageRow {
             latency_json: r.get(11)?,
             status_json: r.get(12)?,
             created_at: r.get(13)?,
+            reasoning_origin: r.get(14)?,
         })
     }
 
@@ -90,6 +92,7 @@ impl MessageRow {
             role,
             content: self.content,
             reasoning: self.reasoning,
+            reasoning_origin: self.reasoning_origin,
             model_id: self.model_id,
             provider_id: self
                 .provider_id
@@ -163,8 +166,8 @@ fn insert_message_row(conn: &Connection, m: &Message) -> StoreResult<()> {
         "INSERT INTO messages (id, conversation_id, parent_id, role, content, reasoning, model_id,
              provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json,
              created_at, status, usage_input_tokens, usage_output_tokens, usage_reasoning_tokens,
-             usage_cached_tokens, usage_cache_creation_tokens)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+             usage_cached_tokens, usage_cache_creation_tokens, reasoning_origin)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
     )?
     .execute(params![
         m.id.to_string(),
@@ -187,6 +190,7 @@ fn insert_message_row(conn: &Connection, m: &Message) -> StoreResult<()> {
         reason_tok,
         cache_tok,
         cache_create_tok,
+        m.reasoning_origin,
     ])?;
     Ok(())
 }
@@ -246,7 +250,7 @@ impl Store {
         })
     }
 
-    /// Overwrites every mutable field (content, reasoning, model, provider,
+    /// Overwrites every mutable field (content, reasoning and its origin, model, provider,
     /// attachments, tool calls, usage, latency, status) of an existing message.
     /// Identity, parent, role, conversation, and `created_at` never change.
     pub fn update_message(&self, m: &Message) -> StoreResult<()> {
@@ -260,7 +264,7 @@ impl Store {
                          latency_json = ?9, status_json = ?10, status = ?11,
                          usage_input_tokens = ?12, usage_output_tokens = ?13,
                          usage_reasoning_tokens = ?14, usage_cached_tokens = ?15,
-                         usage_cache_creation_tokens = ?16
+                         usage_cache_creation_tokens = ?16, reasoning_origin = ?17
                      WHERE id = ?1",
                 )?
                 .execute(params![
@@ -280,6 +284,7 @@ impl Store {
                     reason_tok,
                     cache_tok,
                     cache_create_tok,
+                    m.reasoning_origin,
                 ])?;
             expect_one(n, "message", m.id)?;
             if m.usage.is_some() {

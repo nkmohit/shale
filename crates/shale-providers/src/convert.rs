@@ -8,10 +8,12 @@ use base64::Engine as _;
 use serde_json::{Map, Value, json};
 use shale_core::ids::ToolCallId;
 use shale_core::mcp::{CANCELLED_AFTER_START_MESSAGE, ToolApprovalState, ToolCallRecord};
-use shale_core::provider::{ModelParams, ProviderKind};
+use shale_core::provider::{ModelParams, ProviderConfig, ProviderKind};
 use shale_core::tree::{Attachment, AttachmentKind, Message, Role};
 
 use crate::error::ProviderError;
+use crate::http::BaseUrl;
+use crate::updater::sha256_hex;
 
 /// Prefix of provider call ids synthesized by Shale (never echoed to providers
 /// that mint their own ids).
@@ -558,9 +560,23 @@ pub(crate) fn assistant_replay_rounds(msg: &Message) -> Vec<AssistantReplayRound
     rounds
 }
 
+/// Computes [`LlmProvider::reasoning_origin`](crate::LlmProvider::reasoning_origin)
+/// for the card `config` and its validated `base_url`.
+pub(crate) fn reasoning_origin(config: &ProviderConfig, base_url: &BaseUrl) -> String {
+    let endpoint = base_url.url.trim_end_matches('/');
+    sha256_hex(format!("{}\n{endpoint}", config.id).as_bytes())
+}
+
+/// Whether the card and endpoint behind `origin` wrote `msg`. A message without
+/// a stored origin (older or imported) never matches.
+pub(crate) fn has_origin(msg: &Message, origin: &str) -> bool {
+    msg.reasoning_origin.as_deref() == Some(origin)
+}
+
 /// Returns `true` when `msg` was produced by the same `provider` and `model`
 /// as the active request, so persisted provider-specific replay metadata
-/// (Anthropic `thinking_blocks`, Gemini `thoughtSignature`) is compatible with
+/// (Anthropic `thinking_blocks`, Gemini `thoughtSignature`, OpenAI-compatible
+/// `reasoning_content` / `reasoning_details`) is compatible with
 /// the target endpoint.
 pub(crate) fn message_matches_provider_model(
     msg: &Message,
@@ -575,13 +591,14 @@ pub(crate) fn message_matches_provider_model(
 }
 
 /// Looks up provider-specific replay metadata (Anthropic `thinking_blocks`,
-/// Gemini `thoughtSignature`) for `tc`, preferring metadata persisted directly
+/// Gemini `thoughtSignature`, OpenAI-compatible `reasoning_content` /
+/// `reasoning_details`) for `tc`, preferring metadata persisted directly
 /// on the [`ToolCallRecord`] and falling back to `replay_state`.
 ///
 /// Replay metadata is strictly gated on `msg` matching both `provider` and
 /// `model` so foreign or cross-model state (e.g., Claude 4.x thinking blocks
 /// sent to Claude 3.5, or Gemini `thoughtSignature` replayed across models or
-/// providers) is never emitted.
+/// providers) is never emitted. Callers also check [`has_origin`].
 pub(crate) fn tool_replay_state<'a>(
     replay_state: &'a HashMap<String, Value>,
     msg: &Message,
