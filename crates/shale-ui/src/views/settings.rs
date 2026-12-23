@@ -32,7 +32,10 @@ use crate::theme::{
     provider_dot_color, tabular_mono_features,
 };
 use crate::views::overlays::shortcut_reference_rows;
-use crate::views::{McpExternalImportSource, McpFormTransport, ShaleRootView, keyed_focus_handle};
+use crate::views::{
+    McpExternalImportSource, McpFormTransport, REASONING_LEVEL_HINT, ShaleRootView,
+    keyed_focus_handle,
+};
 
 impl ShaleRootView {
     pub(crate) fn render_settings(
@@ -3369,7 +3372,23 @@ impl ShaleRootView {
             })
             .child(provider_row)
             .child(param_fields)
-            .child(effort_row)
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(4.))
+                    .child(effort_row)
+                    .child(
+                        div()
+                            .id("settings-preset-reasoning-hint")
+                            .test_support()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(11.))
+                            .text_color(p.tertiary)
+                            .child(REASONING_LEVEL_HINT),
+                    ),
+            )
             .when_some(mcp_binding_row, |this, row| this.child(row))
             .child(
                 settings_labeled_field(
