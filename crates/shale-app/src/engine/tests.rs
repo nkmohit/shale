@@ -12,7 +12,8 @@ use super::turns::{SendMessageParams, handle_send_message, resolve_cancelled_usa
 use super::*;
 use shale_core::{
     AssistantPreset, Conversation, ConversationTree, ExportFormat, Folder, Message, MessageId,
-    MessageStatus, ModelParams, PresetId, PromptTemplate, ProviderConfig, TokenUsage, WindowId,
+    MessageStatus, ModelParams, PresetId, PromptTemplate, ProviderConfig, SearchIndexStatus,
+    TokenUsage, WindowId,
 };
 use std::sync::atomic::AtomicBool;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -754,6 +755,41 @@ fn search_coordinator_isolates_windows_and_coalesces_per_window() {
             (win_a, 4, "alpha4".to_owned()),
         ]
     );
+}
+
+#[test]
+fn incomplete_search_results_follow_a_status_and_never_come_after_ready() {
+    let (state, mut event_rx) = test_engine_state();
+    let window_id = WindowId::new();
+    let updating = SearchIndexStatus::Updating { percent: 40 };
+    let mut events = move || {
+        std::iter::from_fn(|| event_rx.try_recv().ok())
+            .map(|event| match event {
+                CoreEvent::SearchIndexStatusChanged { status } => Some(status),
+                CoreEvent::SearchResults { .. } => None,
+                other => panic!("unexpected event: {other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // The search runs before the update has reported anything.
+    state.enqueue_search(window_id, 1, "first".into(), 50);
+    let first = state.take_next_search().expect("first search");
+    state.emit_incomplete_search_result(first, 40, Vec::new(), 1);
+    assert_eq!(events(), [Some(updating), None]);
+
+    // A window opened now asks for the current state.
+    state.resend_search_index_status();
+    assert_eq!(events(), [Some(updating)]);
+
+    // The update finishes while a search is running: it runs again.
+    state.enqueue_search(window_id, 2, "second".into(), 50);
+    let second = state.take_next_search().expect("second search");
+    state.set_search_index_status(SearchIndexStatus::Ready);
+    state.emit_incomplete_search_result(second, 99, Vec::new(), 1);
+    assert_eq!(events(), [Some(SearchIndexStatus::Ready)]);
+    let again = state.take_next_search().expect("repeated search");
+    assert_eq!((again.request_seq, again.query.as_str()), (2, "second"));
 }
 
 const PARTIAL_REPLY: &str = "PARTIAL-";
