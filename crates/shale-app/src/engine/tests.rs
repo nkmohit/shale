@@ -198,6 +198,33 @@ fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>)
 }
 
 #[test]
+fn cached_pricing_is_zero_for_local_endpoints_and_never_borrowed_by_cloud_ones() {
+    let (state, _event_rx) = test_engine_state();
+    let compat = ProviderKind::OpenAiCompatible;
+    let model_id = "DeepSeek-R1-Distill-Qwen-7B";
+    let mut local = ProviderConfig::for_kind(compat);
+    local.base_url = "http://127.0.0.1:8080/v1".into();
+    let mut cloud = ProviderConfig::for_kind(compat);
+    cloud.base_url = "https://llm.example.com/v1".into();
+
+    // Free before any model refresh, when no catalog lists the model.
+    let free = Some(shale_core::ModelPricing::free());
+    assert_eq!(state.cached_pricing(&local, compat, model_id), free);
+
+    // Local discovery files free models under the shared provider kind.
+    let mut discovered = shale_core::builtin_model_catalog().remove(0);
+    discovered.id = model_id.into();
+    discovered.provider_kind = compat;
+    discovered.pricing = free;
+    state
+        .model_catalog
+        .lock()
+        .expect("lock catalog")
+        .insert(compat, vec![discovered]);
+    assert_eq!(state.cached_pricing(&cloud, compat, model_id), None);
+}
+
+#[test]
 fn finalize_stream_and_emit_updates_cache_before_clearing_active_and_emitting() {
     let (state, mut event_rx) = test_engine_state();
     let conv = Conversation::new("Stream Race Test");

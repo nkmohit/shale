@@ -135,6 +135,8 @@ A key in the OS keychain takes precedence over the environment variable.
 
 Local providers report `ModelPricing::free()` (`$0.00` cost) and require no API key.
 
+An **OpenAI-Compatible** endpoint is also priced at zero when its base URL is a loopback or private address (private IP, `.local`, `.lan`, or a hostname without a dot), or when it was installed from a [local preset](#local-presets). Gateways that forward to paid APIs keep their normal prices: LiteLLM on its default loopback port or installed from its preset, and any cloud preset pointed at a local proxy. Shale cannot recognize other gateways on a private address and prices them at zero. The zero price currently applies to model lists, Arena columns, and the composer estimate. The cost shown on a chat reply, the inspector, and **Usage & Cost** still price chat replies from the built-in table by model name ([#568](https://github.com/nkmohit/shale/issues/568)).
+
 ### Startup Auto-Detection
 
 At startup, Shale launches two detached, concurrent probes off the UI thread (`tokio::join!` via `shale_providers::detect_local_servers`) with a `300 ms` timeout (`LOCAL_PROBE_TIMEOUT`) and `.no_proxy()` (bypassing system `HTTP_PROXY` / `HTTPS_PROXY` variables so loopback traffic never stalls):

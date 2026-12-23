@@ -36,6 +36,7 @@ use crate::http::{
     sensitive_header, validate_base_url,
 };
 use crate::local_detect::{parse_lm_studio_models, parse_ollama_tags};
+use crate::presets::is_zero_cost_provider;
 use crate::sse::{SseEvent, ThinkSegment, ThinkTagSplitter};
 use crate::traits::{
     ChatRequest, FinishReason, LlmProvider, PartStream, StreamPart, finish_reason_for_turn,
@@ -44,6 +45,8 @@ use crate::traits::{
 /// Client for OpenAI, OpenRouter, Ollama, LM Studio, and custom OpenAI-compatible servers.
 pub struct OpenAiProvider {
     kind: ProviderKind,
+    /// Whether listed models are priced at zero ([`is_zero_cost_provider`]).
+    zero_cost: bool,
     base_url: BaseUrl,
     api_key: Option<SecretKey>,
     stream_client: HardenedClient,
@@ -151,6 +154,7 @@ impl OpenAiProvider {
         };
         Ok(Self {
             kind: config.kind,
+            zero_cost: is_zero_cost_provider(config),
             base_url,
             api_key,
             stream_client,
@@ -457,7 +461,7 @@ impl LlmProvider for OpenAiProvider {
             ProviderKind::OpenRouter => parse_openrouter_models(&json),
             ProviderKind::LmStudio => parse_lm_studio_models(&json),
             ProviderKind::Ollama => parse_ollama_v1_models(&json),
-            _ => parse_compat_models(self.kind, &json),
+            _ => parse_compat_models(self.kind, self.zero_cost, &json),
         };
         Ok(models)
     }
@@ -1166,7 +1170,10 @@ fn positive_u32_field(item: &Value, keys: &[&str]) -> Option<u32> {
     })
 }
 
-fn parse_compat_models(kind: ProviderKind, json: &Value) -> Vec<ModelInfo> {
+/// Parses an OpenAI-compatible model listing. `zero_cost` marks a server on the
+/// user's own hardware, whose models are free even when their ids match a hosted
+/// model in the price table (`DeepSeek-R1-Distill-Qwen-7B`).
+fn parse_compat_models(kind: ProviderKind, zero_cost: bool, json: &Value) -> Vec<ModelInfo> {
     let items = if let Some(arr) = json.as_array() {
         arr
     } else if let Some(arr) = json.get("data").and_then(Value::as_array) {
@@ -1234,7 +1241,7 @@ fn parse_compat_models(kind: ProviderKind, json: &Value) -> Vec<ModelInfo> {
                 supports_vision,
                 supports_tools,
                 supports_reasoning: m.reasoning,
-                pricing: if kind.is_local() {
+                pricing: if zero_cost {
                     Some(ModelPricing::free())
                 } else {
                     default_model_pricing(id)
@@ -1332,7 +1339,7 @@ mod tests {
             ]
         });
         for models in [
-            parse_compat_models(ProviderKind::OpenAiCompatible, &listing),
+            parse_compat_models(ProviderKind::OpenAiCompatible, false, &listing),
             parse_openrouter_models(&listing),
         ] {
             assert_eq!(models.len(), 2);
@@ -1343,5 +1350,37 @@ mod tests {
             );
             assert_ne!(models[1].pricing, Some(ModelPricing::free()));
         }
+    }
+
+    #[test]
+    fn compat_listing_prices_models_on_a_local_server_at_zero() {
+        // Both ids match a hosted model in the built-in price table.
+        let listing = serde_json::json!({
+            "data": [
+                { "id": "DeepSeek-R1-Distill-Qwen-7B" },
+                { "id": "mistral-small-3.2-24b" },
+            ]
+        });
+        let prices = |base_url: &str| -> Vec<Option<ModelPricing>> {
+            let mut config = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+            config.base_url = base_url.to_owned();
+            let provider = OpenAiProvider::new(&config, None).expect("provider");
+            parse_compat_models(provider.kind, provider.zero_cost, &listing)
+                .into_iter()
+                .map(|model| model.pricing)
+                .collect()
+        };
+
+        assert_eq!(
+            prices("http://127.0.0.1:8080/v1"),
+            vec![Some(ModelPricing::free()); 2]
+        );
+        assert_eq!(
+            prices("https://llm.example.com/v1"),
+            vec![
+                default_model_pricing("DeepSeek-R1-Distill-Qwen-7B"),
+                default_model_pricing("mistral-small-3.2-24b"),
+            ]
+        );
     }
 }

@@ -493,6 +493,64 @@ async fn last_round_tool_calls_are_recorded_denied_and_not_marked_complete() {
     mock_task.abort();
 }
 
+/// Issue #568: a loopback OpenAI-compatible server (llama.cpp, vLLM) costs
+/// nothing, even when its model id matches a hosted model in the price table.
+#[tokio::test]
+async fn arena_run_on_local_openai_compatible_server_costs_zero() {
+    let mock = spawn_mock_server(MockServerConfig::ephemeral(400.0, 5, 24))
+        .await
+        .expect("spawn mock server");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(
+        &handle,
+        &mut rx,
+        mock.base_url_v1(),
+        ProviderKind::OpenAiCompatible,
+    )
+    .await;
+
+    let target = |model_id: &str| ArenaTarget {
+        provider_id: None,
+        provider_kind: ProviderKind::OpenAiCompatible,
+        model_id: model_id.into(),
+        params: ModelParams::default(),
+    };
+    handle
+        .send(AppCommand::RunArena {
+            prompt: "Explain lifetimes.".into(),
+            targets: vec![
+                // Priced as hosted DeepSeek R1 by the table, and unknown to it.
+                target("DeepSeek-R1-Distill-Qwen-7B"),
+                target("llama-3.1-8b-instruct"),
+            ],
+        })
+        .unwrap();
+    for _ in 0..2 {
+        let (usage, cost_usd) = recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {
+            CoreEvent::ArenaColumnFinished {
+                usage, cost_usd, ..
+            } => Some((usage, cost_usd)),
+            _ => None,
+        })
+        .await;
+        assert!(usage.is_some_and(|u| u.output_tokens > 0));
+        assert_eq!(cost_usd, Some(0.0));
+    }
+
+    let stored = store.compute_cost_summary().unwrap();
+    assert_eq!(stored.total_requests, 2);
+    assert_eq!(stored.unpriced_requests, 0);
+    assert!(stored.total_cost_usd.abs() < 1e-12);
+}
+
 /// Issue #110: Arena runs must be included in `Store::compute_cost_summary` /
 /// monthly spend analytics, emit updated `CoreEvent::CostSummaryUpdated` when
 /// columns finish, and must not double-count when a winner is continued in chat.

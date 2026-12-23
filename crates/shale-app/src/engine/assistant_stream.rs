@@ -323,7 +323,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
 
             let coalesce_cfg = CoalesceConfig::new(provider_kind, &model_id)
                 .with_window(state.config.coalesce_window)
-                .with_pricing(state.cached_pricing(effective_provider_id, provider_kind, &model_id))
+                .with_pricing(state.cached_pricing(&resolved_cfg, provider_kind, &model_id))
                 .with_started_at(round_started);
             let mut stream = coalesce_stream(part_stream, coalesce_cfg);
 

@@ -67,8 +67,8 @@ pub use presets::{
     MAX_LOCAL_DISCOVERY_TIMEOUT, PresetCategory, ProviderPreset, azure_openai_base_url,
     builtin_provider_presets, cloudflare_ai_gateway_base_url, default_local_runtime_targets,
     discover_local_runtimes, discover_local_runtimes_at, find_provider_preset,
-    find_provider_preset_by_url, presets_by_category, read_api_key_from_env, read_api_key_with,
-    validate_loopback_probe_url,
+    find_provider_preset_by_url, is_zero_cost_provider, presets_by_category, read_api_key_from_env,
+    read_api_key_with, validate_loopback_probe_url,
 };
 pub use sse::{
     MAX_EVENT_BYTES, MAX_LINE_BYTES, SseEvent, SseParser, ThinkSegment, ThinkTagSplitter,

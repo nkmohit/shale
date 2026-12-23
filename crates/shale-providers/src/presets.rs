@@ -1798,6 +1798,45 @@ pub fn find_provider_preset_by_url(base_url: &str) -> Option<ProviderPreset> {
     find_provider_preset(id)
 }
 
+/// Returns `true` when requests to `config` run on the user's own hardware, so
+/// their tokens cost nothing whatever the model is called.
+///
+/// [`ProviderKind::is_local`] cannot answer this for llama.cpp, vLLM, Jan,
+/// LocalAI, MLX LM or KoboldCpp, which are all [`ProviderKind::OpenAiCompatible`].
+/// Those count as local when their base URL is a loopback or private address, or
+/// when they were installed from a [`PresetCategory::Local`] preset.
+///
+/// Two cases stay billable because they relay to a paid API: configurations of a
+/// cloud or gateway preset (for example LiteLLM, or Groq behind a loopback
+/// proxy), and first-party kinds such as [`ProviderKind::OpenAi`] whose base URL
+/// points at a local proxy.
+#[must_use]
+pub fn is_zero_cost_provider(config: &ProviderConfig) -> bool {
+    if config.kind.is_local() {
+        return true;
+    }
+    if config.kind != ProviderKind::OpenAiCompatible {
+        return false;
+    }
+    let Ok(base_url) = validate_base_url(config.kind, &config.base_url, false) else {
+        return false;
+    };
+    let on_local_network = matches!(
+        base_url.host_class,
+        HostClass::Loopback | HostClass::Private
+    );
+    let url_preset = find_provider_preset_by_url(&base_url.url);
+    let installed_preset = builtin_provider_presets()
+        .into_iter()
+        .find(|preset| preset.keychain_account == config.keychain_account);
+    match installed_preset {
+        // A local runtime moved to another host is still self-hosted, unless its
+        // URL was changed to that of a known cloud API.
+        Some(preset) => preset.is_local() && (on_local_network || url_preset.is_none()),
+        None => on_local_network && url_preset.is_none_or(|preset| preset.is_local()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Strict Loopback Local Runtime Auto-Discovery
 // ---------------------------------------------------------------------------
@@ -2236,6 +2275,70 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[test]
+    fn zero_cost_covers_local_runtimes_but_not_gateways_or_cloud_apis() {
+        let zero_cost = |kind: ProviderKind, base_url: &str, account: &str| {
+            let mut config = ProviderConfig::for_kind(kind);
+            config.base_url = base_url.to_owned();
+            config.keychain_account = account.to_owned();
+            is_zero_cost_provider(&config)
+        };
+        let compat = ProviderKind::OpenAiCompatible;
+        let custom = compat.default_keychain_account();
+
+        for preset in builtin_provider_presets() {
+            assert_eq!(
+                is_zero_cost_provider(&preset.to_provider_config()),
+                preset.is_local(),
+                "{}",
+                preset.id
+            );
+        }
+
+        // Custom endpoints on this machine or the private network.
+        for base_url in [
+            "http://127.0.0.1:9999/v1",
+            "http://localhost:8080/v1",
+            "http://[::1]:8000/v1",
+            "https://192.168.1.20:8000/v1",
+            "https://gpu-box.lan/v1",
+        ] {
+            assert!(zero_cost(compat, base_url, custom), "{base_url}");
+        }
+        // A local preset keeps its category on a public host or on LiteLLM's port.
+        assert!(zero_cost(
+            compat,
+            "https://vllm.example.com/v1",
+            "provider:vllm"
+        ));
+        assert!(zero_cost(
+            compat,
+            "http://127.0.0.1:4000/v1",
+            "provider:vllm"
+        ));
+
+        for (kind, base_url, account) in [
+            (compat, "https://llm.example.com/v1", custom),
+            (compat, "", custom),
+            // LiteLLM bills upstream, by default port or by installed preset.
+            (compat, "http://127.0.0.1:4000/v1", custom),
+            (compat, "https://192.168.1.20:4443/v1", "provider:litellm"),
+            // Paid APIs reached through a loopback proxy.
+            (compat, "http://127.0.0.1:8787/v1", "provider:groq"),
+            (
+                ProviderKind::OpenAi,
+                "http://127.0.0.1:8787/v1",
+                "provider:openai",
+            ),
+            (compat, "https://api.deepseek.com/v1", "provider:vllm"),
+        ] {
+            assert!(
+                !zero_cost(kind, base_url, account),
+                "{kind:?} {base_url} {account}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn discover_local_runtimes_reuses_shared_client_and_enforces_per_call_timeout() {

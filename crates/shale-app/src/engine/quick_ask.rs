@@ -222,7 +222,7 @@ pub(super) async fn run_quick_ask_stream(
 
     let coalesce_cfg = CoalesceConfig::new(req.provider, &req.model_id)
         .with_window(state.config.coalesce_window)
-        .with_pricing(state.cached_pricing(Some(resolved_cfg.id), req.provider, &req.model_id))
+        .with_pricing(state.cached_pricing(&resolved_cfg, req.provider, &req.model_id))
         .with_started_at(started);
     let mut stream = coalesce_stream(part_stream, coalesce_cfg);
 

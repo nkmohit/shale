@@ -21,11 +21,11 @@ use shale_core::{
     GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgePreviewHit,
     MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
     MentionCategory, MentionTrigger, Message, MessageId, MessageStatus, ModelCostBreakdown,
-    ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary, PromptTemplate,
-    ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit,
-    ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator, TokenUsage,
-    ToolCallId, ToolCallRecord, UpdateCheckStatus, builtin_model_catalog, builtin_presets,
-    calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
+    ModelInfo, ModelParams, ModelPricing, NotificationLevel, PresetId, PromptLibrary,
+    PromptTemplate, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency,
+    Role, SearchHit, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator,
+    TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus, builtin_model_catalog,
+    builtin_presets, calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
     estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
     extract_tree_artifacts,
 };
@@ -4299,6 +4299,16 @@ impl ShaleUiState {
     /// active model's configured `max_tokens` (falling back to 1024 output tokens).
     #[must_use]
     pub fn estimated_next_turn_cost_usd(&self, estimated_input_tokens: usize) -> Option<f64> {
+        // llama.cpp, vLLM and similar runtimes share a provider kind with paid
+        // APIs, so only the active endpoint's own model list can mark them free.
+        let active_model_is_free = self
+            .matching_active_provider_id()
+            .and_then(|id| self.models_by_provider_id.get(&id))
+            .and_then(|models| models.iter().find(|m| m.id == self.active_model_id))
+            .is_some_and(|m| m.pricing == Some(ModelPricing::free()));
+        if active_model_is_free {
+            return Some(0.0);
+        }
         let max_out = self.model_params.max_tokens.unwrap_or(1024);
         estimate_turn_cost_usd(
             self.active_provider,
@@ -7014,6 +7024,32 @@ mod tests {
         assert_eq!(
             state.provider_status_badge(&custom_cfg),
             "Keychain · 1 model"
+        );
+    }
+
+    #[test]
+    fn next_turn_estimate_is_zero_only_on_the_endpoint_that_serves_the_model_free() {
+        let model_id = "DeepSeek-R1-Distill-Qwen-7B";
+        let mut free_model = sample_model(model_id, ProviderKind::OpenAiCompatible);
+        free_model.pricing = Some(ModelPricing::free());
+        let local_cfg = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+        let cloud_cfg = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+
+        let mut state = ShaleUiState {
+            providers: vec![local_cfg.clone(), cloud_cfg.clone()],
+            models_by_provider_id: HashMap::from([(local_cfg.id, vec![free_model])]),
+            active_provider: ProviderKind::OpenAiCompatible,
+            active_provider_id: Some(local_cfg.id),
+            active_model_id: model_id.into(),
+            ..ShaleUiState::default()
+        };
+        assert_eq!(state.estimated_next_turn_cost_usd(1_000), Some(0.0));
+
+        state.active_provider_id = Some(cloud_cfg.id);
+        assert!(
+            state
+                .estimated_next_turn_cost_usd(1_000)
+                .is_some_and(|usd| usd > 0.0)
         );
     }
 

@@ -248,11 +248,7 @@ pub(super) async fn run_arena_column(
 
     let coalesce_cfg = CoalesceConfig::new(target.provider_kind, &target.model_id)
         .with_window(state.config.coalesce_window)
-        .with_pricing(state.cached_pricing(
-            Some(resolved_cfg.id),
-            target.provider_kind,
-            &target.model_id,
-        ))
+        .with_pricing(state.cached_pricing(&resolved_cfg, target.provider_kind, &target.model_id))
         .with_started_at(started);
     let mut stream = coalesce_stream(part_stream, coalesce_cfg);
 
