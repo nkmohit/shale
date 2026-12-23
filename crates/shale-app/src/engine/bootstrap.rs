@@ -205,6 +205,7 @@ pub(super) fn spawn_bootstrap(
                         saved.clone_from(&prefs.always_allow_tools);
                     }
                     pref_state.set_cached_preferences(&prefs);
+                    pref_state.resize_ollama_catalogs();
                     pref_state.sync_saved_always_allow_to_mcp();
                     pref_state.emit(CoreEvent::PreferencesLoaded { preferences: prefs });
                 }
@@ -469,8 +470,13 @@ pub(super) fn spawn_bootstrap(
                 });
             }
             detect_state.emit(CoreEvent::LocalRuntimesDiscovered {
-                runtimes: online_runtimes,
+                runtimes: online_runtimes.clone(),
             });
+            for runtime in online_runtimes {
+                detect_state
+                    .size_scanned_models(runtime.kind, &runtime.base_url, runtime.models)
+                    .await;
+            }
         }));
     }
 

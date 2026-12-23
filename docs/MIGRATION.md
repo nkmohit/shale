@@ -86,7 +86,7 @@ If you run Open WebUI locally for Ollama, vLLM, or LiteLLM and want a single nat
 
 1. **Import Chat History**: Export your Open WebUI conversations as JSON (preserving branching trees) or Markdown, open **Settings → Data → Universal Chat Import (8 Formats)**, enter the file path, and click **Import** (`AppCommand::ImportAuto`).
 2. **Connect Directly to Your Existing Local Runtime**:
-   - **Ollama (`:11434`)**: Already auto-detected on startup—no Docker networking (`host.docker.internal`) workarounds needed. Remember to keep `OLLAMA_CONTEXT_LENGTH` raised (e.g., `32768`) if you rely on long multi-turn context.
+   - **Ollama (`:11434`)**: Already auto-detected on startup—no Docker networking (`host.docker.internal`) workarounds needed. For long multi-turn chats, raise **Context size** on the Ollama card in **Settings → Providers**.
    - **vLLM / llama.cpp**: Click **Discover local models** in **Settings → Providers**, then **Install** next to the detected runtime.
    - **LiteLLM, or a runtime on a non-default port**: Enter its endpoint (e.g., `http://127.0.0.1:4000/v1`) in the **OpenAI-Compatible** card in **Settings → Providers**.
 3. **Replace Open WebUI Documents / RAG Collections**:

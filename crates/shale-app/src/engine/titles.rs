@@ -8,6 +8,7 @@ use shale_core::{
 };
 use shale_providers::{ChatRequest, PromptReuse};
 
+use super::local_runtime::LocalRuntime;
 use super::*;
 
 pub(super) fn derive_conversation_title(content: &str) -> Option<String> {
@@ -89,15 +90,18 @@ pub(super) async fn collect_provider_completion(
     params: ModelParams,
     timeout: Duration,
 ) -> Option<String> {
-    let (_cfg, client) = state
+    let (cfg, client) = state
         .resolve_provider_client(provider_id, provider)
         .await
         .ok()?;
+    // The same context size as the chat, or the server would load the model again.
+    let local_runtime = state.local_runtime(&cfg, &client, model_id);
     let cancel = state.shutdown.child_token();
     let synthetic_conv = ConversationId::new();
     let user_msg = Message::user(synthetic_conv, None, prompt);
     let chat_req = ChatRequest::new(model_id.to_owned(), vec![user_msg], params)
-        .with_prompt_reuse(PromptReuse::OneOff);
+        .with_prompt_reuse(PromptReuse::OneOff)
+        .with_local_runtime(local_runtime.num_ctx, local_runtime.keep_loaded);
 
     let fut = async {
         let mut part_stream = client.stream_chat(chat_req, cancel.clone()).await.ok()?;
@@ -125,8 +129,8 @@ pub(super) fn maybe_spawn_background_auto_title(
     provider_id: Option<ProviderId>,
     provider: ProviderKind,
     model_id: String,
-    first_user_content: String,
-    first_assistant_content: String,
+    (first_user_content, first_assistant_content): (String, String),
+    local_runtime: LocalRuntime,
 ) {
     let mode = state.current_preferences().auto_title_mode;
     if mode == AutoTitleMode::Off || state.is_manually_renamed(conversation_id) {
@@ -163,6 +167,8 @@ pub(super) fn maybe_spawn_background_auto_title(
     };
 
     tokio::spawn(async move {
+        // Keeps the model loaded for the title if it is to be unloaded after the reply.
+        let _local_runtime = local_runtime;
         // Brief non-blocking settle delay so the UI finishes rendering StreamFinished
         // and any immediate rename/delete/shutdown cancels before issuing an HTTP call.
         tokio::select! {

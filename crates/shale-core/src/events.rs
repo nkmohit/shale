@@ -3,6 +3,8 @@
 //! The UI sends [`AppCommand`] messages to the background engine and renders state
 //! updates driven exclusively by incoming [`CoreEvent`] notifications.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +14,7 @@ use crate::context_budget::SpendScope;
 use crate::ids::{
     ArenaSessionId, ConversationId, FolderId, MessageId, PresetId, ProviderId, ToolCallId, WindowId,
 };
+use crate::local_runtime::OllamaSettings;
 use crate::mcp::{
     McpServerConfig, McpServerStatus, McpToolSpec, ToolCallRecord, parse_scoped_tool_key,
 };
@@ -225,6 +228,8 @@ pub struct AppPreferences {
     /// Seconds a chat request may wait for response headers before it fails.
     /// Separate from the idle timeout, which only starts once headers arrive.
     pub response_header_timeout_secs: u32,
+    /// Context size and residency choices for each Ollama provider card.
+    pub ollama: BTreeMap<ProviderId, OllamaSettings>,
     #[serde(default)]
     pub knowledge_embeddings: KnowledgeEmbeddingConfig,
     /// Canonical server-scoped `"{server_id}::{tool_name}"` allowlist keys.
@@ -261,6 +266,7 @@ impl Default for AppPreferences {
             global_quick_ask_shortcut: DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
             keep_in_tray: false,
             response_header_timeout_secs: DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
+            ollama: BTreeMap::new(),
             knowledge_embeddings: KnowledgeEmbeddingConfig::default(),
             always_allow_tools: Vec::new(),
             active_provider_id: None,
@@ -323,6 +329,10 @@ impl AppPreferences {
         } else if trimmed_shortcut.len() != self.global_quick_ask_shortcut.len() {
             self.global_quick_ask_shortcut = trimmed_shortcut.to_owned();
         }
+        for settings in self.ollama.values_mut() {
+            settings.sanitize();
+        }
+
         self.response_header_timeout_secs = self.response_header_timeout_secs.clamp(
             MIN_RESPONSE_HEADER_TIMEOUT_SECS,
             MAX_RESPONSE_HEADER_TIMEOUT_SECS,
@@ -660,6 +670,12 @@ pub enum AppCommand {
     RefreshModels {
         provider_id: Option<ProviderId>,
         provider: ProviderKind,
+    },
+    /// Asks a local server to free the memory of `model_id`, or of every loaded model.
+    UnloadLocalModels {
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+        model_id: Option<String>,
     },
     /// Persists updated provider configuration metadata (never contains API keys).
     SaveProviderConfig { config: ProviderConfig },

@@ -174,8 +174,13 @@ ollama pull qwen2.5-coder:14b
 ollama serve
 ```
 
-- **Base URL**: `http://localhost:11434` (Shale queries `/api/tags` for installed models and automatically targets `/v1/chat/completions` for OpenAI-compatible streaming).
-- **Context window note**: Ollama defaults to a smaller context window (often 2k–4k tokens) unless configured via a Modelfile (`PARAMETER num_ctx 32768`) or server setting (`OLLAMA_CONTEXT_LENGTH`). For long multi-turn conversations, raise `OLLAMA_CONTEXT_LENGTH` before launching `ollama serve`.
+- **Base URL**: `http://localhost:11434`. Shale reads `/api/tags` for installed models and chats through Ollama's own `/api/chat`, because the OpenAI-compatible endpoint cannot set the context size. If a server answers that path with 404, Shale uses `/v1/chat/completions` instead. The context size and residency below then have no effect.
+- **Context size**: Choose it on the Ollama card in **Settings → Providers**. The choice applies to every local model of that server, up to the limit of each model, and is sent as `num_ctx`. The context gauge always shows the same number. A larger context needs more memory, and a size that does not fit makes the model run partly on the CPU or fail to load.
+- **Default context size**: Shale uses the size set on the server (`OLLAMA_CONTEXT_LENGTH` or a Modelfile's `num_ctx`), then the size of a copy that is already loaded, then 8,192 tokens. Older Ollama versions do not report `OLLAMA_CONTEXT_LENGTH` until a model is loaded, so choose a size on the card there. Shale reads these values from `/api/show` and `/api/ps` when it lists models, which never loads a model. Press **Models** on the card after you change the server.
+- **Keep model loaded**: On the same card, choose how long a model stays in memory after a reply: the server's default (normally 5 minutes), 10 minutes, 1 hour, forever, or **Unload after reply**. The last one waits for tool calls and the automatic title. The embeddings model of the knowledge base is not affected.
+- **Unload now**: **Unload all models now** on the card frees everything that the server has loaded, including models that other apps use. **Unload Model** in the command palette frees only the active model. Running replies finish first.
+- **Truncation warning**: Ollama drops the oldest messages without an error when a chat does not fit. If the server reports far fewer prompt tokens than Shale sent, Shale warns once per chat, model and context size.
+- **Cloud models** (`:cloud`, `-cloud`) always run at their full context on ollama.com, so none of these settings apply to them.
 - **Built-in preset**: Press `⌘5` / `Ctrl+5` (**Local Private**) to switch directly to offline Ollama mode.
 
 ### LM Studio (`:1234`)
@@ -183,7 +188,8 @@ ollama serve
 1. Load a model in LM Studio and enable **Local Server** on port `1234` (default).
 2. Shale detects `http://127.0.0.1:1234/v1/models` automatically, filtering out embedding models.
 3. Reasoning models that emit inline `<think>...</think>` tags (such as DeepSeek-R1 distills) are parsed incrementally across chunk boundaries (`ThinkTagSplitter`) and rendered in collapsible reasoning blocks.
-4. Some models leave out the opening tag. If a reply starts with reasoning, see [Reasoning shown as part of the answer](#reasoning-shown-as-part-of-the-answer).
+4. The context gauge uses the size that a model is loaded with, from `/api/v0/models`. For a model that is not loaded yet it assumes 8,192 tokens, or less if the model supports less. Set the size in LM Studio, load the model, and press **Models** on the card. Shale also warns when LM Studio reads much less than was sent.
+5. Some models leave out the opening tag. If a reply starts with reasoning, see [Reasoning shown as part of the answer](#reasoning-shown-as-part-of-the-answer).
 
 ### Reasoning shown as part of the answer
 

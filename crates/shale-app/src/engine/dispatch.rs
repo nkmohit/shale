@@ -25,6 +25,7 @@ use super::knowledge::{
     handle_remove_knowledge_folder, handle_search_knowledge_preview,
     handle_test_knowledge_embeddings, handle_toggle_knowledge_folder,
 };
+use super::local_runtime::handle_unload_local_models;
 use super::mcp::{
     dispatch_approve_tool_call, dispatch_deny_tool_call, handle_delete_mcp_server,
     handle_save_mcp_server, handle_set_mcp_server_enabled, handle_set_tool_always_allow,
@@ -383,6 +384,19 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                     "deduplicated in-flight RefreshModels request"
                 );
             }
+        }
+        AppCommand::UnloadLocalModels {
+            provider_id,
+            provider,
+            model_id,
+        } => {
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = s.shutdown.cancelled() => {}
+                    () = handle_unload_local_models(&s, provider_id, provider, model_id) => {}
+                }
+            });
         }
         AppCommand::SaveProviderConfig { config } => {
             let s = Arc::clone(state);

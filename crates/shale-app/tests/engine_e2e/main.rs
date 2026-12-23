@@ -30,6 +30,7 @@ mod arena_and_quick_ask;
 mod cancellation;
 mod chat_and_branching;
 mod helpers;
+mod local_runtime;
 mod multi_window;
 mod tool_cancellation;
 mod tool_guards;

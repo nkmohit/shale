@@ -2015,6 +2015,10 @@ impl ShaleRootView {
                 ))
                 .child(div().h(px(1.)).bg(p.border_subtle))
                 .child(row(
+                    "Context size",
+                    format!("{} tok", format_number(next_budget.limit_tokens as u64)),
+                ))
+                .child(row(
                     "Remaining headroom",
                     format!("{} tok", format_number(next_budget.remaining_tokens as u64)),
                 ))

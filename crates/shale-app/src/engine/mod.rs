@@ -15,6 +15,7 @@ mod costs;
 mod dispatch;
 mod import_export;
 mod knowledge;
+mod local_runtime;
 mod mcp;
 mod models;
 mod providers;
@@ -57,6 +58,7 @@ use crate::rss::sample_process_rss_bytes;
 use self::arena::ArenaRun;
 use self::bootstrap::run_engine_loop;
 use self::costs::{BudgetAlertState, CostSummaryCache};
+use self::local_runtime::LocalContexts;
 use self::models::initial_model_catalog_map;
 use self::providers::ProviderClientCache;
 use self::quick_ask::QuickAskRun;
@@ -415,6 +417,7 @@ struct EngineState {
     active_quick_ask: Mutex<Option<QuickAskRun>>,
     model_catalog: Mutex<HashMap<ProviderKind, Vec<ModelInfo>>>,
     model_catalog_by_provider: Mutex<HashMap<ProviderId, Vec<ModelInfo>>>,
+    local_contexts: Mutex<LocalContexts>,
     provider_cache: Mutex<ProviderClientCache>,
     http_client_pool: Arc<HttpClientPool>,
     saved_always_allow: Mutex<Vec<String>>,
@@ -504,6 +507,7 @@ impl ShaleEngine {
             saved_always_allow: Mutex::new(Vec::new()),
             preferences: Mutex::new(AppPreferences::default()),
             manually_renamed_conversations: Mutex::new(HashSet::new()),
+            local_contexts: Mutex::default(),
             budget_alert_state: Mutex::new(BudgetAlertState::default()),
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
             cost_cache: Mutex::new(None),

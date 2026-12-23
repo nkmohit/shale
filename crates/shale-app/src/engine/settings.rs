@@ -111,6 +111,7 @@ pub(super) async fn handle_save_preferences(
     {
         Ok(Ok(())) => {
             state.set_cached_preferences(&preferences);
+            state.resize_ollama_catalogs();
             reconcile_mcp_always_allow_from_preferences(state, &preferences.always_allow_tools);
             state.emit(CoreEvent::PreferencesLoaded { preferences });
             state.reevaluate_monthly_spend_guardrail_from_cache();

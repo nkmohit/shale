@@ -186,10 +186,12 @@ pub(super) async fn run_quick_ask_stream(
         .flatten()
         .unwrap_or(req.params);
 
+    let local_runtime = state.local_runtime(&resolved_cfg, &client, &req.model_id);
     let synthetic_conv = ConversationId::new();
     let user_msg = Message::user(synthetic_conv, None, req.prompt);
     let chat_req = ChatRequest::new(req.model_id.clone(), vec![user_msg], resolved_params)
         .with_prompt_reuse(PromptReuse::OneOff)
+        .with_local_runtime(local_runtime.num_ctx, local_runtime.keep_loaded)
         .with_response_header_timeout(state.response_header_timeout());
     let started = Instant::now();
 

@@ -235,6 +235,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             .map_or(0, |prompt| prompt.len());
 
         let effective_provider_id = Some(resolved_cfg.id);
+        let local_runtime = state.local_runtime(&resolved_cfg, &client, &model_id);
         let mut replay_state: HashMap<String, Value> = HashMap::new();
         let mut last_persist = Instant::now();
         let max_rounds = state.config.max_tool_rounds.max(1);
@@ -292,6 +293,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 .with_tools(tools)
                 .with_replay_state(replay_state.clone())
                 .with_prompt_reuse(prompt_reuse)
+                .with_local_runtime(local_runtime.num_ctx, local_runtime.keep_loaded)
                 .with_response_header_timeout(state.response_header_timeout())
                 .with_discovered_max_output_tokens(state.cached_max_output_tokens(
                     effective_provider_id,
@@ -493,6 +495,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             let round_index = u32::try_from(round).unwrap_or(u32::MAX);
             let round_span = (round_index, round_content_start, round_content_end);
             total_usage = combine_usage(total_usage, round_usage);
+            state.warn_about_lost_prompt(conversation_id, &resolved_cfg, &chat_req, round_usage);
 
             if cancel.is_cancelled() {
                 finalize_cancelled(
@@ -634,8 +637,8 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                             provider_id,
                             provider_kind,
                             model_id.clone(),
-                            first_user.content.clone(),
-                            assistant_msg.content.clone(),
+                            (first_user.content.clone(), assistant_msg.content.clone()),
+                            local_runtime.clone(),
                         );
                     }
                 }

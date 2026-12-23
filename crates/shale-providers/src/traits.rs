@@ -9,6 +9,7 @@ use futures::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use shale_core::events::DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS;
+use shale_core::local_runtime::{KeepLoaded, ServedContext};
 use shale_core::mcp::McpToolSpec;
 use shale_core::provider::{ModelInfo, ModelParams, ProviderKind, TokenUsage};
 use shale_core::tree::Message;
@@ -153,6 +154,10 @@ pub struct ChatRequest {
     /// Longest wait for response headers on each HTTP attempt. Separate from
     /// the per-chunk idle timeout, which only starts once headers arrive.
     pub response_header_timeout: Duration,
+    /// Context size to run the model with. Only Ollama accepts one per request.
+    pub num_ctx: Option<u32>,
+    /// How long the server keeps the model in memory afterwards. Ollama only.
+    pub keep_loaded: KeepLoaded,
 }
 
 impl ChatRequest {
@@ -171,6 +176,8 @@ impl ChatRequest {
             response_header_timeout: Duration::from_secs(u64::from(
                 DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
             )),
+            num_ctx: None,
+            keep_loaded: KeepLoaded::ServerDefault,
         }
     }
 
@@ -214,6 +221,18 @@ impl ChatRequest {
         self
     }
 
+    /// Sets the context size and residency for a model on an Ollama server.
+    #[must_use]
+    pub const fn with_local_runtime(
+        mut self,
+        num_ctx: Option<u32>,
+        keep_loaded: KeepLoaded,
+    ) -> Self {
+        self.num_ctx = num_ctx;
+        self.keep_loaded = keep_loaded;
+        self
+    }
+
     /// Resolves a model-returned tool wire name back to its MCP tool.
     #[must_use]
     pub fn resolve_tool(&self, wire_name: &str) -> Option<&ToolRef> {
@@ -247,6 +266,24 @@ pub trait LlmProvider: Send + Sync {
         req: ChatRequest,
         cancel: CancellationToken,
     ) -> Result<PartStream, ProviderError>;
+
+    /// Reads the context sizes of `models` from a local server, without loading any.
+    ///
+    /// Models without an answer are left out. Hosted providers return nothing.
+    async fn model_contexts(&self, _models: &[String]) -> HashMap<String, ServedContext> {
+        HashMap::new()
+    }
+
+    /// Frees the memory of `model`, or of every loaded model if it is `None`.
+    ///
+    /// Returns the names of the models that were in memory. The server finishes running
+    /// replies first.
+    async fn unload_models(&self, _model: Option<&str>) -> Result<Vec<String>, ProviderError> {
+        Err(ProviderError::InvalidConfig(format!(
+            "{} does not run models on this computer",
+            self.kind().display_name()
+        )))
+    }
 
     /// Checks reachability and credentials.
     ///

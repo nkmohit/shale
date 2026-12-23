@@ -1205,3 +1205,60 @@ fn issue_353_settings_presets_actions_stay_in_bounds_at_900x600(cx: &mut TestApp
         "clicking Reset Built-ins at 900x600 @ 140% must emit SavePreset commands"
     );
 }
+
+#[gpui_kit::test]
+fn ollama_card_sets_context_size_and_residency_and_unloads(cx: &mut TestAppContext) {
+    let state = shale_ui::ShaleUiState::default();
+    let card = state
+        .providers
+        .iter()
+        .find(|c| c.kind == ProviderKind::Ollama)
+        .expect("ollama card")
+        .id;
+    let (handle, view, commands) = mount_window_with_size(
+        cx,
+        state,
+        // Tall enough to show the Ollama card without scrolling.
+        gpui_kit::size(gpui_kit::px(1440.), gpui_kit::px(2400.)),
+    );
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-settings", cx);
+        window.click("settings-nav-Providers", cx);
+        window.click("provider-context-32k-Ollama", cx);
+        window.click("provider-keep-unload-after-reply-Ollama", cx);
+        let chosen = shale_core::OllamaSettings {
+            context_tokens: Some(32_768),
+            keep_loaded: shale_core::KeepLoaded::UnloadAfterReply,
+        };
+        assert!(
+            matches!(
+                commands.lock().unwrap().last(),
+                Some(AppCommand::SavePreferences { preferences })
+                    if preferences.ollama.get(&card) == Some(&chosen)
+            ),
+            "both choices must be saved for this card"
+        );
+
+        window.click("provider-unload-Ollama", cx);
+        assert!(matches!(
+            commands.lock().unwrap().last(),
+            Some(AppCommand::UnloadLocalModels {
+                provider_id: Some(id),
+                provider: ProviderKind::Ollama,
+                model_id: None,
+            }) if *id == card
+        ));
+
+        // The gauge shows the chosen size even for a model that no list contains.
+        view.update(cx, |v, _| {
+            let state = v.state_mut();
+            state.active_provider = ProviderKind::Ollama;
+            state.active_provider_id = Some(card);
+            state.active_model_id = "typed-by-hand".into();
+            assert_eq!(state.next_turn_context_budget("").limit_tokens, 32_768);
+        });
+    })
+    .unwrap();
+}

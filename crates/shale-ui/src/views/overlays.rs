@@ -51,6 +51,7 @@ pub(crate) enum PaletteAction {
     CompactBranch,
     RegenerateTitle,
     ToggleContextBudget,
+    UnloadActiveModel,
     ApplyTheme(ShaleThemeTokens),
     SelectConversation(shale_core::ConversationId),
     SelectModel(shale_core::ProviderKind, String),
@@ -349,6 +350,27 @@ impl ShaleRootView {
                         subtitle: Some(subtitle.into()),
                         shortcut: None,
                         action: PaletteAction::OpenInNewWindow(active_id),
+                    },
+                ));
+            }
+        }
+
+        if self.state.active_provider == shale_core::ProviderKind::Ollama {
+            let label = "Unload Model";
+            let subtitle = format!("Free the memory of {}", self.state.active_model_id);
+            let terms = ["ollama", "vram", "keep alive"];
+            if let Some(score) =
+                palette_match_score("ACTIONS", label, Some(&subtitle), &terms, &query)
+            {
+                matched.push((
+                    score,
+                    PaletteEntry {
+                        group: "ACTIONS",
+                        icon: IconName::Cpu,
+                        label: label.into(),
+                        subtitle: Some(subtitle),
+                        shortcut: None,
+                        action: PaletteAction::UnloadActiveModel,
                     },
                 ));
             }
@@ -1971,6 +1993,13 @@ impl ShaleRootView {
             PaletteAction::CompactBranch => self.compact_active_branch(cx),
             PaletteAction::RegenerateTitle => self.regenerate_active_title(cx),
             PaletteAction::ToggleContextBudget => self.toggle_context_budget_popover(cx),
+            PaletteAction::UnloadActiveModel => {
+                self.emit_command(AppCommand::UnloadLocalModels {
+                    provider_id: self.state.active_provider_id,
+                    provider: self.state.active_provider,
+                    model_id: Some(self.state.active_model_id.clone()),
+                });
+            }
             PaletteAction::ApplyTheme(tokens) => self.apply_named_theme(tokens, cx),
             PaletteAction::SelectConversation(conversation_id) => {
                 self.close_quick_ask_state(cx);

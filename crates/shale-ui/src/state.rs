@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Duration, FixedOffset, Local, TimeZone, Utc};
 use serde_json::json;
+use shale_core::local_runtime::{OllamaSettings, ServedContext};
 use shale_core::mcp::parse_scoped_tool_key;
 use shale_core::{
     AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget,
@@ -1898,6 +1899,8 @@ pub struct ShaleUiState {
     pub budget_warning_pct: f64,
     /// Seconds a chat request may wait for response headers before it fails.
     pub response_header_timeout_secs: u32,
+    /// Context size and residency choices for each Ollama provider card.
+    pub ollama: BTreeMap<ProviderId, OllamaSettings>,
     pub confirm_over_budget_send: bool,
     pub context_budget_popover_open: bool,
     pub pending_over_budget_confirm: bool,
@@ -2062,6 +2065,7 @@ impl Default for ShaleUiState {
             monthly_budget_usd: 25.0,
             budget_warning_pct: 80.0,
             response_header_timeout_secs: shale_core::DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
+            ollama: BTreeMap::new(),
             confirm_over_budget_send: false,
             context_budget_popover_open: false,
             pending_over_budget_confirm: false,
@@ -3485,6 +3489,7 @@ impl ShaleUiState {
                 self.monthly_budget_usd = preferences.monthly_budget_usd;
                 self.budget_warning_pct = preferences.budget_warning_pct;
                 self.response_header_timeout_secs = preferences.response_header_timeout_secs;
+                self.ollama = preferences.ollama;
                 self.confirm_over_budget_send = preferences.confirm_over_budget_send;
                 self.auto_title_mode = preferences.auto_title_mode;
                 self.auto_title_conversations = preferences.auto_title_mode != AutoTitleMode::Off;
@@ -4597,6 +4602,7 @@ impl ShaleUiState {
             monthly_budget_usd: self.monthly_budget_usd,
             budget_warning_pct: self.budget_warning_pct,
             response_header_timeout_secs: self.response_header_timeout_secs,
+            ollama: self.ollama.clone(),
             confirm_over_budget_send: self.confirm_over_budget_send,
             auto_title_mode: self.auto_title_mode,
             knowledge_rag_enabled: self.knowledge_rag_enabled,
@@ -4611,6 +4617,42 @@ impl ShaleUiState {
         };
         prefs.sanitize();
         prefs
+    }
+
+    /// Context window of the active model, in tokens.
+    ///
+    /// For Ollama this is the `num_ctx` that the next request sends: the engine puts it
+    /// into the model list, and a model that is in no list gets the size the user chose.
+    #[must_use]
+    pub fn active_context_window(&self) -> usize {
+        if self.active_provider != ProviderKind::Ollama {
+            return self
+                .active_model_info()
+                .map_or(200_000, |m| m.context_window as usize);
+        }
+        let card = self.active_provider_id.or_else(|| {
+            self.providers
+                .iter()
+                .rev()
+                .find(|c| c.kind == ProviderKind::Ollama && c.enabled)
+                .map(|c| c.id)
+        });
+        let listed = card
+            .and_then(|id| self.models_by_provider_id.get(&id))
+            .into_iter()
+            .chain([&self.models])
+            .flatten()
+            .find(|m| m.provider_kind == ProviderKind::Ollama && m.id == self.active_model_id)
+            .map(|m| m.context_window);
+        let window = listed.unwrap_or_else(|| {
+            let settings = card.and_then(|id| self.ollama.get(&id)).copied();
+            ServedContext::default().window(
+                ProviderKind::Ollama,
+                &self.active_model_id,
+                settings.unwrap_or_default(),
+            )
+        });
+        window as usize
     }
 
     /// Computes the live next-turn [`ContextWindowBudget`] across the active thread's
@@ -4629,9 +4671,7 @@ impl ShaleUiState {
                     .map(|p| p.system_prompt.as_str())
                     .filter(|s| !s.trim().is_empty())
             });
-        let ctx_window = self
-            .active_model_info()
-            .map_or(200_000usize, |m| m.context_window as usize);
+        let ctx_window = self.active_context_window();
         let history_tokens = self.active_history_tokens();
 
         calculate_context_budget_from_history_tokens(

@@ -1,7 +1,9 @@
 //! OpenAI and OpenAI-compatible provider client.
 //!
-//! Supports `OpenAi`, `OpenRouter`, `OpenAiCompatible`, `Ollama` (with `/v1`
-//! path normalization and `/api/tags` model discovery), and `LmStudio`.
+//! Supports `OpenAi`, `OpenRouter`, `OpenAiCompatible`, `Ollama` (through its native
+//! API, with `/v1` as the fallback), and `LmStudio`.
+
+mod local_runtime;
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -13,6 +15,7 @@ use reqwest::dns::Resolve;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use shale_core::local_runtime::ServedContext;
 use shale_core::provider::{
     ModelInfo, ModelPricing, ProviderConfig, ProviderKind, SecretKey, TokenUsage,
     default_model_pricing,
@@ -40,6 +43,8 @@ use crate::sse::{SseEvent, ThinkSegment, ThinkTagSplitter};
 use crate::traits::{
     ChatRequest, FinishReason, LlmProvider, PartStream, StreamPart, finish_reason_for_turn,
 };
+
+pub use local_runtime::estimate_prompt_tokens;
 
 /// Client for OpenAI, OpenRouter, Ollama, LM Studio, and custom OpenAI-compatible servers.
 pub struct OpenAiProvider {
@@ -468,6 +473,16 @@ impl LlmProvider for OpenAiProvider {
         cancel: CancellationToken,
     ) -> Result<PartStream, ProviderError> {
         self.require_key_if_needed(false)?;
+        if self.kind == ProviderKind::Ollama {
+            match self.stream_ollama_chat(&req, &cancel).await {
+                // Some proxies in front of Ollama only offer `/v1`. A missing model is
+                // also a 404, and `/v1` then reports it again.
+                Err(ProviderError::Http {
+                    status: 404 | 405, ..
+                }) => tracing::debug!("no answer from Ollama's native chat API, trying /v1"),
+                other => return other,
+            }
+        }
         let url = join_url(&self.api_base(), "chat/completions");
         let headers = self.build_headers(true)?;
         let ctx = ReqCtx {
@@ -569,6 +584,20 @@ impl LlmProvider for OpenAiProvider {
             self.idle_timeout,
             self.label(),
         ))
+    }
+
+    async fn model_contexts(&self, models: &[String]) -> HashMap<String, ServedContext> {
+        self.local_model_contexts(models).await
+    }
+
+    async fn unload_models(&self, model: Option<&str>) -> Result<Vec<String>, ProviderError> {
+        if self.kind == ProviderKind::Ollama {
+            return self.unload_ollama_models(model).await;
+        }
+        Err(ProviderError::InvalidConfig(format!(
+            "{} cannot unload models from Shale",
+            self.label()
+        )))
     }
 
     async fn health_check(&self) -> Result<bool, ProviderError> {
