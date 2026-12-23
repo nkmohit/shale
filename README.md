@@ -186,6 +186,20 @@ Deep dive: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ---
 
+## Installing the Linux Release Archive
+
+Extract the archive and run its installer as your normal user:
+
+```bash
+tar -xzf shale-<version>-x86_64-unknown-linux-gnu.tar.gz
+cd shale-<version>-x86_64-unknown-linux-gnu
+./install.sh
+```
+
+It copies the binary to `~/.local/bin/shale`, and the desktop entry, icon, and AppStream metadata to `${XDG_DATA_HOME:-~/.local/share}`. The desktop entry uses the absolute path of the binary, so the app launcher works even when `~/.local/bin` is not on `PATH`. To uninstall, delete `~/.local/bin/shale` and, under the data directory, `applications/dev.shale.app.desktop`, `icons/hicolor/scalable/apps/shale.svg`, and `metainfo/dev.shale.app.metainfo.xml`.
+
+---
+
 ## Building & Running from Source
 
 ### Prerequisites

@@ -314,6 +314,25 @@ jobs:
       - name: Run memory & WAL soak smoke (50 cycles)
         run: cargo run --release -p shale-bench --locked -- soak --cycles 50 --warmup 10 --fail-on-budget
 
+      # release.yml packages only tags and manual runs, so check the scripts here too.
+      # LICENSE stands in for the generated THIRD_PARTY_LICENSES file.
+      - name: Check Linux tarball and AppImage packaging
+        env:
+          VERSION: "0.1.0"
+          FETCH_APPIMAGETOOL: "1"
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends \
+            appstream desktop-file-utils patchelf zsync file
+          STAGE="${RUNNER_TEMP}/shale-tarball"
+          APPIMAGE_OUT="${RUNNER_TEMP}/shale.AppImage"
+          mkdir -p "${STAGE}"
+          cp target/release/shale packaging/linux/dev.shale.app.desktop "${STAGE}/"
+          bash packaging/linux/stage-tarball.sh "${STAGE}" "${VERSION}"
+          THIRD_PARTY_LICENSES="${PWD}/LICENSE" \
+            bash packaging/linux/build-appimage.sh target/release/shale "${APPIMAGE_OUT}" "${VERSION}"
+          bash packaging/linux/smoke-appimage.sh "${APPIMAGE_OUT}"
+
   pr-budget-gates:
     name: PR Budget Gates (Fast)
     if: ${{ github.event_name != 'schedule' || !github.event.repository.private }}

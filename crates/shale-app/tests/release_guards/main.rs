@@ -13,6 +13,7 @@ use std::process::{Command, Output};
 
 mod packaging_and_manifests;
 mod signing_and_workflow;
+mod tarball_and_appimage;
 mod windows_executable;
 #[path = "../../build_support/windows_resource.rs"]
 mod windows_resource;
