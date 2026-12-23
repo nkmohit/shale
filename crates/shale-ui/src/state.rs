@@ -3059,12 +3059,10 @@ impl ShaleUiState {
                     if latency.is_some() {
                         self.quick_ask.latency = latency;
                     }
-                    match status {
-                        MessageStatus::Error(err) => self.quick_ask.error = Some(err),
-                        MessageStatus::EndedEarly(reason) => {
-                            self.quick_ask.error = Some(reason.notice().into_owned());
-                        }
-                        _ => {}
+                    // An `EndedEarly` notice is drawn from `response_status`, so it stays with the
+                    // answer when `error` is cleared or replaced.
+                    if let MessageStatus::Error(err) = status {
+                        self.quick_ask.error = Some(err);
                     }
                 }
             }

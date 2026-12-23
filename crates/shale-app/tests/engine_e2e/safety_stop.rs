@@ -213,6 +213,37 @@ async fn openai_content_filter_is_flagged() {
     .await;
 }
 
+/// Cohere's Chat API names a normal end `COMPLETE`. A full answer must not be
+/// shown as cut off if its OpenAI-compatible endpoint passes that name through.
+#[tokio::test]
+async fn cohere_complete_is_a_normal_end() {
+    let sse = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"All done\"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"COMPLETE\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let kind = ProviderKind::OpenAiCompatible;
+    let (handle, mut rx, _store) = start_engine(kind, sse.to_owned()).await;
+    handle
+        .send(AppCommand::RunQuickAsk {
+            request_id: 1,
+            prompt: "Tell me".into(),
+            provider_id: None,
+            provider: kind,
+            model_id: "command-a-03-2025".into(),
+            params: ModelParams::default(),
+        })
+        .unwrap();
+    let status = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::QuickAskCompleted { status, .. } => Some(status),
+        CoreEvent::QuickAskError { error, .. } => panic!("unexpected Quick Ask error: {error}"),
+        _ => None,
+    })
+    .await;
+    assert_eq!(status, MessageStatus::Complete);
+    handle.shutdown();
+}
+
 #[tokio::test]
 async fn arena_column_and_quick_ask_flag_a_safety_stop() {
     let sse =

@@ -58,9 +58,10 @@ impl FinishReason {
     #[must_use]
     pub fn from_openai(reason: &str) -> Self {
         // Compatible servers differ in case and in their names for a natural end.
-        // An unknown name is shown to the user as an early stop.
+        // An unknown name is shown to the user as an early stop. `complete` is Cohere's
+        // name for a normal end (https://docs.cohere.com/reference/chat).
         match reason.to_ascii_lowercase().as_str() {
-            "stop" | "end_turn" | "eos" | "eos_token" | "stop_sequence" => Self::Stop,
+            "stop" | "end_turn" | "eos" | "eos_token" | "stop_sequence" | "complete" => Self::Stop,
             "length" | "max_tokens" | "model_context_window_exceeded" => Self::Length,
             "tool_calls" | "function_call" | "tool_use" => Self::ToolCalls,
             "content_filter" | "safety" | "refusal" => Self::ContentFilter(reason.to_owned()),
@@ -214,7 +215,7 @@ mod tests {
 
     #[test]
     fn openai_finish_reasons_keep_the_provider_wording_and_accept_natural_end_synonyms() {
-        for natural in ["stop", "STOP", "eos_token", "stop_sequence"] {
+        for natural in ["stop", "STOP", "eos_token", "stop_sequence", "COMPLETE"] {
             assert_eq!(FinishReason::from_openai(natural), FinishReason::Stop);
         }
         for blocked in ["content_filter", "SAFETY", "refusal"] {
