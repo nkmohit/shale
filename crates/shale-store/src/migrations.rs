@@ -1,7 +1,7 @@
 //! Versioned schema migrations tracked in the `schema_migrations` table.
 //!
-//! Each migration runs inside its own transaction together with its bookkeeping
-//! row, so a crash never leaves a half-applied schema. Migrations are
+//! All pending migrations run in one transaction together with their bookkeeping
+//! rows, so a crash never leaves a half-applied schema. Migrations are
 //! append-only: never edit a released migration, add a new one.
 //! `tests/issue_535_frozen_migrations.rs` pins every released migration; add an
 //! entry and a schema fixture there when a new one ships.
