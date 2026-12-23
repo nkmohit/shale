@@ -1,7 +1,9 @@
 //! Shared HTTP plumbing: hardened clients, base-URL validation, sensitive
 //! headers, status/error mapping with bounded transient retries (`Retry-After`
 //! and jittered exponential backoff), strict JSON body reading, and the generic
-//! SSE → [`StreamPart`] driver with idle timeout and cancellation.
+//! SSE → [`StreamPart`] driver with idle timeout and cancellation. Streaming
+//! requests also get a response-header deadline, since the idle timeout only
+//! starts once headers have arrived.
 
 use std::collections::VecDeque;
 use std::io;
@@ -1271,10 +1273,17 @@ pub(crate) struct ReqCtx<'a> {
 /// `retry-after-ms` when present and at most [`MAX_AUTO_RETRY_WAIT_SECS`],
 /// otherwise applies bounded exponential backoff with jitter. Both error-body
 /// reads and retry sleeps respect `cancel`.
+///
+/// `header_timeout` bounds each attempt from the start of the send until the
+/// response headers arrive, and expiry is not retried. Streaming clients have
+/// no total timeout, so callers must pass `Some` for them: a server that
+/// accepts the connection and never answers would otherwise hang the turn.
+/// `None` is for clients that already carry a total timeout.
 pub(crate) async fn send_request<F>(
     make: F,
     ctx: &ReqCtx<'_>,
     cancel: &CancellationToken,
+    header_timeout: Option<Duration>,
 ) -> Result<reqwest::Response, ProviderError>
 where
     F: Fn() -> HardenedRequest,
@@ -1282,11 +1291,24 @@ where
     let max_auto_wait = Duration::from_secs(MAX_AUTO_RETRY_WAIT_SECS);
     let mut attempt: u32 = 0;
     loop {
-        let fut = make().send();
+        let send = make().send();
+        let fut = async {
+            match header_timeout {
+                Some(limit) => tokio::time::timeout(limit, send).await.map_err(|_| {
+                    ProviderError::Network(format!(
+                        "{}: no response headers within {}s. If the server needs longer, raise \
+                         \"Wait for a model server to respond\" in Settings → General.",
+                        ctx.label,
+                        limit.as_secs()
+                    ))
+                }),
+                None => Ok(send.await),
+            }
+        };
         let resp = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(ProviderError::Cancelled),
-            result = fut => match result {
+            result = fut => match result? {
                 Ok(resp) => resp,
                 Err(HttpSendError::Preflight(err)) => {
                     return Err(ProviderError::Network(format!("{}: {err}", ctx.label)));
@@ -1355,7 +1377,7 @@ where
     F: Fn() -> HardenedRequest,
 {
     let cancel = CancellationToken::new();
-    let resp = send_request(make, ctx, &cancel).await?;
+    let resp = send_request(make, ctx, &cancel, None).await?;
     parse_json_body(resp, ctx).await
 }
 
@@ -1430,12 +1452,13 @@ impl FallbackUrl {
         make: F,
         ctx: &ReqCtx<'_>,
         cancel: &CancellationToken,
+        header_timeout: Option<Duration>,
     ) -> Result<reqwest::Response, ProviderError>
     where
         F: Fn(&str) -> HardenedRequest,
     {
         let Some(as_typed) = &self.as_typed else {
-            return send_request(|| make(&self.preferred), ctx, cancel).await;
+            return send_request(|| make(&self.preferred), ctx, cancel, header_timeout).await;
         };
         let known_form = self.answered.load(Ordering::Relaxed);
         let first = if known_form == FORM_AS_TYPED {
@@ -1443,7 +1466,7 @@ impl FallbackUrl {
         } else {
             &self.preferred
         };
-        let not_found = match send_request(|| make(first), ctx, cancel).await {
+        let not_found = match send_request(|| make(first), ctx, cancel, header_timeout).await {
             Ok(resp) => {
                 if known_form == FORM_UNKNOWN {
                     self.answered.store(FORM_PREFERRED, Ordering::Relaxed);
@@ -1464,7 +1487,7 @@ impl FallbackUrl {
             provider = ctx.label,
             "completed base URL answered 404; trying the base URL as typed"
         );
-        match send_request(|| make(as_typed), ctx, cancel).await {
+        match send_request(|| make(as_typed), ctx, cancel, header_timeout).await {
             // A web app that serves its page for every path is not the API.
             Ok(resp) if is_html(&resp) => Err(not_found),
             Ok(resp) => {
@@ -1489,7 +1512,7 @@ impl FallbackUrl {
         F: Fn(&str) -> HardenedRequest,
     {
         let resp = self
-            .send_request(make, ctx, &CancellationToken::new())
+            .send_request(make, ctx, &CancellationToken::new(), None)
             .await?;
         parse_json_body(resp, ctx).await
     }

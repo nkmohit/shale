@@ -266,6 +266,12 @@ fn persisted_preferences_emit_save_and_hydrate_without_feedback_loop(cx: &mut Te
         window.click("settings-nav-General", cx);
         window.click("font-size-16", cx);
         window.click("send-mode-mod-enter", cx);
+        window.click("general-response-wait-10", cx);
+        assert!(matches!(
+            commands.lock().unwrap().last(),
+            Some(AppCommand::SavePreferences { preferences })
+                if preferences.response_header_timeout_secs == 600
+        ));
         window.click("settings-nav-Usage & Cost", cx);
         let budget_input = view.read(cx).monthly_budget_input().clone();
         budget_input.update(cx, |s, cx| s.set_value("75.00", window, cx));
@@ -291,6 +297,7 @@ fn persisted_preferences_emit_save_and_hydrate_without_feedback_loop(cx: &mut Te
             send_mode: shale_core::SendMode::EnterSends,
             compact_density: true,
             monthly_budget_usd: 120.0,
+            response_header_timeout_secs: 1800,
             knowledge_rag_enabled: false,
             ..Default::default()
         };
@@ -308,6 +315,7 @@ fn persisted_preferences_emit_save_and_hydrate_without_feedback_loop(cx: &mut Te
 
         assert_eq!(view.read(cx).state().active_theme_name, "Tokyo Night");
         assert!(view.read(cx).state().compact_density);
+        assert_eq!(view.read(cx).state().response_header_timeout_secs, 1800);
         assert!(!view.read(cx).state().knowledge_rag_enabled);
         assert_eq!(view.read(cx).state().send_mode, shale_core::SendMode::EnterSends);
         assert!((view.read(cx).state().monthly_budget_usd - 120.0).abs() < 1e-6);
