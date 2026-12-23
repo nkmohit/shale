@@ -282,7 +282,6 @@ fn test_engine_state_with_store(
         knowledge_override_emit_lock: tokio::sync::Mutex::new(()),
         unsaved_knowledge_exclusions: Mutex::new(HashSet::new()),
         knowledge_folders_being_removed: Mutex::new(HashSet::new()),
-        rss_bytes: Arc::new(AtomicU64::new(0)),
     });
     (state, event_rx)
 }
@@ -3559,4 +3558,37 @@ async fn folder_turned_off_but_not_saved_stays_out_of_retrieval_and_forks() {
     // A later choice that is saved replaces the exclusion.
     state.track_unsaved_knowledge_exclusion(conversation.id, folder.id.clone(), None, true);
     assert_eq!(selected(conversation.id), [folder.id]);
+}
+
+#[tokio::test]
+async fn engine_samples_rss_only_after_a_window_asks_for_it() {
+    let store = Arc::new(
+        Store::open_in_memory(Arc::new(MemorySecretStore::new())).expect("in-memory store"),
+    );
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    let config = EngineConfig {
+        auto_detect_local: false,
+        ..EngineConfig::default()
+    };
+    let (handle, _event_rx) =
+        ShaleEngine::spawn_on(&tokio::runtime::Handle::current(), store, secrets, config);
+    let mut rss_rx = handle.subscribe_rss();
+    assert!(!handle.is_rss_polling_active());
+
+    handle.rss_telemetry_control().activate_and_refresh();
+    assert!(handle.is_rss_polling_active());
+    tokio::time::timeout(Duration::from_secs(20), rss_rx.changed())
+        .await
+        .expect("activation must publish a reading")
+        .unwrap();
+    let snapshot = *rss_rx.borrow_and_update();
+    assert_eq!(
+        snapshot.seq, 1,
+        "nothing may be published before activation"
+    );
+    assert!(snapshot.bytes > 0);
+
+    handle.rss_telemetry_control().set_active(false);
+    assert!(!handle.is_rss_polling_active());
+    handle.shutdown_and_wait().await;
 }

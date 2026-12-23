@@ -24,6 +24,7 @@ pub mod engine;
 pub mod hotkey;
 mod recovery;
 pub mod rss;
+pub mod rss_sampler;
 pub mod startup;
 pub mod windows_console;
 mod windows_dialog;
@@ -50,4 +51,5 @@ pub use hotkey::{
     parse_xdg_trigger,
 };
 pub use rss::{format_rss_mb, sample_process_rss_bytes, sample_process_rss_mb};
+pub use rss_sampler::{RssDemandTracker, RssSnapshot, RssTelemetryControl, rss_bytes_to_mib};
 pub use shale_mcp::ToolOutputBudget;

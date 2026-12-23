@@ -64,12 +64,15 @@ use shale_mcp::{McpManager, ToolOutputBudget};
 use shale_providers::{DEFAULT_COALESCE_WINDOW, HttpClientPool, LocalRuntimeTarget};
 use shale_store::{MemorySecretStore, Store, default_secret_store};
 use tokio::runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle, Runtime};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::diagnostics::PanicNotice;
 use crate::hotkey::HotkeyRequestSender;
 use crate::rss::sample_process_rss_bytes;
+use crate::rss_sampler::{
+    RssSnapshot, RssTelemetryControl, rss_telemetry_channel, run_rss_sampler,
+};
 
 use self::arena::ArenaRun;
 use self::bootstrap::run_engine_loop;
@@ -95,7 +98,7 @@ pub const DEFAULT_STREAM_PERSIST_INTERVAL: Duration = Duration::from_millis(500)
 /// Default maximum number of consecutive MCP tool-calling rounds per turn.
 pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 10;
 
-/// Default interval for background process RSS sampling.
+/// Default interval for process RSS sampling while a focused window shows it.
 pub const DEFAULT_RSS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Bounded timeout when draining a superseded or cancelled stream before mutating SQLite.
@@ -169,7 +172,7 @@ pub struct EngineConfig {
     pub max_tool_rounds: usize,
     /// Coalescing window for streaming text/reasoning deltas (default 8 ms).
     pub coalesce_window: Duration,
-    /// Interval for sampling process RSS off the UI thread.
+    /// Interval for sampling process RSS off the UI thread while a focused window shows it.
     pub rss_poll_interval: Duration,
     /// Optional release endpoint override (used in tests against local loopback mock servers).
     /// When `None`, manual update checks target `DEFAULT_GITHUB_RELEASE_URL`.
@@ -287,6 +290,8 @@ pub struct EngineHandle {
     cmd_tx: mpsc::UnboundedSender<AppCommand>,
     event_broadcast_tx: broadcast::Sender<CoreEvent>,
     rss_bytes: Arc<AtomicU64>,
+    rss_control: RssTelemetryControl,
+    rss_update_tx: watch::Sender<RssSnapshot>,
     active_arena_count: Arc<AtomicUsize>,
     active_background_task_count: Arc<AtomicUsize>,
     shutdown_token: CancellationToken,
@@ -327,6 +332,25 @@ impl EngineHandle {
     #[must_use]
     pub fn rss_bytes_atomic(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.rss_bytes)
+    }
+
+    /// Returns the control handle that pauses and resumes background RSS sampling.
+    #[must_use]
+    pub fn rss_telemetry_control(&self) -> RssTelemetryControl {
+        self.rss_control.clone()
+    }
+
+    /// Subscribes to [`RssSnapshot`]s from the engine's RSS sampler. Nothing is sent while
+    /// sampling is paused or RSS stays steady.
+    #[must_use]
+    pub fn subscribe_rss(&self) -> watch::Receiver<RssSnapshot> {
+        self.rss_update_tx.subscribe()
+    }
+
+    /// Returns whether background RSS sampling is currently active.
+    #[must_use]
+    pub fn is_rss_polling_active(&self) -> bool {
+        self.rss_control.is_active()
     }
 
     /// Latest sampled process resident set size in bytes (`0` if unavailable).
@@ -502,7 +526,6 @@ struct EngineState {
     cost_cache: Mutex<Option<CostSummaryCache>>,
     /// Set once a failing cost summary was reported, until one succeeds again.
     cost_failure_notified: AtomicBool,
-    rss_bytes: Arc<AtomicU64>,
     /// Held while reading and emitting the knowledge override snapshot so
     /// concurrent conversation lanes cannot deliver an older snapshot last.
     knowledge_override_emit_lock: tokio::sync::Mutex<()>,
@@ -549,7 +572,10 @@ impl ShaleEngine {
         let (event_broadcast_tx, _initial_broadcast_rx) =
             broadcast::channel(EVENT_BROADCAST_CAPACITY);
         let shutdown = CancellationToken::new();
-        let rss_bytes = Arc::new(AtomicU64::new(sample_process_rss_bytes().unwrap_or(0)));
+        let initial_rss_bytes = sample_process_rss_bytes().unwrap_or(0);
+        let rss_bytes = Arc::new(AtomicU64::new(initial_rss_bytes));
+        let (rss_control, rss_control_rx, rss_update_tx) = rss_telemetry_channel(initial_rss_bytes);
+        let rss_poll_interval = config.rss_poll_interval;
         let active_arena_count = Arc::new(AtomicUsize::new(0));
         let active_background_task_count = Arc::new(AtomicUsize::new(0));
 
@@ -607,28 +633,21 @@ impl ShaleEngine {
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
             cost_cache: Mutex::new(None),
             cost_failure_notified: AtomicBool::new(false),
-            rss_bytes: Arc::clone(&rss_bytes),
             knowledge_override_emit_lock: tokio::sync::Mutex::new(()),
             unsaved_knowledge_exclusions: Mutex::new(HashSet::new()),
             knowledge_folders_being_removed: Mutex::new(HashSet::new()),
         });
 
-        // Background RSS sampler task (runs off UI thread).
-        let rss_state = Arc::clone(&state);
-        rt.spawn(async move {
-            let mut ticker = tokio::time::interval(rss_state.config.rss_poll_interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    _ = rss_state.shutdown.cancelled() => break,
-                    _ = ticker.tick() => {
-                        if let Some(bytes) = sample_process_rss_bytes() {
-                            rss_state.rss_bytes.store(bytes, Ordering::Relaxed);
-                        }
-                    }
-                }
-            }
-        });
+        // RSS sampler task: paused, with no timer armed, until a focused, visible window
+        // shows the performance chip.
+        rt.spawn(run_rss_sampler(
+            rss_poll_interval,
+            Arc::clone(&rss_bytes),
+            rss_control_rx,
+            rss_update_tx.clone(),
+            shutdown.clone(),
+            sample_process_rss_bytes,
+        ));
 
         // Tell the user about panics in any background task. The `JoinError` branches
         // throughout the engine log the failed operation, but many tasks are detached.
@@ -653,6 +672,8 @@ impl ShaleEngine {
             cmd_tx,
             event_broadcast_tx,
             rss_bytes,
+            rss_control,
+            rss_update_tx,
             active_arena_count,
             active_background_task_count,
             shutdown_token: shutdown,
