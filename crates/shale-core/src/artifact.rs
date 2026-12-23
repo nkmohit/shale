@@ -15,7 +15,7 @@ use crate::diff::{
     collapse_hunks, compute_line_diff, detect_artifact_kind, extract_fenced_artifacts,
     parse_unified_diff,
 };
-use crate::filename::{is_portable_filename_char, portable_file_name};
+use crate::filename::{is_portable_filename_char, portable_file_name, trim_file_name};
 use crate::ids::MessageId;
 use crate::tree::{ConversationTree, Message};
 
@@ -416,7 +416,7 @@ pub fn sanitize_artifact_filename(raw: &str, language: Option<&str>, kind: Artif
         }
     }
 
-    let trimmed = clean.trim_matches(|c| c == '.' || c == '-');
+    let trimmed = trim_file_name(&clean);
     if !trimmed.is_empty() && trimmed.contains('.') {
         return portable_file_name(trimmed);
     }
@@ -825,6 +825,10 @@ mod tests {
         assert_eq!(
             sanitize_artifact_filename("con", Some("python"), ArtifactKind::Code),
             "con_.py"
+        );
+        assert_eq!(
+            sanitize_artifact_filename("\u{200B}", Some("python"), ArtifactKind::Code),
+            "artifact.py"
         );
         let long = sanitize_artifact_filename(&"x".repeat(400), None, ArtifactKind::Html);
         assert!(long.len() < 200 && long.ends_with("x.html"), "{long}");

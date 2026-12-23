@@ -285,40 +285,29 @@ const MAX_FILE_NAME_BYTES: usize = 255;
 ///
 /// If `path` is taken, tries `name (2).ext`, `name (3).ext` and so on. Returns the path
 /// that was written. A symbolic link or non-regular file at `path` itself is an error.
+///
+/// The file gets its final name only when it is complete. The exception is a file system
+/// that offers neither a no-replace rename nor hard links: there, an empty file briefly
+/// holds the name.
 pub fn write_private_file_unique(path: impl AsRef<Path>, contents: &[u8]) -> StoreResult<PathBuf> {
     let path = path.as_ref();
-    let tmp = write_private_temp_sibling(path, contents)?;
+    let mut tmp = write_private_temp_sibling(path, contents)?;
 
-    let mut reserve = std::fs::OpenOptions::new();
-    reserve.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        reserve.mode(0o600);
-    }
     for number in 1..=MAX_NUMBERED_NAME {
         let candidate = if number == 1 {
             path.to_path_buf()
         } else {
             numbered_path(path, number)
         };
-        // Creating the name exclusively is what makes this safe: the OS lets only one
-        // writer create it, so parallel exports cannot pick the same name. The rename
-        // then replaces only our own empty placeholder. A no-replace rename or a hard
-        // link would need one step less, but std has no API for the first and FAT
-        // volumes do not support the second.
-        match reserve.open(&candidate) {
-            Ok(placeholder) => {
-                drop(placeholder);
-                let mut placeholder = TempFileGuard {
-                    path: candidate.clone(),
-                    armed: true,
-                };
-                tmp.persist(&candidate)?;
-                placeholder.armed = false;
-                return Ok(candidate);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        let result = match tmp.persist_new(&candidate) {
+            // The systems report "not supported" with different errors, so every other
+            // error leads to the second method. It fails too if the problem is real.
+            Err(e) if !is_name_taken(&e, &candidate) => tmp.persist_over_placeholder(&candidate),
+            result => result,
+        };
+        match result {
+            Ok(()) => return Ok(candidate),
+            Err(e) if is_name_taken(&e, &candidate) => {}
             Err(e) => return Err(StoreError::Io(e)),
         }
     }
@@ -326,6 +315,18 @@ pub fn write_private_file_unique(path: impl AsRef<Path>, contents: &[u8]) -> Sto
         std::io::ErrorKind::AlreadyExists,
         format!("no free file name left for {}", path.display()),
     )))
+}
+
+/// Returns `true` if creating `path` failed with `error` because something has that name.
+///
+/// Windows reports a folder with that name as "access denied", not as "already exists".
+/// Without anything at `path`, "access denied" is a real permission problem.
+fn is_name_taken(error: &std::io::Error, path: &Path) -> bool {
+    match error.kind() {
+        std::io::ErrorKind::AlreadyExists => true,
+        std::io::ErrorKind::PermissionDenied => std::fs::symlink_metadata(path).is_ok(),
+        _ => false,
+    }
 }
 
 /// Returns `path` with ` (number)` before its extension, shortening the stem if the name
@@ -352,6 +353,43 @@ impl TempFileGuard {
     /// Moves the file to `destination`, replacing a regular file there.
     fn persist(mut self, destination: &Path) -> StoreResult<()> {
         std::fs::rename(&self.path, destination)?;
+        self.armed = false;
+        Ok(())
+    }
+
+    /// Moves the file to `destination` in one step that fails if the name is taken.
+    ///
+    /// Uses a no-replace rename, or on Unix a hard link where that is not supported.
+    fn persist_new(&mut self, destination: &Path) -> std::io::Result<()> {
+        let mut tmp = tempfile::TempPath::try_from_path(&self.path)?;
+        // This guard deletes the file. It must survive a taken name for the next attempt.
+        tmp.disable_cleanup(true);
+        tmp.persist_noclobber(destination).map_err(|e| e.error)?;
+        self.armed = false;
+        Ok(())
+    }
+
+    /// Like [`Self::persist_new`], for file systems without a no-replace rename or hard
+    /// links, for example exFAT on some systems.
+    ///
+    /// Claims the name with an exclusive create, so parallel exports cannot pick the same
+    /// one, and then replaces that empty placeholder. Between these two steps a crash leaves
+    /// the empty file behind, and a file that another program puts there is replaced.
+    fn persist_over_placeholder(&mut self, destination: &Path) -> std::io::Result<()> {
+        let mut reserve = std::fs::OpenOptions::new();
+        reserve.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            reserve.mode(0o600);
+        }
+        drop(reserve.open(destination)?);
+        let mut placeholder = TempFileGuard {
+            path: destination.to_path_buf(),
+            armed: true,
+        };
+        std::fs::rename(&self.path, destination)?;
+        placeholder.armed = false;
         self.armed = false;
         Ok(())
     }
@@ -805,8 +843,60 @@ mod tests {
     use shale_core::{Conversation, Message, MessageStatus, ProviderKind, TokenUsage};
     use tempfile::tempdir;
 
-    use super::Store;
+    use super::{Store, is_name_taken, write_private_temp_sibling};
     use crate::MemorySecretStore;
+
+    #[test]
+    fn access_denied_means_taken_only_if_the_name_exists_491() {
+        use std::io::{Error, ErrorKind};
+
+        let dir = tempdir().unwrap();
+        // Windows answers an exclusive create over a folder with "access denied".
+        let folder = dir.path().join("main (2).py");
+        std::fs::create_dir(&folder).unwrap();
+        let free = dir.path().join("main (3).py");
+        let denied = Error::from(ErrorKind::PermissionDenied);
+        assert!(is_name_taken(&denied, &folder));
+        assert!(!is_name_taken(&denied, &free), "a real permission error");
+        assert!(is_name_taken(&ErrorKind::AlreadyExists.into(), &folder));
+        assert!(!is_name_taken(&ErrorKind::NotFound.into(), &folder));
+    }
+
+    /// Checks both ways to give an export its final name. Each must refuse a taken name,
+    /// keep the temporary file for the next attempt, and then move it to a free name.
+    #[test]
+    fn exports_get_their_final_name_without_replacing_anything_491() {
+        for use_placeholder in [false, true] {
+            let dir = tempdir().unwrap();
+            let file = dir.path().join("notes.md");
+            std::fs::write(&file, "original").unwrap();
+            let folder = dir.path().join("notes (2).md");
+            std::fs::create_dir(&folder).unwrap();
+            let free = dir.path().join("notes (3).md");
+
+            let mut tmp = write_private_temp_sibling(&free, b"export").unwrap();
+            let tmp_path = tmp.path.clone();
+            let mut persist = |destination: &std::path::Path| {
+                if use_placeholder {
+                    tmp.persist_over_placeholder(destination)
+                } else {
+                    tmp.persist_new(destination)
+                }
+            };
+            for taken in [&file, &folder] {
+                let err = persist(taken).unwrap_err();
+                assert!(is_name_taken(&err, taken), "{err:?}");
+                assert!(tmp_path.exists());
+            }
+            persist(&free).unwrap();
+            drop(tmp);
+
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+            assert!(folder.is_dir());
+            assert_eq!(std::fs::read_to_string(&free).unwrap(), "export");
+            assert!(!tmp_path.exists());
+        }
+    }
 
     #[test]
     fn reads_proceed_while_store_write_mutex_and_tx_are_held() {

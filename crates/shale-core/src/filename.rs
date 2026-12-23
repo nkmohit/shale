@@ -43,6 +43,35 @@ pub(crate) fn is_portable_filename_char(ch: char) -> bool {
         && (ch as u32) & 0xFFFE != 0xFFFE
 }
 
+/// Returns `true` if `ch` normally draws nothing, so that a name made only of such
+/// characters looks empty.
+///
+/// These are the characters with the Unicode property `Default_Ignorable_Code_Point`, plus
+/// the blank Braille pattern. Inside a name they can matter, for example in emoji sequences.
+fn is_invisible(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFF8}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
+}
+
 /// Derives a lowercase, dash-separated file name stem (no extension) from a
 /// conversation title, keeping letters of every script.
 ///
@@ -78,6 +107,7 @@ pub fn export_filename_stem(title: &str) -> Option<String> {
 /// - Characters that some OS rejects are removed, including path separators.
 /// - Dots, dashes, and spaces are trimmed from both ends. A leading dot would hide the
 ///   file, and Windows drops trailing dots and spaces.
+/// - Invisible characters at the start are removed, so no name looks empty.
 /// - Windows device names get an underscore, for example `con_.py`.
 /// - Long names are shortened, keeping a short extension.
 ///
@@ -98,7 +128,8 @@ pub fn portable_file_name(name: &str) -> String {
         _ => (name.as_str(), ""),
     };
     let stem = truncate_to_bytes(stem, MAX_FILE_NAME_BYTES - extension.len());
-    format!("{}{extension}", trim_file_name(stem))
+    // Shortening can uncover a device name: `con`, 200 spaces and `x.py` become `con.py`.
+    avoid_reserved_device_name(&format!("{}{extension}", trim_file_name(stem)))
 }
 
 /// Reduces a generated `name` to ASCII, for a file system that rejected it.
@@ -119,8 +150,14 @@ pub fn ascii_fallback_file_name(name: &str, default_stem: &str) -> String {
     portable_file_name(&format!("{stem}{extension}"))
 }
 
-fn trim_file_name(name: &str) -> &str {
-    name.trim_matches(|ch: char| matches!(ch, '.' | '-') || ch.is_whitespace())
+/// Trims dots, dashes, and spaces from both ends, and invisible characters from the start.
+///
+/// The end keeps them because the last emoji or letter can need one. A name made only of
+/// these characters becomes empty.
+pub(crate) fn trim_file_name(name: &str) -> &str {
+    let is_separator = |ch: char| matches!(ch, '.' | '-') || ch.is_whitespace();
+    name.trim_start_matches(|ch: char| is_separator(ch) || is_invisible(ch))
+        .trim_end_matches(is_separator)
 }
 
 /// Cuts `text` to at most `max_bytes` without splitting a character.
@@ -181,6 +218,31 @@ mod tests {
         for empty in ["", "   ", "???", "...", "-_-"] {
             assert_eq!(export_filename_stem(empty), None, "{empty:?}");
         }
+    }
+
+    #[test]
+    fn names_never_look_empty() {
+        for blank in [
+            "\u{200B}",
+            "\u{3164}",
+            "\u{2800} \u{200D}",
+            "\u{AD}-\u{2060}.",
+        ] {
+            assert_eq!(export_filename_stem(blank), None, "{blank:?}");
+            assert_eq!(portable_file_name(blank), "", "{blank:?}");
+        }
+        assert_eq!(stem("\u{200B}Trip"), "trip");
+        // Invisible characters that belong to a visible one stay.
+        assert_eq!(stem("Love ❤\u{FE0F}"), "love-❤\u{FE0F}");
+        assert_eq!(stem("👩\u{200D}💻 notes"), "👩\u{200D}💻-notes");
+    }
+
+    #[test]
+    fn shortening_does_not_produce_a_device_name() {
+        let gap = " ".repeat(200);
+        assert_eq!(portable_file_name(&format!("con{gap}x.py")), "con_.py");
+        assert_eq!(portable_file_name(&format!("LPT1{gap}x")), "LPT1_");
+        assert_eq!(portable_file_name(&format!("main{gap}x.py")), "main.py");
     }
 
     #[test]
