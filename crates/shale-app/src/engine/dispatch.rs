@@ -1,9 +1,12 @@
 use std::sync::Arc;
 
-use shale_core::{AppCommand, Conversation, NotificationLevel};
+use shale_core::{AppCommand, ArenaContext, Conversation, MessageId, NotificationLevel};
 
 use super::EngineState;
-use super::arena::{dispatch_stop_arena, handle_pick_arena_winner, handle_run_arena};
+use super::arena::{
+    dispatch_stop_arena, dispatch_stop_arena_column, handle_pick_arena_winner,
+    handle_retry_arena_column, handle_run_arena,
+};
 use super::attachments::{handle_attach_files, handle_fetch_url_context};
 use super::bootstrap::dispatch_sync_window_state;
 use super::compaction::handle_compact_branch;
@@ -51,7 +54,7 @@ use super::turns::{
 
 /// Dispatches an [`AppCommand`] without ever awaiting I/O inside `run_engine_loop`.
 ///
-/// Urgent control commands (`StopGeneration`, `StopArena`, `ApproveToolCall`, `DenyToolCall`,
+/// Urgent control commands (`StopGeneration`, `StopArena`, `StopArenaColumn`, `ApproveToolCall`, `DenyToolCall`,
 /// `SearchConversations`) complete synchronously in microseconds; all SQLite,
 /// keychain, filesystem, and MCP lifecycle commands run off-loop in keyed FIFO lanes.
 pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
@@ -156,7 +159,41 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
         AppCommand::RunArena { prompt, targets } => {
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Arena, async move {
-                handle_run_arena(&s, prompt, targets).await;
+                handle_run_arena(&s, prompt, targets, None).await;
+            });
+        }
+        AppCommand::RunArenaFromConversation {
+            conversation_id,
+            leaf_id,
+            prompt,
+            targets,
+            use_knowledge,
+        } => {
+            let context = ArenaContext {
+                conversation_id,
+                leaf_id,
+                user_message_id: MessageId::new(),
+                use_knowledge,
+            };
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Arena, async move {
+                handle_run_arena(&s, prompt, targets, Some(context)).await;
+            });
+        }
+        AppCommand::StopArenaColumn {
+            session_id,
+            column_index,
+        } => {
+            dispatch_stop_arena_column(state, session_id, column_index);
+        }
+        AppCommand::RetryArenaColumn {
+            session_id,
+            column_index,
+            target,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Arena, async move {
+                handle_retry_arena_column(&s, session_id, column_index, target).await;
             });
         }
         AppCommand::PickArenaWinner {

@@ -334,6 +334,16 @@ pub struct PendingSend {
     pub use_knowledge: bool,
 }
 
+/// Conversation branch that the next Arena runs continue, chosen with "Arena from here".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArenaBranchPoint {
+    pub conversation_id: ConversationId,
+    /// Last message sent to the models before the Arena prompt.
+    pub leaf_id: MessageId,
+    pub title: String,
+    pub message_count: usize,
+}
+
 /// Top-level workspace mode shown in the title bar segmented switcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AppMode {
@@ -1663,6 +1673,8 @@ pub struct ShaleUiState {
     pub arena_session: Option<ArenaSession>,
     pub arena_slots: Vec<ArenaTarget>,
     pub arena_slots_customized: bool,
+    /// Branch the next run continues, or `None` to send the prompt on its own.
+    pub arena_branch_point: Option<ArenaBranchPoint>,
     pub arena_sync_scroll: bool,
     pub arena_diff_mode: bool,
     pub model_picker_target: Option<ModelPickerTarget>,
@@ -1679,6 +1691,8 @@ pub struct ShaleUiState {
     pub context_budget_popover_open: bool,
     pub pending_over_budget_confirm: bool,
     pub pending_arena_over_budget_confirm: bool,
+    /// Column whose retry the over-budget confirmation is about, or `None` for a whole run.
+    pub pending_arena_retry_column: Option<usize>,
     pub compaction_in_progress: bool,
     pub compacting_conversation_id: Option<ConversationId>,
     pub perf: PerfMetrics,
@@ -1816,6 +1830,7 @@ impl Default for ShaleUiState {
             arena_session: None,
             arena_slots: Vec::new(),
             arena_slots_customized: false,
+            arena_branch_point: None,
             arena_sync_scroll: true,
             arena_diff_mode: false,
             model_picker_target: None,
@@ -1832,6 +1847,7 @@ impl Default for ShaleUiState {
             context_budget_popover_open: false,
             pending_over_budget_confirm: false,
             pending_arena_over_budget_confirm: false,
+            pending_arena_retry_column: None,
             compaction_in_progress: false,
             compacting_conversation_id: None,
             perf: PerfMetrics::default(),
@@ -2691,6 +2707,21 @@ impl ShaleUiState {
             CoreEvent::ConversationDeleted { conversation_id } => {
                 self.prune_conversation_citations(conversation_id);
                 self.conversations.retain(|c| c.id != conversation_id);
+                if self
+                    .arena_branch_point
+                    .as_ref()
+                    .is_some_and(|point| point.conversation_id == conversation_id)
+                {
+                    self.arena_branch_point = None;
+                }
+                if let Some(session) = &mut self.arena_session
+                    && session
+                        .context
+                        .is_some_and(|context| context.conversation_id == conversation_id)
+                {
+                    // The answers can still be continued, but only as a new conversation.
+                    session.context = None;
+                }
                 self.bump_sidebar_generation();
                 if self.compacting_conversation_id == Some(conversation_id) {
                     self.compacting_conversation_id = None;
@@ -2923,6 +2954,55 @@ impl ShaleUiState {
                     col.status = status;
                     if is_error && session.winner == Some(column_index) {
                         session.winner = None;
+                    }
+                }
+            }
+            CoreEvent::ArenaColumnRestarted {
+                session_id,
+                column_index,
+                column,
+            } => {
+                if let Some(session) = &mut self.arena_session
+                    && session.id == session_id
+                    && let Some(slot) = session.columns.get_mut(column_index)
+                {
+                    *slot = *column;
+                    if session.winner == Some(column_index) {
+                        session.winner = None;
+                    }
+                    self.mark_arena_column_content_dirty(column_index);
+                    self.mark_arena_column_model_dirty(column_index);
+                }
+            }
+            CoreEvent::BranchesAdded {
+                conversation_id,
+                messages,
+                active_leaf,
+            } => {
+                if let Some(tree) = &mut self.active_tree
+                    && tree.conversation().id == conversation_id
+                {
+                    let parents: HashSet<Option<MessageId>> =
+                        messages.iter().map(|m| m.parent_id).collect();
+                    if let Err(err) = tree.insert_branches(messages, active_leaf) {
+                        tracing::warn!(error = %err, "could not add branches to the open chat");
+                    }
+                    let affected_rows: Vec<MessageId> = parents
+                        .into_iter()
+                        .flat_map(|parent| tree.children_of(parent).to_vec())
+                        .collect();
+                    self.rebuild_active_path_cache();
+                    if active_leaf.is_some() {
+                        self.reconcile_artifact_pane_for_active_branch();
+                        effect.reset_scroller = Some(self.active_message_count());
+                        effect.scroll_to_end = true;
+                    } else {
+                        // Only the branch switchers of existing siblings changed.
+                        for id in affected_rows {
+                            if let Some(ix) = self.active_row_index(id) {
+                                effect.push_remeasure_row(ix);
+                            }
+                        }
                     }
                 }
             }
@@ -4882,14 +4962,11 @@ impl ShaleUiState {
                 .iter()
                 .enumerate()
                 .map(|(idx, col)| {
-                    let matched_pid = self
-                        .arena_slots
-                        .get(idx)
-                        .filter(|slot| {
-                            slot.provider_kind == col.provider_kind && slot.model_id == col.model_id
-                        })
-                        .and_then(|slot| slot.provider_id)
-                        .or_else(|| {
+                    let matched_slot = self.arena_slots.get(idx).filter(|slot| {
+                        slot.provider_kind == col.provider_kind && slot.model_id == col.model_id
+                    });
+                    let matched_pid =
+                        matched_slot.and_then(|slot| slot.provider_id).or_else(|| {
                             self.providers
                                 .iter()
                                 .find(|c| c.kind == col.provider_kind)
@@ -4899,7 +4976,13 @@ impl ShaleUiState {
                         provider_id: matched_pid,
                         provider_kind: col.provider_kind,
                         model_id: col.model_id.clone(),
-                        params: col.params.clone(),
+                        params: if sess.context.is_some() {
+                            // These columns ran with the chat's parameters, which must not leak
+                            // into a later standalone run.
+                            matched_slot.map_or_else(ModelParams::default, |s| s.params.clone())
+                        } else {
+                            col.params.clone()
+                        },
                     }
                 })
                 .collect();
@@ -4957,6 +5040,33 @@ impl ShaleUiState {
                 params: ModelParams::default(),
             }
         }
+    }
+
+    /// Makes the next Arena runs continue the open conversation from `leaf_id`.
+    ///
+    /// Clears a finished comparison so its answers are not mistaken for answers in this context.
+    /// Returns `false` if the message is not in the open conversation or is still streaming.
+    pub fn set_arena_branch_point(&mut self, leaf_id: MessageId) -> bool {
+        let Some(tree) = self.active_tree.as_ref() else {
+            return false;
+        };
+        let path = tree.active_path(leaf_id);
+        if path.is_empty() || path.iter().any(|m| m.status.is_in_progress()) {
+            return false;
+        }
+        let point = ArenaBranchPoint {
+            conversation_id: tree.conversation().id,
+            leaf_id,
+            title: tree.conversation().title.clone(),
+            message_count: path.len(),
+        };
+        self.arena_branch_point = Some(point);
+        if self.arena_session.is_some() && !self.is_arena_streaming() {
+            self.arena_slots = self.resolved_arena_targets();
+            self.arena_session = None;
+            self.invalidate_arena_text_cache();
+        }
+        true
     }
 
     /// Returns `true` while any column of the active Arena session is pending or streaming.

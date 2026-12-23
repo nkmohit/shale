@@ -136,6 +136,22 @@ impl TreeCache {
         }
     }
 
+    fn insert_branches(
+        &mut self,
+        conversation_id: ConversationId,
+        messages: &[Message],
+        activate: Option<MessageId>,
+    ) {
+        let Some(entry) = self.entries.get_mut(&conversation_id) else {
+            return;
+        };
+        if let Err(err) = entry.tree.insert_branches(messages.to_vec(), activate) {
+            // The stored tree is complete, so reloading it repairs the cache.
+            tracing::warn!(error = %err, "dropping cached tree after a failed branch insert");
+            self.entries.remove(&conversation_id);
+        }
+    }
+
     fn update_message_tool_calls(
         &mut self,
         conversation_id: ConversationId,
@@ -332,6 +348,17 @@ impl EngineState {
                 content_delta,
                 reasoning_delta,
             );
+        }
+    }
+
+    pub(super) fn insert_cached_branches(
+        &self,
+        conversation_id: ConversationId,
+        messages: &[Message],
+        activate: Option<MessageId>,
+    ) {
+        if let Ok(mut cache) = self.tree_cache.lock() {
+            cache.insert_branches(conversation_id, messages, activate);
         }
     }
 

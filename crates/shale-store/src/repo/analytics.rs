@@ -83,6 +83,26 @@ impl Store {
                         return Ok(());
                     };
                     for col in columns {
+                        for attempt in col.prior_attempts {
+                            let cost = attempt
+                                .cost_usd
+                                .filter(|usd| usd.is_finite() && *usd >= 0.0)
+                                .or_else(|| {
+                                    estimate_cost_for_model(
+                                        attempt.provider_kind,
+                                        &attempt.model_id,
+                                        &attempt.usage,
+                                    )
+                                });
+                            record_cost_group(
+                                acc,
+                                attempt.provider_kind,
+                                attempt.model_id,
+                                1,
+                                attempt.usage,
+                                cost,
+                            );
+                        }
                         let Some(usage) = col.usage else {
                             continue;
                         };

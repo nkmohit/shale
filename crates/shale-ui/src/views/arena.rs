@@ -96,6 +96,8 @@ impl ShaleRootView {
         let is_arena_streaming = self.state.is_arena_streaming();
         let col_w = ((vw - sidebar_w - 24.0) / col_count as f32).max(120.0);
         let compact_col = col_w < 240.0;
+        // Three labeled footer buttons need more room than the rest of the column.
+        let compact_actions = col_w < 320.0;
         let compact_topbar = vw < 1180.0;
 
         let winner_target = session.and_then(|s| {
@@ -210,22 +212,12 @@ impl ShaleRootView {
                                     "Continue in chat"
                                 })
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    if let Some(s) = &this.state.arena_session
-                                        && s.id == winner_sess_id
-                                        && let Some(col) = s.columns.get(winner_idx)
-                                        && matches!(col.status, MessageStatus::Complete)
-                                        && !col.content.trim().is_empty()
-                                    {
-                                        this.emit_command(AppCommand::PromoteQuickAsk {
-                                            prompt: s.prompt.clone(),
-                                            response: col.content.clone(),
-                                            provider: col.provider_kind,
-                                            model_id: col.model_id.clone(),
-                                            usage: None,
-                                            latency: None,
-                                        });
-                                        this.set_mode(AppMode::Chat, window, cx);
-                                    }
+                                    this.continue_arena_column(
+                                        winner_sess_id,
+                                        winner_idx,
+                                        window,
+                                        cx,
+                                    );
                                 })),
                         )
                     })
@@ -1017,6 +1009,38 @@ impl ShaleRootView {
                                         }
                                     })),
                             )
+                            .when(is_streaming, |this| {
+                                this.child(
+                                    Button::new(SharedString::from(format!(
+                                        "arena-stop-col-{idx}"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Square)
+                                    .when(!compact_actions, |b| b.label("Stop"))
+                                    .accessibility_label(format!("Stop column {}", idx + 1))
+                                    .tooltip("Stop only this column")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.stop_arena_column(idx, cx);
+                                    })),
+                                )
+                            })
+                            .when(!is_streaming && !col.has_answer(), |this| {
+                                this.child(
+                                    Button::new(SharedString::from(format!(
+                                        "arena-retry-col-{idx}"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::RefreshCw)
+                                    .when(!compact_actions, |b| b.label("Retry"))
+                                    .accessibility_label(format!("Retry column {}", idx + 1))
+                                    .tooltip("Run only this column again")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.retry_arena_column(idx, cx);
+                                    })),
+                                )
+                            })
                             .child(
                                 Button::new(SharedString::from(format!(
                                     "arena-continue-chat-{idx}"
@@ -1031,22 +1055,7 @@ impl ShaleRootView {
                                 })
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {
-                                        if let Some(s) = &this.state.arena_session
-                                            && s.id == sess_id
-                                            && let Some(c) = s.columns.get(idx)
-                                            && matches!(c.status, MessageStatus::Complete)
-                                            && !c.content.trim().is_empty()
-                                        {
-                                            this.emit_command(AppCommand::PromoteQuickAsk {
-                                                prompt: s.prompt.clone(),
-                                                response: c.content.clone(),
-                                                provider: c.provider_kind,
-                                                model_id: c.model_id.clone(),
-                                                usage: None,
-                                                latency: None,
-                                            });
-                                            this.set_mode(AppMode::Chat, window, cx);
-                                        }
+                                        this.continue_arena_column(sess_id, idx, window, cx);
                                     },
                                 )),
                             ),
@@ -1260,6 +1269,56 @@ impl ShaleRootView {
             .border_1()
             .border_color(p.input_border)
             .overflow_hidden();
+
+        if let Some(point) = &self.state.arena_branch_point {
+            arena_composer_card = arena_composer_card.child(
+                h_flex()
+                    .id("arena-context-bar")
+                    .test_support()
+                    .aria_label(format!(
+                        "Continuing {} with {} messages of context",
+                        point.title, point.message_count
+                    ))
+                    .px(px(12.))
+                    .py(px(5.))
+                    .border_b_1()
+                    .border_color(p.border_subtle)
+                    .bg(p.surface)
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(p.muted_foreground)
+                            .child(format!(
+                                "Continuing \u{201c}{}\u{201d} \u{b7} {} {} of context",
+                                point.title,
+                                point.message_count,
+                                if point.message_count == 1 {
+                                    "message"
+                                } else {
+                                    "messages"
+                                }
+                            )),
+                    )
+                    .child(
+                        Button::new("arena-context-clear")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .accessibility_label("Remove conversation context")
+                            .tooltip("Send the prompt without the conversation")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.arena_branch_point = None;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
 
         if self.state.pending_arena_over_budget_confirm {
             let spend = self.state.monthly_cost_summary().total_cost_usd;

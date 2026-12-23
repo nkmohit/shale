@@ -696,6 +696,40 @@ impl ConversationTree {
         Ok(id)
     }
 
+    /// Inserts `messages` (parents before children) as extra branches, then activates the branch
+    /// through `activate`.
+    ///
+    /// With `activate` set to `None` the active leaf and the remembered branch at every affected
+    /// parent stay as they were, unlike with [`insert_message`](Self::insert_message).
+    pub fn insert_branches(
+        &mut self,
+        messages: Vec<Message>,
+        activate: Option<MessageId>,
+    ) -> CoreResult<()> {
+        let previous_leaf = self.conversation.active_leaf;
+        let mut remembered: Vec<(MessageId, MessageId)> = Vec::new();
+        for message in messages {
+            if let Some(parent) = message.parent_id
+                && remembered.iter().all(|(known, _)| *known != parent)
+                && let Some(current) = self
+                    .preferred_child
+                    .get(&parent)
+                    .copied()
+                    .or_else(|| self.children_of(Some(parent)).last().copied())
+            {
+                remembered.push((parent, current));
+            }
+            self.insert_message(message)?;
+        }
+        if let Some(target) = activate {
+            self.switch_to_branch(target)?;
+        } else {
+            self.preferred_child.extend(remembered);
+            self.conversation.active_leaf = previous_leaf;
+        }
+        Ok(())
+    }
+
     /// Computes the ordered root-to-`leaf` message path in `O(depth)` time.
     ///
     /// Returns an empty vector if `leaf` does not exist in the tree.

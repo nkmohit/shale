@@ -392,6 +392,11 @@ CREATE TABLE prompt_templates (
 CREATE INDEX idx_prompt_templates_usage ON prompt_templates(use_count DESC, slug ASC);
 "#;
 
+/// Schema version 9: conversation that an Arena run continues.
+const V9_ARENA_CONTEXT: &str = r#"
+ALTER TABLE arena_sessions ADD COLUMN context_json TEXT;
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -433,6 +438,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 8,
         name: "prompt_templates",
         sql: V8_PROMPT_TEMPLATES,
+    },
+    Migration {
+        version: 9,
+        name: "arena_context",
+        sql: V9_ARENA_CONTEXT,
     },
 ];
 

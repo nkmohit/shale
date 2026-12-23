@@ -25,7 +25,7 @@ pub mod tokens;
 pub mod tree;
 
 pub use analytics::{CostPeriod, CostSummary, ModelCostBreakdown, SearchHit};
-pub use arena::{ArenaColumn, ArenaSession, MAX_ARENA_COLUMNS};
+pub use arena::{ArenaAttemptUsage, ArenaColumn, ArenaContext, ArenaSession, MAX_ARENA_COLUMNS};
 pub use artifact::{
     ArtifactHistory, ArtifactRevision, DEFAULT_DIFF_CONTEXT_LINES, MIN_STRUCTURED_BLOCK_LINES,
     MIN_SUBSTANTIAL_CODE_LINES, extract_branch_artifacts, extract_message_artifacts,
@@ -1087,5 +1087,76 @@ mod tests {
         assert!((non_finite.prose_size_px - 14.0).abs() < 1e-6);
         assert!((non_finite.code_size_px - 13.0).abs() < 1e-6);
         assert!((non_finite.line_height - 1.55).abs() < 1e-6);
+    }
+
+    #[test]
+    fn insert_branches_keeps_the_active_branch_unless_told_otherwise() {
+        let conv = Conversation::new("Branches");
+        let conv_id = conv.id;
+        let mut tree = ConversationTree::new(conv);
+        let assistant = |parent, text: &str| {
+            Message::assistant(
+                conv_id,
+                Some(parent),
+                ProviderKind::OpenAi,
+                "gpt-4.1",
+                text,
+                MessageStatus::Complete,
+            )
+        };
+        let user = tree
+            .insert_message(Message::user(conv_id, None, "question"))
+            .unwrap();
+        let first = tree.insert_message(assistant(user, "first")).unwrap();
+        let reply = tree
+            .insert_message(Message::user(conv_id, Some(first), "reply"))
+            .unwrap();
+
+        let second = assistant(user, "second");
+        let second_id = second.id;
+        tree.insert_branches(vec![second], None).unwrap();
+        assert_eq!(tree.conversation().active_leaf, Some(reply));
+        assert_eq!(tree.siblings(first).1, 2);
+        assert_eq!(
+            tree.switch_to_branch(user).unwrap(),
+            reply,
+            "the new sibling must not become the remembered branch"
+        );
+
+        tree.insert_branches(Vec::new(), Some(second_id)).unwrap();
+        assert_eq!(tree.conversation().active_leaf, Some(second_id));
+    }
+
+    #[test]
+    fn restarting_an_arena_column_keeps_its_billed_usage() {
+        let column = || ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default());
+        let mut session = ArenaSession::new("Prompt", vec![column(), column()]).unwrap();
+        session.columns[0].content = "partial".into();
+        session.columns[0].status = MessageStatus::Cancelled;
+        session.columns[0].cost_usd = Some(0.5);
+        session.columns[0].usage = Some(TokenUsage {
+            output_tokens: 7,
+            ..TokenUsage::default()
+        });
+        session.pick_winner(0).unwrap();
+        let untouched = session.columns[1].clone();
+
+        session
+            .restart_column(0, ProviderKind::Google, "gemini", ModelParams::default())
+            .unwrap();
+        let restarted = &session.columns[0];
+        assert_eq!(restarted.status, MessageStatus::Pending);
+        assert_eq!(restarted.model_id, "gemini");
+        assert!(restarted.content.is_empty() && restarted.usage.is_none());
+        assert_eq!(restarted.prior_attempts.len(), 1);
+        assert_eq!(restarted.prior_attempts[0].model_id, "gpt-4.1");
+        assert_eq!(session.columns[1], untouched);
+        assert_eq!(session.winner, None);
+        assert!((session.total_cost_usd() - 0.5).abs() < 1e-12);
+        assert!(
+            session
+                .restart_column(2, ProviderKind::Google, "gemini", ModelParams::default())
+                .is_err()
+        );
     }
 }

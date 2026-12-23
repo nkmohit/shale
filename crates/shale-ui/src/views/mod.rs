@@ -5246,7 +5246,143 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) {
         self.state.pending_arena_over_budget_confirm = false;
-        self.submit_arena_inner(true, window, cx);
+        match self.state.pending_arena_retry_column.take() {
+            Some(idx) => self.retry_arena_column_inner(idx, true, cx),
+            None => self.submit_arena_inner(true, window, cx),
+        }
+    }
+
+    /// Returns `true` when sending to `targets` needs an over-budget confirmation first.
+    fn arena_send_needs_budget_confirm(&self, targets: &[ArenaTarget]) -> bool {
+        self.state.confirm_over_budget_send
+            && targets.iter().any(|t| !t.provider_kind.is_local())
+            && self.state.monthly_spend_status() == shale_core::SpendStatus::HardLimitReached
+    }
+
+    /// Opens Arena mode with the open conversation up to `leaf_id` as context.
+    pub(crate) fn open_arena_from(
+        &mut self,
+        leaf_id: MessageId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.state.set_arena_branch_point(leaf_id) {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "Arena unavailable here",
+                "Wait for the current reply to finish, or stop it first.",
+            );
+            cx.notify();
+            return;
+        }
+        self.set_mode(AppMode::Arena, window, cx);
+        self.arena_composer_input
+            .update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    pub(crate) fn stop_arena_column(&mut self, column_index: usize, cx: &mut Context<Self>) {
+        if let Some(session_id) = self.state.arena_session.as_ref().map(|s| s.id) {
+            self.emit_command(AppCommand::StopArenaColumn {
+                session_id,
+                column_index,
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn retry_arena_column(&mut self, column_index: usize, cx: &mut Context<Self>) {
+        self.retry_arena_column_inner(column_index, false, cx);
+    }
+
+    fn retry_arena_column_inner(
+        &mut self,
+        column_index: usize,
+        bypass_budget_confirm: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((session_id, params)) = self.state.arena_session.as_ref().and_then(|session| {
+            let col = session.columns.get(column_index)?;
+            (!col.status.is_in_progress()).then(|| (session.id, col.params.clone()))
+        }) else {
+            return;
+        };
+        let Some(mut target) = self
+            .state
+            .resolved_arena_targets()
+            .into_iter()
+            .nth(column_index)
+        else {
+            return;
+        };
+        // Compare like with like: the retry uses the parameters the column first ran with.
+        target.params = params;
+        if !bypass_budget_confirm
+            && self.arena_send_needs_budget_confirm(std::slice::from_ref(&target))
+        {
+            self.state.pending_arena_over_budget_confirm = true;
+            self.state.pending_arena_retry_column = Some(column_index);
+            cx.notify();
+            return;
+        }
+        self.emit_command(AppCommand::RetryArenaColumn {
+            session_id,
+            column_index,
+            target,
+        });
+        cx.notify();
+    }
+
+    /// Continues a completed Arena column in chat.
+    ///
+    /// A run that continued a conversation goes back to it, with the answers as branches. Any
+    /// other run becomes a new conversation.
+    pub(crate) fn continue_arena_column(
+        &mut self,
+        session_id: shale_core::ArenaSessionId,
+        column_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self
+            .state
+            .arena_session
+            .as_mut()
+            .filter(|s| s.id == session_id)
+        else {
+            return;
+        };
+        let Some(col) = session
+            .columns
+            .get(column_index)
+            .filter(|col| col.has_answer())
+        else {
+            return;
+        };
+        let Some(context) = session.context else {
+            let promote = AppCommand::PromoteQuickAsk {
+                prompt: session.prompt.clone(),
+                response: col.content.clone(),
+                provider: col.provider_kind,
+                model_id: col.model_id.clone(),
+                usage: None,
+                latency: None,
+            };
+            self.emit_command(promote);
+            self.set_mode(AppMode::Chat, window, cx);
+            return;
+        };
+        let _ = session.pick_winner(column_index);
+        let conversation_id = context.conversation_id;
+        self.emit_command(AppCommand::PickArenaWinner {
+            session_id,
+            column_index,
+        });
+        if self.state.active_tree.as_ref().map(|t| t.conversation().id) != Some(conversation_id) {
+            self.state.highlighted_message_id = None;
+            self.state.pending_conversation_id = Some(conversation_id);
+            self.emit_command(AppCommand::SelectConversation { conversation_id });
+        }
+        self.set_mode(AppMode::Chat, window, cx);
     }
 
     fn submit_arena_inner(
@@ -5259,17 +5395,13 @@ impl ShaleRootView {
         if prompt.is_empty() {
             return;
         }
-        let targets: Vec<ArenaTarget> = self.state.resolved_arena_targets();
+        let mut targets: Vec<ArenaTarget> = self.state.resolved_arena_targets();
         if targets.is_empty() {
             return;
         }
-        let has_remote_target = targets.iter().any(|t| !t.provider_kind.is_local());
-        if !bypass_budget_confirm
-            && self.state.confirm_over_budget_send
-            && has_remote_target
-            && self.state.monthly_spend_status() == shale_core::SpendStatus::HardLimitReached
-        {
+        if !bypass_budget_confirm && self.arena_send_needs_budget_confirm(&targets) {
             self.state.pending_arena_over_budget_confirm = true;
+            self.state.pending_arena_retry_column = None;
             cx.notify();
             return;
         }
@@ -5278,7 +5410,25 @@ impl ShaleRootView {
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.state.arena_slots = targets.clone();
 
-        self.emit_command(AppCommand::RunArena { prompt, targets });
+        if let Some(point) = &self.state.arena_branch_point {
+            // Columns without parameters of their own answer the way this chat would.
+            for target in &mut targets {
+                if target.params == shale_core::ModelParams::default() {
+                    target.params = self.state.model_params.clone();
+                }
+            }
+            let run = AppCommand::RunArenaFromConversation {
+                conversation_id: point.conversation_id,
+                leaf_id: point.leaf_id,
+                prompt,
+                targets,
+                use_knowledge: self.state.knowledge_rag_enabled
+                    && self.state.knowledge_folders.iter().any(|f| f.enabled),
+            };
+            self.emit_command(run);
+        } else {
+            self.emit_command(AppCommand::RunArena { prompt, targets });
+        }
         cx.notify();
     }
 

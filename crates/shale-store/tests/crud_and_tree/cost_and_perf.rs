@@ -723,3 +723,59 @@ fn load_tree_call_count_and_fast_path_message_decoding() {
     let _ = store.load_tree(conv_id).unwrap();
     assert_eq!(store.load_tree_call_count(), 2);
 }
+
+#[test]
+fn retried_arena_columns_and_their_branches_are_counted_once() {
+    let store = Store::open_in_memory(Arc::new(MemorySecretStore::new())).unwrap();
+    let usage = TokenUsage {
+        input_tokens: 1_000,
+        output_tokens: 100,
+        ..TokenUsage::default()
+    };
+    let conv = Conversation::new("Arena");
+    store.create_conversation(&conv).unwrap();
+    let leaf = Message::user(conv.id, None, "earlier");
+    store.insert_message(&leaf).unwrap();
+
+    let column = ArenaColumn::new(ProviderKind::OpenAi, "gpt-4o", ModelParams::default());
+    let mut session = ArenaSession::new("Prompt", vec![column])
+        .unwrap()
+        .with_context(shale_core::ArenaContext {
+            conversation_id: conv.id,
+            leaf_id: leaf.id,
+            user_message_id: shale_core::MessageId::new(),
+            use_knowledge: false,
+        });
+    session.columns[0].status = MessageStatus::Cancelled;
+    session.columns[0].usage = Some(usage);
+    session.columns[0].cost_usd = Some(1.0);
+    session
+        .restart_column(0, ProviderKind::OpenAi, "gpt-4o", ModelParams::default())
+        .unwrap();
+    session.columns[0].status = MessageStatus::Complete;
+    session.columns[0].content = "answer".into();
+    session.columns[0].usage = Some(usage);
+    session.columns[0].cost_usd = Some(2.0);
+    store.save_arena_session(&session).unwrap();
+    assert_eq!(store.load_arena_session(session.id).unwrap(), session);
+
+    let messages = session.branch_messages(|_| false);
+    let answer_id = messages[1].id;
+    store
+        .insert_arena_branches(conv.id, &messages, Some(answer_id))
+        .unwrap();
+    let tree = store.load_tree(conv.id).unwrap();
+    assert_eq!(tree.conversation().active_leaf, Some(answer_id));
+    assert_eq!(tree.get(answer_id).unwrap().usage, Some(usage));
+    assert!(
+        session
+            .branch_messages(|id| tree.get(id).is_some())
+            .is_empty()
+    );
+
+    let summary = store.compute_cost_summary().unwrap();
+    assert_eq!(summary.total_requests, 2);
+    assert!((summary.total_cost_usd - 3.0).abs() < 1e-9);
+    let (_, removed) = store.delete_conversation_returning_usage(conv.id).unwrap();
+    assert!(removed.is_empty(), "the Arena session still owns the spend");
+}
