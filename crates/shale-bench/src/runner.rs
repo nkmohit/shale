@@ -90,6 +90,9 @@ pub struct CiRunConfig {
     /// Maximum startup timeout in ms waiting for `SHALE_BENCH_READY_FILE`. Default: `15,000`.
     #[serde(default = "default_app_startup_timeout_ms")]
     pub app_startup_timeout_ms: u64,
+    /// Directory for the per-launch Gate 9 app logs. Default: `None` (logs are not kept).
+    #[serde(default)]
+    pub app_log_dir: Option<PathBuf>,
     pub budgets: CiBudgets,
     pub desktop_budgets: DesktopBudgets,
 }
@@ -141,6 +144,7 @@ impl Default for CiRunConfig {
             app_settle_ms: default_app_settle_ms(),
             app_idle_cpu_ms: default_app_idle_cpu_ms(),
             app_startup_timeout_ms: default_app_startup_timeout_ms(),
+            app_log_dir: None,
             budgets: CiBudgets::default(),
             desktop_budgets: DesktopBudgets::default(),
         }
@@ -939,24 +943,408 @@ pub(crate) fn resolve_release_binary_path(explicit: Option<&Path>) -> Option<Pat
 // Publication-Grade Markdown (`BENCHMARKS.md`) & CSV Formatters
 // ============================================================================
 
+/// Keeps multi-line gate notes (such as app output) inside one Markdown table cell.
+fn markdown_table_cell(text: &str) -> String {
+    text.replace('|', "\\|")
+        .replace("\r\n", "<br>")
+        .replace(['\r', '\n'], "<br>")
+}
+
+const GATE_COLD_START_ID: &str = "gate9a_cold_start_first_frame";
+const GATE_IDLE_RSS_ID: &str = "gate9b_idle_rss";
+const GATE_IDLE_CPU_ID: &str = "gate9c_idle_cpu";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppGateOutcome {
+    /// Gate was absent or skipped.
+    Skipped,
+    /// Gate failed before producing any measured samples (`stats.is_none()`).
+    FailedUnmeasured,
+    /// Gate recorded partial samples and failed due to missed readiness or early exit.
+    FailedIncomplete,
+    /// Gate completed all runs and passed or failed its budget (`stats.is_some()`).
+    Measured(GateStatus),
+}
+
+fn find_gate<'a>(report: &'a CiSuiteReport, gate_id: &str) -> Option<&'a GateMeasurement> {
+    report.gates.iter().find(|g| g.gate_id == gate_id)
+}
+
+fn is_incomplete_app_gate_notes(notes: &str) -> bool {
+    let lower = notes.to_ascii_lowercase();
+    lower.contains("incomplete") || lower.contains("missed shale_bench_ready_file")
+}
+
+fn classify_app_gate(gate: Option<&GateMeasurement>) -> AppGateOutcome {
+    let Some(g) = gate else {
+        return AppGateOutcome::Skipped;
+    };
+    match (g.status, g.stats) {
+        (GateStatus::Skipped, _) | (GateStatus::Pass, None) => AppGateOutcome::Skipped,
+        (GateStatus::Fail, None) => AppGateOutcome::FailedUnmeasured,
+        (GateStatus::Fail, Some(_)) if is_incomplete_app_gate_notes(&g.notes) => {
+            AppGateOutcome::FailedIncomplete
+        }
+        (status, Some(_)) => AppGateOutcome::Measured(status),
+    }
+}
+
+/// Purely determines whether the report's app runtime gates ran under a software rasterizer
+/// (such as Xvfb/Lavapipe) rather than native GPU hardware, without reading host env vars.
+fn report_uses_software_rasterizer(
+    report: &CiSuiteReport,
+    app_gates: &[Option<&GateMeasurement>],
+) -> bool {
+    for gate in app_gates.iter().flatten() {
+        let lower = gate.notes.to_ascii_lowercase();
+        if lower.contains("xvfb/lavapipe") || lower.contains("software vulkan") {
+            return true;
+        }
+        if lower.contains("native hardware gpu") {
+            return false;
+        }
+    }
+    let lower = report.hardware.gpu_and_display.to_ascii_lowercase();
+    lower.contains("lavapipe")
+        || lower.contains("llvmpipe")
+        || lower.contains("software vulkan")
+        || lower.contains("swiftshader")
+}
+
+/// Extracts a measured `PSS p50 ... MiB` fragment from `gate9b_idle_rss.notes`, returning `None`
+/// when PSS is unavailable (`PSS n/a`) or unmeasured.
+fn extract_pss_summary(notes: &str) -> Option<&str> {
+    let start = notes.find("PSS p50 ")?;
+    let rest = &notes[start..];
+    let end = rest.find([';', ')']).unwrap_or(rest.len());
+    Some(rest[..end].trim())
+}
+
+/// Explains why `gate9b_idle_rss` carries no PSS figure. Only an explicit `PSS n/a` note means the
+/// host lacks PSS: incomplete runs omit PSS from their notes even when some samples had it.
+fn missing_pss_reason(gate: Option<&GateMeasurement>) -> &'static str {
+    match gate {
+        None => "idle RSS gate did not run",
+        Some(g) if g.status == GateStatus::Skipped => "idle RSS gate did not run",
+        Some(g) if g.notes.contains("PSS n/a") => "unavailable on host",
+        Some(_) => "not reported because idle RSS sampling was incomplete",
+    }
+}
+
+/// Returns the measured PSS fragment, or an explicit unmeasured status with its reason.
+fn format_pss_status(gate: &GateMeasurement) -> String {
+    extract_pss_summary(&gate.notes).map_or_else(
+        || format!("PSS not yet measured ({})", missing_pss_reason(Some(gate))),
+        str::to_owned,
+    )
+}
+
+fn sanitize_md_table_cell(text: &str) -> String {
+    text.replace('|', "\\|").replace(['\r', '\n'], " ")
+}
+
+fn format_gate_stat_pair(stats: SummaryStats, unit: &str) -> String {
+    let sep = if unit == "%" { "" } else { " " };
+    if stats.count == 1 {
+        format!("p50 {:.2}{sep}{unit} (n=1)", stats.p50)
+    } else {
+        format!(
+            "p50 {:.2}{sep}{unit}, p95 {:.2}{sep}{unit} (n={})",
+            stats.p50, stats.p95, stats.count
+        )
+    }
+}
+
+fn format_app_gate_scope_entry(
+    label: &str,
+    gate: &GateMeasurement,
+    outcome: AppGateOutcome,
+) -> Option<String> {
+    match outcome {
+        AppGateOutcome::Skipped => None,
+        AppGateOutcome::FailedUnmeasured => Some(format!(
+            "{label} (`{}`: **FAIL**, unmeasured)",
+            gate.gate_id
+        )),
+        AppGateOutcome::FailedIncomplete => {
+            let stats = gate.stats?;
+            let summary = format_gate_stat_pair(stats, &gate.unit);
+            let pss = if gate.gate_id == GATE_IDLE_RSS_ID {
+                format!(", {}", format_pss_status(gate))
+            } else {
+                String::new()
+            };
+            Some(format!(
+                "{label} (`{}`: **FAIL** incomplete, {summary}{pss})",
+                gate.gate_id
+            ))
+        }
+        AppGateOutcome::Measured(status) => {
+            let stats = gate.stats?;
+            let summary = format_gate_stat_pair(stats, &gate.unit);
+            let pss = if gate.gate_id == GATE_IDLE_RSS_ID {
+                format!(", {}", format_pss_status(gate))
+            } else {
+                String::new()
+            };
+            Some(format!(
+                "{label} (`{}`: **{status}**, {summary}{pss})",
+                gate.gate_id
+            ))
+        }
+    }
+}
+
+fn format_cold_start_section4_status(
+    gate: Option<&GateMeasurement>,
+    outcome: AppGateOutcome,
+    software_rasterizer: bool,
+) -> String {
+    match (gate, outcome) {
+        (None, _) => "Not yet measured".to_owned(),
+        (Some(_), AppGateOutcome::Skipped) => {
+            format!("Not yet measured (`{GATE_COLD_START_ID}` skipped)")
+        }
+        (Some(g), AppGateOutcome::FailedUnmeasured) => format!(
+            "**FAIL** (unmeasured — {}; `{GATE_COLD_START_ID}`)",
+            sanitize_md_table_cell(&g.notes)
+        ),
+        (Some(g), AppGateOutcome::FailedIncomplete) => {
+            let summary = g.stats.map_or_else(
+                || "0 samples".to_owned(),
+                |s| format_gate_stat_pair(s, &g.unit),
+            );
+            format!(
+                "**FAIL** (incomplete — {}; {summary}; cue: `SHALE_BENCH_READY_FILE`, `{GATE_COLD_START_ID}`)",
+                sanitize_md_table_cell(&g.notes)
+            )
+        }
+        (Some(g), AppGateOutcome::Measured(status)) => {
+            let summary = g.stats.map_or_else(
+                || "0 samples".to_owned(),
+                |s| format_gate_stat_pair(s, &g.unit),
+            );
+            if software_rasterizer {
+                format!(
+                    "**{status}** (software rasterizer CI ceiling; hardware GPU not yet measured): {summary}; cue: `SHALE_BENCH_READY_FILE` (`{GATE_COLD_START_ID}`)"
+                )
+            } else {
+                format!(
+                    "**{status}** (native hardware GPU): {summary}; cue: `SHALE_BENCH_READY_FILE` (`{GATE_COLD_START_ID}`)"
+                )
+            }
+        }
+    }
+}
+
+fn format_idle_rss_section4_status(
+    gate: Option<&GateMeasurement>,
+    outcome: AppGateOutcome,
+    software_rasterizer: bool,
+) -> String {
+    match (gate, outcome) {
+        (None, _) => "Not yet measured".to_owned(),
+        (Some(_), AppGateOutcome::Skipped) => {
+            format!("Not yet measured (`{GATE_IDLE_RSS_ID}` skipped)")
+        }
+        (Some(g), AppGateOutcome::FailedUnmeasured) => format!(
+            "**FAIL** (unmeasured — {}; PSS not yet measured, `{GATE_IDLE_RSS_ID}`)",
+            sanitize_md_table_cell(&g.notes)
+        ),
+        (Some(g), AppGateOutcome::FailedIncomplete) => {
+            let summary = g.stats.map_or_else(
+                || "0 samples".to_owned(),
+                |s| format_gate_stat_pair(s, &g.unit),
+            );
+            let pss = format_pss_status(g);
+            format!(
+                "**FAIL** (incomplete — {}; RSS {summary}; {pss}; `{GATE_IDLE_RSS_ID}`)",
+                sanitize_md_table_cell(&g.notes)
+            )
+        }
+        (Some(g), AppGateOutcome::Measured(status)) => {
+            let summary = g.stats.map_or_else(
+                || "0 samples".to_owned(),
+                |s| format_gate_stat_pair(s, &g.unit),
+            );
+            let pss = format_pss_status(g);
+            if software_rasterizer {
+                format!(
+                    "**{status}** (software rasterizer CI ceiling, empty window; hardware GPU not yet measured): RSS {summary}; {pss} (`{GATE_IDLE_RSS_ID}`)"
+                )
+            } else {
+                format!(
+                    "**{status}** (native hardware GPU, empty window): RSS {summary}; {pss} (`{GATE_IDLE_RSS_ID}`)"
+                )
+            }
+        }
+    }
+}
+
+/// Formats the idle CPU status cell. Unlike cold start and RSS, `gate9c_idle_cpu` is evaluated
+/// against the CI budget even on native hardware, so the cell names that budget and reports the
+/// stricter desktop target shown in the same row separately.
+fn format_idle_cpu_section4_status(
+    gate: Option<&GateMeasurement>,
+    outcome: AppGateOutcome,
+    software_rasterizer: bool,
+    desktop_max_pct: f64,
+) -> String {
+    match (gate, outcome) {
+        (None, _) => "Not yet measured".to_owned(),
+        (Some(_), AppGateOutcome::Skipped) => {
+            format!("Not yet measured (`{GATE_IDLE_CPU_ID}` skipped)")
+        }
+        (Some(g), AppGateOutcome::FailedUnmeasured) => format!(
+            "**FAIL** (unmeasured — {}; `{GATE_IDLE_CPU_ID}`)",
+            sanitize_md_table_cell(&g.notes)
+        ),
+        (Some(g), AppGateOutcome::FailedIncomplete) => {
+            let summary = g.stats.map_or_else(
+                || "0 samples".to_owned(),
+                |s| format_gate_stat_pair(s, &g.unit),
+            );
+            format!(
+                "**FAIL** (incomplete — {}; {summary}; `{GATE_IDLE_CPU_ID}`)",
+                sanitize_md_table_cell(&g.notes)
+            )
+        }
+        (Some(g), AppGateOutcome::Measured(status)) => {
+            let summary = g.stats.map_or_else(
+                || "0 samples".to_owned(),
+                |s| format_gate_stat_pair(s, &g.unit),
+            );
+            let env_label = if software_rasterizer {
+                "software rasterizer CI"
+            } else {
+                "native hardware GPU"
+            };
+            let desktop_result = match g.stats {
+                Some(stats) if !software_rasterizer => {
+                    // The target is a maximum, so require p95 (not only the median) to be below it.
+                    let verdict = if stats.p95 < desktop_max_pct {
+                        "met"
+                    } else {
+                        "**not met**"
+                    };
+                    format!("{verdict} (p95 {:.2}%)", stats.p95)
+                }
+                _ => "not yet measured on hardware GPU".to_owned(),
+            };
+            format!(
+                "**{status}** ({env_label}) against CI budget `{}`: {summary}; desktop target `< {desktop_max_pct:.1}%`: {desktop_result} (`{GATE_IDLE_CPU_ID}`)",
+                g.budget_label
+            )
+        }
+    }
+}
+
 /// Formats a [`CiSuiteReport`] as a complete, honest `BENCHMARKS.md` document.
 #[must_use]
 pub fn format_ci_markdown(report: &CiSuiteReport) -> String {
     let hw = &report.hardware;
     let mut md = String::with_capacity(4096);
 
+    let gate9a = find_gate(report, GATE_COLD_START_ID);
+    let gate9b = find_gate(report, GATE_IDLE_RSS_ID);
+    let gate9c = find_gate(report, GATE_IDLE_CPU_ID);
+    let app_gates = [gate9a, gate9b, gate9c];
+    let software_rasterizer = report_uses_software_rasterizer(report, &app_gates);
+
+    let outcome9a = classify_app_gate(gate9a);
+    let outcome9b = classify_app_gate(gate9b);
+    let outcome9c = classify_app_gate(gate9c);
+    let app_gate_specs = [
+        ("Cold Start to First Frame", gate9a, outcome9a),
+        ("Idle Memory RSS (Empty Window)", gate9b, outcome9b),
+        ("Idle CPU (Background)", gate9c, outcome9c),
+    ];
+
+    let any_app_measured = app_gate_specs.iter().any(|(_, _, outcome)| {
+        matches!(
+            outcome,
+            AppGateOutcome::Measured(_) | AppGateOutcome::FailedIncomplete
+        )
+    });
+    let any_app_enabled = app_gate_specs
+        .iter()
+        .any(|(_, _, outcome)| !matches!(outcome, AppGateOutcome::Skipped));
+
+    let app_gate_entries: Vec<String> = app_gate_specs
+        .iter()
+        .filter_map(|(label, gate, outcome)| {
+            gate.and_then(|g| format_app_gate_scope_entry(label, g, *outcome))
+        })
+        .collect();
+    let skipped_app_ids: Vec<&str> = app_gate_specs
+        .iter()
+        .filter_map(|(_, gate, outcome)| {
+            matches!(outcome, AppGateOutcome::Skipped)
+                .then(|| gate.map(|g| g.gate_id.as_str()))
+                .flatten()
+        })
+        .collect();
+
     md.push_str("# Shale Performance Benchmarks\n\n");
     md.push_str("All numbers below are real measurements captured directly by `shale-bench`.\n\n");
-    md.push_str(
-        "**Measurement Scope:** Section 1 reports **headless library and storage microbenchmarks** ",
-    );
-    md.push_str("plus release binary size captured on the host disclosed below. ");
-    md.push_str("They do **not** measure full-GUI application RAM (GPUI runtime, fonts, text layout, GPU textures/buffers), ");
-    md.push_str("end-to-end token-to-pixel latency, GPU scroll/streaming frame pacing (FPS or dropped frames), ");
-    md.push_str(
-        "or Electron competitor baselines. Hardware-dependent GUI and cross-application metrics ",
-    );
-    md.push_str("are listed separately in Section 4 as **not yet measured** until captured on real desktop GPU hardware.\n\n");
+
+    if any_app_measured {
+        let env_desc = if software_rasterizer {
+            "under a software rasterizer (e.g., Xvfb/Lavapipe)"
+        } else {
+            "on native hardware GPU"
+        };
+        let _ = write!(
+            md,
+            "**Measurement Scope:** Section 1 reports **headless library and storage microbenchmarks**, headless GPUI CPU render/interaction proxies (`gate8a`–`gate8c`), release binary size, and **real-binary app runtime gates executed {env_desc}**: {}. ",
+            app_gate_entries.join("; ")
+        );
+        if !skipped_app_ids.is_empty() {
+            let skipped_list = skipped_app_ids
+                .iter()
+                .map(|id| format!("`{id}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = write!(
+                md,
+                "Skipped app runtime gates ({skipped_list}) remain **not yet measured**. "
+            );
+        }
+        md.push_str(
+            "Startup readiness uses the `SHALE_BENCH_READY_FILE` cue (GPUI next-frame callback; does not establish visible history hydration or display scanout), and `gate9b_idle_rss` measures an empty window rather than a loaded 50-chat workspace. ",
+        );
+        if software_rasterizer {
+            md.push_str(
+                "Native hardware-GPU cold start and empty-window RSS, loaded full-GUI working-set RAM (50 chats × 500 messages), hardware GPU scroll/token-to-pixel/glyph latency (dropped frames or scanout), PSS when unavailable on the host, and third-party competitor baselines remain **not yet measured** and are tracked alongside measured app gates in Section 4.\n\n",
+            );
+        } else {
+            md.push_str(
+                "Loaded full-GUI working-set RAM (50 chats × 500 messages), hardware GPU scroll/token-to-pixel/glyph latency (dropped frames or scanout), PSS when unavailable on the host, and third-party competitor baselines remain **not yet measured** and are tracked alongside measured app gates in Section 4.\n\n",
+            );
+        }
+    } else if any_app_enabled {
+        let _ = write!(
+            md,
+            "**Measurement Scope:** Section 1 reports **headless library and storage microbenchmarks**, headless GPUI CPU render/interaction proxies (`gate8a`–`gate8c`), and release binary size captured on the host disclosed below. Real-binary app runtime gates were enabled but **failed without verified measurements**: {}. Live full-GUI cold start, empty-window and loaded full-GUI application RAM, hardware GPU scroll/token-to-pixel/glyph latency, PSS, and third-party competitor baselines remain **not yet measured** and are detailed in Section 4.\n\n",
+            app_gate_entries.join("; ")
+        );
+    } else {
+        md.push_str(
+            "**Measurement Scope:** Section 1 reports **headless library and storage microbenchmarks**, headless GPUI CPU render/interaction proxies (`gate8a`–`gate8c`), and release binary size captured on the host disclosed below; real-binary app runtime gates (`gate9a`–`gate9c`) were skipped in this run. ",
+        );
+        md.push_str(
+            "They do **not** measure live full-GUI cold start, empty-window or loaded full-GUI application RAM (GPUI runtime, fonts, text layout, GPU textures/buffers), ",
+        );
+        md.push_str(
+            "hardware GPU scroll/token-to-pixel/glyph latency (dropped frames or display scanout), ",
+        );
+        md.push_str(
+            "or third-party competitor baselines. Hardware-dependent GUI and cross-application metrics ",
+        );
+        md.push_str(
+            "are listed separately in Section 4 as **not yet measured** until captured on real desktop GPU hardware.\n\n",
+        );
+    }
 
     md.push_str("## Host & Build Environment Disclosure\n\n");
     md.push_str("| Property | Value |\n");
@@ -974,7 +1362,13 @@ pub fn format_ci_markdown(report: &CiSuiteReport) -> String {
         "> Interpret all timings and memory figures strictly in the context of the host hardware and graphics environment disclosed above.\n\n",
     );
 
-    md.push_str("## 1. Deterministic Headless CI Gates (Library & Storage Microbenchmarks)\n\n");
+    if any_app_enabled {
+        md.push_str("## 1. Deterministic CI & Real-Binary App Runtime Gates\n\n");
+    } else {
+        md.push_str(
+            "## 1. Deterministic Headless CI Gates (Library & Storage Microbenchmarks)\n\n",
+        );
+    }
     md.push_str("| Gate | Workload | Budget | p50 | p95 | p99 | Max | Status | Notes |\n");
     md.push_str("| --- | --- | --- | ---: | ---: | ---: | ---: | :---: | --- |\n");
 
@@ -1002,7 +1396,15 @@ pub fn format_ci_markdown(report: &CiSuiteReport) -> String {
         let _ = writeln!(
             md,
             "| **{}** | {} | `{}` | {} | {} | {} | {} | **{}** | {} |",
-            g.title, g.workload, g.budget_label, p50, p95, p99, max, g.status, g.notes
+            g.title,
+            g.workload,
+            g.budget_label,
+            p50,
+            p95,
+            p99,
+            max,
+            g.status,
+            markdown_table_cell(&g.notes)
         );
     }
 
@@ -1016,6 +1418,35 @@ pub fn format_ci_markdown(report: &CiSuiteReport) -> String {
     md.push_str(
         "- **Core & Storage Microbenchmarks**: `ConversationTree` load/switch, SQLite FTS5 search, and Local Knowledge Base hybrid search time headless `shale-core` and `shale-store` crate paths directly without GUI rendering.\n",
     );
+    md.push_str(
+        "- **Headless GPUI Proxies (`gate8a`–`gate8c`)**: Measure CPU-side GPUI layout and paint commits in a headless `TestAppContext` without GPU presentation or display scanout; hardware GPU scroll pacing, end-to-end token-to-pixel latency, and hardware keystroke-to-glyph latency remain **not yet measured**.\n",
+    );
+    if any_app_measured {
+        let env_label = if software_rasterizer {
+            "a software rasterizer (e.g., Xvfb/Lavapipe)"
+        } else {
+            "native hardware GPU"
+        };
+        let pss_note = match gate9b.and_then(|g| extract_pss_summary(&g.notes)) {
+            Some(pss) => format!("PSS was captured on this host ({pss})"),
+            None => format!(
+                "PSS remains **not yet measured** ({})",
+                missing_pss_reason(gate9b)
+            ),
+        };
+        let _ = writeln!(
+            md,
+            "- **Real-Binary App Runtime Gates (`gate9a`–`gate9c`)**: Executed under {env_label} using isolated blank profiles. Cold-start timing stops at the `SHALE_BENCH_READY_FILE` cue (GPUI's `on_next_frame` callback; it does not establish visible history hydration or display scanout). `gate9b_idle_rss` samples the settled empty-window process tree rather than a loaded 50-chat workspace; {pss_note}."
+        );
+    } else if any_app_enabled {
+        md.push_str(
+            "- **Real-Binary App Runtime Gates (`gate9a`–`gate9c`)**: Enabled, but failed without verified samples (see Section 1 gate notes for the reason). Cold start is defined by the `SHALE_BENCH_READY_FILE` readiness cue; live cold start, idle RSS/PSS, and idle CPU remain **not yet measured**.\n",
+        );
+    } else {
+        md.push_str(
+            "- **Real-Binary App Runtime Gates (`gate9a`–`gate9c`)**: Skipped in this run (`--app-gates` not enabled or display/binary unavailable); live cold start (`SHALE_BENCH_READY_FILE`), empty-window idle RSS/PSS, and background idle CPU remain **not yet measured**.\n",
+        );
+    }
 
     md.push_str("\n## 2. 4-Way Parallel Arena SSE Stream Telemetry (Headless)\n\n");
     md.push_str(
@@ -1075,17 +1506,45 @@ pub fn format_ci_markdown(report: &CiSuiteReport) -> String {
         kd.query_latency_ms.max
     );
 
-    md.push_str("\n## 4. Unmeasured Full-GUI Desktop & Cross-Application Targets\n\n");
-    md.push_str(
-        "Headless CI VMs run software rasterizers (e.g., Lavapipe Vulkan over Xvfb) and do not have ",
+    if any_app_enabled {
+        md.push_str("\n## 4. Full-GUI Desktop & Cross-Application Targets\n\n");
+    } else {
+        md.push_str("\n## 4. Unmeasured Full-GUI Desktop & Cross-Application Targets\n\n");
+    }
+
+    if any_app_measured {
+        if software_rasterizer {
+            let _ = writeln!(
+                md,
+                "Real-binary app runtime gates ran under a **software rasterizer** (`{}`) in this report using the `SHALE_BENCH_READY_FILE` readiness cue (GPUI next-frame hook). Their software-rasterizer CI results are reflected in the Status column below, while native hardware-GPU cold start/idle RSS, loaded full-GUI working-set RAM, hardware GPU scroll/streaming/glyph latency, PSS when unavailable, and third-party competitor baselines remain **not yet measured**:\n",
+                hw.gpu_and_display
+            );
+        } else {
+            let _ = writeln!(
+                md,
+                "Real-binary app runtime gates ran on **native hardware GPU** (`{}`) in this report using the `SHALE_BENCH_READY_FILE` readiness cue (GPUI next-frame hook; does not establish visible history hydration or display scanout). Their measured results (including PASS/FAIL outcomes) are reflected in the Status column below. Remaining desktop metrics not covered by this run — loaded full-GUI working-set RAM, hardware GPU scroll/streaming/glyph latency, PSS when unavailable on the host, and third-party competitor baselines — remain **not yet measured**:\n",
+                hw.gpu_and_display
+            );
+        }
+    } else if any_app_enabled {
+        md.push_str(
+            "Real-binary app runtime gates (`gate9a`–`gate9c`) were enabled in this run, but **failed before collecting verified measurements**. Their failure reasons are reflected below; live desktop targets and third-party competitor baselines remain **not yet measured**:\n\n",
+        );
+    } else {
+        md.push_str(
+            "Real-binary app runtime gates (`gate9a`–`gate9c`) were skipped in this run, and third-party desktop clients are not benchmarked by `shale-bench ci`. **None of the live full-GUI metrics or Electron competitor baselines below have been measured yet**, and no claims are made for them until captured with `--app-gates` / `shale-bench compare` on real Metal (macOS) or hardware Vulkan/DirectX (Linux/Windows) workstations:\n\n",
+        );
+    }
+
+    let cold_start_status =
+        format_cold_start_section4_status(gate9a, outcome9a, software_rasterizer);
+    let idle_rss_status = format_idle_rss_section4_status(gate9b, outcome9b, software_rasterizer);
+    let idle_cpu_status = format_idle_cpu_section4_status(
+        gate9c,
+        outcome9c,
+        software_rasterizer,
+        report.desktop_budgets.idle_cpu_max_pct,
     );
-    md.push_str(
-        "third-party desktop clients installed. **None of the full-GUI metrics or Electron competitor ",
-    );
-    md.push_str(
-        "baselines below have been measured yet**, and no claims are made for them until captured on ",
-    );
-    md.push_str("real Metal (macOS) or hardware Vulkan/DirectX (Linux/Windows) workstations:\n\n");
 
     md.push_str(
         "| Metric | Design Target | Status | Competitor Baseline | Measurement Command |\n",
@@ -1093,12 +1552,12 @@ pub fn format_ci_markdown(report: &CiSuiteReport) -> String {
     md.push_str("| --- | --- | :---: | --- | --- |\n");
     let _ = writeln!(
         md,
-        "| Cold start to first frame | `p50 < {:.0} ms` | Not yet measured | Run `shale-bench compare` on target hardware | `cargo run --release -p shale-bench -- compare --apps shale,cherry-studio,chatbox --runs 20 --out compare.csv` |",
+        "| Cold start to first frame | `p50 < {:.0} ms` | {cold_start_status} | Run `shale-bench compare` on target hardware | `cargo run --release -p shale-bench -- compare --apps shale,cherry-studio,chatbox --runs 20 --out compare.csv` |",
         report.desktop_budgets.cold_start_p50_ms
     );
     let _ = writeln!(
         md,
-        "| Idle full process-tree RSS / PSS | `p50 < {:.0} MiB` | Not yet measured | Run `shale-bench compare` on target hardware | Sums main + all Electron renderer/GPU/utility child processes |",
+        "| Idle full process-tree RSS / PSS | `p50 < {:.0} MiB` | {idle_rss_status} | Run `shale-bench compare` on target hardware | Sums main + all Electron renderer/GPU/utility child processes |",
         report.desktop_budgets.idle_tree_rss_p50_mib
     );
     let _ = writeln!(
@@ -1111,29 +1570,30 @@ pub fn format_ci_markdown(report: &CiSuiteReport) -> String {
     );
     let _ = writeln!(
         md,
-        "| 10,000-message GPU scroll frame pacing | `p50 < {:.1} ms` (`p95 < {:.1} ms`) | Not yet measured | Run on hardware Metal/Vulkan display | Seed identical corpus via `shale-bench seed --preset 10k` |",
+        "| 10,000-message GPU scroll frame pacing | `p50 < {:.1} ms` (`p95 < {:.1} ms`) | Not yet measured on hardware GPU (headless GPUI CPU proxy in `gate8a_scroll_10k_frame_pacing`) | Run on hardware Metal/Vulkan display | Seed identical corpus via `shale-bench seed --preset 10k` |",
         report.desktop_budgets.scroll_frame_p50_ms, report.desktop_budgets.scroll_frame_p95_ms
     );
     let _ = writeln!(
         md,
-        "| Token arrival to pixels | `p95 < {:.1} ms` (< 1 frame @ 120 Hz) | Headless GPUI CPU proxy gated in CI (`gate8b_token_to_pixels`) | `cargo run --release -p shale-bench -- ci --fail-on-budget` |",
+        "| Token arrival to pixels | `p95 < {:.1} ms` (< 1 frame @ 120 Hz) | Not yet measured on hardware GPU (headless GPUI CPU proxy in `gate8b_token_to_pixels`) | Not yet measured | `cargo run --release -p shale-bench -- ci --fail-on-budget` |",
         report.desktop_budgets.token_to_pixels_p95_ms
     );
     let _ = writeln!(
         md,
-        "| Keystroke to glyph | `p95 < {:.1} ms` | Headless GPUI CPU proxy gated in CI (`gate8c_keystroke_to_glyph`) | `cargo run --release -p shale-bench -- ci --fail-on-budget` |",
+        "| Keystroke to glyph | `p95 < {:.1} ms` | Not yet measured on hardware GPU (headless GPUI CPU proxy in `gate8c_keystroke_to_glyph`) | Not yet measured | `cargo run --release -p shale-bench -- ci --fail-on-budget` |",
         report.desktop_budgets.keystroke_to_glyph_p95_ms
     );
     let _ = writeln!(
         md,
-        "| Idle CPU (background) | `< {:.1}%` (~0%) | Gated in CI via `shale-bench ci --app-gates` (`gate9c_idle_cpu`) | `xvfb-run -a cargo run --release -p shale-bench -- ci --app-gates --fail-on-budget` |\n",
+        "| Idle CPU (background) | `< {:.1}%` (~0%) | {idle_cpu_status} | Not yet measured | `cargo run --release -p shale-bench -- ci --app-gates --fail-on-budget` |\n",
         report.desktop_budgets.idle_cpu_max_pct
     );
 
     md.push_str("### Reproducing Benchmarks Locally\n\n");
     md.push_str("```bash\n");
-    md.push_str("# 1. Run all deterministic headless CI performance gates\n");
-    md.push_str("cargo run --release -p shale-bench -- ci --out-md BENCHMARKS.md --out-csv bench_results.csv --fail-on-budget\n\n");
+    md.push_str("# 1. Run all 13 CI performance gates (gates 9a-9c launch the release app and need a display)\n");
+    md.push_str("cargo build --release -p shale-app\n");
+    md.push_str("cargo run --release -p shale-bench -- ci --app-gates --out-md BENCHMARKS.md --out-csv bench_results.csv --fail-on-budget\n\n");
     md.push_str("# 2. Generate identical 1k / 10k / 100k SQLite, JSON, and ChatGPT archives\n");
     md.push_str(
         "cargo run --release -p shale-bench -- seed --preset all --out-dir ./bench-corpus\n\n",
@@ -1207,6 +1667,14 @@ pub fn format_ci_csv(report: &CiSuiteReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markdown_table_cell_keeps_multi_line_app_output_in_one_row() {
+        assert_eq!(
+            markdown_table_cell("run 1 exited:\npanic | here\r\nend"),
+            "run 1 exited:<br>panic \\| here<br>end"
+        );
+    }
 
     #[test]
     fn release_binary_candidates_append_exe_suffix_on_windows() {
@@ -1336,5 +1804,591 @@ mod tests {
         assert_eq!(comp_fail.status, GateStatus::Fail);
 
         Ok(())
+    }
+
+    fn sample_hardware(os: &str, gpu_and_display: &str) -> HardwareInfo {
+        HardwareInfo {
+            timestamp_utc: "2026-12-19T18:00:00Z".to_owned(),
+            os: os.to_owned(),
+            kernel: "test-kernel".to_owned(),
+            arch: "aarch64".to_owned(),
+            cpu_model: "Apple M1 Max".to_owned(),
+            logical_cores: 10,
+            total_ram_mb: 65_536,
+            gpu_and_display: gpu_and_display.to_owned(),
+            rustc_version: "rustc 1.100.1".to_owned(),
+            build_profile: "release".to_owned(),
+        }
+    }
+
+    fn sample_report(hardware: HardwareInfo, gates: Vec<GateMeasurement>) -> CiSuiteReport {
+        CiSuiteReport {
+            hardware,
+            seed: DEFAULT_SEED,
+            gates,
+            arena_detail: ArenaThroughputReport {
+                columns: Vec::new(),
+                total_tokens_received: 800,
+                expected_total_tokens: 800,
+                dropped_tokens: 0,
+                exact_content_match: true,
+                wall_time_ms: 2_500.0,
+                aggregate_tokens_per_sec: 320.0,
+                flush_cpu_stats_ms: SummaryStats::single(0.01),
+                total_flushes: 320,
+                total_markdown_blocks_parsed: 330,
+            },
+            knowledge_detail: KnowledgeBenchDetail {
+                doc_count: 1_000,
+                files_indexed: 1_000,
+                files_skipped: 0,
+                chunks_written: 1_200,
+                index_elapsed_ms: 1_000.0,
+                index_docs_per_sec: 1_000.0,
+                index_chunks_per_sec: 1_200.0,
+                corpus_bytes: 2_000_000,
+                db_bytes: 12_000_000,
+                query_count: 30,
+                queries_with_hits: 30,
+                total_passages_returned: 240,
+                markdown_docs: 300,
+                rust_docs: 300,
+                typescript_docs: 200,
+                plaintext_docs: 200,
+                query_latency_ms: SummaryStats::single(4.2),
+            },
+            budgets: CiBudgets::default(),
+            desktop_budgets: DesktopBudgets::default(),
+        }
+    }
+
+    fn section4_row<'a>(md: &'a str, metric_prefix: &str) -> &'a str {
+        let sec4 = md
+            .split("## 4.")
+            .nth(1)
+            .expect("Section 4 must be present in markdown");
+        sec4.lines()
+            .find(|line| line.starts_with(&format!("| {metric_prefix} |")))
+            .unwrap_or_else(|| panic!("missing Section 4 row starting with '| {metric_prefix} |'"))
+    }
+
+    fn assert_section4_table_has_five_columns(md: &str) {
+        let sec4 = md.split("## 4.").nth(1).expect("Section 4 present");
+        let table_lines: Vec<&str> = sec4
+            .lines()
+            .skip_while(|line| !line.starts_with("| Metric |"))
+            .take_while(|line| line.starts_with('|'))
+            .collect();
+        assert!(
+            table_lines.len() >= 10,
+            "expected header + separator + 8 metric rows in Section 4, got {}",
+            table_lines.len()
+        );
+        for line in table_lines {
+            let unescaped_pipes = line.matches('|').count() - line.matches("\\|").count();
+            assert_eq!(
+                unescaped_pipes, 6,
+                "every Section 4 table row must have 5 columns (6 pipes): {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn format_ci_markdown_reflects_measured_failed_native_app_gates_and_unavailable_pss() {
+        let gates = vec![
+            GateMeasurement {
+                gate_id: GATE_COLD_START_ID.to_owned(),
+                title: "Cold Start to First Frame".to_owned(),
+                workload: "7 isolated launches of `target/release/shale`".to_owned(),
+                unit: "ms".to_owned(),
+                budget_label: "p50 < 150 ms".to_owned(),
+                budget_limit: 150.0,
+                stats: Some(SummaryStats::from_samples(&[
+                    155.40, 157.10, 158.90, 159.37, 162.50, 363.44, 450.24,
+                ])),
+                status: GateStatus::Fail,
+                notes: "7/7 verified via SHALE_BENCH_READY_FILE (native hardware GPU)".to_owned(),
+            },
+            GateMeasurement {
+                gate_id: GATE_IDLE_RSS_ID.to_owned(),
+                title: "Idle Memory RSS (Empty Window)".to_owned(),
+                workload: "7 runs, full process tree after 5000 ms settle".to_owned(),
+                unit: "MiB".to_owned(),
+                budget_label: "p50 < 50 MiB".to_owned(),
+                budget_limit: 50.0,
+                stats: Some(SummaryStats::from_samples(&[
+                    70.64, 70.68, 70.70, 70.75, 70.82, 70.95, 71.00,
+                ])),
+                status: GateStatus::Fail,
+                notes: "7/7 runs sampled; PSS n/a; settled 5000 ms (native hardware GPU)".to_owned(),
+            },
+            GateMeasurement {
+                gate_id: GATE_IDLE_CPU_ID.to_owned(),
+                title: "Idle CPU (Background)".to_owned(),
+                workload: "7 runs, 4000 ms idle window after 5000 ms settle".to_owned(),
+                unit: "%".to_owned(),
+                budget_label: "p50 < 2.0% & p95 < 5.0%".to_owned(),
+                budget_limit: 5.0,
+                stats: Some(SummaryStats::from_samples(&[
+                    0.18, 0.20, 0.22, 0.25, 0.28, 0.35, 0.40,
+                ])),
+                status: GateStatus::Pass,
+                notes: "7/7 runs sampled over 4000 ms idle window after 5000 ms settle (hardware target: < 1.0% / ~0%)".to_owned(),
+            },
+        ];
+
+        let report = sample_report(
+            sample_hardware("macOS 26.6.2", "Apple M1 Max (Metal, built-in Retina)"),
+            gates,
+        );
+        let md = format_ci_markdown(&report);
+
+        assert_section4_table_has_five_columns(&md);
+        assert!(
+            !md.to_ascii_lowercase().contains("120 fps"),
+            "must never claim unmeasured 120 FPS"
+        );
+        assert!(md.contains("## 1. Deterministic CI & Real-Binary App Runtime Gates"));
+        assert!(md.contains("## 4. Full-GUI Desktop & Cross-Application Targets"));
+        assert!(!md.contains("## 4. Unmeasured Full-GUI Desktop & Cross-Application Targets"));
+
+        // Scope paragraph reports exact app gates, results, readiness cue, and unavailable PSS.
+        let scope_line = md
+            .lines()
+            .find(|l| l.starts_with("**Measurement Scope:**"))
+            .expect("scope paragraph present");
+        assert!(scope_line.contains("on native hardware GPU"));
+        assert!(scope_line.contains("gate9a_cold_start_first_frame"));
+        assert!(scope_line.contains("159.37 ms"));
+        assert!(scope_line.contains("gate9b_idle_rss"));
+        assert!(scope_line.contains("70.75 MiB"));
+        assert!(scope_line.contains("PSS not yet measured"));
+        assert!(scope_line.contains("gate9c_idle_cpu"));
+        assert!(scope_line.contains("0.25%"));
+        assert!(scope_line.contains("SHALE_BENCH_READY_FILE"));
+
+        // Section 4 Cold start & Idle RSS rows must reflect measured FAIL status, not "Not yet measured".
+        let cold_row = section4_row(&md, "Cold start to first frame");
+        assert!(cold_row.contains("**FAIL** (native hardware GPU)"));
+        assert!(cold_row.contains("159.37 ms"));
+        assert!(cold_row.contains("n=7"));
+        assert!(cold_row.contains("SHALE_BENCH_READY_FILE"));
+        assert!(!cold_row.to_ascii_lowercase().contains("not yet measured"));
+
+        let rss_row = section4_row(&md, "Idle full process-tree RSS / PSS");
+        assert!(rss_row.contains("**FAIL** (native hardware GPU, empty window)"));
+        assert!(rss_row.contains("RSS p50 70.75 MiB"));
+        assert!(rss_row.contains("n=7"));
+        assert!(rss_row.contains("PSS not yet measured (unavailable on host)"));
+
+        let cpu_row = section4_row(&md, "Idle CPU (background)");
+        assert!(cpu_row.contains(
+            "**PASS** (native hardware GPU) against CI budget `p50 < 2.0% & p95 < 5.0%`"
+        ));
+        assert!(cpu_row.contains("desktop target `< 1.0%`: met"));
+        assert!(cpu_row.contains("0.25%"));
+        assert!(cpu_row.contains("n=7"));
+
+        // Unmeasured hardware-GPU / loaded-workspace / competitor metrics remain preserved.
+        let ws_row = section4_row(
+            &md,
+            "Full-GUI working-set RAM (50 chats × 500 msgs, incl. GPUI/fonts/GPU)",
+        );
+        assert!(ws_row.contains("| Not yet measured | Not yet measured |"));
+
+        let glyph_row = section4_row(&md, "Keystroke to glyph");
+        assert!(glyph_row.contains("Not yet measured on hardware GPU"));
+        assert!(glyph_row.contains("| Not yet measured |"));
+
+        let token_row = section4_row(&md, "Token arrival to pixels");
+        assert!(token_row.contains("Not yet measured on hardware GPU"));
+        assert!(token_row.contains("| Not yet measured |"));
+
+        let scroll_row = section4_row(&md, "10,000-message GPU scroll frame pacing");
+        assert!(scroll_row.contains("Not yet measured on hardware GPU"));
+    }
+
+    #[test]
+    fn format_ci_markdown_reflects_passing_native_app_gates_with_pss() {
+        let gates = vec![
+            GateMeasurement {
+                gate_id: GATE_COLD_START_ID.to_owned(),
+                title: "Cold Start to First Frame".to_owned(),
+                workload: "5 isolated launches of `target/release/shale`".to_owned(),
+                unit: "ms".to_owned(),
+                budget_label: "p50 < 150 ms".to_owned(),
+                budget_limit: 150.0,
+                stats: Some(SummaryStats::from_samples(&[
+                    105.0, 108.0, 110.2, 115.0, 120.4,
+                ])),
+                status: GateStatus::Pass,
+                notes: "5/5 verified via SHALE_BENCH_READY_FILE (native hardware GPU)".to_owned(),
+            },
+            GateMeasurement {
+                gate_id: GATE_IDLE_RSS_ID.to_owned(),
+                title: "Idle Memory RSS (Empty Window)".to_owned(),
+                workload: "5 runs, full process tree after 5000 ms settle".to_owned(),
+                unit: "MiB".to_owned(),
+                budget_label: "p50 < 50 MiB".to_owned(),
+                budget_limit: 50.0,
+                stats: Some(SummaryStats::from_samples(&[45.0, 46.0, 46.5, 47.0, 48.0])),
+                status: GateStatus::Pass,
+                notes: "5/5 runs sampled; PSS p50 41.2 MiB; settled 5000 ms (native hardware GPU)"
+                    .to_owned(),
+            },
+            GateMeasurement {
+                gate_id: GATE_IDLE_CPU_ID.to_owned(),
+                title: "Idle CPU (Background)".to_owned(),
+                workload: "5 runs, 2000 ms idle window after 5000 ms settle".to_owned(),
+                unit: "%".to_owned(),
+                budget_label: "p50 < 2.0% & p95 < 5.0%".to_owned(),
+                budget_limit: 5.0,
+                stats: Some(SummaryStats::from_samples(&[0.10, 0.12, 0.15, 0.18, 0.20])),
+                status: GateStatus::Pass,
+                notes: "5/5 runs sampled over 2000 ms idle window after 5000 ms settle (hardware target: < 1.0% / ~0%)".to_owned(),
+            },
+        ];
+
+        let report = sample_report(
+            sample_hardware("Ubuntu 24.04", "AMD Radeon RX (Vulkan); Wayland"),
+            gates,
+        );
+        let md = format_ci_markdown(&report);
+
+        assert_section4_table_has_five_columns(&md);
+        let cold_row = section4_row(&md, "Cold start to first frame");
+        assert!(cold_row.contains("**PASS** (native hardware GPU)"));
+        assert!(cold_row.contains("110.20 ms"));
+        assert!(cold_row.contains("SHALE_BENCH_READY_FILE"));
+        assert!(!cold_row.to_ascii_lowercase().contains("not yet measured"));
+
+        let rss_row = section4_row(&md, "Idle full process-tree RSS / PSS");
+        assert!(rss_row.contains("**PASS** (native hardware GPU, empty window)"));
+        assert!(rss_row.contains("RSS p50 46.50 MiB"));
+        assert!(rss_row.contains("PSS p50 41.2 MiB"));
+        assert!(!rss_row.to_ascii_lowercase().contains("not yet measured"));
+        assert!(md.contains("PSS was captured on this host (PSS p50 41.2 MiB)"));
+    }
+
+    #[test]
+    fn format_ci_markdown_preserves_unmeasured_status_when_app_gates_skipped() {
+        let gates = vec![
+            GateMeasurement {
+                gate_id: GATE_COLD_START_ID.to_owned(),
+                title: "Cold Start to First Frame".to_owned(),
+                workload: "isolated `shale` launch to `SHALE_BENCH_READY_FILE`".to_owned(),
+                unit: "ms".to_owned(),
+                budget_label: "p50 < 150 ms".to_owned(),
+                budget_limit: 150.0,
+                stats: None,
+                status: GateStatus::Skipped,
+                notes: "not enabled; pass `--app-gates`".to_owned(),
+            },
+            GateMeasurement {
+                gate_id: GATE_IDLE_RSS_ID.to_owned(),
+                title: "Idle Memory RSS (Empty Window)".to_owned(),
+                workload: "settled `shale` full process-tree VmRSS/PSS".to_owned(),
+                unit: "MiB".to_owned(),
+                budget_label: "p50 < 50 MiB".to_owned(),
+                budget_limit: 50.0,
+                stats: None,
+                status: GateStatus::Skipped,
+                notes: "not enabled; pass `--app-gates`".to_owned(),
+            },
+            GateMeasurement {
+                gate_id: GATE_IDLE_CPU_ID.to_owned(),
+                title: "Idle CPU (Background)".to_owned(),
+                workload: "settled `shale` process-tree CPU% over idle window".to_owned(),
+                unit: "%".to_owned(),
+                budget_label: "p50 < 2.0% & p95 < 5.0%".to_owned(),
+                budget_limit: 5.0,
+                stats: None,
+                status: GateStatus::Skipped,
+                notes: "not enabled; pass `--app-gates`".to_owned(),
+            },
+        ];
+
+        let report = sample_report(
+            sample_hardware("Ubuntu 24.04", "Lavapipe Software Vulkan; X11 (:99)"),
+            gates,
+        );
+        let md = format_ci_markdown(&report);
+
+        assert_section4_table_has_five_columns(&md);
+        assert!(
+            md.contains(
+                "## 1. Deterministic Headless CI Gates (Library & Storage Microbenchmarks)"
+            )
+        );
+        assert!(md.contains("## 4. Unmeasured Full-GUI Desktop & Cross-Application Targets"));
+        assert!(
+            section4_row(&md, "Cold start to first frame")
+                .contains("Not yet measured (`gate9a_cold_start_first_frame` skipped)")
+        );
+        assert!(
+            section4_row(&md, "Idle full process-tree RSS / PSS")
+                .contains("Not yet measured (`gate9b_idle_rss` skipped)")
+        );
+        assert!(
+            section4_row(&md, "Idle CPU (background)")
+                .contains("Not yet measured (`gate9c_idle_cpu` skipped)")
+        );
+    }
+
+    #[test]
+    fn format_ci_markdown_reports_failed_unmeasured_and_incomplete_app_gates() {
+        // 1. All app gates failed without producing samples (e.g. startup timeout).
+        let unmeasured_fail_gates = vec![
+            GateMeasurement {
+                gate_id: GATE_COLD_START_ID.to_owned(),
+                title: "Cold Start to First Frame".to_owned(),
+                workload: "2 isolated launches of `target/release/shale`".to_owned(),
+                unit: "ms".to_owned(),
+                budget_label: "p50 < 150 ms".to_owned(),
+                budget_limit: 150.0,
+                stats: None,
+                status: GateStatus::Fail,
+                notes: "2/2 runs missed SHALE_BENCH_READY_FILE within 15000 ms".to_owned(),
+            },
+            GateMeasurement {
+                gate_id: GATE_IDLE_RSS_ID.to_owned(),
+                title: "Idle Memory RSS (Empty Window)".to_owned(),
+                workload: "2 runs, full process tree after 5000 ms settle".to_owned(),
+                unit: "MiB".to_owned(),
+                budget_label: "p50 < 50 MiB".to_owned(),
+                budget_limit: 50.0,
+                stats: None,
+                status: GateStatus::Fail,
+                notes: "incomplete idle RSS sampling (0/2 sampled; 2/2 runs missed SHALE_BENCH_READY_FILE)".to_owned(),
+            },
+            GateMeasurement {
+                gate_id: GATE_IDLE_CPU_ID.to_owned(),
+                title: "Idle CPU (Background)".to_owned(),
+                workload: "2 runs, 2000 ms idle window after 5000 ms settle".to_owned(),
+                unit: "%".to_owned(),
+                budget_label: "p50 < 2.0% & p95 < 5.0%".to_owned(),
+                budget_limit: 5.0,
+                stats: None,
+                status: GateStatus::Fail,
+                notes: "incomplete idle CPU sampling (0/2 sampled; 2/2 runs missed SHALE_BENCH_READY_FILE)".to_owned(),
+            },
+        ];
+
+        let report_unmeasured = sample_report(
+            sample_hardware("macOS 26.6.2", "Apple M1 Max (Metal)"),
+            unmeasured_fail_gates,
+        );
+        let md_unmeasured = format_ci_markdown(&report_unmeasured);
+        assert_section4_table_has_five_columns(&md_unmeasured);
+        assert!(md_unmeasured.contains("failed without verified measurements"));
+        assert!(
+            section4_row(&md_unmeasured, "Cold start to first frame")
+                .contains("**FAIL** (unmeasured — 2/2 runs missed SHALE_BENCH_READY_FILE")
+        );
+        assert!(
+            section4_row(&md_unmeasured, "Idle full process-tree RSS / PSS")
+                .contains("PSS not yet measured")
+        );
+
+        // 2. Partial crash: Gate 9a passed, 9b & 9c recorded 1/2 samples and failed incomplete.
+        let partial_gates = vec![
+            GateMeasurement {
+                gate_id: GATE_COLD_START_ID.to_owned(),
+                title: "Cold Start to First Frame".to_owned(),
+                workload: "2 isolated launches of `target/release/shale`".to_owned(),
+                unit: "ms".to_owned(),
+                budget_label: "p50 < 150 ms".to_owned(),
+                budget_limit: 150.0,
+                stats: Some(SummaryStats::from_samples(&[120.0, 130.0])),
+                status: GateStatus::Pass,
+                notes: "2/2 verified via SHALE_BENCH_READY_FILE (native hardware GPU)".to_owned(),
+            },
+            GateMeasurement {
+                gate_id: GATE_IDLE_RSS_ID.to_owned(),
+                title: "Idle Memory RSS (Empty Window)".to_owned(),
+                workload: "2 runs, full process tree after 5000 ms settle".to_owned(),
+                unit: "MiB".to_owned(),
+                budget_label: "p50 < 50 MiB".to_owned(),
+                budget_limit: 50.0,
+                stats: Some(SummaryStats::single(48.0)),
+                status: GateStatus::Fail,
+                notes: "incomplete idle RSS sampling (1/2 runs survived settle window)".to_owned(),
+            },
+            GateMeasurement {
+                gate_id: GATE_IDLE_CPU_ID.to_owned(),
+                title: "Idle CPU (Background)".to_owned(),
+                workload: "2 runs, 2000 ms idle window after 5000 ms settle".to_owned(),
+                unit: "%".to_owned(),
+                budget_label: "p50 < 2.0% & p95 < 5.0%".to_owned(),
+                budget_limit: 5.0,
+                stats: Some(SummaryStats::single(0.3)),
+                status: GateStatus::Fail,
+                notes: "incomplete idle CPU sampling (1/2 runs survived idle CPU window)"
+                    .to_owned(),
+            },
+        ];
+
+        let report_partial = sample_report(
+            sample_hardware("macOS 26.6.2", "Apple M1 Max (Metal)"),
+            partial_gates,
+        );
+        let md_partial = format_ci_markdown(&report_partial);
+        assert_section4_table_has_five_columns(&md_partial);
+        assert!(
+            section4_row(&md_partial, "Cold start to first frame")
+                .contains("**PASS** (native hardware GPU)")
+        );
+        assert!(
+            section4_row(&md_partial, "Idle full process-tree RSS / PSS")
+                .contains("**FAIL** (incomplete —")
+        );
+        assert!(
+            section4_row(&md_partial, "Idle CPU (background)").contains("**FAIL** (incomplete —")
+        );
+        // Incomplete notes omit PSS even when it was sampled, so the host must not be blamed.
+        assert!(!md_partial.contains("unavailable on host"));
+        assert!(!md_partial.contains("PSS was unavailable"));
+        assert!(md_partial.contains(
+            "PSS remains **not yet measured** (not reported because idle RSS sampling was incomplete)"
+        ));
+    }
+
+    #[test]
+    fn format_ci_markdown_does_not_claim_launches_when_required_app_gates_never_started() {
+        let reason = "release binary not found; build `cargo build --release -p shale-app` or pass `--binary <path>`";
+        let gates = [
+            (GATE_COLD_START_ID, "ms"),
+            (GATE_IDLE_RSS_ID, "MiB"),
+            (GATE_IDLE_CPU_ID, "%"),
+        ]
+        .into_iter()
+        .map(|(gate_id, unit)| GateMeasurement {
+            gate_id: gate_id.to_owned(),
+            title: gate_id.to_owned(),
+            workload: "app runtime gate".to_owned(),
+            unit: unit.to_owned(),
+            budget_label: "budget".to_owned(),
+            budget_limit: 1.0,
+            stats: None,
+            status: GateStatus::Fail,
+            notes: reason.to_owned(),
+        })
+        .collect();
+        let md = format_ci_markdown(&sample_report(
+            sample_hardware("macOS 26.6.2", "Apple M1 Max (Metal)"),
+            gates,
+        ));
+
+        assert_section4_table_has_five_columns(&md);
+        assert!(!md.to_ascii_lowercase().contains("attempted"));
+        assert!(!md.contains("using isolated blank profiles"));
+        assert!(md.contains("enabled but **failed without verified measurements**"));
+        let cold_row = section4_row(&md, "Cold start to first frame");
+        assert!(cold_row.contains("**FAIL** (unmeasured — release binary not found"));
+        assert!(!cold_row.contains("SHALE_BENCH_READY_FILE"));
+    }
+
+    #[test]
+    fn format_ci_markdown_separates_idle_cpu_ci_pass_from_missed_desktop_target() {
+        // (samples, desktop target met): between the limits, median-only below, fully below.
+        for (samples, desktop_met) in [
+            ([1.5, 1.5, 3.0], false),
+            ([0.5, 0.5, 3.0], false),
+            ([0.2, 0.3, 0.4], true),
+        ] {
+            let stats = SummaryStats::from_samples(&samples);
+            let gate = GateMeasurement {
+                gate_id: GATE_IDLE_CPU_ID.to_owned(),
+                title: "Idle CPU (Background)".to_owned(),
+                workload: "3 runs".to_owned(),
+                unit: "%".to_owned(),
+                budget_label: "p50 < 2.0% & p95 < 5.0%".to_owned(),
+                budget_limit: 5.0,
+                stats: Some(stats),
+                status: GateMeasurement::evaluate_p50_and_p95(stats.p50, 2.0, stats.p95, 5.0),
+                notes: "3/3 runs sampled (hardware target: < 1.0% / ~0%)".to_owned(),
+            };
+            assert_eq!(gate.status, GateStatus::Pass);
+            let md = format_ci_markdown(&sample_report(
+                sample_hardware("macOS 26.6.2", "Apple M1 Max (Metal)"),
+                vec![gate],
+            ));
+            assert_section4_table_has_five_columns(&md);
+            let row = section4_row(&md, "Idle CPU (background)");
+            assert!(row.contains("against CI budget `p50 < 2.0% & p95 < 5.0%`"));
+            let verdict = if desktop_met { "met" } else { "**not met**" };
+            assert!(
+                row.contains(&format!("desktop target `< 1.0%`: {verdict} (p95")),
+                "{row}"
+            );
+        }
+    }
+
+    #[test]
+    fn format_ci_markdown_distinguishes_software_rasterizer_app_gates_from_hardware_gpu() {
+        let gates = vec![
+            GateMeasurement {
+                gate_id: GATE_COLD_START_ID.to_owned(),
+                title: "Cold Start to First Frame".to_owned(),
+                workload: "5 isolated launches of `target/release/shale`".to_owned(),
+                unit: "ms".to_owned(),
+                budget_label: "p50 < 2000 ms".to_owned(),
+                budget_limit: 2000.0,
+                stats: Some(SummaryStats::from_samples(&[
+                    580.0, 600.0, 616.74, 650.0, 740.64,
+                ])),
+                status: GateStatus::Pass,
+                notes: "5/5 verified via SHALE_BENCH_READY_FILE (Xvfb/Lavapipe software Vulkan CI ceiling; hardware desktop target: p50 < 150 ms)".to_owned(),
+            },
+            GateMeasurement {
+                gate_id: GATE_IDLE_RSS_ID.to_owned(),
+                title: "Idle Memory RSS (Empty Window)".to_owned(),
+                workload: "5 runs, full process tree after 5000 ms settle".to_owned(),
+                unit: "MiB".to_owned(),
+                budget_label: "p50 < 250 MiB".to_owned(),
+                budget_limit: 250.0,
+                stats: Some(SummaryStats::from_samples(&[
+                    174.1, 174.5, 174.7, 174.8, 174.83,
+                ])),
+                status: GateStatus::Pass,
+                notes: "5/5 runs sampled; PSS p50 153.9 MiB; settled 5000 ms (Xvfb/Lavapipe software Vulkan CI ceiling includes Mesa/LLVM software-GPU pages; hardware desktop target: p50 < 50 MiB)".to_owned(),
+            },
+            GateMeasurement {
+                gate_id: GATE_IDLE_CPU_ID.to_owned(),
+                title: "Idle CPU (Background)".to_owned(),
+                workload: "5 runs, 2000 ms idle window after 5000 ms settle".to_owned(),
+                unit: "%".to_owned(),
+                budget_label: "p50 < 2.0% & p95 < 5.0%".to_owned(),
+                budget_limit: 5.0,
+                stats: Some(SummaryStats::from_samples(&[0.2, 0.3, 0.4, 0.5, 0.6])),
+                status: GateStatus::Pass,
+                notes: "5/5 runs sampled over 2000 ms idle window after 5000 ms settle (hardware target: < 1.0% / ~0%)".to_owned(),
+            },
+        ];
+
+        let report = sample_report(
+            sample_hardware("Ubuntu 24.04", "Lavapipe Software Vulkan; X11 (:99)"),
+            gates,
+        );
+        let md = format_ci_markdown(&report);
+
+        assert_section4_table_has_five_columns(&md);
+        let cold_row = section4_row(&md, "Cold start to first frame");
+        assert!(
+            cold_row.contains(
+                "**PASS** (software rasterizer CI ceiling; hardware GPU not yet measured)"
+            )
+        );
+        assert!(cold_row.contains("616.74 ms"));
+
+        let rss_row = section4_row(&md, "Idle full process-tree RSS / PSS");
+        assert!(rss_row.contains(
+            "**PASS** (software rasterizer CI ceiling, empty window; hardware GPU not yet measured)"
+        ));
+        assert!(rss_row.contains("PSS p50 153.9 MiB"));
+
+        let cpu_row = section4_row(&md, "Idle CPU (background)");
+        assert!(cpu_row.contains("**PASS** (software rasterizer CI) against CI budget"));
+        assert!(cpu_row.contains("desktop target `< 1.0%`: not yet measured on hardware GPU"));
     }
 }
