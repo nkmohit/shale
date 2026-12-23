@@ -24,7 +24,8 @@ use super::ingestion::{
 };
 use super::security::redact_secrets;
 use super::{
-    IndexStats, KnowledgeEmbedder, MAX_INDEXABLE_FILE_BYTES, elapsed_ms, extract_pdf_text,
+    IndexControl, IndexStats, KnowledgeEmbedder, MAX_INDEXABLE_FILE_BYTES, WRITE_BATCH_CHUNKS,
+    WRITE_BATCH_DOCS, elapsed_ms, extract_pdf_text,
 };
 
 impl Store {
@@ -50,8 +51,25 @@ impl Store {
         folder_id: &str,
         embedder: Option<&dyn KnowledgeEmbedder>,
     ) -> StoreResult<IndexStats> {
+        self.index_knowledge_folder_with_control(folder_id, embedder, &IndexControl::default())
+    }
+
+    /// Like [`Store::index_knowledge_folder_with_embedder`], with cooperative
+    /// cancellation and progress reporting through `control`.
+    ///
+    /// Files are committed in bounded batches as the run proceeds, so memory use
+    /// does not grow with the folder and other writers get the lock in between.
+    /// A cancelled run returns `Ok` with [`IndexStats::cancelled`] set: files it
+    /// already processed stay indexed, the rest keep their previous index, and
+    /// nothing is pruned. Every document is replaced atomically, so the index is
+    /// consistent and the next run resumes by skipping the finished files.
+    pub fn index_knowledge_folder_with_control(
+        &self,
+        folder_id: &str,
+        embedder: Option<&dyn KnowledgeEmbedder>,
+        control: &IndexControl<'_>,
+    ) -> StoreResult<IndexStats> {
         const DELETE_BATCH_DOCS: usize = 64;
-        const WRITE_BATCH_DOCS: usize = 32;
         const STAT_BATCH_DOCS: usize = 64;
 
         let started = Instant::now();
@@ -148,148 +166,6 @@ impl Store {
                 ),
             )));
         }
-
-        // Walk disk, fast-skip unchanged files, hash before parsing, redact, chunk,
-        // and embed outside the write lock.
-        let discovered = walk_indexable_files(&canonical_root)?;
-        let mut seen_paths: HashSet<String> = HashSet::with_capacity(discovered.len());
-        let mut pending_writes: Vec<PendingDoc> = Vec::new();
-        let mut pending_stat_updates: Vec<(String, String, i64, i64)> = Vec::new();
-        let mut files_skipped: usize = 0;
-        let mut embedder_failed = false;
-
-        for file in discovered {
-            let Some(rel_path) = normalize_relative_path(&canonical_root, &file.path) else {
-                files_skipped += 1;
-                continue;
-            };
-
-            // Fast-path unchanged files using stored (byte_size, modified_unix).
-            // Files written during the same second as the run that indexed them are
-            // stored with modified_unix = 0 (racy-git guard), so modified_unix > 0
-            // guarantees the previous run observed a strictly older mtime.
-            // If semantic embeddings are enabled and this document lacks matching
-            // semantic vectors, re-index it so semantic vectors are populated —
-            // unless the embedder already failed during this run (circuit breaker).
-            if let Some(prev) = existing_docs.get(&rel_path)
-                && (prev.has_matching_semantic || embedder_failed)
-                && let Some((byte_size, modified_unix)) = stat_file_safely_within_root(
-                    &canonical_root,
-                    &file.path,
-                    MAX_INDEXABLE_FILE_BYTES,
-                )
-                && prev.byte_size == byte_size
-                && prev.modified_unix == modified_unix
-                && modified_unix > 0
-                && modified_unix < started_unix
-            {
-                seen_paths.insert(rel_path);
-                files_skipped += 1;
-                continue;
-            }
-
-            let Some((bytes, meta)) =
-                read_file_safely_within_root(&canonical_root, &file.path, MAX_INDEXABLE_FILE_BYTES)
-            else {
-                files_skipped += 1;
-                continue;
-            };
-
-            // Compute content hash before UTF-8/PDF parsing so unchanged files
-            // inside the same-second window or with touched mtime skip parsing.
-            let content_hash = content_hash_hex(&bytes);
-            if let Some(prev) = existing_docs.get(&rel_path)
-                && (prev.has_matching_semantic || embedder_failed)
-                && prev.content_hash == content_hash
-            {
-                let byte_size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
-                let modified_unix = persistable_modified_unix(metadata_modified_unix(&meta));
-                if prev.byte_size != byte_size || prev.modified_unix != modified_unix {
-                    pending_stat_updates.push((
-                        rel_path.clone(),
-                        content_hash,
-                        byte_size,
-                        modified_unix,
-                    ));
-                }
-                seen_paths.insert(rel_path);
-                files_skipped += 1;
-                continue;
-            }
-
-            let content_opt = if file.is_pdf {
-                extract_pdf_text(&bytes)
-            } else {
-                extract_utf8_text(&bytes)
-            };
-            let Some(text) = content_opt else {
-                files_skipped += 1;
-                continue;
-            };
-
-            seen_paths.insert(rel_path.clone());
-
-            // Redact high-confidence secrets before chunking, embedding, or persisting to SQLite.
-            let redacted_text = redact_secrets(&text);
-            let line_count = redacted_text.lines().count();
-            let raw_chunks = chunk_document(&redacted_text);
-            if raw_chunks.is_empty() {
-                files_skipped += 1;
-                continue;
-            }
-
-            let semantic_blobs = compute_semantic_chunk_blobs(
-                &rel_path,
-                &raw_chunks,
-                embedder,
-                &mut embedder_failed,
-            );
-
-            let mut prepared_chunks = Vec::with_capacity(raw_chunks.len());
-            for (chunk, semantic_entry) in raw_chunks.into_iter().zip(semantic_blobs) {
-                let vector = embed_chunk(&rel_path, &chunk.content);
-                let quantized = quantize_embedding(&vector);
-                let (semantic_vector_blob, semantic_model) = match semantic_entry {
-                    Some((blob, model)) => (Some(blob), Some(model)),
-                    None => (None, None),
-                };
-                prepared_chunks.push(PreparedChunk {
-                    id: Uuid::now_v7().to_string(),
-                    start_line: chunk.start_line,
-                    end_line: chunk.end_line,
-                    content: chunk.content,
-                    vector_blob: quantized.to_vec(),
-                    semantic_vector_blob,
-                    semantic_model,
-                });
-            }
-
-            let modified_unix = persistable_modified_unix(metadata_modified_unix(&meta));
-
-            let doc_id = existing_docs
-                .get(&rel_path)
-                .map_or_else(|| Uuid::now_v7().to_string(), |prev| prev.id.clone());
-
-            pending_writes.push(PendingDoc {
-                id: doc_id,
-                relative_path: rel_path,
-                content_hash,
-                byte_size: i64::try_from(bytes.len()).unwrap_or(i64::MAX),
-                modified_unix,
-                line_count: i64::try_from(line_count).unwrap_or(i64::MAX),
-                chunks: prepared_chunks,
-            });
-        }
-
-        let removed_doc_ids: Vec<String> = existing_docs
-            .iter()
-            .filter(|(rel_path, _)| !seen_paths.contains(*rel_path))
-            .map(|(_, doc)| doc.id.clone())
-            .collect();
-
-        let files_indexed = pending_writes.len();
-        let files_removed = removed_doc_ids.len();
-        let mut chunks_written: usize = 0;
 
         let ensure_folder_exists_tx = |tx: &rusqlite::Transaction<'_>| -> StoreResult<()> {
             let folder_exists: bool = tx.query_row(
@@ -418,23 +294,219 @@ impl Store {
             Ok(())
         };
 
+        let refresh_folder_counts_tx = |tx: &rusqlite::Transaction<'_>| -> StoreResult<()> {
+            tx.execute(
+                "UPDATE knowledge_folders
+                 SET doc_count = (SELECT COUNT(*) FROM knowledge_documents WHERE folder_id = ?1),
+                     chunk_count = (SELECT COUNT(*) FROM knowledge_chunks WHERE folder_id = ?1)
+                 WHERE id = ?1",
+                params![folder_id],
+            )?;
+            Ok(())
+        };
+
+        // Walk disk, fast-skip unchanged files, hash before parsing, redact, chunk,
+        // and embed outside the write lock, which is only taken to commit a batch.
+        let discovered = walk_indexable_files(&canonical_root, control.is_cancelled)?;
+        let total_files = discovered.len();
+        let mut cancelled = (control.is_cancelled)();
+        if !cancelled {
+            (control.on_progress)(0, total_files);
+        }
+        let mut seen_paths: HashSet<String> = HashSet::with_capacity(discovered.len());
+        let mut pending_writes: Vec<PendingDoc> = Vec::new();
+        let mut pending_stat_updates: Vec<(String, String, i64, i64)> = Vec::new();
+        let mut pending_chunks: usize = 0;
+        let mut files_indexed: usize = 0;
+        let mut chunks_written: usize = 0;
+        let mut files_skipped: usize = 0;
+        let mut embedder_failed = false;
+
+        for (files_done, file) in discovered.into_iter().enumerate() {
+            if cancelled || (control.is_cancelled)() {
+                cancelled = true;
+                break;
+            }
+            // Files before this one are finished, whichever path they took below.
+            if files_done > 0 {
+                (control.on_progress)(files_done, total_files);
+            }
+
+            let Some(rel_path) = normalize_relative_path(&canonical_root, &file.path) else {
+                files_skipped += 1;
+                continue;
+            };
+
+            // Fast-path unchanged files using stored (byte_size, modified_unix).
+            // Files written during the same second as the run that indexed them are
+            // stored with modified_unix = 0 (racy-git guard), so modified_unix > 0
+            // guarantees the previous run observed a strictly older mtime.
+            // If semantic embeddings are enabled and this document lacks matching
+            // semantic vectors, re-index it so semantic vectors are populated —
+            // unless the embedder already failed during this run (circuit breaker).
+            if let Some(prev) = existing_docs.get(&rel_path)
+                && (prev.has_matching_semantic || embedder_failed)
+                && let Some((byte_size, modified_unix)) = stat_file_safely_within_root(
+                    &canonical_root,
+                    &file.path,
+                    MAX_INDEXABLE_FILE_BYTES,
+                )
+                && prev.byte_size == byte_size
+                && prev.modified_unix == modified_unix
+                && modified_unix > 0
+                && modified_unix < started_unix
+            {
+                seen_paths.insert(rel_path);
+                files_skipped += 1;
+                continue;
+            }
+
+            let Some((bytes, meta)) =
+                read_file_safely_within_root(&canonical_root, &file.path, MAX_INDEXABLE_FILE_BYTES)
+            else {
+                files_skipped += 1;
+                continue;
+            };
+
+            // Compute content hash before UTF-8/PDF parsing so unchanged files
+            // inside the same-second window or with touched mtime skip parsing.
+            let content_hash = content_hash_hex(&bytes);
+            if let Some(prev) = existing_docs.get(&rel_path)
+                && (prev.has_matching_semantic || embedder_failed)
+                && prev.content_hash == content_hash
+            {
+                let byte_size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
+                let modified_unix = persistable_modified_unix(metadata_modified_unix(&meta));
+                if prev.byte_size != byte_size || prev.modified_unix != modified_unix {
+                    pending_stat_updates.push((
+                        rel_path.clone(),
+                        content_hash,
+                        byte_size,
+                        modified_unix,
+                    ));
+                }
+                seen_paths.insert(rel_path);
+                files_skipped += 1;
+                continue;
+            }
+
+            let content_opt = if file.is_pdf {
+                extract_pdf_text(&bytes)
+            } else {
+                extract_utf8_text(&bytes)
+            };
+            let Some(text) = content_opt else {
+                files_skipped += 1;
+                continue;
+            };
+
+            seen_paths.insert(rel_path.clone());
+
+            // Redact high-confidence secrets before chunking, embedding, or persisting to SQLite.
+            let redacted_text = redact_secrets(&text);
+            let line_count = redacted_text.lines().count();
+            let raw_chunks = chunk_document(&redacted_text);
+            if raw_chunks.is_empty() {
+                files_skipped += 1;
+                continue;
+            }
+
+            let semantic_blobs = compute_semantic_chunk_blobs(
+                &rel_path,
+                &raw_chunks,
+                embedder,
+                &mut embedder_failed,
+                control.is_cancelled,
+            );
+            // Embedding may have stopped partway through this file; leave its
+            // previous index untouched instead of storing partial vectors.
+            if (control.is_cancelled)() {
+                cancelled = true;
+                break;
+            }
+
+            let mut prepared_chunks = Vec::with_capacity(raw_chunks.len());
+            for (chunk, semantic_entry) in raw_chunks.into_iter().zip(semantic_blobs) {
+                let vector = embed_chunk(&rel_path, &chunk.content);
+                let quantized = quantize_embedding(&vector);
+                let (semantic_vector_blob, semantic_model) = match semantic_entry {
+                    Some((blob, model)) => (Some(blob), Some(model)),
+                    None => (None, None),
+                };
+                prepared_chunks.push(PreparedChunk {
+                    id: Uuid::now_v7().to_string(),
+                    start_line: chunk.start_line,
+                    end_line: chunk.end_line,
+                    content: chunk.content,
+                    vector_blob: quantized.to_vec(),
+                    semantic_vector_blob,
+                    semantic_model,
+                });
+            }
+
+            let modified_unix = persistable_modified_unix(metadata_modified_unix(&meta));
+
+            let doc_id = existing_docs
+                .get(&rel_path)
+                .map_or_else(|| Uuid::now_v7().to_string(), |prev| prev.id.clone());
+
+            pending_chunks += prepared_chunks.len();
+            files_indexed += 1;
+            pending_writes.push(PendingDoc {
+                id: doc_id,
+                relative_path: rel_path,
+                content_hash,
+                byte_size: i64::try_from(bytes.len()).unwrap_or(i64::MAX),
+                modified_unix,
+                line_count: i64::try_from(line_count).unwrap_or(i64::MAX),
+                chunks: prepared_chunks,
+            });
+
+            if pending_writes.len() >= WRITE_BATCH_DOCS || pending_chunks >= WRITE_BATCH_CHUNKS {
+                chunks_written += self.with_tx(|tx| {
+                    ensure_folder_exists_tx(tx)?;
+                    upsert_docs_tx(tx, &pending_writes)
+                })?;
+                pending_writes.clear();
+                pending_chunks = 0;
+            }
+        }
+
+        if cancelled {
+            // Keep the work already done and refresh the cached counts to match
+            // the stored rows. `last_indexed_at` still names the last full run.
+            chunks_written += self.with_tx(|tx| {
+                ensure_folder_exists_tx(tx)?;
+                let written = upsert_docs_tx(tx, &pending_writes)?;
+                refresh_stats_tx(tx, &pending_stat_updates)?;
+                refresh_folder_counts_tx(tx)?;
+                Ok(written)
+            })?;
+            return Ok(IndexStats {
+                files_indexed,
+                files_skipped,
+                files_removed: 0,
+                chunks_written,
+                elapsed_ms: elapsed_ms(started),
+                cancelled: true,
+            });
+        }
+        (control.on_progress)(total_files, total_files);
+
+        let removed_doc_ids: Vec<String> = existing_docs
+            .iter()
+            .filter(|(rel_path, _)| !seen_paths.contains(*rel_path))
+            .map(|(_, doc)| doc.id.clone())
+            .collect();
+
+        let files_removed = removed_doc_ids.len();
+
         let finalize_folder_tx =
             |tx: &rusqlite::Transaction<'_>, total_chunks_written: usize| -> StoreResult<()> {
-                let doc_count: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM knowledge_documents WHERE folder_id = ?1",
-                    params![folder_id],
-                    |r| r.get(0),
-                )?;
-                let chunk_count: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM knowledge_chunks WHERE folder_id = ?1",
-                    params![folder_id],
-                    |r| r.get(0),
-                )?;
+                refresh_folder_counts_tx(tx)?;
                 tx.execute(
-                    "UPDATE knowledge_folders
-                 SET doc_count = ?1, chunk_count = ?2, last_indexed_at = ?3
-                 WHERE id = ?4",
-                    params![doc_count, chunk_count, to_micros(Utc::now()), folder_id],
+                    "UPDATE knowledge_folders SET last_indexed_at = ?1 WHERE id = ?2",
+                    params![to_micros(Utc::now()), folder_id],
                 )?;
 
                 if total_chunks_written >= 64 || files_removed >= 32 {
@@ -447,14 +519,13 @@ impl Store {
             };
 
         let fits_single_tx = removed_doc_ids.len() <= DELETE_BATCH_DOCS
-            && pending_writes.len() <= WRITE_BATCH_DOCS
             && pending_stat_updates.len() <= STAT_BATCH_DOCS;
 
         if fits_single_tx {
             self.with_tx(|tx| {
                 ensure_folder_exists_tx(tx)?;
                 prune_removed_tx(tx, &removed_doc_ids)?;
-                chunks_written = upsert_docs_tx(tx, &pending_writes)?;
+                chunks_written += upsert_docs_tx(tx, &pending_writes)?;
                 refresh_stats_tx(tx, &pending_stat_updates)?;
                 finalize_folder_tx(tx, chunks_written)
             })?;
@@ -467,12 +538,12 @@ impl Store {
                     prune_removed_tx(tx, batch)
                 })?;
             }
-            for batch in pending_writes.chunks(WRITE_BATCH_DOCS) {
-                chunks_written += self.with_tx(|tx| {
-                    ensure_folder_exists_tx(tx)?;
-                    upsert_docs_tx(tx, batch)
-                })?;
-            }
+            // `pending_writes` never exceeds one batch here: the loop above commits
+            // it whenever it fills.
+            chunks_written += self.with_tx(|tx| {
+                ensure_folder_exists_tx(tx)?;
+                upsert_docs_tx(tx, &pending_writes)
+            })?;
             for batch in pending_stat_updates.chunks(STAT_BATCH_DOCS) {
                 self.with_tx(|tx| {
                     ensure_folder_exists_tx(tx)?;
@@ -491,6 +562,7 @@ impl Store {
             files_removed,
             chunks_written,
             elapsed_ms: elapsed_ms(started),
+            cancelled: false,
         })
     }
 }

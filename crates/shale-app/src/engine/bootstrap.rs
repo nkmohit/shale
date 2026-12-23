@@ -258,7 +258,7 @@ pub(super) fn spawn_bootstrap(
     {
         let knowledge_state = Arc::clone(state);
         let mut ready_rx = convs_ready_rx.clone();
-        state.enqueue_lane(LaneKey::Knowledge, async move {
+        state.enqueue_lane(LaneKey::KnowledgeFolders, async move {
             if !wait_for_bootstrap_signal(&mut ready_rx, &knowledge_state.shutdown).await {
                 return;
             }

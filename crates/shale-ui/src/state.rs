@@ -305,6 +305,26 @@ pub struct KnowledgeFolder {
     pub enabled: bool,
 }
 
+/// Files processed so far by a folder index. `total` is `0` while the index is
+/// queued or still scanning the folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KnowledgeIndexProgress {
+    pub done: usize,
+    pub total: usize,
+}
+
+impl KnowledgeIndexProgress {
+    /// Short status shown in place of the folder's file count.
+    #[must_use]
+    pub fn label(self) -> String {
+        if self.total == 0 {
+            "Preparing index".to_owned()
+        } else {
+            format!("Indexing {}/{}", self.done, self.total)
+        }
+    }
+}
+
 /// Citation reference displayed as `[1]` pills and in the collapsible `Sources (N)` drawer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnowledgeCitation {
@@ -1650,6 +1670,8 @@ pub struct ShaleUiState {
     pub knowledge_rag_enabled: bool,
     pub knowledge_embeddings: shale_core::KnowledgeEmbeddingConfig,
     pub knowledge_folders: Vec<KnowledgeFolder>,
+    /// Queued and running folder indexes by folder id.
+    pub knowledge_index_progress: HashMap<String, KnowledgeIndexProgress>,
     pub message_citations: HashMap<MessageId, Vec<KnowledgeCitation>>,
     /// Owning conversation for each cached citation entry so `ConversationDeleted` can prune
     /// inactive conversations' citations without loading their message trees.
@@ -1806,6 +1828,7 @@ impl Default for ShaleUiState {
             knowledge_rag_enabled: true,
             knowledge_embeddings: shale_core::KnowledgeEmbeddingConfig::default(),
             knowledge_folders: Vec::new(),
+            knowledge_index_progress: HashMap::new(),
             message_citations: HashMap::new(),
             message_citation_conversations: HashMap::new(),
             message_citation_order: VecDeque::new(),
@@ -3156,6 +3179,17 @@ impl ShaleUiState {
                         enabled: f.enabled,
                     })
                     .collect();
+            }
+            CoreEvent::KnowledgeIndexProgress {
+                folder_id,
+                done,
+                total,
+            } => {
+                self.knowledge_index_progress
+                    .insert(folder_id, KnowledgeIndexProgress { done, total });
+            }
+            CoreEvent::KnowledgeIndexEnded { folder_id } => {
+                self.knowledge_index_progress.remove(&folder_id);
             }
             CoreEvent::KnowledgeFolderIndexed {
                 folder_id,

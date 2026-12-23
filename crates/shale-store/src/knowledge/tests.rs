@@ -13,7 +13,7 @@ fn walk_enforces_file_count_and_depth_limits() -> Result<(), Box<dyn std::error:
     for i in 0..25usize {
         fs::write(root.join(format!("file_{i:02}.txt")), "hello\n")?;
     }
-    let capped = walk_indexable_files_with_limits(&root, MAX_WALK_DEPTH, 10)?;
+    let capped = walk_indexable_files_with_limits(&root, MAX_WALK_DEPTH, 10, &|| false)?;
     assert_eq!(capped.len(), 10);
     // Deterministic ordering: first 10 sorted filenames.
     assert!(capped[0].path.ends_with("file_00.txt"));
@@ -24,7 +24,7 @@ fn walk_enforces_file_count_and_depth_limits() -> Result<(), Box<dyn std::error:
     fs::write(root.join("a/b/ok.txt"), "depth 2\n")?;
     fs::write(deep.join("too_deep.txt"), "depth 4\n")?;
 
-    let depth_capped = walk_indexable_files_with_limits(&root, 2, 100)?;
+    let depth_capped = walk_indexable_files_with_limits(&root, 2, 100, &|| false)?;
     assert!(depth_capped.iter().any(|f| f.path.ends_with("ok.txt")));
     assert!(
         !depth_capped

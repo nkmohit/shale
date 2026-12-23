@@ -59,6 +59,13 @@ pub const MAX_WALK_DEPTH: usize = 32;
 /// Maximum number of indexable files discovered per knowledge folder.
 pub const MAX_INDEXABLE_FILES: usize = 10_000;
 
+/// Documents buffered in memory before an indexing run commits them.
+const WRITE_BATCH_DOCS: usize = 32;
+
+/// Chunks buffered in memory before an indexing run commits them. Bounds the
+/// batch when a folder holds large files that each split into many chunks.
+const WRITE_BATCH_CHUNKS: usize = 512;
+
 /// Maximum number of directories visited during a single folder walk.
 const MAX_WALK_DIRS: usize = 20_000;
 
@@ -186,6 +193,32 @@ pub struct IndexStats {
     pub chunks_written: usize,
     /// Wall-clock duration of the indexing run in milliseconds.
     pub elapsed_ms: u64,
+    /// `true` if the run was cancelled before every file was processed. The
+    /// other counters then describe the part that was committed.
+    #[serde(default)]
+    pub cancelled: bool,
+}
+
+/// Cancellation and progress hooks for one indexing run
+/// ([`Store::index_knowledge_folder_with_control`]).
+pub struct IndexControl<'a> {
+    /// Polled per visited directory, per file, and per embedding batch. Once it
+    /// returns `true` the run stops, keeping every batch it already committed.
+    pub is_cancelled: &'a dyn Fn() -> bool,
+    /// Called with `(done, total)` once the folder has been scanned and again
+    /// after each file. May be called thousands of times in a run, so callers
+    /// that forward it elsewhere should throttle.
+    pub on_progress: &'a dyn Fn(usize, usize),
+}
+
+impl Default for IndexControl<'_> {
+    /// A run that is never cancelled and reports no progress.
+    fn default() -> Self {
+        Self {
+            is_cancelled: &|| false,
+            on_progress: &|_, _| {},
+        }
+    }
 }
 
 /// A single retrieved passage with exact 1-indexed source citation coordinates.

@@ -1,17 +1,115 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use shale_core::{
     AppPreferences, ConversationId, CoreEvent, KnowledgeCitation, KnowledgeFolderSummary, Message,
     MessageId, ModelParams, NotificationLevel, Role,
 };
 use shale_providers::OpenAiEmbeddingClient;
-use shale_store::{KnowledgeEmbedder, format_cited_context};
+use shale_store::{IndexControl, KnowledgeEmbedder, StoreError, format_cited_context};
 use tokio::runtime::Handle as RuntimeHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::*;
+
+/// Minimum time between two progress events of one index run.
+const INDEX_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Queued and running knowledge index jobs.
+///
+/// Every index event except completion is emitted while the registry lock is
+/// held, so a late progress event can never follow the `KnowledgeIndexEnded`
+/// that a cancellation emitted.
+#[derive(Default)]
+pub(super) struct KnowledgeIndexJobs {
+    next_id: u64,
+    jobs: Vec<KnowledgeIndexJobEntry>,
+}
+
+struct KnowledgeIndexJobEntry {
+    id: u64,
+    folder_id: String,
+    cancel: CancellationToken,
+}
+
+impl KnowledgeIndexJobs {
+    fn has_live_job(&self, folder_id: &str) -> bool {
+        self.jobs
+            .iter()
+            .any(|job| job.folder_id == folder_id && !job.cancel.is_cancelled())
+    }
+}
+
+/// One registered index job. Dropping it (on completion, on panic, or when the
+/// lane discards it at shutdown) removes it from the registry.
+pub(super) struct KnowledgeIndexJob {
+    state: Arc<EngineState>,
+    id: u64,
+    folder_id: String,
+    cancel: CancellationToken,
+}
+
+impl KnowledgeIndexJob {
+    fn register(state: &Arc<EngineState>, folder_id: String) -> Option<Self> {
+        let Ok(mut registry) = state.knowledge_index_jobs.lock() else {
+            tracing::error!("knowledge index registry mutex poisoned");
+            return None;
+        };
+        let id = registry.next_id;
+        registry.next_id = registry.next_id.wrapping_add(1);
+        // A child of the shutdown token, so quitting also stops a long run.
+        let cancel = state.shutdown.child_token();
+        // Do not reset the displayed progress of a run already under way.
+        if !registry.has_live_job(&folder_id) {
+            state.emit(CoreEvent::KnowledgeIndexProgress {
+                folder_id: folder_id.clone(),
+                done: 0,
+                total: 0,
+            });
+        }
+        registry.jobs.push(KnowledgeIndexJobEntry {
+            id,
+            folder_id: folder_id.clone(),
+            cancel: cancel.clone(),
+        });
+        Some(Self {
+            state: Arc::clone(state),
+            id,
+            folder_id,
+            cancel,
+        })
+    }
+
+    fn emit_progress(&self, done: usize, total: usize) {
+        let Ok(_registry) = self.state.knowledge_index_jobs.lock() else {
+            return;
+        };
+        if !self.cancel.is_cancelled() {
+            self.state.emit(CoreEvent::KnowledgeIndexProgress {
+                folder_id: self.folder_id.clone(),
+                done,
+                total,
+            });
+        }
+    }
+}
+
+impl Drop for KnowledgeIndexJob {
+    fn drop(&mut self) {
+        let Ok(mut registry) = self.state.knowledge_index_jobs.lock() else {
+            return;
+        };
+        registry.jobs.retain(|job| job.id != self.id);
+        if !registry.has_live_job(&self.folder_id) {
+            self.state.emit(CoreEvent::KnowledgeIndexEnded {
+                folder_id: self.folder_id.clone(),
+            });
+        }
+    }
+}
 
 pub(super) fn knowledge_folder_to_summary(
     f: shale_store::KnowledgeFolder,
@@ -42,6 +140,7 @@ pub(super) fn cited_passage_to_citation(p: shale_store::CitedPassage) -> Knowled
 pub(super) struct TokioEmbeddingAdapter {
     client: Arc<OpenAiEmbeddingClient>,
     handle: RuntimeHandle,
+    cancel: CancellationToken,
 }
 
 impl KnowledgeEmbedder for TokioEmbeddingAdapter {
@@ -54,7 +153,11 @@ impl KnowledgeEmbedder for TokioEmbeddingAdapter {
         let client = Arc::clone(&self.client);
         self.handle.block_on(async move {
             let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-            client.embed(&refs).await.map_err(|e| e.to_string())
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => Err("indexing cancelled".to_owned()),
+                res = client.embed(&refs) => res.map_err(|e| e.to_string()),
+            }
         })
     }
 }
@@ -141,56 +244,27 @@ pub(super) async fn resolve_knowledge_embedder(
     }
 }
 
+/// Registers a knowledge folder and queues its first index. Registration is
+/// quick, so the folder is listed (and can be toggled, cancelled, or removed)
+/// even while another folder is being indexed.
 pub(super) async fn handle_add_knowledge_folder(state: &Arc<EngineState>, path: String) {
-    let embedder = resolve_knowledge_embedder(state)
-        .await
-        .map(|client| TokioEmbeddingAdapter {
-            client,
-            handle: RuntimeHandle::current(),
-        });
     let store = Arc::clone(&state.store);
     let res = tokio::task::spawn_blocking(move || {
         let trimmed = path.trim();
         if trimmed.is_empty() {
-            return Err(shale_store::StoreError::Io(std::io::Error::new(
+            return Err(StoreError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "knowledge folder path must not be empty",
             )));
         }
-        let canonical = std::fs::canonicalize(trimmed)?;
-        let canonical_str = canonical.to_string_lossy().into_owned();
-        let folder = match store
-            .list_knowledge_folders()?
-            .into_iter()
-            .find(|f| f.root_path == canonical_str)
-        {
-            Some(existing) => existing,
-            None => store.add_knowledge_folder("", &canonical)?,
-        };
-        let embedder_ref: Option<&dyn KnowledgeEmbedder> =
-            embedder.as_ref().map(|e| e as &dyn KnowledgeEmbedder);
-        let stats = store.index_knowledge_folder_with_embedder(&folder.id, embedder_ref)?;
-        Ok::<_, shale_store::StoreError>((folder, stats))
+        store.add_knowledge_folder("", trimmed)
     })
     .await;
 
     match res {
-        Ok(Ok((folder, stats))) => {
-            state.emit(CoreEvent::KnowledgeFolderIndexed {
-                folder_id: folder.id,
-                files_indexed: stats.files_indexed,
-                chunks_indexed: stats.chunks_written,
-                elapsed_ms: stats.elapsed_ms,
-            });
+        Ok(Ok(folder)) => {
             state.emit_knowledge_folders_updated().await;
-            state.notify(
-                NotificationLevel::Success,
-                "Knowledge Folder Indexed",
-                format!(
-                    "Indexed {} ({} files, {} chunks in {} ms).",
-                    folder.name, stats.files_indexed, stats.chunks_written, stats.elapsed_ms
-                ),
-            );
+            enqueue_knowledge_index(state, folder.id, Some(folder.name));
         }
         Ok(Err(err)) => {
             state.notify(
@@ -203,10 +277,115 @@ pub(super) async fn handle_add_knowledge_folder(state: &Arc<EngineState>, path: 
     }
 }
 
+/// Queues an index run. `added_name` is the folder name when this is the index
+/// that follows adding a folder, and `None` for a manual reindex.
+pub(super) fn enqueue_knowledge_index(
+    state: &Arc<EngineState>,
+    folder_id: String,
+    added_name: Option<String>,
+) {
+    let Some(job) = KnowledgeIndexJob::register(state, folder_id) else {
+        return;
+    };
+    state.enqueue_lane(LaneKey::KnowledgeIndex, async move {
+        run_knowledge_index(job, added_name).await;
+    });
+}
+
+async fn run_knowledge_index(job: KnowledgeIndexJob, added_name: Option<String>) {
+    if job.cancel.is_cancelled() {
+        return;
+    }
+    let job = Arc::new(job);
+    let state = &job.state;
+    let embedder = resolve_knowledge_embedder(state)
+        .await
+        .map(|client| TokioEmbeddingAdapter {
+            client,
+            handle: RuntimeHandle::current(),
+            cancel: job.cancel.clone(),
+        });
+    let store = Arc::clone(&state.store);
+    let blocking_job = Arc::clone(&job);
+    let res = tokio::task::spawn_blocking(move || {
+        let embedder_ref: Option<&dyn KnowledgeEmbedder> =
+            embedder.as_ref().map(|e| e as &dyn KnowledgeEmbedder);
+        let last_emitted: Cell<Option<Instant>> = Cell::new(None);
+        let on_progress = |done: usize, total: usize| {
+            let due = last_emitted
+                .get()
+                .is_none_or(|at| at.elapsed() >= INDEX_PROGRESS_INTERVAL);
+            if due || done == total {
+                last_emitted.set(Some(Instant::now()));
+                blocking_job.emit_progress(done, total);
+            }
+        };
+        store.index_knowledge_folder_with_control(
+            &blocking_job.folder_id,
+            embedder_ref,
+            &IndexControl {
+                is_cancelled: &|| blocking_job.cancel.is_cancelled(),
+                on_progress: &on_progress,
+            },
+        )
+    })
+    .await;
+
+    match res {
+        // The files committed before the stop changed the folder's counts.
+        Ok(Ok(stats)) if stats.cancelled => state.emit_knowledge_folders_updated().await,
+        Ok(Ok(stats)) => {
+            state.emit(CoreEvent::KnowledgeFolderIndexed {
+                folder_id: job.folder_id.clone(),
+                files_indexed: stats.files_indexed,
+                chunks_indexed: stats.chunks_written,
+                elapsed_ms: stats.elapsed_ms,
+            });
+            state.emit_knowledge_folders_updated().await;
+            if let Some(name) = added_name {
+                state.notify(
+                    NotificationLevel::Success,
+                    "Knowledge Folder Indexed",
+                    format!(
+                        "Indexed {name} ({} files, {} chunks in {} ms).",
+                        stats.files_indexed, stats.chunks_written, stats.elapsed_ms
+                    ),
+                );
+            }
+        }
+        // Removing a folder cancels its index and deletes the row under it.
+        Ok(Err(StoreError::NotFound { .. })) if job.cancel.is_cancelled() => {}
+        Ok(Err(err)) => {
+            let title = if added_name.is_some() {
+                "Knowledge Folder Error"
+            } else {
+                "Reindex Failed"
+            };
+            state.notify(NotificationLevel::Error, title, format!("{err}"));
+        }
+        Err(err) => tracing::error!(error = %err, "knowledge folder index panicked"),
+    }
+}
+
+/// Stops the index of `folder_id` immediately, without waiting in a lane.
+pub(super) fn dispatch_cancel_knowledge_index(state: &Arc<EngineState>, folder_id: &str) {
+    if state.cancel_knowledge_index(folder_id) {
+        state.notify(
+            NotificationLevel::Info,
+            "Indexing Stopped",
+            "Files indexed so far are kept. Reindex the folder to finish.",
+        );
+    }
+}
+
 pub(super) async fn handle_remove_knowledge_folder(state: &Arc<EngineState>, folder_id: String) {
     let store = Arc::clone(&state.store);
-    match tokio::task::spawn_blocking(move || store.remove_knowledge_folder(&folder_id)).await {
+    let fid = folder_id.clone();
+    match tokio::task::spawn_blocking(move || store.remove_knowledge_folder(&fid)).await {
         Ok(Ok(_)) => {
+            // Catches an index queued after dispatch cancelled the earlier ones,
+            // by an Add of the same path that was still ahead in this lane.
+            state.cancel_knowledge_index(&folder_id);
             state.emit_knowledge_folders_updated().await;
         }
         Ok(Err(err)) => {
@@ -240,38 +419,6 @@ pub(super) async fn handle_toggle_knowledge_folder(
             );
         }
         Err(err) => tracing::error!(error = %err, "toggle_knowledge_folder panicked"),
-    }
-}
-
-pub(super) async fn handle_reindex_knowledge_folder(state: &Arc<EngineState>, folder_id: String) {
-    let embedder = resolve_knowledge_embedder(state)
-        .await
-        .map(|client| TokioEmbeddingAdapter {
-            client,
-            handle: RuntimeHandle::current(),
-        });
-    let store = Arc::clone(&state.store);
-    let fid = folder_id.clone();
-    match tokio::task::spawn_blocking(move || {
-        let embedder_ref: Option<&dyn KnowledgeEmbedder> =
-            embedder.as_ref().map(|e| e as &dyn KnowledgeEmbedder);
-        store.index_knowledge_folder_with_embedder(&fid, embedder_ref)
-    })
-    .await
-    {
-        Ok(Ok(stats)) => {
-            state.emit(CoreEvent::KnowledgeFolderIndexed {
-                folder_id,
-                files_indexed: stats.files_indexed,
-                chunks_indexed: stats.chunks_written,
-                elapsed_ms: stats.elapsed_ms,
-            });
-            state.emit_knowledge_folders_updated().await;
-        }
-        Ok(Err(err)) => {
-            state.notify(NotificationLevel::Error, "Reindex Failed", format!("{err}"));
-        }
-        Err(err) => tracing::error!(error = %err, "reindex_knowledge_folder panicked"),
     }
 }
 
@@ -349,7 +496,37 @@ pub(super) async fn handle_list_indexed_files(
 }
 
 impl EngineState {
+    /// Cancels every queued and running index of `folder_id`, returning whether
+    /// there was one to cancel.
+    pub(super) fn cancel_knowledge_index(&self, folder_id: &str) -> bool {
+        let Ok(registry) = self.knowledge_index_jobs.lock() else {
+            return false;
+        };
+        if !registry.has_live_job(folder_id) {
+            return false;
+        }
+        for job in registry.jobs.iter().filter(|j| j.folder_id == folder_id) {
+            job.cancel.cancel();
+        }
+        self.emit(CoreEvent::KnowledgeIndexEnded {
+            folder_id: folder_id.to_owned(),
+        });
+        true
+    }
+
+    /// Waits until every folder change queued so far has been persisted, so a
+    /// message sent right after a toggle or removal does not cite that folder.
+    async fn wait_for_knowledge_folder_changes(&self) {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        self.enqueue_lane(LaneKey::KnowledgeFolders, async move {
+            let _ = done_tx.send(());
+        });
+        // An error means the lane was dropped at shutdown; there is nothing to wait for.
+        let _ = done_rx.await;
+    }
+
     pub(super) async fn emit_knowledge_folders_updated(self: &Arc<Self>) {
+        let _emit_order = self.knowledge_folders_emit.lock().await;
         let store = Arc::clone(&self.store);
         match tokio::task::spawn_blocking(move || {
             let folders = store.list_knowledge_folders()?;
@@ -404,6 +581,12 @@ pub(super) async fn inject_knowledge_context(
     };
     if query_text.trim().is_empty() {
         return true;
+    }
+
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => return false,
+        () = state.wait_for_knowledge_folder_changes() => {}
     }
 
     let store_check = Arc::clone(&state.store);

@@ -176,6 +176,8 @@ fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>)
         lanes: Arc::new(KeyedLaneMap::new()),
         background_tasks: Mutex::new(BackgroundTaskRegistry::new()),
         active_background_task_count: Arc::new(AtomicUsize::new(0)),
+        knowledge_index_jobs: Mutex::new(KnowledgeIndexJobs::default()),
+        knowledge_folders_emit: tokio::sync::Mutex::new(()),
         search: SearchCoordinator::new(),
         selection_seq: AtomicU64::new(0),
         active_arenas: Mutex::new(HashMap::new()),

@@ -51,14 +51,20 @@ pub(super) struct PreparedChunk {
     pub(super) semantic_model: Option<String>,
 }
 
-pub(super) fn walk_indexable_files(root: &Path) -> StoreResult<Vec<DiscoveredFile>> {
-    walk_indexable_files_with_limits(root, MAX_WALK_DEPTH, MAX_INDEXABLE_FILES)
+/// Discovers indexable files under `root`, stopping early with a partial list
+/// once `is_cancelled` returns `true` (checked once per directory).
+pub(super) fn walk_indexable_files(
+    root: &Path,
+    is_cancelled: &dyn Fn() -> bool,
+) -> StoreResult<Vec<DiscoveredFile>> {
+    walk_indexable_files_with_limits(root, MAX_WALK_DEPTH, MAX_INDEXABLE_FILES, is_cancelled)
 }
 
 pub(super) fn walk_indexable_files_with_limits(
     root: &Path,
     max_depth: usize,
     max_files: usize,
+    is_cancelled: &dyn Fn() -> bool,
 ) -> StoreResult<Vec<DiscoveredFile>> {
     let mut stack: Vec<(PathBuf, usize, Rc<Vec<IgnoreRule>>)> =
         vec![(root.to_path_buf(), 0, Rc::new(Vec::new()))];
@@ -66,7 +72,7 @@ pub(super) fn walk_indexable_files_with_limits(
     let mut dirs_visited: usize = 0;
 
     while let Some((dir, depth, inherited_rules)) = stack.pop() {
-        if files.len() >= max_files || dirs_visited >= MAX_WALK_DIRS {
+        if files.len() >= max_files || dirs_visited >= MAX_WALK_DIRS || is_cancelled() {
             break;
         }
         dirs_visited += 1;

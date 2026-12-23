@@ -572,3 +572,62 @@ fn issue_294_out_of_domain_queries_rejected_while_preserving_vector_recall() {
     assert_eq!(morph.passages.len(), 1);
     assert_eq!(morph.passages[0].relative_path, "scorer.rs");
 }
+
+#[test]
+fn cancelled_index_keeps_committed_files_and_prunes_nothing()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = tempdir()?;
+    let docs = tempdir()?;
+    let db_path = db.path().join("k.db");
+    let store = Store::open(&db_path, Arc::new(MemorySecretStore::new()))?;
+    let folder = store.add_knowledge_folder("Docs", docs.path())?;
+    fs::write(docs.path().join("zz_deleted.md"), "Obsolete appendix.\n")?;
+    store.index_knowledge_folder(&folder.id)?;
+    fs::remove_file(docs.path().join("zz_deleted.md"))?;
+    for i in 0..100 {
+        fs::write(
+            docs.path().join(format!("doc_{i:03}.md")),
+            format!("Chapter {i}.\n"),
+        )?;
+    }
+
+    // Cancel after 50 files, recording how many documents were already visible
+    // to other connections: batches are committed while the run is going.
+    let done = std::cell::Cell::new(0);
+    let committed_midway = std::cell::Cell::new(0);
+    let stats = store.index_knowledge_folder_with_control(
+        &folder.id,
+        None,
+        &shale_store::IndexControl {
+            is_cancelled: &|| done.get() >= 50,
+            on_progress: &|files_done, total| {
+                assert_eq!(total, 100);
+                done.set(files_done);
+                if files_done == 49 {
+                    let visible = store
+                        .list_indexed_files("doc_0", 200)
+                        .map_or(0, |f| f.len());
+                    committed_midway.set(visible);
+                }
+            },
+        },
+    )?;
+    assert!(stats.cancelled);
+    assert_eq!(stats.files_removed, 0);
+    assert_eq!(committed_midway.get(), 32);
+
+    let after_cancel = store.get_knowledge_folder(&folder.id)?;
+    let listed = store.list_indexed_files("", 200)?;
+    assert_eq!(stats.files_indexed + 1, listed.len());
+    assert_eq!(after_cancel.doc_count, listed.len() as u64);
+    assert_eq!(after_cancel.chunk_count, listed.len() as u64);
+    assert!(listed.iter().any(|f| f.relative_path == "zz_deleted.md"));
+    verify_fts_integrity(&db_path);
+
+    let resumed = store.index_knowledge_folder(&folder.id)?;
+    assert!(!resumed.cancelled);
+    assert_eq!(resumed.files_indexed, 100 - stats.files_indexed);
+    assert_eq!(resumed.files_removed, 1);
+    assert_eq!(store.get_knowledge_folder(&folder.id)?.doc_count, 100);
+    Ok(())
+}

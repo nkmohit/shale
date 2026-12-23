@@ -54,6 +54,7 @@ use crate::rss::sample_process_rss_bytes;
 use self::arena::ArenaRun;
 use self::bootstrap::run_engine_loop;
 use self::costs::{BudgetAlertState, CostSummaryCache};
+use self::knowledge::KnowledgeIndexJobs;
 use self::models::initial_model_catalog_map;
 use self::providers::ProviderClientCache;
 use self::quick_ask::QuickAskRun;
@@ -383,6 +384,11 @@ struct EngineState {
     lanes: Arc<KeyedLaneMap>,
     background_tasks: Mutex<BackgroundTaskRegistry>,
     active_background_task_count: Arc<AtomicUsize>,
+    /// Queued and running knowledge index jobs, so each can be cancelled.
+    knowledge_index_jobs: Mutex<KnowledgeIndexJobs>,
+    /// Held while the folder list is read and emitted. The two knowledge lanes
+    /// run concurrently, and without it an older list could be emitted last.
+    knowledge_folders_emit: tokio::sync::Mutex<()>,
     search: SearchCoordinator,
     selection_seq: AtomicU64,
     active_arenas: Mutex<HashMap<ArenaSessionId, ArenaRun>>,
@@ -467,6 +473,8 @@ impl ShaleEngine {
             lanes: Arc::new(KeyedLaneMap::new()),
             background_tasks: Mutex::new(BackgroundTaskRegistry::new()),
             active_background_task_count: Arc::clone(&active_background_task_count),
+            knowledge_index_jobs: Mutex::new(KnowledgeIndexJobs::default()),
+            knowledge_folders_emit: tokio::sync::Mutex::new(()),
             search: SearchCoordinator::new(),
             selection_seq: AtomicU64::new(0),
             active_arenas: Mutex::new(HashMap::new()),

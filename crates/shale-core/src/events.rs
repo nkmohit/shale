@@ -651,6 +651,9 @@ pub enum AppCommand {
     ToggleKnowledgeFolder { folder_id: String, enabled: bool },
     /// Incrementally re-indexes an existing knowledge folder.
     ReindexKnowledgeFolder { folder_id: String },
+    /// Stops the queued or running index of a knowledge folder, keeping the
+    /// files it already indexed.
+    CancelKnowledgeIndex { folder_id: String },
     /// Ingests local files (text, code, Markdown, PDF, images) or indexes dropped
     /// folders off-thread, emitting [`CoreEvent::ContextAttachmentReady`].
     AttachFiles { paths: Vec<String> },
@@ -866,6 +869,16 @@ pub enum CoreEvent {
     KnowledgeFoldersUpdated {
         folders: Vec<KnowledgeFolderSummary>,
     },
+    /// Progress of a queued or running knowledge folder index, throttled by the
+    /// engine. `total` is `0` until the folder has been scanned.
+    KnowledgeIndexProgress {
+        folder_id: String,
+        done: usize,
+        total: usize,
+    },
+    /// No index is queued or running for this knowledge folder any more, whether
+    /// the last one completed, failed, or was cancelled.
+    KnowledgeIndexEnded { folder_id: String },
     /// A knowledge folder finished incremental indexing.
     KnowledgeFolderIndexed {
         folder_id: String,

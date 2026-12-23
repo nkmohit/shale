@@ -37,9 +37,11 @@ Shale wires the Local Folder Knowledge Base end-to-end across Settings, the righ
    - Open Settings (`⌘,` / `Ctrl+,`) and select **Data**.
    - In the **Local Knowledge Base (RAG)** card, paste a local directory path and click **Add folder** (or press `Enter`) to register and incrementally index it (`AppCommand::AddKnowledgeFolder`).
    - Use the card's **RAG** switch to toggle retrieval globally (persisted across restarts), or use per-folder **Reindex** (`AppCommand::ReindexKnowledgeFolder`), enable/disable switch (`AppCommand::ToggleKnowledgeFolder`), and **Remove** (`AppCommand::RemoveKnowledgeFolder`) controls.
+   - While a folder is queued or indexing, its row shows progress (`CoreEvent::KnowledgeIndexProgress`) and **Reindex** becomes **Cancel** (`AppCommand::CancelKnowledgeIndex`). Files indexed before a cancel stay searchable, and the next **Reindex** continues from there. Enabling, disabling, and removing folders apply immediately, even during an index; removing a folder also stops its index.
+   - Folders are indexed when added and on **Reindex** only. Edits made on disk afterwards are not picked up until the next **Reindex**.
    - To enable **Semantic Embeddings (Optional)**, toggle **Semantic** inside the card, enter an Ollama or OpenAI-compatible base URL (for example `http://127.0.0.1:11434/v1`) and model name (for example `nomic-embed-text`), click **Save**, and **Reindex** existing folders so semantic vectors are populated. If the endpoint is disabled or unreachable, Shale transparently falls back to built-in lexical BM25 + feature-hashed retrieval.
 2. **Per-Session Controls (Inspector & Composer)**:
-   - **Right Inspector (`⌘I` / `Ctrl+I`)**: Once at least one folder is registered, the **LOCAL KNOWLEDGE** section displays indexed file counts along with per-folder **Reindex**, **Remove**, and enable/disable toggles.
+   - **Right Inspector (`⌘I` / `Ctrl+I`)**: Once at least one folder is registered, the **LOCAL KNOWLEDGE** section displays indexed file counts (or index progress) along with per-folder **Reindex** / **Cancel**, **Remove**, and enable/disable toggles.
    - **Chat Composer**: Clickable folder pills toggle individual folders on or off, and the **Knowledge RAG** toggle button switches RAG retrieval for outgoing messages.
 3. **Inline `[1]` Citations in Chat**:
    - When RAG is enabled and at least one folder is enabled, sending a prompt automatically queries SQLite via `Store::query_knowledge_with_semantic_vector` (falling back to lexical retrieval if semantic embeddings are disabled or fail), injects `format_cited_context`, and attaches expandable `[1]` Sources drawers to the assistant message (`CoreEvent::KnowledgeCitationsLoaded`).
@@ -58,6 +60,7 @@ All folder management, incremental indexing, and retrieval run synchronously on 
 | `Store::toggle_knowledge_folder` | `(folder_id, enabled) -> StoreResult<()>` | Enables or disables a folder for retrieval without deleting its index. |
 | `Store::index_knowledge_folder` | `(folder_id) -> StoreResult<IndexStats>` | Performs 100% offline incremental lexical indexing (FTS5 BM25 + 256-dim feature-hashed vectors) outside the SQLite write lock. |
 | `Store::index_knowledge_folder_with_embedder` | `(folder_id, Option<&dyn KnowledgeEmbedder>) -> StoreResult<IndexStats>` | Incrementally indexes files and optionally populates neural semantic vectors via `KnowledgeEmbedder`, falling back cleanly to lexical vectors on any embedder error. |
+| `Store::index_knowledge_folder_with_control` | `(folder_id, Option<&dyn KnowledgeEmbedder>, &IndexControl) -> StoreResult<IndexStats>` | Same, with a cancellation check per directory, file, and embedding batch and a `(done, total)` progress callback. A cancelled run sets `IndexStats.cancelled`. |
 | `Store::remove_knowledge_folder` | `(folder_id) -> StoreResult<bool>` | Atomically deletes all chunks (firing external-content FTS5 `DELETE` triggers), documents, and the folder row. |
 | `Store::query_knowledge` | `(folder_ids: Option<&[String]>, query, top_k) -> StoreResult<KnowledgeSearchResult>` | Runs built-in lexical FTS5 BM25 + 256-dim feature-hashed vector RRF retrieval across enabled folders. |
 | `Store::query_knowledge_with_embedder` | `(folder_ids, query, top_k, Option<&dyn KnowledgeEmbedder>) -> StoreResult<KnowledgeSearchResult>` | Embeds `query` with `KnowledgeEmbedder` and runs semantic cosine + BM25 RRF retrieval, automatically falling back to `KnowledgeRetrievalMode::LexicalHybrid` if embedding fails or no chunks match `model_id`. |
@@ -94,8 +97,9 @@ Every eligible file is read, hashed, chunked, and vectorized **outside** the SQL
 
 1. **Deterministic 128-bit FNV-1a `content_hash`**: If a file's relative path already exists in `knowledge_documents` with the same hash (and matching `semantic_model` when a `KnowledgeEmbedder` is active), it is skipped (`IndexStats.files_skipped`).
 2. **Atomic update on edit**: Modified files have their old `knowledge_chunks` deleted and replaced in one SQLite transaction.
-3. **Deleted-file pruning**: Files previously stored in `knowledge_documents` that no longer appear on disk are pruned from `knowledge_chunks`, `knowledge_chunks_fts`, and `knowledge_documents` (`IndexStats.files_removed`).
-4. **Automatic FTS5 optimization**: Whenever a run writes `>= 64` chunks or removes `>= 32` files, Shale runs `INSERT INTO knowledge_chunks_fts(knowledge_chunks_fts) VALUES('optimize')`.
+3. **Bounded batches**: A run commits every 32 files or 512 chunks, whichever comes first, instead of holding the whole folder in memory. Cancelling keeps the committed files and skips pruning.
+4. **Deleted-file pruning**: Files previously stored in `knowledge_documents` that no longer appear on disk are pruned from `knowledge_chunks`, `knowledge_chunks_fts`, and `knowledge_documents` (`IndexStats.files_removed`).
+5. **Automatic FTS5 optimization**: Whenever a completed run writes `>= 64` chunks or removes `>= 32` files, Shale runs `INSERT INTO knowledge_chunks_fts(knowledge_chunks_fts) VALUES('optimize')`.
 
 ---
 

@@ -586,10 +586,14 @@ impl ShaleRootView {
             for (idx, folder) in self.state.knowledge_folders.iter().enumerate() {
                 let enabled = folder.enabled;
                 let folder_id_toggle = folder.id.clone();
-                let folder_id_reindex = folder.id.clone();
+                let folder_id_index = folder.id.clone();
                 let folder_id_remove = folder.id.clone();
                 let label = format!("{}/", folder.name);
-                let count_label = format!("{} indexed", folder.indexed_files);
+                let progress = self.state.knowledge_index_progress.get(&folder.id).copied();
+                let count_label = progress.map_or_else(
+                    || format!("{} indexed", folder.indexed_files),
+                    |progress| progress.label(),
+                );
                 sec = sec.child(
                     h_flex()
                         .h(px(24.))
@@ -632,7 +636,22 @@ impl ShaleRootView {
                                 .gap(px(3.))
                                 .items_center()
                                 .flex_shrink_0()
-                                .child(
+                                .child(if progress.is_some() {
+                                    Button::new(gpui_kit::SharedString::from(format!(
+                                        "inspector-knowledge-cancel-{idx}"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .accessibility_label(format!("Cancel indexing folder {idx}"))
+                                    .tooltip("Cancel indexing")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.emit_command(AppCommand::CancelKnowledgeIndex {
+                                            folder_id: folder_id_index.clone(),
+                                        });
+                                        cx.notify();
+                                    }))
+                                } else {
                                     Button::new(gpui_kit::SharedString::from(format!(
                                         "inspector-knowledge-reindex-{idx}"
                                     )))
@@ -643,11 +662,11 @@ impl ShaleRootView {
                                     .tooltip("Reindex folder")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.emit_command(AppCommand::ReindexKnowledgeFolder {
-                                            folder_id: folder_id_reindex.clone(),
+                                            folder_id: folder_id_index.clone(),
                                         });
                                         cx.notify();
-                                    })),
-                                )
+                                    }))
+                                })
                                 .child(
                                     Button::new(gpui_kit::SharedString::from(format!(
                                         "inspector-knowledge-remove-{idx}"

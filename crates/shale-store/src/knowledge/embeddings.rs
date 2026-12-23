@@ -259,6 +259,7 @@ pub(super) fn compute_semantic_chunk_blobs(
     chunks: &[LineChunk],
     embedder: Option<&dyn KnowledgeEmbedder>,
     embedder_failed: &mut bool,
+    is_cancelled: &dyn Fn() -> bool,
 ) -> Vec<Option<(Vec<u8>, String)>> {
     let mut results: Vec<Option<(Vec<u8>, String)>> = vec![None; chunks.len()];
     if *embedder_failed {
@@ -278,6 +279,11 @@ pub(super) fn compute_semantic_chunk_blobs(
         .collect();
 
     for (batch_idx, batch) in formatted.chunks(EMBED_BATCH_SIZE).enumerate() {
+        // The caller discards this file when the run is cancelled, so partial
+        // results are never persisted.
+        if is_cancelled() {
+            break;
+        }
         let refs: Vec<&str> = batch.iter().map(String::as_str).collect();
         let base_offset = batch_idx * EMBED_BATCH_SIZE;
         match emb.embed_batch(&refs) {
@@ -299,6 +305,9 @@ pub(super) fn compute_semantic_chunk_blobs(
                     "semantic embedder returned mismatched batch size; falling back to lexical vectors for batch"
                 );
             }
+            // Embedders may abort an in-flight request on cancellation; that is
+            // not an endpoint failure.
+            Err(_) if is_cancelled() => break,
             Err(err) => {
                 *embedder_failed = true;
                 tracing::warn!(
