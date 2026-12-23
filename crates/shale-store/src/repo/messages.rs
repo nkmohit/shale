@@ -15,11 +15,20 @@ use crate::error::{StoreError, StoreResult};
 use super::usage_ledger::{insert_entry, mark_message_usage_counted_tx, sync_message_usage_tx};
 use super::{
     bump_updated_at, enum_from_string, enum_to_string, expect_one, from_micros, opt_to_json,
-    parse_id, parse_json, parse_opt_id, parse_opt_json, to_micros, validate_parent_in_conversation,
+    parse_id, parse_json, parse_opt_id, parse_opt_json, to_micros,
+    validate_message_in_conversation, validate_parent_in_conversation,
 };
 
 pub(super) const MESSAGE_COLUMNS: &str = "id, conversation_id, parent_id, role, content, reasoning, model_id, \
      provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json, created_at, reasoning_origin, citations_json";
+
+/// Collects message `?1` and all of its descendants. `UNION` (not `UNION ALL`) terminates
+/// even if a corrupt database contains a parent cycle.
+const SUBTREE_CTE: &str = "WITH RECURSIVE subtree(id) AS (
+     SELECT id FROM messages WHERE id = ?1
+     UNION
+     SELECT child.id FROM messages child JOIN subtree ON child.parent_id = subtree.id
+ )";
 
 pub(super) struct MessageRow {
     id: String,
@@ -544,6 +553,63 @@ impl Store {
                 params![id.to_string(), serde_json::to_string(citations)?],
             )?;
             expect_one(n, "message", id)
+        })
+    }
+
+    /// Deletes a message and every descendant in one transaction, and points the
+    /// conversation's `active_leaf` at `next_active_leaf`.
+    ///
+    /// The caller passes the leaf chosen by [`shale_core::ConversationTree::remove_subtree`],
+    /// because the remembered branch preferences that decide it exist only in memory. It must
+    /// be a surviving message of the same conversation, otherwise nothing is deleted.
+    ///
+    /// When the title was made from a deleted message, `replacement_title` replaces it in the
+    /// same transaction. It pairs the new title with the message it was made from, if any.
+    ///
+    /// Existing triggers drop the FTS5 rows and refresh `message_count` / `last_preview`.
+    /// The usage ledger keeps the spend of the deleted messages. Returns their number.
+    pub fn delete_message_subtree(
+        &self,
+        id: MessageId,
+        next_active_leaf: Option<MessageId>,
+        replacement_title: Option<(&str, Option<MessageId>)>,
+    ) -> StoreResult<usize> {
+        self.with_tx(|tx| {
+            let root = id.to_string();
+            let conversation: String = tx
+                .prepare_cached("SELECT conversation_id FROM messages WHERE id = ?1")?
+                .query_row(params![root], |r| r.get(0))
+                .optional()?
+                .ok_or_else(|| StoreError::not_found("message", id))?;
+            let conversation_id: ConversationId = parse_id("message conversation", &conversation)?;
+
+            // `parent_id` is DEFERRABLE INITIALLY DEFERRED, so rows may go in any order.
+            let deleted = tx
+                .prepare_cached(&format!(
+                    "{SUBTREE_CTE}
+                     DELETE FROM messages WHERE id IN (SELECT id FROM subtree)"
+                ))?
+                .execute(params![root])?;
+
+            if let Some(leaf) = next_active_leaf {
+                validate_message_in_conversation(tx, conversation_id, leaf)?;
+            }
+            tx.prepare_cached("UPDATE conversations SET active_leaf = ?2 WHERE id = ?1")?
+                .execute(params![
+                    conversation,
+                    next_active_leaf.map(|leaf| leaf.to_string())
+                ])?;
+            if let Some((title, source)) = replacement_title {
+                tx.prepare_cached(
+                    "UPDATE conversations SET title = ?2, title_source = ?3 WHERE id = ?1",
+                )?
+                .execute(params![
+                    conversation,
+                    title,
+                    source.map(|message| message.to_string())
+                ])?;
+            }
+            Ok(deleted)
         })
     }
 

@@ -1186,6 +1186,7 @@ impl ShaleRootView {
             let items = self.state.filtered_slash_menu_items(&draft);
             (draft, items.get(self.state.slash_menu_selected).cloned())
         });
+        self.refresh_untouched_rename_box(&event, window, cx);
         let mut effect = self.state.apply_core_event(event);
         if was_confirming_delete && self.state.pending_delete.is_none() {
             // The thread is gone, and with it the focused dialog and the button that opened it.
@@ -1375,6 +1376,43 @@ impl ShaleRootView {
         }
         self.sync_frame_sampler(window, cx);
         self.ensure_toast_timer(cx);
+        cx.notify();
+    }
+
+    /// Shows a new title in an open rename box that still holds the old one unchanged. Deleting
+    /// the message behind an automatic title replaces the title, and confirming the box would
+    /// otherwise bring the old one back.
+    fn refresh_untouched_rename_box(
+        &mut self,
+        event: &CoreEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let CoreEvent::ConversationUpdated { conversation } = event else {
+            return;
+        };
+        if self.state.renaming_conversation_id != Some(conversation.id) {
+            return;
+        }
+        let untouched = self.state.conversations.iter().any(|summary| {
+            summary.id == conversation.id
+                && summary.title != conversation.title
+                && self.rename_input.read(cx).value().as_ref() == summary.title
+        });
+        if untouched {
+            let title = conversation.title.clone();
+            self.rename_input
+                .update(cx, |input, cx| input.set_value(title, window, cx));
+        }
+    }
+
+    /// Drops state that events this window has missed may have made wrong. Call it before
+    /// asking the engine for the current state with [`AppCommand::SyncWindowState`].
+    pub fn forget_after_missed_events(&mut self, cx: &mut Context<Self>) {
+        if self.state.forget_after_missed_events() {
+            let cmd = self.state.repeat_global_search(50);
+            self.emit_command(cmd);
+        }
         cx.notify();
     }
 
@@ -6107,6 +6145,13 @@ impl ShaleRootView {
         if content.is_empty() && self.state.composer_attachments.is_empty() {
             return;
         }
+        // An edit of a message that is about to go would fail after the composer was cleared, so
+        // stop before that. An ordinary message waits behind the deletion in the engine.
+        if self.state.editing_message_id.is_some() && self.state.hold_send_during_deletion() {
+            self.ensure_toast_timer(cx);
+            cx.notify();
+            return;
+        }
         // The draft supersedes any held Regenerate / Continue / compaction / retitle command.
         self.state.pending_paid_command = None;
         // Checked before the budget so that confirming the budget cannot skip it.
@@ -6410,6 +6455,8 @@ impl ShaleRootView {
                 && tree.switch_sibling(message_id, delta).is_ok()
         });
         if switched {
+            // The message in question may not be on the branch shown now.
+            self.state.pending_delete_message_id = None;
             self.state.rebuild_active_path_cache();
             let count = self.state.active_message_count();
             self.scroller.update(cx, |s, cx| s.reset(count, cx));
@@ -6419,6 +6466,29 @@ impl ShaleRootView {
             message_id,
             delta,
         });
+        cx.notify();
+    }
+
+    /// Emits the deletion the user just confirmed. The row stays until the engine answers with
+    /// `CoreEvent::MessageDeleted`, because it refuses while the subtree is streaming.
+    /// Edits and "Continue" in the conversation are held back until then.
+    pub(crate) fn confirm_delete_message(&mut self, cx: &mut Context<Self>) {
+        if let Some(message_id) = self.state.pending_delete_message_id.take()
+            && let Some(tree) = self.state.active_tree.as_ref()
+            && tree.get(message_id).is_some()
+        {
+            let conversation_id = tree.conversation().id;
+            if self
+                .state
+                .deleting_messages
+                .insert((conversation_id, message_id))
+            {
+                self.emit_command(AppCommand::DeleteMessage {
+                    conversation_id,
+                    message_id,
+                });
+            }
+        }
         cx.notify();
     }
 
@@ -6432,6 +6502,8 @@ impl ShaleRootView {
             tree.conversation().id == conversation_id && tree.switch_to_branch(message_id).is_ok()
         });
         if switched {
+            // The message in question may not be on the branch shown now.
+            self.state.pending_delete_message_id = None;
             self.state.rebuild_active_path_cache();
             let count = self.state.active_message_count();
             self.scroller.update(cx, |s, cx| s.reset(count, cx));
@@ -6859,6 +6931,7 @@ impl Render for ShaleRootView {
                     || this.state.pending_text_only_images_confirm
                     || this.state.pending_arena_over_budget_confirm
                     || this.state.active_pending_paid_command().is_some()
+                    || this.state.pending_delete_message_id.is_some()
                     || this.state.creating_folder
                     || this.state.renaming_folder_id.is_some()
                     || this.state.renaming_conversation_id.is_some()
@@ -6887,6 +6960,7 @@ impl Render for ShaleRootView {
                 if declines_folder_prompt {
                     this.state.pending_folder_proposals.remove(0);
                 }
+                this.state.pending_delete_message_id = None;
                 if !had_modal_overlay && this.active_prompt_vars.is_some() {
                     this.active_prompt_vars = None;
                 }

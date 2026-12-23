@@ -551,6 +551,7 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
             return;
         }
         s.resend_search_index_status();
+        s.resend_pending_message_deletions();
         let store = Arc::clone(&s.store);
         let snapshot = tokio::task::spawn_blocking(move || {
             let restore_prepared = store.path().is_some_and(shale_store::is_restore_prepared);

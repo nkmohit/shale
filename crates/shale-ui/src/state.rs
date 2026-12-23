@@ -2364,6 +2364,12 @@ pub struct ShaleUiState {
     pub creating_folder: bool,
     pub renaming_folder_id: Option<FolderId>,
     pub active_thread_menu_id: Option<ConversationId>,
+    /// Message whose permanent deletion (with every reply below it) awaits confirmation.
+    pub pending_delete_message_id: Option<MessageId>,
+    /// Deletions confirmed in any window that the engine has not answered yet. Edits and
+    /// "Continue" wait for them, because the message these commands name may be about to
+    /// disappear.
+    pub deleting_messages: HashSet<(ConversationId, MessageId)>,
     pub renaming_conversation_id: Option<ConversationId>,
     pub active_tree: Option<ConversationTree>,
     pub active_provider_id: Option<ProviderId>,
@@ -2590,6 +2596,8 @@ impl Default for ShaleUiState {
             creating_folder: false,
             renaming_folder_id: None,
             active_thread_menu_id: None,
+            pending_delete_message_id: None,
+            deleting_messages: HashSet::new(),
             renaming_conversation_id: None,
             active_tree: None,
             active_provider_id: None,
@@ -3736,6 +3744,7 @@ impl ShaleUiState {
         self.active_tree = Some(tree);
         self.invalidate_message_text_cache();
         self.rebuild_active_path_cache();
+        self.pending_delete_message_id = None;
         let scroll_target = self.pending_scroll_message_id.take();
         if let Some(target_id) = scroll_target
             && self.pending_scroll_may_switch_branch
@@ -4129,7 +4138,10 @@ impl ShaleUiState {
                 }
                 self.conversation_knowledge_overrides
                     .remove(&conversation_id);
+                self.deleting_messages
+                    .retain(|(id, _)| *id != conversation_id);
                 self.conversations.retain(|c| c.id != conversation_id);
+                effect.repeat_global_search = self.drop_search_hits_of(conversation_id);
                 self.bump_sidebar_generation();
                 if self.compacting_conversation_id == Some(conversation_id) {
                     self.compacting_conversation_id = None;
@@ -4174,6 +4186,73 @@ impl ShaleUiState {
                 {
                     *branch_count = Some(counted);
                 }
+            }
+            CoreEvent::MessageDeletePending {
+                conversation_id,
+                message_id,
+            } => {
+                self.deleting_messages.insert((conversation_id, message_id));
+            }
+            CoreEvent::MessageDeleted {
+                conversation_id,
+                message_id,
+                active_leaf,
+            } => {
+                self.deleting_messages
+                    .remove(&(conversation_id, message_id));
+                effect.repeat_global_search = self.drop_search_hits_of(conversation_id);
+                let removed = self
+                    .active_tree
+                    .as_mut()
+                    .filter(|tree| tree.conversation().id == conversation_id)
+                    .and_then(|tree| {
+                        let removed = tree.remove_subtree(message_id).ok()?;
+                        // The engine may remember a different branch below the fallback
+                        // sibling, and its choice is the one that was persisted.
+                        tree.conversation_mut().active_leaf = active_leaf;
+                        Some(removed)
+                    });
+                if let Some(removed) = removed {
+                    let removed: HashSet<MessageId> = removed.into_iter().collect();
+                    for &id in &removed {
+                        self.remove_message_citation(id);
+                        self.expanded_reasoning.remove(&id);
+                    }
+                    self.message_citation_order
+                        .retain(|id| !removed.contains(id));
+                    if self
+                        .editing_message_id
+                        .is_some_and(|id| removed.contains(&id))
+                    {
+                        // The draft that the edit replaced comes back into the composer.
+                        effect.restore_composer_text = self.end_message_edit();
+                    }
+                    for slot in [
+                        &mut self.copied_message_id,
+                        &mut self.copied_plain_message_id,
+                        &mut self.highlighted_message_id,
+                        &mut self.pending_delete_message_id,
+                    ] {
+                        if slot.is_some_and(|id| removed.contains(&id)) {
+                            *slot = None;
+                        }
+                    }
+                    self.invalidate_message_text_cache();
+                    self.rebuild_active_path_cache();
+                    self.reconcile_artifact_pane_for_active_branch();
+                    if self.in_chat_find_open {
+                        self.recompute_in_chat_find_matches();
+                    }
+                    effect.reset_scroller = Some(self.active_message_count());
+                    effect.scroll_to_end = true;
+                }
+            }
+            CoreEvent::MessageDeleteFailed {
+                conversation_id,
+                message_id,
+            } => {
+                self.deleting_messages
+                    .remove(&(conversation_id, message_id));
             }
             CoreEvent::MessageAdded {
                 conversation_id,
@@ -4870,6 +4949,12 @@ impl ShaleUiState {
                 message_id,
                 citations,
             } => {
+                if self.active_tree.as_ref().is_some_and(|tree| {
+                    tree.conversation().id == conversation_id && tree.get(message_id).is_none()
+                }) {
+                    // The message was deleted while its files were being checked.
+                    return effect;
+                }
                 let mapped: Vec<KnowledgeCitation> =
                     citations.into_iter().map(KnowledgeCitation::from).collect();
                 let evicted_active =
@@ -5351,6 +5436,27 @@ impl ShaleUiState {
         format!("refresh-models:{provider_id}")
     }
 
+    /// Whether a command that names an existing message must wait because a deletion in the open
+    /// conversation is still running. Tells the user why when it must.
+    ///
+    /// Ordinary messages need no hold: the engine queues them behind the deletion and adds them
+    /// to whatever branch is active then.
+    pub fn hold_send_during_deletion(&mut self) -> bool {
+        let deleting = self.active_conversation_id().is_some_and(|active| {
+            self.deleting_messages
+                .iter()
+                .any(|(conversation_id, _)| *conversation_id == active)
+        });
+        if deleting {
+            self.push_notification(
+                NotificationLevel::Info,
+                "Message Not Sent",
+                "A message in this conversation is still being deleted. Try again in a moment.",
+            );
+        }
+        deleting
+    }
+
     /// Appends a transient notification toast, coalescing identical active toasts with a count
     /// badge and capping the visible stack to 3 items.
     pub fn push_notification(
@@ -5672,6 +5778,43 @@ impl ShaleUiState {
         self.global_search_selected = selected;
         self.search_is_repeat = is_repeat;
         command
+    }
+
+    /// Drops the Global Search hits of a conversation in which something was deleted: their
+    /// snippets and titles can hold the deleted text. Returns whether the search must be
+    /// repeated, which brings the hits that still exist back.
+    ///
+    /// The tree of the conversation may not be loaded here, so this cannot tell which of its
+    /// messages are gone.
+    fn drop_search_hits_of(&mut self, conversation_id: ConversationId) -> bool {
+        let selected = self
+            .filtered_search_hits()
+            .get(self.global_search_selected)
+            .map(|hit| hit.message_id);
+        let shown = self.search_hits.len();
+        self.search_hits
+            .retain(|hit| hit.conversation_id != conversation_id);
+        let dropped = self.search_hits.len() != shown;
+        if dropped {
+            self.global_search_selected = self
+                .filtered_search_hits()
+                .iter()
+                .position(|hit| Some(hit.message_id) == selected)
+                .unwrap_or(0);
+        }
+        // An answer still on its way may have been read before the deletion.
+        let answer_on_its_way = self.last_applied_search_seq < self.search_request_seq;
+        (dropped || answer_on_its_way) && !self.search_query.trim().is_empty()
+    }
+
+    /// Forgets what a missed deletion event would have removed. Returns whether Global Search
+    /// must be repeated. The caller then asks the engine for the current state, which also
+    /// announces deletions that are still waiting.
+    pub(crate) fn forget_after_missed_events(&mut self) -> bool {
+        self.deleting_messages.clear();
+        self.search_hits.clear();
+        self.global_search_selected = 0;
+        !self.search_query.trim().is_empty()
     }
 
     /// Text that tells the user why Global Search can miss messages, if it can.
@@ -13808,6 +13951,163 @@ mod tests {
         }
         let tree = ConversationTree::from_messages(conv, messages).expect("tree");
         (tree, assistant_ids)
+    }
+
+    #[test]
+    fn message_deleted_prunes_per_message_state_and_ignores_other_conversations() {
+        let mut state = ShaleUiState::default();
+        let (tree, answers) = build_rag_tree("Delete message", 2);
+        let conv_id = tree.conversation().id;
+        let [kept, removed] = answers[..] else {
+            panic!("expected two answers");
+        };
+        let removed_prompt = tree.get(removed).and_then(|m| m.parent_id).expect("parent");
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+        for id in [kept, removed] {
+            state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+                conversation_id: conv_id,
+                message_id: id,
+                citations: vec![test_core_citation("cite")],
+            });
+            state.expanded_reasoning.insert(id);
+        }
+        assert!(
+            state
+                .begin_message_edit(removed_prompt, "unsent draft")
+                .is_some()
+        );
+        state.copied_message_id = Some(kept);
+
+        let other = state.apply_core_event(CoreEvent::MessageDeleted {
+            conversation_id: ConversationId::new(),
+            message_id: removed_prompt,
+            active_leaf: None,
+        });
+        assert_eq!(other.reset_scroller, None);
+        assert_eq!(state.active_message_count(), 4);
+
+        let effect = state.apply_core_event(CoreEvent::MessageDeleted {
+            conversation_id: conv_id,
+            message_id: removed_prompt,
+            active_leaf: Some(kept),
+        });
+        assert_eq!(effect.reset_scroller, Some(2));
+        assert_eq!(state.active_message_count(), 2);
+        assert!(!state.message_citations.contains_key(&removed));
+        assert!(state.message_citations.contains_key(&kept));
+        assert_eq!(state.expanded_reasoning, HashSet::from([kept]));
+        assert_eq!(state.editing_message_id, None);
+        assert_eq!(
+            effect.restore_composer_text.as_deref(),
+            Some("unsent draft")
+        );
+        assert_eq!(state.copied_message_id, Some(kept));
+    }
+
+    #[test]
+    fn deleted_text_leaves_global_search_in_every_window() {
+        let conversation_id = ConversationId::new();
+        let hit = |conversation_id, snippet: &str| SearchHit {
+            conversation_id,
+            conversation_title: snippet.to_owned(),
+            message_id: MessageId::new(),
+            snippet: snippet.to_owned(),
+            role: Role::User,
+            created_at: Utc::now(),
+        };
+        let other = hit(ConversationId::new(), "another key");
+        let answer = |state: &ShaleUiState, hits: Vec<SearchHit>| CoreEvent::SearchResults {
+            window_id: state.window_id,
+            request_seq: state.search_request_seq,
+            query: "key".into(),
+            hits,
+            elapsed_ms: 1,
+        };
+        // Neither the window's own chat nor its loaded tree matters.
+        let message_id = MessageId::new();
+        for event in [
+            CoreEvent::MessageDeleted {
+                conversation_id,
+                message_id,
+                active_leaf: None,
+            },
+            CoreEvent::ConversationDeleted { conversation_id },
+        ] {
+            let mut state = ShaleUiState::default();
+            assert!(!state.apply_core_event(event.clone()).repeat_global_search);
+
+            let _ = state.begin_global_search("key".into(), 50);
+            // The answer on its way can still hold the deleted text, so it is replaced.
+            let late = answer(&state, vec![hit(conversation_id, "sk-zebra key")]);
+            assert!(state.apply_core_event(event.clone()).repeat_global_search);
+            let _ = state.repeat_global_search(50);
+            state.apply_core_event(late);
+            assert!(state.search_hits.is_empty());
+
+            let shown = vec![hit(conversation_id, "sk-zebra key"), other.clone()];
+            let shown = answer(&state, shown);
+            state.apply_core_event(shown);
+            state.global_search_selected = 1;
+            assert!(state.apply_core_event(event.clone()).repeat_global_search);
+            assert_eq!(state.search_hits, [other.clone()]);
+            assert_eq!(state.global_search_selected, 0);
+
+            // Nothing of this conversation is shown any more.
+            assert!(!state.apply_core_event(event).repeat_global_search);
+
+            // A window that missed events cannot know what is gone.
+            assert!(state.forget_after_missed_events());
+            assert!(state.search_hits.is_empty());
+        }
+    }
+
+    #[test]
+    fn commands_on_a_message_are_held_only_in_a_conversation_with_an_unanswered_deletion() {
+        let mut state = ShaleUiState::default();
+        let (tree, answers) = build_rag_tree("Hold sends", 1);
+        let conversation_id = tree.conversation().id;
+        let message_id = answers[0];
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+
+        // A deletion elsewhere does not matter.
+        state
+            .deleting_messages
+            .insert((ConversationId::new(), message_id));
+        assert!(!state.hold_send_during_deletion());
+
+        for answer in [
+            CoreEvent::MessageDeleteFailed {
+                conversation_id,
+                message_id,
+            },
+            CoreEvent::MessageDeleted {
+                conversation_id,
+                message_id,
+                active_leaf: None,
+            },
+            CoreEvent::ConversationDeleted { conversation_id },
+        ] {
+            // The announcement also reaches windows that did not ask for the deletion.
+            state.apply_core_event(CoreEvent::MessageDeletePending {
+                conversation_id,
+                message_id,
+            });
+            assert!(state.hold_send_during_deletion());
+            state.apply_core_event(answer);
+            assert!(!state.hold_send_during_deletion());
+            assert_eq!(state.deleting_messages.len(), 1);
+        }
+
+        // A window that missed the answer must not hold edits back forever.
+        state
+            .deleting_messages
+            .insert((conversation_id, message_id));
+        let _ = state.forget_after_missed_events();
+        assert!(!state.hold_send_during_deletion());
     }
 
     #[test]

@@ -56,8 +56,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use shale_core::{
-    AppCommand, AppPreferences, ArenaSessionId, ConversationId, CoreEvent, CostPeriod, ModelInfo,
-    ModelParams, NotificationLevel, ProviderId, ProviderKind, SecretStore, ToolRefusal, WindowId,
+    AppCommand, AppPreferences, ArenaSessionId, ConversationId, CoreEvent, CostPeriod, MessageId,
+    ModelInfo, ModelParams, NotificationLevel, ProviderId, ProviderKind, SecretStore, ToolRefusal,
+    WindowId,
 };
 use shale_mcp::{McpManager, ToolOutputBudget};
 use shale_providers::{DEFAULT_COALESCE_WINDOW, HttpClientPool, LocalRuntimeTarget};
@@ -493,6 +494,9 @@ struct EngineState {
     image_sizes: Mutex<HashMap<shale_core::AttachmentId, (usize, Option<shale_core::ImageSize>)>>,
     preferences: Mutex<AppPreferences>,
     manually_renamed_conversations: Mutex<HashSet<ConversationId>>,
+    /// Requested message deletions that have not been answered yet. Events about them are
+    /// emitted while this is locked, so a repeated announcement cannot follow the answer.
+    pending_message_deletions: Mutex<HashSet<(ConversationId, MessageId)>>,
     budget_alert_state: Mutex<BudgetAlertState>,
     active_cost_period: Mutex<CostPeriod>,
     cost_cache: Mutex<Option<CostSummaryCache>>,
@@ -598,6 +602,7 @@ impl ShaleEngine {
             image_sizes: Mutex::new(HashMap::new()),
             preferences: Mutex::new(AppPreferences::default()),
             manually_renamed_conversations: Mutex::new(HashSet::new()),
+            pending_message_deletions: Mutex::new(HashSet::new()),
             budget_alert_state: Mutex::new(BudgetAlertState::default()),
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
             cost_cache: Mutex::new(None),

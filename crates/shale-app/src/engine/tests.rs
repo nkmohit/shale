@@ -1,9 +1,10 @@
 use super::bootstrap::dispatch_sync_window_state;
 use super::conversations::{
-    handle_create_conversation, handle_delete_conversation, handle_fork_conversation,
-    handle_reveal_message, handle_select_branch_node, handle_select_conversation,
-    handle_switch_branch,
+    handle_create_conversation, handle_delete_conversation, handle_delete_message,
+    handle_fork_conversation, handle_reveal_message, handle_select_branch_node,
+    handle_select_conversation, handle_switch_branch,
 };
+use super::dispatch::dispatch_command;
 use super::import_export::{
     handle_import_auto, handle_import_default_external_config, resolve_export_path,
     write_generated_file,
@@ -23,7 +24,10 @@ use super::settings::{
     handle_save_prompt_template,
 };
 use super::streaming::ActiveStreamGuard;
-use super::titles::{maybe_spawn_background_auto_title, title_request_params};
+use super::titles::{
+    derive_conversation_title, maybe_spawn_background_auto_title, persist_refined_title,
+    title_request_params,
+};
 use super::tree_cache::{estimate_tree_bytes, reconcile_orphaned_streaming_messages};
 use super::turns::{
     SendMessageParams, finalize_cancelled, handle_send_message, resolve_cancelled_usage,
@@ -36,6 +40,7 @@ use shale_core::{
     ProviderConfig, ReasoningEffort, SearchIndexStatus, StopReason, TokenUsage, ToolCallOutput,
     ToolCallRecord, WindowId,
 };
+use shale_store::repo::TitleOrigin;
 use std::sync::atomic::AtomicBool;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{Mutex as AsyncMutex, watch};
@@ -269,6 +274,7 @@ fn test_engine_state_with_store(
         image_sizes: Mutex::new(HashMap::new()),
         preferences: Mutex::new(AppPreferences::default()),
         manually_renamed_conversations: Mutex::new(HashSet::new()),
+        pending_message_deletions: Mutex::new(HashSet::new()),
         budget_alert_state: Mutex::new(BudgetAlertState::default()),
         active_cost_period: Mutex::new(CostPeriod::Last30Days),
         cost_cache: Mutex::new(None),
@@ -815,6 +821,377 @@ fn tree_cache_enforces_byte_budget_and_evicts_cold_large_trees() {
     assert!(cache.contains(small_id));
     assert!(!cache.contains(cold_id));
     assert!(cache.total_bytes() <= budget);
+}
+
+/// A prompt with two answers, persisted and cached; the second answer is the active leaf.
+fn seed_two_answers(state: &Arc<EngineState>) -> (ConversationId, MessageId, [MessageId; 2]) {
+    let mut tree = ConversationTree::new(Conversation::new("Delete message"));
+    let conv_id = tree.conversation().id;
+    let prompt_id = tree
+        .insert_message(Message::user(conv_id, None, "Prompt"))
+        .expect("insert prompt");
+    let answers = ["first answer", "second answer"].map(|text| {
+        let mut answer = Message::assistant(
+            conv_id,
+            Some(prompt_id),
+            ProviderKind::OpenAi,
+            "gpt-4o",
+            text,
+            MessageStatus::Complete,
+        );
+        answer.usage = Some(TokenUsage {
+            input_tokens: 1_000,
+            output_tokens: 500,
+            ..TokenUsage::default()
+        });
+        tree.insert_message(answer).expect("insert answer")
+    });
+    state.store.save_tree(&tree).expect("save tree");
+    state.cache_tree(tree);
+    (conv_id, prompt_id, answers)
+}
+
+fn register_test_stream(state: &Arc<EngineState>, conv_id: ConversationId, msg_id: MessageId) {
+    let (done_tx, _done_rx) = watch::channel(false);
+    let message = state.store.get_message(msg_id).expect("stored message");
+    state.register_conversation_stream(
+        conv_id,
+        &message,
+        CancellationToken::new(),
+        done_tx,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AsyncMutex::new(())),
+    );
+}
+
+#[tokio::test]
+async fn delete_message_repairs_the_leaf_and_refreshes_the_summary() {
+    let (state, mut event_rx) = test_engine_state();
+    let (conv_id, prompt_id, [first, second]) = seed_two_answers(&state);
+    state.emit_cost_summary().await;
+    while event_rx.try_recv().is_ok() {}
+
+    handle_delete_message(&state, conv_id, second).await;
+
+    assert_eq!(
+        event_rx.try_recv().expect("deletion event"),
+        CoreEvent::MessageDeleted {
+            conversation_id: conv_id,
+            message_id: second,
+            active_leaf: Some(first),
+        }
+    );
+    match event_rx.try_recv().expect("summary event") {
+        CoreEvent::ConversationSummaryUpdated { summary } => {
+            assert_eq!(summary.message_count, 2);
+            assert_eq!(summary.preview.as_deref(), Some("first answer"));
+        }
+        other => panic!("expected sidebar summary, got {other:?}"),
+    }
+    assert!(event_rx.try_recv().is_err(), "the spend stays");
+
+    let cached = state.cached_tree_clone(conv_id).expect("still cached");
+    let stored = state.store.load_tree(conv_id).expect("load tree");
+    for tree in [&cached, &stored] {
+        assert_eq!(tree.len(), 2);
+        assert!(tree.get(second).is_none());
+        assert_eq!(tree.conversation().active_leaf, Some(first));
+    }
+
+    // Without a cached tree the subtree is resolved from SQLite.
+    state.invalidate_cached_tree(conv_id);
+    handle_delete_message(&state, conv_id, prompt_id).await;
+    assert!(state.store.load_tree(conv_id).expect("load").is_empty());
+}
+
+#[tokio::test]
+async fn delete_message_is_refused_only_while_its_own_subtree_streams() {
+    let (state, mut event_rx) = test_engine_state();
+    let (conv_id, prompt_id, [first, second]) = seed_two_answers(&state);
+    register_test_stream(&state, conv_id, second);
+
+    // The streaming answer and its ancestor are both protected.
+    for target in [second, prompt_id] {
+        handle_delete_message(&state, conv_id, target).await;
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(CoreEvent::Notification {
+                level: NotificationLevel::Warning,
+                ..
+            })
+        ));
+        assert_eq!(
+            event_rx.try_recv().expect("the UI is told the outcome"),
+            CoreEvent::MessageDeleteFailed {
+                conversation_id: conv_id,
+                message_id: target,
+            }
+        );
+        assert!(event_rx.try_recv().is_err());
+    }
+    assert_eq!(state.store.load_tree(conv_id).expect("load").len(), 3);
+    assert_eq!(state.cached_tree_clone(conv_id).expect("cached").len(), 3);
+
+    // A sibling branch can go, and the stream keeps its cached message and the active leaf.
+    handle_delete_message(&state, conv_id, first).await;
+    assert_eq!(
+        event_rx.try_recv().expect("deletion event"),
+        CoreEvent::MessageDeleted {
+            conversation_id: conv_id,
+            message_id: first,
+            active_leaf: Some(second),
+        }
+    );
+    assert_eq!(state.active_stream_message_id(conv_id), Some(second));
+    let cached = state.cached_tree_clone(conv_id).expect("cached");
+    assert_eq!(cached.len(), 2);
+    assert!(cached.get(second).is_some());
+}
+
+#[tokio::test]
+async fn deleting_from_an_uncached_conversation_outdates_trees_read_before() {
+    let (state, _event_rx) = test_engine_state();
+    let (conv_id, _, [_, second]) = seed_two_answers(&state);
+    state.invalidate_cached_tree(conv_id);
+    let stamp = state.tree_cache_stamp(conv_id);
+    let read_before = state.store.load_tree(conv_id).expect("load tree");
+
+    handle_delete_message(&state, conv_id, second).await;
+    state.cache_loaded_tree_if_fresh(read_before, stamp);
+
+    assert!(
+        state.cached_tree_clone(conv_id).is_none(),
+        "a tree that still holds the deleted message must not be cached"
+    );
+}
+
+#[tokio::test]
+async fn a_message_sent_during_a_deletion_replies_to_the_surviving_branch() {
+    let (state, mut event_rx) = test_engine_state();
+    let (conv_id, _, [first, second]) = seed_two_answers(&state);
+    // Both commands wait on the conversation's lane, in the order the user gave them.
+    let (deleting, sending) = (Arc::clone(&state), Arc::clone(&state));
+    state.enqueue_conversation_task(conv_id, async move {
+        handle_delete_message(&deleting, conv_id, second).await;
+    });
+    state.enqueue_conversation_task(conv_id, async move {
+        let request = SendMessageParams {
+            conversation_id: conv_id,
+            parent_id: None,
+            content: "My next question".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::Anthropic,
+            model_id: "mock-model".into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        };
+        handle_send_message(&sending, request).await;
+    });
+
+    let added = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let CoreEvent::MessageAdded { message, .. } =
+                event_rx.recv().await.expect("engine event")
+            {
+                break message;
+            }
+        }
+    })
+    .await
+    .expect("the message must be stored");
+    assert_eq!(added.content, "My next question");
+    assert_eq!(added.parent_id, Some(first));
+}
+
+const SECRET_PROMPT: &str = "sk-zebra1234567890credential";
+
+/// A conversation titled `title` with a secret prompt, its answer, and a second root prompt.
+fn seed_secret_prompt(
+    state: &Arc<EngineState>,
+    title: &str,
+) -> (ConversationId, MessageId, MessageId, MessageId) {
+    let mut tree = ConversationTree::new(Conversation::new(title));
+    let conv_id = tree.conversation().id;
+    let other = tree
+        .insert_message(Message::user(conv_id, None, "Plan a garden"))
+        .expect("insert other prompt");
+    let secret = tree
+        .insert_message(Message::user(conv_id, None, SECRET_PROMPT))
+        .expect("insert secret prompt");
+    let answer = tree
+        .insert_message(Message::assistant(
+            conv_id,
+            Some(secret),
+            ProviderKind::OpenAi,
+            "gpt-4o",
+            "Revoke that key.",
+            MessageStatus::Complete,
+        ))
+        .expect("insert answer");
+    state.store.save_tree(&tree).expect("save tree");
+    state.cache_tree(tree);
+    (conv_id, secret, answer, other)
+}
+
+fn stored_title(state: &Arc<EngineState>, conv_id: ConversationId) -> String {
+    let conversation = state.store.get_conversation(conv_id).expect("stored");
+    if let Some(cached) = state.cached_tree_clone(conv_id) {
+        assert_eq!(cached.conversation().title, conversation.title);
+    }
+    conversation.title
+}
+
+#[tokio::test]
+async fn deleting_the_prompt_behind_an_automatic_title_replaces_the_title() {
+    let (state, mut event_rx) = test_engine_state();
+    // Both ways a title is derived from a first prompt, without a recorded origin.
+    for title in [
+        derive_conversation_title(SECRET_PROMPT).expect("derived title"),
+        shale_core::generate_auto_title(SECRET_PROMPT),
+    ] {
+        let (conv_id, secret, answer, other) = seed_secret_prompt(&state, &title);
+        // The answer was not the source, so the title stays.
+        handle_delete_message(&state, conv_id, answer).await;
+        assert_eq!(stored_title(&state, conv_id), title);
+
+        while event_rx.try_recv().is_ok() {}
+        handle_delete_message(&state, conv_id, secret).await;
+        assert_eq!(stored_title(&state, conv_id), "Plan a garden");
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(CoreEvent::MessageDeleted { .. })
+        ));
+        match event_rx.try_recv().expect("title event") {
+            CoreEvent::ConversationUpdated { conversation } => {
+                assert_eq!(conversation.title, "Plan a garden");
+                assert_eq!(conversation.active_leaf, Some(other));
+            }
+            other => panic!("expected the new title, got {other:?}"),
+        }
+
+        // The replacement is automatic too, and an empty conversation has no title.
+        handle_delete_message(&state, conv_id, other).await;
+        assert_eq!(stored_title(&state, conv_id), "New Chat");
+    }
+}
+
+#[tokio::test]
+async fn deleting_the_prompt_of_an_imported_untitled_chat_replaces_its_title() {
+    let (state, _event_rx) = test_engine_state();
+    let export = r#"[{"uuid": "6f1d2c3b-0000-4000-8000-000000000001", "name": "",
+        "created_at": "2025-01-01T00:00:00Z", "updated_at": "2025-01-01T00:00:00Z",
+        "chat_messages": [{"uuid": "6f1d2c3b-0000-4000-8000-000000000002", "sender": "human",
+            "text": "Is sk-zebra1234567890 still valid?",
+            "created_at": "2025-01-01T00:00:00Z"}]}]"#;
+    state
+        .store
+        .import_auto(export, shale_store::ImportOptions::default())
+        .expect("import");
+    let imported = state.store.list_conversations().expect("list").remove(0);
+    assert_eq!(imported.title, "Is sk-zebra1234567890 still valid?");
+    let tree = state.store.load_tree(imported.id).expect("load");
+    let prompt = tree.all_messages().next().expect("prompt").id;
+
+    handle_delete_message(&state, imported.id, prompt).await;
+    assert_eq!(stored_title(&state, imported.id), "New Chat");
+}
+
+#[tokio::test]
+async fn a_message_deletion_is_announced_until_it_is_answered() {
+    let (state, mut event_rx) = test_engine_state();
+    let (conv_id, _, [first, second]) = seed_two_answers(&state);
+    let pending = |message_id| CoreEvent::MessageDeletePending {
+        conversation_id: conv_id,
+        message_id,
+    };
+    dispatch_command(
+        &state,
+        AppCommand::DeleteMessage {
+            conversation_id: conv_id,
+            message_id: second,
+        },
+    );
+    // The test runtime has one thread, so the deletion itself has not started yet. A window
+    // that opens now, or has missed the announcement, asks for the state.
+    assert_eq!(event_rx.try_recv().expect("announcement"), pending(second));
+    state.resend_pending_message_deletions();
+    assert_eq!(event_rx.try_recv().expect("repeated"), pending(second));
+
+    let answer = tokio::time::timeout(Duration::from_secs(5), event_rx.recv());
+    assert_eq!(
+        answer.await.expect("answer in time").expect("answer"),
+        CoreEvent::MessageDeleted {
+            conversation_id: conv_id,
+            message_id: second,
+            active_leaf: Some(first),
+        }
+    );
+    assert!(state.pending_message_deletions.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_late_model_written_title_never_replaces_a_title_typed_before_a_restart() {
+    let (state, _event_rx) = test_engine_state();
+    let (conv_id, _, answer, _) = seed_secret_prompt(&state, "New Chat");
+    // Written to the store only: a restart forgets the in-memory rename marker.
+    state
+        .store
+        .rename_conversation(conv_id, "My title")
+        .expect("rename");
+    state.invalidate_cached_tree(conv_id);
+    persist_refined_title(&state, conv_id, "Zebra Credential".into(), answer, 0).await;
+    assert_eq!(stored_title(&state, conv_id), "My title");
+}
+
+#[tokio::test]
+async fn deleting_a_message_never_changes_a_title_the_user_typed() {
+    let (state, _event_rx) = test_engine_state();
+    // Even one that equals the automatic title, and also after a restart, which forgets the
+    // in-memory rename marker that this test never sets.
+    let (conv_id, secret, ..) = seed_secret_prompt(&state, SECRET_PROMPT);
+    state
+        .store
+        .rename_conversation(conv_id, SECRET_PROMPT)
+        .expect("rename");
+    handle_delete_message(&state, conv_id, secret).await;
+    assert_eq!(stored_title(&state, conv_id), SECRET_PROMPT);
+
+    // An unrecorded title that no prompt explains may have been typed in an older version.
+    let (conv_id, secret, ..) = seed_secret_prompt(&state, "Credential question");
+    handle_delete_message(&state, conv_id, secret).await;
+    assert_eq!(stored_title(&state, conv_id), "Credential question");
+}
+
+#[tokio::test]
+async fn deleting_a_source_message_replaces_a_model_written_title_and_blocks_a_late_one() {
+    let (state, _event_rx) = test_engine_state();
+    let (conv_id, secret, answer, _) = seed_secret_prompt(&state, "New Chat");
+    persist_refined_title(&state, conv_id, "Zebra Credential".into(), answer, 0).await;
+    assert_eq!(stored_title(&state, conv_id), "Zebra Credential");
+
+    // A fork inherits the origin, pointing at its own copy of the source.
+    handle_fork_conversation(&state, conv_id, secret, None).await;
+    let forked = state
+        .store
+        .list_conversations()
+        .expect("list")
+        .into_iter()
+        .find(|c| c.id != conv_id)
+        .expect("fork");
+    assert_eq!(forked.title, "Zebra Credential (Fork)");
+    let origin = state.store.conversation_title_origin(forked.id);
+    let TitleOrigin::Message(copy) = origin.expect("origin") else {
+        panic!("the fork lost the title origin");
+    };
+    handle_delete_message(&state, forked.id, copy).await;
+    assert_eq!(stored_title(&state, forked.id), "New Chat");
+
+    handle_delete_message(&state, conv_id, secret).await;
+    assert_eq!(stored_title(&state, conv_id), "Plan a garden");
+    // A title request that was still running when its source was deleted.
+    persist_refined_title(&state, conv_id, "Zebra Credential".into(), answer, 0).await;
+    assert_eq!(stored_title(&state, conv_id), "Plan a garden");
 }
 
 /// With no cached tree, a branch switch reads SQLite while a stream may be checkpointing. The
@@ -2591,6 +2968,19 @@ async fn background_auto_title_keeps_user_titles_when_tree_is_not_cached() {
             .store
             .create_conversation(&conversation)
             .expect("create conversation");
+        let prompt = Message::user(conversation_id, None, PROMPT);
+        let answer = Message::assistant(
+            conversation_id,
+            Some(prompt.id),
+            ProviderKind::OpenAiCompatible,
+            "mock-model",
+            "An answer",
+            MessageStatus::Complete,
+        );
+        state
+            .store
+            .insert_messages(&[prompt.clone(), answer.clone()])
+            .expect("insert messages");
         assert!(state.cached_tree_clone(conversation_id).is_none());
 
         let store = Arc::clone(&state.store);
@@ -2608,8 +2998,8 @@ async fn background_auto_title_keeps_user_titles_when_tree_is_not_cached() {
             None,
             ProviderKind::OpenAiCompatible,
             "mock-model".into(),
-            PROMPT.into(),
-            "An answer".into(),
+            &prompt,
+            &answer,
         )
         .expect("prompt is long enough to refine")
         .await
@@ -2748,8 +3138,23 @@ async fn background_title_of_a_deleted_chat_does_not_rename_its_imported_copy() 
         .auto_title_mode = AutoTitleMode::ActiveModel;
     let mut tree = ConversationTree::new(Conversation::new("New Chat"));
     let conversation_id = tree.conversation().id;
-    tree.insert_message(Message::user(conversation_id, None, "First question"))
-        .expect("insert user");
+    let prompt = Message::user(
+        conversation_id,
+        None,
+        "Please explain how the borrow checker works",
+    );
+    let answer = Message::assistant(
+        conversation_id,
+        Some(prompt.id),
+        ProviderKind::OpenAiCompatible,
+        "mock-model",
+        "It tracks references.",
+        MessageStatus::Complete,
+    );
+    for message in [&prompt, &answer] {
+        tree.insert_message(message.clone())
+            .expect("insert message");
+    }
     state.store.save_tree(&tree).expect("save");
 
     let title_request = capture_next_chat_request(&state).await;
@@ -2760,8 +3165,8 @@ async fn background_title_of_a_deleted_chat_does_not_rename_its_imported_copy() 
             None,
             ProviderKind::OpenAiCompatible,
             "mock-model".into(),
-            "Please explain how the borrow checker works".into(),
-            "It tracks references.".into(),
+            &prompt,
+            &answer,
         );
     };
     start_title_task();

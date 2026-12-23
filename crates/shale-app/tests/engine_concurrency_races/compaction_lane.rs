@@ -220,6 +220,38 @@ fn hung() -> ScriptedResponse {
     gated_answer(&Arc::new(Notify::new()), "NEVER_SENT")
 }
 
+/// The summary would bring the deleted text back.
+#[tokio::test]
+async fn deleting_a_summarized_message_stops_the_compaction() {
+    let gate = Arc::new(Notify::new());
+    let mut fx = Fixture::new(vec![gated_answer(&gate, "Summary of FIRST_REPLY")]).await;
+    let (conv_id, reply_id) = (fx.conv_id, fx.reply.id);
+    fx.compact();
+    fx.wait_for_requests(1).await;
+
+    fx.send(AppCommand::DeleteMessage {
+        conversation_id: conv_id,
+        message_id: reply_id,
+    });
+    recv_until(&mut fx.rx, PROMPT, |ev| match ev {
+        CoreEvent::MessageDeleted { message_id, .. } if message_id == reply_id => Some(()),
+        CoreEvent::MessageDeleteFailed { .. } => panic!("the deletion must not be refused"),
+        _ => None,
+    })
+    .await;
+    gate.notify_one();
+
+    let reason = fx.wait_compaction_failure(Duration::from_secs(5)).await;
+    assert!(reason.contains("deleted"), "{reason}");
+    let tree = fx.store.load_tree(conv_id).expect("load tree");
+    assert!(
+        !tree
+            .all_messages()
+            .any(|m| m.content.contains("FIRST_REPLY"))
+    );
+    fx.finish();
+}
+
 /// Regression test for #483.
 #[tokio::test]
 async fn hung_compaction_does_not_block_select_or_delete() {
