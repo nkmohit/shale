@@ -235,6 +235,7 @@ fn render_message_row(
         header,
         body_el,
         error_banner,
+        ended_early_notice,
         actions_row,
         reasoning_info,
         citations_info,
@@ -748,6 +749,36 @@ fn render_message_row(
             _ => None,
         };
 
+        let ended_early_notice = match &msg.status {
+            MessageStatus::EndedEarly(reason) => Some(
+                h_flex()
+                    .id(SharedString::from(format!("msg-ended-early-{ix}")))
+                    .test_support()
+                    .aria_label(reason.notice())
+                    .w_full()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(6.))
+                    .bg(p.warning.opacity(0.10))
+                    .border_1()
+                    .border_color(p.warning.opacity(0.35))
+                    .gap(px(8.))
+                    .items_center()
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .small()
+                            .text_color(p.warning),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(p.foreground)
+                            .child(reason.notice()),
+                    ),
+            ),
+            _ => None,
+        };
+
         // Action row: branch switcher `< 2/3 >` stays visible; secondary actions reveal on row hover
         // for older messages while remaining immediately visible on the latest or stopped assistant message.
         let always_show_secondary = is_assistant && (is_last || is_cancelled);
@@ -931,7 +962,9 @@ fn render_message_row(
                     }),
             );
 
-            if is_cancelled {
+            // Later messages answered the text as it stands, so only the last
+            // reply can be extended in place.
+            if is_last && msg.status.can_continue() {
                 let view_continue = view.clone();
                 secondary_left = secondary_left.child(
                     Button::new(SharedString::from(format!("msg-continue-{ix}")))
@@ -943,14 +976,19 @@ fn render_message_row(
                             view_continue.update(cx, |this, _cx| {
                                 let use_knowledge = this.state.knowledge_rag_enabled
                                     && this.state.knowledge_folders.iter().any(|f| f.enabled);
-                                this.emit_command(AppCommand::SendMessage {
+                                let provider_id = this
+                                    .state
+                                    .active_tree
+                                    .as_ref()
+                                    .and_then(|tree| tree.get(msg_id))
+                                    .and_then(|m| m.provider_id.zip(m.model_id.as_deref()))
+                                    .and_then(|(kind, model)| {
+                                        this.state.provider_id_for_model(kind, model)
+                                    });
+                                this.emit_command(AppCommand::ContinueReply {
                                     conversation_id: conv_id,
-                                    parent_id: Some(msg_id),
-                                    content: "Continue".into(),
-                                    attachments: Vec::new(),
-                                    provider_id: this.state.active_provider_id,
-                                    provider: this.state.active_provider,
-                                    model_id: this.state.active_model_id.clone(),
+                                    assistant_message_id: msg_id,
+                                    provider_id,
                                     params: this.state.model_params.clone(),
                                     use_knowledge,
                                 });
@@ -1070,6 +1108,7 @@ fn render_message_row(
             header,
             body_el,
             error_banner,
+            ended_early_notice,
             actions_row,
             reasoning_info,
             citations_info,
@@ -1415,6 +1454,7 @@ fn render_message_row(
             .child(body_el)
             .when_some(sources_block, |this, src| this.child(src))
             .when_some(error_banner, |this, err| this.child(err))
+            .when_some(ended_early_notice, |this, notice| this.child(notice))
             .child(div().pt(px(2.)).child(actions_row))
     };
 

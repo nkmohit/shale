@@ -1,0 +1,404 @@
+//! Resumes an assistant reply that stopped early inside the same message.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use shale_core::{
+    ConversationId, CoreEvent, Message, MessageId, MessageStatus, ModelParams, NotificationLevel,
+    ProviderId, ResponseLatency, Role, TokenUsage,
+};
+
+use super::EngineState;
+use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
+use super::tree_cache::reconcile_tree_in_progress_messages;
+use super::turns::{combine_usage, resolve_cancelled_usage, resolve_partial_usage};
+
+/// Request-only user turn that asks the model to pick up its cut-off text.
+///
+/// It is never stored or shown. A trailing assistant message (prefill) would
+/// avoid it, but current Claude models reject prefill and OpenAI-style
+/// endpoints start a new reply instead, so the instruction is the one form
+/// that works for every provider.
+pub(super) const RESUME_INSTRUCTION: &str = "Your previous reply was cut off before it was finished. Continue it from exactly where it stopped, even in the middle of a word, sentence, or code block. Output only the text that comes next: do not repeat earlier text, do not add an introduction or apology, and do not reopen a code block that is already open.";
+
+/// What a reply already held when **Continue** resumed it.
+pub(super) struct ResumedReply {
+    status: MessageStatus,
+    usage: Option<TokenUsage>,
+    latency: Option<ResponseLatency>,
+    content_len: usize,
+    reasoning_len: usize,
+}
+
+impl ResumedReply {
+    pub(super) fn capture(message: &Message) -> Self {
+        Self {
+            status: message.status.clone(),
+            usage: message.usage,
+            latency: message.latency,
+            content_len: message.content.len(),
+            reasoning_len: message.reasoning.as_deref().map_or(0, str::len),
+        }
+    }
+}
+
+/// Timing of one streaming run plus the earlier part of the reply it extends.
+pub(super) struct TurnProgress {
+    pub(super) started: Instant,
+    pub(super) first_token_ms: Option<u64>,
+    resumed: Option<ResumedReply>,
+}
+
+impl TurnProgress {
+    pub(super) fn new(resumed: Option<ResumedReply>) -> Self {
+        Self {
+            started: Instant::now(),
+            first_token_ms: None,
+            resumed,
+        }
+    }
+
+    /// Status to restore when this run fails, if it was extending a reply.
+    pub(super) fn resumed_status(&self) -> Option<MessageStatus> {
+        self.resumed.as_ref().map(|r| r.status.clone())
+    }
+
+    /// Usage already counted for this message before the run started.
+    pub(super) fn earlier_usage(&self) -> Option<TokenUsage> {
+        self.resumed.as_ref().and_then(|r| r.usage)
+    }
+
+    /// Whole-message usage: the earlier part plus `run_usage`.
+    pub(super) fn message_usage(&self, run_usage: Option<TokenUsage>) -> Option<TokenUsage> {
+        combine_usage(self.earlier_usage(), run_usage)
+    }
+
+    /// Usage of a stopped run, estimated from the text this run added when the
+    /// provider did not report it.
+    pub(super) fn cancelled_run_usage(
+        &self,
+        provider_usage: Option<TokenUsage>,
+        message: &Message,
+    ) -> Option<TokenUsage> {
+        match &self.resumed {
+            None => resolve_cancelled_usage(provider_usage, message),
+            Some(earlier) => resolve_partial_usage(
+                provider_usage,
+                message
+                    .content
+                    .get(earlier.content_len..)
+                    .unwrap_or_default(),
+                message
+                    .reasoning
+                    .as_deref()
+                    .and_then(|r| r.get(earlier.reasoning_len..)),
+            ),
+        }
+    }
+
+    /// Whole-message latency. A resumed reply keeps its first TTFT, and its
+    /// throughput covers the generation time of both parts.
+    pub(super) fn message_latency(&self, run_output_tokens: u64) -> ResponseLatency {
+        let run_total_ms = self.started.elapsed().as_millis() as u64;
+        let run_ttft_ms = self.first_token_ms.unwrap_or(run_total_ms);
+        let run = ResponseLatency::from_metrics(run_ttft_ms, run_total_ms, run_output_tokens);
+        let Some((earlier, usage)) = self
+            .resumed
+            .as_ref()
+            .and_then(|r| Some((r.latency?, r.usage?)))
+        else {
+            return run;
+        };
+        let generation_ms = earlier
+            .total_ms
+            .saturating_sub(earlier.ttft_ms)
+            .saturating_add(run_total_ms.saturating_sub(run_ttft_ms));
+        let mut combined = ResponseLatency::from_metrics(
+            earlier.ttft_ms,
+            earlier.ttft_ms.saturating_add(generation_ms),
+            usage.output_tokens.saturating_add(run_output_tokens),
+        );
+        combined.total_ms = earlier.total_ms.saturating_add(run_total_ms);
+        combined
+    }
+}
+
+/// How the first round of a run joins the text already in the message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ResumePoint {
+    /// Index for the run's first tool round, after any recorded rounds.
+    pub(super) first_round_index: usize,
+    /// Offset of text that belongs to no recorded tool round. The run extends
+    /// it, so the first round's text span starts here.
+    pub(super) open_text_start: usize,
+    /// `true` when the message ends in unfinished text, so new text must be
+    /// appended without a paragraph break.
+    pub(super) mid_text: bool,
+}
+
+impl ResumePoint {
+    pub(super) fn of(message: &Message) -> Self {
+        let first_round_index = message
+            .tool_calls
+            .iter()
+            .filter_map(|call| call.round_index)
+            .max()
+            .map_or(0, |last| last as usize + 1);
+        let recorded_end = message
+            .tool_calls
+            .iter()
+            .filter_map(|call| call.round_content_end)
+            .max()
+            .unwrap_or(0);
+        let open_text = message.content.get(recorded_end..).unwrap_or_default();
+        // The engine separates rounds with a blank line that is not model text.
+        let separator_len = if recorded_end > 0 && open_text.starts_with("\n\n") {
+            2
+        } else {
+            0
+        };
+        Self {
+            first_round_index,
+            open_text_start: message.content.len() - open_text.len() + separator_len,
+            mid_text: !open_text.trim().is_empty(),
+        }
+    }
+}
+
+/// Appends the partial reply to the request history so the model can extend it.
+pub(super) fn push_resume_context(history: &mut Vec<Message>, partial: &Message, mid_text: bool) {
+    if partial.content.trim().is_empty() && partial.tool_calls.is_empty() {
+        // Stopped before any answer text: the original prompt is enough.
+        return;
+    }
+    let mut partial = partial.clone();
+    partial.status = MessageStatus::Complete;
+    let (conversation_id, partial_id) = (partial.conversation_id, partial.id);
+    history.push(partial);
+    // After tool results the model simply takes its next turn, as in a tool loop.
+    if mid_text {
+        history.push(Message::user(
+            conversation_id,
+            Some(partial_id),
+            RESUME_INSTRUCTION,
+        ));
+    }
+}
+
+/// Returns the prompt when `history` holds exactly one user turn.
+pub(super) fn only_user_prompt(history: &[Message]) -> Option<String> {
+    let mut prompts = history.iter().filter(|m| m.role == Role::User);
+    match (prompts.next(), prompts.next()) {
+        (Some(first), None) => Some(first.content.clone()),
+        _ => None,
+    }
+}
+
+pub(super) struct ContinueReplyParams {
+    pub(super) conversation_id: ConversationId,
+    pub(super) assistant_message_id: MessageId,
+    pub(super) provider_id: Option<ProviderId>,
+    pub(super) params: ModelParams,
+    pub(super) use_knowledge: bool,
+}
+
+pub(super) async fn handle_continue_reply(state: &Arc<EngineState>, req: ContinueReplyParams) {
+    let ContinueReplyParams {
+        conversation_id,
+        assistant_message_id,
+        provider_id,
+        params,
+        use_knowledge,
+    } = req;
+    // A double click must not stop and restart the run that the first click began.
+    if state.is_message_streaming(conversation_id, assistant_message_id) {
+        return;
+    }
+    state
+        .cancel_and_drain_conversation_stream(
+            conversation_id,
+            None,
+            false,
+            "superseded by continue",
+        )
+        .await;
+
+    let (cached, epoch) = state.take_cached_tree(conversation_id);
+    let store = Arc::clone(&state.store);
+    let prep = tokio::task::spawn_blocking(move || {
+        let mut tree = match cached {
+            Some(tree) => tree,
+            None => store.load_tree(conversation_id)?,
+        };
+        reconcile_tree_in_progress_messages(&store, &mut tree)?;
+        let message = tree.get(assistant_message_id).cloned().ok_or_else(|| {
+            shale_store::StoreError::from(shale_core::CoreError::MessageNotFound(
+                assistant_message_id,
+            ))
+        })?;
+        // Later messages were written against the text as it stands, so only the
+        // end of a branch may be extended in place.
+        let refusal = if message.role != Role::Assistant || !message.status.can_continue() {
+            Some("Only a reply that stopped early can be continued.")
+        } else if !tree.children_of(Some(assistant_message_id)).is_empty() {
+            Some("This reply already has messages after it. Regenerate it or send a new message.")
+        } else {
+            None
+        };
+        let model = message.provider_id.zip(message.model_id.clone());
+        let (provider_kind, model_id) = match (refusal, model) {
+            (None, Some(model)) => model,
+            (refusal, _) => {
+                let reason = refusal.unwrap_or("The model that wrote this reply is not recorded.");
+                return Ok((tree, Err(reason)));
+            }
+        };
+
+        let history: Vec<Message> = match message.parent_id {
+            Some(parent_id) => tree.active_path(parent_id).into_iter().cloned().collect(),
+            None => Vec::new(),
+        };
+        let resumed = ResumedReply::capture(&message);
+        store.update_message_status(assistant_message_id, &MessageStatus::Streaming)?;
+        let mut assistant_msg = message;
+        assistant_msg.status = MessageStatus::Streaming;
+        if let Some(slot) = tree.get_mut(assistant_message_id) {
+            slot.status = MessageStatus::Streaming;
+        }
+        Ok::<_, shale_store::StoreError>((
+            tree,
+            Ok((assistant_msg, history, provider_kind, model_id, resumed)),
+        ))
+    })
+    .await;
+
+    let (tree, outcome) = match prep {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Continue Failed",
+                format!("{err}"),
+            );
+            return;
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "continue preparation panicked");
+            return;
+        }
+    };
+    state.cache_tree_if_fresh(tree, epoch);
+    let (assistant_msg, history, provider_kind, model_id, resumed) = match outcome {
+        Ok(ready) => ready,
+        Err(reason) => {
+            state.notify(
+                NotificationLevel::Warning,
+                "Cannot Continue",
+                reason.to_owned(),
+            );
+            return;
+        }
+    };
+
+    // An empty delta switches the row back to its streaming state without
+    // reloading the conversation, so the scroll position is kept.
+    state.emit(CoreEvent::StreamDelta {
+        conversation_id,
+        message_id: assistant_message_id,
+        text_delta: String::new(),
+        reasoning_delta: None,
+    });
+    spawn_assistant_stream(
+        Arc::clone(state),
+        AssistantStreamParams {
+            conversation_id,
+            assistant_msg,
+            history,
+            provider_id,
+            provider_kind,
+            model_id,
+            params,
+            use_knowledge,
+            resumed: Some(resumed),
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use shale_core::{ProviderKind, StopReason, ToolCallRecord};
+
+    use super::*;
+
+    fn reply(content: &str) -> Message {
+        Message::assistant(
+            ConversationId::new(),
+            None,
+            ProviderKind::OpenAi,
+            "gpt-4.1",
+            content,
+            MessageStatus::EndedEarly(StopReason::OutputLimit),
+        )
+    }
+
+    fn reply_with_tool_round(content: &str, round_end: usize) -> Message {
+        let mut message = reply(content);
+        let mut call = ToolCallRecord::pending("fs", "read", serde_json::json!({}));
+        call.round_index = Some(1);
+        call.round_content_start = Some(0);
+        call.round_content_end = Some(round_end);
+        message.tool_calls.push(call);
+        message
+    }
+
+    #[test]
+    fn resume_point_covers_open_text_and_skips_recorded_rounds() {
+        let point = |first_round_index, open_text_start, mid_text| ResumePoint {
+            first_round_index,
+            open_text_start,
+            mid_text,
+        };
+        assert_eq!(ResumePoint::of(&reply("")), point(0, 0, false));
+        assert_eq!(ResumePoint::of(&reply("Half a sen")), point(0, 0, true));
+        // The span of a resumed tool round must include the partial text, or
+        // replaying the message to the provider would drop it.
+        assert_eq!(
+            ResumePoint::of(&reply_with_tool_round("Look.\n\nHalf", 5)),
+            point(2, 7, true)
+        );
+        assert_eq!(
+            ResumePoint::of(&reply_with_tool_round("Look.", 5)),
+            point(2, 5, false)
+        );
+    }
+
+    #[test]
+    fn instruction_is_sent_only_after_unfinished_text() {
+        let mut history = Vec::new();
+        push_resume_context(&mut history, &reply(""), false);
+        assert!(history.is_empty());
+
+        push_resume_context(&mut history, &reply_with_tool_round("Look.", 5), false);
+        assert_eq!(history.len(), 1);
+
+        history.clear();
+        push_resume_context(&mut history, &reply("Half"), true);
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[1].content, RESUME_INSTRUCTION);
+    }
+
+    #[test]
+    fn resumed_latency_keeps_first_ttft_and_covers_both_parts() {
+        let mut message = reply("Half");
+        message.usage = Some(TokenUsage {
+            output_tokens: 100,
+            ..TokenUsage::default()
+        });
+        message.latency = Some(ResponseLatency::from_metrics(200, 1_200, 100));
+        let progress = TurnProgress::new(Some(ResumedReply::capture(&message)));
+        let latency = progress.message_latency(0);
+        assert_eq!(latency.ttft_ms, 200);
+        assert!(latency.total_ms >= 1_200);
+        assert!((latency.tokens_per_sec - 100.0).abs() < 1.0);
+    }
+}

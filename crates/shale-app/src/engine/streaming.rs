@@ -175,7 +175,7 @@ impl EngineState {
     pub(super) fn register_conversation_stream(
         &self,
         conversation_id: ConversationId,
-        message_id: MessageId,
+        message: &Message,
         cancel: CancellationToken,
         done_tx: watch::Sender<bool>,
         suppress_events: Arc<AtomicBool>,
@@ -184,21 +184,34 @@ impl EngineState {
         if let Ok(mut reg) = self.streams.lock() {
             reg.deleted_conversations.remove(&conversation_id);
             let entry = ActiveStream {
-                message_id,
+                message_id: message.id,
                 cancel,
                 done_tx,
                 suppress_events,
                 persist_lock,
-                content: String::new(),
-                reasoning: None,
-                tool_calls: Vec::new(),
-                persisted_content_len: 0,
-                persisted_reasoning_len: 0,
+                // A resumed reply starts with text that is already stored.
+                content: message.content.clone(),
+                reasoning: message.reasoning.clone(),
+                tool_calls: message.tool_calls.clone(),
+                persisted_content_len: message.content.len(),
+                persisted_reasoning_len: message.reasoning.as_deref().map_or(0, str::len),
             };
             if let Some(prev) = reg.active.insert(conversation_id, entry) {
                 prev.cancel.cancel();
             }
         }
+    }
+
+    pub(super) fn is_message_streaming(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    ) -> bool {
+        self.streams.lock().is_ok_and(|reg| {
+            reg.active
+                .get(&conversation_id)
+                .is_some_and(|active| active.message_id == message_id)
+        })
     }
 
     pub(super) fn remove_active_stream(

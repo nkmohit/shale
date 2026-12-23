@@ -184,15 +184,50 @@ impl fmt::Debug for Attachment {
 /// (`cannot serialize tagged newtype variant`). Unit variants stay
 /// `{"status":"<name>"}`, which is the shape already written for pending,
 /// streaming, complete, and cancelled rows, so those rows load without a
-/// migration. `Error` is `{"status":"error","message":"<text>"}`.
+/// migration. `Error` is `{"status":"error","message":"<text>"}` and
+/// `EndedEarly` is `{"status":"ended_early","message":{"reason":"<name>"}}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", content = "message", rename_all = "snake_case")]
 pub enum MessageStatus {
     Pending,
     Streaming,
     Complete,
+    /// Stopped by the user, or interrupted by an app exit.
     Cancelled,
+    /// The provider ended the reply before the model was done. The text so far
+    /// is valid but incomplete.
+    EndedEarly(StopReason),
     Error(String),
+}
+
+/// Why a provider ended a reply before the model was done.
+///
+/// Tagged by name inside an object, so a reason that needs details (such as
+/// the provider's own wording) can be added as a struct variant without
+/// changing the stored form of the others.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum StopReason {
+    /// The reply reached the maximum number of output tokens.
+    OutputLimit,
+}
+
+impl StopReason {
+    /// Short sentence shown under the reply and in exports.
+    #[must_use]
+    pub const fn notice(&self) -> &'static str {
+        match self {
+            Self::OutputLimit => "Stopped: output limit reached",
+        }
+    }
+
+    /// Returns `true` if asking the model for more text can finish the reply.
+    #[must_use]
+    pub const fn can_continue(&self) -> bool {
+        match self {
+            Self::OutputLimit => true,
+        }
+    }
 }
 
 impl MessageStatus {
@@ -200,6 +235,16 @@ impl MessageStatus {
     #[must_use]
     pub const fn is_in_progress(&self) -> bool {
         matches!(self, Self::Pending | Self::Streaming)
+    }
+
+    /// Returns `true` if **Continue** may extend a reply in this state.
+    #[must_use]
+    pub const fn can_continue(&self) -> bool {
+        match self {
+            Self::Cancelled => true,
+            Self::EndedEarly(reason) => reason.can_continue(),
+            Self::Pending | Self::Streaming | Self::Complete | Self::Error(_) => false,
+        }
     }
 }
 

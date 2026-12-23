@@ -35,6 +35,7 @@ use super::providers::{
 use super::quick_ask::{
     dispatch_cancel_quick_ask, dispatch_run_quick_ask, handle_promote_quick_ask,
 };
+use super::resume::{ContinueReplyParams, handle_continue_reply};
 use super::scheduler::{BackgroundTaskKey, LaneKey};
 use super::settings::{
     dispatch_rebind_global_shortcut, dispatch_refresh_global_hotkey_status,
@@ -137,6 +138,28 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                         provider_id,
                         provider,
                         model_id,
+                        params,
+                        use_knowledge,
+                    },
+                )
+                .await;
+            });
+        }
+        AppCommand::ContinueReply {
+            conversation_id,
+            assistant_message_id,
+            provider_id,
+            params,
+            use_knowledge,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_continue_reply(
+                    &s,
+                    ContinueReplyParams {
+                        conversation_id,
+                        assistant_message_id,
+                        provider_id,
                         params,
                         use_knowledge,
                     },

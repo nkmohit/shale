@@ -401,7 +401,7 @@ impl ShaleRootView {
                             )
                         })
                         .into_any_element(),
-                    MessageStatus::Cancelled => div()
+                    MessageStatus::Cancelled | MessageStatus::EndedEarly(_) => div()
                         .text_size(px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.tertiary)

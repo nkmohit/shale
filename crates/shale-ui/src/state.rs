@@ -4365,6 +4365,30 @@ impl ShaleUiState {
         }
     }
 
+    /// Returns the configured provider instance to use for another request to the
+    /// model that wrote a message. Messages record only the provider kind, so the
+    /// active selection wins when it is the same model, then an instance that
+    /// lists the model. `None` lets the engine pick by kind.
+    #[must_use]
+    pub fn provider_id_for_model(&self, kind: ProviderKind, model_id: &str) -> Option<ProviderId> {
+        let active = (self.active_provider == kind)
+            .then(|| self.matching_active_provider_id())
+            .flatten();
+        if self.active_model_id == model_id && active.is_some() {
+            return active;
+        }
+        self.providers
+            .iter()
+            .filter(|cfg| cfg.kind == kind)
+            .find(|cfg| {
+                self.models_by_provider_id
+                    .get(&cfg.id)
+                    .is_some_and(|models| models.iter().any(|m| m.id == model_id))
+            })
+            .map(|cfg| cfg.id)
+            .or(active)
+    }
+
     /// Returns the first configured/reachable `(provider_id, provider, model_id)` in the workspace.
     #[must_use]
     pub fn first_configured_model_selection(

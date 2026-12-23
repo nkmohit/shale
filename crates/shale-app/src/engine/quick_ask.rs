@@ -370,6 +370,7 @@ pub(super) async fn handle_promote_quick_ask(
                         model_id,
                         params,
                         use_knowledge: false,
+                        resumed: None,
                     },
                 );
             } else {

@@ -367,7 +367,27 @@ impl EngineState {
 
     /// Incrementally records a completed/cancelled/errored assistant message's
     /// usage if present, doing zero work when `usage` is `None`.
-    pub(super) async fn record_message_cost(self: &Arc<Self>, message: &Message) {
+    ///
+    /// `already_recorded` is the usage counted for the same message before a
+    /// **Continue** extended it. That entry is replaced, so the cached summary
+    /// matches a fresh scan of the `messages` table (one request per message).
+    pub(super) async fn record_message_cost(
+        self: &Arc<Self>,
+        message: &Message,
+        already_recorded: Option<TokenUsage>,
+    ) {
+        if let (Some(earlier), Some(provider_kind), Some(model_id)) = (
+            already_recorded,
+            message.provider_id,
+            message.model_id.as_deref(),
+        ) {
+            if message.usage == Some(earlier) {
+                return;
+            }
+            self.replace_cached_cost_entry(message, provider_kind, model_id, earlier)
+                .await;
+            return;
+        }
         if let (Some(usage), Some(provider_kind), Some(model_id)) = (
             message.usage,
             message.provider_id,
@@ -376,6 +396,51 @@ impl EngineState {
             self.record_incremental_cost(provider_kind, model_id, usage, None)
                 .await;
         }
+    }
+
+    /// Swaps the cached cost entry of `message` from `earlier` to its current usage.
+    async fn replace_cached_cost_entry(
+        self: &Arc<Self>,
+        message: &Message,
+        provider_kind: ProviderKind,
+        model_id: &str,
+        earlier: TokenUsage,
+    ) {
+        let active_period = self
+            .active_cost_period
+            .lock()
+            .map(|guard| *guard)
+            .unwrap_or_default();
+        let cached = self.cost_cache.lock().ok().and_then(|mut guard| {
+            let cache = guard.as_mut()?;
+            let as_of = cache.as_of;
+            for (&period, summary) in &mut cache.summaries {
+                // Usage is attributed to the message's creation time.
+                if period.since(as_of).is_some_and(|c| message.created_at < c) {
+                    continue;
+                }
+                let earlier_cost = estimate_cost_for_model(provider_kind, model_id, &earlier);
+                summary.remove_entry(provider_kind, model_id, earlier, earlier_cost);
+                if let Some(usage) = message.usage {
+                    let cost = estimate_cost_for_model(provider_kind, model_id, &usage);
+                    summary.add_entry(provider_kind, model_id, usage, cost);
+                }
+            }
+            let summary = cache.summaries.get(&active_period)?.clone();
+            let monthly_summary = cache.summaries.get(&CostPeriod::Last30Days)?.clone();
+            Some((summary, monthly_summary))
+        });
+        let Some((summary, monthly_summary)) = cached else {
+            self.emit_cost_summary_for_period(active_period).await;
+            return;
+        };
+        let monthly_spend = monthly_summary.total_cost_usd;
+        self.emit(CoreEvent::CostSummaryUpdated {
+            period: active_period,
+            summary,
+            monthly_summary: Some(monthly_summary),
+        });
+        self.evaluate_monthly_spend_guardrail(monthly_spend);
     }
 
     /// Incrementally subtracts usage entries belonging to a deleted

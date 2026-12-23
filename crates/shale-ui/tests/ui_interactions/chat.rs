@@ -382,7 +382,7 @@ fn stopped_message_renders_badge_partial_usage_continue_action_and_never_zero_tp
             .active_path_usage();
         assert_eq!(session_usage.output_tokens, 224);
 
-        // Clicking Continue emits SendMessage anchored to the stopped assistant message.
+        // Clicking Continue resumes the stopped message instead of sending a user turn.
         cmds.lock().unwrap().clear();
         assert!(window.try_find("msg-continue-1").is_some());
         window.click("msg-continue-1", cx);
@@ -390,14 +390,11 @@ fn stopped_message_renders_badge_partial_usage_continue_action_and_never_zero_tp
         assert_eq!(emitted.len(), 1);
         assert!(matches!(
             &emitted[0],
-            AppCommand::SendMessage {
+            AppCommand::ContinueReply {
                 conversation_id,
-                parent_id,
-                content,
+                assistant_message_id,
                 ..
-            } if *conversation_id == conv_id
-                && *parent_id == Some(asst_id)
-                && content == "Continue"
+            } if *conversation_id == conv_id && *assistant_message_id == asst_id
         ));
 
         // 2) Even if a message has latency with 0 tok/s (e.g. cancelled before any output tokens),
@@ -446,6 +443,81 @@ fn stopped_message_renders_badge_partial_usage_continue_action_and_never_zero_tp
         });
         window.render_frame(cx);
         assert!(window.try_find("msg-stopped-badge-1").is_none());
+        assert!(window.try_find("msg-continue-1").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn truncated_reply_shows_notice_and_continue_only_while_it_is_the_last_message(
+    cx: &mut TestAppContext,
+) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Chat;
+    let conv = Conversation::new("Truncated Reply Test");
+    let conv_id = conv.id;
+    let user = Message::user(conv_id, None, "Write an essay.");
+    let asst = Message::assistant(
+        conv_id,
+        Some(user.id),
+        ProviderKind::OpenAiCompatible,
+        "gpt-4o",
+        "The sea is a vast bo",
+        MessageStatus::Streaming,
+    );
+    let asst_id = asst.id;
+    state.active_tree =
+        Some(ConversationTree::from_messages(conv, vec![user, asst]).expect("valid tree"));
+    let (handle, view, cmds) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let apply = |event: CoreEvent, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+            view.update(cx, |v, cx| v.apply_core_event(event, window, cx));
+            window.render_frame(cx);
+        };
+        let finished = |status| CoreEvent::StreamFinished {
+            conversation_id: conv_id,
+            message_id: asst_id,
+            usage: None,
+            latency: None,
+            status,
+        };
+        let truncated = MessageStatus::EndedEarly(StopReason::OutputLimit);
+        apply(finished(truncated.clone()), window, cx);
+        let notice = window
+            .try_find("msg-ended-early-1")
+            .expect("truncated reply must show a notice");
+        assert_eq!(notice.label(), Some("Stopped: output limit reached"));
+        assert!(window.try_find("msg-stopped-badge-1").is_none());
+
+        cmds.lock().unwrap().clear();
+        window.click("msg-continue-1", cx);
+        assert!(matches!(
+            cmds.lock().unwrap().as_slice(),
+            [AppCommand::ContinueReply { assistant_message_id, .. }]
+                if *assistant_message_id == asst_id
+        ));
+
+        // The engine's empty delta puts the row back into its streaming state.
+        let resume = CoreEvent::StreamDelta {
+            conversation_id: conv_id,
+            message_id: asst_id,
+            text_delta: String::new(),
+            reasoning_delta: None,
+        };
+        apply(resume, window, cx);
+        assert!(view.read(cx).state().is_streaming());
+        assert!(window.try_find("msg-ended-early-1").is_none());
+        assert!(window.try_find("msg-continue-1").is_none());
+
+        // After a follow-up the notice stays, but the text can no longer change.
+        apply(finished(truncated), window, cx);
+        let follow_up = CoreEvent::MessageAdded {
+            conversation_id: conv_id,
+            message: Box::new(Message::user(conv_id, Some(asst_id), "Go on")),
+        };
+        apply(follow_up, window, cx);
+        assert!(window.try_find("msg-ended-early-1").is_some());
         assert!(window.try_find("msg-continue-1").is_none());
     })
     .unwrap();

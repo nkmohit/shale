@@ -222,7 +222,7 @@ fn finalize_stream_and_emit_updates_cache_before_clearing_active_and_emitting() 
     let (done_tx, _done_rx) = watch::channel(false);
     state.register_conversation_stream(
         conv_id,
-        asst_id,
+        &asst_streaming,
         CancellationToken::new(),
         done_tx,
         Arc::clone(&suppress),
@@ -321,7 +321,7 @@ fn finalize_stream_and_emit_updates_cache_before_clearing_active_and_emitting() 
     let (done_tx2, _done_rx2) = watch::channel(false);
     state.register_conversation_stream(
         sup_conv_id,
-        sup_asst_id,
+        &sup_asst,
         CancellationToken::new(),
         done_tx2,
         Arc::clone(&sup_flag),

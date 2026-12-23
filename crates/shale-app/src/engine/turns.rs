@@ -1,15 +1,15 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
 
 use shale_core::{
     Attachment, AutoTitleMode, Conversation, ConversationId, ConversationTree, CoreEvent,
     FALLBACK_CONVERSATION_TITLE, Message, MessageId, MessageStatus, ModelParams, NotificationLevel,
-    ProviderId, ProviderKind, ResponseLatency, TokenUsage,
+    ProviderId, ProviderKind, TokenUsage,
 };
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
+use super::resume::TurnProgress;
 use super::titles::derive_conversation_title;
 use super::tree_cache::reconcile_tree_in_progress_messages;
 use super::*;
@@ -189,6 +189,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             model_id,
             params,
             use_knowledge,
+            resumed: None,
         },
     );
 
@@ -289,6 +290,7 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
             model_id,
             params,
             use_knowledge,
+            resumed: None,
         },
     );
 }
@@ -385,6 +387,7 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
             model_id,
             params,
             use_knowledge,
+            resumed: None,
         },
     );
 }
@@ -399,11 +402,21 @@ pub(super) fn resolve_cancelled_usage(
     provider_usage: Option<TokenUsage>,
     assistant_msg: &Message,
 ) -> Option<TokenUsage> {
-    let est_content = shale_core::estimate_tokens(&assistant_msg.content) as u64;
-    let est_reasoning = assistant_msg
-        .reasoning
-        .as_deref()
-        .map_or(0, |r| shale_core::estimate_tokens(r) as u64);
+    resolve_partial_usage(
+        provider_usage,
+        &assistant_msg.content,
+        assistant_msg.reasoning.as_deref(),
+    )
+}
+
+/// [`resolve_cancelled_usage`] for explicit partial text.
+pub(super) fn resolve_partial_usage(
+    provider_usage: Option<TokenUsage>,
+    content: &str,
+    reasoning: Option<&str>,
+) -> Option<TokenUsage> {
+    let est_content = shale_core::estimate_tokens(content) as u64;
+    let est_reasoning = reasoning.map_or(0, |r| shale_core::estimate_tokens(r) as u64);
     let est_output = est_content.saturating_add(est_reasoning);
 
     match provider_usage {
@@ -431,8 +444,7 @@ pub(super) async fn finalize_cancelled(
     state: &Arc<EngineState>,
     assistant_msg: &mut Message,
     usage: Option<TokenUsage>,
-    first_token_ms: Option<u64>,
-    started: Instant,
+    progress: &TurnProgress,
     suppress_events: &AtomicBool,
     persist_lock: &AsyncMutex<()>,
 ) {
@@ -442,17 +454,14 @@ pub(super) async fn finalize_cancelled(
         return;
     }
 
-    let resolved_usage = resolve_cancelled_usage(usage, assistant_msg);
-    let out_tokens = resolved_usage.map_or(0, |u| u.output_tokens);
-    let total_ms = started.elapsed().as_millis() as u64;
-    let latency = if first_token_ms.is_some() || out_tokens > 0 {
-        Some(ResponseLatency::from_metrics(
-            first_token_ms.unwrap_or(total_ms),
-            total_ms,
-            out_tokens,
-        ))
+    let run_usage = progress.cancelled_run_usage(usage, assistant_msg);
+    let out_tokens = run_usage.map_or(0, |u| u.output_tokens);
+    let resolved_usage = progress.message_usage(run_usage);
+    // `assistant_msg.latency` is `None` unless this run was resuming a reply.
+    let latency = if progress.first_token_ms.is_some() || out_tokens > 0 {
+        Some(progress.message_latency(out_tokens))
     } else {
-        None
+        assistant_msg.latency
     };
     assistant_msg.status = MessageStatus::Cancelled;
     assistant_msg.usage = resolved_usage;
@@ -497,17 +506,25 @@ pub(super) async fn finalize_cancelled(
         },
     );
     if emitted {
-        state.record_message_cost(assistant_msg).await;
+        state
+            .record_message_cost(assistant_msg, progress.earlier_usage())
+            .await;
         state
             .emit_conversation_summary_updated(conversation_id)
             .await;
     }
 }
 
+/// Stores and announces a failed run. Returns `false` if events are suppressed.
+///
+/// A run that was resuming a reply puts the earlier status back and reports the
+/// failure as a notification. The text is still a usable partial reply, and an
+/// `Error` status would take away the **Continue** button needed to retry.
 pub(super) async fn persist_and_emit_stream_error(
     state: &Arc<EngineState>,
     assistant_msg: &mut Message,
     error: String,
+    progress: &TurnProgress,
     suppress_events: &AtomicBool,
     persist_lock: &AsyncMutex<()>,
 ) -> bool {
@@ -517,7 +534,10 @@ pub(super) async fn persist_and_emit_stream_error(
         return false;
     }
 
-    assistant_msg.status = MessageStatus::Error(error.clone());
+    let resumed_status = progress.resumed_status();
+    assistant_msg.status = resumed_status
+        .clone()
+        .unwrap_or_else(|| MessageStatus::Error(error.clone()));
     {
         let _persist_guard = persist_lock.lock().await;
         if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id)
@@ -543,17 +563,31 @@ pub(super) async fn persist_and_emit_stream_error(
         }
     }
 
-    state.finalize_stream_and_emit(
+    let event = match &resumed_status {
+        Some(status) => CoreEvent::StreamFinished {
+            conversation_id,
+            message_id,
+            usage: assistant_msg.usage,
+            latency: assistant_msg.latency,
+            status: status.clone(),
+        },
+        None => CoreEvent::StreamError {
+            conversation_id,
+            message_id,
+            error: error.clone(),
+        },
+    };
+    let emitted = state.finalize_stream_and_emit(
         conversation_id,
         message_id,
         suppress_events,
         assistant_msg,
-        CoreEvent::StreamError {
-            conversation_id,
-            message_id,
-            error,
-        },
-    )
+        event,
+    );
+    if emitted && resumed_status.is_some() {
+        state.notify(NotificationLevel::Error, "Continue Failed", error);
+    }
+    emitted
 }
 
 pub(super) fn combine_usage(a: Option<TokenUsage>, b: Option<TokenUsage>) -> Option<TokenUsage> {

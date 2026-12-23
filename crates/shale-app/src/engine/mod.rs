@@ -19,6 +19,7 @@ mod mcp;
 mod models;
 mod providers;
 mod quick_ask;
+mod resume;
 mod scheduler;
 mod settings;
 mod streaming;

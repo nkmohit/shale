@@ -1,7 +1,7 @@
 //! Regression for issue #148: `MessageStatus::Error` must serialize, and rows
 //! written before that fix (unit variants only) must still deserialize.
 
-use shale_core::MessageStatus;
+use shale_core::{MessageStatus, StopReason};
 
 #[test]
 fn every_message_status_variant_round_trips_through_json() {
@@ -10,6 +10,7 @@ fn every_message_status_variant_round_trips_through_json() {
         MessageStatus::Streaming,
         MessageStatus::Complete,
         MessageStatus::Cancelled,
+        MessageStatus::EndedEarly(StopReason::OutputLimit),
         MessageStatus::Error("authentication failed: Anthropic: API key is not configured".into()),
         MessageStatus::Error(String::new()),
         MessageStatus::Error("say \"hi\"\nline".into()),
@@ -26,6 +27,10 @@ fn every_message_status_variant_round_trips_through_json() {
     assert_eq!(
         serde_json::to_value(MessageStatus::Error("boom".into())).unwrap(),
         serde_json::json!({"status": "error", "message": "boom"})
+    );
+    assert_eq!(
+        serde_json::to_value(MessageStatus::EndedEarly(StopReason::OutputLimit)).unwrap(),
+        serde_json::json!({"status": "ended_early", "message": {"reason": "output_limit"}})
     );
     for (status, name) in [
         (MessageStatus::Pending, "pending"),
