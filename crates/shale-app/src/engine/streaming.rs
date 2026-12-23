@@ -115,6 +115,17 @@ impl EngineState {
             .map_or(0, |reg| reg.next_terminal_seq)
     }
 
+    /// Final state of a recently finished stream message, if it is still retained.
+    pub(super) fn terminal_message(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    ) -> Option<Message> {
+        let reg = self.streams.lock().ok()?;
+        let message = &reg.last_terminal.get(&conversation_id)?.message;
+        (message.id == message_id && !message.status.is_in_progress()).then(|| message.clone())
+    }
+
     pub(super) fn cancel_conversation_stream(
         &self,
         conversation_id: ConversationId,
