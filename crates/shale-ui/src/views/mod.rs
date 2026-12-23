@@ -1328,17 +1328,17 @@ impl ShaleRootView {
         });
     }
 
-    /// Validates and applies a new global Quick Ask shortcut, persisting preferences
-    /// and emitting [`AppCommand::RebindGlobalShortcut`], or surfacing a conflict banner.
+    /// Validates a new global Quick Ask shortcut and requests it with
+    /// [`AppCommand::RebindGlobalShortcut`], or surfaces a conflict banner.
+    ///
+    /// The saved shortcut stays as it is until the engine reports the new one in
+    /// [`CoreEvent::PreferencesLoaded`]. The system may still reject it, and any
+    /// preference save meanwhile must not store a shortcut that does not work.
     pub(crate) fn apply_global_shortcut_rebind(&mut self, raw: &str, cx: &mut Context<Self>) {
         self.state.recording_global_shortcut = false;
         match crate::state::validate_global_shortcut_input(raw) {
             Ok(canonical) => {
                 self.state.global_shortcut_conflict = None;
-                self.state.global_quick_ask_shortcut = canonical.clone();
-                self.state.global_hotkey_status.shortcut =
-                    crate::state::format_global_shortcut_display(&canonical);
-                self.persist_preferences();
                 self.emit_command(AppCommand::RebindGlobalShortcut {
                     shortcut: canonical,
                 });

@@ -39,7 +39,8 @@ use shale_core::tree::{Message, MessageStatus};
 
 use shale_providers::{
     ChatRequest, CoalesceConfig, CoalescedEvent, DEFAULT_COALESCE_WINDOW, FinishReason,
-    ProviderError, StreamPart, build_provider, coalesce_stream, detect_local_servers_at,
+    PromptReuse, ProviderError, StreamPart, build_provider, coalesce_stream,
+    detect_local_servers_at,
 };
 
 use tokio::sync::Mutex;
