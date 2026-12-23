@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -292,19 +291,7 @@ pub(super) async fn handle_import_zed_theme(state: &Arc<EngineState>, json: Stri
             let store = Arc::clone(&state.store);
             let to_save = themes.clone();
             match tokio::task::spawn_blocking(move || {
-                let mut existing: BTreeMap<String, shale_core::ShaleThemeTokens> = store
-                    .get_setting_json::<Vec<shale_core::ShaleThemeTokens>>(
-                        IMPORTED_THEMES_SETTING_KEY,
-                    )?
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|t| (t.name.clone(), t))
-                    .collect();
-                for t in to_save {
-                    existing.insert(t.name.clone(), t);
-                }
-                let merged: Vec<_> = existing.into_values().collect();
-                store.set_setting_json(IMPORTED_THEMES_SETTING_KEY, &merged)
+                super::themes::merge_imported_themes(&store, &to_save)
             })
             .await
             {

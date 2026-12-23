@@ -115,6 +115,7 @@ pub use text::{fold_for_match, grapheme_count, normalize_lowercase_char, truncat
 pub use theme::{
     LayoutTokens, RgbaColor, ShaleThemeTokens, SyntaxColors, ThemeAppearance, TypographyTokens,
     builtin_community_themes, builtin_themes, contrasting_accent_foreground, import_zed_theme_json,
+    is_builtin_theme_name,
 };
 pub use throughput::{GenerationMeter, GenerationSample, MIN_GENERATION_WINDOW_MS};
 pub use tokens::{

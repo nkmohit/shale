@@ -151,6 +151,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             let mut win_state = ShaleUiState::default();
             let win_id = win_state.window_id;
             win_state.multi_window_scoped = true;
+            win_state.inherit_global_theme = true;
             win_state.pending_conversation_id = target_conv;
             win_state.perf.rss_mb = rss_bytes_to_mb(win_rss.load(Ordering::Relaxed));
 
