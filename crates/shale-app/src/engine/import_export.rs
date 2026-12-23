@@ -507,7 +507,50 @@ pub(super) fn dispatch_export_artifact(
     }
 }
 
-/// Writes a generated image to the export folder.
+/// Writes `bytes` to `target`, or to `name (2).ext`, `name (3).ext` and so on when that
+/// name is taken, and returns the path that was written.
+///
+/// Providers reuse names such as `generated-1.png`, so replacing a file here would lose
+/// an image that was saved earlier.
+fn write_image_to_free_name(target: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    const MAX_NUMBERED_NAME: u32 = 9_999;
+
+    if let Some(parent) = target.parent() {
+        let mut folder = std::fs::DirBuilder::new();
+        folder.recursive(true);
+        // As in `write_private_file_atomic`: a new export folder is private.
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+        folder.create(parent)?;
+    }
+    let stem = target.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = target.extension().unwrap_or_default().to_string_lossy();
+    for number in 1..=MAX_NUMBERED_NAME {
+        let candidate = if number == 1 {
+            target.to_path_buf()
+        } else {
+            target.with_file_name(format!("{stem} ({number}).{extension}"))
+        };
+        // The OS lets only one writer create a name, so this claims it even while other
+        // images are being saved. The write below replaces only our empty placeholder.
+        match std::fs::File::create_new(&candidate) {
+            Ok(_placeholder) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+        if let Err(err) = write_private_file_atomic(&candidate, bytes) {
+            let _ = std::fs::remove_file(&candidate);
+            return Err(std::io::Error::other(err));
+        }
+        return Ok(candidate);
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("no free file name left for {}", target.display()),
+    ))
+}
+
+/// Writes a generated image to the export folder without replacing an existing file.
 pub(super) fn dispatch_save_image(state: &Arc<EngineState>, attachment: Box<Attachment>) {
     let s = Arc::clone(state);
     let export_dir_override = state.config.export_dir_override.clone();
@@ -539,8 +582,7 @@ pub(super) fn dispatch_save_image(state: &Arc<EngineState>, attachment: Box<Atta
                 shale_core::ArtifactKind::Code,
             );
             let target = default_export_dir(export_dir_override.as_deref()).join(safe_name);
-            write_private_file_atomic(&target, &bytes).map_err(|err| err.to_string())?;
-            Ok::<_, String>(target)
+            write_image_to_free_name(&target, &bytes).map_err(|err| err.to_string())
         })
         .await
         .unwrap_or_else(|err| Err(format!("image save task failed: {err}")));

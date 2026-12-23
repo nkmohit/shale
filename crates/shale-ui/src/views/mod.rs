@@ -5169,7 +5169,7 @@ impl ShaleRootView {
                 cx.notify();
                 return;
             }
-            let Some(image_target) = self.state.image_generation_target() else {
+            let Some(image_target) = self.state.composer_image_target() else {
                 self.state.push_notification(
                     NotificationLevel::Warning,
                     "No Image Model",
@@ -5789,7 +5789,7 @@ impl Render for ShaleRootView {
                     .find(|m| m.role == shale_core::Role::User)
                 {
                     let id = last_user.id;
-                    let text = last_user.content.clone();
+                    let text = this.state.composer_text_for_edit(last_user);
                     this.state.editing_message_id = Some(id);
                     this.composer_input.update(cx, |s, cx| {
                         s.set_value(text, window, cx);

@@ -5,14 +5,33 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use rusqlite::{Row, params};
 use shale_core::{
-    ArenaColumn, CostPeriod, CostSummary, ModelCostBreakdown, ProviderKind, TokenUsage,
+    CostPeriod, CostSummary, ModelCostBreakdown, ProviderKind, TokenUsage,
     estimate_cost_with_images,
 };
 
 use crate::db::Store;
 use crate::error::StoreResult;
 
+use super::arena::ArenaCostColumn;
 use super::{enum_from_string, to_micros};
+
+// Generated images are stored in `messages.attachments_json` and
+// `arena_sessions.columns_json`. Both queries must stay answerable from an index
+// alone (see schema version 9), so that a summary never reads image data.
+const MESSAGE_COST_SQL: &str = "SELECT provider_id, model_id, COUNT(*),
+            COALESCE(SUM(usage_input_tokens), 0),
+            COALESCE(SUM(usage_output_tokens), 0),
+            COALESCE(SUM(usage_reasoning_tokens), 0),
+            COALESCE(SUM(usage_cached_tokens), 0),
+            COALESCE(SUM(usage_cache_creation_tokens), 0),
+            SUM(generated_images)
+     FROM messages
+     WHERE usage_input_tokens IS NOT NULL
+       AND provider_id IS NOT NULL
+       AND model_id IS NOT NULL
+       AND created_at >= ?1
+     GROUP BY provider_id, model_id, generated_images > 0";
+const ARENA_COST_SQL: &str = "SELECT cost_columns_json FROM arena_sessions WHERE created_at >= ?1";
 
 /// Analytics.
 impl Store {
@@ -81,7 +100,7 @@ impl Store {
                  row: &Row<'_>|
                  -> rusqlite::Result<()> {
                     let columns_json: String = row.get(0)?;
-                    let Ok(columns) = serde_json::from_str::<Vec<ArenaColumn>>(&columns_json)
+                    let Ok(columns) = serde_json::from_str::<Vec<ArenaCostColumn>>(&columns_json)
                     else {
                         return Ok(());
                     };
@@ -92,7 +111,6 @@ impl Store {
                         if col.model_id.is_empty() {
                             continue;
                         }
-                        let images = col.generated_image_count();
                         let cost = col
                             .cost_usd
                             .filter(|usd| usd.is_finite() && *usd >= 0.0)
@@ -101,7 +119,7 @@ impl Store {
                                     col.provider_kind,
                                     &col.model_id,
                                     &usage,
-                                    images,
+                                    col.generated_images,
                                 )
                             });
                         record_cost_group(acc, col.provider_kind, col.model_id, 1, usage, cost);
@@ -109,61 +127,18 @@ impl Store {
                     Ok(())
                 };
 
-            if let Some(cutoff) = since {
-                let cutoff_micros = to_micros(cutoff);
-                let mut msg_stmt = conn.prepare_cached(
-                    "SELECT provider_id, model_id, COUNT(*),
-                            COALESCE(SUM(usage_input_tokens), 0),
-                            COALESCE(SUM(usage_output_tokens), 0),
-                            COALESCE(SUM(usage_reasoning_tokens), 0),
-                            COALESCE(SUM(usage_cached_tokens), 0),
-                            COALESCE(SUM(usage_cache_creation_tokens), 0),
-                            SUM(generated_images)
-                     FROM messages
-                     WHERE usage_input_tokens IS NOT NULL
-                       AND provider_id IS NOT NULL
-                       AND model_id IS NOT NULL
-                       AND created_at >= ?1
-                     GROUP BY provider_id, model_id, generated_images > 0",
-                )?;
-                let mut msg_rows = msg_stmt.query(params![cutoff_micros])?;
-                while let Some(row) = msg_rows.next()? {
-                    accumulate_message_group(&mut acc, row)?;
-                }
+            // Every stored timestamp is at or after `i64::MIN`, so that means all time.
+            let cutoff_micros = since.map_or(i64::MIN, to_micros);
+            let mut msg_stmt = conn.prepare_cached(MESSAGE_COST_SQL)?;
+            let mut msg_rows = msg_stmt.query(params![cutoff_micros])?;
+            while let Some(row) = msg_rows.next()? {
+                accumulate_message_group(&mut acc, row)?;
+            }
 
-                let mut arena_stmt = conn.prepare_cached(
-                    "SELECT columns_json FROM arena_sessions WHERE created_at >= ?1",
-                )?;
-                let mut arena_rows = arena_stmt.query(params![cutoff_micros])?;
-                while let Some(row) = arena_rows.next()? {
-                    accumulate_arena_row(&mut acc, row)?;
-                }
-            } else {
-                let mut msg_stmt = conn.prepare_cached(
-                    "SELECT provider_id, model_id, COUNT(*),
-                            COALESCE(SUM(usage_input_tokens), 0),
-                            COALESCE(SUM(usage_output_tokens), 0),
-                            COALESCE(SUM(usage_reasoning_tokens), 0),
-                            COALESCE(SUM(usage_cached_tokens), 0),
-                            COALESCE(SUM(usage_cache_creation_tokens), 0),
-                            SUM(generated_images)
-                     FROM messages
-                     WHERE usage_input_tokens IS NOT NULL
-                       AND provider_id IS NOT NULL
-                       AND model_id IS NOT NULL
-                     GROUP BY provider_id, model_id, generated_images > 0",
-                )?;
-                let mut msg_rows = msg_stmt.query([])?;
-                while let Some(row) = msg_rows.next()? {
-                    accumulate_message_group(&mut acc, row)?;
-                }
-
-                let mut arena_stmt =
-                    conn.prepare_cached("SELECT columns_json FROM arena_sessions")?;
-                let mut arena_rows = arena_stmt.query([])?;
-                while let Some(row) = arena_rows.next()? {
-                    accumulate_arena_row(&mut acc, row)?;
-                }
+            let mut arena_stmt = conn.prepare_cached(ARENA_COST_SQL)?;
+            let mut arena_rows = arena_stmt.query(params![cutoff_micros])?;
+            while let Some(row) = arena_rows.next()? {
+                accumulate_arena_row(&mut acc, row)?;
             }
             let breakdowns = acc
                 .into_iter()
@@ -203,4 +178,30 @@ fn record_cost_group(
         None => entry.1 = entry.1.saturating_add(request_count),
     }
     entry.2 += usage;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::MemorySecretStore;
+
+    #[test]
+    fn cost_queries_are_answered_from_indexes_alone() {
+        let store = Store::open_in_memory(Arc::new(MemorySecretStore::new())).unwrap();
+        for sql in [MESSAGE_COST_SQL, ARENA_COST_SQL] {
+            let plan: Vec<String> = store
+                .with_conn(|conn| {
+                    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                    let rows = stmt.query_map([0_i64], |row| row.get(3))?;
+                    Ok(rows.collect::<Result<_, _>>()?)
+                })
+                .unwrap();
+            assert!(
+                plan.iter().any(|step| step.contains("COVERING INDEX")),
+                "the table row, which holds image data, would be read: {plan:?}"
+            );
+        }
+    }
 }

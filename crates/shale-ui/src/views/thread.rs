@@ -503,7 +503,7 @@ fn render_message_row(
                                         .active_tree
                                         .as_ref()
                                         .and_then(|t| t.get(msg_id))
-                                        .map(|m| m.content.clone())
+                                        .map(|m| this.state.composer_text_for_edit(m))
                                     {
                                         this.state.editing_message_id = Some(msg_id);
                                         this.composer_input.update(cx, |s, cx| {

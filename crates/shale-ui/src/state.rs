@@ -2625,6 +2625,51 @@ impl ShaleUiState {
         )
     }
 
+    /// Returns the image model that answered user message `message_id` on the active
+    /// branch, when the selected chat model would answer an edit of it with text.
+    fn image_model_behind_reply(&self, message_id: MessageId) -> Option<(ProviderKind, String)> {
+        let tree = self.active_tree.as_ref()?;
+        let reply = tree
+            .current_active_path()
+            .into_iter()
+            .find(|m| m.parent_id == Some(message_id))?;
+        let (provider, model_id) = (reply.provider_id?, reply.model_id.as_deref()?);
+        (self.is_image_model(provider, model_id)
+            && !self.is_image_model(self.active_provider, &self.active_model_id))
+        .then(|| (provider, model_id.to_owned()))
+    }
+
+    /// Text that the composer shows when `message` is edited.
+    ///
+    /// `/image a red kite` is stored as `a red kite`. The command is put back here, so
+    /// that the edit goes to an image model again and the user can see that it will.
+    #[must_use]
+    pub fn composer_text_for_edit(&self, message: &Message) -> String {
+        if self.image_model_behind_reply(message.id).is_some() {
+            format!("/image {}", message.content)
+        } else {
+            message.content.clone()
+        }
+    }
+
+    /// Resolves which model answers `/image` in the composer: while a message is being
+    /// edited, the image model that answered it if that is still configured, else
+    /// [`image_generation_target`](Self::image_generation_target).
+    #[must_use]
+    pub fn composer_image_target(&self) -> Option<(Option<ProviderId>, ProviderKind, String)> {
+        self.editing_message_id
+            .and_then(|id| self.image_model_behind_reply(id))
+            .and_then(|(provider, model_id)| {
+                self.model_picker_options()
+                    .into_iter()
+                    .find(|opt| {
+                        opt.is_configured && opt.provider == provider && opt.model_id == model_id
+                    })
+                    .map(|opt| (opt.provider_id, opt.provider, opt.model_id))
+            })
+            .or_else(|| self.image_generation_target())
+    }
+
     /// Returns a compact display label for the currently selected model.
     #[must_use]
     pub fn active_model_short_name(&self) -> String {

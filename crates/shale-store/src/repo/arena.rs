@@ -1,30 +1,57 @@
 //! Arena session persistence.
 
 use rusqlite::{OptionalExtension, Row, params};
-use shale_core::{ArenaSession, ArenaSessionId};
+use serde::{Deserialize, Serialize};
+use shale_core::{ArenaColumn, ArenaSession, ArenaSessionId, ProviderKind, TokenUsage};
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 
 use super::{from_micros, parse_id, parse_json, to_micros};
 
+/// The billing fields of an [`ArenaColumn`], stored in `cost_columns_json` so that
+/// cost summaries never read the generated images held in `columns_json`.
+#[derive(Serialize, Deserialize)]
+pub(super) struct ArenaCostColumn {
+    pub(super) provider_kind: ProviderKind,
+    pub(super) model_id: String,
+    pub(super) usage: Option<TokenUsage>,
+    pub(super) cost_usd: Option<f64>,
+    pub(super) generated_images: u64,
+}
+
+impl From<&ArenaColumn> for ArenaCostColumn {
+    fn from(column: &ArenaColumn) -> Self {
+        Self {
+            provider_kind: column.provider_kind,
+            model_id: column.model_id.clone(),
+            usage: column.usage,
+            cost_usd: column.cost_usd,
+            generated_images: column.generated_image_count(),
+        }
+    }
+}
+
 /// Arena sessions.
 impl Store {
     /// Inserts or replaces an arena session.
     pub fn save_arena_session(&self, session: &ArenaSession) -> StoreResult<()> {
+        let cost_columns: Vec<ArenaCostColumn> = session.columns.iter().map(Into::into).collect();
         self.with_conn(|conn| {
             conn.execute(
-                "INSERT INTO arena_sessions (id, prompt, columns_json, winner, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO arena_sessions
+                     (id, prompt, columns_json, winner, created_at, cost_columns_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(id) DO UPDATE SET
                      prompt = excluded.prompt, columns_json = excluded.columns_json,
-                     winner = excluded.winner",
+                     winner = excluded.winner, cost_columns_json = excluded.cost_columns_json",
                 params![
                     session.id.to_string(),
                     session.prompt,
                     serde_json::to_string(&session.columns)?,
                     session.winner.map(|w| w as i64),
                     to_micros(session.created_at),
+                    serde_json::to_string(&cost_columns)?,
                 ],
             )?;
             Ok(())

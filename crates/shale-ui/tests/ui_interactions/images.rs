@@ -133,6 +133,88 @@ fn image_command_targets_an_image_model_and_keeps_the_chat_model(cx: &mut TestAp
     .unwrap();
 }
 
+#[gpui_kit::test]
+fn editing_an_image_prompt_goes_back_to_the_image_model(cx: &mut TestAppContext) {
+    let (mut state, reply) = image_chat(MessageStatus::Complete);
+    state.active_provider = ProviderKind::Anthropic;
+    state.active_model_id = "claude-opus-5-5".into();
+    state.configured_keys = vec![ProviderKind::OpenAi, ProviderKind::Anthropic];
+    let prompt_id = reply.parent_id.expect("prompt");
+    // Not the model that a new `/image` would use.
+    let maker = state
+        .model_picker_options()
+        .into_iter()
+        .filter(|opt| opt.supports_image_output && opt.provider == ProviderKind::OpenAi)
+        .map(|opt| opt.model_id)
+        .find(|id| state.image_generation_target().is_some_and(|t| t.2 != *id))
+        .expect("a second image model");
+    state
+        .active_tree
+        .as_mut()
+        .and_then(|tree| tree.get_mut(reply.id))
+        .expect("reply")
+        .model_id = Some(maker.clone());
+    state.rebuild_active_path_cache();
+
+    let (handle, view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let composer = view.read(cx).composer_input().clone();
+
+        // The shortcut and the button both show that the edit makes an image.
+        window.dispatch_action(Box::new(shale_ui::actions::EditAndBranch), cx);
+        window.render_frame(cx);
+        assert_eq!(composer.read(cx).value(), "/image a paper boat");
+        composer.update(cx, |s, cx| s.set_value("", window, cx));
+        window.hover(("msg-row", 0usize), cx);
+        window.click(("msg-edit-branch", 0usize), cx);
+        assert_eq!(composer.read(cx).value(), "/image a paper boat");
+
+        composer.update(cx, |s, cx| s.set_value("/image a blue boat", window, cx));
+        window.render_frame(cx);
+        commands.lock().unwrap().clear();
+        window.click("composer-send-btn", cx);
+        let cmds = commands.lock().unwrap();
+        assert!(
+            matches!(
+                &cmds[..],
+                [AppCommand::EditAndBranch {
+                    target_message_id,
+                    new_content,
+                    provider: ProviderKind::OpenAi,
+                    model_id,
+                    ..
+                }] if *target_message_id == prompt_id
+                    && new_content == "a blue boat"
+                    && *model_id == maker
+            ),
+            "{cmds:?}"
+        );
+    })
+    .unwrap();
+}
+
+#[test]
+fn editing_a_text_prompt_does_not_add_the_image_command() {
+    let (mut state, reply) = image_chat(MessageStatus::Complete);
+    let prompt_id = reply.parent_id.expect("prompt");
+    let edit_text = |state: &shale_ui::ShaleUiState| {
+        let tree = state.active_tree.as_ref().expect("tree");
+        state.composer_text_for_edit(tree.get(prompt_id).expect("prompt"))
+    };
+    // With an image model selected, the plain prompt already goes to an image model.
+    state.active_provider = ProviderKind::OpenAi;
+    state.active_model_id = "gpt-image-1".into();
+    assert_eq!(edit_text(&state), "a paper boat");
+
+    state.active_provider = ProviderKind::Anthropic;
+    state.active_model_id = "claude-opus-5-5".into();
+    assert_eq!(edit_text(&state), "/image a paper boat");
+    let tree = state.active_tree.as_mut().expect("tree");
+    tree.get_mut(reply.id).expect("reply").model_id = Some("gpt-5.2".into());
+    assert_eq!(edit_text(&state), "a paper boat");
+}
+
 #[test]
 fn image_models_are_never_a_default_for_text_features() {
     let mut state = shale_ui::ShaleUiState::default();

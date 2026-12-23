@@ -130,26 +130,32 @@ async fn generated_images_are_stored_priced_shown_in_arena_and_saved() {
     let session = store.load_arena_session(session_id).unwrap();
     assert_eq!(session.columns[0].generated_image_count(), 1);
 
-    // Saving writes the image bytes under a name whose extension matches its type.
-    let mut image = images[0].clone();
-    image.name = "../boat.command".into();
-    handle
-        .send(AppCommand::SaveImage {
-            attachment: Box::new(image),
+    // Saving writes the image bytes under a name whose extension matches its type, and a
+    // second image with the same name does not replace the first.
+    let first = images[0].clone();
+    let first_bytes = shale_core::decode_base64(first.data_base64.as_deref().unwrap()).unwrap();
+    let mut second = first.clone();
+    second.id = shale_core::AttachmentId::new();
+    second.data_base64 = Some("AAAA".into());
+    for mut image in [first, second] {
+        image.name = "../boat.command".into();
+        handle
+            .send(AppCommand::SaveImage {
+                attachment: Box::new(image),
+            })
+            .unwrap();
+        recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::Notification { title, message, .. } if title.starts_with("Image Save") => {
+                assert_eq!(title, "Image Saved", "{message}");
+                Some(())
+            }
+            _ => None,
         })
-        .unwrap();
-    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::Notification { title, message, .. } if title.starts_with("Image Save") => {
-            assert_eq!(title, "Image Saved", "{message}");
-            Some(())
-        }
-        _ => None,
-    })
-    .await;
-    assert_eq!(
-        std::fs::read(export_dir.path().join("boat.png")).expect("saved image"),
-        shale_core::decode_base64(shale_bench::mock_server::MOCK_IMAGE_PNG_BASE64).unwrap()
-    );
+        .await;
+    }
+    let read = |name: &str| std::fs::read(export_dir.path().join(name)).expect(name);
+    assert_eq!(read("boat.png"), first_bytes);
+    assert_eq!(read("boat (2).png"), [0, 0, 0]);
 
     // Deleting the conversation takes its image cost out again.
     handle
