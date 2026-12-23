@@ -2018,6 +2018,40 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// Requests a test of the embedding endpoint and model as currently typed,
+    /// without saving them. The engine reports the result as a notification.
+    pub(crate) fn test_knowledge_embedding_settings(&mut self, cx: &mut Context<Self>) {
+        let mut config = shale_core::KnowledgeEmbeddingConfig {
+            enabled: true,
+            endpoint_url: self
+                .knowledge_embed_endpoint_input
+                .read(cx)
+                .value()
+                .to_string(),
+            model: self
+                .knowledge_embed_model_input
+                .read(cx)
+                .value()
+                .to_string(),
+        };
+        config.sanitize();
+        if config.is_configured() {
+            self.state.push_notification(
+                NotificationLevel::Info,
+                "Testing embeddings",
+                format!("Requesting a test vector from {}.", config.model),
+            );
+            self.emit_command(AppCommand::TestKnowledgeEmbeddings { config });
+        } else {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "Embeddings endpoint required",
+                "Enter an endpoint URL and a model name to test.",
+            );
+        }
+        cx.notify();
+    }
+
     /// Saves the optional semantic embedding endpoint and model inputs to persisted preferences.
     pub(crate) fn save_knowledge_embedding_settings(&mut self, cx: &mut Context<Self>) {
         let endpoint = self
