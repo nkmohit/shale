@@ -1475,10 +1475,8 @@ fn long_message_error_wraps_inside_its_banner(cx: &mut TestAppContext) {
         MessageStatus::Error(error.into()),
     ))
     .unwrap();
-    let state = shale_ui::ShaleUiState {
-        active_tree: Some(tree),
-        ..Default::default()
-    };
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(tree);
 
     cx.update(|cx| {
         gpui_kit::init(cx);
