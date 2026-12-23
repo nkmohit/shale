@@ -57,7 +57,8 @@ dirs = "7"
 
 # Core data, serialization, errors & observability
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Without `float_roundtrip`, a stored number can come back with a different last digit.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
 anyhow = "1"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
