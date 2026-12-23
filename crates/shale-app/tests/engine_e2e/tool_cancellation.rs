@@ -565,3 +565,155 @@ async fn stop_during_persist_of_auto_approved_tool_does_not_dispatch() {
     handle.shutdown();
     mock_task.abort();
 }
+
+#[tokio::test]
+async fn branch_navigation_keeps_pending_mcp_approval_on_streaming_branch() {
+    let (mock_url, mock_task) = spawn_tool_call_mock_server(1).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let crash_flag = tmp.path().join("no_crash");
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+
+    // A finished answer to page back to while its regenerated sibling waits for approval.
+    let conv = shale_core::Conversation::new("Compare replies");
+    let conv_id = conv.id;
+    store.create_conversation(&conv).unwrap();
+    let prompt = shale_core::Message::user(conv_id, None, "Run a tool");
+    store.insert_message(&prompt).unwrap();
+    let old_reply = shale_core::Message::assistant(
+        conv_id,
+        Some(prompt.id),
+        ProviderKind::OpenAiCompatible,
+        "gpt-4.1",
+        "Old answer",
+        MessageStatus::Complete,
+    );
+    store.insert_message(&old_reply).unwrap();
+    store.set_active_leaf(conv_id, Some(old_reply.id)).unwrap();
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(&handle, &mut rx, mock_url, ProviderKind::OpenAiCompatible)
+        .await;
+    handle
+        .send(AppCommand::SaveMcpServer {
+            config: mock_stdio_mcp_config("mock-fs", &crash_flag),
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::McpServersUpdated { servers, tools }
+            if servers.iter().any(|(cfg, st)| {
+                cfg.id == "mock-fs" && matches!(st, shale_core::McpServerStatus::Connected { .. })
+            }) && !tools.is_empty() =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    handle
+        .send(AppCommand::Regenerate {
+            conversation_id: conv_id,
+            assistant_message_id: old_reply.id,
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: "gpt-4.1".into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .unwrap();
+    let (new_id, call_id) = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ToolApprovalRequested {
+            message_id,
+            tool_call,
+            ..
+        } => Some((message_id, tool_call.id)),
+        CoreEvent::StreamError { error, .. } => panic!("unexpected stream error: {error}"),
+        _ => None,
+    })
+    .await;
+
+    // Leave through the sibling arrow, return, then leave again through the branch map.
+    let navigation = [
+        (
+            AppCommand::SwitchBranch {
+                conversation_id: conv_id,
+                message_id: new_id,
+                delta: -1,
+            },
+            old_reply.id,
+        ),
+        (
+            AppCommand::SwitchBranch {
+                conversation_id: conv_id,
+                message_id: old_reply.id,
+                delta: 1,
+            },
+            new_id,
+        ),
+        (
+            AppCommand::SelectBranchNode {
+                conversation_id: conv_id,
+                message_id: old_reply.id,
+            },
+            old_reply.id,
+        ),
+    ];
+    for (command, expected_leaf) in navigation {
+        handle.send(command).unwrap();
+        recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::ConversationLoaded { tree }
+                if tree.conversation().active_leaf == Some(expected_leaf) =>
+            {
+                let live = tree.get(new_id).expect("streaming reply in tree");
+                assert_eq!(live.status, MessageStatus::Streaming);
+                assert_eq!(live.tool_calls[0].approval, ToolApprovalState::Pending);
+                Some(())
+            }
+            CoreEvent::StreamFinished { status, .. } => {
+                panic!("branch navigation ended the stream: {status:?}")
+            }
+            _ => None,
+        })
+        .await;
+    }
+
+    handle
+        .send(AppCommand::ApproveToolCall {
+            conversation_id: conv_id,
+            message_id: new_id,
+            tool_call_id: call_id,
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::StreamFinished {
+            message_id, status, ..
+        } if message_id == new_id => {
+            assert_eq!(status, MessageStatus::Complete);
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    assert!(
+        store
+            .get_message(new_id)
+            .unwrap()
+            .content
+            .contains("Tool round finished cleanly.")
+    );
+    assert_eq!(
+        store.get_conversation(conv_id).unwrap().active_leaf,
+        Some(old_reply.id)
+    );
+
+    handle.shutdown();
+    mock_task.abort();
+}
