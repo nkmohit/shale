@@ -31,6 +31,9 @@ const AUTO_VACUUM_INCREMENTAL: i64 = 2;
 /// small enough that a waiting user write is not noticeably delayed.
 const VACUUM_BATCH_PAGES: i64 = 256;
 
+/// Argument of `PRAGMA incremental_vacuum` that means "no limit".
+const ALL_FREE_PAGES: i64 = 0;
+
 /// Freed pages are kept for reuse until they reach this count or a tenth of the
 /// file. The freelist changes with every FTS5 merge, so returning every page at
 /// once would only move data around. Freed pages are already zeroed.
@@ -484,14 +487,7 @@ fn release_free_pages(
         }
         let (before, after) = store.with_conn(|conn| {
             let before = pragma_i64(conn, "freelist_count")?;
-            // The pragma frees one page per returned row, so every row has to
-            // be read. `execute_batch` would stop after the first.
-            let mut statement =
-                conn.prepare(&format!("PRAGMA incremental_vacuum({VACUUM_BATCH_PAGES})"))?;
-            let mut rows = statement.query([])?;
-            while rows.next()?.is_some() {}
-            drop(rows);
-            drop(statement);
+            incremental_vacuum(conn, VACUUM_BATCH_PAGES)?;
             Ok((before, pragma_i64(conn, "freelist_count")?))
         })?;
         released += (before - after).max(0);
@@ -500,6 +496,16 @@ fn release_free_pages(
         }
         yield_to_writers(store);
     }
+}
+
+/// Returns up to `max_pages` free pages, or all with [`ALL_FREE_PAGES`].
+fn incremental_vacuum(conn: &Connection, max_pages: i64) -> StoreResult<()> {
+    // The pragma frees one page per returned row, so every row has to be read.
+    // `execute_batch` would stop after the first.
+    let mut statement = conn.prepare(&format!("PRAGMA incremental_vacuum({max_pages})"))?;
+    let mut rows = statement.query([])?;
+    while rows.next()?.is_some() {}
+    Ok(())
 }
 
 /// Runs one checkpoint. Returns `false` if a reader or writer was in the way.
@@ -517,10 +523,10 @@ fn checkpoint(conn: &Connection, mode: &str) -> StoreResult<bool> {
 /// then looks at the files to find out what is left. Also returns whether the
 /// WAL was truncated.
 ///
-/// SQLite does not report when the main file could not be shortened, and it
-/// tries only in a checkpoint that has something to copy. An end that is too
-/// long, from this pass or an earlier session, therefore needs a new commit.
-/// Only SQLite itself ever shortens the file, under its own locks.
+/// SQLite does not report when the main file could not be shortened, and it does
+/// not try again by itself. An end that is too long, from this pass or an earlier
+/// session, therefore needs [`commit_shortened_database`]. Only SQLite itself
+/// ever shortens the file, under its own locks.
 fn settle_files(
     store: &Store,
     path: &Path,
@@ -536,7 +542,7 @@ fn settle_files(
     // Holding the writer mutex keeps the files still while they are checked.
     store.with_conn(|_writer| {
         let mut wal_truncated = copied && checkpoint(conn, "TRUNCATE")?;
-        if wal_truncated && excess_bytes(conn, path)? > 0 && commit_unchanged_header(conn)? {
+        if wal_truncated && excess_bytes(conn, path)? > 0 && commit_shortened_database(conn)? {
             wal_truncated = checkpoint(conn, "TRUNCATE")?;
         }
         Ok((wal_truncated, measure_remaining(conn, path)?))
@@ -551,13 +557,31 @@ fn excess_bytes(conn: &Connection, path: &Path) -> StoreResult<u64> {
     Ok(file_bytes.saturating_sub(page_count.saturating_mul(page_size)))
 }
 
-/// Commits the first page without changing any data, by setting `user_version`
-/// to the value it already has. Returns `false` if the database was locked.
-fn commit_unchanged_header(conn: &mut Connection) -> StoreResult<bool> {
+/// Commits a transaction that shortens the database without changing any data,
+/// so that the next checkpoint cuts off what follows the last page. Returns
+/// `false` if the database was locked or does not use incremental auto-vacuum.
+///
+/// An ordinary commit is not enough. Once the WAL is empty, SQLite takes the
+/// page count for the next commit from the size of the file, including the end
+/// that should go. Only a vacuum sets it from the database header. A vacuum
+/// needs a free page, so a row that is larger than a page is added to the queue
+/// table and deleted again in the same transaction.
+fn commit_shortened_database(conn: &mut Connection) -> StoreResult<bool> {
+    if auto_vacuum_mode(conn)? != AUTO_VACUUM_INCREMENTAL {
+        return Ok(false);
+    }
     let mut commit = || -> StoreResult<()> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let user_version = pragma_i64(&tx, "user_version")?;
-        tx.execute_batch(&format!("PRAGMA user_version = {user_version};"))?;
+        let filler_bytes = 2 * pragma_i64(&tx, "page_size")?;
+        tx.execute(
+            "INSERT INTO fts_purge_queue(fts_table) VALUES (zeroblob(?1))",
+            [filler_bytes],
+        )?;
+        tx.execute(
+            "DELETE FROM fts_purge_queue WHERE typeof(fts_table) = 'blob'",
+            [],
+        )?;
+        incremental_vacuum(&tx, ALL_FREE_PAGES)?;
         Ok(tx.commit()?)
     };
     match commit() {
