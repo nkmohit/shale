@@ -54,6 +54,10 @@ pub(super) async fn handle_select_conversation(
             if state.is_conversation_deleted(conversation_id) => {}
         Ok(Err(err)) => {
             if state.is_current_selection(selection) {
+                state.emit(CoreEvent::ConversationLoadFailed {
+                    window_id: selection.window_id,
+                    conversation_id,
+                });
                 state.notify(
                     NotificationLevel::Error,
                     "Load Failed",
@@ -61,7 +65,15 @@ pub(super) async fn handle_select_conversation(
                 );
             }
         }
-        Err(err) => tracing::error!(error = %err, "load_tree panicked"),
+        Err(err) => {
+            tracing::error!(error = %err, "load_tree panicked");
+            if state.is_current_selection(selection) {
+                state.emit(CoreEvent::ConversationLoadFailed {
+                    window_id: selection.window_id,
+                    conversation_id,
+                });
+            }
+        }
     }
 }
 

@@ -2960,6 +2960,14 @@ impl ShaleUiState {
                 self.sync_compaction_in_progress();
                 effect.reset_scroller = Some(count);
             }
+            CoreEvent::ConversationLoadFailed {
+                conversation_id, ..
+            } => {
+                // Stop waiting, so a later lag resync refreshes the chat on screen again.
+                if self.pending_conversation_id == Some(conversation_id) {
+                    self.pending_conversation_id = None;
+                }
+            }
             CoreEvent::ConversationUpdated { conversation } => {
                 let mut leaf_changed = false;
                 if let Some(tree) = &mut self.active_tree
@@ -9425,6 +9433,33 @@ mod tests {
 
         // The engine never loads a deleted conversation, so stop waiting for it.
         state.apply_core_event(CoreEvent::ConversationDeleted {
+            conversation_id: pending_id,
+        });
+        assert_eq!(state.pending_conversation_id, None);
+        assert_eq!(state.resync_conversation_id(), Some(active_id));
+    }
+
+    #[test]
+    fn failed_load_lets_resync_refresh_the_open_conversation() {
+        let active = Conversation::new("Active");
+        let active_id = active.id;
+        let pending_id = ConversationId::new();
+        let mut state = ShaleUiState {
+            multi_window_scoped: true,
+            active_tree: Some(ConversationTree::new(active)),
+            pending_conversation_id: Some(pending_id),
+            ..ShaleUiState::default()
+        };
+
+        // The failure of an older selection must not cancel the current one.
+        state.apply_core_event(CoreEvent::ConversationLoadFailed {
+            window_id: None,
+            conversation_id: ConversationId::new(),
+        });
+        assert_eq!(state.resync_conversation_id(), Some(pending_id));
+
+        state.apply_core_event(CoreEvent::ConversationLoadFailed {
+            window_id: None,
             conversation_id: pending_id,
         });
         assert_eq!(state.pending_conversation_id, None);

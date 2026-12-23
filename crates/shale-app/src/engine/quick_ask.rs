@@ -299,6 +299,8 @@ pub(super) async fn run_quick_ask_stream(
 }
 
 pub(super) struct PromoteQuickAskRequest {
+    /// Window that asked for the promotion (`None` is the primary window).
+    pub(super) window_id: Option<WindowId>,
     pub(super) conversation_id: ConversationId,
     pub(super) prompt: String,
     pub(super) response: String,
@@ -313,6 +315,7 @@ pub(super) async fn handle_promote_quick_ask(
     req: PromoteQuickAskRequest,
 ) {
     let PromoteQuickAskRequest {
+        window_id,
         conversation_id,
         prompt,
         response,
@@ -397,8 +400,18 @@ pub(super) async fn handle_promote_quick_ask(
             }
         }
         Ok(Err(err)) => {
+            state.emit(CoreEvent::ConversationLoadFailed {
+                window_id,
+                conversation_id,
+            });
             state.notify(NotificationLevel::Error, "Promote Failed", format!("{err}"));
         }
-        Err(err) => tracing::error!(error = %err, "promote_quick_ask panicked"),
+        Err(err) => {
+            tracing::error!(error = %err, "promote_quick_ask panicked");
+            state.emit(CoreEvent::ConversationLoadFailed {
+                window_id,
+                conversation_id,
+            });
+        }
     }
 }

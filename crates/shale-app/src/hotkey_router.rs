@@ -184,7 +184,7 @@ mod tests {
                 gpui_kit::init(cx);
 
                 let primary_router = router.clone();
-                let primary_command = Arc::clone(&on_command);
+                let primary_command = on_command;
                 gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
                     let view = cx.new(|cx| {
                         ShaleRootView::with_state(
@@ -204,7 +204,7 @@ mod tests {
                     SecondaryWindowBridgeConfig {
                         event_broadcaster: events.clone(),
                         new_window_rx,
-                        on_command,
+                        on_window_command: Arc::new(|_, _| {}),
                         on_new_window: Arc::new(|_| {}),
                         rss_atomic: Arc::new(AtomicU64::new(0)),
                         deferred_secrets: secrets,

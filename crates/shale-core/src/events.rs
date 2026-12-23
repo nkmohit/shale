@@ -797,6 +797,13 @@ pub enum CoreEvent {
     },
     /// Full conversation tree loaded in response to selection or creation.
     ConversationLoaded { tree: Box<ConversationTree> },
+    /// A conversation that a window asked to open (by selection or promotion) could not
+    /// be loaded, so that window must stop waiting for it.
+    ConversationLoadFailed {
+        /// Window that asked for it; `None` is the primary window.
+        window_id: Option<WindowId>,
+        conversation_id: ConversationId,
+    },
     /// Conversation metadata (title, pin state, active leaf, timestamp) changed.
     ConversationUpdated { conversation: Conversation },
     /// Incremental sidebar upsert for a single conversation summary.

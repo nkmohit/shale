@@ -555,6 +555,7 @@ fn selection_superseding_commands(
         (
             "PromoteQuickAsk",
             AppCommand::PromoteQuickAsk {
+                conversation_id: None,
                 prompt: "Asked by B".into(),
                 response: "Answer".into(),
                 provider: ProviderKind::OpenAiCompatible,

@@ -30,9 +30,17 @@ const MAX_EVENTS_PER_TICK: usize = 64;
 
 /// Returns `false` for window-scoped [`CoreEvent`] variants that belong to a
 /// different window, avoiding unnecessary cross-window wakes and updates.
-fn should_deliver_event_to_window(event: &CoreEvent, target_window_id: WindowId) -> bool {
+fn should_deliver_event_to_window(
+    event: &CoreEvent,
+    target_window_id: WindowId,
+    is_primary: bool,
+) -> bool {
     match event {
         CoreEvent::SearchResults { window_id, .. } => *window_id == target_window_id,
+        // The engine knows the primary window as `None`.
+        CoreEvent::ConversationLoadFailed { window_id, .. } => {
+            window_id.map_or(is_primary, |id| id == target_window_id)
+        }
         _ => true,
     }
 }
@@ -40,7 +48,8 @@ fn should_deliver_event_to_window(event: &CoreEvent, target_window_id: WindowId)
 pub(crate) struct SecondaryWindowBridgeConfig {
     pub(crate) event_broadcaster: broadcast::Sender<CoreEvent>,
     pub(crate) new_window_rx: mpsc::UnboundedReceiver<Option<ConversationId>>,
-    pub(crate) command_sender: CommandSender,
+    /// Sends a command to the engine on behalf of the given secondary window.
+    pub(crate) on_window_command: Arc<dyn Fn(WindowId, AppCommand) + Send + Sync>,
     pub(crate) on_new_window: NewWindowCallback,
     pub(crate) rss_atomic: Arc<AtomicU64>,
     pub(crate) deferred_secrets: Arc<DeferredSecretStore>,
@@ -105,7 +114,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
     let SecondaryWindowBridgeConfig {
         event_broadcaster,
         mut new_window_rx,
-        command_sender,
+        on_window_command,
         on_new_window,
         rss_atomic,
         deferred_secrets,
@@ -125,15 +134,13 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             };
 
             let mut win_rx = event_broadcaster.subscribe();
+            let mut win_state = ShaleUiState::default();
+            let win_id = win_state.window_id;
             // Tag everything this window sends (including its own lag resyncs) so its
             // selections never supersede another window's in-flight load.
-            let window_id = WindowId::new();
-            let window_sender = command_sender.clone();
-            let on_command: CommandCallback = Arc::new(move |cmd: AppCommand| {
-                if let Err(err) = window_sender.send_from_window(window_id, cmd) {
-                    tracing::warn!(error = %err, "engine command channel closed");
-                }
-            });
+            let send_window_command = Arc::clone(&on_window_command);
+            let on_command: CommandCallback =
+                Arc::new(move |cmd: AppCommand| send_window_command(win_id, cmd));
             let win_cmd = Arc::clone(&on_command);
             let win_new_win = Arc::clone(&on_new_window);
             let win_rss = Arc::clone(&rss_atomic);
@@ -141,8 +148,6 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             let win_hotkeys = hotkey_router.clone();
             let win_stop = ui_stop.clone();
 
-            let mut win_state = ShaleUiState::default();
-            let win_id = win_state.window_id;
             win_state.multi_window_scoped = true;
             win_state.pending_conversation_id = target_conv;
             win_state.perf.rss_mb = rss_bytes_to_mb(win_rss.load(Ordering::Relaxed));
@@ -249,7 +254,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
 
                     let mut batch = Vec::with_capacity(8);
                     if let Some(ev) = first_event {
-                        if should_deliver_event_to_window(&ev, win_id) {
+                        if should_deliver_event_to_window(&ev, win_id, false) {
                             batch.push(ev);
                         }
                         let mut drained = 1usize;
@@ -257,7 +262,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
                             match win_rx.try_recv() {
                                 Ok(ev) => {
                                     drained += 1;
-                                    if should_deliver_event_to_window(&ev, win_id) {
+                                    if should_deliver_event_to_window(&ev, win_id, false) {
                                         batch.push(ev);
                                     }
                                 }
@@ -565,7 +570,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
             };
 
             let mut batch = Vec::with_capacity(8);
-            if should_deliver_event_to_window(&first_event, primary_window_id) {
+            if should_deliver_event_to_window(&first_event, primary_window_id, true) {
                 batch.push(first_event);
             }
             let mut drained = 1usize;
@@ -573,7 +578,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
                 match event_rx.try_recv() {
                     Ok(ev) => {
                         drained += 1;
-                        if should_deliver_event_to_window(&ev, primary_window_id) {
+                        if should_deliver_event_to_window(&ev, primary_window_id, true) {
                             batch.push(ev);
                         }
                     }
@@ -630,11 +635,29 @@ mod tests {
             message: "Shared event".into(),
         };
 
-        assert!(should_deliver_event_to_window(&ev_a, win_a));
-        assert!(!should_deliver_event_to_window(&ev_a, win_b));
-        assert!(should_deliver_event_to_window(&ev_b, win_b));
-        assert!(!should_deliver_event_to_window(&ev_b, win_a));
-        assert!(should_deliver_event_to_window(&shared, win_a));
-        assert!(should_deliver_event_to_window(&shared, win_b));
+        assert!(should_deliver_event_to_window(&ev_a, win_a, false));
+        assert!(!should_deliver_event_to_window(&ev_a, win_b, false));
+        assert!(should_deliver_event_to_window(&ev_b, win_b, false));
+        assert!(!should_deliver_event_to_window(&ev_b, win_a, false));
+        assert!(should_deliver_event_to_window(&shared, win_a, false));
+        assert!(should_deliver_event_to_window(&shared, win_b, false));
+    }
+
+    #[test]
+    fn failed_load_reaches_only_the_window_that_asked() {
+        let (window, other) = (WindowId::new(), WindowId::new());
+        let failed = |window_id| CoreEvent::ConversationLoadFailed {
+            window_id,
+            conversation_id: ConversationId::new(),
+        };
+
+        let secondary = failed(Some(window));
+        assert!(should_deliver_event_to_window(&secondary, window, false));
+        assert!(!should_deliver_event_to_window(&secondary, other, false));
+        assert!(!should_deliver_event_to_window(&secondary, other, true));
+
+        let primary = failed(None);
+        assert!(should_deliver_event_to_window(&primary, window, true));
+        assert!(!should_deliver_event_to_window(&primary, window, false));
     }
 }

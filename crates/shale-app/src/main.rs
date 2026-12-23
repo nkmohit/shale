@@ -22,7 +22,7 @@ use shale_app::{
     CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig, ShaleEngine, help_text, parse_args,
     seed_demo_data, version_text,
 };
-use shale_core::{AppCommand, ConversationId, SecretStore};
+use shale_core::{AppCommand, ConversationId, SecretStore, WindowId};
 use shale_store::secrets::DeferredSecretStore;
 use shale_ui::{CommandCallback, NewWindowCallback, apply_shale_dark, register_keybindings};
 use tokio::runtime::Builder as RuntimeBuilder;
@@ -120,6 +120,11 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
             tracing::warn!(error = %err, "engine command channel closed");
         }
     });
+    let on_window_command = Arc::new(move |window_id: WindowId, cmd: AppCommand| {
+        if let Err(err) = command_sender.send_from_window(window_id, cmd) {
+            tracing::warn!(error = %err, "engine command channel closed");
+        }
+    });
 
     let (new_window_tx, new_window_rx) = mpsc::unbounded_channel::<Option<ConversationId>>();
     let on_new_window: NewWindowCallback = Arc::new(move |conv_id: Option<ConversationId>| {
@@ -194,7 +199,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                 SecondaryWindowBridgeConfig {
                     event_broadcaster,
                     new_window_rx,
-                    command_sender,
+                    on_window_command,
                     on_new_window: Arc::clone(&on_new_window),
                     rss_atomic: Arc::clone(&rss_atomic),
                     deferred_secrets: Arc::clone(&deferred_secrets),

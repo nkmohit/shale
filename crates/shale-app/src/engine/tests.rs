@@ -4,6 +4,7 @@ use super::conversations::{
 };
 use super::import_export::resolve_export_path;
 use super::providers::{ProviderCacheKey, resolve_preset_for_config, select_provider_config};
+use super::quick_ask::{PromoteQuickAskRequest, handle_promote_quick_ask};
 use super::settings::{
     handle_delete_prompt_template, handle_record_prompt_template_use, handle_save_prompt_template,
 };
@@ -893,6 +894,56 @@ async fn assert_next_send_keeps_reply(
 /// Issue #481: a stream finishing around `SelectConversation`'s SQLite read must not leave
 /// the `Streaming` snapshot in the cache.
 #[tokio::test]
+async fn failed_selection_and_promotion_name_the_conversation_and_window() {
+    fn failed_loads(
+        rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    ) -> Vec<(Option<WindowId>, ConversationId)> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|event| match event {
+                CoreEvent::ConversationLoadFailed {
+                    window_id,
+                    conversation_id,
+                } => Some((window_id, conversation_id)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    let (state, mut event_rx) = test_engine_state();
+    let window_id = Some(WindowId::new());
+
+    let missing_id = ConversationId::new();
+    let superseded = state.begin_selection(window_id);
+    let selection = state.begin_selection(window_id);
+    handle_select_conversation(&state, missing_id, superseded).await;
+    assert!(failed_loads(&mut event_rx).is_empty());
+    handle_select_conversation(&state, missing_id, selection).await;
+    assert_eq!(failed_loads(&mut event_rx), [(window_id, missing_id)]);
+
+    // Saving fails because the conversation id is already taken.
+    let existing = Conversation::new("Existing");
+    state
+        .store
+        .create_conversation(&existing)
+        .expect("create conversation");
+    handle_promote_quick_ask(
+        &state,
+        PromoteQuickAskRequest {
+            window_id,
+            conversation_id: existing.id,
+            prompt: "Question".into(),
+            response: "Answer".into(),
+            provider: ProviderKind::OpenAi,
+            model_id: "gpt-4.1".into(),
+            usage: None,
+            latency: None,
+        },
+    )
+    .await;
+    assert_eq!(failed_loads(&mut event_rx), [(window_id, existing.id)]);
+}
+
+#[tokio::test]
 async fn select_cache_miss_racing_stream_finish_keeps_completed_reply() {
     #[derive(Debug, Clone, Copy)]
     enum Finish {
@@ -915,14 +966,17 @@ async fn select_cache_miss_racing_stream_finish_keeps_completed_reply() {
         match finish {
             Finish::BeforeLoad => {
                 reply.finish();
-                handle_select_conversation(&state, conversation_id, 0).await;
+                handle_select_conversation(&state, conversation_id, state.current_selection(None))
+                    .await;
             }
             Finish::BetweenLoadAndCacheInsert => {
                 reply.finish_after_next_tree_load();
-                handle_select_conversation(&state, conversation_id, 0).await;
+                handle_select_conversation(&state, conversation_id, state.current_selection(None))
+                    .await;
             }
             Finish::AfterSelect => {
-                handle_select_conversation(&state, conversation_id, 0).await;
+                handle_select_conversation(&state, conversation_id, state.current_selection(None))
+                    .await;
                 reply.finish();
             }
         }
