@@ -7307,6 +7307,7 @@ dependencies = [
  "image",
  "serde_json",
  "shale-core",
+ "tracing",
  "uuid",
 ]
 

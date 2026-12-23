@@ -83,7 +83,7 @@ Captured on `2026-12-19` on Ubuntu 24.04.5 LTS (`x86_64`, `rustc 1.100.1`, `RUST
 
 - **Dependency deduplication & pruning**:
   - Replaced Linux `keyring` (`async-secret-service` + `crypto-rust`, which pulled `secret-service v4.0.0`, `zbus v4.4.0`, `zvariant v4.2.0`, and an older RustCrypto stack `aes 0.8` / `cbc 0.1` / `cipher 0.4` / `digest 0.10` / `hkdf 0.12` / `hmac 0.12` / `sha1 0.10` / `sha2 0.10`) with the `oo7 v0.7.3` Secret Service crate already linked by `gpui_platform_linux`, while keeping `keyring` (`apple-native`, `windows-native`) on macOS and Windows.
-  - Aligned `dirs` to `6` (matching `zed-font-kit` / `shellexpand`), dropped the unused `charset` feature from `reqwest`, removed unused direct dependencies from `shale-mcp` (`serde`, `uuid`) and `shale-ui` (`tracing`), and moved test-only `reqwest` in `shale-bench` to `[dev-dependencies]`.
+  - Aligned `dirs` to `6` (matching `zed-font-kit` / `shellexpand`), dropped the unused `charset` feature from `reqwest`, removed unused direct dependencies from `shale-mcp` (`serde`, `uuid`), and moved test-only `reqwest` in `shale-bench` to `[dev-dependencies]`.
 - **Size-optimized release profile**:
   - Switched global `[profile.release]` from `opt-level = 3` to `opt-level = "s"` while retaining `opt-level = 3` overrides for hot domain/storage/streaming crates (`shale-core`, `shale-store`, `shale-providers`, `rusqlite`, `libsqlite3-sys`). All deterministic and headless GPUI `shale-bench` budgets pass with this profile. Latency under `opt-level = "s"` and `opt-level = 3` has not been compared on one machine, so a cost within the budgets is not ruled out.
 
