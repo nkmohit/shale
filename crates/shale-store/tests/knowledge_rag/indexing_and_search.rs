@@ -684,6 +684,7 @@ fn files_that_cannot_be_indexed_are_reported_with_reasons() {
     fs::write(root.join("big.md"), &oversized).unwrap();
     fs::write(root.join("blank.md"), " \n").unwrap();
     fs::write(root.join("data.txt"), b"\x00\x01\x02\xff").unwrap();
+    fs::write(root.join("latin1.txt"), b"caf\xe9\n").unwrap();
     fs::write(root.join("scan.pdf"), b"%PDF-1.4\nno text here\n%%EOF\n").unwrap();
     fs::write(root.join("zero.md"), "").unwrap();
 
@@ -702,6 +703,7 @@ fn files_that_cannot_be_indexed_are_reported_with_reasons() {
     let expected: Vec<(String, _)> = [
         ("big.md", KnowledgeSkipReason::TooLarge),
         ("data.txt", KnowledgeSkipReason::Binary),
+        ("latin1.txt", KnowledgeSkipReason::Binary),
         ("scan.pdf", KnowledgeSkipReason::ExtractFailed),
         ("blank.md", KnowledgeSkipReason::Empty),
         ("zero.md", KnowledgeSkipReason::Empty),
@@ -735,7 +737,7 @@ fn files_that_cannot_be_indexed_are_reported_with_reasons() {
         .index_report
         .clone()
         .unwrap();
-    assert_eq!(report.failed_count, 6);
+    assert_eq!(report.failed_count, 7);
     assert_eq!(report.online_only_count, 0);
     assert!(!report.truncated);
     assert_eq!(report.skipped_files, second.skipped_files);

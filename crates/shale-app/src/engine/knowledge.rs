@@ -631,6 +631,7 @@ mod tests {
                 doc_count: 0,
                 chunk_count: 0,
                 last_indexed_at: None,
+                index_report: None,
             })
             .collect();
         let names = distinct_folder_names(stored, Some(Path::new("/Users/sam")));

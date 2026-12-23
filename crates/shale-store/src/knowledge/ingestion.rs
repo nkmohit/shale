@@ -1,13 +1,13 @@
 //! Safe folder traversal, symlink-protected file reads, scoped ignore rules, and text extraction.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::UNIX_EPOCH;
 
-use shale_core::KnowledgeSkipReason;
+use shale_core::{KnowledgeSkipReason, KnowledgeSkippedFile};
 
 use crate::error::StoreResult;
 
@@ -23,6 +23,8 @@ use super::{
 
 pub(super) struct DiscoveredFile {
     pub(super) path: PathBuf,
+    /// Forward-slash-normalized path below the root.
+    pub(super) relative_path: String,
     pub(super) is_pdf: bool,
 }
 
@@ -31,32 +33,135 @@ pub(super) struct DiscoveredFile {
 pub(super) struct FolderWalk {
     /// Candidate files in sorted path order.
     pub(super) files: Vec<DiscoveredFile>,
-    /// Relative paths of directories that could not be listed (`""` is the root).
-    pub(super) unreadable_dirs: Vec<String>,
-    /// Relative paths of directories whose subtree was not fully listed, either
-    /// unreadable or beyond a walk limit. A file missing from `files` below one
-    /// of these is not known to be gone.
+    /// Files and directories the walk could not take in, with the reason.
+    pub(super) skipped: Vec<KnowledgeSkippedFile>,
+    /// Relative paths of directories (`""` is the root) whose subtree was not fully
+    /// listed: unreadable, beyond a walk limit, or with unknown ignore rules. A
+    /// file missing from `files` below one of these is not known to be gone.
     pub(super) unlisted_dirs: HashSet<String>,
+    /// Device of every directory that was there when the walk reached it, or `None`
+    /// if the directory had vanished between its parent's listing and that moment.
+    seen_dirs: HashMap<String, Option<u64>>,
     /// Whether the walk stopped at the file or directory limit.
     pub(super) truncated: bool,
 }
 
 impl FolderWalk {
+    fn skip(&mut self, relative_path: String, reason: KnowledgeSkipReason) {
+        self.skipped.push(KnowledgeSkippedFile {
+            relative_path,
+            reason,
+            earlier_passages_kept: false,
+        });
+    }
+
     fn mark_unreadable(&mut self, dir_rel: String) {
-        self.unlisted_dirs.insert(dir_rel.clone());
-        self.unreadable_dirs.push(dir_rel);
+        let shown = if dir_rel.is_empty() { "." } else { &dir_rel };
+        self.skip(format!("{shown}/"), KnowledgeSkipReason::Unreadable);
+        self.unlisted_dirs.insert(dir_rel);
+    }
+
+    /// Records a directory that failed with `err` after its parent had listed it.
+    fn mark_failed(&mut self, dir_rel: String, err: &std::io::Error) {
+        if is_missing(err) {
+            self.seen_dirs.insert(dir_rel, None);
+        } else {
+            self.mark_unreadable(dir_rel);
+        }
     }
 
     /// Whether `rel_path` lies below a directory that was not fully listed.
     pub(super) fn is_below_unlisted_dir(&self, rel_path: &str) -> bool {
-        let mut current = rel_path;
-        while let Some(slash) = current.rfind('/') {
-            current = &current[..slash];
-            if self.unlisted_dirs.contains(current) {
-                return true;
+        ancestor_dirs(rel_path).any(|dir| self.unlisted_dirs.contains(dir))
+    }
+
+    /// Whether `rel_path` lies below a directory that vanished during the walk.
+    pub(super) fn is_below_vanished_dir(&self, rel_path: &str) -> bool {
+        ancestor_dirs(rel_path).any(|dir| self.seen_dirs.get(dir) == Some(&None))
+    }
+
+    /// Whether "not found" for a file in `dir_rel` proves that the user deleted it.
+    ///
+    /// A disconnected drive or network share gives the same error, so the directory
+    /// must be listable now and still be on the device the walk saw. A directory
+    /// that itself is gone counts as deleted only if this run never saw it and its
+    /// parent passes the same check. One that vanished during the run may come
+    /// back, and the next run decides about it.
+    pub(super) fn absence_proves_deletion(&self, root: &Path, dir_rel: &str) -> bool {
+        let dir = if dir_rel.is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(dir_rel)
+        };
+        let seen_device = self.seen_dirs.get(dir_rel);
+        match fs::read_dir(&dir) {
+            Ok(mut entries) => {
+                !matches!(entries.next(), Some(Err(_)))
+                    && seen_device.is_none_or(|device| {
+                        device.is_some()
+                            && *device == DirIdentity::of(&dir).ok().map(|id| id.device)
+                    })
             }
+            Err(err) if is_missing(&err) && seen_device.is_none() && !dir_rel.is_empty() => {
+                self.absence_proves_deletion(root, parent_dir(dir_rel))
+            }
+            Err(_) => false,
         }
-        self.unlisted_dirs.contains("")
+    }
+}
+
+/// Relative path of the directory that holds `rel_path` (`""` is the root).
+pub(super) fn parent_dir(rel_path: &str) -> &str {
+    rel_path.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+/// Relative paths of all directories above `rel_path`, ending with the root `""`.
+pub(super) fn ancestor_dirs(rel_path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(parent_dir(rel_path)), |dir| {
+        (!dir.is_empty()).then(|| parent_dir(dir))
+    })
+}
+
+/// Tells a directory apart from another one that appears at the same path, such as
+/// the empty mount point that stays behind when a drive is unmounted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct DirIdentity {
+    device: u64,
+    file: u64,
+}
+
+impl DirIdentity {
+    pub(super) fn of(path: &Path) -> std::io::Result<Self> {
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_dir() {
+            return Err(ErrorKind::NotADirectory.into());
+        }
+        Ok(Self::from_metadata(&meta))
+    }
+
+    #[cfg(unix)]
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            device: meta.dev(),
+            file: meta.ino(),
+        }
+    }
+
+    /// The standard library has no stable access to the volume serial number and
+    /// file index, so the creation time has to stand in for them.
+    #[cfg(windows)]
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        use std::os::windows::fs::MetadataExt;
+        Self {
+            device: 0,
+            file: meta.creation_time(),
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn from_metadata(_meta: &fs::Metadata) -> Self {
+        Self { device: 0, file: 0 }
     }
 }
 
@@ -118,9 +223,7 @@ pub(super) fn walk_indexable_files_with_limits(
         let dir_meta = match fs::symlink_metadata(&dir) {
             Ok(meta) => meta,
             Err(err) => {
-                if !is_missing(&err) {
-                    walk.mark_unreadable(dir_rel);
-                }
+                walk.mark_failed(dir_rel, &err);
                 continue;
             }
         };
@@ -130,9 +233,7 @@ pub(super) fn walk_indexable_files_with_limits(
         let canonical_dir = match fs::canonicalize(&dir) {
             Ok(canonical) => canonical,
             Err(err) => {
-                if !is_missing(&err) {
-                    walk.mark_unreadable(dir_rel);
-                }
+                walk.mark_failed(dir_rel, &err);
                 continue;
             }
         };
@@ -140,7 +241,8 @@ pub(super) fn walk_indexable_files_with_limits(
             continue;
         }
 
-        let active_rules = load_scoped_ignore_rules(root, &dir, &dir_rel, &inherited_rules);
+        let device = DirIdentity::from_metadata(&dir_meta).device;
+        walk.seen_dirs.insert(dir_rel.clone(), Some(device));
 
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
@@ -148,9 +250,18 @@ pub(super) fn walk_indexable_files_with_limits(
             // reporting an empty folder.
             Err(err) if dir_rel.is_empty() => return Err(err.into()),
             Err(err) => {
-                if !is_missing(&err) {
-                    walk.mark_unreadable(dir_rel);
-                }
+                walk.mark_failed(dir_rel, &err);
+                continue;
+            }
+        };
+        let active_rules = match load_scoped_ignore_rules(root, &dir, &dir_rel, &inherited_rules) {
+            Ok(rules) => rules,
+            Err(ignore_name) => {
+                walk.skip(
+                    join_relative(&dir_rel, ignore_name),
+                    KnowledgeSkipReason::IgnoreFileUnavailable,
+                );
+                walk.unlisted_dirs.insert(dir_rel);
                 continue;
             }
         };
@@ -176,25 +287,34 @@ pub(super) fn walk_indexable_files_with_limits(
                 continue;
             }
             let file_name = entry.file_name();
-            let Some(name_str) = file_name.to_str() else {
-                continue;
-            };
+            // The rules below also apply to a name that is not valid Unicode, so that
+            // only files the user would expect in the index are reported.
+            let lossy_name = file_name.to_string_lossy();
+            let is_valid_name = file_name.to_str().is_some();
+            // Before macOS 14, iCloud Drive replaces an evicted `notes.md` with a
+            // hidden `.notes.md.icloud`.
+            let evicted_name = lossy_name
+                .strip_prefix('.')
+                .and_then(|name| name.strip_suffix(".icloud"))
+                .filter(|_| file_type.is_file());
+            let name_str = evicted_name.unwrap_or(&lossy_name);
             let entry_path = entry.path();
-            let Some(rel_path) = normalize_relative_path(root, &entry_path) else {
-                continue;
-            };
+            let rel_path = join_relative(&dir_rel, name_str);
 
             if file_type.is_dir() {
-                if depth >= max_depth {
-                    continue;
-                }
                 if name_str.starts_with('.') || SKIPPED_DIRS.contains(&name_str) {
                     continue;
                 }
                 if is_ignored_by_rules(&active_rules, &rel_path, true) {
                     continue;
                 }
-                child_dirs.push(entry_path);
+                if !is_valid_name {
+                    walk.skip(format!("{rel_path}/"), KnowledgeSkipReason::UnsupportedName);
+                } else if depth >= max_depth {
+                    walk.skip(format!("{rel_path}/"), KnowledgeSkipReason::TooDeep);
+                } else {
+                    child_dirs.push(entry_path);
+                }
             } else if file_type.is_file() {
                 if name_str.starts_with('.') || is_sensitive_file_name(name_str) {
                     continue;
@@ -202,19 +322,23 @@ pub(super) fn walk_indexable_files_with_limits(
                 if is_ignored_by_rules(&active_rules, &rel_path, false) {
                     continue;
                 }
-                let Some(ext) = entry_path.extension().and_then(|e| e.to_str()) else {
+                let Some(ext) = Path::new(name_str).extension().and_then(|e| e.to_str()) else {
                     continue;
                 };
                 let ext_lower = ext.to_ascii_lowercase();
-                if ext_lower == "pdf" {
+                let is_pdf = ext_lower == "pdf";
+                if !is_pdf && !TEXT_EXTENSIONS.contains(&ext_lower.as_str()) {
+                    continue;
+                }
+                if !is_valid_name {
+                    walk.skip(rel_path, KnowledgeSkipReason::UnsupportedName);
+                } else if evicted_name.is_some() {
+                    walk.skip(rel_path, KnowledgeSkipReason::OnlineOnly);
+                } else {
                     child_files.push(DiscoveredFile {
                         path: entry_path,
-                        is_pdf: true,
-                    });
-                } else if TEXT_EXTENSIONS.contains(&ext_lower.as_str()) {
-                    child_files.push(DiscoveredFile {
-                        path: entry_path,
-                        is_pdf: false,
+                        relative_path: rel_path,
+                        is_pdf,
                     });
                 }
             }
@@ -244,7 +368,7 @@ pub(super) fn walk_indexable_files_with_limits(
 }
 
 /// Whether an I/O error means that the path no longer exists.
-fn is_missing(err: &std::io::Error) -> bool {
+pub(super) fn is_missing(err: &std::io::Error) -> bool {
     matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
@@ -300,7 +424,8 @@ fn is_online_only(_meta: &fs::Metadata) -> bool {
     false
 }
 
-/// Checks everything about a file that its metadata alone can rule out.
+/// Checks everything about a file that its metadata alone can rule out, including
+/// that reading it would download it.
 fn check_metadata(meta: &fs::Metadata, max_bytes: u64) -> Result<(), KnowledgeSkipReason> {
     if !meta.is_file() {
         Err(KnowledgeSkipReason::Unreadable)
@@ -308,6 +433,8 @@ fn check_metadata(meta: &fs::Metadata, max_bytes: u64) -> Result<(), KnowledgeSk
         Err(KnowledgeSkipReason::Empty)
     } else if meta.len() > max_bytes {
         Err(KnowledgeSkipReason::TooLarge)
+    } else if is_online_only(meta) {
+        Err(KnowledgeSkipReason::OnlineOnly)
     } else {
         Ok(())
     }
@@ -319,11 +446,7 @@ pub(super) fn check_indexable_without_reading(
     max_bytes: u64,
 ) -> Result<(), KnowledgeSkipReason> {
     let meta = fs::symlink_metadata(path).map_err(|_| KnowledgeSkipReason::Unreadable)?;
-    check_metadata(&meta, max_bytes)?;
-    if is_online_only(&meta) {
-        return Err(KnowledgeSkipReason::OnlineOnly);
-    }
-    Ok(())
+    check_metadata(&meta, max_bytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -440,31 +563,9 @@ pub(super) fn stat_file_safely_within_root(
 }
 
 /// Safely reads a regular file guaranteed to reside inside `canonical_root`
-/// without following symlinks at any path component or during `open`.
-///
-/// This downloads online-only files. It is meant for ignore files, whose rules
-/// must apply even when only a cloud copy is left; documents go through
-/// [`read_document_within_root`].
+/// without following symlinks at any path component or during `open`. Never
+/// downloads an online-only file. The error says why the file was not read.
 pub(super) fn read_file_safely_within_root(
-    canonical_root: &Path,
-    file_path: &Path,
-    max_bytes: u64,
-) -> Option<(Vec<u8>, fs::Metadata)> {
-    read_regular_file_within_root(canonical_root, file_path, max_bytes).ok()
-}
-
-/// Like [`read_file_safely_within_root`], but never downloads an online-only
-/// file, and says why a document cannot be read.
-pub(super) fn read_document_within_root(
-    canonical_root: &Path,
-    file_path: &Path,
-    max_bytes: u64,
-) -> Result<(Vec<u8>, fs::Metadata), KnowledgeSkipReason> {
-    check_indexable_without_reading(file_path, max_bytes)?;
-    read_regular_file_within_root(canonical_root, file_path, max_bytes)
-}
-
-fn read_regular_file_within_root(
     canonical_root: &Path,
     file_path: &Path,
     max_bytes: u64,
@@ -554,20 +655,32 @@ impl IgnoreRule {
     }
 }
 
+/// Ignore rules that apply in `dir`. Fails with the name of an ignore file that
+/// exists but is online-only or unreadable: without its rules, files that the user
+/// excluded could be indexed and sent to a model.
 pub(super) fn load_scoped_ignore_rules(
     canonical_root: &Path,
     dir: &Path,
     rel_dir: &str,
     inherited: &Rc<Vec<IgnoreRule>>,
-) -> Rc<Vec<IgnoreRule>> {
+) -> Result<Rc<Vec<IgnoreRule>>, &'static str> {
     let mut loaded: Option<Vec<IgnoreRule>> = None;
     for ignore_name in [".gitignore", ".shaleignore"] {
         let ignore_path = dir.join(ignore_name);
-        let Some((bytes, _)) =
-            read_file_safely_within_root(canonical_root, &ignore_path, MAX_IGNORE_FILE_BYTES)
-        else {
-            continue;
-        };
+        let bytes =
+            match read_file_safely_within_root(canonical_root, &ignore_path, MAX_IGNORE_FILE_BYTES)
+            {
+                Ok((bytes, _)) => bytes,
+                Err(reason) => {
+                    // `.name.icloud` is how macOS before 14 marks an evicted file.
+                    let is_evicted =
+                        || may_still_exist(&dir.join(format!(".{ignore_name}.icloud")));
+                    if reason.is_temporary() && (may_still_exist(&ignore_path) || is_evicted()) {
+                        return Err(ignore_name);
+                    }
+                    continue;
+                }
+            };
         let Ok(content) = std::str::from_utf8(&bytes) else {
             continue;
         };
@@ -575,10 +688,10 @@ pub(super) fn load_scoped_ignore_rules(
         parse_ignore_rules(rel_dir, content, rules);
     }
 
-    match loaded {
+    Ok(match loaded {
         Some(rules) => Rc::new(rules),
         None => Rc::clone(inherited),
-    }
+    })
 }
 
 pub(super) fn parse_ignore_rules(base_dir: &str, content: &str, out: &mut Vec<IgnoreRule>) {
@@ -845,7 +958,15 @@ pub(super) fn glob_match_segment(pattern: &str, text: &str) -> bool {
     prev[m]
 }
 
-pub(super) fn normalize_relative_path(root: &Path, path: &Path) -> Option<String> {
+fn join_relative(dir_rel: &str, name: &str) -> String {
+    if dir_rel.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{dir_rel}/{name}")
+    }
+}
+
+fn normalize_relative_path(root: &Path, path: &Path) -> Option<String> {
     let rel = path.strip_prefix(root).ok()?;
     let mut parts = Vec::new();
     for comp in rel.components() {
@@ -866,7 +987,7 @@ pub(super) fn extract_utf8_text(bytes: &[u8]) -> Result<String, KnowledgeSkipRea
     if bytes.contains(&0) {
         return Err(KnowledgeSkipReason::Binary);
     }
-    let text = std::str::from_utf8(bytes).map_err(|_| KnowledgeSkipReason::ExtractFailed)?;
+    let text = std::str::from_utf8(bytes).map_err(|_| KnowledgeSkipReason::Binary)?;
     if text.trim().is_empty() {
         Err(KnowledgeSkipReason::Empty)
     } else {

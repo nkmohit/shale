@@ -5195,7 +5195,7 @@ impl ShaleRootView {
                                                     div()
                                                         .flex_shrink_0()
                                                         .text_color(p.muted_foreground)
-                                                        .child(file.reason.label()),
+                                                        .child(file.status_text()),
                                                 )
                                         }))
                                         .when(unlisted > 0, |this| {

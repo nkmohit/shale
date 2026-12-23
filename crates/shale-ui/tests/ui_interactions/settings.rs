@@ -1190,6 +1190,7 @@ fn knowledge_folder_row_shows_limit_and_opens_skipped_files(cx: &mut TestAppCont
                             skipped_files: vec![shale_core::KnowledgeSkippedFile {
                                 relative_path: "big.md".into(),
                                 reason: shale_core::KnowledgeSkipReason::TooLarge,
+                                earlier_passages_kept: false,
                             }],
                             failed_count: 1,
                             online_only_count: 2,

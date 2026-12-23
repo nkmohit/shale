@@ -347,16 +347,24 @@ pub struct KnowledgeFolderSummary {
 pub enum KnowledgeSkipReason {
     /// Larger than the per-file size cap.
     TooLarge,
-    /// Holds NUL bytes, so it is not plain text in a supported encoding.
+    /// Is not UTF-8 text: a binary file, or text in another encoding.
     Binary,
     /// Holds no visible text.
     Empty,
-    /// Could not be opened or read, for example locked or access denied.
+    /// Could not be opened or read, for example locked, access denied, or on a
+    /// drive that disappeared during the run.
     Unreadable,
-    /// Was read, but no text could be extracted (image-only PDF, invalid UTF-8).
+    /// Was read, but no text could be extracted, for example an image-only PDF.
     ExtractFailed,
     /// Its content lives only in cloud storage, and reading it would download it.
     OnlineOnly,
+    /// An ignore file that is online-only or cannot be read. Its directory is not
+    /// scanned, because files the user excluded could end up in the index.
+    IgnoreFileUnavailable,
+    /// The name is not valid Unicode, so the index cannot store the path.
+    UnsupportedName,
+    /// A directory nested deeper than the scan goes.
+    TooDeep,
 }
 
 impl KnowledgeSkipReason {
@@ -367,9 +375,14 @@ impl KnowledgeSkipReason {
             Self::TooLarge => "Larger than 2 MiB",
             Self::Binary => "Binary file or unsupported text encoding",
             Self::Empty => "No text in the file",
-            Self::Unreadable => "Could not be read (locked or access denied)",
+            Self::Unreadable => "Could not be read (for example locked or access denied)",
             Self::ExtractFailed => "No text could be extracted",
             Self::OnlineOnly => "Online-only, not downloaded",
+            Self::IgnoreFileUnavailable => {
+                "Folder not scanned: this ignore file is online-only or could not be read"
+            }
+            Self::UnsupportedName => "Name is not valid Unicode",
+            Self::TooDeep => "Folder is nested too deeply",
         }
     }
 
@@ -377,16 +390,37 @@ impl KnowledgeSkipReason {
     /// indexed from it earlier are still worth keeping.
     #[must_use]
     pub const fn is_temporary(self) -> bool {
-        matches!(self, Self::Unreadable | Self::OnlineOnly)
+        matches!(
+            self,
+            Self::Unreadable | Self::OnlineOnly | Self::IgnoreFileUnavailable
+        )
     }
 }
 
-/// One file (or unreadable directory, with a trailing `/`) left out of an index run.
+/// One file (or directory, with a trailing `/`) left out of an index run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KnowledgeSkippedFile {
     /// Forward-slash-normalized path relative to the knowledge folder root.
     pub relative_path: String,
     pub reason: KnowledgeSkipReason,
+    /// Whether passages from an earlier run, of this file or of files in this
+    /// directory, are still in the index and can appear in answers.
+    #[serde(default)]
+    pub earlier_passages_kept: bool,
+}
+
+impl KnowledgeSkippedFile {
+    /// Text shown next to the path: the reason, and whether answers can still
+    /// quote what an earlier run indexed.
+    #[must_use]
+    pub fn status_text(&self) -> String {
+        let reason = self.reason.label();
+        if self.earlier_passages_kept {
+            format!("{reason} · last indexed version still used")
+        } else {
+            reason.to_owned()
+        }
+    }
 }
 
 /// What the last index run of a knowledge folder left out, and why.
@@ -1072,4 +1106,24 @@ pub enum CoreEvent {
         title: String,
         message: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skipped_file_text_says_when_earlier_passages_are_still_used() {
+        let mut file = KnowledgeSkippedFile {
+            relative_path: "notes.md".into(),
+            reason: KnowledgeSkipReason::OnlineOnly,
+            earlier_passages_kept: false,
+        };
+        assert_eq!(file.status_text(), "Online-only, not downloaded");
+        file.earlier_passages_kept = true;
+        assert_eq!(
+            file.status_text(),
+            "Online-only, not downloaded · last indexed version still used"
+        );
+    }
 }

@@ -87,21 +87,25 @@ During `index_knowledge_folder`, Shale walks the canonical folder root in determ
 | PDF documents | `pdf` | Pure-Rust best-effort text extractor (`extract_pdf_text`): decodes uncompressed and `FlateDecode` content streams (decompression capped at 8 MiB per stream and 8 MiB per document); streams using other filters are skipped; font encodings and `ToUnicode` maps are not applied (see [#553](https://github.com/nkmohit/shale/issues/553)) |
 
 - **2 MiB per-file cap (`MAX_INDEXABLE_FILE_BYTES = 2 * 1024 * 1024`)**: Empty files (`0 B`) and files larger than `2 MiB` are never loaded into the index.
-- **10,000 documents per folder (`MAX_INDEXABLE_FILES`)**: The limit counts indexed documents, so files that cannot be indexed take no slot. At the limit, already indexed files keep their place and new files are left out. Files over the limit are counted by name and size without being read. Settings then shows "Indexed 10,000 of 12,000 files (limit reached)". Exclude files with `.shaleignore`, or add smaller subfolders instead, to index the rest. A single walk visits at most 20,000 directories and lists at most 100,000 files; if it stops there, the total is shown as "at least", and indexed files in the unvisited part are kept unless they were deleted.
-- **Online-only cloud files are not downloaded**: OneDrive Files On-Demand placeholders (Windows) and evicted iCloud Drive files (macOS) are recognized by their file attributes, reported, and skipped. Make them available offline and click **Reindex** to index them. Only `.gitignore` and `.shaleignore` files are still read when online-only, because their rules must apply.
+- **10,000 documents per folder (`MAX_INDEXABLE_FILES`)**: The limit counts indexed documents, so files that cannot be indexed take no slot. At the limit, already indexed files keep their place and new files are left out. Files over the limit are counted by name and size without being read. Settings then shows "Indexed 10,000 of 12,000 files (limit reached)". Exclude files with `.shaleignore`, or add smaller subfolders instead, to index the rest. A single walk visits at most 20,000 directories and lists at most 100,000 files; if it stops there, the total is shown as "at least", and indexed files in the unvisited part are kept as they are unless they were deleted: edits and new ignore rules there take effect only when the walk reaches them again.
+- **Online-only cloud files are not downloaded**: OneDrive Files On-Demand placeholders (Windows) and evicted iCloud Drive files (macOS) are recognized by their file attributes, reported, and skipped. Make them available offline and click **Reindex** to index them. Before macOS 14, iCloud Drive replaces an evicted file with a hidden `.name.icloud` file, which is recognized too. Shale only lists folders, for which the cloud provider may fetch file names, but never contents.
+- **Ignore files that cannot be read**: If a `.gitignore` or `.shaleignore` file is online-only, locked, or not accessible, its rules are unknown. Shale then does not scan its folder and the folders below it, so that excluded files are not indexed by mistake. The ignore file is listed in the report, and passages indexed earlier are kept.
 
 ### Files That Could Not Be Indexed
 
-Each run records every eligible file it left out in `IndexStats.skipped_files`, separate from `IndexStats.files_unchanged`. The folder row in **Settings → Data** shows "N files could not be indexed", which opens a list of paths and reasons (up to 200 are stored, failures first):
+Each run records every eligible file it left out in `IndexStats.skipped_files`, separate from `IndexStats.files_unchanged`. The folder row in **Settings → Data** shows "N files could not be indexed", which opens a list of paths and reasons (up to 200 are stored, failures first). A line ends with "last indexed version still used" if answers can still quote passages from an earlier run:
 
 | `KnowledgeSkipReason` | Cause | Passages indexed earlier |
 | --- | --- | --- |
 | `TooLarge` | Larger than 2 MiB | Removed |
-| `Binary` | Contains NUL bytes (including UTF-16 text) | Removed |
+| `Binary` | Not UTF-8 text: a binary file, or text in another encoding such as UTF-16 or Windows-1252 | Removed |
 | `Empty` | No visible text | Removed |
-| `ExtractFailed` | Invalid UTF-8, or a PDF without extractable text (for example a scan) | Removed |
-| `Unreadable` | Locked or access denied; also listed for a directory, with a trailing `/` | Kept |
+| `ExtractFailed` | A PDF without extractable text (for example a scan) | Removed |
+| `Unreadable` | For example locked, access denied, or on a drive that disappeared during the run; also listed for a directory, with a trailing `/` | Kept |
 | `OnlineOnly` | Content is only in cloud storage | Kept |
+| `IgnoreFileUnavailable` | An ignore file that cannot be read, so its folder was not scanned | Kept |
+| `UnsupportedName` | The file or folder name is not valid Unicode | Never indexed |
+| `TooDeep` | A folder more than 32 levels below the root | Never indexed |
 
 ### Incremental Hashing & Atomic Commits
 
@@ -109,7 +113,7 @@ Every eligible file is read, hashed, chunked, and vectorized **outside** the SQL
 
 1. **Deterministic 128-bit FNV-1a `content_hash`**: If a file's relative path already exists in `knowledge_documents` with the same hash (and matching `semantic_model` when a `KnowledgeEmbedder` is active), it is skipped (`IndexStats.files_unchanged`).
 2. **Atomic update on edit**: Modified files have their old `knowledge_chunks` deleted and replaced in one SQLite transaction.
-3. **Pruning**: Files previously stored in `knowledge_documents` that no longer appear on disk, or whose current content cannot be indexed, are pruned from `knowledge_chunks`, `knowledge_chunks_fts`, and `knowledge_documents` (`IndexStats.files_removed`).
+3. **Pruning**: Files previously stored in `knowledge_documents` that no longer appear on disk, or whose current content cannot be indexed, are pruned from `knowledge_chunks`, `knowledge_chunks_fts`, and `knowledge_documents` (`IndexStats.files_removed`). "Not found" counts as deleted only if the file's folder can be listed at that moment and is still on the same device. If a drive or network share disconnects during a run, its passages are kept: when the whole folder is gone the run fails and changes nothing, and when a subfolder is gone its files are reported as `Unreadable`. A subfolder that is still missing when the next run starts counts as deleted.
 4. **Automatic FTS5 optimization**: Whenever a run writes `>= 64` chunks or removes `>= 32` files, Shale runs `INSERT INTO knowledge_chunks_fts(knowledge_chunks_fts) VALUES('optimize')`.
 
 ---
