@@ -1061,11 +1061,11 @@ async fn folder_turned_off_but_not_saved_stays_out_of_retrieval_and_forks() {
         state.store.create_conversation(c).unwrap();
     }
     let selected = |id| state.selected_knowledge_folder_ids_blocking(id).unwrap();
-    assert_eq!(selected(conversation.id), [folder.id.clone()]);
+    assert_eq!(selected(conversation.id), std::slice::from_ref(&folder.id));
 
     state.track_unsaved_knowledge_exclusion(conversation.id, folder.id.clone(), Some(false), false);
     assert!(selected(conversation.id).is_empty());
-    assert_eq!(selected(fork.id), [folder.id.clone()]);
+    assert_eq!(selected(fork.id), std::slice::from_ref(&folder.id));
     state.copy_unsaved_knowledge_exclusions(conversation.id, fork.id);
     assert!(selected(fork.id).is_empty());
 
