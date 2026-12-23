@@ -1,11 +1,15 @@
 use std::sync::Arc;
 
-use shale_core::{Attachment, CoreEvent, NotificationLevel};
+use shale_core::{Attachment, CoreEvent, WindowId};
 
 use super::knowledge::handle_add_knowledge_folder;
 use super::*;
 
-pub(super) async fn handle_attach_files(state: &Arc<EngineState>, paths: Vec<String>) {
+pub(super) async fn handle_attach_files(
+    state: &Arc<EngineState>,
+    window_id: WindowId,
+    paths: Vec<String>,
+) {
     for raw_path in paths {
         let trimmed = raw_path.trim().to_owned();
         if trimmed.is_empty() {
@@ -26,13 +30,12 @@ pub(super) async fn handle_attach_files(state: &Arc<EngineState>, paths: Vec<Str
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| trimmed.clone());
-                let msg = format!("Could not read `{label}`: {err}");
                 state.emit(CoreEvent::ContextAttachmentFailed {
+                    window_id,
                     label,
-                    error: msg.clone(),
+                    error: format!("unable to read file: {err}"),
                     source_url: None,
                 });
-                state.notify(NotificationLevel::Warning, "Attachment Skipped", msg);
                 continue;
             }
             Err(err) => {
@@ -46,6 +49,7 @@ pub(super) async fn handle_attach_files(state: &Arc<EngineState>, paths: Vec<Str
         match tokio::task::spawn_blocking(move || ingest_local_file(&ingest_path)).await {
             Ok(Ok(attachment)) => {
                 state.emit(CoreEvent::ContextAttachmentReady {
+                    window_id,
                     attachment,
                     source_url: None,
                 });
@@ -56,15 +60,11 @@ pub(super) async fn handle_attach_files(state: &Arc<EngineState>, paths: Vec<Str
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| trimmed.clone());
                 state.emit(CoreEvent::ContextAttachmentFailed {
-                    label: label.clone(),
-                    error: err.clone(),
+                    window_id,
+                    label,
+                    error: err,
                     source_url: None,
                 });
-                state.notify(
-                    NotificationLevel::Warning,
-                    "Attachment Skipped",
-                    format!("{label}: {err}"),
-                );
             }
             Err(err) => tracing::error!(error = %err, "attach_files ingestion task panicked"),
         }
@@ -262,7 +262,11 @@ pub(super) fn infer_text_mime_for_extension(ext: &str) -> &'static str {
     }
 }
 
-pub(super) async fn handle_fetch_url_context(state: &Arc<EngineState>, url: String) {
+pub(super) async fn handle_fetch_url_context(
+    state: &Arc<EngineState>,
+    window_id: WindowId,
+    url: String,
+) {
     match shale_providers::fetch_url_context(&url).await {
         Ok(fetched) => {
             let attachment = Attachment {
@@ -275,17 +279,18 @@ pub(super) async fn handle_fetch_url_context(state: &Arc<EngineState>, url: Stri
                 data_base64: Some(shale_core::encode_base64(fetched.content.as_bytes())),
             };
             state.emit(CoreEvent::ContextAttachmentReady {
+                window_id,
                 attachment,
                 source_url: Some(url),
             });
         }
         Err(err) => {
             state.emit(CoreEvent::ContextAttachmentFailed {
+                window_id,
                 label: url.clone(),
-                error: err.clone(),
+                error: err,
                 source_url: Some(url),
             });
-            state.notify(NotificationLevel::Warning, "URL Context Error", err);
         }
     }
 }

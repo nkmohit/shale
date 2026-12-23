@@ -488,7 +488,7 @@ fn composer_dropped_png_path_attaches_image_chip_and_submits_with_attachment(
         assert!(
             emitted.iter().any(|cmd| matches!(
                 cmd,
-                AppCommand::AttachFiles { paths } if paths == &vec!["/tmp/mock-screenshot.png".to_string()]
+                AppCommand::AttachFiles { paths, .. } if paths == &vec!["/tmp/mock-screenshot.png".to_string()]
             )),
             "dropping a file path must emit AppCommand::AttachFiles, got: {:?}",
             *emitted
@@ -508,6 +508,7 @@ fn composer_dropped_png_path_attaches_image_chip_and_submits_with_attachment(
         view.update(cx, |v, cx| {
             v.apply_core_event(
                 CoreEvent::ContextAttachmentReady {
+                    window_id: v.state().window_id,
                     attachment: png_att,
                     source_url: None,
                 },
@@ -798,4 +799,107 @@ fn composer_context_gauge_reacts_to_model_switch_and_surfaces_compact_branch_chi
             .any(|cmd| matches!(cmd, AppCommand::CompactBranch { .. })),
         "clicking Compact branch chip must emit AppCommand::CompactBranch"
     );
+}
+
+#[gpui_kit::test]
+fn dropped_file_is_attached_only_to_the_window_that_received_it(cx: &mut TestAppContext) {
+    let new_window_state = |title: &str| {
+        let mut state = demo_showcase_state();
+        state.composer_attachments.clear();
+        state.notifications.clear();
+        state.multi_window_scoped = true;
+        state.active_tree = Some(ConversationTree::new(Conversation::new(title)));
+        state
+    };
+    let (handle_a, view_a, commands_a) = mount_window(cx, new_window_state("Window A"));
+    let (handle_b, view_b, commands_b) = mount_window(cx, new_window_state("Window B"));
+
+    // Drop a file onto window B and read the window id its command carries.
+    cx.update_window(handle_b.into(), |_, window, cx| {
+        window.render_frame(cx);
+        view_b.update(cx, |v, cx| {
+            v.handle_dropped_paths(vec![std::path::PathBuf::from("notes.md")], cx);
+        });
+    })
+    .unwrap();
+    let origin = commands_b
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|cmd| match cmd {
+            AppCommand::AttachFiles { window_id, .. } => Some(*window_id),
+            _ => None,
+        })
+        .expect("window B must emit AttachFiles");
+
+    // The engine broadcasts every result to both windows.
+    let events = [
+        CoreEvent::ContextAttachmentReady {
+            window_id: origin,
+            attachment: shale_core::Attachment {
+                id: shale_core::AttachmentId::new(),
+                name: "notes.md".into(),
+                mime_type: "text/markdown".into(),
+                kind: shale_core::AttachmentKind::File,
+                size_bytes: 5,
+                path: Some("notes.md".into()),
+                data_base64: Some("bm90ZXM=".into()),
+            },
+            source_url: None,
+        },
+        CoreEvent::ContextAttachmentFailed {
+            window_id: origin,
+            label: "blob.bin".into(),
+            error: "unsupported binary file".into(),
+            source_url: None,
+        },
+    ];
+    for (handle, view) in [(handle_a, &view_a), (handle_b, &view_b)] {
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                for event in events.clone() {
+                    v.apply_core_event(event, window, cx);
+                }
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    cx.update_window(handle_b.into(), |_, window, cx| {
+        assert!(window.try_find("composer-att-0").is_some());
+        let state = view_b.read(cx).state();
+        assert_eq!(state.composer_attachments.len(), 1);
+        assert_eq!(state.notifications.len(), 1);
+        assert_eq!(state.notifications[0].title, "Attachment Skipped");
+        assert_eq!(
+            state.notifications[0].message,
+            "blob.bin: unsupported binary file"
+        );
+    })
+    .unwrap();
+
+    // Window A shows neither the chip nor the toast, and sends without the file.
+    cx.update_window(handle_a.into(), |_, window, cx| {
+        assert!(window.try_find("composer-att-0").is_none());
+        assert!(view_a.read(cx).state().composer_attachments.is_empty());
+        assert!(view_a.read(cx).state().notifications.is_empty());
+
+        let composer = view_a.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| {
+            s.set_value("Unrelated question", window, cx);
+        });
+        window.render_frame(cx);
+        window.click("composer-send-btn", cx);
+        let sent = commands_a.lock().unwrap();
+        let attachments = sent
+            .iter()
+            .find_map(|cmd| match cmd {
+                AppCommand::SendMessage { attachments, .. } => Some(attachments.len()),
+                _ => None,
+            })
+            .expect("window A must emit SendMessage");
+        assert_eq!(attachments, 0);
+    })
+    .unwrap();
 }
