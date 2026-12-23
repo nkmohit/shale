@@ -34,7 +34,8 @@ use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
 use crate::hardware::{
-    HardwareInfo, collect_process_tree_pids, sample_process_tree_memory, terminate_process_tree,
+    HardwareInfo, collect_proc_fs_tree_pids, parse_process_tree_pids, process_table_queries,
+    sample_process_tree_memory, terminate_process_tree,
 };
 use crate::seed::{
     DEFAULT_SEED, SeedConfig, SeedPreset, export_chatgpt_json, export_portable_json,
@@ -1597,21 +1598,61 @@ fn check_native_window_mapped(
     deadline: Instant,
     should_abort: &mut dyn FnMut() -> bool,
 ) -> WindowProbeOutcome {
+    let pids = match collect_window_probe_pids(root_pid, deadline, should_abort) {
+        Ok(pids) => pids,
+        Err(interrupted) => return interrupted,
+    };
     #[cfg(target_os = "macos")]
     {
-        let pids = collect_process_tree_pids(root_pid);
         check_macos_window_mapped(&pids, deadline, should_abort)
     }
     #[cfg(target_os = "windows")]
     {
-        let pids = collect_process_tree_pids(root_pid);
         check_windows_hwnd_mapped(&pids, deadline, should_abort)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let pids = collect_process_tree_pids(root_pid);
         check_x11_window_mapped(&pids, deadline, should_abort)
     }
+}
+
+/// Collects the PIDs whose windows count as the target's, within the same startup deadline as
+/// the window probe itself. `Err` carries the outcome to report when the lookup was cut short.
+fn collect_window_probe_pids(
+    root_pid: u32,
+    deadline: Instant,
+    should_abort: &mut dyn FnMut() -> bool,
+) -> std::result::Result<Vec<u32>, WindowProbeOutcome> {
+    if let Some(pids) = collect_proc_fs_tree_pids(root_pid) {
+        return Ok(pids);
+    }
+    query_process_tree_pids(root_pid, process_table_queries(), deadline, should_abort)
+}
+
+/// Runs `queries` in order until one prints a process table, falling back to `root_pid` alone
+/// when none does.
+fn query_process_tree_pids(
+    root_pid: u32,
+    queries: Vec<Command>,
+    deadline: Instant,
+    should_abort: &mut dyn FnMut() -> bool,
+) -> std::result::Result<Vec<u32>, WindowProbeOutcome> {
+    for mut query in queries {
+        match run_command_with_deadline(&mut query, deadline, should_abort) {
+            TimedCommandOutcome::Completed { status, stdout } if status.success() => {
+                let table = String::from_utf8_lossy(&stdout);
+                if !table.trim().is_empty() {
+                    return Ok(parse_process_tree_pids(root_pid, &table));
+                }
+            }
+            TimedCommandOutcome::Completed { .. }
+            | TimedCommandOutcome::NotFound
+            | TimedCommandOutcome::SpawnFailed => {}
+            TimedCommandOutcome::TimedOut => return Err(WindowProbeOutcome::TimedOut),
+            TimedCommandOutcome::Aborted => return Err(WindowProbeOutcome::Aborted),
+        }
+    }
+    Ok(vec![root_pid])
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -2553,6 +2594,44 @@ mod tests {
         assert!(md_100k.contains("./bench-seed/chatgpt_seed_100k.json"));
     }
 
+    /// Ends a test whose helper process never makes progress. No passing test waits for it, and
+    /// no assertion depends on how quickly a helper starts (`powershell` can take seconds).
+    const HANG_GUARD: Duration = Duration::from_secs(60);
+
+    /// Blocks until `pid_file` holds the complete PID written by a hanging probe helper, which
+    /// proves that the helper is running.
+    fn wait_for_helper_pid(pid_file: &Path) -> u32 {
+        let started = Instant::now();
+        loop {
+            // The trailing newline marks the write as complete.
+            if let Ok(text) = fs::read_to_string(pid_file)
+                && text.ends_with('\n')
+            {
+                return text.trim().parse().expect("valid probe helper PID");
+            }
+            assert!(
+                started.elapsed() < HANG_GUARD,
+                "probe helper never recorded its PID"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Builds a `should_abort` callback that never aborts, but holds the runner's polling loop
+    /// until the helper is running and `deadline` has passed. The runner then always sees an
+    /// expired deadline with a live helper, however long the helper took to start.
+    fn hold_until_helper_runs_past(deadline: Instant, pid_file: &Path) -> impl FnMut() -> bool {
+        let mut spawned = false;
+        move || {
+            // The first call happens before the helper is spawned.
+            if std::mem::replace(&mut spawned, true) {
+                wait_for_helper_pid(pid_file);
+                thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            }
+            false
+        }
+    }
+
     struct TestChildGuard(Child);
 
     impl Drop for TestChildGuard {
@@ -2581,7 +2660,7 @@ mod tests {
         #[cfg(unix)]
         let mut cmd = {
             let mut cmd = Command::new("/bin/sh");
-            cmd.args(["-c", "exec sleep 30"]);
+            cmd.args(["-c", "exec sleep 120"]);
             cmd
         };
         #[cfg(windows)]
@@ -2591,7 +2670,7 @@ mod tests {
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "Start-Sleep -Seconds 30",
+                "Start-Sleep -Seconds 120",
             ]);
             cmd
         };
@@ -2610,7 +2689,7 @@ mod tests {
             let mut cmd = Command::new("/bin/sh");
             cmd.args([
                 "-c",
-                "printf '%s' \"$$\" > \"$1\"; exec sleep 30",
+                "printf '%s\\n' \"$$\" > \"$1\"; exec sleep 120",
                 "_",
                 &pid_file.to_string_lossy(),
             ]);
@@ -2619,9 +2698,8 @@ mod tests {
         #[cfg(windows)]
         {
             let escaped = escape_ps_single_quoted(&pid_file.to_string_lossy());
-            let script = format!(
-                "Set-Content -Path '{escaped}' -Value $PID -NoNewline; Start-Sleep -Seconds 30"
-            );
+            let script =
+                format!("Set-Content -Path '{escaped}' -Value $PID; Start-Sleep -Seconds 120");
             let mut cmd = Command::new("powershell");
             cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
             cmd
@@ -2755,26 +2833,81 @@ mod tests {
         let pid_file = dir.path().join("hung_probe.pid");
         let mut cmd = make_hanging_probe_command(&pid_file);
 
-        let started = Instant::now();
-        let deadline = started + Duration::from_millis(250);
-        let outcome = run_command_with_deadline(&mut cmd, deadline, &mut || false);
-        let elapsed = started.elapsed();
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let mut hold = hold_until_helper_runs_past(deadline, &pid_file);
+        let outcome = run_command_with_deadline(&mut cmd, deadline, &mut hold);
 
         assert!(
             matches!(outcome, TimedCommandOutcome::TimedOut),
             "expected TimedOut for hung subprocess, got {outcome:?}"
         );
-        assert!(
-            elapsed < Duration::from_secs(3),
-            "hung subprocess exceeded bounded deadline tolerance: {elapsed:?}"
-        );
-
-        let pid_text = fs::read_to_string(&pid_file)
-            .expect("hung probe helper should have started and recorded its PID before deadline");
-        let probe_pid: u32 = pid_text.trim().parse().expect("valid probe PID");
+        let probe_pid = wait_for_helper_pid(&pid_file);
         assert!(
             !process_is_alive(probe_pid),
             "timed-out probe helper PID {probe_pid} must be killed and reaped before returning"
+        );
+    }
+
+    #[test]
+    fn process_tree_lookup_honors_deadline_and_reaps_hung_query() {
+        let dir = TempDir::new().expect("tempdir");
+        let pid_file = dir.path().join("hung_query.pid");
+        let marker_file = dir.path().join("second_query_ran.txt");
+        let queries = vec![
+            make_hanging_probe_command(&pid_file),
+            make_marker_command(&marker_file),
+        ];
+
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let mut hold = hold_until_helper_runs_past(deadline, &pid_file);
+        let result = query_process_tree_pids(10, queries, deadline, &mut hold);
+
+        assert_eq!(result, Err(WindowProbeOutcome::TimedOut));
+        assert!(!process_is_alive(wait_for_helper_pid(&pid_file)));
+        assert!(
+            !marker_file.exists(),
+            "an expired deadline must not start the fallback query"
+        );
+    }
+
+    #[test]
+    fn process_tree_lookup_aborts_hung_query() {
+        let dir = TempDir::new().expect("tempdir");
+        let pid_file = dir.path().join("aborted_query.pid");
+        let mut spawned = false;
+        let mut abort_once_running = || {
+            let running = std::mem::replace(&mut spawned, true);
+            if running {
+                wait_for_helper_pid(&pid_file);
+            }
+            running
+        };
+
+        let result = query_process_tree_pids(
+            10,
+            vec![make_hanging_probe_command(&pid_file)],
+            Instant::now() + HANG_GUARD * 2,
+            &mut abort_once_running,
+        );
+
+        assert_eq!(result, Err(WindowProbeOutcome::Aborted));
+        assert!(!process_is_alive(wait_for_helper_pid(&pid_file)));
+    }
+
+    #[test]
+    fn process_tree_lookup_falls_back_when_queries_are_unusable() {
+        let dir = TempDir::new().expect("tempdir");
+        let missing = || Command::new(dir.path().join("nonexistent-query"));
+        let deadline = Instant::now() + HANG_GUARD;
+
+        let table = make_fast_output_probe_command("10 1 5\n11 10 5\n20 1 5", 0);
+        assert_eq!(
+            query_process_tree_pids(10, vec![missing(), table], deadline, &mut || false),
+            Ok(vec![10, 11])
+        );
+        assert_eq!(
+            query_process_tree_pids(10, vec![missing()], deadline, &mut || false),
+            Ok(vec![10])
         );
     }
 
@@ -2795,7 +2928,7 @@ mod tests {
     #[test]
     fn run_command_with_deadline_handles_large_stdout_without_pipe_deadlock() {
         let mut cmd = make_large_stdout_command();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + HANG_GUARD;
         match run_command_with_deadline(&mut cmd, deadline, &mut || false) {
             TimedCommandOutcome::Completed { status, stdout } => {
                 assert!(status.success(), "expected exit 0, got {status}");
@@ -2854,7 +2987,7 @@ mod tests {
         );
         assert!(
             elapsed < Duration::from_secs(3),
-            "120 ms startup deadline with 30 s stuck probe took {elapsed:?}"
+            "120 ms startup deadline with stuck probe took {elapsed:?}"
         );
         if let Ok(pid_text) = fs::read_to_string(&pid_file)
             && let Ok(probe_pid) = pid_text.trim().parse::<u32>()
@@ -2867,7 +3000,7 @@ mod tests {
     }
 
     #[test]
-    fn macos_window_probe_succeeds_fast_when_target_pid_is_mapped() {
+    fn macos_window_probe_succeeds_when_target_pid_is_mapped() {
         let dir = TempDir::new().expect("tempdir");
         let ready_file = dir.path().join("ready.txt");
         let app = test_app_info();
@@ -2882,7 +3015,7 @@ mod tests {
             &mut target.0,
             &ready_file,
             t0,
-            Duration::from_secs(5),
+            HANG_GUARD,
             true,
             Duration::from_millis(10),
             |root_pid, deadline, should_abort| {
@@ -2901,12 +3034,15 @@ mod tests {
             },
         )
         .expect("startup wait should detect mapped window");
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
 
         assert_eq!(probe_calls, 2);
         assert_eq!(result.readiness_signal, "macos-window-mapped");
         assert!(
-            result.startup_ms.is_some_and(|ms| ms > 0.0 && ms < 3_000.0),
-            "unexpected startup_ms: {:?}",
+            result
+                .startup_ms
+                .is_some_and(|ms| ms > 0.0 && ms <= elapsed_ms),
+            "startup_ms must be measured within the {elapsed_ms} ms wait: {:?}",
             result.startup_ms
         );
     }
@@ -2965,10 +3101,14 @@ mod tests {
         let app = test_app_info();
         let mut target = spawn_silent_target_child();
 
+        // Signal readiness only once the stuck helper is known to be running.
         let ready_writer_path = ready_file.clone();
+        let writer_pid_file = pid_file.clone();
         let writer = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(70));
-            let _ = fs::write(&ready_writer_path, "ready\n");
+            let probe_pid = wait_for_helper_pid(&writer_pid_file);
+            let ready_at = Instant::now();
+            fs::write(&ready_writer_path, "ready\n").expect("write ready file");
+            (probe_pid, ready_at)
         });
 
         let t0 = Instant::now();
@@ -2979,7 +3119,7 @@ mod tests {
             &mut target.0,
             &ready_file,
             t0,
-            Duration::from_secs(10),
+            HANG_GUARD * 2,
             true,
             Duration::from_millis(10),
             |root_pid, deadline, should_abort| {
@@ -2993,28 +3133,24 @@ mod tests {
             },
         )
         .expect("ready file should abort stuck probe cleanly");
-        let elapsed = t0.elapsed();
-        let _ = writer.join();
+        let returned_at = Instant::now();
+        let (probe_pid, ready_at) = writer.join().expect("ready file writer");
 
         assert_eq!(result.readiness_signal, "ready-file-signal");
+        let ready_ms = ready_at.saturating_duration_since(t0).as_secs_f64() * 1_000.0;
         assert!(
-            result
-                .startup_ms
-                .is_some_and(|ms| (40.0..3_000.0).contains(&ms)),
-            "unexpected startup_ms: {:?}",
+            result.startup_ms.is_some_and(|ms| ms >= ready_ms),
+            "startup_ms {:?} must not precede the ready file at {ready_ms} ms",
             result.startup_ms
         );
+        let abort_latency = returned_at.saturating_duration_since(ready_at);
         assert!(
-            elapsed < Duration::from_secs(3),
-            "ready file did not abort stuck probe promptly: {elapsed:?}"
+            abort_latency < Duration::from_secs(3),
+            "ready file did not abort stuck probe promptly: {abort_latency:?}"
         );
-        if let Ok(pid_text) = fs::read_to_string(&pid_file)
-            && let Ok(probe_pid) = pid_text.trim().parse::<u32>()
-        {
-            assert!(
-                !process_is_alive(probe_pid),
-                "aborted probe helper PID {probe_pid} must be killed and reaped"
-            );
-        }
+        assert!(
+            !process_is_alive(probe_pid),
+            "aborted probe helper PID {probe_pid} must be killed and reaped"
+        );
     }
 }
