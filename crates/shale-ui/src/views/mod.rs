@@ -59,8 +59,8 @@ use crate::state::{
     ShaleUiState, SlashMenuItem,
 };
 use crate::theme::{
-    ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_typography,
-    apply_typography_settings, builtin_all_themes, is_high_contrast_theme_name,
+    ShalePalette, apply_shale_theme_with_typography, apply_typography_settings, builtin_all_themes,
+    is_high_contrast_theme_name,
 };
 
 /// Callback invoked when the user requests opening a new independent workspace window
@@ -241,35 +241,21 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        if let Some(matched) = builtin_all_themes()
-            .into_iter()
-            .find(|t| t.name == state.active_theme_name)
-        {
+        // Theme, typography and focus rings are app-wide, so a secondary window built from
+        // default state must not touch them before its preferences arrive.
+        if !state.inherit_global_theme {
             apply_shale_theme_with_typography(
-                &matched,
+                &state.effective_theme(),
                 state.ui_font_scale,
                 state.prose_size_px,
                 state.code_size_px,
                 cx,
             );
-        } else if state.is_dark {
-            apply_shale_dark(cx);
-            apply_typography_settings(
-                state.prose_size_px,
-                state.code_size_px,
-                state.ui_font_scale,
-                cx,
-            );
-        } else {
-            apply_shale_light(cx);
-            apply_typography_settings(
-                state.prose_size_px,
-                state.code_size_px,
-                state.ui_font_scale,
+            crate::theme::set_always_visible_focus_rings_global(
+                state.always_visible_focus_rings,
                 cx,
             );
         }
-        crate::theme::set_always_visible_focus_rings_global(state.always_visible_focus_rings, cx);
 
         let focus_handle = cx.focus_handle();
         let sidebar_list_focus = cx.focus_handle();
@@ -1082,33 +1068,27 @@ impl ShaleRootView {
                 cx,
             );
         }
-        if let Some((theme_name, is_dark, scale)) = effect.apply_preferences_theme {
-            if let Some(matched) = builtin_all_themes()
-                .into_iter()
-                .chain(self.state.custom_themes.iter().cloned())
-                .find(|t| t.name == theme_name)
-            {
+        if effect.apply_preferences_theme {
+            let theme = match self.state.active_theme() {
+                // An imported theme can reach a secondary window after the preferences naming
+                // it. Keep the app-wide theme then; `ThemesImported` applies the real one.
+                None if self.state.inherit_global_theme => None,
+                None => Some(self.state.effective_theme()),
+                found => found,
+            };
+            if let Some(theme) = theme {
                 apply_shale_theme_with_typography(
-                    &matched,
-                    scale,
+                    &theme,
+                    self.state.ui_font_scale,
                     self.state.prose_size_px,
                     self.state.code_size_px,
-                    cx,
-                );
-            } else if is_dark {
-                apply_shale_dark(cx);
-                apply_typography_settings(
-                    self.state.prose_size_px,
-                    self.state.code_size_px,
-                    scale,
                     cx,
                 );
             } else {
-                apply_shale_light(cx);
                 apply_typography_settings(
                     self.state.prose_size_px,
                     self.state.code_size_px,
-                    scale,
+                    self.state.ui_font_scale,
                     cx,
                 );
             }

@@ -33,6 +33,7 @@ use tokio::net::TcpListener;
 
 use tokio::sync::mpsc;
 
+mod imported_themes;
 mod mcp_security;
 mod preferences_and_import_export;
 mod providers_and_rag;

@@ -559,6 +559,21 @@ pub fn builtin_community_themes() -> Vec<ShaleThemeTokens> {
     ]
 }
 
+/// Returns `true` if `name` is one of the themes shipped with Shale, which are available
+/// without being imported.
+#[must_use]
+pub fn is_builtin_theme_name(name: &str) -> bool {
+    [
+        ShaleThemeTokens::shale_dark(),
+        ShaleThemeTokens::shale_light(),
+        ShaleThemeTokens::shale_high_contrast_dark(),
+        ShaleThemeTokens::shale_high_contrast_light(),
+    ]
+    .into_iter()
+    .chain(builtin_community_themes())
+    .any(|theme| theme.name == name)
+}
+
 /// Imports one or more themes from a standard Zed theme family JSON or JSONC document.
 ///
 /// Supports JSONC `//` line comments, `/* ... */` block comments, and trailing commas.

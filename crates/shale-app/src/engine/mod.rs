@@ -22,6 +22,7 @@ mod quick_ask;
 mod scheduler;
 mod settings;
 mod streaming;
+mod themes;
 mod titles;
 mod tree_cache;
 mod turns;

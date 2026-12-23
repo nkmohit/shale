@@ -100,7 +100,7 @@ pub use provider::{
 };
 pub use theme::{
     LayoutTokens, RgbaColor, ShaleThemeTokens, SyntaxColors, ThemeAppearance, TypographyTokens,
-    builtin_community_themes, import_zed_theme_json,
+    builtin_community_themes, import_zed_theme_json, is_builtin_theme_name,
 };
 pub use tokens::{
     ContextBudget, IMAGE_ATTACHMENT_ESTIMATE_TOKENS, MAX_INLINE_TEXT_ATTACHMENT_BYTES,

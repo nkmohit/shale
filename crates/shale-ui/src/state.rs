@@ -27,7 +27,7 @@ use shale_core::{
     ToolCallRecord, UpdateCheckStatus, builtin_model_catalog, builtin_presets,
     calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
     estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
-    extract_tree_artifacts,
+    extract_tree_artifacts, is_builtin_theme_name,
 };
 
 pub use shale_core::SendMode;
@@ -735,7 +735,7 @@ pub struct CoreEventEffect {
     pub scroll_to_end: bool,
     pub scroll_to_row: Option<usize>,
     pub imported_theme: Option<ShaleThemeTokens>,
-    pub apply_preferences_theme: Option<(String, bool, f32)>,
+    pub apply_preferences_theme: bool,
     pub sync_send_mode: Option<SendMode>,
     pub sync_monthly_budget: Option<f64>,
     pub sync_knowledge_embeddings: bool,
@@ -1594,6 +1594,9 @@ pub struct ShaleUiState {
     /// When true (multi-window mode), ignores broadcast `ConversationLoaded` events for
     /// conversations this window did not explicitly request.
     pub multi_window_scoped: bool,
+    /// When true (secondary windows), the window takes over the app-wide theme that is already
+    /// applied instead of applying its own defaults, which would restyle every open window.
+    pub inherit_global_theme: bool,
     /// When true on a newly launched primary window, allows the first bootstrap
     /// `ConversationLoaded` event to populate `active_tree` once. Blank secondary
     /// windows keep this `false` so they never hijack clicks from another window.
@@ -1756,6 +1759,7 @@ impl Default for ShaleUiState {
             compact_density: false,
             send_mode: SendMode::EnterSends,
             multi_window_scoped: false,
+            inherit_global_theme: false,
             accept_initial_conversation: false,
             preferences_hydrated: false,
             pending_conversation_id: None,
@@ -2572,6 +2576,28 @@ impl ShaleUiState {
         self.sync_quick_ask_model();
     }
 
+    /// Looks up the theme named by [`Self::active_theme_name`] among the built-in and then the
+    /// imported themes. Returns `None` while an imported theme is not loaded (or unreadable).
+    #[must_use]
+    pub fn active_theme(&self) -> Option<ShaleThemeTokens> {
+        crate::theme::builtin_all_themes()
+            .into_iter()
+            .chain(self.custom_themes.iter().cloned())
+            .find(|theme| theme.name == self.active_theme_name)
+    }
+
+    /// Returns [`Self::active_theme`], or Shale Dark or Shale Light when it is not available.
+    #[must_use]
+    pub fn effective_theme(&self) -> ShaleThemeTokens {
+        self.active_theme().unwrap_or_else(|| {
+            if self.is_dark {
+                crate::theme::shale_dark_tokens()
+            } else {
+                crate::theme::shale_light_tokens()
+            }
+        })
+    }
+
     /// Applies an incoming [`CoreEvent`] from the background engine.
     pub fn apply_core_event(&mut self, event: CoreEvent) -> CoreEventEffect {
         let mut effect = CoreEventEffect::default();
@@ -3134,11 +3160,7 @@ impl ShaleUiState {
                 self.model_params = preferences.model_params;
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
-                effect.apply_preferences_theme = Some((
-                    self.active_theme_name.clone(),
-                    self.is_dark,
-                    self.ui_font_scale,
-                ));
+                effect.apply_preferences_theme = true;
                 effect.sync_send_mode = Some(self.send_mode);
                 effect.sync_monthly_budget = Some(self.monthly_budget_usd);
                 effect.sync_knowledge_embeddings = true;
@@ -3299,6 +3321,11 @@ impl ShaleUiState {
             }
             CoreEvent::ThemesImported { themes } => {
                 for theme in themes {
+                    // The preferences may have arrived before the active theme did, or the
+                    // active theme was imported again. Built-in themes win on equal names.
+                    if theme.name == self.active_theme_name && !is_builtin_theme_name(&theme.name) {
+                        effect.imported_theme = Some(theme.clone());
+                    }
                     if let Some(slot) = self.custom_themes.iter_mut().find(|t| t.name == theme.name)
                     {
                         *slot = theme;
