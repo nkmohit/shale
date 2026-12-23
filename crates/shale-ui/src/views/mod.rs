@@ -1405,7 +1405,9 @@ impl ShaleRootView {
     /// `OpenAiCompatible` provider instances coexist cleanly without clobbering each other.
     ///
     /// This replaces typed base URLs with the saved ones, so call it only after the provider list
-    /// changes. Render and tab-open paths use [`Self::ensure_provider_inputs`] instead.
+    /// changes. It never creates inputs: the engine sends the provider list to every window at
+    /// startup, long before anyone opens Settings. Rendering the Providers tab creates the missing
+    /// ones from the current list through [`Self::ensure_provider_inputs`].
     pub(crate) fn sync_provider_url_widgets(
         &mut self,
         window: &mut Window,
@@ -1416,7 +1418,6 @@ impl ShaleRootView {
             .retain(|id, _| active_ids.contains(id));
         self.provider_url_inputs
             .retain(|id, _| active_ids.contains(id));
-        self.ensure_provider_inputs(window, cx);
 
         for cfg in &self.state.providers {
             if let Some(url_input) = self.provider_url_inputs.get(&cfg.id)

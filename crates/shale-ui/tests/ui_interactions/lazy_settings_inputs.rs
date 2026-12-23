@@ -1,6 +1,7 @@
 //! Settings inputs are created on first use, from a path that also runs on every render.
-//! These tests type into each of them, render again, save, and check what is emitted, so a
-//! render that writes the saved value back over unsaved text fails here.
+//! These tests fill each of them, render again, save, and check what is emitted, so a render that
+//! writes the saved value back over unsaved text fails here. Text is typed with real key events,
+//! except in the two JSON fields (prompt library and Zed theme), which are filled with `set_value`.
 
 use super::helpers::*;
 use super::*;

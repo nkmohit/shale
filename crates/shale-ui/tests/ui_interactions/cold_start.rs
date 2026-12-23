@@ -1,8 +1,132 @@
 use super::helpers::*;
 use super::*;
+use gpui_kit::{App, Window};
 use shale_ui::{
     apply_shale_dark, builtin_all_themes, builtin_theme_by_name, is_shale_theme_applied,
 };
+
+/// Delivers the provider list as the engine does during bootstrap, with this Ollama base URL.
+fn send_providers_updated(
+    view: &Entity<ShaleRootView>,
+    ollama_url: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let mut providers = shale_core::ProviderConfig::default_configs();
+    providers
+        .iter_mut()
+        .find(|p| p.kind == ProviderKind::Ollama)
+        .expect("default Ollama provider")
+        .base_url = ollama_url.into();
+    view.update(cx, |v, cx| {
+        v.apply_core_event(
+            CoreEvent::ProvidersUpdated {
+                providers,
+                configured_keys: vec![],
+                configured_provider_ids: vec![],
+            },
+            window,
+            cx,
+        );
+    });
+    window.render_frame(cx);
+}
+
+#[gpui_kit::test]
+fn startup_events_create_no_inputs_and_first_open_shows_newest_values(cx: &mut TestAppContext) {
+    // Tall enough to show the whole Data tab without scrolling.
+    let (handle, view, commands) = mount_window_with_size(
+        cx,
+        shale_ui::ShaleUiState::default(),
+        size(px(1440.), px(3200.)),
+    );
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_eq!(view.read(cx).initialized_deferred_input_count(), 0);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).initialized_deferred_input_count(), 0);
+
+        send_providers_updated(&view, "http://127.0.0.1:11111", window, cx);
+        assert_eq!(view.read(cx).initialized_deferred_input_count(), 0);
+
+        let mut preferences = shale_core::AppPreferences {
+            inspector_collapsed: true,
+            monthly_budget_usd: 42.5,
+            ..Default::default()
+        };
+        preferences.knowledge_embeddings.endpoint_url = "http://127.0.0.1:33333/v1".into();
+        preferences.knowledge_embeddings.model = "saved-embed-model".into();
+        view.update(cx, |v, cx| {
+            v.apply_core_event(CoreEvent::PreferencesLoaded { preferences }, window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).initialized_deferred_input_count(), 0);
+
+        // A later update, still before Settings is opened, must win over the first one.
+        send_providers_updated(&view, "http://127.0.0.1:22222", window, cx);
+        assert_eq!(view.read(cx).initialized_deferred_input_count(), 0);
+
+        window.click("sidebar-settings", cx);
+        window.click("settings-nav-Providers", cx);
+        window.render_frame(cx);
+        for config in view.read(cx).state().providers.clone() {
+            assert_eq!(
+                view.read(cx)
+                    .provider_url_input_by_id(config.id)
+                    .expect("base URL input")
+                    .read(cx)
+                    .value(),
+                config.base_url
+            );
+        }
+        assert_eq!(
+            view.read(cx)
+                .provider_url_input(ProviderKind::Ollama)
+                .expect("Ollama URL input")
+                .read(cx)
+                .value(),
+            "http://127.0.0.1:22222"
+        );
+
+        window.click("settings-nav-Usage & Cost", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).monthly_budget_input().read(cx).value(),
+            "42.50"
+        );
+
+        window.click("settings-nav-Data", cx);
+        window.render_frame(cx);
+        // Saving unchanged fields sends what they show.
+        window.click("settings-knowledge-embed-save-btn", cx);
+    })
+    .unwrap();
+
+    assert!(commands.lock().unwrap().iter().any(|c| matches!(
+        c,
+        AppCommand::SavePreferences { preferences }
+            if preferences.knowledge_embeddings.endpoint_url == "http://127.0.0.1:33333/v1"
+                && preferences.knowledge_embeddings.model == "saved-embed-model"
+    )));
+}
+
+#[gpui_kit::test]
+fn standalone_quick_ask_window_never_creates_provider_inputs(cx: &mut TestAppContext) {
+    let state = shale_ui::ShaleUiState {
+        standalone_quick_ask: true,
+        quick_ask_open: true,
+        ..Default::default()
+    };
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        send_providers_updated(&view, "http://127.0.0.1:22222", window, cx);
+        // Only the Quick Ask prompt itself.
+        assert_eq!(view.read(cx).initialized_deferred_input_count(), 1);
+    })
+    .unwrap();
+}
 
 #[gpui_kit::test]
 fn cold_start_defers_secondary_inputs_until_each_surface_opens(cx: &mut TestAppContext) {
@@ -18,6 +142,14 @@ fn cold_start_defers_secondary_inputs_until_each_surface_opens(cx: &mut TestAppC
             view.read(cx).initialized_deferred_input_count(),
             0,
             "default cold-start Chat frame should allocate zero deferred secondary inputs"
+        );
+
+        // The engine sends the provider list during every bootstrap.
+        send_providers_updated(&view, "http://127.0.0.1:22434", window, cx);
+        assert_eq!(
+            view.read(cx).initialized_deferred_input_count(),
+            0,
+            "a startup ProvidersUpdated event should not create provider inputs"
         );
 
         // Pre-warmed global popover accessors remain immediately usable.
@@ -131,9 +263,10 @@ fn cold_start_defers_secondary_inputs_until_each_surface_opens(cx: &mut TestAppC
         let before_providers = view.read(cx).initialized_deferred_input_count();
         window.click("settings-nav-Providers", cx);
         window.render_frame(cx);
-        assert!(
-            view.read(cx).initialized_deferred_input_count() > before_providers,
-            "opening Providers tab should lazily materialize provider inputs"
+        // One API key input and one base URL input for each provider.
+        assert_eq!(
+            view.read(cx).initialized_deferred_input_count(),
+            before_providers + 2 * view.read(cx).state().providers.len()
         );
         assert!(
             view.read(cx)
