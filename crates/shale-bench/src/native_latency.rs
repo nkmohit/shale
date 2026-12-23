@@ -22,7 +22,8 @@
 //! the targets describe ([`MIN_THREAD_MESSAGES`], [`MIN_KEYSTROKE_SAMPLES`],
 //! [`MIN_CONTINUOUS_SCROLL_FRAMES`]), input bypassed GPUI dispatch, the thread did not scroll, the
 //! system held back frames (background window, Low Power Mode, heat), or the display refreshes too
-//! slowly, or at an unknown rate, to show the target.
+//! slowly, or at an unknown rate, to show the target. Typed text that comes out wrong is a `FAIL`
+//! in every run, because no missing data can explain it.
 
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -34,8 +35,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use shale_ui::{
-    KEYSTROKE_DISPATCH_NATIVE, NativeLatencyBenchConfig, NativeLatencyCapture, NativeLatencySample,
-    SCROLL_DISPATCH_NATIVE, SystemFrameLimit, dropped_frame_threshold_ms,
+    KEYSTROKE_DISPATCH_NATIVE, NATIVE_LATENCY_SCHEMA_VERSION, NativeLatencyBenchConfig,
+    NativeLatencyCapture, NativeLatencySample, SCROLL_DISPATCH_NATIVE, SystemFrameLimit,
+    dropped_frame_threshold_ms,
 };
 use tempfile::TempDir;
 
@@ -247,6 +249,8 @@ pub struct NativeLatencyBudgetEvaluation {
     pub continuous_scroll_p95_within_budget: bool,
     pub continuous_scroll_zero_active_stalls: bool,
     pub keystroke_verdict: NativeLatencyVerdict,
+    /// Covers only whether every one-page scroll reached a frame. Its timings have no target.
+    pub discrete_scroll_verdict: NativeLatencyVerdict,
     pub continuous_scroll_verdict: NativeLatencyVerdict,
     pub verdict: NativeLatencyVerdict,
     /// `true` only for [`NativeLatencyVerdict::Pass`].
@@ -452,9 +456,14 @@ pub fn evaluate_native_latency_capture(
 
     let keystroke_all_correlated = keystroke_total > 0 && keystroke_correlated == keystroke_total;
     if keystroke_correlated < keystroke_total {
-        failure_reasons.push(format!(
+        let miss = format!(
             "only {keystroke_correlated}/{keystroke_total} keystrokes correlated with presented frames"
-        ));
+        );
+        if keystrokes_unproven {
+            incomplete_reasons.push(miss);
+        } else {
+            failure_reasons.push(miss);
+        }
     }
 
     // The fallback writes the expected text itself, so order and correlation prove nothing.
@@ -507,11 +516,22 @@ pub fn evaluate_native_latency_capture(
 
     let discrete_scroll_all_correlated =
         discrete_scroll_total > 0 && discrete_scroll_correlated == discrete_scroll_total;
+    // A thread that fits into the window has nowhere to scroll, so its inputs never change a frame.
+    let discrete_scroll_unproven = run_unproven || discrete_scroll_total == 0;
     if !discrete_scroll_all_correlated {
-        failure_reasons.push(format!(
+        let miss = format!(
             "only {discrete_scroll_correlated}/{discrete_scroll_total} discrete one-page scrolls correlated with presented frames"
-        ));
+        );
+        if discrete_scroll_unproven {
+            incomplete_reasons.push(miss);
+        } else {
+            failure_reasons.push(miss);
+        }
     }
+    let discrete_scroll_verdict = NativeLatencyVerdict::from_findings(
+        !discrete_scroll_all_correlated && !discrete_scroll_unproven,
+        discrete_scroll_unproven,
+    );
 
     // Continuous scroll.
     let mut scroll_failures = Vec::new();
@@ -622,6 +642,7 @@ pub fn evaluate_native_latency_capture(
             continuous_scroll_p95_within_budget,
             continuous_scroll_zero_active_stalls,
             keystroke_verdict,
+            discrete_scroll_verdict,
             continuous_scroll_verdict,
             verdict,
             passed,
@@ -678,6 +699,35 @@ fn stage_database(config: &NativeLatencyHarnessConfig, data_dir: &Path) -> Resul
     }
 }
 
+/// Parses a capture after checking its format version, so that a file from another version is
+/// refused with that reason instead of an unrelated missing field.
+fn parse_capture(raw: &str, path: &Path) -> Result<NativeLatencyCapture> {
+    #[derive(Deserialize)]
+    struct CaptureHeader {
+        schema_version: u32,
+    }
+
+    let parse_error = || {
+        format!(
+            "failed parsing native latency capture JSON '{}'",
+            path.display()
+        )
+    };
+    let CaptureHeader { schema_version } = serde_json::from_str(raw).with_context(parse_error)?;
+    if schema_version != NATIVE_LATENCY_SCHEMA_VERSION {
+        let origin = if schema_version < NATIVE_LATENCY_SCHEMA_VERSION {
+            "an older"
+        } else {
+            "a newer"
+        };
+        bail!(
+            "native latency capture '{}' was made by {origin} version of Shale (capture format {schema_version}, this build reads format {NATIVE_LATENCY_SCHEMA_VERSION}); record it again with `shale` and `shale-bench` built from the same version",
+            path.display()
+        );
+    }
+    serde_json::from_str(raw).with_context(parse_error)
+}
+
 /// Loads a previously written [`NativeLatencyCapture`] JSON file and evaluates it into a full
 /// [`NativeLatencyReport`]. The capture may come from another computer, so nothing about the
 /// current host goes into the report.
@@ -691,12 +741,7 @@ pub fn load_and_evaluate_capture_file(
             capture_path.display()
         )
     })?;
-    let capture: NativeLatencyCapture = serde_json::from_str(&raw).with_context(|| {
-        format!(
-            "failed parsing native latency capture JSON '{}'",
-            capture_path.display()
-        )
-    })?;
+    let capture = parse_capture(&raw, capture_path)?;
     Ok(evaluate_native_latency_capture(
         capture,
         None,
@@ -846,12 +891,7 @@ pub fn run_native_latency_with_binary(
             capture_file.display()
         )
     })?;
-    let capture: NativeLatencyCapture = serde_json::from_str(&raw).with_context(|| {
-        format!(
-            "failed parsing native latency capture JSON from '{}'",
-            capture_file.display()
-        )
-    })?;
+    let capture = parse_capture(&raw, &capture_file)?;
 
     Ok(evaluate_native_latency_capture(
         capture,
@@ -990,7 +1030,7 @@ pub fn format_native_latency_markdown(report: &NativeLatencyReport) -> String {
         if ev.discrete_scroll_all_correlated {
             "INFO"
         } else {
-            "FAIL"
+            ev.discrete_scroll_verdict.label()
         },
     );
     write_stats_row(
@@ -1028,7 +1068,7 @@ pub fn format_native_latency_markdown(report: &NativeLatencyReport) -> String {
     );
     let _ = writeln!(
         md,
-        "\nA `PASS` or a missed target needs at least {MIN_THREAD_MESSAGES} messages, {MIN_KEYSTROKE_SAMPLES} keystrokes and {MIN_CONTINUOUS_SCROLL_FRAMES} scroll frames. Anything less is `INCOMPLETE`."
+        "\nA `PASS` or a missed target needs at least {MIN_THREAD_MESSAGES} messages, {MIN_KEYSTROKE_SAMPLES} keystrokes and {MIN_CONTINUOUS_SCROLL_FRAMES} scroll frames. Anything less is `INCOMPLETE`. Only typed text that comes out wrong is a `FAIL` in every run."
     );
 
     md.push_str("\n### Correlation & Verification Checks\n\n");
@@ -1180,10 +1220,7 @@ fn write_cpu_row(md: &mut String, label: &str, stats: Option<SummaryStats>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shale_ui::{
-        ActiveScrollStall, ContinuousScrollCapture, NATIVE_LATENCY_SCHEMA_VERSION,
-        NativeLatencyBenchConfig,
-    };
+    use shale_ui::{ActiveScrollStall, ContinuousScrollCapture};
 
     fn sample_capture(
         keystroke_present_ms: &[f64],
@@ -1490,6 +1527,111 @@ mod tests {
         assert_eq!(run(10_000, 19, 120, fast.0, fast.1).2, Incomplete);
         assert_eq!(run(10_000, 20, 119, fast.0, fast.1).2, Incomplete);
         assert_eq!(run(10_000, 0, 0, 0.0, 0.0).2, Incomplete);
+    }
+
+    #[test]
+    fn inputs_without_a_frame_fail_only_when_the_run_can_prove_it() {
+        use NativeLatencyVerdict::{Fail, Incomplete};
+
+        // What the probe records for an input that times out.
+        let lose = |samples: &mut Vec<NativeLatencySample>| {
+            for sample in samples {
+                sample.correlated = false;
+            }
+        };
+        let evaluate_report = |capture| {
+            evaluate_native_latency_capture(
+                capture,
+                None,
+                None,
+                None,
+                None,
+                DesktopBudgets::default(),
+            )
+        };
+        let scroll_row = |report: &NativeLatencyReport| {
+            format_native_latency_markdown(report)
+                .lines()
+                .find(|line| line.starts_with("| **Discrete 1-Page Scroll -> Frame Presented** |"))
+                .expect("discrete scroll row")
+                .to_owned()
+        };
+
+        // A short chat that fits into the window: nothing can scroll.
+        let mut short_chat = sample_capture(&[7.0; 20], &[8.333; 120], true);
+        short_chat.message_count = 2;
+        short_chat.continuous_scroll.scroll_position_changes = 0;
+        lose(&mut short_chat.discrete_scroll_samples);
+        let report = evaluate_report(short_chat.clone());
+        let evaluation = &report.evaluation;
+        assert_eq!(evaluation.verdict, Incomplete, "{evaluation:?}");
+        assert_eq!(evaluation.discrete_scroll_verdict, Incomplete);
+        assert!(evaluation.failure_reasons.is_empty(), "{evaluation:?}");
+        assert!(
+            evaluation
+                .incomplete_reasons
+                .iter()
+                .any(|r| r.contains("only 0/5 discrete one-page scrolls"))
+        );
+        assert!(scroll_row(&report).ends_with("| **INCOMPLETE** |"));
+
+        // The same rule for keystrokes, in a short chat and with too few samples.
+        lose(&mut short_chat.keystroke_samples);
+        let mut few_keystrokes = sample_capture(&[7.0; 19], &[8.333; 120], true);
+        lose(&mut few_keystrokes.keystroke_samples);
+        for capture in [short_chat, few_keystrokes] {
+            let evaluation = evaluate(capture);
+            assert_eq!(evaluation.keystroke_verdict, Incomplete);
+            assert_eq!(evaluation.verdict, Incomplete);
+            assert!(evaluation.failure_reasons.is_empty(), "{evaluation:?}");
+        }
+
+        // In a full-size run, a lost input is the app's fault.
+        let mut lost_scrolls = sample_capture(&[7.0; 20], &[8.333; 120], true);
+        lose(&mut lost_scrolls.discrete_scroll_samples);
+        let report = evaluate_report(lost_scrolls);
+        assert_eq!(report.evaluation.discrete_scroll_verdict, Fail);
+        assert_eq!(report.evaluation.verdict, Fail);
+        assert!(scroll_row(&report).ends_with("| **FAIL** |"));
+
+        let mut lost_keystrokes = sample_capture(&[7.0; 20], &[8.333; 120], true);
+        lose(&mut lost_keystrokes.keystroke_samples);
+        let evaluation = evaluate(lost_keystrokes);
+        assert_eq!(evaluation.keystroke_verdict, Fail);
+        assert_eq!(evaluation.verdict, Fail);
+    }
+
+    #[test]
+    fn capture_of_another_format_version_is_refused_with_the_reason() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("capture.json");
+        let load_error = |json: &serde_json::Value| {
+            fs::write(&path, json.to_string()).expect("write");
+            let err = load_and_evaluate_capture_file(&path, DesktopBudgets::default())
+                .expect_err("capture must be refused");
+            format!("{err:#}")
+        };
+        let current = serde_json::to_value(sample_capture(&[7.0; 20], &[8.333; 120], true))
+            .expect("serialize");
+
+        // Version 2 had no capture time.
+        let mut older = current.clone();
+        older["schema_version"] = 2.into();
+        older
+            .as_object_mut()
+            .expect("object")
+            .remove("captured_at_utc");
+        let message = load_error(&older);
+        assert!(message.contains("made by an older version"), "{message}");
+        assert!(message.contains("capture format 2"), "{message}");
+        assert!(message.contains("record it again"), "{message}");
+        assert!(!message.contains("missing field"), "{message}");
+
+        // The same fields do not make another version readable.
+        let mut newer = current;
+        newer["schema_version"] = (NATIVE_LATENCY_SCHEMA_VERSION + 1).into();
+        let message = load_error(&newer);
+        assert!(message.contains("made by a newer version"), "{message}");
     }
 
     #[test]

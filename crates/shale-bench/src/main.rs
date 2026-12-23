@@ -1108,7 +1108,7 @@ OPTIONS:
 VERDICT:
     INCOMPLETE below {MIN_THREAD_MESSAGES} messages, {MIN_KEYSTROKE_SAMPLES} keystrokes or {MIN_CONTINUOUS_SCROLL_FRAMES} scroll frames, when the display
     refresh rate is unknown or too slow, and when the system held back frames (window in the
-    background, Low Power Mode, heat).
+    background, Low Power Mode, heat). Typed text that comes out wrong is a FAIL in every run.
     The scroll median may be up to 8.5 ms for the 8.3 ms target:
     {SCROLL_P50_LIMIT_EXPLANATION}"
     );
