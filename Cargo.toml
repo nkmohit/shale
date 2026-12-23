@@ -48,6 +48,9 @@ async-trait = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "http2", "charset"] }
 bytes = "1"
 url = "2"
+encoding_rs = "0.8"
+# HTML named-entity table only; same version that gpui-kit already pulls in via html5ever
+markup5ever = "0.12"
 axum = "0.8"
 
 # Persistence & OS secret storage
