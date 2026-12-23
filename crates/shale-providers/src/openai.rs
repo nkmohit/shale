@@ -652,6 +652,36 @@ struct WireUsage {
     completion_tokens_details: Option<CompletionTokensDetails>,
 }
 
+impl WireUsage {
+    fn reasoning_tokens(&self) -> u64 {
+        self.completion_tokens_details
+            .as_ref()
+            .and_then(|d| d.reasoning_tokens)
+            .unwrap_or(0)
+    }
+
+    /// Output tokens including reasoning, as `TokenUsage::output_tokens` requires.
+    ///
+    /// OpenAI, OpenRouter, and DeepSeek count reasoning inside `completion_tokens`, so their
+    /// total is prompt + completion. xAI reports it beside `completion_tokens`, so its total
+    /// is prompt + completion + reasoning. The numbers decide and not the provider, because
+    /// xAI is also reached through generic OpenAI-compatible endpoints and gateways. Without
+    /// a total that shows otherwise, `completion_tokens` is taken as complete.
+    fn output_tokens(&self) -> u64 {
+        let completion = self.completion_tokens.unwrap_or(0);
+        let with_reasoning = completion.saturating_add(self.reasoning_tokens());
+        let separate_total = self
+            .prompt_tokens
+            .unwrap_or(0)
+            .saturating_add(with_reasoning);
+        if self.total_tokens == Some(separate_total) {
+            with_reasoning
+        } else {
+            completion
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct PromptTokensDetails {
     #[serde(default)]
@@ -977,22 +1007,10 @@ impl SseDecoder for OpenAiSseDecoder {
                 .or(usage.cache_creation_input_tokens.filter(|&n| n > 0))
                 .or(usage.cache_write_tokens.filter(|&n| n > 0))
                 .unwrap_or(0);
-            let reasoning_tokens = usage
-                .completion_tokens_details
-                .and_then(|d| d.reasoning_tokens)
-                .unwrap_or(0);
-            let input_tokens = usage.prompt_tokens.unwrap_or(0);
-            let mut output_tokens = usage.completion_tokens.unwrap_or(0);
-            // xAI reports reasoning tokens next to `completion_tokens`, while OpenAI and
-            // OpenRouter include them. Only the total shows which of the two a server does.
-            let with_reasoning = output_tokens.saturating_add(reasoning_tokens);
-            if usage.total_tokens == Some(input_tokens.saturating_add(with_reasoning)) {
-                output_tokens = with_reasoning;
-            }
             self.last_usage = Some(TokenUsage {
-                input_tokens,
-                output_tokens,
-                reasoning_tokens,
+                input_tokens: usage.prompt_tokens.unwrap_or(0),
+                output_tokens: usage.output_tokens(),
+                reasoning_tokens: usage.reasoning_tokens(),
                 cached_tokens,
                 cache_creation_tokens,
             });
@@ -1329,6 +1347,31 @@ fn parse_compat_models(kind: ProviderKind, json: &Value) -> Vec<ModelInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_tokens_include_reasoning_for_every_reporting_style() {
+        // (prompt, completion, reasoning, total) -> output including reasoning.
+        let cases = [
+            // xAI's API reference: reasoning is reported beside the completion.
+            ((32, 9, 110, Some(151)), 119),
+            ((32, 500, 300, Some(832)), 800),
+            // OpenAI's reasoning guide: reasoning is part of the completion.
+            ((75, 1_186, 1_024, Some(1_261)), 1_186),
+            // No reasoning, and servers that leave out the total.
+            ((10, 20, 0, Some(30)), 20),
+            ((10, 20, 5, None), 20),
+        ];
+        for ((prompt, completion, reasoning, total), expected) in cases {
+            let usage: WireUsage = serde_json::from_value(json!({
+                "prompt_tokens": prompt,
+                "completion_tokens": completion,
+                "total_tokens": total,
+                "completion_tokens_details": { "reasoning_tokens": reasoning },
+            }))
+            .unwrap();
+            assert_eq!(usage.output_tokens(), expected, "{usage:?}");
+        }
+    }
 
     #[test]
     fn inline_think_scope_matches_provider_and_model() {

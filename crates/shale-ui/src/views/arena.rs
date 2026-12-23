@@ -38,7 +38,7 @@ use crate::theme::{
 use crate::views::rich_blocks::uuid_element_key;
 use crate::views::thread::{
     build_blockquote_style, build_markdown_style_with_typography, code_block_copy_actions,
-    render_ended_early_notice,
+    format_tokens_per_sec, render_ended_early_notice,
 };
 use crate::views::{ShaleRootView, keyed_focus_handle};
 
@@ -587,7 +587,7 @@ impl ShaleRootView {
                                     .whitespace_nowrap()
                                     .child(
                                         col.latency
-                                            .map(|l| format!("{:.0} tok/s", l.tokens_per_sec))
+                                            .and_then(|l| format_tokens_per_sec(l.tokens_per_sec))
                                             .unwrap_or_else(|| "streaming".into()),
                                     ),
                             )
@@ -728,11 +728,12 @@ impl ShaleRootView {
                     .unwrap_or_else(|| "—".into());
                 let tps_str = col
                     .latency
-                    .map(|l| {
+                    .and_then(|l| format_tokens_per_sec(l.tokens_per_sec))
+                    .map(|label| {
                         if layout.compact_telemetry {
-                            format!("{:.0}/s", l.tokens_per_sec)
+                            label.replace(" tok", "")
                         } else {
-                            format!("{:.0} tok/s", l.tokens_per_sec)
+                            label
                         }
                     })
                     .unwrap_or_else(|| "—".into());
@@ -1285,6 +1286,9 @@ impl ShaleRootView {
                                         } else {
                                             p.muted_foreground
                                         })
+                                        .id(("arena-col-tps", idx))
+                                        .test_support()
+                                        .aria_label(format!("Throughput {tps_str}"))
                                         .child(tps_str),
                                 )
                                 .when(!layout.compact_telemetry, |this| {

@@ -28,6 +28,7 @@ mod stream_recovery;
 mod streaming;
 mod titles;
 mod tree_cache;
+mod turn_meter;
 mod turns;
 mod web_tools;
 
