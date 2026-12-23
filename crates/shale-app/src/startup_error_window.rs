@@ -4,7 +4,10 @@ use std::rc::Rc;
 
 use gpui_kit::{AppContext as _, WindowBounds, WindowOptions, px, size};
 use shale_app::startup::{StartupErrorPresenter, StartupErrorReport};
+use shale_app::{APP_ID, APP_NAME};
 use shale_ui::{StartupErrorAction, StartupErrorView, apply_shale_dark};
+
+use crate::window_bridge::with_app_id;
 
 /// Presents startup errors in a small window with its own GPUI event loop.
 ///
@@ -21,6 +24,8 @@ impl StartupErrorPresenter for WindowStartupErrorPresenter {
         gpui_kit::application()
             .with_assets(gpui_kit::assets::Assets)
             .run(move |cx| {
+                // GPUI requires the process identity to be set before any window opens.
+                cx.set_app_identity(APP_ID, APP_NAME);
                 gpui_kit::init(cx);
                 apply_shale_dark(cx);
                 // `App::quit` would end the process with status 0 on macOS, which
@@ -32,11 +37,11 @@ impl StartupErrorPresenter for WindowStartupErrorPresenter {
                 })
                 .detach();
 
-                let options = WindowOptions {
+                let options = with_app_id(WindowOptions {
                     window_bounds: Some(WindowBounds::centered(None, size(px(560.), px(320.)), cx)),
                     window_min_size: Some(size(px(420.), px(240.))),
                     ..Default::default()
-                };
+                });
                 let window = gpui_kit::open_window(options, cx, move |window, cx| {
                     window.set_window_title("Shale");
                     let open_folder = report.data_folder.map(|folder| -> StartupErrorAction {
