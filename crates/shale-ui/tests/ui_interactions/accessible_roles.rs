@@ -315,6 +315,124 @@ fn tool_approval_cards_expose_their_controls(cx: &mut TestAppContext) {
     .unwrap();
 }
 
+/// Names of the static text nodes whose element id contains `id`.
+fn static_text(nodes: &[NativeNode], id: &str) -> Vec<String> {
+    nodes
+        .iter()
+        .filter(|node| node.role == "Label" && node.element_id.contains(id))
+        .map(|node| node.name.clone())
+        .collect()
+}
+
+#[gpui_kit::test]
+fn messages_expose_their_author_and_a_failed_reply_its_error(cx: &mut TestAppContext) {
+    let conversation = Conversation::new("Failed reply");
+    let conversation_id = conversation.id;
+    let mut tree = ConversationTree::new(conversation);
+    let question = Message::user(conversation_id, None, "Hello?");
+    let question_id = question.id;
+    tree.insert_message(question).expect("insert question");
+    tree.insert_message(Message::assistant(
+        conversation_id,
+        Some(question_id),
+        ProviderKind::Anthropic,
+        "local-test-model",
+        "",
+        MessageStatus::Error("HTTP 503: overloaded".into()),
+    ))
+    .expect("insert failed reply");
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(tree);
+
+    let (handle, _, _) = mount_window(cx, state);
+    activate_accessibility(cx, handle);
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_frame_is_exposed("failed reply", window, cx);
+        let nodes = native_nodes(window);
+        let mut authors = static_text(&nodes, "msg-author");
+        authors.sort_unstable();
+        assert_eq!(authors.len(), 2, "{nodes:#?}");
+        assert!(authors.contains(&"You".to_owned()), "{authors:?}");
+        assert!(
+            authors
+                .iter()
+                .any(|author| author.to_lowercase().contains("local")),
+            "the reply is attributed to its model: {authors:?}"
+        );
+        assert_eq!(static_text(&nodes, "msg-error"), ["HTTP 503: overloaded"]);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn tool_calls_expose_their_server_and_approval_state(cx: &mut TestAppContext) {
+    for (approval, expected) in [
+        (ToolApprovalState::Pending, "Pending approval"),
+        (ToolApprovalState::Approved, "Approved"),
+        (
+            ToolApprovalState::Denied {
+                reason: "no".into(),
+            },
+            "Denied",
+        ),
+        (
+            ToolApprovalState::Cancelled {
+                reason: "stopped".into(),
+            },
+            "Cancelled",
+        ),
+    ] {
+        let mut state = pending_approval_named("files-server", "read_file", json!({}));
+        let tree = state.active_tree.as_mut().expect("conversation");
+        let message_id = tree
+            .all_messages()
+            .next()
+            .expect("message with a tool call")
+            .id;
+        tree.get_mut(message_id).expect("message").tool_calls[0].approval = approval;
+
+        let (handle, _, _) = mount_window(cx, state);
+        activate_accessibility(cx, handle);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let nodes = native_nodes(window);
+            assert_eq!(static_text(&nodes, "mcp-server-name"), ["files-server"]);
+            assert_eq!(static_text(&nodes, "mcp-approval-state"), [expected]);
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn arena_result_columns_are_named_after_their_model(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+    activate_accessibility(cx, handle);
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| v.set_mode(AppMode::Arena, window, cx));
+        window.render_frame(cx);
+        let models: Vec<String> = view
+            .read(cx)
+            .state()
+            .arena_session
+            .as_ref()
+            .expect("the demo has arena results")
+            .columns
+            .iter()
+            .map(|column| column.model_id.to_string())
+            .collect();
+        assert!(!models.is_empty());
+        for (ix, model) in models.iter().enumerate() {
+            let button = window.find(format!("arena-col-model-{ix}"));
+            assert_eq!(button.role(), Some(AccessRole::Button));
+            assert_eq!(
+                button.label(),
+                Some(format!("Choose model for column {}: {model}", ix + 1).as_str())
+            );
+        }
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn send_and_stop_are_native_buttons(cx: &mut TestAppContext) {
     // The demo conversation is streaming, so it shows Stop. An empty state shows Send.
@@ -411,6 +529,10 @@ fn controls_expose_specific_roles_and_states(cx: &mut TestAppContext) {
         let send_mode = window.find("send-mode-enter");
         assert_eq!(send_mode.role(), Some(AccessRole::RadioButton));
         assert_eq!(send_mode.checked(), Some(true));
+        let response_wait = window.find("general-response-wait-5");
+        assert_eq!(response_wait.role(), Some(AccessRole::RadioButton));
+        let is_current = view.read(cx).state().response_header_timeout_secs == 5 * 60;
+        assert_eq!(response_wait.checked(), Some(is_current));
     })
     .unwrap();
 }
