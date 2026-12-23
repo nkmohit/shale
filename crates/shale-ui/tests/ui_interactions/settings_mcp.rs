@@ -466,6 +466,272 @@ fn mcp_settings_form_validates_and_roundtrips_tool_timeout(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+fn settings_mcp_transport_toggle_updates_placeholders_and_preserves_inputs(
+    cx: &mut TestAppContext,
+) {
+    const STDIO_TARGET_HINT: &str = "Command (e.g. npx -y @modelcontextprotocol/server-memory)";
+    const HTTP_TARGET_HINT: &str = "Endpoint URL (e.g. https://mcp.example.com/mcp)";
+    const STDIO_KEY_HINT: &str = "ENV_KEY (e.g. GITHUB_TOKEN)";
+    const HTTP_KEY_HINT: &str = "Header-Name (e.g. Authorization)";
+
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Mcp;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        let name_in = view.read(cx).new_mcp_name_input().clone();
+        let cmd_in = view.read(cx).new_mcp_cmd_input().clone();
+        let key0 = view.read(cx).mcp_secret_key_input(0).unwrap().clone();
+        let val0 = view.read(cx).mcp_secret_value_input(0).unwrap().clone();
+
+        // 1. Initial Stdio mode shows command & env-var hints (no HTTP URL example)
+        assert_eq!(
+            view.read(cx).mcp_form_transport(),
+            shale_ui::McpFormTransport::Stdio
+        );
+        assert_eq!(
+            cmd_in.read(cx).presentation().placeholder().as_ref(),
+            STDIO_TARGET_HINT
+        );
+        assert_eq!(
+            window.find("settings-mcp-cmd-input").placeholder(),
+            Some(STDIO_TARGET_HINT)
+        );
+        assert_eq!(
+            window.find("settings-mcp-cmd-input").label(),
+            Some("MCP stdio command")
+        );
+        assert!(window.try_find("settings-mcp-args-input").is_some());
+        assert_eq!(
+            key0.read(cx).presentation().placeholder().as_ref(),
+            STDIO_KEY_HINT
+        );
+        assert_eq!(
+            window.find("settings-mcp-secret-key-0").placeholder(),
+            Some(STDIO_KEY_HINT)
+        );
+        assert_eq!(
+            window.find("settings-mcp-secret-key-0").label(),
+            Some("MCP environment variable key 0")
+        );
+        assert!(val0.read(cx).presentation().is_masked());
+
+        // 2. Switch to HTTP: endpoint and existing secret row refresh to URL & HTTP header hints
+        window.click("settings-mcp-transport-http", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).mcp_form_transport(),
+            shale_ui::McpFormTransport::Http
+        );
+        assert_eq!(
+            cmd_in.read(cx).presentation().placeholder().as_ref(),
+            HTTP_TARGET_HINT
+        );
+        assert_eq!(
+            window.find("settings-mcp-cmd-input").placeholder(),
+            Some(HTTP_TARGET_HINT)
+        );
+        assert_eq!(
+            window.find("settings-mcp-cmd-input").label(),
+            Some("MCP HTTP endpoint URL")
+        );
+        assert!(window.try_find("settings-mcp-args-input").is_none());
+        assert_eq!(
+            key0.read(cx).presentation().placeholder().as_ref(),
+            HTTP_KEY_HINT
+        );
+        assert_eq!(
+            window.find("settings-mcp-secret-key-0").placeholder(),
+            Some(HTTP_KEY_HINT)
+        );
+        assert_eq!(
+            window.find("settings-mcp-secret-key-0").label(),
+            Some("MCP HTTP header name 0")
+        );
+        assert!(val0.read(cx).presentation().is_masked());
+
+        // 3. Newly added header row in HTTP mode matches the refreshed existing row hint
+        window.click("settings-mcp-secret-add-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).mcp_secret_row_count(), 2);
+        let key1 = view.read(cx).mcp_secret_key_input(1).unwrap().clone();
+        let val1 = view.read(cx).mcp_secret_value_input(1).unwrap().clone();
+        assert_eq!(
+            key1.read(cx).presentation().placeholder().as_ref(),
+            HTTP_KEY_HINT
+        );
+        assert_eq!(
+            window.find("settings-mcp-secret-key-1").placeholder(),
+            Some(HTTP_KEY_HINT)
+        );
+        assert_eq!(
+            window.find("settings-mcp-secret-key-0").placeholder(),
+            window.find("settings-mcp-secret-key-1").placeholder()
+        );
+        assert!(val1.read(cx).presentation().is_masked());
+
+        // 4. Switch back to Stdio without saving or entering secrets: all rows & endpoint revert
+        window.click("settings-mcp-transport-stdio", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).mcp_form_transport(),
+            shale_ui::McpFormTransport::Stdio
+        );
+        assert_eq!(
+            cmd_in.read(cx).presentation().placeholder().as_ref(),
+            STDIO_TARGET_HINT
+        );
+        assert_eq!(
+            window.find("settings-mcp-cmd-input").placeholder(),
+            Some(STDIO_TARGET_HINT)
+        );
+        assert!(window.try_find("settings-mcp-args-input").is_some());
+        assert_eq!(
+            key0.read(cx).presentation().placeholder().as_ref(),
+            STDIO_KEY_HINT
+        );
+        assert_eq!(
+            key1.read(cx).presentation().placeholder().as_ref(),
+            STDIO_KEY_HINT
+        );
+        assert_eq!(
+            window.find("settings-mcp-secret-key-0").placeholder(),
+            Some(STDIO_KEY_HINT)
+        );
+        assert_eq!(
+            window.find("settings-mcp-secret-key-1").placeholder(),
+            Some(STDIO_KEY_HINT)
+        );
+
+        // 5. User-typed values & masked secrets are preserved across mode toggles and validated
+        name_in.update(cx, |s, cx| s.set_value("Remote Docs", window, cx));
+        cmd_in.update(cx, |s, cx| {
+            s.set_value("https://mcp.example.com/v1", window, cx)
+        });
+        key0.update(cx, |s, cx| s.set_value("Authorization", window, cx));
+        val0.update(cx, |s, cx| s.set_value("Bearer top_secret_val", window, cx));
+        window.render_frame(cx);
+
+        // Stdio mode rejects an https:// URL without saving
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().mcp_servers.is_empty());
+        assert!(commands.lock().unwrap().is_empty());
+
+        // Switching to HTTP preserves typed endpoint & masked secret without exposing secret
+        window.click("settings-mcp-transport-http", cx);
+        window.render_frame(cx);
+        assert_eq!(cmd_in.read(cx).value(), "https://mcp.example.com/v1");
+        assert_eq!(
+            cmd_in.read(cx).presentation().placeholder().as_ref(),
+            HTTP_TARGET_HINT
+        );
+        assert_eq!(key0.read(cx).value(), "Authorization");
+        assert_eq!(
+            key0.read(cx).presentation().placeholder().as_ref(),
+            HTTP_KEY_HINT
+        );
+        assert_eq!(val0.read(cx).value(), "Bearer top_secret_val");
+        assert!(val0.read(cx).presentation().is_masked());
+
+        // HTTP mode rejects a non-URL stdio command
+        cmd_in.update(cx, |s, cx| {
+            s.set_value("npx -y @modelcontextprotocol/server-memory", window, cx)
+        });
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().mcp_servers.is_empty());
+        assert!(commands.lock().unwrap().is_empty());
+
+        // Restoring a valid HTTPS URL saves cleanly and resets transport + placeholders to Stdio
+        cmd_in.update(cx, |s, cx| {
+            s.set_value("https://mcp.example.com/v1", window, cx)
+        });
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+
+        assert_eq!(view.read(cx).state().mcp_servers.len(), 1);
+        assert_eq!(
+            view.read(cx).mcp_form_transport(),
+            shale_ui::McpFormTransport::Stdio
+        );
+        assert_eq!(cmd_in.read(cx).value(), "");
+        assert_eq!(
+            cmd_in.read(cx).presentation().placeholder().as_ref(),
+            STDIO_TARGET_HINT
+        );
+        assert_eq!(
+            window.find("settings-mcp-cmd-input").placeholder(),
+            Some(STDIO_TARGET_HINT)
+        );
+        assert_eq!(view.read(cx).mcp_secret_row_count(), 1);
+        assert_eq!(
+            window.find("settings-mcp-secret-key-0").placeholder(),
+            Some(STDIO_KEY_HINT)
+        );
+
+        // 6. Editing the HTTP server loads HTTP placeholders; cancelling resets back to Stdio
+        window.click("settings-mcp-edit-0", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).mcp_form_transport(),
+            shale_ui::McpFormTransport::Http
+        );
+        assert_eq!(
+            cmd_in.read(cx).presentation().placeholder().as_ref(),
+            HTTP_TARGET_HINT
+        );
+        assert_eq!(
+            window.find("settings-mcp-cmd-input").placeholder(),
+            Some(HTTP_TARGET_HINT)
+        );
+        // Clearing endpoint while editing HTTP server still displays the HTTP URL hint
+        cmd_in.update(cx, |s, cx| s.set_value("", window, cx));
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("settings-mcp-cmd-input").placeholder(),
+            Some(HTTP_TARGET_HINT)
+        );
+        assert_eq!(
+            window.find("settings-mcp-secret-key-0").placeholder(),
+            Some(HTTP_KEY_HINT)
+        );
+        let edit_val0 = view.read(cx).mcp_secret_value_input(0).unwrap().clone();
+        assert!(edit_val0.read(cx).presentation().is_masked());
+        assert_eq!(
+            edit_val0.read(cx).presentation().placeholder().as_ref(),
+            "Leave blank to keep existing secret"
+        );
+
+        // Cancel edit restores Stdio transport and Stdio placeholders cleanly
+        window.click("settings-mcp-cancel-edit-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).mcp_form_transport(),
+            shale_ui::McpFormTransport::Stdio
+        );
+        assert_eq!(
+            cmd_in.read(cx).presentation().placeholder().as_ref(),
+            STDIO_TARGET_HINT
+        );
+        assert_eq!(
+            window.find("settings-mcp-cmd-input").placeholder(),
+            Some(STDIO_TARGET_HINT)
+        );
+        assert_eq!(
+            window.find("settings-mcp-secret-key-0").placeholder(),
+            Some(STDIO_KEY_HINT)
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn settings_keybindings_global_hotkey_recorder_and_portal_diagnostics(cx: &mut TestAppContext) {
     let (handle, view, commands) = mount_window(cx, demo_showcase_state());
 
