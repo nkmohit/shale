@@ -749,6 +749,13 @@ fn issue_358_all_builtin_themes_satisfy_wcag_aa_contrast_on_composited_surfaces(
                     border_ratio >= WCAG_AA,
                     "{theme_name}: high-contrast border on background contrast {border_ratio:.2}:1 < {WCAG_AA:.1}:1"
                 );
+                for (surf_name, surf) in surfaces {
+                    let ratio = shale_ui::hsla_contrast_ratio_over(p.input_border, surf);
+                    assert!(
+                        ratio >= WCAG_AA,
+                        "{theme_name}: text field border on {surf_name} contrast {ratio:.2}:1 < {WCAG_AA:.1}:1"
+                    );
+                }
                 let primary_fg_ratio =
                     shale_ui::hsla_contrast_ratio_over(p.primary_foreground, p.primary);
                 assert!(
