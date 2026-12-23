@@ -17,7 +17,7 @@ use shale_core::{AppCommand, McpServerStatus, ReasoningEffort, Role};
 use crate::motion::{INSPECTOR_COLLAPSED_WIDTH, INSPECTOR_EXPANDED_WIDTH, panel_spring};
 use crate::state::{ShaleUiState, format_branch_preview};
 use crate::theme::{ShalePalette, format_number, format_usd, tabular_mono_features};
-use crate::views::ShaleRootView;
+use crate::views::{MIN_POINTER_TARGET, ShaleRootView};
 
 impl ShaleRootView {
     pub(crate) fn render_inspector(
@@ -629,7 +629,7 @@ impl ShaleRootView {
                         )
                         .child(
                             h_flex()
-                                .gap(px(3.))
+                                .gap(px(4.))
                                 .items_center()
                                 .flex_shrink_0()
                                 .child(
@@ -638,6 +638,8 @@ impl ShaleRootView {
                                     )))
                                     .ghost()
                                     .xsmall()
+                                    .min_w(MIN_POINTER_TARGET)
+                                    .min_h(MIN_POINTER_TARGET)
                                     .icon(IconName::RefreshCw)
                                     .accessibility_label(format!("Reindex folder {idx}"))
                                     .tooltip("Reindex folder")
@@ -654,6 +656,8 @@ impl ShaleRootView {
                                     )))
                                     .ghost()
                                     .xsmall()
+                                    .min_w(MIN_POINTER_TARGET)
+                                    .min_h(MIN_POINTER_TARGET)
                                     .icon(IconName::Delete)
                                     .accessibility_label(format!("Remove folder {idx}"))
                                     .tooltip("Remove folder")

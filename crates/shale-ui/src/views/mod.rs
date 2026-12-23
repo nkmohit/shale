@@ -67,6 +67,12 @@ use crate::theme::{
 /// (optionally focused on a specific conversation).
 pub type NewWindowCallback = Arc<dyn Fn(Option<ConversationId>) + Send + Sync>;
 
+/// Smallest width and height of a pointer target (WCAG 2.2, 2.5.8 Target Size).
+///
+/// `Button::xsmall()` icon buttons are only 17.5px wide at the app's 14px rem size, so icon-only
+/// actions set this as their minimum width and height. The icon itself keeps its size.
+pub(crate) const MIN_POINTER_TARGET: gpui_kit::Pixels = px(24.);
+
 /// Returns a persistent, keyed [`FocusHandle`] for custom interactive controls so they participate
 /// in Tab focus traversal and keyboard activation (`Enter` / `Space`).
 pub(crate) fn keyed_focus_handle(

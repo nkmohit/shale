@@ -30,7 +30,9 @@ use crate::theme::{
     popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features,
 };
 use crate::views::rich_blocks::uuid_element_key;
-use crate::views::{ShaleRootView, approval_args, keyed_focus_handle, tool_output_preview};
+use crate::views::{
+    MIN_POINTER_TARGET, ShaleRootView, approval_args, keyed_focus_handle, tool_output_preview,
+};
 
 impl ShaleRootView {
     pub(crate) fn render_thread(
@@ -169,6 +171,8 @@ impl ShaleRootView {
                 Button::new("in-chat-find-prev")
                     .ghost()
                     .xsmall()
+                    .min_w(MIN_POINTER_TARGET)
+                    .min_h(MIN_POINTER_TARGET)
                     .icon(IconName::ChevronUp)
                     .disabled(total == 0)
                     .accessibility_label("Previous match")
@@ -182,6 +186,8 @@ impl ShaleRootView {
                 Button::new("in-chat-find-next")
                     .ghost()
                     .xsmall()
+                    .min_w(MIN_POINTER_TARGET)
+                    .min_h(MIN_POINTER_TARGET)
                     .icon(IconName::ChevronDown)
                     .disabled(total == 0)
                     .accessibility_label("Next match")
@@ -195,6 +201,8 @@ impl ShaleRootView {
                 Button::new("in-chat-find-close")
                     .ghost()
                     .xsmall()
+                    .min_w(MIN_POINTER_TARGET)
+                    .min_h(MIN_POINTER_TARGET)
                     .icon(IconName::Close)
                     .accessibility_label("Close find bar")
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -221,6 +229,14 @@ fn render_message_row(
     let p = ShalePalette::from_app(cx);
     let mono = cx.theme().mono_font_family.clone();
     let row_group: SharedString = format!("msg-row-grp-{ix}").into();
+
+    // The user-message header buttons are tab stops, so their hover-revealed group must also be
+    // painted while either has focus. Otherwise keyboard focus lands on controls nobody can see.
+    // The handles are created here because `view` stays borrowed from `cx` below.
+    let user_copy_focus = keyed_focus_handle(("focus-user-msg-copy", ix), window, cx);
+    let user_edit_focus = keyed_focus_handle(("focus-user-msg-edit", ix), window, cx);
+    let user_action_focused =
+        user_copy_focus.is_focused(window) || user_edit_focus.is_focused(window);
 
     // Build all elements that only need `&App` while borrowing `&Message` directly from the
     // active tree via `ActivePathCache`, avoiding per-frame path rebuilds, sibling `Vec`
@@ -478,12 +494,14 @@ fn render_message_row(
                 telemetry = telemetry.child(
                     h_flex()
                         .id(SharedString::from(format!("user-header-actions-{ix}")))
+                        .test_support()
                         .gap(px(2.))
                         .items_center()
-                        .opacity(0.0)
+                        .opacity(if user_action_focused { 1.0 } else { 0.0 })
                         .group_hover(row_group.clone(), |s| s.opacity(1.0))
                         .child(
                             Button::new(("msg-copy", ix))
+                                .track_focus(&user_copy_focus)
                                 .ghost()
                                 .xsmall()
                                 .icon(if copied {
@@ -514,6 +532,7 @@ fn render_message_row(
                         )
                         .child(
                             Button::new(("msg-edit-branch", ix))
+                                .track_focus(&user_edit_focus)
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::Undo2)

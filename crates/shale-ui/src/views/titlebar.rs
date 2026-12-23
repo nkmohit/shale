@@ -13,7 +13,7 @@ use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, platform_shortcut, shale_strata_mark,
     tabular_mono_features,
 };
-use crate::views::{ShaleRootView, keyed_focus_handle};
+use crate::views::{MIN_POINTER_TARGET, ShaleRootView, keyed_focus_handle};
 
 /// Viewport width below which the title bar switches to compact button widths.
 const COMPACT_TITLEBAR_WIDTH: f32 = 1100.0;
@@ -98,6 +98,8 @@ impl ShaleRootView {
                 Button::new("toggle-sidebar")
                     .ghost()
                     .xsmall()
+                    .min_w(MIN_POINTER_TARGET)
+                    .min_h(MIN_POINTER_TARGET)
                     .icon(if sidebar_collapsed {
                         IconName::PanelLeftOpen
                     } else {
@@ -196,6 +198,8 @@ impl ShaleRootView {
                 Button::new("titlebar-quick-ask")
                     .ghost()
                     .xsmall()
+                    .min_w(MIN_POINTER_TARGET)
+                    .min_h(MIN_POINTER_TARGET)
                     .icon(IconName::SquareTerminal)
                     .accessibility_label("Open Quick Ask")
                     .tooltip(format!(
@@ -211,6 +215,8 @@ impl ShaleRootView {
                     Button::new("toggle-shortcuts")
                         .ghost()
                         .xsmall()
+                        .min_w(MIN_POINTER_TARGET)
+                        .min_h(MIN_POINTER_TARGET)
                         .icon(IconName::Info)
                         .accessibility_label("Keyboard shortcuts")
                         .tooltip("Keyboard shortcuts")
@@ -223,6 +229,8 @@ impl ShaleRootView {
                 Button::new("toggle-theme")
                     .ghost()
                     .xsmall()
+                    .min_w(MIN_POINTER_TARGET)
+                    .min_h(MIN_POINTER_TARGET)
                     .icon(if is_dark {
                         IconName::Sun
                     } else {
@@ -242,6 +250,8 @@ impl ShaleRootView {
                 Button::new("toggle-inspector")
                     .ghost()
                     .xsmall()
+                    .min_w(MIN_POINTER_TARGET)
+                    .min_h(MIN_POINTER_TARGET)
                     .icon(if inspector_collapsed {
                         IconName::PanelRightOpen
                     } else {
@@ -257,6 +267,8 @@ impl ShaleRootView {
                 Button::new("titlebar-settings")
                     .ghost()
                     .xsmall()
+                    .min_w(MIN_POINTER_TARGET)
+                    .min_h(MIN_POINTER_TARGET)
                     .icon(IconName::Settings)
                     .accessibility_label("Open Settings")
                     .tooltip(format!(

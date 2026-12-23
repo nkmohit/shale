@@ -34,9 +34,9 @@ use shale_core::{
 
 use crate::state::{ArtifactPaneState, ArtifactViewMode};
 use crate::theme::{ShalePalette, tabular_mono_features};
-use crate::views::ShaleRootView;
 use crate::views::rich_blocks::{BoundedGenCache, render_mermaid_diagram_card_with_id_suffix};
 use crate::views::thread::{build_blockquote_style, build_markdown_style, code_block_copy_actions};
+use crate::views::{MIN_POINTER_TARGET, ShaleRootView};
 
 /// Maximum lines rendered eagerly in a single frame in Code/Diff views to keep
 /// frame pacing well under 8.3 ms even for very large pasted files.
@@ -562,6 +562,8 @@ impl ShaleRootView {
                         Button::new("artifact-version-prev")
                             .ghost()
                             .xsmall()
+                            .min_w(MIN_POINTER_TARGET)
+                            .min_h(MIN_POINTER_TARGET)
                             .icon(IconName::ChevronLeft)
                             .tooltip("Previous version")
                             .disabled(current_version <= 1)
@@ -583,6 +585,8 @@ impl ShaleRootView {
                         Button::new("artifact-version-next")
                             .ghost()
                             .xsmall()
+                            .min_w(MIN_POINTER_TARGET)
+                            .min_h(MIN_POINTER_TARGET)
                             .icon(IconName::ChevronRight)
                             .tooltip("Next version")
                             .disabled(current_version >= version_count)
@@ -833,6 +837,8 @@ impl ShaleRootView {
                         Button::new("artifact-hunk-prev")
                             .ghost()
                             .xsmall()
+                            .min_w(MIN_POINTER_TARGET)
+                            .min_h(MIN_POINTER_TARGET)
                             .icon(IconName::ChevronUp)
                             .tooltip("Previous diff hunk (Alt+Up)")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -852,6 +858,8 @@ impl ShaleRootView {
                         Button::new("artifact-hunk-next")
                             .ghost()
                             .xsmall()
+                            .min_w(MIN_POINTER_TARGET)
+                            .min_h(MIN_POINTER_TARGET)
                             .icon(IconName::ChevronDown)
                             .tooltip("Next diff hunk (Alt+Down)")
                             .on_click(cx.listener(|this, _, _, cx| {

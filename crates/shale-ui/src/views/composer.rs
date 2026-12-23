@@ -29,7 +29,7 @@ use crate::theme::{
     format_usd, kbd_chip, platform_shortcut, popover_shadow, provider_dot, tabular_mono_features,
     text_tooltip,
 };
-use crate::views::{ShaleRootView, keyed_focus_handle};
+use crate::views::{MIN_POINTER_TARGET, ShaleRootView, keyed_focus_handle};
 
 /// Center pane width below which the composer toolbar uses compact pill widths.
 const COMPACT_TOOLBAR_WIDTH: f32 = 640.0;
@@ -1036,7 +1036,10 @@ impl ShaleRootView {
                         .aria_label(name.clone())
                         .cursor_pointer()
                         .h(px(24.))
-                        .px(px(8.))
+                        .pl(px(8.))
+                        // The remove button is as tall as the chip and sits flush with its right
+                        // edge, so no strip of "open preview" is left around it.
+                        .pr(px(0.))
                         .gap(px(6.))
                         .rounded(px(6.))
                         .bg(if is_previewed {
@@ -1091,8 +1094,10 @@ impl ShaleRootView {
                                     .aria_label("Expand inline")
                                     .tooltip(text_tooltip("Expand snippet inline into composer"))
                                     .cursor_pointer()
+                                    .h(MIN_POINTER_TARGET)
+                                    .flex()
+                                    .items_center()
                                     .px(px(4.))
-                                    .py(px(1.))
                                     .rounded(px(3.))
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::MEDIUM)
@@ -1114,6 +1119,11 @@ impl ShaleRootView {
                                 .tab_index(0)
                                 .tab_stop(true)
                                 .cursor_pointer()
+                                .size(MIN_POINTER_TARGET)
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
                                 .rounded(px(3.))
                                 .border_1()
                                 .border_color(gpui_kit::transparent_black())
@@ -1171,16 +1181,18 @@ impl ShaleRootView {
                                     .child(att.name.clone()),
                             )
                             .child(
-                                div()
-                                    .id("composer-att-preview-close")
-                                    .cursor_pointer()
-                                    .text_color(p.muted_foreground)
-                                    .hover(|s| s.text_color(p.foreground))
+                                Button::new("composer-att-preview-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .min_w(MIN_POINTER_TARGET)
+                                    .min_h(MIN_POINTER_TARGET)
+                                    .icon(IconName::Close)
+                                    .accessibility_label("Close attachment preview")
+                                    .tooltip("Close preview")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.state.preview_attachment_id = None;
                                         cx.notify();
-                                    }))
-                                    .child(Icon::new(IconName::Close).xsmall()),
+                                    })),
                             ),
                     )
                     .child(
