@@ -219,7 +219,7 @@ impl ShaleRootView {
                 this.child(self.render_over_budget_banner(
                     "quick-ask-command",
                     held.action.confirm_label(),
-                    Some(&held.model_id),
+                    held.billed_model_id.as_deref(),
                     Self::confirm_paid_command,
                     p,
                     cx,

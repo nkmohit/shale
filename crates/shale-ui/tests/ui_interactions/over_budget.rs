@@ -2,6 +2,8 @@
 
 use super::helpers::*;
 use super::*;
+use gpui_kit::SharedString;
+use shale_core::AutoTitleMode;
 use shale_ui::state::{PaidAction, QuickAskPaidAction};
 
 /// Chat state past a $10 budget with confirmation enabled and one stopped reply, so that
@@ -424,6 +426,178 @@ fn quick_ask_holds_ask_and_open_in_chat_until_confirmed(cx: &mut TestAppContext)
         );
         assert!(view.read(cx).state().pending_send.is_some());
         assert!(!view.read(cx).state().quick_ask_open);
+    })
+    .unwrap();
+}
+
+fn assert_question(window: &gpui_kit::Window, surface: &str, expected_end: &str) {
+    let id = SharedString::from(format!("{surface}-over-budget-question"));
+    assert_eq!(
+        window.find(id).label(),
+        Some(format!("Monthly spend ($12.50) reached your $10.00 budget. {expected_end}").as_str())
+    );
+}
+
+#[gpui_kit::test]
+fn question_names_the_model_that_is_billed_for_each_action(cx: &mut TestAppContext) {
+    const ACTIVE: &str = "claude-sonnet-4-20250514";
+    const FAST: &str = "claude-haiku-4-5-20251001";
+    let (state, _) = over_budget_state();
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, _| {
+            v.state_mut().select_model(ProviderKind::Anthropic, ACTIVE);
+        });
+        window.render_frame(cx);
+        drain(&commands);
+
+        // Only a title request can be billed to a model other than the active one.
+        for (mode, title_model) in [
+            (AutoTitleMode::Off, ACTIVE),
+            (AutoTitleMode::ActiveModel, ACTIVE),
+            (AutoTitleMode::FastModel, FAST),
+        ] {
+            view.update(cx, |v, _| v.state_mut().auto_title_mode = mode);
+            for (verb, model) in [
+                ("Regenerate", ACTIVE),
+                ("Continue", ACTIVE),
+                ("Compact", ACTIVE),
+                ("Retitle", title_model),
+            ] {
+                match verb {
+                    "Regenerate" => window.click(("msg-regen", 1_usize), cx),
+                    "Continue" => window.click("msg-continue-1", cx),
+                    "Compact" => window.press(&mod_shortcut("shift-m"), cx),
+                    _ => window.press(&mod_shortcut("shift-r"), cx),
+                }
+                window.render_frame(cx);
+                assert_question(window, "composer", &format!("{verb} anyway with {model}?"));
+                window.click("composer-over-budget-cancel", cx);
+                window.render_frame(cx);
+            }
+        }
+
+        // Changing the title setting changes the billed model, so the question is dropped.
+        window.press(&mod_shortcut("shift-r"), cx);
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.state_mut().auto_title_mode = AutoTitleMode::ActiveModel;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("composer-over-budget-banner").is_none());
+        assert_dropped_with_notice(&view, cx, "Retitle Cancelled");
+
+        // A draft is sent with the model shown next to the input, so no model is named.
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| s.set_value("Draft", window, cx));
+        window.render_frame(cx);
+        window.click("composer-send-btn", cx);
+        window.render_frame(cx);
+        assert_question(window, "composer", "Send anyway?");
+
+        for (action, question) in [
+            (QuickAskPaidAction::Ask, "Ask anyway?"),
+            (QuickAskPaidAction::OpenInChat, "Open in chat anyway?"),
+        ] {
+            view.update(cx, |v, cx| {
+                v.state_mut().quick_ask_open = true;
+                v.state_mut().quick_ask.pending_over_budget_confirm = Some(action);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_question(window, "quick-ask", question);
+        }
+
+        view.update(cx, |v, cx| {
+            v.state_mut().quick_ask_open = false;
+            v.state_mut().mode = AppMode::Arena;
+            v.state_mut().pending_arena_over_budget_confirm = true;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert_question(window, "arena", "Run anyway?");
+        assert!(drain(&commands).is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn long_question_wraps_inside_the_quick_ask_card(cx: &mut TestAppContext) {
+    const LONG_MODEL: &str = "meta-llama/llama-4-maverick-17b-128e-instruct-fp8-preview-20250401-\
+                              with-a-long-deployment-suffix";
+    let (state, _) = over_budget_state();
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let mut heights = Vec::new();
+        for model in ["o3", LONG_MODEL] {
+            view.update(cx, |v, cx| {
+                v.state_mut().select_model(ProviderKind::OpenRouter, model);
+                v.state_mut().quick_ask_open = true;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.press(&mod_shortcut("shift-r"), cx);
+            window.render_frame(cx);
+            let surface = "quick-ask-command";
+            assert_question(window, surface, &format!("Retitle anyway with {model}?"));
+            let question = window
+                .find("quick-ask-command-over-budget-question")
+                .bounds();
+            let confirm = window
+                .find("quick-ask-command-over-budget-confirm")
+                .bounds();
+            assert!(
+                question.right() <= confirm.left(),
+                "text must not run under the button"
+            );
+            heights.push(question.size.height);
+        }
+        assert!(
+            heights[1] > heights[0],
+            "the long name must move to another line, not be cut off: {heights:?}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn raising_the_budget_removes_every_open_question(cx: &mut TestAppContext) {
+    let (state, _) = over_budget_state();
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("msg-regen", 1_usize), cx);
+        window.render_frame(cx);
+        assert!(window.try_find("composer-over-budget-banner").is_some());
+        drain(&commands);
+
+        view.update(cx, |v, cx| {
+            let state = v.state_mut();
+            state.pending_over_budget_confirm = true;
+            state.pending_arena_over_budget_confirm = true;
+            state.quick_ask.pending_over_budget_confirm = Some(QuickAskPaidAction::Ask);
+            state.monthly_budget_usd = 50.0;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("composer-over-budget-banner").is_none());
+        assert_dropped_with_notice(&view, cx, "Regenerate Cancelled");
+        let state = view.read(cx).state();
+        assert!(!state.pending_over_budget_confirm);
+        assert!(!state.pending_arena_over_budget_confirm);
+        assert_eq!(state.quick_ask.pending_over_budget_confirm, None);
+        assert!(drain(&commands).is_empty(), "nothing is sent on its own");
+
+        // Within the new budget the action runs without a question.
+        window.click(("msg-regen", 1_usize), cx);
+        assert!(matches!(
+            &drain(&commands)[..],
+            [AppCommand::Regenerate { .. }]
+        ));
     })
     .unwrap();
 }

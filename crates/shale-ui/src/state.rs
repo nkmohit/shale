@@ -403,6 +403,9 @@ pub struct PendingPaidCommand {
     pub model_id: String,
     pub params: ModelParams,
     pub use_knowledge: bool,
+    /// Model that `command` will be billed for, as named in the question. It can differ from
+    /// `model_id`, see [`AutoTitleMode::title_model_id`].
+    pub billed_model_id: Option<String>,
     pub command: AppCommand,
 }
 
@@ -4667,6 +4670,19 @@ impl ShaleUiState {
         self.knowledge_rag_enabled && self.knowledge_folders.iter().any(|f| f.enabled)
     }
 
+    /// Returns the model that the engine will call, and bill, for a conversation command.
+    fn billed_model_id<'a>(&self, command: &'a AppCommand) -> Option<&'a str> {
+        match command {
+            AppCommand::RegenerateTitle {
+                provider, model_id, ..
+            } => Some(self.auto_title_mode.title_model_id(*provider, model_id)),
+            AppCommand::SendMessage { model_id, .. }
+            | AppCommand::Regenerate { model_id, .. }
+            | AppCommand::CompactBranch { model_id, .. } => Some(model_id),
+            _ => None,
+        }
+    }
+
     /// Holds `command`, just built from the current state, until the user confirms it.
     /// Only one over-budget question is open at a time, so this replaces any other.
     pub fn hold_paid_command(
@@ -4688,6 +4704,7 @@ impl ShaleUiState {
             model_id: self.active_model_id.clone(),
             params: self.model_params.clone(),
             use_knowledge: self.uses_knowledge(),
+            billed_model_id: self.billed_model_id(&command).map(str::to_owned),
             command,
         });
     }
@@ -4695,8 +4712,9 @@ impl ShaleUiState {
     /// Returns the command that is waiting for the over-budget confirmation, if any.
     ///
     /// This is the one way to ask whether a command is held. A command whose conversation,
-    /// branch, model or parameters are no longer the active ones does not count: it must not
-    /// be shown or confirmed, and [`Self::drop_stale_paid_command`] removes it.
+    /// branch, model or parameters are no longer the active ones, or that no longer needs a
+    /// confirmation, does not count: it must not be shown or confirmed, and
+    /// [`Self::drop_stale_over_budget_confirms`] removes it.
     #[must_use]
     pub fn active_pending_paid_command(&self) -> Option<&PendingPaidCommand> {
         let conversation = self.active_tree.as_ref()?.conversation();
@@ -4708,12 +4726,22 @@ impl ShaleUiState {
                 && pending.model_id == self.active_model_id
                 && pending.params == self.model_params
                 && pending.use_knowledge == self.uses_knowledge()
+                && pending.billed_model_id.as_deref() == self.billed_model_id(&pending.command)
+                && self.requires_over_budget_confirm(!pending.provider.is_local())
         })
     }
 
-    /// Drops a held command that no longer matches the active model, chat or branch, and
-    /// tells the user, who can start the action again with what is on screen now.
-    pub fn drop_stale_paid_command(&mut self) {
+    /// Drops every over-budget question that no longer applies.
+    ///
+    /// Once the budget is raised, no question is needed: drafts stay in their inputs, ready to
+    /// be sent. A held command is also dropped when it no longer matches the active model, chat
+    /// or branch. The user is told, and can start the action again with what is on screen now.
+    pub fn drop_stale_over_budget_confirms(&mut self) {
+        if !self.requires_over_budget_confirm(true) {
+            self.pending_over_budget_confirm = false;
+            self.pending_arena_over_budget_confirm = false;
+            self.quick_ask.pending_over_budget_confirm = None;
+        }
         if self.active_pending_paid_command().is_some() {
             return;
         }
@@ -4721,7 +4749,7 @@ impl ShaleUiState {
             self.push_notification(
                 NotificationLevel::Info,
                 pending.action.dropped_title(),
-                "The model, settings, chat or branch changed before you confirmed. Nothing was sent.",
+                "The model, settings, budget, chat or branch changed before you confirmed. Nothing was sent.",
             );
         }
     }

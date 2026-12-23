@@ -23,9 +23,7 @@ use shale_core::{
     estimate_attachment_tokens,
 };
 
-use crate::state::{
-    MentionEntry, SendMode, ShaleUiState, SlashMenuItem, short_model_label, short_preset_label,
-};
+use crate::state::{MentionEntry, SendMode, ShaleUiState, SlashMenuItem, short_preset_label};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_bytes, format_number,
     format_usd, kbd_chip, platform_shortcut, popover_shadow, provider_dot, tabular_mono_features,
@@ -247,7 +245,7 @@ pub(crate) fn cached_attachment_preview_body(
 
 impl ShaleRootView {
     /// Renders the over-budget confirmation strip shared by the composer, Arena, and Quick Ask.
-    /// Element ids are `{surface}-over-budget-{banner,confirm,cancel}`. `model_id` names the
+    /// Element ids are `{surface}-over-budget-{banner,question,confirm,cancel}`. `model_id` names the
     /// model that will be billed, for a held command that is not sent from the visible input.
     pub(crate) fn render_over_budget_banner(
         &self,
@@ -260,12 +258,17 @@ impl ShaleRootView {
     ) -> impl IntoElement + use<> {
         let spend = self.state.monthly_cost_summary().total_cost_usd;
         let limit = self.state.monthly_budget_usd;
-        let with_model = model_id
-            .map(|id| format!(" with {}", short_model_label(id)))
-            .unwrap_or_default();
+        // The full id, because a shortened one can stand for models with different prices.
+        let with_model = model_id.map(|id| format!(" with {id}")).unwrap_or_default();
+        let question = format!(
+            "Monthly spend ({}) reached your {} budget. {confirm_label}{with_model}?",
+            format_usd(spend),
+            format_usd(limit),
+        );
         h_flex()
             .id(SharedString::from(format!("{surface}-over-budget-banner")))
             .test_support()
+            .w_full()
             .px(px(12.))
             .py(px(6.))
             .bg(p.danger.opacity(0.10))
@@ -275,16 +278,19 @@ impl ShaleRootView {
             .justify_between()
             .gap(px(8.))
             .child(
+                // Wraps instead of truncating: the model name is at the end of the question.
                 div()
+                    .id(SharedString::from(format!(
+                        "{surface}-over-budget-question"
+                    )))
+                    .test_support()
+                    .aria_label(question.clone())
+                    .flex_1()
+                    .min_w_0()
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p.danger)
-                    .truncate()
-                    .child(format!(
-                        "Monthly spend ({}) reached your {} budget. {confirm_label}{with_model}?",
-                        format_usd(spend),
-                        format_usd(limit),
-                    )),
+                    .child(question),
             )
             .child(
                 h_flex()
@@ -926,7 +932,7 @@ impl ShaleRootView {
             card = card.child(self.render_over_budget_banner(
                 "composer",
                 confirm_label,
-                held_command.map(|held| held.model_id.as_str()),
+                held_command.and_then(|held| held.billed_model_id.as_deref()),
                 Self::confirm_over_budget_send,
                 p,
                 cx,

@@ -5239,7 +5239,7 @@ impl ShaleRootView {
 
     /// Replays the held command, unless what it was built from changed since it was held.
     pub(crate) fn confirm_paid_command(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.state.drop_stale_paid_command();
+        self.state.drop_stale_over_budget_confirms();
         if let Some(pending) = self.state.pending_paid_command.take() {
             self.dispatch_paid_command(pending.command, cx);
         }
@@ -5698,9 +5698,10 @@ impl Render for ShaleRootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_arena_scroll_from_drift();
         self.sync_live_input_values(cx);
-        // The model, chat and branch can change in many places (pickers, presets, shortcuts,
-        // engine events), so the held command is checked here, before its banner is drawn.
-        self.state.drop_stale_paid_command();
+        // The model, chat, branch and budget can change in many places (pickers, presets,
+        // shortcuts, settings, engine events), so over-budget questions are checked here,
+        // before their banner is drawn.
+        self.state.drop_stale_over_budget_confirms();
 
         let p = ShalePalette::from_app(cx);
         let sans = cx.theme().font_family.clone();
