@@ -1,16 +1,17 @@
+use std::ffi::OsString;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use shale_core::{
-    ConversationId, CoreEvent, ExportFormat, ImportSummary, McpServerConfig, McpTransport,
-    NotificationLevel, ProviderConfig, SecretKey,
+    ConversationId, CoreEvent, ExportFormat, ExternalAppKind, ImportSummary, McpServerConfig,
+    McpTransport, NotificationLevel, ProviderConfig, SecretKey,
 };
 use shale_providers::{
-    ExternalConfigImport, ImportedProviderModel, MAX_CONFIG_IMPORT_BYTES,
-    detect_and_import_external_config, is_endpoint_keychain_account, is_same_endpoint,
-    own_endpoint_keychain_account,
+    ExternalConfigImport, ImportedProviderModel, MAX_CONFIG_IMPORT_BYTES, current_target_platform,
+    detect_and_import_external_config, external_config_path_from_env, is_endpoint_keychain_account,
+    is_same_endpoint, own_endpoint_keychain_account,
 };
 use shale_store::import_chatgpt::import_chatgpt_export_with_progress_cancellable;
 use shale_store::repo::McpServerImport;
@@ -381,6 +382,23 @@ pub(super) async fn handle_import_auto(
         }
         Err(err) => tracing::error!(error = %err, "import_auto task panicked"),
     }
+}
+
+/// Imports `app`'s config from its default location, resolved through the `env` lookup.
+pub(super) async fn handle_import_default_external_config(
+    state: &Arc<EngineState>,
+    app: ExternalAppKind,
+    env: impl Fn(&str) -> Option<OsString>,
+) {
+    let Some(path) = external_config_path_from_env(app, current_target_platform(), env) else {
+        state.notify(
+            NotificationLevel::Warning,
+            "Home directory unavailable",
+            "Could not locate your home directory. Enter the config file path manually below.",
+        );
+        return;
+    };
+    handle_import_external_config(state, path.to_string_lossy().into_owned()).await;
 }
 
 /// What an external config import has written, and what the user needs to know about it.

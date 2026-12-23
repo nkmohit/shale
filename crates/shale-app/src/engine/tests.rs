@@ -3,7 +3,9 @@ use super::conversations::{
     handle_create_conversation, handle_fork_conversation, handle_select_conversation,
     handle_switch_branch,
 };
-use super::import_export::{resolve_export_path, write_generated_file};
+use super::import_export::{
+    handle_import_default_external_config, resolve_export_path, write_generated_file,
+};
 use super::mcp::{
     handle_save_mcp_server, handle_set_tool_always_allow, reconcile_saved_always_allow,
     saved_grant_fingerprint, settle_saved_always_allow_for_tool,
@@ -19,9 +21,9 @@ use super::tree_cache::reconcile_orphaned_streaming_messages;
 use super::turns::{SendMessageParams, handle_send_message, resolve_cancelled_usage};
 use super::*;
 use shale_core::{
-    AssistantPreset, Conversation, ConversationTree, ExportFormat, Folder, Message, MessageId,
-    MessageStatus, ModelParams, PresetId, PromptTemplate, ProviderConfig, SearchIndexStatus,
-    TokenUsage, WindowId,
+    AssistantPreset, Conversation, ConversationTree, ExportFormat, ExternalAppKind, Folder,
+    Message, MessageId, MessageStatus, ModelParams, PresetId, PromptTemplate, ProviderConfig,
+    SearchIndexStatus, TokenUsage, WindowId,
 };
 use std::sync::atomic::AtomicBool;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -510,6 +512,53 @@ async fn create_and_fork_conversation_respect_tree_cache_epoch_guards() {
     assert!(
         state.cached_tree_clone(forked_id).is_some(),
         "fresh fork should populate tree_cache"
+    );
+}
+
+#[tokio::test]
+async fn default_external_config_import_resolves_the_path_from_the_environment() {
+    let (state, mut event_rx) = test_engine_state();
+    let home = tempfile::tempdir().expect("temp home");
+    let cursor_dir = home.path().join(".cursor");
+    std::fs::create_dir(&cursor_dir).expect("create .cursor");
+    std::fs::write(
+        cursor_dir.join("mcp.json"),
+        r#"{"mcpServers": {"files": {"command": "npx", "args": ["-y", "mcp-files"]}}}"#,
+    )
+    .expect("write mcp.json");
+
+    handle_import_default_external_config(&state, ExternalAppKind::Cursor, |name| {
+        matches!(name, "HOME" | "USERPROFILE").then(|| home.path().as_os_str().to_owned())
+    })
+    .await;
+
+    let imported = std::iter::from_fn(|| event_rx.try_recv().ok()).find_map(|event| match event {
+        CoreEvent::ExternalConfigImported {
+            source_app,
+            mcp_servers_imported,
+            ..
+        } => Some((source_app, mcp_servers_imported)),
+        _ => None,
+    });
+    assert_eq!(imported, Some(("Cursor".to_owned(), 1)));
+}
+
+#[tokio::test]
+async fn default_external_config_import_warns_when_no_home_is_known() {
+    let (state, mut event_rx) = test_engine_state();
+
+    handle_import_default_external_config(&state, ExternalAppKind::ClaudeDesktop, |_| None).await;
+
+    match event_rx.try_recv().expect("warning notification") {
+        CoreEvent::Notification { level, title, .. } => {
+            assert_eq!(level, NotificationLevel::Warning);
+            assert_eq!(title, "Home directory unavailable");
+        }
+        other => panic!("expected Notification, got {other:?}"),
+    }
+    assert!(
+        event_rx.try_recv().is_err(),
+        "no import should be attempted"
     );
 }
 

@@ -1,5 +1,6 @@
 use super::helpers::*;
 use super::*;
+use shale_core::ExternalAppKind;
 
 #[gpui_kit::test]
 fn settings_mcp_and_presets_crud_emits_typed_commands(cx: &mut TestAppContext) {
@@ -372,33 +373,27 @@ fn settings_mcp_empty_state_add_edit_secrets_delete_and_import_flow(cx: &mut Tes
         AppCommand::DeleteMcpServer { server_id } if server_id == "filesystem"
     )));
 
-    // Verify Direct External Config Import commands
-    let import_paths: Vec<&str> = cmds
+    // Direct import buttons name the app; the engine resolves its platform-specific path.
+    let imported_apps: Vec<ExternalAppKind> = cmds
         .iter()
         .filter_map(|c| match c {
-            AppCommand::ImportExternalConfig { source_path } => Some(source_path.as_str()),
+            AppCommand::ImportDefaultExternalConfig { app } => Some(*app),
             _ => None,
         })
         .collect();
-    assert!(
-        import_paths
-            .iter()
-            .any(|p| p.ends_with("claude_desktop_config.json")),
-        "missing Claude Desktop import path: {import_paths:?}"
+    assert_eq!(
+        imported_apps,
+        [
+            ExternalAppKind::ClaudeDesktop,
+            ExternalAppKind::Cursor,
+            ExternalAppKind::VsCode,
+            ExternalAppKind::Zed,
+        ]
     );
-    assert!(
-        import_paths.iter().any(|p| p.contains(".cursor")),
-        "missing Cursor import path: {import_paths:?}"
-    );
-    assert!(
-        import_paths.iter().any(|p| p.contains("Code")),
-        "missing VS Code import path: {import_paths:?}"
-    );
-    assert!(
-        import_paths.iter().any(|p| p.ends_with("settings.json")),
-        "missing Zed import path: {import_paths:?}"
-    );
-    assert!(import_paths.contains(&"/tmp/custom-mcp.json"));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::ImportExternalConfig { source_path } if source_path == "/tmp/custom-mcp.json"
+    )));
 }
 
 #[gpui_kit::test]
