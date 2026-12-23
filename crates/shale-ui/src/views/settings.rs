@@ -791,14 +791,8 @@ impl ShaleRootView {
                                         }
                                         this.state.sync_quick_ask_model();
                                         this.state.sync_default_arena_slots();
-                                        this.state.push_notification(
-                                            NotificationLevel::Success,
-                                            "Saved",
-                                            format!(
-                                                "Updated {} settings",
-                                                cfg_for_save.display_name
-                                            ),
-                                        );
+                                        // The engine reports success once the
+                                        // settings and key are really stored.
                                         cx.notify();
                                     }))
                             }),

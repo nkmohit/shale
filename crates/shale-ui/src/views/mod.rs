@@ -2953,7 +2953,6 @@ impl ShaleRootView {
             }
         };
 
-        let is_edit = self.editing_mcp_server_id.is_some();
         let mut target_changed_with_kept_secrets = false;
         let (id, enabled) = if let Some(edit_id) = self.editing_mcp_server_id.take() {
             let existing = self
@@ -3011,22 +3010,13 @@ impl ShaleRootView {
         if target_changed_with_kept_secrets {
             self.state.push_notification(
                 NotificationLevel::Warning,
-                "MCP server updated (target changed)",
+                "MCP server target changed",
                 format!(
-                    "Saved \"{name}\". Existing secrets were kept for the new target — remove or rotate them if they should not be shared."
+                    "Existing secrets of \"{name}\" are kept for the new target. Remove or rotate them if they should not be shared."
                 ),
             );
-        } else {
-            self.state.push_notification(
-                NotificationLevel::Success,
-                if is_edit {
-                    "MCP server updated"
-                } else {
-                    "MCP server added"
-                },
-                format!("Saved MCP server \"{name}\"."),
-            );
         }
+        // The engine reports success once the keychain has accepted the secrets.
         cx.notify();
     }
 
