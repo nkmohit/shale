@@ -98,7 +98,7 @@ async fn anthropic_replays_multi_round_tool_turn_and_persisted_thinking_blocks()
     let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let app = Router::new()
         .route(
-            "/messages",
+            "/v1/messages",
             post(
                 |State(cap): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>| async move {
                     cap.lock().await.push(body);
@@ -233,7 +233,7 @@ async fn gemini3_replays_multi_round_tool_turn_with_persisted_thought_signatures
     let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let app = Router::new()
         .route(
-            "/models/{model_action}",
+            "/v1beta/models/{model_action}",
             post(
                 |State(cap): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>| async move {
                     cap.lock().await.push(body);

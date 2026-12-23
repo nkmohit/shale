@@ -27,6 +27,10 @@ use shale_providers::{
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+#[path = "support/release_signer.rs"]
+mod release_signer;
+use release_signer::ReleaseSigner;
+
 async fn spawn_mock(app: Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -728,6 +732,8 @@ async fn updater_detects_update_matches_platform_assets_and_verifies_sha256sums(
          {linux_hex}  shale-v0.2.0-{TARGET_LINUX_X86_64}.tar.gz\n\
          {win_hex} *shale-v0.2.0-{TARGET_WINDOWS_X86_64}.zip\n"
     );
+    let signer = ReleaseSigner::new();
+    let signature = signer.sign(&sums_body, "v0.2.0");
 
     let base_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let base_for_handler = Arc::clone(&base_holder);
@@ -765,10 +771,21 @@ async fn updater_detects_update_matches_platform_assets_and_verifies_sha256sums(
                             {
                                 "name": "SHA256SUMS.txt",
                                 "browser_download_url": format!("{base}/dl/SHA256SUMS.txt")
+                            },
+                            {
+                                "name": "SHA256SUMS.txt.minisig",
+                                "browser_download_url": format!("{base}/dl/SHA256SUMS.txt.minisig")
                             }
                         ]
                     }))
                 }
+            }),
+        )
+        .route(
+            "/dl/SHA256SUMS.txt.minisig",
+            get(move || {
+                let body = signature.clone();
+                async move { body }
             }),
         )
         .route(
@@ -806,6 +823,8 @@ async fn updater_detects_update_matches_platform_assets_and_verifies_sha256sums(
     for (target, expected_asset, valid_bytes, expected_hex) in cases {
         let checker = UpdateChecker::with_endpoint(format!("{base}/releases/latest"))
             .expect("checker")
+            .with_release_public_key(&signer.public_key())
+            .expect("release key")
             .with_target(target);
         let status = checker
             .check_latest_release("0.1.0")
