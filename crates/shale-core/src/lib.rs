@@ -96,8 +96,8 @@ pub use prompts::{
 pub use provider::{
     DEFAULT_GOOGLE_MODEL_ID, DEFAULT_LOCAL_MODEL_ID, DEFAULT_MODEL_ID, DEFAULT_OPENAI_MODEL_ID,
     DEFAULT_QUICK_ASK_MODEL_ID, ModelInfo, ModelParams, ModelPricing, ProviderConfig, ProviderKind,
-    ReasoningEffort, ResponseLatency, SecretKey, SecretStore, TokenUsage, builtin_model_catalog,
-    default_image_price_usd, default_model_pricing, estimate_cost_for_model,
+    ReasoningEffort, ResponseLatency, SecretKey, SecretStore, SecretTransaction, TokenUsage,
+    builtin_model_catalog, default_image_price_usd, default_model_pricing, estimate_cost_for_model,
     estimate_cost_with_images, is_image_generation_model,
 };
 pub use theme::{

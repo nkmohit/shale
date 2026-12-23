@@ -52,6 +52,30 @@ impl StreamRegistry {
         }
     }
 
+    /// Overlays the live (or just finished) stream message onto a possibly older snapshot.
+    fn overlay_onto_tree(&self, conversation_id: ConversationId, tree: &mut ConversationTree) {
+        if let Some(active) = self.active.get(&conversation_id)
+            && let Some(msg) = tree.get_mut(active.message_id)
+        {
+            msg.content.clone_from(&active.content);
+            msg.reasoning.clone_from(&active.reasoning);
+            msg.tool_calls.clone_from(&active.tool_calls);
+            msg.attachments.clone_from(&active.attachments);
+            msg.status = MessageStatus::Streaming;
+        } else if let Some(term) = self.last_terminal.get(&conversation_id)
+            && let Some(msg) = tree.get_mut(term.message.id)
+            && msg.status.is_in_progress()
+        {
+            msg.content.clone_from(&term.message.content);
+            msg.reasoning.clone_from(&term.message.reasoning);
+            msg.tool_calls.clone_from(&term.message.tool_calls);
+            msg.attachments.clone_from(&term.message.attachments);
+            msg.usage = term.message.usage;
+            msg.latency = term.message.latency;
+            msg.status = term.message.status.clone();
+        }
+    }
+
     fn record_terminal(&mut self, conversation_id: ConversationId, message: Message) {
         self.next_terminal_seq = self.next_terminal_seq.saturating_add(1);
         let seq = self.next_terminal_seq;
@@ -458,26 +482,43 @@ impl EngineState {
         let Ok(reg) = self.streams.lock() else {
             return;
         };
-        if let Some(active) = reg.active.get(&conversation_id)
-            && let Some(msg) = tree.get_mut(active.message_id)
-        {
-            msg.content.clone_from(&active.content);
-            msg.reasoning.clone_from(&active.reasoning);
-            msg.tool_calls.clone_from(&active.tool_calls);
-            msg.attachments.clone_from(&active.attachments);
-            msg.status = MessageStatus::Streaming;
-        } else if let Some(term) = reg.last_terminal.get(&conversation_id)
-            && let Some(msg) = tree.get_mut(term.message.id)
-            && msg.status.is_in_progress()
-        {
-            msg.content.clone_from(&term.message.content);
-            msg.reasoning.clone_from(&term.message.reasoning);
-            msg.tool_calls.clone_from(&term.message.tool_calls);
-            msg.attachments.clone_from(&term.message.attachments);
-            msg.usage = term.message.usage;
-            msg.latency = term.message.latency;
-            msg.status = term.message.status.clone();
+        reg.overlay_onto_tree(conversation_id, tree);
+    }
+
+    /// Emits a tree whose viewed branch was just changed, with live stream content overlaid.
+    ///
+    /// The stream may still be running, so (as in
+    /// [`Self::overlay_and_emit_selected_conversation`]) the snapshot is built and emitted under
+    /// the registry lock: a delta is either contained in it or delivered after it, never both.
+    pub(super) fn overlay_and_emit_activated_branch(
+        &self,
+        conversation_id: ConversationId,
+        mut tree: ConversationTree,
+    ) {
+        let Ok(reg) = self.streams.lock() else {
+            return;
+        };
+        if reg.deleted_conversations.contains(&conversation_id) {
+            return;
         }
+        reg.overlay_onto_tree(conversation_id, &mut tree);
+        self.emit(CoreEvent::ConversationUpdated {
+            conversation: tree.conversation().clone(),
+        });
+        self.emit(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+    }
+
+    /// Returns the lock serializing SQLite writes of the conversation's live stream, if any.
+    pub(super) fn active_stream_persist_lock(
+        &self,
+        conversation_id: ConversationId,
+    ) -> Option<Arc<AsyncMutex<()>>> {
+        let reg = self.streams.lock().ok()?;
+        reg.active
+            .get(&conversation_id)
+            .map(|active| Arc::clone(&active.persist_lock))
     }
 
     pub(super) fn overlay_and_emit_selected_conversation(
