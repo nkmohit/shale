@@ -31,6 +31,7 @@ mod turns;
 mod tests;
 
 pub use mcp::{clear_pause_after_tool_persist, pause_after_tool_persist};
+pub use settings::persisted_quick_ask_shortcut;
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -50,6 +51,7 @@ use tokio::runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle, Runtime
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
+use crate::hotkey::HotkeyRequestSender;
 use crate::rss::sample_process_rss_bytes;
 
 use self::arena::ArenaRun;
@@ -154,6 +156,10 @@ pub struct EngineConfig {
     /// When `None`, derived from the active model's context window (falling back
     /// to [`ToolOutputBudget::default`]).
     pub tool_output_budget: Option<ToolOutputBudget>,
+    /// Channel to the app's single global hotkey daemon. The engine never owns a
+    /// daemon itself; when `None` (headless or tests), hotkey commands report an
+    /// inactive status.
+    pub hotkey_requests: Option<HotkeyRequestSender>,
 }
 
 impl Default for EngineConfig {
@@ -170,6 +176,7 @@ impl Default for EngineConfig {
             export_dir_override: None,
             quick_ask_mode: false,
             tool_output_budget: None,
+            hotkey_requests: None,
         }
     }
 }
@@ -426,7 +433,6 @@ struct EngineState {
     budget_alert_state: Mutex<BudgetAlertState>,
     active_cost_period: Mutex<CostPeriod>,
     cost_cache: Mutex<Option<CostSummaryCache>>,
-    hotkey_daemon: Arc<Mutex<crate::hotkey::HotkeyDaemon>>,
     rss_bytes: Arc<AtomicU64>,
 }
 
@@ -481,7 +487,6 @@ impl ShaleEngine {
             }
         };
 
-        let (hotkey_daemon, _hotkey_rx) = crate::hotkey::HotkeyDaemon::with_default_backend();
         let state = Arc::new(EngineState {
             store,
             secrets,
@@ -512,7 +517,6 @@ impl ShaleEngine {
             budget_alert_state: Mutex::new(BudgetAlertState::default()),
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
             cost_cache: Mutex::new(None),
-            hotkey_daemon: Arc::new(Mutex::new(hotkey_daemon)),
             rss_bytes: Arc::clone(&rss_bytes),
         });
 

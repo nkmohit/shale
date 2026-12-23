@@ -6,7 +6,7 @@ use shale_core::{
     AutoTitleMode, ConversationId, CoreEvent, FALLBACK_CONVERSATION_TITLE, Message, ModelParams,
     NotificationLevel, ProviderId, ProviderKind, Role,
 };
-use shale_providers::ChatRequest;
+use shale_providers::{ChatRequest, PromptReuse};
 
 use super::*;
 
@@ -110,7 +110,8 @@ pub(super) async fn collect_provider_completion(
     let cancel = state.shutdown.child_token();
     let synthetic_conv = ConversationId::new();
     let user_msg = Message::user(synthetic_conv, None, prompt);
-    let chat_req = ChatRequest::new(model_id.to_owned(), vec![user_msg], params);
+    let chat_req = ChatRequest::new(model_id.to_owned(), vec![user_msg], params)
+        .with_prompt_reuse(PromptReuse::OneOff);
 
     let fut = async {
         let mut part_stream = client.stream_chat(chat_req, cancel.clone()).await.ok()?;
