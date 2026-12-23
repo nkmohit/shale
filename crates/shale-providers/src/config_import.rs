@@ -14,6 +14,8 @@
 //!   HTTP headers, and provider `apiKey` fields are stripped from non-secret
 //!   configs and isolated inside [`SecretKey`] wrappers so callers persist them
 //!   exclusively in the OS keychain.
+//! - **No unresolved placeholders**: environment variables and headers whose value
+//!   still contains an IDE `${...}` reference are left unset with a warning.
 //! - **Redacted diagnostics**: Every struct's [`fmt::Debug`] implementation and
 //!   every returned [`ProviderError`] scrubs credentials.
 //! - **SSRF & scheme guards**: Remote HTTP/SSE MCP endpoints and imported
@@ -128,7 +130,9 @@ pub struct ImportedMcpServer {
     pub source: ExternalAppKind,
     /// Secret-free transport details.
     pub transport: ImportedMcpTransport,
-    /// Whether the server is enabled (`false` when explicitly disabled in source).
+    /// Whether the server is enabled. `false` when explicitly disabled in source, or
+    /// when Shale cannot run the entry as written (legacy SSE transport, unresolved
+    /// placeholders in the launch command); [`Self::warnings`] then says why.
     pub enabled: bool,
     /// Secret-looking environment variables (`KEY -> SecretKey`) for OS keychain storage ONLY.
     pub secret_env_vars: BTreeMap<String, SecretKey>,
@@ -284,7 +288,7 @@ pub struct ZedSettingsImport {
     pub mcp_servers: Vec<ImportedMcpServer>,
     /// Provider/model entries parsed from Zed's `language_models` map.
     pub provider_models: Vec<ImportedProviderModel>,
-    /// Non-fatal top-level warnings.
+    /// Non-fatal top-level warnings, including one per skipped server or provider.
     pub warnings: Vec<String>,
 }
 
@@ -297,7 +301,8 @@ pub struct ExternalConfigImport {
     pub mcp_servers: Vec<ImportedMcpServer>,
     /// Imported LLM provider/model definitions (API keys isolated).
     pub provider_models: Vec<ImportedProviderModel>,
-    /// Non-fatal warnings across the imported config.
+    /// Non-fatal warnings across the imported config: one per skipped entry, plus every
+    /// [`ImportedMcpServer::warnings`] item prefixed with its server name.
     pub warnings: Vec<String>,
 }
 
@@ -449,10 +454,16 @@ pub fn is_secret_header_name(name: &str) -> bool {
     SECRET_PARTS.iter().any(|p| lower.contains(p))
 }
 
-fn is_placeholder_reference(value: &str) -> bool {
+/// Returns `true` if `value` contains an unresolved IDE variable reference
+/// (`${input:id}`, `${env:NAME}`, `${workspaceFolder}`, ...) anywhere in the string,
+/// or is a `$env:NAME` reference. Shale does not expand these, so such a value is
+/// never usable as a credential or setting.
+fn contains_placeholder(value: &str) -> bool {
+    let has_braced_reference = value
+        .split_once("${")
+        .is_some_and(|(_, rest)| rest.contains('}'));
     let trimmed = value.trim();
-    (trimmed.starts_with("${") && trimmed.ends_with('}'))
-        || (trimmed.starts_with("$env:") && trimmed.len() > 5)
+    has_braced_reference || (trimmed.starts_with("$env:") && trimmed.len() > 5)
 }
 
 fn slugify(raw: &str) -> String {
@@ -517,6 +528,11 @@ fn validate_mcp_url(server_name: &str, raw: &str) -> Result<String, ProviderErro
     if trimmed.is_empty() {
         return Err(ProviderError::InvalidConfig(format!(
             "MCP server `{server_name}`: URL must not be empty"
+        )));
+    }
+    if contains_placeholder(trimmed) {
+        return Err(ProviderError::InvalidConfig(format!(
+            "MCP server `{server_name}`: `url` contains an unresolved IDE placeholder; add this server in Shale settings with its real URL"
         )));
     }
     let parsed = Url::parse(trimmed).map_err(|_| {
@@ -788,16 +804,22 @@ fn partition_env_map(
             Value::String(s) => s.clone(),
             Value::Number(n) => n.to_string(),
             Value::Bool(b) => b.to_string(),
+            // VS Code uses `null` for "do not set this variable".
+            Value::Null => {
+                warnings.push(format!("env var `{key}` is null; left unset"));
+                continue;
+            }
             _ => {
                 return Err(ProviderError::InvalidConfig(format!(
                     "MCP server `{server_name}`: env var `{key}` must be a string, number, or boolean"
                 )));
             }
         };
-        if is_placeholder_reference(&val_str) {
+        if contains_placeholder(&val_str) {
             warnings.push(format!(
-                "env var `{key}` uses an IDE placeholder reference; configure its value in Shale settings"
+                "env var `{key}` uses an unresolved IDE placeholder; left unset, configure its value in Shale settings"
             ));
+            continue;
         }
         if is_secret_env_key(key) || looks_like_secret_value(&val_str) {
             secrets.insert(key.to_owned(), SecretKey::new(val_str));
@@ -840,10 +862,11 @@ fn partition_headers_map(
                 "MCP server `{server_name}`: HTTP header `{name}` must not contain control characters"
             )));
         }
-        if is_placeholder_reference(val_str) {
+        if contains_placeholder(val_str) {
             warnings.push(format!(
-                "header `{name}` uses an IDE placeholder reference; configure its secret in Shale keychain"
+                "header `{name}` uses an unresolved IDE placeholder; left unset, configure its value in Shale settings"
             ));
+            continue;
         }
         if is_secret_header_name(name) || looks_like_secret_value(val_str) {
             secrets.insert(name.to_owned(), SecretKey::new(val_str));
@@ -865,6 +888,60 @@ fn entry_enabled(obj: &Map<String, Value>) -> bool {
     obj.get("enabled").and_then(Value::as_bool).unwrap_or(true)
 }
 
+fn explicit_transport_type(obj: &Map<String, Value>) -> Option<String> {
+    obj.get("type")
+        .or_else(|| obj.get("transport"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+}
+
+/// Warns about source fields that change how a server runs but have no Shale equivalent.
+fn warn_unsupported_fields(obj: &Map<String, Value>, warnings: &mut Vec<String>) {
+    let is_set = |field: &str| {
+        obj.get(field)
+            .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
+    };
+    if is_set("envFile") {
+        warnings.push(
+            "`envFile` is not supported and was not read; add its variables in Shale settings"
+                .to_owned(),
+        );
+    }
+    if is_set("cwd") {
+        warnings.push(
+            "`cwd` is not supported; relative paths will not resolve against that directory"
+                .to_owned(),
+        );
+    }
+}
+
+/// Returns `false`, with a warning, when the source declares the 2024-11-05 HTTP+SSE
+/// transport. `shale-mcp` speaks only Streamable HTTP, so connecting would always fail.
+fn remote_transport_is_supported(transport_type: Option<&str>, warnings: &mut Vec<String>) -> bool {
+    if transport_type != Some("sse") {
+        return true;
+    }
+    warnings.push(
+        "legacy SSE transport not supported; imported disabled, switch to the server's Streamable HTTP URL to use it"
+            .to_owned(),
+    );
+    false
+}
+
+/// Returns `false`, with a warning, when `command` or `args` contain an unresolved
+/// placeholder. Unlike an env var these cannot be left unset, and launching with the
+/// literal text would run the server against the wrong path or argument.
+fn launch_command_is_resolved(command: &str, args: &[String], warnings: &mut Vec<String>) -> bool {
+    if !contains_placeholder(command) && !args.iter().any(|arg| contains_placeholder(arg)) {
+        return true;
+    }
+    warnings.push(
+        "`command` or `args` contain an unresolved IDE placeholder such as `${workspaceFolder}`; imported disabled, replace it before enabling"
+            .to_owned(),
+    );
+    false
+}
+
 fn parse_mcp_entry(
     source: ExternalAppKind,
     name: &str,
@@ -879,11 +956,9 @@ fn parse_mcp_entry(
     let mut warnings = Vec::new();
     let enabled = entry_enabled(obj);
 
-    let explicit_type = obj
-        .get("type")
-        .or_else(|| obj.get("transport"))
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase());
+    warn_unsupported_fields(obj, &mut warnings);
+
+    let explicit_type = explicit_transport_type(obj);
 
     let url_field = obj
         .get("url")
@@ -919,6 +994,8 @@ fn parse_mcp_entry(
         let (headers, secret_headers) =
             partition_headers_map(name, obj.get("headers"), &mut warnings)?;
         let (_, secret_env_vars) = partition_env_map(name, obj.get("env"), &mut warnings)?;
+        let enabled =
+            remote_transport_is_supported(explicit_type.as_deref(), &mut warnings) && enabled;
         return Ok(ImportedMcpServer {
             id: slugify(name),
             name: name.to_owned(),
@@ -953,6 +1030,7 @@ fn parse_mcp_entry(
     };
     let args = parse_string_vec(name, "args", obj.get("args"))?;
     let (env, secret_env_vars) = partition_env_map(name, obj.get("env"), &mut warnings)?;
+    let enabled = launch_command_is_resolved(&command, &args, &mut warnings) && enabled;
 
     Ok(ImportedMcpServer {
         id: slugify(name),
@@ -964,6 +1042,67 @@ fn parse_mcp_entry(
         secret_headers: BTreeMap::new(),
         warnings,
     })
+}
+
+/// Longest list of skipped entries quoted in one error message.
+const MAX_SKIPPED_IN_ERROR: usize = 5;
+
+/// Message of `err` without the "invalid configuration" prefix, for use inside a warning.
+fn entry_error_message(err: ProviderError) -> String {
+    match err {
+        ProviderError::InvalidConfig(message) => message,
+        other => other.to_string(),
+    }
+}
+
+/// Fails an import in which every entry was skipped, so that callers do not report
+/// success for a file that contributed nothing.
+fn nothing_importable_error(label: &str, skipped: &[String]) -> ProviderError {
+    let mut message = format!("{label}: nothing could be imported. ");
+    message.push_str(&skipped[..skipped.len().min(MAX_SKIPPED_IN_ERROR)].join("; "));
+    if skipped.len() > MAX_SKIPPED_IN_ERROR {
+        message.push_str(&format!(
+            "; and {} more",
+            skipped.len() - MAX_SKIPPED_IN_ERROR
+        ));
+    }
+    ProviderError::InvalidConfig(message)
+}
+
+/// Parses every entry of a server map independently: an entry that `parse` rejects adds
+/// one message to `skipped` and does not affect its siblings.
+fn parse_server_map(
+    servers_map: &Map<String, Value>,
+    skipped: &mut Vec<String>,
+    parse: impl Fn(&str, &Value) -> Result<ImportedMcpServer, ProviderError>,
+) -> Vec<ImportedMcpServer> {
+    let mut servers = Vec::with_capacity(servers_map.len());
+    for (name, entry) in servers_map {
+        match parse(name, entry) {
+            Ok(server) => servers.push(server),
+            Err(err) => skipped.push(format!("Skipped {}", entry_error_message(err))),
+        }
+    }
+    servers
+}
+
+/// Servers parsed from one MCP-only config, with one warning per skipped entry.
+type McpServersWithWarnings = (Vec<ImportedMcpServer>, Vec<String>);
+
+fn import_server_map(
+    label: &str,
+    source: ExternalAppKind,
+    servers_map: &Map<String, Value>,
+    allow_http: bool,
+) -> Result<McpServersWithWarnings, ProviderError> {
+    let mut skipped = Vec::new();
+    let servers = parse_server_map(servers_map, &mut skipped, |name, entry| {
+        parse_mcp_entry(source, name, entry, allow_http)
+    });
+    if servers.is_empty() && !skipped.is_empty() {
+        return Err(nothing_importable_error(label, &skipped));
+    }
+    Ok((servers, skipped))
 }
 
 // ---------------------------------------------------------------------------
@@ -978,12 +1117,19 @@ fn parse_mcp_entry(
 /// [`ImportedMcpServer::secret_env_vars`] as [`SecretKey`]s so callers store
 /// them exclusively in the OS keychain.
 ///
+/// Entries that cannot be imported are skipped. Use [`detect_and_import_external_config`]
+/// to also receive one warning per skipped entry.
+///
 /// # Errors
 /// Returns [`ProviderError::InvalidConfig`] on malformed JSON, missing
-/// `mcpServers` map, or invalid server entries.
+/// `mcpServers` map, or if no server entry could be imported.
 pub fn import_claude_desktop_mcp_json(
     json_str: &str,
 ) -> Result<Vec<ImportedMcpServer>, ProviderError> {
+    parse_claude_desktop_mcp_json(json_str).map(|(servers, _)| servers)
+}
+
+fn parse_claude_desktop_mcp_json(json_str: &str) -> Result<McpServersWithWarnings, ProviderError> {
     let root = parse_config_root("Claude Desktop config", json_str, false)?;
     let Some(servers_val) = root.get("mcpServers") else {
         return Err(ProviderError::InvalidConfig(
@@ -996,16 +1142,12 @@ pub fn import_claude_desktop_mcp_json(
         ));
     };
 
-    let mut out = Vec::with_capacity(servers_map.len());
-    for (name, entry) in servers_map {
-        out.push(parse_mcp_entry(
-            ExternalAppKind::ClaudeDesktop,
-            name,
-            entry,
-            false,
-        )?);
-    }
-    Ok(out)
+    import_server_map(
+        "Claude Desktop config",
+        ExternalAppKind::ClaudeDesktop,
+        servers_map,
+        false,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1018,10 +1160,17 @@ pub fn import_claude_desktop_mcp_json(
 /// Secret environment variables and secret HTTP headers (e.g. `Authorization`,
 /// `x-api-key`) are isolated in [`SecretKey`]s.
 ///
+/// Entries that cannot be imported are skipped. Use [`detect_and_import_external_config`]
+/// to also receive one warning per skipped entry.
+///
 /// # Errors
 /// Returns [`ProviderError::InvalidConfig`] on malformed JSON, missing
-/// `mcpServers` object, invalid entries, or unsafe HTTP URLs.
+/// `mcpServers` object, or if no server entry could be imported.
 pub fn import_cursor_mcp_json(json_str: &str) -> Result<Vec<ImportedMcpServer>, ProviderError> {
+    parse_cursor_mcp_json(json_str).map(|(servers, _)| servers)
+}
+
+fn parse_cursor_mcp_json(json_str: &str) -> Result<McpServersWithWarnings, ProviderError> {
     let root = parse_config_root("Cursor MCP config", json_str, true)?;
     let Some(servers_val) = root.get("mcpServers") else {
         return Err(ProviderError::InvalidConfig(
@@ -1034,11 +1183,12 @@ pub fn import_cursor_mcp_json(json_str: &str) -> Result<Vec<ImportedMcpServer>, 
         ));
     };
 
-    let mut out = Vec::with_capacity(servers_map.len());
-    for (name, entry) in servers_map {
-        out.push(parse_mcp_entry(ExternalAppKind::Cursor, name, entry, true)?);
-    }
-    Ok(out)
+    import_server_map(
+        "Cursor MCP config",
+        ExternalAppKind::Cursor,
+        servers_map,
+        true,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1049,10 +1199,17 @@ pub fn import_cursor_mcp_json(json_str: &str) -> Result<Vec<ImportedMcpServer>, 
 /// `mcp.servers` from `settings.json`) supporting stdio and HTTP/SSE servers
 /// as well as JSONC comments and trailing commas.
 ///
+/// Entries that cannot be imported are skipped. Use [`detect_and_import_external_config`]
+/// to also receive one warning per skipped entry.
+///
 /// # Errors
 /// Returns [`ProviderError::InvalidConfig`] on malformed JSON, missing
-/// `servers` map, invalid entries, or unsafe HTTP URLs.
+/// `servers` map, or if no server entry could be imported.
 pub fn import_vscode_mcp_json(json_str: &str) -> Result<Vec<ImportedMcpServer>, ProviderError> {
+    parse_vscode_mcp_json(json_str).map(|(servers, _)| servers)
+}
+
+fn parse_vscode_mcp_json(json_str: &str) -> Result<McpServersWithWarnings, ProviderError> {
     let root = parse_config_root("VS Code MCP config", json_str, true)?;
     let servers_val = root
         .get("servers")
@@ -1068,11 +1225,12 @@ pub fn import_vscode_mcp_json(json_str: &str) -> Result<Vec<ImportedMcpServer>, 
         ));
     };
 
-    let mut out = Vec::with_capacity(servers_map.len());
-    for (name, entry) in servers_map {
-        out.push(parse_mcp_entry(ExternalAppKind::VsCode, name, entry, true)?);
-    }
-    Ok(out)
+    import_server_map(
+        "VS Code MCP config",
+        ExternalAppKind::VsCode,
+        servers_map,
+        true,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1084,12 +1242,16 @@ pub fn import_vscode_mcp_json(json_str: &str) -> Result<Vec<ImportedMcpServer>, 
 /// and `language_models` (`openai_compatible`, `ollama`, `openai`, `anthropic`,
 /// `google`).
 ///
+/// Servers and providers that cannot be imported are skipped with one warning each in
+/// [`ZedSettingsImport::warnings`].
+///
 /// # Errors
-/// Returns [`ProviderError::InvalidConfig`] on malformed JSON or invalid
-/// server/provider definitions.
+/// Returns [`ProviderError::InvalidConfig`] on malformed JSON, or if the file defines
+/// servers or providers and none of them could be imported.
 pub fn import_zed_settings_json(json_str: &str) -> Result<ZedSettingsImport, ProviderError> {
     let root = parse_config_root("Zed settings", json_str, true)?;
     let mut result = ZedSettingsImport::default();
+    let mut skipped = Vec::new();
 
     if let Some(ctx_val) = root.get("context_servers") {
         let Some(ctx_map) = ctx_val.as_object() else {
@@ -1097,11 +1259,7 @@ pub fn import_zed_settings_json(json_str: &str) -> Result<ZedSettingsImport, Pro
                 "Zed settings: `context_servers` must be a JSON object".to_owned(),
             ));
         };
-        for (name, entry) in ctx_map {
-            result
-                .mcp_servers
-                .push(parse_zed_context_server(name, entry)?);
-        }
+        result.mcp_servers = parse_server_map(ctx_map, &mut skipped, parse_zed_context_server);
     }
 
     if let Some(lm_val) = root.get("language_models") {
@@ -1110,8 +1268,13 @@ pub fn import_zed_settings_json(json_str: &str) -> Result<ZedSettingsImport, Pro
                 "Zed settings: `language_models` must be a JSON object".to_owned(),
             ));
         };
-        parse_zed_language_models(lm_map, &mut result.provider_models, &mut result.warnings)?;
+        parse_zed_language_models(lm_map, &mut result, &mut skipped);
     }
+
+    if result.mcp_servers.is_empty() && result.provider_models.is_empty() && !skipped.is_empty() {
+        return Err(nothing_importable_error("Zed settings", &skipped));
+    }
+    result.warnings.extend(skipped);
 
     Ok(result)
 }
@@ -1122,6 +1285,17 @@ fn parse_zed_context_server(name: &str, entry: &Value) -> Result<ImportedMcpServ
             "Zed context server `{name}`: configuration must be a JSON object"
         )));
     };
+    // Zed stores extension-installed servers as `{ "enabled": ..., "settings": {...} }`. The
+    // launch command lives inside the extension, so there is nothing Shale could run.
+    if (obj.contains_key("settings")
+        || obj.get("source").and_then(Value::as_str) == Some("extension"))
+        && !obj.contains_key("command")
+        && !obj.contains_key("url")
+    {
+        return Err(ProviderError::InvalidConfig(format!(
+            "Zed context server `{name}`: extension server, not importable"
+        )));
+    }
     let enabled = entry_enabled(obj);
     let mut warnings = Vec::new();
 
@@ -1136,6 +1310,9 @@ fn parse_zed_context_server(name: &str, entry: &Value) -> Result<ImportedMcpServ
         let (headers, secret_headers) =
             partition_headers_map(name, obj.get("headers"), &mut warnings)?;
         let (_, secret_env_vars) = partition_env_map(name, obj.get("env"), &mut warnings)?;
+        let protocol_hint = explicit_transport_type(obj);
+        let enabled =
+            remote_transport_is_supported(protocol_hint.as_deref(), &mut warnings) && enabled;
         return Ok(ImportedMcpServer {
             id: slugify(name),
             name: name.to_owned(),
@@ -1143,10 +1320,7 @@ fn parse_zed_context_server(name: &str, entry: &Value) -> Result<ImportedMcpServ
             transport: ImportedMcpTransport::Http {
                 url,
                 headers,
-                protocol_hint: obj
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase()),
+                protocol_hint,
             },
             enabled,
             secret_env_vars,
@@ -1175,6 +1349,8 @@ fn parse_zed_context_server(name: &str, entry: &Value) -> Result<ImportedMcpServ
         let args = parse_string_vec(name, "command.args", cmd_obj.get("args"))?;
         let env_source = cmd_obj.get("env").or_else(|| obj.get("env"));
         let (env, secret_env_vars) = partition_env_map(name, env_source, &mut warnings)?;
+        warn_unsupported_fields(obj, &mut warnings);
+        let enabled = launch_command_is_resolved(path, &args, &mut warnings) && enabled;
         return Ok(ImportedMcpServer {
             id: slugify(name),
             name: name.to_owned(),
@@ -1197,28 +1373,36 @@ fn parse_zed_context_server(name: &str, entry: &Value) -> Result<ImportedMcpServ
 
 fn parse_zed_language_models(
     lm_map: &Map<String, Value>,
-    out: &mut Vec<ImportedProviderModel>,
-    warnings: &mut Vec<String>,
-) -> Result<(), ProviderError> {
+    result: &mut ZedSettingsImport,
+    skipped: &mut Vec<String>,
+) {
+    let mut import_provider = |label: &str, fallback_kind: ProviderKind, cfg_val: &Value| {
+        let parsed = cfg_val
+            .as_object()
+            .ok_or_else(|| ProviderError::InvalidConfig("must be a JSON object".to_owned()))
+            .and_then(|cfg_obj| {
+                extract_zed_provider_models(label, fallback_kind, cfg_obj, &mut result.warnings)
+            });
+        match parsed {
+            Ok(models) => result.provider_models.extend(models),
+            Err(err) => skipped.push(format!(
+                "Skipped Zed language model provider `{label}`: {}",
+                entry_error_message(err)
+            )),
+        }
+    };
+
     if let Some(compat_val) = lm_map.get("openai_compatible") {
-        let Some(compat_map) = compat_val.as_object() else {
-            return Err(ProviderError::InvalidConfig(
-                "Zed settings: `language_models.openai_compatible` must be an object".to_owned(),
-            ));
-        };
-        for (provider_name, cfg_val) in compat_map {
-            let Some(cfg_obj) = cfg_val.as_object() else {
-                return Err(ProviderError::InvalidConfig(format!(
-                    "Zed language_models.openai_compatible.`{provider_name}` must be an object"
-                )));
-            };
-            extract_zed_provider_models(
-                provider_name,
+        if let Some(compat_map) = compat_val.as_object() {
+            for (provider_name, cfg_val) in compat_map {
+                import_provider(provider_name, ProviderKind::OpenAiCompatible, cfg_val);
+            }
+        } else {
+            import_provider(
+                "openai_compatible",
                 ProviderKind::OpenAiCompatible,
-                cfg_obj,
-                out,
-                warnings,
-            )?;
+                compat_val,
+            );
         }
     }
 
@@ -1232,25 +1416,18 @@ fn parse_zed_language_models(
         ("openrouter", ProviderKind::OpenRouter),
     ] {
         if let Some(cfg_val) = lm_map.get(key) {
-            let Some(cfg_obj) = cfg_val.as_object() else {
-                return Err(ProviderError::InvalidConfig(format!(
-                    "Zed settings: `language_models.{key}` must be an object"
-                )));
-            };
-            extract_zed_provider_models(key, default_kind, cfg_obj, out, warnings)?;
+            import_provider(key, default_kind, cfg_val);
         }
     }
-
-    Ok(())
 }
 
 fn extract_zed_provider_models(
     provider_label: &str,
     fallback_kind: ProviderKind,
     cfg_obj: &Map<String, Value>,
-    out: &mut Vec<ImportedProviderModel>,
     top_warnings: &mut Vec<String>,
-) -> Result<(), ProviderError> {
+) -> Result<Vec<ImportedProviderModel>, ProviderError> {
+    let mut out = Vec::new();
     let raw_api_url = cfg_obj
         .get("api_url")
         .or_else(|| cfg_obj.get("base_url"))
@@ -1321,7 +1498,7 @@ fn extract_zed_provider_models(
                 warnings: Vec::new(),
             });
         }
-        return Ok(());
+        return Ok(out);
     };
 
     let Some(models_arr) = models_val.as_array() else {
@@ -1375,7 +1552,7 @@ fn extract_zed_provider_models(
         });
     }
 
-    Ok(())
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1636,6 +1813,20 @@ fn detect_app_from_json(root: &Map<String, Value>) -> Option<ExternalAppKind> {
     None
 }
 
+/// Appends every per-server warning, prefixed with its server name, to the config-level
+/// warnings so callers can show one complete list.
+fn collect_import_warnings(
+    mut config_warnings: Vec<String>,
+    servers: &[ImportedMcpServer],
+) -> Vec<String> {
+    for server in servers {
+        for warning in &server.warnings {
+            config_warnings.push(format!("MCP server `{}`: {warning}", server.name));
+        }
+    }
+    config_warnings
+}
+
 /// Unified external config dispatcher that detects the source format from an
 /// optional `path_hint` and/or JSON structure and parses MCP servers and/or
 /// model configurations with strict secret separation.
@@ -1645,7 +1836,8 @@ fn detect_app_from_json(root: &Map<String, Value>) -> Option<ExternalAppKind> {
 /// # Errors
 /// Returns [`ProviderError::InvalidConfig`] if the JSON is malformed, exceeds
 /// [`MAX_CONFIG_IMPORT_BYTES`], cannot be recognized as a supported format, or
-/// contains invalid entries.
+/// has entries none of which can be imported. A Continue config is still rejected
+/// if any one of its models is invalid.
 pub fn detect_and_import_external_config(
     path_hint: Option<&str>,
     json_str: &str,
@@ -1666,39 +1858,39 @@ pub fn detect_and_import_external_config(
 
     match source {
         ExternalAppKind::ClaudeDesktop => {
-            let mcp_servers = import_claude_desktop_mcp_json(json_str)?;
+            let (mcp_servers, skipped) = parse_claude_desktop_mcp_json(json_str)?;
             Ok(ExternalConfigImport {
                 source,
+                warnings: collect_import_warnings(skipped, &mcp_servers),
                 mcp_servers,
                 provider_models: Vec::new(),
-                warnings: Vec::new(),
             })
         }
         ExternalAppKind::Cursor => {
-            let mcp_servers = import_cursor_mcp_json(json_str)?;
+            let (mcp_servers, skipped) = parse_cursor_mcp_json(json_str)?;
             Ok(ExternalConfigImport {
                 source,
+                warnings: collect_import_warnings(skipped, &mcp_servers),
                 mcp_servers,
                 provider_models: Vec::new(),
-                warnings: Vec::new(),
             })
         }
         ExternalAppKind::VsCode => {
-            let mcp_servers = import_vscode_mcp_json(json_str)?;
+            let (mcp_servers, skipped) = parse_vscode_mcp_json(json_str)?;
             Ok(ExternalConfigImport {
                 source,
+                warnings: collect_import_warnings(skipped, &mcp_servers),
                 mcp_servers,
                 provider_models: Vec::new(),
-                warnings: Vec::new(),
             })
         }
         ExternalAppKind::Zed => {
             let zed = import_zed_settings_json(json_str)?;
             Ok(ExternalConfigImport {
                 source,
+                warnings: collect_import_warnings(zed.warnings, &zed.mcp_servers),
                 mcp_servers: zed.mcp_servers,
                 provider_models: zed.provider_models,
-                warnings: zed.warnings,
             })
         }
         ExternalAppKind::Continue => {

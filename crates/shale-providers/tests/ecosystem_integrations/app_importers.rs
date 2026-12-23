@@ -239,10 +239,13 @@ fn vscode_import_parses_servers_map_nested_mcp_and_input_placeholders() {
 
     let gh = servers.iter().find(|s| s.id == "github").expect("github");
     assert_eq!(gh.source, ExternalAppKind::VsCode);
-    assert!(
-        gh.secret_env_vars
-            .contains_key("GITHUB_PERSONAL_ACCESS_TOKEN")
-    );
+    // An unresolved placeholder is never stored: the variable stays unset, with a warning.
+    assert!(gh.secret_env_vars.is_empty());
+    assert!(matches!(
+        &gh.transport,
+        ImportedMcpTransport::Stdio { env, .. }
+            if env.len() == 1 && env.get("DEBUG").map(String::as_str) == Some("0")
+    ));
     assert!(
         gh.warnings.iter().any(|w| w.contains("placeholder")),
         "expected placeholder warning"
@@ -252,7 +255,12 @@ fn vscode_import_parses_servers_map_nested_mcp_and_input_placeholders() {
         .iter()
         .find(|s| s.id == "cloud-mcp")
         .expect("cloud-mcp");
-    assert!(cloud.secret_headers.contains_key("Authorization"));
+    assert!(cloud.secret_headers.is_empty());
+    assert!(matches!(
+        &cloud.transport,
+        ImportedMcpTransport::Http { headers, .. }
+            if headers.len() == 1 && headers.get("X-Team").map(String::as_str) == Some("core")
+    ));
     assert!(cloud.warnings.iter().any(|w| w.contains("placeholder")));
 
     // Nested `mcp.servers` inside VS Code settings.json is also supported.
@@ -548,4 +556,231 @@ fn continue_config_import_rejects_malformed_models_and_unsafe_api_base() {
             "expected Continue rejection for `{raw}`"
         );
     }
+}
+
+// ===========================================================================
+// Per-entry isolation and legacy SSE (#454), unresolved placeholders (#455)
+// ===========================================================================
+
+#[test]
+fn zed_import_skips_extension_servers_and_keeps_custom_servers_and_providers() {
+    let raw = r#"{
+        "context_servers": {
+            "mcp-server-context7": { "enabled": true, "settings": { "api_key": "zed-ext-secret" } },
+            "custom": { "source": "custom", "command": "uvx", "args": ["mcp-server-git"] }
+        },
+        "language_models": {
+            "ollama": {
+                "api_url": "http://127.0.0.1:11434",
+                "available_models": [{ "name": "qwen2.5-coder:14b" }]
+            }
+        }
+    }"#;
+    let imported =
+        detect_and_import_external_config(Some("~/.config/zed/settings.json"), raw).expect("zed");
+
+    assert_eq!(imported.mcp_servers.len(), 1);
+    assert_eq!(imported.mcp_servers[0].id, "custom");
+    assert!(imported.mcp_servers[0].enabled);
+    assert_eq!(imported.provider_models.len(), 1);
+    assert_eq!(imported.warnings.len(), 1, "{:?}", imported.warnings);
+    assert!(imported.warnings[0].contains("mcp-server-context7"));
+    assert!(imported.warnings[0].contains("extension server, not importable"));
+    assert!(!imported.warnings[0].contains("zed-ext-secret"));
+}
+
+#[test]
+fn zed_import_isolates_an_invalid_language_model_provider() {
+    let raw = r#"{
+        "context_servers": { "custom": { "command": "uvx" } },
+        "language_models": {
+            "openai_compatible": {
+                "Remote Plain": {
+                    "api_url": "http://api.example.com/v1",
+                    "available_models": [{ "name": "m" }]
+                }
+            },
+            "ollama": {
+                "api_url": "http://127.0.0.1:11434",
+                "available_models": [{ "name": "qwen2.5-coder:14b" }]
+            }
+        }
+    }"#;
+    let imported = detect_and_import_external_config(None, raw).expect("zed");
+    assert_eq!(imported.mcp_servers.len(), 1);
+    assert_eq!(imported.provider_models.len(), 1);
+    assert_eq!(imported.warnings.len(), 1, "{:?}", imported.warnings);
+    assert!(imported.warnings[0].contains("Remote Plain"));
+}
+
+#[test]
+fn null_env_value_is_left_unset_with_one_warning() {
+    let raw = r#"{
+        "servers": {
+            "tool": { "command": "uvx", "env": { "OPTIONAL": null, "LOG_LEVEL": "info" } }
+        }
+    }"#;
+    let imported =
+        detect_and_import_external_config(Some("/w/.vscode/mcp.json"), raw).expect("vscode");
+    assert_eq!(imported.mcp_servers.len(), 1);
+    let tool = &imported.mcp_servers[0];
+    assert!(tool.enabled);
+    assert!(matches!(
+        &tool.transport,
+        ImportedMcpTransport::Stdio { env, .. } if env.len() == 1 && env.contains_key("LOG_LEVEL")
+    ));
+    assert_eq!(imported.warnings.len(), 1, "{:?}", imported.warnings);
+    assert!(imported.warnings[0].contains("`tool`"));
+    assert!(imported.warnings[0].contains("`OPTIONAL`"));
+}
+
+#[test]
+fn legacy_sse_servers_are_imported_disabled_with_one_warning_from_every_ide() {
+    let entry = r#"{ "legacy": { "type": "sse", "url": "https://mcp.example.com/sse" },
+                     "modern": { "type": "http", "url": "https://mcp.example.com/mcp" } }"#;
+    for (path, key) in [
+        (".cursor/mcp.json", "mcpServers"),
+        ("/w/.vscode/mcp.json", "servers"),
+        ("~/.config/zed/settings.json", "context_servers"),
+    ] {
+        let raw = format!(r#"{{ "{key}": {entry} }}"#);
+        let imported = detect_and_import_external_config(Some(path), &raw).expect(path);
+        assert_eq!(imported.mcp_servers.len(), 2, "{path}");
+        for server in &imported.mcp_servers {
+            assert_eq!(
+                server.to_mcp_server_config().enabled,
+                server.id == "modern",
+                "{path}"
+            );
+        }
+        assert_eq!(
+            imported.warnings.len(),
+            1,
+            "{path}: {:?}",
+            imported.warnings
+        );
+        assert!(imported.warnings[0].contains("`legacy`"));
+        assert!(imported.warnings[0].contains("legacy SSE transport not supported"));
+    }
+}
+
+#[test]
+fn one_invalid_entry_does_not_discard_its_siblings() {
+    for (path, key) in [
+        ("claude_desktop_config.json", "mcpServers"),
+        (".cursor/mcp.json", "mcpServers"),
+        ("/w/.vscode/mcp.json", "servers"),
+    ] {
+        let raw = format!(
+            r#"{{ "{key}": {{ "broken": {{ "args": ["-y"] }}, "good": {{ "command": "uvx" }} }} }}"#
+        );
+        let imported = detect_and_import_external_config(Some(path), &raw).expect(path);
+        assert_eq!(imported.mcp_servers.len(), 1, "{path}");
+        assert_eq!(imported.mcp_servers[0].id, "good");
+        assert_eq!(
+            imported.warnings.len(),
+            1,
+            "{path}: {:?}",
+            imported.warnings
+        );
+        assert!(imported.warnings[0].contains("`broken`"));
+    }
+}
+
+#[test]
+fn import_with_no_usable_entry_fails_with_the_reasons() {
+    let entries: Vec<String> = (0..7).map(|i| format!(r#""bad{i}": {{}}"#)).collect();
+    let raw = format!(r#"{{ "mcpServers": {{ {} }} }}"#, entries.join(","));
+    let err = import_cursor_mcp_json(&raw)
+        .expect_err("nothing importable")
+        .to_string();
+    assert!(err.contains("nothing could be imported"), "{err}");
+    assert!(err.contains("`bad0`"), "{err}");
+    assert!(err.contains("and 2 more"), "{err}");
+}
+
+#[test]
+fn unresolved_placeholders_are_never_stored_and_dropped_fields_are_reported() {
+    let raw = r#"{
+        "inputs": [{ "type": "promptString", "id": "pplx", "password": true }],
+        "servers": {
+            "perplexity": {
+                "command": "uvx",
+                "args": ["server-perplexity"],
+                "envFile": "${workspaceFolder}/.env",
+                "cwd": "${workspaceFolder}/tools",
+                "env": {
+                    "PERPLEXITY_API_KEY": "${input:pplx}",
+                    "CACHE_DIR": "prefix-${userHome}/cache",
+                    "LITERAL": "costs $5 {not a reference}"
+                }
+            },
+            "remote": {
+                "type": "http",
+                "url": "https://mcp.example.com/mcp",
+                "headers": { "Authorization": "Bearer ${input:tok}", "X-Team": "core" }
+            }
+        }
+    }"#;
+    let imported =
+        detect_and_import_external_config(Some("/w/.vscode/mcp.json"), raw).expect("vscode");
+    assert_eq!(imported.mcp_servers.len(), 2);
+    for server in &imported.mcp_servers {
+        assert!(server.enabled);
+        assert!(server.secret_env_vars.is_empty());
+        assert!(server.secret_headers.is_empty());
+        let config = serde_json::to_string(&server.to_mcp_server_config()).expect("json");
+        assert!(!config.contains("${"), "{config}");
+    }
+    let perplexity = &imported.mcp_servers[0];
+    assert!(matches!(
+        &perplexity.transport,
+        ImportedMcpTransport::Stdio { env, .. } if env.len() == 1 && env.contains_key("LITERAL")
+    ));
+
+    assert_eq!(imported.warnings.len(), 5, "{:?}", imported.warnings);
+    for expected in [
+        "`PERPLEXITY_API_KEY`",
+        "`CACHE_DIR`",
+        "`Authorization`",
+        "`envFile`",
+        "`cwd`",
+    ] {
+        assert!(
+            imported.warnings.iter().any(|w| w.contains(expected)),
+            "no warning names {expected}: {:?}",
+            imported.warnings
+        );
+    }
+
+    let cursor = import_cursor_mcp_json(
+        r#"{"mcpServers": {"gh": {"command": "gh-mcp", "env": {"GITHUB_TOKEN": "${env:GITHUB_TOKEN}"}}}}"#,
+    )
+    .expect("cursor");
+    assert!(cursor[0].secret_env_vars.is_empty());
+    assert!(cursor[0].warnings[0].contains("`GITHUB_TOKEN`"));
+}
+
+#[test]
+fn placeholders_in_launch_command_disable_and_in_url_skip_the_server() {
+    let raw = r#"{
+        "mcpServers": {
+            "args": { "command": "npx", "args": ["server-filesystem", "${workspaceFolder}"] },
+            "command": { "command": "${userHome}/bin/server" },
+            "url": { "url": "https://mcp.example.com/${input:tenant}/mcp" }
+        }
+    }"#;
+    let imported =
+        detect_and_import_external_config(Some(".cursor/mcp.json"), raw).expect("cursor");
+    let ids: Vec<&str> = imported.mcp_servers.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, ["args", "command"]);
+    assert!(imported.mcp_servers.iter().all(|s| !s.enabled));
+    assert_eq!(imported.warnings.len(), 3, "{:?}", imported.warnings);
+
+    let zed = import_zed_settings_json(
+        r#"{"context_servers": {"nested": {"command": {"path": "srv", "args": ["${ZED_WORKTREE_ROOT}"]}}}}"#,
+    )
+    .expect("zed nested");
+    assert!(!zed.mcp_servers[0].enabled);
+    assert_eq!(zed.mcp_servers[0].warnings.len(), 1);
 }

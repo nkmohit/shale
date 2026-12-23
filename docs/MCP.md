@@ -10,6 +10,18 @@ Shale includes a native Rust MCP client (`shale-mcp`) supporting both **stdio** 
 
 Manage servers from **Settings → MCP Servers** or toggle enabled servers per session from the right **Inspector** (`⌘I` / `Ctrl+I`). You can also import existing MCP server configurations directly in **Settings → MCP Servers** via one-click buttons for **Claude Desktop**, **Cursor**, **VS Code**, and **Zed**, or by entering a custom JSON path (**Import file** / **Settings → Data → Import External IDE / App Config**). Servers can also be bound to an [Assistant Preset](KEYBINDINGS.md#assistant-presets) via `AssistantPreset.enabled_mcp_servers`.
 
+An import reads each entry on its own and ends with a notification that lists what needs your attention:
+
+| Source entry | Result |
+| --- | --- |
+| Invalid or unsupported entry, or a Zed extension server (`settings` only) | Skipped with a warning; the other entries are imported. If no entry can be imported, the import fails with the reasons |
+| `"type": "sse"` (legacy HTTP+SSE transport) | Imported disabled with a warning, because Shale supports only Streamable HTTP |
+| Env var or header containing `${input:…}`, `${env:…}`, or any other `${…}` | Left unset with a warning that names it; enter the real value in Shale |
+| `command` or `args` containing `${…}`, such as `${workspaceFolder}` | Imported disabled with a warning; replace the placeholder before enabling |
+| `url` containing `${…}` | Skipped with a warning |
+| Env var set to `null` | Left unset with a warning |
+| `envFile` or `cwd` | Ignored with a warning |
+
 Each server is represented by `shale_core::mcp::McpServerConfig`:
 
 ```json

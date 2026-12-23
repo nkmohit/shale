@@ -433,6 +433,88 @@ async fn universal_import_auto_local_discovery_and_external_config_secret_isolat
 }
 
 #[tokio::test]
+async fn external_config_import_reports_warnings_and_never_stores_placeholders() {
+    let dir = tempdir().unwrap();
+    let config_path = dir.path().join("mcp.json");
+    // Every server is disabled so that the engine does not try to launch or contact it.
+    std::fs::write(
+        &config_path,
+        r#"{
+            "servers": {
+                "perplexity": {
+                    "command": "shale-test-no-such-command",
+                    "disabled": true,
+                    "envFile": ".env",
+                    "cwd": "tools",
+                    "env": { "PERPLEXITY_API_KEY": "${input:pplx}" }
+                },
+                "remote": {
+                    "type": "http",
+                    "url": "http://127.0.0.1:9/mcp",
+                    "disabled": true,
+                    "headers": { "Authorization": "Bearer ${input:tok}" }
+                },
+                "legacy": { "type": "sse", "url": "http://127.0.0.1:9/sse" },
+                "broken": { "args": [] }
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets.clone(),
+        base_test_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    handle
+        .send(AppCommand::ImportExternalConfig {
+            source_path: config_path.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+
+    let message = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::Notification {
+            level,
+            title,
+            message,
+        } if title.contains("Config") => {
+            assert_eq!(level, NotificationLevel::Warning, "{title}: {message}");
+            Some(message)
+        }
+        _ => None,
+    })
+    .await;
+    assert!(message.starts_with("Imported 3 MCP servers"), "{message}");
+    // Six warnings: five are listed and the rest are counted.
+    assert_eq!(message.lines().count(), 7, "{message}");
+    assert!(message.contains("`broken`"), "{message}");
+    assert!(
+        message.ends_with("1 more warning is in the log."),
+        "{message}"
+    );
+
+    let servers = store.list_mcp_servers().unwrap();
+    assert_eq!(servers.len(), 3);
+    for server in &servers {
+        assert!(!server.enabled, "{}", server.id);
+        let json = serde_json::to_string(server).unwrap();
+        assert!(!json.contains("${"), "{json}");
+    }
+    for account in [
+        shale_store::repo::mcp_env_account("perplexity", "PERPLEXITY_API_KEY"),
+        shale_store::repo::mcp_header_account("remote", "Authorization"),
+    ] {
+        assert!(secrets.get(&account).unwrap().is_none(), "{account}");
+    }
+
+    handle.shutdown();
+}
+
+#[tokio::test]
 async fn safe_atomic_private_export_resolves_relative_paths_and_rejects_symlinks() {
     let export_dir = tempdir().unwrap();
     let secrets = Arc::new(MemorySecretStore::new());
