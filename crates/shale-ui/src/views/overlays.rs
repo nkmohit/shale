@@ -1962,6 +1962,7 @@ impl ShaleRootView {
                     self.state.quick_ask.custom_model_selected = false;
                 }
                 self.state.select_model(provider, model_id);
+                self.bind_active_conversation();
                 self.persist_preferences();
             }
             PaletteAction::SelectPreset(preset_id) => {

@@ -22,7 +22,9 @@ use crate::provider::{
     SecretKey, TokenUsage,
 };
 use crate::theme::ShaleThemeTokens;
-use crate::tree::{Attachment, Conversation, ConversationTree, Folder, Message, MessageStatus};
+use crate::tree::{
+    Attachment, Conversation, ConversationTree, Folder, Message, MessageStatus, ModelBinding,
+};
 
 /// Supported conversation export file formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -529,6 +531,7 @@ pub enum AppCommand {
     PromoteQuickAsk {
         prompt: String,
         response: String,
+        provider_id: Option<ProviderId>,
         provider: ProviderKind,
         model_id: String,
         usage: Option<TokenUsage>,
@@ -543,6 +546,14 @@ pub enum AppCommand {
         title: Option<String>,
         folder_id: Option<FolderId>,
         preset_id: Option<PresetId>,
+    },
+    /// Binds a conversation to a preset, model, and parameters so reopening it
+    /// continues with the same persona and model.
+    SetConversationSelection {
+        conversation_id: ConversationId,
+        preset_id: Option<PresetId>,
+        model: ModelBinding,
+        params: ModelParams,
     },
     /// Renames a conversation.
     RenameConversation {

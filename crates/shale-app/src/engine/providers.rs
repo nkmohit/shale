@@ -107,6 +107,26 @@ pub(super) fn select_provider_config(
     }
 }
 
+/// Returns the provider instance a conversation should be bound to.
+///
+/// An unpinned request (`provider_id: None`) is resolved to the instance that would
+/// serve it now, so adding or removing providers later cannot reroute the chat.
+/// Returns `None` when no provider of that kind is stored.
+pub(super) fn resolve_bound_provider_id(
+    store: &Store,
+    provider_id: Option<ProviderId>,
+    provider_kind: ProviderKind,
+) -> Result<Option<ProviderId>, shale_store::StoreError> {
+    if provider_id.is_some() {
+        return Ok(provider_id);
+    }
+    let configs = store.list_provider_configs()?;
+    match select_provider_config(&configs, None, provider_kind)? {
+        (ProviderCacheKey::ById(id), _) => Ok(Some(id)),
+        (ProviderCacheKey::DefaultKind(_), _) => Ok(None),
+    }
+}
+
 pub(super) fn resolve_preset_for_config(
     cfg: &ProviderConfig,
 ) -> Option<shale_providers::ProviderPreset> {

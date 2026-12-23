@@ -109,7 +109,7 @@ pub use tokens::{
 };
 pub use tree::{
     Attachment, AttachmentKind, Conversation, ConversationTree, Folder, InChatMatch, Message,
-    MessageStatus, Role, SubtreeNode,
+    MessageStatus, ModelBinding, Role, SubtreeNode,
 };
 
 #[cfg(test)]

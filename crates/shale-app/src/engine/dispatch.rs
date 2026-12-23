@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use shale_core::{AppCommand, Conversation, NotificationLevel};
+use shale_core::{AppCommand, Conversation, ModelBinding, NotificationLevel};
 
 use super::EngineState;
 use super::arena::{dispatch_stop_arena, handle_pick_arena_winner, handle_run_arena};
@@ -11,7 +11,8 @@ use super::conversations::{
     handle_create_conversation, handle_create_folder, handle_delete_conversation,
     handle_delete_folder, handle_fork_conversation, handle_move_conversation_to_folder,
     handle_pin_conversation, handle_rename_conversation, handle_rename_folder,
-    handle_select_branch_node, handle_select_conversation, handle_switch_branch,
+    handle_select_branch_node, handle_select_conversation, handle_set_conversation_selection,
+    handle_switch_branch,
 };
 use super::costs::handle_update_monthly_budget;
 use super::import_export::{
@@ -192,6 +193,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
         AppCommand::PromoteQuickAsk {
             prompt,
             response,
+            provider_id,
             provider,
             model_id,
             usage,
@@ -203,8 +205,12 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             state.next_selection_seq();
             let s = Arc::clone(state);
             tokio::spawn(async move {
-                handle_promote_quick_ask(&s, prompt, response, provider, model_id, usage, latency)
-                    .await;
+                let model = ModelBinding {
+                    provider_id,
+                    provider,
+                    model_id,
+                };
+                handle_promote_quick_ask(&s, prompt, response, model, usage, latency).await;
             });
         }
         AppCommand::SearchConversations { query, limit } => {
@@ -234,6 +240,18 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             let s = Arc::clone(state);
             state.enqueue_conversation_task(cid, async move {
                 handle_create_conversation(&s, conv).await;
+            });
+        }
+        AppCommand::SetConversationSelection {
+            conversation_id,
+            preset_id,
+            model,
+            params,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_set_conversation_selection(&s, conversation_id, preset_id, model, params)
+                    .await;
             });
         }
         AppCommand::RenameConversation {

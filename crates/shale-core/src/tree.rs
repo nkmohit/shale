@@ -14,9 +14,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
-use crate::ids::{AttachmentId, ConversationId, FolderId, MessageId, PresetId};
+use crate::ids::{AttachmentId, ConversationId, FolderId, MessageId, PresetId, ProviderId};
 use crate::mcp::ToolCallRecord;
-use crate::provider::{ProviderKind, ResponseLatency, TokenUsage};
+use crate::provider::{ModelParams, ProviderKind, ResponseLatency, TokenUsage};
 
 /// Non-cryptographic per-map randomly-seeded hasher for 16-byte UUID keys (`MessageId`).
 ///
@@ -223,14 +223,34 @@ impl Folder {
     }
 }
 
-/// Metadata header for a conversation.
+/// Provider instance and model that a conversation continues with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelBinding {
+    /// Configured provider instance, or `None` when only the kind is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<ProviderId>,
+    pub provider: ProviderKind,
+    pub model_id: String,
+}
+
+/// Metadata header for a conversation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Conversation {
     pub id: ConversationId,
     pub title: String,
     pub folder_id: Option<FolderId>,
     pub pinned: bool,
     pub preset_id: Option<PresetId>,
+    /// Model this conversation is bound to; `None` until one is recorded (new,
+    /// imported, or pre-binding chats).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_binding: Option<ModelBinding>,
+    /// Sampling parameters and system prompt this conversation is bound to.
+    ///
+    /// This is a snapshot rather than a reference to the preset, so later preset
+    /// edits do not change how an existing conversation continues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_params: Option<ModelParams>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub active_leaf: Option<MessageId>,
@@ -247,6 +267,8 @@ impl Conversation {
             folder_id: None,
             pinned: false,
             preset_id: None,
+            model_binding: None,
+            model_params: None,
             created_at: now,
             updated_at: now,
             active_leaf: None,
@@ -812,6 +834,12 @@ impl ConversationTree {
         let mut forked_conv = Conversation::new(new_title);
         forked_conv.folder_id = self.conversation.folder_id;
         forked_conv.preset_id = self.conversation.preset_id;
+        forked_conv
+            .model_binding
+            .clone_from(&self.conversation.model_binding);
+        forked_conv
+            .model_params
+            .clone_from(&self.conversation.model_params);
 
         let path = self.active_path(pivot_id);
         let cap = path.len();

@@ -492,3 +492,50 @@ fn presets_providers_arena_and_settings_crud() {
     assert!(store.delete_setting("theme").unwrap());
     assert_eq!(store.get_setting("theme").unwrap(), None);
 }
+
+#[test]
+fn conversation_selection_round_trips_and_stays_out_of_json_exports() {
+    let store = Store::open_in_memory(Arc::new(MemorySecretStore::new())).unwrap();
+    let conversation = Conversation::new("Bound");
+    store.create_conversation(&conversation).unwrap();
+    let loaded = store.get_conversation(conversation.id).unwrap();
+    assert_eq!(loaded.model_binding, None);
+    assert_eq!(loaded.model_params, None);
+
+    let preset_id = PresetId::new();
+    let model = shale_core::ModelBinding {
+        provider_id: Some(shale_core::ProviderId::new()),
+        provider: ProviderKind::OpenAiCompatible,
+        model_id: "local-model".into(),
+    };
+    let params = ModelParams {
+        system_prompt: Some("Private persona".into()),
+        ..ModelParams::default()
+    };
+    store
+        .set_conversation_selection(conversation.id, Some(preset_id), &model, &params)
+        .unwrap();
+
+    let tree = store.load_tree(conversation.id).unwrap();
+    assert_eq!(tree.conversation().preset_id, Some(preset_id));
+    assert_eq!(tree.conversation().model_binding.as_ref(), Some(&model));
+    assert_eq!(tree.conversation().model_params.as_ref(), Some(&params));
+
+    // A saved copy (the path forks take) keeps the binding.
+    let mut copy = tree.conversation().clone();
+    copy.id = ConversationId::new();
+    store
+        .save_tree(&ConversationTree::new(copy.clone()))
+        .unwrap();
+    assert_eq!(store.get_conversation(copy.id).unwrap(), copy);
+
+    let json = shale_store::export::export_conversation_json(&tree).unwrap();
+    assert!(!json.contains("Private persona"));
+    assert!(!json.contains("local-model"));
+
+    assert!(
+        store
+            .set_conversation_selection(ConversationId::new(), None, &model, &params)
+            .is_err()
+    );
+}

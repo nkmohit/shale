@@ -4,12 +4,13 @@ use std::time::Instant;
 
 use shale_core::{
     Attachment, AutoTitleMode, Conversation, ConversationId, ConversationTree, CoreEvent,
-    FALLBACK_CONVERSATION_TITLE, Message, MessageId, MessageStatus, ModelParams, NotificationLevel,
-    ProviderId, ProviderKind, ResponseLatency, TokenUsage,
+    FALLBACK_CONVERSATION_TITLE, Message, MessageId, MessageStatus, ModelBinding, ModelParams,
+    NotificationLevel, ProviderId, ProviderKind, ResponseLatency, TokenUsage,
 };
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
+use super::providers::resolve_bound_provider_id;
 use super::titles::derive_conversation_title;
 use super::tree_cache::reconcile_tree_in_progress_messages;
 use super::*;
@@ -48,6 +49,33 @@ pub(super) struct RegenerateParams {
     pub(super) use_knowledge: bool,
 }
 
+/// Records the model and parameters of a turn on its conversation, so reopening the chat
+/// continues with them. Writes only when they changed.
+fn bind_turn_selection(
+    store: &Store,
+    tree: &mut ConversationTree,
+    provider_id: Option<ProviderId>,
+    provider: ProviderKind,
+    model_id: &str,
+    params: ModelParams,
+) -> shale_store::StoreResult<()> {
+    let model = ModelBinding {
+        provider_id: resolve_bound_provider_id(store, provider_id, provider)?,
+        provider,
+        model_id: model_id.to_owned(),
+    };
+    let conversation = tree.conversation_mut();
+    if conversation.model_binding.as_ref() == Some(&model)
+        && conversation.model_params.as_ref() == Some(&params)
+    {
+        return Ok(());
+    }
+    store.set_conversation_selection(conversation.id, conversation.preset_id, &model, &params)?;
+    conversation.model_binding = Some(model);
+    conversation.model_params = Some(params);
+    Ok(())
+}
+
 pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessageParams) {
     let SendMessageParams {
         conversation_id,
@@ -73,6 +101,8 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
     let store = Arc::clone(&state.store);
     let content_clone = content.clone();
     let model_clone = model_id.clone();
+    let bound_model_id = model_id.clone();
+    let params_clone = params.clone();
     let auto_title_enabled = state.current_preferences().auto_title_mode != AutoTitleMode::Off
         && !state.is_manually_renamed(conversation_id);
 
@@ -138,6 +168,14 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         let assistant_id = tree.insert_message(assistant_msg.clone())?;
         store.insert_message(&assistant_msg)?;
         store.set_active_leaf(conversation_id, Some(assistant_id))?;
+        bind_turn_selection(
+            &store,
+            &mut tree,
+            provider_id,
+            provider,
+            &bound_model_id,
+            params_clone,
+        )?;
 
         Ok::<_, shale_store::StoreError>((
             tree,
@@ -223,6 +261,8 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
     let (cached, epoch) = state.take_cached_tree(conversation_id);
     let store = Arc::clone(&state.store);
     let model_clone = model_id.clone();
+    let bound_model_id = model_id.clone();
+    let params_clone = params.clone();
 
     let prep = tokio::task::spawn_blocking(move || {
         let mut tree = match cached {
@@ -249,6 +289,14 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
         let assistant_id = tree.insert_message(assistant_msg.clone())?;
         store.insert_message(&assistant_msg)?;
         store.set_active_leaf(conversation_id, Some(assistant_id))?;
+        bind_turn_selection(
+            &store,
+            &mut tree,
+            provider_id,
+            provider,
+            &bound_model_id,
+            params_clone,
+        )?;
 
         Ok::<_, shale_store::StoreError>((tree, assistant_msg, history))
     })
@@ -315,6 +363,8 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
     let (cached, epoch) = state.take_cached_tree(conversation_id);
     let store = Arc::clone(&state.store);
     let model_clone = model_id.clone();
+    let bound_model_id = model_id.clone();
+    let params_clone = params.clone();
 
     let prep = tokio::task::spawn_blocking(move || {
         let mut tree = match cached {
@@ -345,6 +395,14 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
         let assistant_id = tree.insert_message(assistant_msg.clone())?;
         store.insert_message(&assistant_msg)?;
         store.set_active_leaf(conversation_id, Some(assistant_id))?;
+        bind_turn_selection(
+            &store,
+            &mut tree,
+            provider_id,
+            provider,
+            &bound_model_id,
+            params_clone,
+        )?;
 
         Ok::<_, shale_store::StoreError>((tree, assistant_msg, history))
     })

@@ -58,7 +58,10 @@ pub(super) async fn handle_run_arena(
 
     let columns: Vec<ArenaColumn> = targets
         .iter()
-        .map(|t| ArenaColumn::new(t.provider_kind, t.model_id.clone(), t.params.clone()))
+        .map(|t| ArenaColumn {
+            provider_id: t.provider_id,
+            ..ArenaColumn::new(t.provider_kind, t.model_id.clone(), t.params.clone())
+        })
         .collect();
 
     let session = match ArenaSession::new(prompt.clone(), columns) {

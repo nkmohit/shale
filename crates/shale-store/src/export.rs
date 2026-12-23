@@ -48,12 +48,19 @@ fn sorted_messages(tree: &ConversationTree) -> Vec<&Message> {
 
 /// Exports the full tree (every branch) as pretty-printed JSON.
 ///
-/// The output round-trips through [`parse_conversation_json`].
+/// The output round-trips through [`parse_conversation_json`], except for the
+/// conversation's model binding: provider ids only mean something on this machine,
+/// and the bound system prompt may be private, so neither is written to a shared file.
 pub fn export_conversation_json(tree: &ConversationTree) -> StoreResult<String> {
+    let conversation = Conversation {
+        model_binding: None,
+        model_params: None,
+        ..tree.conversation().clone()
+    };
     let export = JsonExportRef {
         format: EXPORT_FORMAT,
         version: EXPORT_VERSION,
-        conversation: tree.conversation(),
+        conversation: &conversation,
         messages: sorted_messages(tree),
     };
     Ok(serde_json::to_string_pretty(&export)?)

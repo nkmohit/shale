@@ -2917,8 +2917,14 @@ impl ShaleRootView {
                                     move |this, _, _, cx| {
                                         this.state.presets.retain(|pr| pr.id != pid);
                                         if this.state.active_preset_id == Some(pid) {
+                                            // An open chat keeps its saved prompt but must
+                                            // not be relabelled as another preset.
                                             this.state.active_preset_id =
-                                                this.state.presets.first().map(|pr| pr.id);
+                                                if this.state.active_tree.is_some() {
+                                                    None
+                                                } else {
+                                                    this.state.presets.first().map(|pr| pr.id)
+                                                };
                                         }
                                         if this.editing_preset_id == Some(pid) {
                                             this.editing_preset_id = None;

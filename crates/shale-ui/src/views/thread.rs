@@ -896,7 +896,10 @@ fn render_message_row(
                     .icon(IconName::RefreshCw)
                     .tooltip("Regenerate response")
                     .on_click(move |_, _, cx| {
-                        view_regen.update(cx, |this, _cx| {
+                        view_regen.update(cx, |this, cx| {
+                            if !this.begin_turn(cx) {
+                                return;
+                            }
                             let use_knowledge = this.state.knowledge_rag_enabled
                                 && this.state.knowledge_folders.iter().any(|f| f.enabled);
                             this.emit_command(AppCommand::Regenerate {
@@ -940,7 +943,10 @@ fn render_message_row(
                         .label("Continue")
                         .tooltip("Continue generating from where it stopped")
                         .on_click(move |_, _, cx| {
-                            view_continue.update(cx, |this, _cx| {
+                            view_continue.update(cx, |this, cx| {
+                                if !this.begin_turn(cx) {
+                                    return;
+                                }
                                 let use_knowledge = this.state.knowledge_rag_enabled
                                     && this.state.knowledge_folders.iter().any(|f| f.enabled);
                                 this.emit_command(AppCommand::SendMessage {

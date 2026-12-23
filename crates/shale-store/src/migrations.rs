@@ -392,6 +392,15 @@ CREATE TABLE prompt_templates (
 CREATE INDEX idx_prompt_templates_usage ON prompt_templates(use_count DESC, slug ASC);
 "#;
 
+/// Schema version 9: per-conversation model, provider, and parameter binding so
+/// reopening a chat continues it with the persona and model it was using.
+const V9_CONVERSATION_MODEL_BINDING: &str = r#"
+ALTER TABLE conversations ADD COLUMN provider_id TEXT;
+ALTER TABLE conversations ADD COLUMN provider_kind TEXT;
+ALTER TABLE conversations ADD COLUMN model_id TEXT;
+ALTER TABLE conversations ADD COLUMN params_json TEXT;
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -433,6 +442,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 8,
         name: "prompt_templates",
         sql: V8_PROMPT_TEMPLATES,
+    },
+    Migration {
+        version: 9,
+        name: "conversation_model_binding",
+        sql: V9_CONVERSATION_MODEL_BINDING,
     },
 ];
 

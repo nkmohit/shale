@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use futures::StreamExt as _;
 use shale_core::{
-    Conversation, ConversationId, CoreEvent, Message, MessageStatus, ModelParams,
+    Conversation, ConversationId, CoreEvent, Message, MessageStatus, ModelBinding, ModelParams,
     NotificationLevel, PresetId, ProviderId, ProviderKind, ResponseLatency, TokenUsage,
 };
 use shale_providers::{
@@ -13,6 +13,7 @@ use shale_store::Store;
 use tokio_util::sync::CancellationToken;
 
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
+use super::providers::resolve_bound_provider_id;
 use super::titles::derive_conversation_title;
 use super::*;
 
@@ -301,18 +302,29 @@ pub(super) async fn handle_promote_quick_ask(
     state: &Arc<EngineState>,
     prompt: String,
     response: String,
-    provider: ProviderKind,
-    model_id: String,
+    model: ModelBinding,
     usage: Option<TokenUsage>,
     latency: Option<ResponseLatency>,
 ) {
     let store = Arc::clone(&state.store);
     let should_stream = response.trim().is_empty();
-    let model_clone = model_id.clone();
 
     let res = tokio::task::spawn_blocking(move || {
         let title = derive_conversation_title(&prompt).unwrap_or_else(|| "Quick Ask".into());
-        let conv = Conversation::new(title);
+        let ModelBinding {
+            provider_id,
+            provider,
+            model_id,
+        } = model;
+        let model_clone = model_id.clone();
+        let mut conv = Conversation::new(title);
+        // Follow-ups must go to the model that answered, not to whichever model is
+        // globally active.
+        conv.model_binding = Some(ModelBinding {
+            provider_id: resolve_bound_provider_id(&store, provider_id, provider)?,
+            provider,
+            model_id,
+        });
         let conv_id = conv.id;
         let mut tree = shale_core::ConversationTree::new(conv);
         let user_msg = Message::user(conv_id, None, prompt);
@@ -353,21 +365,24 @@ pub(super) async fn handle_promote_quick_ask(
     match res {
         Ok(Ok((tree, stream_payload))) => {
             let promoted_id = tree.conversation().id;
+            let binding = tree.conversation().model_binding.clone();
             state.cache_tree(tree.clone());
             state.emit(CoreEvent::ConversationLoaded {
                 tree: Box::new(tree),
             });
             state.emit_conversation_summary_updated(promoted_id).await;
-            if let Some((conv_id, assistant_msg, history, params)) = stream_payload {
+            if let Some((conv_id, assistant_msg, history, params)) = stream_payload
+                && let Some(binding) = binding
+            {
                 spawn_assistant_stream(
                     Arc::clone(state),
                     AssistantStreamParams {
                         conversation_id: conv_id,
                         assistant_msg,
                         history,
-                        provider_id: None,
-                        provider_kind: provider,
-                        model_id,
+                        provider_id: binding.provider_id,
+                        provider_kind: binding.provider,
+                        model_id: binding.model_id,
                         params,
                         use_knowledge: false,
                     },
