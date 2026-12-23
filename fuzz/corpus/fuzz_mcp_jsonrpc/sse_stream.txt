@@ -1,0 +1,8 @@
+: priming comment
+
+event: message
+data: {"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info"}}
+
+data: {"jsonrpc":"2.0","id":1,
+data: "result":{"tools":[]}}
+

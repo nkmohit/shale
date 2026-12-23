@@ -90,7 +90,7 @@ impl ConceptClusterEmbedder {
                 "loopback",
                 "metadata",
                 "private ip",
-                "block internal network",
+                "internal network",
             ],
             &[
                 "arena",
@@ -103,7 +103,10 @@ impl ConceptClusterEmbedder {
             ],
             &["日本語", "検索", "中文", "知识库", "résumé", "naïve"],
         ];
-        let mut vec = vec![0.0_f32; 16];
+        // Dims 0..16 hold the 8 concept clusters; dims 16..48 provide an
+        // orthogonal fallback subspace so unmatched texts do not falsely
+        // collide with active concept-cluster axes.
+        let mut vec = vec![0.0_f32; 48];
         for (idx, terms) in clusters.iter().enumerate() {
             let hits = terms.iter().filter(|&&t| lower.contains(t)).count();
             if hits > 0 {
@@ -117,14 +120,29 @@ impl ConceptClusterEmbedder {
                 *v /= norm;
             }
         } else {
-            // Distinct low-overlap fallback direction per unmatched text.
-            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-            for b in lower.as_bytes() {
-                h ^= u64::from(*b);
-                h = h.wrapping_mul(0x0100_0000_01b3);
+            // Distinct low-overlap fallback direction per unmatched text in the
+            // orthogonal subspace 16..48.
+            for tok in lower.split(|c: char| !c.is_alphanumeric()) {
+                if tok.is_empty() {
+                    continue;
+                }
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                for b in tok.as_bytes() {
+                    h ^= u64::from(*b);
+                    h = h.wrapping_mul(0x0100_0000_01b3);
+                }
+                let slot = 16 + ((h as usize) % 32);
+                let sign = if ((h >> 8) & 1) == 0 { 1.0 } else { -1.0 };
+                vec[slot] += sign;
             }
-            let slot = (h as usize) % 16;
-            vec[slot] = 1.0;
+            let fb_norm: f32 = vec.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if fb_norm > 0.0 {
+                for v in &mut vec {
+                    *v /= fb_norm;
+                }
+            } else {
+                vec[16] = 1.0;
+            }
         }
         vec
     }
@@ -132,7 +150,7 @@ impl ConceptClusterEmbedder {
 
 impl KnowledgeEmbedder for ConceptClusterEmbedder {
     fn model_id(&self) -> &str {
-        "eval-concept-cluster-16d"
+        "eval-concept-cluster-48d"
     }
 
     fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
@@ -519,8 +537,13 @@ fn labeled_rag_eval_measures_recall_mrr_ndcg_and_semantic_lift() {
         "semantic Recall@5 too low: {:.3}",
         semantic.recall_at_5
     );
-    // Record negative-query rejection rate honestly (char-trigram collisions can still
-    // exceed MIN_VECTOR_SIMILARITY on short corpora; semantic mode should not regress).
+    // Out-of-domain negative queries must be rejected cleanly in both modes
+    // without regressing in-domain recall or ranking (#294).
+    assert!(
+        lexical.negative_rejection_rate >= 0.67,
+        "lexical negative rejection too low: {:.3}",
+        lexical.negative_rejection_rate
+    );
     assert!(
         semantic.negative_rejection_rate >= lexical.negative_rejection_rate,
         "semantic negative rejection ({:.3}) regressed below lexical ({:.3})",

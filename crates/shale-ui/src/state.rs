@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, FixedOffset, Local, TimeZone, Utc};
 use serde_json::json;
 use shale_core::mcp::parse_scoped_tool_key;
 use shale_core::{
@@ -49,6 +49,13 @@ pub const ARTIFACT_PANE_MAX_WIDTH: f32 = 680.0;
 
 /// Default width of the right-hand Artifact / Diff Side Pane in logical pixels.
 pub const ARTIFACT_PANE_DEFAULT_WIDTH: f32 = 460.0;
+
+/// Maximum number of message citation entries retained in memory across conversations.
+///
+/// Eviction prioritizes inactive conversations in least-recently-used order so citations
+/// belonging to the active conversation stay intact unless the active conversation alone
+/// exceeds this cap.
+pub const MAX_CACHED_MESSAGE_CITATIONS: usize = 256;
 
 /// Built-in inline slash command surfaced in the Composer `/` menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -721,6 +728,10 @@ pub struct ToastMessage {
 pub struct CoreEventEffect {
     pub reset_scroller: Option<usize>,
     pub remeasure_row: Option<usize>,
+    /// Additional active-timeline row indices to remeasure alongside [`Self::remeasure_row`]
+    /// (for example when bounded citation eviction removes an earlier active row's citations
+    /// while adding citations to an incoming row).
+    pub extra_remeasure_rows: Vec<usize>,
     pub scroll_to_end: bool,
     pub scroll_to_row: Option<usize>,
     pub imported_theme: Option<ShaleThemeTokens>,
@@ -733,6 +744,42 @@ pub struct CoreEventEffect {
     pub auto_approve_tool_call: Option<(ConversationId, MessageId, ToolCallId)>,
     pub flush_pending_send: Option<ConversationId>,
     pub open_quick_ask: bool,
+}
+
+impl CoreEventEffect {
+    /// Records an active-timeline row index that needs height remeasurement.
+    ///
+    /// The first row populates [`Self::remeasure_row`] to keep single-row hot paths
+    /// allocation-free; any subsequent distinct rows are appended to
+    /// [`Self::extra_remeasure_rows`].
+    pub fn push_remeasure_row(&mut self, row_ix: usize) {
+        match self.remeasure_row {
+            None => self.remeasure_row = Some(row_ix),
+            Some(existing) if existing == row_ix => {}
+            Some(_) => {
+                if !self.extra_remeasure_rows.contains(&row_ix) {
+                    self.extra_remeasure_rows.push(row_ix);
+                }
+            }
+        }
+    }
+
+    /// Returns all distinct row indices requested for height remeasurement.
+    #[must_use]
+    pub fn remeasure_rows(&self) -> Vec<usize> {
+        let mut rows = Vec::with_capacity(
+            usize::from(self.remeasure_row.is_some()) + self.extra_remeasure_rows.len(),
+        );
+        if let Some(row) = self.remeasure_row {
+            rows.push(row);
+        }
+        for &row in &self.extra_remeasure_rows {
+            if !rows.contains(&row) {
+                rows.push(row);
+            }
+        }
+        rows
+    }
 }
 
 /// Which text field of a message an In-Chat Find occurrence belongs to.
@@ -1559,6 +1606,12 @@ pub struct ShaleUiState {
     pub auto_title_conversations: bool,
     pub auto_title_mode: AutoTitleMode,
     pub show_timestamps: bool,
+    /// Optional explicit timezone offset for message header timestamps.
+    ///
+    /// When `None` (default), message headers format timestamps in the system's
+    /// local timezone (`chrono::Local`). Setting a fixed offset enables deterministic
+    /// timezone rendering in tests and previews.
+    pub timestamp_offset: Option<FixedOffset>,
     pub update_check_status: Option<String>,
     pub update_check_result: Option<UpdateCheckStatus>,
     pub global_quick_ask_shortcut: String,
@@ -1604,6 +1657,11 @@ pub struct ShaleUiState {
     pub knowledge_embeddings: shale_core::KnowledgeEmbeddingConfig,
     pub knowledge_folders: Vec<KnowledgeFolder>,
     pub message_citations: HashMap<MessageId, Vec<KnowledgeCitation>>,
+    /// Owning conversation for each cached citation entry so `ConversationDeleted` can prune
+    /// inactive conversations' citations without loading their message trees.
+    message_citation_conversations: HashMap<MessageId, ConversationId>,
+    /// Insertion/recency order (oldest at front, most recent at back) for bounded citation eviction.
+    message_citation_order: VecDeque<MessageId>,
     pub copied_message_id: Option<MessageId>,
     pub copied_plain_message_id: Option<MessageId>,
     pub editing_message_id: Option<MessageId>,
@@ -1711,6 +1769,7 @@ impl Default for ShaleUiState {
             auto_title_conversations: true,
             auto_title_mode: AutoTitleMode::ActiveModel,
             show_timestamps: true,
+            timestamp_offset: None,
             update_check_status: None,
             update_check_result: None,
             global_quick_ask_shortcut: DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
@@ -1755,6 +1814,8 @@ impl Default for ShaleUiState {
             knowledge_embeddings: shale_core::KnowledgeEmbeddingConfig::default(),
             knowledge_folders: Vec::new(),
             message_citations: HashMap::new(),
+            message_citation_conversations: HashMap::new(),
+            message_citation_order: VecDeque::new(),
             copied_message_id: None,
             copied_plain_message_id: None,
             editing_message_id: None,
@@ -2558,7 +2619,9 @@ impl ShaleUiState {
                 self.active_tree = Some(*tree);
                 self.invalidate_message_text_cache();
                 self.rebuild_active_path_cache();
+                self.touch_active_conversation_citations();
                 if switched_conversation {
+                    let _ = self.enforce_message_citations_cap();
                     self.artifact_pane.reset_for_conversation_change();
                 } else {
                     self.reconcile_artifact_pane_for_active_branch();
@@ -2633,6 +2696,7 @@ impl ShaleUiState {
                 self.bump_sidebar_generation();
             }
             CoreEvent::ConversationDeleted { conversation_id } => {
+                self.prune_conversation_citations(conversation_id);
                 self.conversations.retain(|c| c.id != conversation_id);
                 self.bump_sidebar_generation();
                 if self.compacting_conversation_id == Some(conversation_id) {
@@ -3134,14 +3198,20 @@ impl ShaleUiState {
                         excerpt: c.excerpt,
                     })
                     .collect();
-                self.message_citations.insert(message_id, mapped);
+                let evicted_active =
+                    self.insert_message_citations(conversation_id, message_id, mapped);
                 if self
                     .active_tree
                     .as_ref()
                     .is_some_and(|tree| tree.conversation().id == conversation_id)
                     && let Some(ix) = self.active_row_index(message_id)
                 {
-                    effect.remeasure_row = Some(ix);
+                    effect.push_remeasure_row(ix);
+                }
+                for evicted_id in evicted_active {
+                    if let Some(evicted_ix) = self.active_row_index(evicted_id) {
+                        effect.push_remeasure_row(evicted_ix);
+                    }
                 }
             }
             CoreEvent::KnowledgePreviewResults { query, hits } => {
@@ -3301,6 +3371,186 @@ impl ShaleUiState {
             }
         }
         effect
+    }
+
+    fn is_active_conversation_citation(&self, message_id: MessageId) -> bool {
+        let Some(tree) = self.active_tree.as_ref() else {
+            return false;
+        };
+        let active_conv_id = tree.conversation().id;
+        self.message_citation_conversations
+            .get(&message_id)
+            .is_some_and(|&conv_id| conv_id == active_conv_id)
+            || tree.get(message_id).is_some()
+    }
+
+    fn remove_message_citation(&mut self, message_id: MessageId) {
+        self.message_citations.remove(&message_id);
+        self.message_citation_conversations.remove(&message_id);
+        self.expanded_sources.remove(&message_id);
+    }
+
+    /// Inserts or replaces RAG citations for `message_id` under `conversation_id`, refreshes
+    /// its recency order, and enforces [`MAX_CACHED_MESSAGE_CITATIONS`] while preserving
+    /// active-conversation citations ahead of inactive ones.
+    ///
+    /// Returns any message IDs belonging to the active conversation that were evicted to
+    /// enforce the cache bound, so callers can invalidate their cached virtual-list heights.
+    pub fn insert_message_citations(
+        &mut self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        citations: Vec<KnowledgeCitation>,
+    ) -> Vec<MessageId> {
+        self.message_citation_order.retain(|&id| id != message_id);
+        if citations.is_empty() {
+            self.remove_message_citation(message_id);
+            return Vec::new();
+        }
+        self.message_citations.insert(message_id, citations);
+        self.message_citation_conversations
+            .insert(message_id, conversation_id);
+        self.message_citation_order.push_back(message_id);
+        self.enforce_message_citations_cap()
+    }
+
+    /// Prunes all cached citations associated with `conversation_id`, covering both tracked
+    /// entries from any conversation and any untracked entries present in the active tree.
+    fn prune_conversation_citations(&mut self, conversation_id: ConversationId) {
+        let mut to_remove: Vec<MessageId> = self
+            .message_citation_conversations
+            .iter()
+            .filter_map(|(&msg_id, &conv_id)| (conv_id == conversation_id).then_some(msg_id))
+            .collect();
+
+        if let Some(tree) = self.active_tree.as_ref()
+            && tree.conversation().id == conversation_id
+        {
+            for msg in tree.all_messages() {
+                if self.message_citations.contains_key(&msg.id) {
+                    to_remove.push(msg.id);
+                }
+            }
+        }
+
+        if to_remove.is_empty() {
+            return;
+        }
+
+        let remove_set: HashSet<MessageId> = to_remove.into_iter().collect();
+        for msg_id in &remove_set {
+            self.remove_message_citation(*msg_id);
+        }
+        self.message_citation_order
+            .retain(|id| !remove_set.contains(id));
+    }
+
+    /// Promotes cached citations belonging to the active conversation to the most-recent end
+    /// of the eviction queue so revisiting a thread refreshes its recency.
+    fn touch_active_conversation_citations(&mut self) {
+        let Some(tree) = self.active_tree.as_ref() else {
+            return;
+        };
+        let active_conv_id = tree.conversation().id;
+
+        let mut untracked_active = Vec::new();
+        for msg in tree.all_messages() {
+            if self.message_citations.contains_key(&msg.id)
+                && !self.message_citation_conversations.contains_key(&msg.id)
+            {
+                untracked_active.push(msg.id);
+            }
+        }
+        for msg_id in untracked_active {
+            self.message_citation_conversations
+                .insert(msg_id, active_conv_id);
+            if !self.message_citation_order.contains(&msg_id) {
+                self.message_citation_order.push_back(msg_id);
+            }
+        }
+
+        let mut inactive = VecDeque::with_capacity(self.message_citation_order.len());
+        let mut active = Vec::new();
+        while let Some(msg_id) = self.message_citation_order.pop_front() {
+            if !self.message_citations.contains_key(&msg_id) {
+                self.message_citation_conversations.remove(&msg_id);
+                continue;
+            }
+            if self.is_active_conversation_citation(msg_id) {
+                active.push(msg_id);
+            } else {
+                inactive.push_back(msg_id);
+            }
+        }
+        for msg_id in active {
+            inactive.push_back(msg_id);
+        }
+        self.message_citation_order = inactive;
+    }
+
+    /// Enforces [`MAX_CACHED_MESSAGE_CITATIONS`] by evicting least-recently-used inactive
+    /// conversation citations first, and only evicting oldest active-conversation citations
+    /// if the active conversation alone exceeds the cap.
+    ///
+    /// Returns any evicted message IDs that belonged to the active conversation so callers
+    /// can invalidate their cached timeline row heights.
+    fn enforce_message_citations_cap(&mut self) -> Vec<MessageId> {
+        self.message_citation_order
+            .retain(|id| self.message_citations.contains_key(id));
+        self.message_citation_conversations
+            .retain(|id, _| self.message_citations.contains_key(id));
+
+        if self.message_citations.len() <= MAX_CACHED_MESSAGE_CITATIONS {
+            return Vec::new();
+        }
+
+        // Pass 1: evict oldest tracked entries belonging to inactive conversations.
+        let mut retained = VecDeque::with_capacity(self.message_citation_order.len());
+        while let Some(msg_id) = self.message_citation_order.pop_front() {
+            if self.message_citations.len() > MAX_CACHED_MESSAGE_CITATIONS
+                && !self.is_active_conversation_citation(msg_id)
+            {
+                self.remove_message_citation(msg_id);
+            } else {
+                retained.push_back(msg_id);
+            }
+        }
+        self.message_citation_order = retained;
+
+        // Pass 1b: evict any untracked inactive entries inserted directly into `message_citations`.
+        if self.message_citations.len() > MAX_CACHED_MESSAGE_CITATIONS {
+            let tracked: HashSet<MessageId> = self.message_citation_order.iter().copied().collect();
+            let excess = self.message_citations.len() - MAX_CACHED_MESSAGE_CITATIONS;
+            let untracked_inactive: Vec<MessageId> = self
+                .message_citations
+                .keys()
+                .copied()
+                .filter(|id| !tracked.contains(id) && !self.is_active_conversation_citation(*id))
+                .take(excess)
+                .collect();
+            for msg_id in untracked_inactive {
+                self.remove_message_citation(msg_id);
+            }
+        }
+
+        // Pass 2: strict bound — if the active conversation alone exceeds the cap, evict its
+        // oldest entries so memory never grows unboundedly.
+        let mut evicted_active = Vec::new();
+        while self.message_citations.len() > MAX_CACHED_MESSAGE_CITATIONS {
+            let Some(evicted_id) = self
+                .message_citation_order
+                .pop_front()
+                .or_else(|| self.message_citations.keys().next().copied())
+            else {
+                break;
+            };
+            let was_active = self.is_active_conversation_citation(evicted_id);
+            self.remove_message_citation(evicted_id);
+            if was_active {
+                evicted_active.push(evicted_id);
+            }
+        }
+        evicted_active
     }
 
     /// Records a token-rate sample for the live streaming sparkline (max 40 samples).
@@ -5232,6 +5482,18 @@ pub fn short_preset_label(name: &str) -> String {
 }
 
 impl ShaleUiState {
+    /// Formats a UTC message timestamp as `HH:MM` for display in message headers.
+    ///
+    /// Uses [`Self::timestamp_offset`] when explicitly configured; otherwise converts
+    /// the stored UTC timestamp into the system's local timezone without mutating it.
+    #[must_use]
+    pub fn format_message_timestamp(&self, ts: DateTime<Utc>) -> String {
+        match self.timestamp_offset {
+            Some(offset) => format_message_timestamp_in(ts, &offset),
+            None => format_message_timestamp_local(ts),
+        }
+    }
+
     /// Filters both saved [`PromptTemplate`]s (sorted by fuzzy relevance & `use_count`)
     /// and built-in slash action commands (`/fork`, `/arena`, `/system`, `/export`, `/theme`, `/clear`).
     ///
@@ -5642,6 +5904,24 @@ pub fn relative_time_short_at(ts: chrono::DateTime<Utc>, now: chrono::DateTime<U
 #[must_use]
 pub fn relative_time_short(ts: chrono::DateTime<Utc>) -> String {
     relative_time_short_at(ts, Utc::now())
+}
+
+/// Formats a UTC message timestamp as `HH:MM` in an explicit timezone.
+///
+/// Accepting an explicit [`chrono::TimeZone`] (such as [`chrono::FixedOffset`])
+/// keeps timestamp conversion tests deterministic regardless of the host timezone.
+#[must_use]
+pub fn format_message_timestamp_in<Tz: TimeZone>(ts: DateTime<Utc>, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    ts.with_timezone(tz).format("%H:%M").to_string()
+}
+
+/// Formats a UTC message timestamp as `HH:MM` in the user's local timezone.
+#[must_use]
+pub fn format_message_timestamp_local(ts: DateTime<Utc>) -> String {
+    format_message_timestamp_in(ts, &Local)
 }
 
 /// Builds a rich, realistic showcase state for demo previews and offscreen visual tests.
@@ -6196,24 +6476,20 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         error: None,
     };
 
-    let mut message_citations = HashMap::new();
-    message_citations.insert(
-        a1_main_id,
-        vec![
-            KnowledgeCitation {
-                index: 1,
-                path: "crates/shale-ui/src/views/thread.rs".into(),
-                line: 44,
-                excerpt: "MessageScroller::new(\"shale-message-scroller\", self.scroller.clone(), ...) with native SumTree variable-height measurement.".into(),
-            },
-            KnowledgeCitation {
-                index: 2,
-                path: "docs/architecture.md".into(),
-                line: 112,
-                excerpt: "Coalesce streaming deltas every 8 ms and call remeasure_items(ix..ix+1) so 10,000-message threads hold 120 FPS.".into(),
-            },
-        ],
-    );
+    let demo_citations = vec![
+        KnowledgeCitation {
+            index: 1,
+            path: "crates/shale-ui/src/views/thread.rs".into(),
+            line: 44,
+            excerpt: "MessageScroller::new(\"shale-message-scroller\", self.scroller.clone(), ...) with native SumTree variable-height measurement.".into(),
+        },
+        KnowledgeCitation {
+            index: 2,
+            path: "docs/architecture.md".into(),
+            line: 112,
+            excerpt: "Coalesce streaming deltas every 8 ms and call remeasure_items(ix..ix+1) so 10,000-message threads hold 120 FPS.".into(),
+        },
+    ];
 
     let knowledge_folders = vec![KnowledgeFolder {
         id: "demo-docs".into(),
@@ -6291,7 +6567,6 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         mcp_tools,
         mcp_enabled_in_composer: true,
         knowledge_folders,
-        message_citations,
         composer_attachments,
         arena_session,
         quick_ask,
@@ -6312,6 +6587,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         ],
         ..Default::default()
     };
+    state.insert_message_citations(active_conv_id, a1_main_id, demo_citations);
     state.models = builtin_model_catalog();
     state.arena_slots = state.resolved_arena_targets();
     state
@@ -8780,6 +9056,158 @@ mod tests {
     }
 
     #[test]
+    fn multi_window_promote_loads_in_initiating_window_without_hijacking_other_windows() {
+        let win2_conv = Conversation::new("Window 2 Existing Chat");
+        let win2_conv_id = win2_conv.id;
+        let win2_tree = ConversationTree::new(win2_conv);
+
+        let unrelated_conv = Conversation::new("Unrelated Other Window Click");
+        let unrelated_tree = ConversationTree::new(unrelated_conv);
+
+        // Window 1 starts blank after empty-store bootstrap (`accept_initial_conversation = false`).
+        let mut win1 = ShaleUiState {
+            multi_window_scoped: true,
+            accept_initial_conversation: false,
+            ..ShaleUiState::default()
+        };
+        // Window 2 already displays its own active conversation.
+        let mut win2 = ShaleUiState {
+            multi_window_scoped: true,
+            accept_initial_conversation: false,
+            active_tree: Some(win2_tree),
+            ..ShaleUiState::default()
+        };
+
+        // 1. Arena "Continue in chat" from blank Window 1 pre-allocates `arena_id`.
+        let arena_id = ConversationId::new();
+        win1.pending_conversation_id = Some(arena_id);
+
+        // An unrelated ConversationLoaded arriving before `arena_id` must be ignored
+        // and must NOT clear `pending_conversation_id`.
+        win1.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(unrelated_tree.clone()),
+        });
+        win2.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(unrelated_tree),
+        });
+        assert!(win1.active_tree.is_none());
+        assert_eq!(win1.pending_conversation_id, Some(arena_id));
+        assert_eq!(win2.active_conversation_id(), Some(win2_conv_id));
+
+        let mut arena_conv = Conversation::new("Compare four models");
+        arena_conv.id = arena_id;
+        let mut arena_tree = ConversationTree::new(arena_conv);
+        let u1 = arena_tree
+            .insert_message(Message::user(arena_id, None, "Compare four models"))
+            .unwrap();
+        arena_tree
+            .insert_message(Message::assistant(
+                arena_id,
+                Some(u1),
+                ProviderKind::OpenAi,
+                "gpt-4.1",
+                "Winning arena answer.",
+                MessageStatus::Complete,
+            ))
+            .unwrap();
+        let arena_summary = ConversationSummary {
+            id: arena_id,
+            title: "Compare four models".into(),
+            folder_id: None,
+            pinned: false,
+            preset_id: None,
+            created_at: arena_tree.conversation().created_at,
+            updated_at: arena_tree.conversation().updated_at,
+            message_count: 2,
+            preview: Some("Winning arena answer.".into()),
+        };
+
+        let eff1 = win1.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(arena_tree.clone()),
+        });
+        win1.apply_core_event(CoreEvent::ConversationSummaryUpdated {
+            summary: arena_summary.clone(),
+        });
+        win2.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(arena_tree),
+        });
+        win2.apply_core_event(CoreEvent::ConversationSummaryUpdated {
+            summary: arena_summary,
+        });
+
+        assert_eq!(win1.active_conversation_id(), Some(arena_id));
+        assert_eq!(win1.pending_conversation_id, None);
+        assert_eq!(win1.active_message_count(), 2);
+        assert_eq!(eff1.reset_scroller, Some(2));
+        assert!(eff1.scroll_to_end);
+        assert!(win1.conversations.iter().any(|c| c.id == arena_id));
+        assert_eq!(
+            win2.active_conversation_id(),
+            Some(win2_conv_id),
+            "second window must retain its own conversation on broadcast promotion"
+        );
+        assert!(win2.conversations.iter().any(|c| c.id == arena_id));
+
+        // 2. Quick Ask "Open in full chat" from non-blank Window 1 replaces the old conversation.
+        let qa_id = ConversationId::new();
+        win1.pending_conversation_id = Some(qa_id);
+        let mut qa_conv = Conversation::new("Explain WAL checkpoints");
+        qa_conv.id = qa_id;
+        let mut qa_tree = ConversationTree::new(qa_conv);
+        let u2 = qa_tree
+            .insert_message(Message::user(qa_id, None, "Explain WAL checkpoints"))
+            .unwrap();
+        qa_tree
+            .insert_message(Message::assistant(
+                qa_id,
+                Some(u2),
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                "Checkpoints copy frames back to the main DB.",
+                MessageStatus::Complete,
+            ))
+            .unwrap();
+        let qa_summary = ConversationSummary {
+            id: qa_id,
+            title: "Explain WAL checkpoints".into(),
+            folder_id: None,
+            pinned: false,
+            preset_id: None,
+            created_at: qa_tree.conversation().created_at,
+            updated_at: qa_tree.conversation().updated_at,
+            message_count: 2,
+            preview: Some("Checkpoints copy frames back to the main DB.".into()),
+        };
+
+        let eff2 = win1.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(qa_tree.clone()),
+        });
+        win1.apply_core_event(CoreEvent::ConversationSummaryUpdated {
+            summary: qa_summary.clone(),
+        });
+        win2.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(qa_tree),
+        });
+        win2.apply_core_event(CoreEvent::ConversationSummaryUpdated {
+            summary: qa_summary,
+        });
+
+        assert_eq!(win1.active_conversation_id(), Some(qa_id));
+        assert_eq!(win1.pending_conversation_id, None);
+        assert_eq!(eff2.reset_scroller, Some(2));
+        assert!(eff2.scroll_to_end);
+        assert_eq!(
+            win1.active_tree.as_ref().unwrap().current_active_path()[1].content,
+            "Checkpoints copy frames back to the main DB."
+        );
+        assert_eq!(
+            win2.active_conversation_id(),
+            Some(win2_conv_id),
+            "second window must still retain its own conversation after second promotion"
+        );
+    }
+
+    #[test]
     fn zoom_scale_steps_in_5_percent_increments_across_85_to_140() {
         let mut state = ShaleUiState::default();
         assert!((state.ui_font_scale - 1.0).abs() < 1e-6);
@@ -9080,5 +9508,508 @@ mod tests {
             tree: Box::new(tree2),
         });
         assert!(state.message_text_cache.borrow().entries.is_empty());
+    }
+
+    fn test_core_citation(tag: &str) -> shale_core::KnowledgeCitation {
+        shale_core::KnowledgeCitation {
+            citation_index: 1,
+            folder_id: "docs".into(),
+            relative_path: format!("notes/{tag}.md"),
+            start_line: 10,
+            end_line: 24,
+            excerpt: format!("Retrieved RAG excerpt for {tag}."),
+            score: 0.92,
+        }
+    }
+
+    fn build_rag_tree(title: &str, assistant_count: usize) -> (ConversationTree, Vec<MessageId>) {
+        let conv = Conversation::new(title);
+        let conv_id = conv.id;
+        let mut messages = Vec::with_capacity(assistant_count * 2);
+        let mut assistant_ids = Vec::with_capacity(assistant_count);
+        let mut parent = None;
+        for turn in 0..assistant_count {
+            let user = Message::user(conv_id, parent, format!("Question {turn}"));
+            let user_id = user.id;
+            let assistant = Message::assistant(
+                conv_id,
+                Some(user_id),
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                format!("Grounded answer {turn} [1]."),
+                MessageStatus::Complete,
+            );
+            let assistant_id = assistant.id;
+            parent = Some(assistant_id);
+            messages.push(user);
+            messages.push(assistant);
+            assistant_ids.push(assistant_id);
+        }
+        let tree = ConversationTree::from_messages(conv, messages).expect("tree");
+        (tree, assistant_ids)
+    }
+
+    #[test]
+    fn message_citations_pruned_on_active_and_inactive_conversation_deletion() {
+        let mut state = ShaleUiState::default();
+
+        let (tree_a, msgs_a) = build_rag_tree("RAG Thread A", 2);
+        let conv_a_id = tree_a.conversation().id;
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree_a),
+        });
+        for (ix, &msg_id) in msgs_a.iter().enumerate() {
+            state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+                conversation_id: conv_a_id,
+                message_id: msg_id,
+                citations: vec![test_core_citation(&format!("a-{ix}"))],
+            });
+            state.expanded_sources.insert(msg_id);
+        }
+
+        let (tree_b, msgs_b) = build_rag_tree("RAG Thread B", 2);
+        let conv_b_id = tree_b.conversation().id;
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree_b),
+        });
+        for (ix, &msg_id) in msgs_b.iter().enumerate() {
+            state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+                conversation_id: conv_b_id,
+                message_id: msg_id,
+                citations: vec![test_core_citation(&format!("b-{ix}"))],
+            });
+            state.expanded_sources.insert(msg_id);
+        }
+
+        assert_eq!(state.message_citations.len(), 4);
+        assert_eq!(state.message_citation_conversations.len(), 4);
+        assert_eq!(state.message_citation_order.len(), 4);
+
+        // Deleting inactive Conversation A prunes all of A's citations and expanded_sources
+        // without disturbing active Conversation B.
+        state.apply_core_event(CoreEvent::ConversationDeleted {
+            conversation_id: conv_a_id,
+        });
+        for &msg_id in &msgs_a {
+            assert!(!state.message_citations.contains_key(&msg_id));
+            assert!(!state.message_citation_conversations.contains_key(&msg_id));
+            assert!(!state.expanded_sources.contains(&msg_id));
+        }
+        for &msg_id in &msgs_b {
+            assert!(state.message_citations.contains_key(&msg_id));
+            assert!(state.expanded_sources.contains(&msg_id));
+        }
+        assert_eq!(state.message_citations.len(), 2);
+        assert_eq!(state.message_citation_order.len(), 2);
+
+        // Deleting active Conversation B prunes all remaining citations cleanly.
+        state.apply_core_event(CoreEvent::ConversationDeleted {
+            conversation_id: conv_b_id,
+        });
+        assert!(state.message_citations.is_empty());
+        assert!(state.message_citation_conversations.is_empty());
+        assert!(state.message_citation_order.is_empty());
+        assert!(state.expanded_sources.is_empty());
+
+        // Directly inserted active-tree citations (without tracking metadata) are also pruned
+        // when the active conversation is deleted.
+        let (tree_c, msgs_c) = build_rag_tree("Direct Fixture Thread", 1);
+        let conv_c_id = tree_c.conversation().id;
+        state.active_tree = Some(tree_c);
+        state.message_citations.insert(
+            msgs_c[0],
+            vec![KnowledgeCitation {
+                index: 1,
+                path: "README.md".into(),
+                line: 1,
+                excerpt: "Direct entry".into(),
+            }],
+        );
+        state.apply_core_event(CoreEvent::ConversationDeleted {
+            conversation_id: conv_c_id,
+        });
+        assert!(state.message_citations.is_empty());
+    }
+
+    #[test]
+    fn message_citations_bounded_across_many_rag_conversations_preserving_active() {
+        let mut state = ShaleUiState::default();
+
+        // Active conversation A has 5 RAG-grounded messages.
+        let (tree_a, msgs_a) = build_rag_tree("Active RAG Thread", 5);
+        let conv_a_id = tree_a.conversation().id;
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree_a),
+        });
+        for (ix, &msg_id) in msgs_a.iter().enumerate() {
+            state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+                conversation_id: conv_a_id,
+                message_id: msg_id,
+                citations: vec![test_core_citation(&format!("active-{ix}"))],
+            });
+        }
+
+        // Flood with citations from many background conversations while A remains active.
+        let total_bg = MAX_CACHED_MESSAGE_CITATIONS + 64;
+        let mut bg_msg_ids = Vec::with_capacity(total_bg);
+        for ix in 0..total_bg {
+            let bg_conv_id = ConversationId::new();
+            let bg_msg_id = MessageId::new();
+            bg_msg_ids.push(bg_msg_id);
+            state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+                conversation_id: bg_conv_id,
+                message_id: bg_msg_id,
+                citations: vec![test_core_citation(&format!("bg-{ix}"))],
+            });
+            assert!(
+                state.message_citations.len() <= MAX_CACHED_MESSAGE_CITATIONS,
+                "message_citations exceeded cap during background RAG flood: {}",
+                state.message_citations.len()
+            );
+        }
+
+        assert_eq!(state.message_citations.len(), MAX_CACHED_MESSAGE_CITATIONS);
+        assert_eq!(
+            state.message_citation_conversations.len(),
+            MAX_CACHED_MESSAGE_CITATIONS
+        );
+        assert_eq!(
+            state.message_citation_order.len(),
+            MAX_CACHED_MESSAGE_CITATIONS
+        );
+
+        // Every citation belonging to the active conversation must remain intact.
+        for &msg_id in &msgs_a {
+            assert!(
+                state.message_citations.contains_key(&msg_id),
+                "active-conversation citation {msg_id} was evicted by background conversations"
+            );
+        }
+        // Oldest background citations must have been evicted; most recent must remain.
+        assert!(!state.message_citations.contains_key(&bg_msg_ids[0]));
+        assert!(
+            state
+                .message_citations
+                .contains_key(bg_msg_ids.last().expect("bg"))
+        );
+
+        // Now switch across many distinct RAG-grounded conversations sequentially.
+        let switch_count = MAX_CACHED_MESSAGE_CITATIONS + 40;
+        let mut last_active_msgs = Vec::new();
+        for ix in 0..switch_count {
+            let (tree, msgs) = build_rag_tree(&format!("Switched RAG {ix}"), 2);
+            let conv_id = tree.conversation().id;
+            state.apply_core_event(CoreEvent::ConversationLoaded {
+                tree: Box::new(tree),
+            });
+            for (m_ix, &msg_id) in msgs.iter().enumerate() {
+                state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+                    conversation_id: conv_id,
+                    message_id: msg_id,
+                    citations: vec![test_core_citation(&format!("sw-{ix}-{m_ix}"))],
+                });
+            }
+            assert!(
+                state.message_citations.len() <= MAX_CACHED_MESSAGE_CITATIONS,
+                "message_citations exceeded cap after switch {ix}: {}",
+                state.message_citations.len()
+            );
+            last_active_msgs = msgs;
+        }
+
+        assert_eq!(state.message_citations.len(), MAX_CACHED_MESSAGE_CITATIONS);
+        assert_eq!(
+            state.message_citation_conversations.len(),
+            state.message_citations.len()
+        );
+        assert_eq!(
+            state.message_citation_order.len(),
+            state.message_citations.len()
+        );
+        for &msg_id in &last_active_msgs {
+            assert!(
+                state.message_citations.contains_key(&msg_id),
+                "currently active conversation citation must remain immediately visible"
+            );
+        }
+    }
+
+    #[test]
+    fn message_citations_revisit_refreshes_lru_and_caps_single_long_conversation() {
+        let mut state = ShaleUiState::default();
+
+        // Load Thread A and Thread B with one cited message each.
+        let (tree_a, msgs_a) = build_rag_tree("Thread A", 1);
+        let conv_a_id = tree_a.conversation().id;
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree_a.clone()),
+        });
+        state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+            conversation_id: conv_a_id,
+            message_id: msgs_a[0],
+            citations: vec![test_core_citation("thread-a")],
+        });
+
+        let (tree_b, msgs_b) = build_rag_tree("Thread B", 1);
+        let conv_b_id = tree_b.conversation().id;
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree_b),
+        });
+        state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+            conversation_id: conv_b_id,
+            message_id: msgs_b[0],
+            citations: vec![test_core_citation("thread-b")],
+        });
+
+        // Revisit Thread A so its citation becomes more recent than Thread B's.
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree_a),
+        });
+
+        // Switch through MAX_CACHED_MESSAGE_CITATIONS - 1 new threads (forcing 1 eviction).
+        for ix in 0..(MAX_CACHED_MESSAGE_CITATIONS - 1) {
+            let (tree, msgs) = build_rag_tree(&format!("Filler {ix}"), 1);
+            let conv_id = tree.conversation().id;
+            state.apply_core_event(CoreEvent::ConversationLoaded {
+                tree: Box::new(tree),
+            });
+            state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+                conversation_id: conv_id,
+                message_id: msgs[0],
+                citations: vec![test_core_citation(&format!("filler-{ix}"))],
+            });
+        }
+
+        assert_eq!(state.message_citations.len(), MAX_CACHED_MESSAGE_CITATIONS);
+        assert!(
+            !state.message_citations.contains_key(&msgs_b[0]),
+            "least-recently-visited Thread B citation should be evicted first"
+        );
+        assert!(
+            state.message_citations.contains_key(&msgs_a[0]),
+            "recently-revisited Thread A citation should survive the first eviction"
+        );
+
+        // Updating an existing message's citations must replace in place without duplicating
+        // entries, and an empty citation update removes the entry cleanly.
+        let (long_tree, long_msgs) =
+            build_rag_tree("Single Long RAG Thread", MAX_CACHED_MESSAGE_CITATIONS + 20);
+        let long_conv_id = long_tree.conversation().id;
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(long_tree),
+        });
+        for (ix, &msg_id) in long_msgs.iter().enumerate() {
+            state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+                conversation_id: long_conv_id,
+                message_id: msg_id,
+                citations: vec![test_core_citation(&format!("long-{ix}"))],
+            });
+            assert!(state.message_citations.len() <= MAX_CACHED_MESSAGE_CITATIONS);
+        }
+
+        assert_eq!(state.message_citations.len(), MAX_CACHED_MESSAGE_CITATIONS);
+        assert_eq!(
+            state.message_citation_order.len(),
+            MAX_CACHED_MESSAGE_CITATIONS
+        );
+        // Oldest 20 messages from the single over-cap conversation were evicted; newest survive.
+        for &old_id in &long_msgs[..20] {
+            assert!(!state.message_citations.contains_key(&old_id));
+        }
+        for &recent_id in &long_msgs[20..] {
+            assert!(state.message_citations.contains_key(&recent_id));
+        }
+
+        let last_id = *long_msgs.last().expect("last msg");
+        state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+            conversation_id: long_conv_id,
+            message_id: last_id,
+            citations: vec![test_core_citation("updated-last")],
+        });
+        assert_eq!(state.message_citations.len(), MAX_CACHED_MESSAGE_CITATIONS);
+        assert_eq!(
+            state.message_citation_order.len(),
+            MAX_CACHED_MESSAGE_CITATIONS
+        );
+        assert_eq!(
+            state.message_citations[&last_id][0].path,
+            "notes/updated-last.md"
+        );
+
+        state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+            conversation_id: long_conv_id,
+            message_id: last_id,
+            citations: Vec::new(),
+        });
+        assert!(!state.message_citations.contains_key(&last_id));
+        assert!(!state.message_citation_conversations.contains_key(&last_id));
+        assert_eq!(
+            state.message_citations.len(),
+            MAX_CACHED_MESSAGE_CITATIONS - 1
+        );
+        assert_eq!(
+            state.message_citation_order.len(),
+            MAX_CACHED_MESSAGE_CITATIONS - 1
+        );
+    }
+
+    #[test]
+    fn message_citations_active_eviction_invalidates_both_incoming_and_evicted_rows() {
+        let mut state = ShaleUiState::default();
+
+        // Single active conversation with MAX_CACHED_MESSAGE_CITATIONS + 1 assistant turns,
+        // plus one sibling branch message on the last turn to test off-branch arrivals.
+        let (mut tree, msgs) =
+            build_rag_tree("Active Eviction Effects", MAX_CACHED_MESSAGE_CITATIONS + 1);
+        let conv_id = tree.conversation().id;
+        let last_active_id = *msgs.last().expect("257th assistant msg");
+        let last_parent = tree.get(last_active_id).and_then(|m| m.parent_id);
+        let off_branch_msg = Message::assistant(
+            conv_id,
+            last_parent,
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            "Sibling branch answer [1].",
+            MessageStatus::Complete,
+        );
+        let off_branch_id = off_branch_msg.id;
+        tree.insert_message(off_branch_msg)
+            .expect("insert off-branch assistant");
+        tree.conversation_mut().active_leaf = Some(last_active_id);
+
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+
+        // Fill the cache with 1 inactive citation and MAX_CACHED_MESSAGE_CITATIONS - 1 active
+        // citations, then add the 256th active citation: inactive eviction must only remeasure
+        // the incoming active row.
+        let bg_conv_id = ConversationId::new();
+        let bg_msg_id = MessageId::new();
+        let bg_effect = state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+            conversation_id: bg_conv_id,
+            message_id: bg_msg_id,
+            citations: vec![test_core_citation("inactive-bg")],
+        });
+        assert!(bg_effect.remeasure_rows().is_empty());
+
+        for (ix, &msg_id) in msgs[..MAX_CACHED_MESSAGE_CITATIONS].iter().enumerate() {
+            let expected_row = state.active_row_index(msg_id).expect("active row");
+            let eff = state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+                conversation_id: conv_id,
+                message_id: msg_id,
+                citations: vec![test_core_citation(&format!("active-{ix}"))],
+            });
+            assert_eq!(eff.remeasure_row, Some(expected_row));
+            assert!(
+                eff.extra_remeasure_rows.is_empty(),
+                "inactive eviction should not invalidate any second active row"
+            );
+            assert_eq!(eff.remeasure_rows(), vec![expected_row]);
+        }
+        assert!(!state.message_citations.contains_key(&bg_msg_id));
+        assert_eq!(state.message_citations.len(), MAX_CACHED_MESSAGE_CITATIONS);
+
+        // Expand Sources on the oldest cited active message, then load citations for the 257th.
+        let oldest_id = msgs[0];
+        let oldest_row = state.active_row_index(oldest_id).expect("oldest row");
+        let incoming_row = state
+            .active_row_index(last_active_id)
+            .expect("incoming 257th row");
+        state.expanded_sources.insert(oldest_id);
+
+        let eviction_effect = state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+            conversation_id: conv_id,
+            message_id: last_active_id,
+            citations: vec![test_core_citation("active-256")],
+        });
+
+        assert!(!state.message_citations.contains_key(&oldest_id));
+        assert!(
+            !state
+                .message_citation_conversations
+                .contains_key(&oldest_id)
+        );
+        assert!(
+            !state.expanded_sources.contains(&oldest_id),
+            "evicted message must also be removed from expanded_sources"
+        );
+        assert!(state.message_citations.contains_key(&last_active_id));
+        assert_eq!(eviction_effect.remeasure_row, Some(incoming_row));
+        assert_eq!(eviction_effect.extra_remeasure_rows, vec![oldest_row]);
+        assert_eq!(
+            eviction_effect.remeasure_rows(),
+            vec![incoming_row, oldest_row]
+        );
+
+        // Loading citations for an off-branch message of the active conversation evicts the next
+        // oldest active-branch citation (`msgs[1]`) and must still request remeasurement for it.
+        let second_oldest_id = msgs[1];
+        let second_oldest_row = state
+            .active_row_index(second_oldest_id)
+            .expect("second oldest row");
+        assert!(state.active_row_index(off_branch_id).is_none());
+        let off_branch_effect = state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+            conversation_id: conv_id,
+            message_id: off_branch_id,
+            citations: vec![test_core_citation("off-branch")],
+        });
+        assert!(!state.message_citations.contains_key(&second_oldest_id));
+        assert_eq!(off_branch_effect.remeasure_row, Some(second_oldest_row));
+        assert!(off_branch_effect.extra_remeasure_rows.is_empty());
+        assert_eq!(off_branch_effect.remeasure_rows(), vec![second_oldest_row]);
+    }
+
+    #[test]
+    fn message_timestamp_converts_fractional_hour_and_midnight_offsets() {
+        let ist = FixedOffset::east_opt(5 * 3600 + 30 * 60).expect("UTC+05:30");
+        let npt = FixedOffset::east_opt(5 * 3600 + 45 * 60).expect("UTC+05:45");
+        let nst = FixedOffset::west_opt(3 * 3600 + 30 * 60).expect("UTC-03:30");
+        let pst = FixedOffset::west_opt(8 * 3600).expect("UTC-08:00");
+        let utc_zero = FixedOffset::east_opt(0).expect("UTC+00:00");
+
+        // Exact issue #363 scenario: 17:46 UTC in Asia/Kolkata (+05:30) displays 23:16.
+        let ts_evening = Utc.with_ymd_and_hms(2026, 12, 19, 17, 46, 0).unwrap();
+        assert_eq!(format_message_timestamp_in(ts_evening, &ist), "23:16");
+        assert_eq!(format_message_timestamp_in(ts_evening, &utc_zero), "17:46");
+
+        // Forward midnight rollover across a fractional-hour offset (+05:30 and +05:45).
+        let ts_late_utc = Utc.with_ymd_and_hms(2026, 12, 19, 20, 45, 0).unwrap();
+        assert_eq!(format_message_timestamp_in(ts_late_utc, &ist), "02:15");
+        let ts_midnight_boundary = Utc.with_ymd_and_hms(2026, 12, 19, 18, 30, 0).unwrap();
+        assert_eq!(
+            format_message_timestamp_in(ts_midnight_boundary, &ist),
+            "00:00"
+        );
+        assert_eq!(
+            format_message_timestamp_in(ts_midnight_boundary, &npt),
+            "00:15"
+        );
+
+        // Backward midnight rollover across negative fractional and whole-hour offsets.
+        let ts_early_utc = Utc.with_ymd_and_hms(2026, 12, 19, 2, 15, 0).unwrap();
+        assert_eq!(format_message_timestamp_in(ts_early_utc, &nst), "22:45");
+        let ts_early_pst = Utc.with_ymd_and_hms(2026, 12, 19, 3, 5, 0).unwrap();
+        assert_eq!(format_message_timestamp_in(ts_early_pst, &pst), "19:05");
+
+        // Local helper matches chrono::Local directly.
+        assert_eq!(
+            format_message_timestamp_local(ts_evening),
+            ts_evening.with_timezone(&Local).format("%H:%M").to_string()
+        );
+
+        // ShaleUiState honors explicit timestamp_offset and falls back to Local without
+        // altering the stored UTC timestamp on Message.
+        let mut msg = Message::user(ConversationId::new(), None, "Check timestamp");
+        msg.created_at = ts_evening;
+
+        let mut state = ShaleUiState::default();
+        assert_eq!(
+            state.format_message_timestamp(msg.created_at),
+            format_message_timestamp_local(ts_evening)
+        );
+        state.timestamp_offset = Some(ist);
+        assert_eq!(state.format_message_timestamp(msg.created_at), "23:16");
+        assert_eq!(msg.created_at, ts_evening);
     }
 }

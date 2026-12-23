@@ -19,10 +19,10 @@ pub use engine::{
 };
 pub use hotkey::{
     BackendAvailability, BackendKind, ConflictReport, DaemonStartOutcome, DaemonState,
-    GlobalShortcut, HeadlessBackend, HotkeyAction, HotkeyBackend, HotkeyDaemon, HotkeyError,
-    HotkeyEvent, HotkeyEventSink, KeyCode, LinuxSessionKind, MockHotkeyBackend,
-    MockHotkeyController, Modifiers, Platform, QUICK_ASK_SHORTCUT_ID, RegisteredShortcut,
-    RegistrationFailureReason, SessionEnv, ShortcutBinding, ShortcutParseError,
+    DeferredHotkeyDaemon, GlobalShortcut, HeadlessBackend, HotkeyAction, HotkeyBackend,
+    HotkeyDaemon, HotkeyError, HotkeyEvent, HotkeyEventSink, KeyCode, LinuxSessionKind,
+    MockHotkeyBackend, MockHotkeyController, Modifiers, Platform, QUICK_ASK_SHORTCUT_ID,
+    RegisteredShortcut, RegistrationFailureReason, SessionEnv, ShortcutBinding, ShortcutParseError,
     WaylandPortalBackend, XdgPortalSession, hotkey_event_to_core_event, parse_shortcut,
     parse_xdg_trigger,
 };
