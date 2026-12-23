@@ -268,7 +268,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
                                 for ev in batch {
                                     let ev =
                                         adjust_event_for_secret_status(ev, secret_status.as_ref());
-                                    v.apply_core_event(ev, window, cx);
+                                    v.apply_broadcast_core_event(ev, window, cx);
                                 }
                             });
                         });
@@ -615,7 +615,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
                 view.update(cx, |v, cx| {
                     for ev in batch {
                         let ev = adjust_event_for_secret_status(ev, secret_status.as_ref());
-                        v.apply_core_event(ev, window, cx);
+                        v.apply_broadcast_core_event(ev, window, cx);
                     }
                 });
             });

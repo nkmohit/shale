@@ -2,9 +2,14 @@
 //! notifications log.
 //!
 //! The root view renders one polite and one assertive live region from the two
-//! [`Announcement`]s held here. Assistive technology speaks a region when its text changes, so
-//! only discrete events (a reply starting or ending, a toast, a copy) may write to them; writing
-//! streamed text would read every token aloud.
+//! [`AnnouncementQueue`]s held here. Assistive technology speaks a region when its text changes,
+//! so only discrete events (a reply starting or ending, a toast, a copy) may write to them;
+//! writing streamed text would read every token aloud.
+//!
+//! Many events can arrive between two frames, and only the text of a drawn frame is spoken. Each
+//! queue therefore collects texts until its region is next drawn, then speaks them together.
+
+use std::cmp::Reverse;
 
 use chrono::{DateTime, Utc};
 use shale_core::{MessageId, MessageStatus, NotificationLevel};
@@ -14,37 +19,84 @@ use crate::state::ShaleUiState;
 /// Maximum number of entries retained in [`ShaleUiState::notification_log`].
 pub const MAX_NOTIFICATION_LOG_ENTRIES: usize = 50;
 
-/// Latest text for one screen reader live region.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Announcement {
-    text: String,
-    /// Flips each time the same text is announced again, see [`Self::region_text`].
-    repeated: bool,
+/// Maximum number of texts one live region speaks at once. A long burst would keep the user
+/// listening to stale news, so the rest is only counted. Toasts stay in the notification log.
+const MAX_QUEUED_ANNOUNCEMENTS: usize = 5;
+
+/// What an announcement is about, from least to most important.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AnnouncementKind {
+    /// A position that is out of date as soon as the next one arrives, such as the find counter.
+    Counter,
+    Status,
+    /// A warning or an error.
+    Problem,
 }
 
-impl Announcement {
-    fn set(&mut self, text: String) {
-        self.repeated = self.text == text && !self.repeated;
-        self.text = text;
+/// Texts waiting for, and the text shown in, one screen reader live region.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AnnouncementQueue {
+    /// Oldest first.
+    waiting: Vec<(AnnouncementKind, String)>,
+    /// Number of texts dropped from `waiting` because of the limit.
+    skipped: usize,
+    region_text: String,
+}
+
+impl AnnouncementQueue {
+    fn push(&mut self, kind: AnnouncementKind, text: String) {
+        // Saying the same thing twice in one breath, or an outdated counter, helps nobody.
+        self.waiting.retain(|(waiting_kind, waiting_text)| {
+            *waiting_text != text && !(kind == AnnouncementKind::Counter && *waiting_kind == kind)
+        });
+        self.waiting.push((kind, text));
+        if self.waiting.len() > MAX_QUEUED_ANNOUNCEMENTS
+            && let Some(ix) = (0..self.waiting.len()).min_by_key(|ix| self.waiting[*ix].0)
+        {
+            // `min_by_key` returns the first minimum: the oldest of the least important texts.
+            self.waiting.remove(ix);
+            self.skipped += 1;
+        }
     }
 
-    /// The announced text, without the repetition marker.
-    #[must_use]
-    pub fn text(&self) -> &str {
-        &self.text
+    /// Moves everything waiting into the region, most important first. Returns `false` if nothing
+    /// was waiting, which leaves the region as it is.
+    fn speak(&mut self) -> bool {
+        if self.waiting.is_empty() {
+            return false;
+        }
+        let mut waiting = std::mem::take(&mut self.waiting);
+        waiting.sort_by_key(|(kind, _)| Reverse(*kind));
+        let mut parts: Vec<String> = waiting.into_iter().map(|(_, part)| part).collect();
+        let skipped = std::mem::take(&mut self.skipped);
+        if skipped > 0 {
+            parts.push(format!("And {skipped} more"));
+        }
+        let mut text = String::new();
+        for part in &parts {
+            if !text.is_empty() {
+                // A sentence end makes the screen reader pause between two announcements.
+                text.push_str(if text.ends_with(['.', '!', '?', '…']) {
+                    " "
+                } else {
+                    ". "
+                });
+            }
+            text.push_str(part);
+        }
+        // Platforms only speak a region whose text changed, so copying two messages in a row would
+        // say "Copied" once. An unspoken trailing no-break space makes each repetition a change.
+        if self.region_text == text {
+            text.push('\u{a0}');
+        }
+        self.region_text = text;
+        true
     }
 
     /// Text to put in the live region.
-    ///
-    /// Platforms only speak a region whose text changed, so copying two messages in a row would
-    /// say "Copied" once. An unspoken trailing no-break space makes each repetition a change.
     #[must_use]
-    pub fn region_text(&self) -> String {
-        if self.repeated {
-            format!("{}\u{a0}", self.text)
-        } else {
-            self.text.clone()
-        }
+    pub fn region_text(&self) -> &str {
+        &self.region_text
     }
 }
 
@@ -63,12 +115,41 @@ pub struct NotificationLogEntry {
 impl ShaleUiState {
     /// Announces `text` once the screen reader finishes what it is currently saying.
     pub fn announce(&mut self, text: impl Into<String>) {
-        self.polite_announcement.set(text.into());
+        self.polite_announcements
+            .push(AnnouncementKind::Status, text.into());
     }
 
     /// Announces `text` immediately, interrupting current speech. Reserved for errors.
     pub fn announce_error(&mut self, text: impl Into<String>) {
-        self.assertive_announcement.set(text.into());
+        self.assertive_announcements
+            .push(AnnouncementKind::Problem, text.into());
+    }
+
+    /// Hands waiting announcements to the live regions. Call once per frame, before drawing them.
+    ///
+    /// An error interrupts current speech, so polite texts wait for the frame after it instead of
+    /// being cut off. Returns `true` if they do, and another frame is needed.
+    pub(crate) fn speak_announcements(&mut self) -> bool {
+        if self.assertive_announcements.speak() {
+            return !self.polite_announcements.waiting.is_empty();
+        }
+        self.polite_announcements.speak();
+        false
+    }
+
+    /// Announces a toast, unless another window speaks for this one.
+    pub(crate) fn announce_toast(&mut self, level: NotificationLevel, title: &str, message: &str) {
+        if self.toasts_announced_elsewhere {
+            return;
+        }
+        let spoken = format!("{title}: {message}");
+        match level {
+            NotificationLevel::Error => self.announce_error(spoken),
+            NotificationLevel::Warning => self
+                .polite_announcements
+                .push(AnnouncementKind::Problem, spoken),
+            NotificationLevel::Info | NotificationLevel::Success => self.announce(spoken),
+        }
     }
 
     /// Logs and announces a notification that is being shown as a toast.
@@ -78,12 +159,7 @@ impl ShaleUiState {
         title: &str,
         message: &str,
     ) {
-        let spoken = format!("{title}: {message}");
-        if level == NotificationLevel::Error {
-            self.announce_error(spoken);
-        } else {
-            self.announce(spoken);
-        }
+        self.announce_toast(level, title, message);
 
         let now = Utc::now();
         if let Some(last) = self.notification_log.back_mut()
@@ -107,14 +183,14 @@ impl ShaleUiState {
         });
     }
 
-    /// Announces that a reply began, at most once per message, so it is safe to call for every
-    /// streamed delta. Regenerated and branched replies arrive in a whole-conversation load, which
-    /// makes their first delta the earliest reliable start signal.
+    /// Announces that a reply began, once while it runs, so it is safe to call for every streamed
+    /// delta, also when the user switches between conversations that are both generating.
+    /// Regenerated and branched replies arrive in a whole-conversation load, which makes their
+    /// first delta the earliest reliable start signal.
     pub(crate) fn announce_reply_started(&mut self, message_id: MessageId) {
-        if self.announced_reply_id == Some(message_id) {
+        if !self.announced_reply_ids.insert(message_id) {
             return;
         }
-        self.announced_reply_id = Some(message_id);
         let model = self.message_model_label(message_id);
         self.announce(format!("Response started — {model}"));
     }
@@ -181,12 +257,14 @@ impl ShaleUiState {
             return;
         }
         let total = self.in_chat_find_matches.len();
-        if total == 0 {
-            self.announce("No matches");
+        let text = if total == 0 {
+            "No matches".to_owned()
         } else {
             let current = self.in_chat_find_current.min(total - 1) + 1;
-            self.announce(format!("Match {current} of {total}"));
-        }
+            format!("Match {current} of {total}")
+        };
+        self.polite_announcements
+            .push(AnnouncementKind::Counter, text);
     }
 
     fn message_model_label(&self, message_id: MessageId) -> String {
@@ -237,6 +315,29 @@ mod tests {
         (state, conversation_id, message_id)
     }
 
+    /// Draws a frame and returns the texts of the polite and the assertive region.
+    fn draw(state: &mut ShaleUiState) -> (String, String) {
+        state.speak_announcements();
+        (
+            state.polite_announcements.region_text().to_owned(),
+            state.assertive_announcements.region_text().to_owned(),
+        )
+    }
+
+    fn delta(
+        state: &mut ShaleUiState,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        text: &str,
+    ) {
+        let _ = state.apply_core_event(CoreEvent::StreamDelta {
+            conversation_id,
+            message_id,
+            text_delta: text.into(),
+            reasoning_delta: None,
+        });
+    }
+
     fn finish(
         state: &mut ShaleUiState,
         conversation_id: ConversationId,
@@ -255,17 +356,11 @@ mod tests {
     #[test]
     fn reply_announces_start_and_end_but_never_streamed_text() {
         let (mut state, conversation_id, message_id) = state_with_streaming_reply();
-        let started = state.polite_announcement.clone();
-        assert_eq!(started.text(), "Response started — test-model");
+        assert_eq!(draw(&mut state).0, "Response started — test-model");
 
         for token in ["alpha ", "beta ", "gamma"] {
-            let _ = state.apply_core_event(CoreEvent::StreamDelta {
-                conversation_id,
-                message_id,
-                text_delta: token.into(),
-                reasoning_delta: None,
-            });
-            assert_eq!(state.polite_announcement, started);
+            delta(&mut state, conversation_id, message_id, token);
+            assert_eq!(draw(&mut state).0, "Response started — test-model");
         }
 
         finish(
@@ -275,10 +370,45 @@ mod tests {
             MessageStatus::Complete,
         );
         assert_eq!(
-            state.polite_announcement.text(),
-            "Response complete — test-model"
+            draw(&mut state),
+            ("Response complete — test-model".to_owned(), String::new())
         );
-        assert_eq!(state.assertive_announcement.text(), "");
+    }
+
+    #[test]
+    fn switching_between_running_replies_announces_each_start_once() {
+        let (mut state, first_id, first_reply) = state_with_streaming_reply();
+        let first_tree = state.active_tree.clone().expect("active tree");
+        let (other, second_id, second_reply) = state_with_streaming_reply();
+        let second_tree = other.active_tree.expect("active tree");
+        assert_eq!(draw(&mut state).0, "Response started — test-model");
+
+        let load = |state: &mut ShaleUiState, tree: &ConversationTree| {
+            let _ = state.apply_core_event(CoreEvent::ConversationLoaded {
+                tree: Box::new(tree.clone()),
+            });
+        };
+        load(&mut state, &second_tree);
+        delta(&mut state, second_id, second_reply, "b");
+        // The second start is a repetition of the same text, hence the marker.
+        assert_eq!(draw(&mut state).0, "Response started — test-model\u{a0}");
+
+        for _ in 0..2 {
+            load(&mut state, &first_tree);
+            delta(&mut state, first_id, first_reply, "a");
+            load(&mut state, &second_tree);
+            delta(&mut state, second_id, second_reply, "b");
+        }
+        assert!(!state.polite_announcements.speak(), "nothing new to say");
+
+        // Replies are forgotten when they end, also in a conversation that is not open.
+        finish(&mut state, first_id, first_reply, MessageStatus::Complete);
+        let _ = state.apply_core_event(CoreEvent::StreamError {
+            conversation_id: second_id,
+            message_id: second_reply,
+            error: "HTTP 500".into(),
+        });
+        assert!(state.announced_reply_ids.is_empty());
     }
 
     #[test]
@@ -288,42 +418,29 @@ mod tests {
         let _ = state.apply_core_event(CoreEvent::ConversationLoaded {
             tree: Box::new(loaded.active_tree.expect("active tree")),
         });
-        assert_eq!(state.polite_announcement.text(), "");
-        let _ = state.apply_core_event(CoreEvent::StreamDelta {
-            conversation_id,
-            message_id,
-            text_delta: "hi".into(),
-            reasoning_delta: None,
-        });
-        assert_eq!(
-            state.polite_announcement.text(),
-            "Response started — test-model"
-        );
+        assert_eq!(draw(&mut state).0, "");
+        delta(&mut state, conversation_id, message_id, "hi");
+        assert_eq!(draw(&mut state).0, "Response started — test-model");
     }
 
     #[test]
     fn stopped_and_failed_replies_are_announced() {
         let (mut state, conversation_id, message_id) = state_with_streaming_reply();
+        draw(&mut state);
         finish(
             &mut state,
             conversation_id,
             message_id,
             MessageStatus::Cancelled,
         );
-        assert_eq!(
-            state.polite_announcement.text(),
-            "Response stopped — test-model"
-        );
+        assert_eq!(draw(&mut state).0, "Response stopped — test-model");
 
         let _ = state.apply_core_event(CoreEvent::StreamError {
             conversation_id,
             message_id,
             error: "HTTP 401".into(),
         });
-        assert_eq!(
-            state.assertive_announcement.text(),
-            "Stream error: HTTP 401"
-        );
+        assert_eq!(draw(&mut state).1, "Stream error: HTTP 401");
     }
 
     #[test]
@@ -343,10 +460,7 @@ mod tests {
         let _ = state.apply_core_event(CoreEvent::ArenaStarted {
             session: Box::new(session),
         });
-        assert_eq!(
-            state.polite_announcement.text(),
-            "Arena started: 4 models responding"
-        );
+        assert_eq!(draw(&mut state).0, "Arena started: 4 models responding");
 
         let mut finish_column = |column_index: usize, status: MessageStatus| {
             let _ = state.apply_core_event(CoreEvent::ArenaColumnFinished {
@@ -357,7 +471,7 @@ mod tests {
                 cost_usd: None,
                 status,
             });
-            state.polite_announcement.text().to_owned()
+            draw(&mut state).0
         };
         for ix in 0..3 {
             assert_eq!(
@@ -380,26 +494,92 @@ mod tests {
     fn notifications_use_the_region_matching_their_severity() {
         let mut state = ShaleUiState::default();
         state.push_notification(NotificationLevel::Success, "Saved", "Settings saved");
-        assert_eq!(state.polite_announcement.text(), "Saved: Settings saved");
-        assert_eq!(state.assertive_announcement.text(), "");
+        assert_eq!(
+            draw(&mut state),
+            ("Saved: Settings saved".to_owned(), String::new())
+        );
 
         state.push_notification(NotificationLevel::Error, "Export failed", "Disk full");
         assert_eq!(
-            state.assertive_announcement.text(),
-            "Export failed: Disk full"
+            draw(&mut state),
+            (
+                "Saved: Settings saved".to_owned(),
+                "Export failed: Disk full".to_owned()
+            )
         );
-        assert_eq!(state.polite_announcement.text(), "Saved: Settings saved");
+    }
+
+    #[test]
+    fn announcements_before_the_same_frame_are_all_spoken_most_important_first() {
+        let mut state = ShaleUiState::default();
+        state.announce("Copied");
+        for file in ["a.bin", "b.bin", "c.bin"] {
+            state.push_notification(
+                NotificationLevel::Warning,
+                "Attachment Skipped",
+                format!("Cannot read {file}."),
+            );
+        }
+        assert_eq!(
+            draw(&mut state).0,
+            "Attachment Skipped: Cannot read a.bin. Attachment Skipped: Cannot read b.bin. \
+             Attachment Skipped: Cannot read c.bin. Copied"
+        );
+    }
+
+    #[test]
+    fn polite_announcements_wait_for_the_frame_after_an_error() {
+        let mut state = ShaleUiState::default();
+        state.announce("Copied");
+        state.announce_error("Disk full");
+        assert!(state.speak_announcements(), "another frame is needed");
+        assert_eq!(state.assertive_announcements.region_text(), "Disk full");
+        assert_eq!(state.polite_announcements.region_text(), "");
+        assert!(!state.speak_announcements());
+        assert_eq!(state.polite_announcements.region_text(), "Copied");
+    }
+
+    #[test]
+    fn long_bursts_drop_the_oldest_of_the_least_important_announcements() {
+        let mut state = ShaleUiState::default();
+        state.push_notification(NotificationLevel::Warning, "Budget", "80% used");
+        for ix in 0..MAX_QUEUED_ANNOUNCEMENTS + 1 {
+            state.announce(format!("Notice {ix}"));
+        }
+        assert_eq!(
+            draw(&mut state).0,
+            "Budget: 80% used. Notice 2. Notice 3. Notice 4. Notice 5. And 2 more"
+        );
+
+        state.announce("Copied");
+        assert_eq!(
+            draw(&mut state).0,
+            "Copied",
+            "the skipped count starts over"
+        );
+    }
+
+    #[test]
+    fn only_the_latest_find_position_is_announced() {
+        let mut state = ShaleUiState::default();
+        state.announce("Copied");
+        state.in_chat_find_query = "word".into();
+        state.announce_in_chat_find_counter();
+        state
+            .polite_announcements
+            .push(AnnouncementKind::Counter, "Match 1 of 2".into());
+        assert_eq!(draw(&mut state).0, "Copied. Match 1 of 2");
     }
 
     #[test]
     fn repeating_the_same_text_still_changes_the_region() {
         let mut state = ShaleUiState::default();
-        let mut previous = state.polite_announcement.region_text();
+        let mut previous = draw(&mut state).0;
         for _ in 0..3 {
             state.announce("Copied");
-            let current = state.polite_announcement.region_text();
+            let current = draw(&mut state).0;
             assert_ne!(current, previous);
-            assert_eq!(state.polite_announcement.text(), "Copied");
+            assert_eq!(current.trim_end_matches('\u{a0}'), "Copied");
             previous = current;
         }
     }

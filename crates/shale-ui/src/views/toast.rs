@@ -47,15 +47,22 @@ pub(crate) fn notification_level_style(
 impl ShaleRootView {
     /// Visually hidden live regions that speak status changes without moving focus. They stay
     /// mounted with stable ids, because a region that appears with text is announced again.
-    pub(crate) fn render_live_regions(&self) -> [LiveRegion; 2] {
+    pub(crate) fn render_live_regions(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> [LiveRegion; 2] {
+        if self.state.speak_announcements() {
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+        }
         [
             LiveRegion::new(
                 "shale-status-announcer",
-                self.state.polite_announcement.region_text(),
+                self.state.polite_announcements.region_text().to_owned(),
             ),
             LiveRegion::new(
                 "shale-error-announcer",
-                self.state.assertive_announcement.region_text(),
+                self.state.assertive_announcements.region_text().to_owned(),
             )
             .assertive(),
         ]

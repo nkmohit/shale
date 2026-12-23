@@ -28,7 +28,7 @@ pub use state::{
     format_branch_preview, format_message_timestamp_in, format_message_timestamp_local,
     sanitized_export_filename, short_preset_label, strip_markdown_plain, word_count,
 };
-pub use status::{Announcement, MAX_NOTIFICATION_LOG_ENTRIES, NotificationLogEntry};
+pub use status::{AnnouncementQueue, MAX_NOTIFICATION_LOG_ENTRIES, NotificationLogEntry};
 pub use theme::{
     SYSTEM_UI_FONT_FAMILY, ShaleFocusRingConfig, ShaleFocusRingExt, ShalePalette, apply_shale_dark,
     apply_shale_light, apply_shale_theme, apply_shale_theme_with_scale,

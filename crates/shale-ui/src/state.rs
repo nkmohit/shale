@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::status::{Announcement, NotificationLogEntry};
+use crate::status::{AnnouncementQueue, NotificationLogEntry};
 use chrono::{DateTime, Duration, FixedOffset, Local, TimeZone, Utc};
 use serde_json::json;
 use shale_core::mcp::parse_scoped_tool_key;
@@ -1892,12 +1892,15 @@ pub struct ShaleUiState {
     pub notification_duration: NotificationDuration,
     /// Recent notifications, oldest first, capped at [`crate::status::MAX_NOTIFICATION_LOG_ENTRIES`].
     pub notification_log: VecDeque<NotificationLogEntry>,
-    /// Text of the polite screen reader live region.
-    pub polite_announcement: Announcement,
-    /// Text of the assertive screen reader live region.
-    pub assertive_announcement: Announcement,
-    /// Reply whose start was announced last, so streamed deltas do not announce it again.
-    pub(crate) announced_reply_id: Option<MessageId>,
+    /// Texts for the polite screen reader live region.
+    pub polite_announcements: AnnouncementQueue,
+    /// Texts for the assertive screen reader live region.
+    pub assertive_announcements: AnnouncementQueue,
+    /// Replies in any conversation whose start was announced and that have not ended yet.
+    pub(crate) announced_reply_ids: HashSet<MessageId>,
+    /// Set while applying an event that every window receives, if another window announces the
+    /// toast it shows.
+    pub(crate) toasts_announced_elsewhere: bool,
     pub standalone_quick_ask: bool,
     pub local_ollama_detected: bool,
     pub secret_store_volatile: bool,
@@ -2061,9 +2064,10 @@ impl Default for ShaleUiState {
             notifications: Vec::new(),
             notification_duration: NotificationDuration::default(),
             notification_log: VecDeque::new(),
-            polite_announcement: Announcement::default(),
-            assertive_announcement: Announcement::default(),
-            announced_reply_id: None,
+            polite_announcements: AnnouncementQueue::default(),
+            assertive_announcements: AnnouncementQueue::default(),
+            announced_reply_ids: HashSet::new(),
+            toasts_announced_elsewhere: false,
             standalone_quick_ask: false,
             local_ollama_detected: false,
             secret_store_volatile: false,
@@ -3122,6 +3126,7 @@ impl ShaleUiState {
                 latency,
                 status,
             } => {
+                self.announced_reply_ids.remove(&message_id);
                 if let Some(lat) = latency
                     && lat.tokens_per_sec.is_finite()
                     && lat.tokens_per_sec >= 0.5
@@ -3169,6 +3174,7 @@ impl ShaleUiState {
                 message_id,
                 error,
             } => {
+                self.announced_reply_ids.remove(&message_id);
                 let mut matched_active = false;
                 let mut token_delta: Option<(usize, usize)> = None;
                 if let Some(tree) = &mut self.active_tree
@@ -4000,7 +4006,7 @@ impl ShaleUiState {
         let title = title.into();
         let message = message.into();
         let duration_ms = duration_ms.and_then(|ms| self.notification_duration.apply(ms));
-        self.announce(format!("{title}: {message}"));
+        self.announce_toast(level, &title, &message);
         if let Some(idx) = self
             .notifications
             .iter()
@@ -4101,6 +4107,9 @@ impl ShaleUiState {
         };
 
         if let Some((key, provider_name)) = matched {
+            // Only the window that asked for the refresh shows this toast, so no other window can
+            // announce it.
+            self.toasts_announced_elsewhere = false;
             self.resolve_keyed_notification(
                 &key,
                 NotificationLevel::Success,

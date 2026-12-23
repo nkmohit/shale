@@ -28,9 +28,9 @@ use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{
-    AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
-    ListAlignment, ListOffset, ListState, ParentElement as _, Pixels, Render, ScrollHandle,
-    Styled as _, Subscription, Task, Window, div, point, prelude::*, px,
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable, Global, IntoElement,
+    KeyDownEvent, ListAlignment, ListOffset, ListState, ParentElement as _, Pixels, Render,
+    ScrollHandle, Styled as _, Subscription, Task, Window, div, point, prelude::*, px,
 };
 use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
@@ -125,6 +125,12 @@ pub(crate) struct ActivePromptVarFill {
     pub(crate) variables: Vec<PromptVariable>,
     pub(crate) inputs: Vec<Entity<InputState>>,
 }
+
+/// The Shale window that was active most recently. It stays set while another application is in
+/// front, when the platform reports no active window.
+struct LastActiveWindow(gpui_kit::WindowId);
+
+impl Global for LastActiveWindow {}
 
 /// Root GPUI workspace view.
 pub struct ShaleRootView {
@@ -516,6 +522,9 @@ impl ShaleRootView {
 
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             this.window_inactive = !window.is_window_active();
+            if !this.window_inactive {
+                cx.set_global(LastActiveWindow(this.window_handle.window_id()));
+            }
             this.ensure_toast_timer(cx);
         }));
 
@@ -1063,6 +1072,36 @@ impl ShaleRootView {
         view.quick_ask_input
             .update(cx, |input, cx| input.focus(window, cx));
         view
+    }
+
+    /// Applies a [`CoreEvent`] that every open window receives.
+    ///
+    /// Each window shows the toast it may cause, but only one announces it, so a screen reader does
+    /// not read it once per window.
+    pub fn apply_broadcast_core_event(
+        &mut self,
+        event: CoreEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.toasts_announced_elsewhere = !self.speaks_for_all_windows(cx);
+        self.apply_core_event(event, window, cx);
+        self.state.toasts_announced_elsewhere = false;
+    }
+
+    /// Whether this is the window that announces shared toasts: the active one, or while another
+    /// application is in front, the one that was active last. If that has closed, any single
+    /// remaining window will do.
+    fn speaks_for_all_windows(&self, cx: &App) -> bool {
+        let open_windows = cx.windows();
+        let is_open = |id: &gpui_kit::WindowId| open_windows.iter().any(|w| w.window_id() == *id);
+        let speaker = cx
+            .active_window()
+            .map(|active| active.window_id())
+            .or_else(|| cx.try_global::<LastActiveWindow>().map(|last| last.0))
+            .filter(is_open)
+            .or_else(|| open_windows.first().map(|w| w.window_id()));
+        speaker == Some(self.window_handle.window_id())
     }
 
     /// Applies an incoming [`CoreEvent`] from the background engine and synchronizes all widgets.
@@ -5652,7 +5691,7 @@ impl Render for ShaleRootView {
                     }
                 }))
                 .child(self.render_quick_ask_card(window, cx))
-                .children(self.render_live_regions())
+                .children(self.render_live_regions(window, cx))
                 .into_any_element();
         }
 
@@ -6080,7 +6119,7 @@ impl Render for ShaleRootView {
             self.ensure_toast_timer(cx);
             root = root.child(self.render_toast_stack(window, cx));
         }
-        root = root.children(self.render_live_regions());
+        root = root.children(self.render_live_regions(window, cx));
 
         root.into_any_element()
     }

@@ -814,6 +814,91 @@ fn notification_duration_setting_applies_and_persists(cx: &mut TestAppContext) {
     cx.update(|cx| assert_eq!(view.read(cx).state().notifications.len(), 1));
 }
 
+/// Texts of the two live regions as drawn, polite first.
+fn region_texts(
+    handle: gpui_kit::AnyWindowHandle,
+    view: &Entity<ShaleRootView>,
+    cx: &mut TestAppContext,
+) -> (String, String) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let state = view.read(cx).state();
+        (
+            state.polite_announcements.region_text().to_owned(),
+            state.assertive_announcements.region_text().to_owned(),
+        )
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn only_the_active_window_announces_a_toast_shown_in_every_window(cx: &mut TestAppContext) {
+    let (first, first_view, _) = mount_window(cx, shale_ui::ShaleUiState::default());
+    let (second, second_view, _) = mount_window(cx, shale_ui::ShaleUiState::default());
+    let broadcast = |title: &str, cx: &mut TestAppContext| {
+        for (handle, view) in [(first, &first_view), (second, &second_view)] {
+            cx.update_window(handle.into(), |_, window, cx| {
+                view.update(cx, |v, cx| {
+                    v.apply_broadcast_core_event(
+                        CoreEvent::Notification {
+                            level: NotificationLevel::Success,
+                            title: title.into(),
+                            message: "Done".into(),
+                        },
+                        window,
+                        cx,
+                    );
+                });
+            })
+            .unwrap();
+        }
+    };
+    for handle in [first, second] {
+        cx.update_window(handle.into(), |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    broadcast("Export complete", cx);
+    assert_eq!(region_texts(first.into(), &first_view, cx).0, "");
+    assert_eq!(
+        region_texts(second.into(), &second_view, cx).0,
+        "Export complete: Done"
+    );
+    cx.update(|cx| {
+        for view in [&first_view, &second_view] {
+            assert_eq!(view.read(cx).state().notifications.len(), 1);
+            assert_eq!(view.read(cx).state().notification_log.len(), 1);
+        }
+    });
+
+    // While another application is in front, the window used last still announces.
+    gpui_kit::VisualTestContext::from_window(second.into(), cx).deactivate_window();
+    broadcast("Import complete", cx);
+    assert_eq!(region_texts(first.into(), &first_view, cx).0, "");
+    assert_eq!(
+        region_texts(second.into(), &second_view, cx).0,
+        "Import complete: Done"
+    );
+
+    // An event for one window only is announced there, active or not.
+    cx.update_window(first.into(), |_, window, cx| {
+        notify(
+            &first_view,
+            NotificationLevel::Error,
+            "Database",
+            "Needs attention",
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    assert_eq!(
+        region_texts(first.into(), &first_view, cx).1,
+        "Database: Needs attention"
+    );
+}
+
 #[gpui_kit::test]
 fn live_regions_expose_status_changes_to_the_accessibility_tree(cx: &mut TestAppContext) {
     let (handle, view, _) = mount_window(cx, demo_showcase_state());
