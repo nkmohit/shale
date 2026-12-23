@@ -4767,7 +4767,6 @@ impl ShaleRootView {
                             }),
                     ),
             )
-            .child(self.render_voice_settings(cx))
             .child({
                 let update_result = self.state.update_check_result.clone();
                 let status_color = match &update_result {
@@ -4905,6 +4904,8 @@ impl ShaleRootView {
                         )
                     })
             })
+            // Last, because it is by far the tallest card of the page.
+            .child(self.render_voice_settings(cx))
     }
 
     fn render_settings_data(

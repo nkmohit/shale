@@ -2,6 +2,7 @@
 //! backend and a mock OpenAI-compatible audio server. Nothing opens a microphone
 //! or plays sound.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,9 +17,9 @@ use shale_app::{
     AudioBackend, AudioClip, AudioError, EngineConfig, EngineHandle, Recording, ShaleEngine,
 };
 use shale_core::{
-    AppCommand, AppPreferences, CoreEvent, DictationStatus, MessageId, ProviderConfig,
-    ProviderKind, ReadAloudStatus, SecretKey, SecretStore, SpeechEngine, VoiceConfig,
-    VoiceSessionId,
+    AppCommand, AppPreferences, AssistantPreset, CoreEvent, CoreResult, DictationStatus, MessageId,
+    ProviderConfig, ProviderKind, ReadAloudStatus, SecretKey, SecretStore, SpeechEngine,
+    VoiceConfig, VoiceSessionId, builtin_presets,
 };
 use shale_store::{MemorySecretStore, Store};
 use tokio::sync::mpsc;
@@ -168,9 +169,20 @@ struct Harness {
 
 impl Harness {
     async fn start(audio: FakeAudio, voice: VoiceConfig) -> Self {
-        let audio = Arc::new(audio);
         let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
-        let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).expect("store"));
+        let store = Store::open_in_memory(Arc::clone(&secrets)).expect("store");
+        Self::start_with(audio, voice, store, secrets).await
+    }
+
+    async fn start_with(
+        audio: FakeAudio,
+        voice: VoiceConfig,
+        store: Store,
+        secrets: Arc<dyn SecretStore>,
+    ) -> Self {
+        let audio = Arc::new(audio);
+        let store = Arc::new(store);
+        store.upsert_preset(&local_preset()).expect("preset");
 
         // A provider on the same base URL supplies the credential.
         if !voice.transcription_endpoint_url.is_empty() {
@@ -698,6 +710,179 @@ async fn a_local_only_preset_never_dictates_to_a_hosted_endpoint() {
     harness.save_voice(voice_at(&local));
     harness.stop_and_expect_transcript(session_id, true).await;
     assert_eq!(requests.lock().expect("lock").len(), 1);
+}
+
+fn local_preset() -> AssistantPreset {
+    builtin_presets()
+        .into_iter()
+        .find(AssistantPreset::is_local_only)
+        .expect("a built-in local preset")
+}
+
+/// Makes every write of a setting fail, as a full disk would, or allows them again.
+fn fail_settings_writes(database: &Path, fail: bool) {
+    let sql = if fail {
+        "CREATE TRIGGER fail_insert BEFORE INSERT ON app_settings
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;
+         CREATE TRIGGER fail_update BEFORE UPDATE ON app_settings
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;"
+    } else {
+        "DROP TRIGGER fail_insert; DROP TRIGGER fail_update;"
+    };
+    let connection = rusqlite::Connection::open(database).expect("open database");
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
+    connection.execute_batch(sql).expect("change triggers");
+}
+
+/// Waits before it returns a secret, like a keychain that asks the user first.
+#[derive(Default)]
+struct AskingSecretStore {
+    secrets: MemorySecretStore,
+    /// When set, reading waits until this fires.
+    answer: Mutex<Option<CancellationToken>>,
+    asking: AtomicBool,
+}
+
+impl SecretStore for AskingSecretStore {
+    fn get(&self, account: &str) -> CoreResult<Option<SecretKey>> {
+        let answer = self.answer.lock().expect("lock").clone();
+        if let Some(answer) = answer {
+            self.asking.store(true, Ordering::SeqCst);
+            wait_for(&answer);
+        }
+        self.secrets.get(account)
+    }
+
+    fn set(&self, account: &str, secret: &SecretKey) -> CoreResult<()> {
+        self.secrets.set(account, secret)
+    }
+
+    fn delete(&self, account: &str) -> CoreResult<()> {
+        self.secrets.delete(account)
+    }
+}
+
+#[tokio::test]
+async fn a_local_only_preset_chosen_during_a_keychain_question_stops_the_upload() {
+    // The window shows the preset as active even when saving that choice fails.
+    for save_fails in [false, true] {
+        let folder = tempfile::tempdir().expect("temp dir");
+        let database = folder.path().join("shale.db");
+        let asking = Arc::new(AskingSecretStore::default());
+        let secrets: Arc<dyn SecretStore> = Arc::clone(&asking) as Arc<dyn SecretStore>;
+        let store = Store::open(&database, Arc::clone(&secrets)).expect("store");
+        let audio = FakeAudio::new(vec![321; 16_000]);
+        let mut harness =
+            Harness::start_with(audio, voice_at(HOSTED_ENDPOINT), store, secrets).await;
+
+        let session_id = harness.start_dictation();
+        assert_eq!(
+            harness.dictation_status(session_id).await,
+            DictationStatus::Recording
+        );
+        let answer = CancellationToken::new();
+        *asking.answer.lock().expect("lock") = Some(answer.clone());
+        asking.asking.store(false, Ordering::SeqCst);
+        harness.stop_dictation(session_id, false);
+        wait_until(|| asking.asking.load(Ordering::SeqCst)).await;
+
+        if save_fails {
+            fail_settings_writes(&database, true);
+        }
+        let preset_id = local_preset().id;
+        harness.send(AppCommand::SelectPreset { preset_id });
+        harness
+            .next(|event| match event {
+                CoreEvent::PresetsUpdated {
+                    active_preset_id, ..
+                } => (!save_fails && active_preset_id == Some(preset_id)).then_some(()),
+                CoreEvent::Notification { title, .. } => {
+                    (save_fails && title == "Preset Error").then_some(())
+                }
+                _ => None,
+            })
+            .await;
+        answer.cancel();
+        // Not `Transcribing`: the hosted endpoint is never contacted.
+        harness.expect_kept(session_id, "local only").await;
+    }
+}
+
+#[tokio::test]
+async fn choosing_a_local_only_preset_stops_an_upload_in_progress() {
+    let arrived = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&arrived);
+    let app = Router::new().route(
+        "/v1/audio/transcriptions",
+        post(move || async move {
+            seen.store(true, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let endpoint = format!("http://{}/v1", listener.local_addr().expect("local_addr"));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let mut harness = Harness::start(FakeAudio::new(vec![321; 16_000]), voice_at(&endpoint)).await;
+
+    let session_id = harness.start_dictation();
+    harness.dictation_status(session_id).await;
+    harness.stop_dictation(session_id, false);
+    assert_eq!(
+        harness.dictation_status(session_id).await,
+        DictationStatus::Transcribing
+    );
+    wait_until(|| arrived.load(Ordering::SeqCst)).await;
+    harness.send(AppCommand::SelectPreset {
+        preset_id: local_preset().id,
+    });
+    harness.expect_kept(session_id, "upload was stopped").await;
+}
+
+#[tokio::test]
+async fn a_failed_save_of_the_voice_settings_stops_the_use_of_the_old_ones() {
+    let (old, old_requests) = spawn_audio_server().await;
+    let (new, new_requests) = spawn_audio_server().await;
+    let folder = tempfile::tempdir().expect("temp dir");
+    let database = folder.path().join("shale.db");
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    let store = Store::open(&database, Arc::clone(&secrets)).expect("store");
+    let both = |endpoint: &str| VoiceConfig {
+        transcription_endpoint_url: endpoint.into(),
+        ..speech_at(endpoint)
+    };
+    let audio = FakeAudio::new(vec![321; 16_000]);
+    let mut harness = Harness::start_with(audio, both(&old), store, secrets).await;
+
+    let session_id = harness.start_dictation();
+    harness.dictation_status(session_id).await;
+    fail_settings_writes(&database, true);
+    harness.save_voice(both(&new));
+    harness
+        .stop_and_expect_kept(session_id, false, "could not be saved")
+        .await;
+    let reading = harness.read_aloud("Not for the old service");
+    harness.read_aloud_status(reading).await;
+    match harness.read_aloud_status(reading).await {
+        ReadAloudStatus::Failed { error } => {
+            assert!(error.contains("could not be saved"), "{error}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(new_requests.lock().expect("lock").is_empty());
+
+    // Once a save works, the user is asked about the new endpoint as usual.
+    fail_settings_writes(&database, false);
+    harness.save_voice(both(&new));
+    harness.stop_and_expect_kept(session_id, false, &new).await;
+    harness.stop_and_expect_transcript(session_id, false).await;
+    assert_eq!(new_requests.lock().expect("lock").len(), 1);
+    assert!(old_requests.lock().expect("lock").is_empty());
 }
 
 fn speech_at(endpoint: &str) -> VoiceConfig {

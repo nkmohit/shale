@@ -14,7 +14,7 @@ use shale_core::{
     audio_api_base_url, speakable_text, split_speech_chunks,
 };
 use shale_providers::{OpenAiAudioClient, ProviderError, is_local_network_url};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::EngineState;
@@ -34,6 +34,9 @@ pub(super) struct VoiceRuns {
     /// speech on Linux cancels the messages of every client, so a session that
     /// starts before the previous one is done would be silenced by it.
     speech_output: Arc<tokio::sync::Mutex<()>>,
+    /// Set when the voice settings shown in the window could not be saved. The
+    /// engine then still has the old ones, which must not be used.
+    settings_unsaved: bool,
 }
 
 struct DictationRun {
@@ -41,17 +44,21 @@ struct DictationRun {
     /// Closes the microphone.
     stop_recording: CancellationToken,
     /// Gets a message only when the user finishes the dictation. Without one
-    /// nothing is uploaded, whatever else ended the recording. The value says
-    /// whether the preset active at that moment is local only.
-    finish_requests: mpsc::UnboundedSender<bool>,
+    /// nothing is uploaded, whatever else ended the recording.
+    finish_requests: mpsc::UnboundedSender<()>,
+    /// Whether the active preset is local only. Set by each request to finish,
+    /// and turned on when such a preset is chosen after it.
+    local_network_only: watch::Sender<bool>,
     /// Throws the session away, including a transcription in flight.
     discard: CancellationToken,
 }
 
 impl DictationRun {
     fn finish(&self, local_network_only: bool) {
-        // Order matters: the session looks for a request once recording has stopped.
-        let _ = self.finish_requests.send(local_network_only);
+        // Order matters: the session looks for a request once recording has stopped,
+        // and reads the restriction once it has a request.
+        self.local_network_only.send_replace(local_network_only);
+        let _ = self.finish_requests.send(());
         self.stop_recording.cancel();
     }
 
@@ -146,24 +153,43 @@ impl EngineState {
         client.map_err(|err| err.to_string())
     }
 
-    /// Returns the voice settings after every save requested so far, so a change
-    /// made just before a command is not missed.
-    async fn latest_voice_settings(self: &Arc<Self>) -> VoiceConfig {
-        let (reply, saved) = oneshot::channel();
-        let state = Arc::clone(self);
-        self.enqueue_lane(LaneKey::Preferences, async move {
-            let _ = reply.send(state.current_preferences().voice);
+    /// Waits until the work queued in `lane` so far is done, so a change made just
+    /// before a command is not missed.
+    async fn settle_lane(&self, lane: LaneKey) {
+        let (reply, settled) = oneshot::channel::<()>();
+        self.enqueue_lane(lane, async move {
+            let _ = reply.send(());
         });
         // The lane drops its work only at shutdown, which ends every session.
-        saved
-            .await
-            .unwrap_or_else(|_| self.current_preferences().voice)
+        let _ = settled.await;
     }
 
-    /// Keeps the message being read aloud away from hosted endpoints, for when a
-    /// local-only preset becomes active part-way.
-    pub(super) fn keep_read_aloud_on_local_network(&self) {
+    /// Returns the voice settings after every save requested so far, or says that
+    /// the last change could not be saved.
+    async fn latest_voice_settings(&self) -> Result<VoiceConfig, String> {
+        self.settle_lane(LaneKey::Preferences).await;
+        if self.with_voice_runs(|runs| runs.settings_unsaved) {
+            return Err(
+                "Your last change of the voice settings could not be saved, so nothing was sent. Change them again in Settings → General → Voice."
+                    .into(),
+            );
+        }
+        Ok(self.current_preferences().voice)
+    }
+
+    /// Records whether the window shows voice settings that the engine could not
+    /// save.
+    pub(super) fn set_voice_settings_unsaved(&self, unsaved: bool) {
+        self.with_voice_runs(|runs| runs.settings_unsaved = unsaved);
+    }
+
+    /// Keeps the running dictation and the message being read aloud away from
+    /// hosted endpoints, for when a local-only preset becomes active part-way.
+    pub(super) fn keep_voice_on_local_network(&self) {
         self.with_voice_runs(|runs| {
+            if let Some(dictation) = &runs.dictation {
+                dictation.local_network_only.send_replace(true);
+            }
             if let Some(reading) = &runs.read_aloud {
                 reading.local_network_only.store(true, Ordering::SeqCst);
             }
@@ -178,6 +204,7 @@ pub(super) fn dispatch_start_dictation(
 ) {
     let stop_recording = state.shutdown.child_token();
     let (finish_sender, mut finish_requests) = mpsc::unbounded_channel();
+    let (restriction_sender, mut restriction) = watch::channel(local_network_only);
     let discard = state.shutdown.child_token();
     let started = state.with_voice_runs(|runs| {
         // Replacing a dictation would lose a recording the user still counts on.
@@ -196,6 +223,7 @@ pub(super) fn dispatch_start_dictation(
             session_id,
             stop_recording: stop_recording.clone(),
             finish_requests: finish_sender,
+            local_network_only: restriction_sender,
             discard: discard.clone(),
         });
         true
@@ -216,7 +244,7 @@ pub(super) fn dispatch_start_dictation(
         let outcome = run_dictation(
             &state,
             session_id,
-            local_network_only,
+            &mut restriction,
             stop_recording,
             &mut finish_requests,
             &discard,
@@ -275,14 +303,18 @@ fn with_dictation(
 async fn run_dictation(
     state: &Arc<EngineState>,
     session_id: VoiceSessionId,
-    local_network_only: bool,
+    restriction: &mut watch::Receiver<bool>,
     stop_recording: CancellationToken,
-    finish_requests: &mut mpsc::UnboundedReceiver<bool>,
+    finish_requests: &mut mpsc::UnboundedReceiver<()>,
     discard: &CancellationToken,
 ) -> Result<String, VoiceFailure> {
     // A bad endpoint is reported before the microphone opens, not after the user
     // has finished talking.
-    let voice = state.latest_voice_settings().await;
+    let voice = state
+        .latest_voice_settings()
+        .await
+        .map_err(VoiceFailure::Error)?;
+    let local_network_only = *restriction.borrow();
     transcription_client(state, &voice, local_network_only)
         .await
         .map_err(VoiceFailure::Error)?;
@@ -340,6 +372,8 @@ async fn run_dictation(
     }
 
     let wav = clip.to_wav();
+    // The audio can wait for the user for a long time, so keep only one copy.
+    drop(clip);
     // The endpoint the user knows the audio goes to. `None` after they were asked
     // to choose one.
     let mut expected_endpoint = Some(endpoint_of(&voice));
@@ -358,13 +392,20 @@ async fn run_dictation(
                 answer = finish_requests.recv() => answer,
             };
         }
-        let Some(local_network_only) = request else {
+        if request.is_none() {
             return Err(VoiceFailure::Cancelled);
-        };
+        }
 
         // Settings can change while recording and while the audio waits, so they
         // are read again right before every upload.
-        let voice = state.latest_voice_settings().await;
+        let voice = match state.latest_voice_settings().await {
+            Ok(voice) => voice,
+            Err(reason) => {
+                hold = Some(reason);
+                continue;
+            }
+        };
+        let local_network_only = *restriction.borrow();
         let client = match transcription_client(state, &voice, local_network_only).await {
             Ok(client) => client,
             Err(reason) => {
@@ -386,8 +427,11 @@ async fn run_dictation(
         }
         expected_endpoint = Some(endpoint);
         // Reading the key can take a while, for example when the system asks for
-        // permission.
-        if state.latest_voice_settings().await != voice {
+        // permission. The settings and the preset may be different by now.
+        state.settle_lane(LaneKey::Presets).await;
+        if state.latest_voice_settings().await.as_ref() != Ok(&voice)
+            || *restriction.borrow() != local_network_only
+        {
             continue;
         }
         if discard.is_cancelled() {
@@ -398,14 +442,25 @@ async fn run_dictation(
             session_id,
             status: DictationStatus::Transcribing,
         });
-        let transcribed = client
-            .transcribe(
-                &wav,
-                &voice.transcription_model,
-                Some(&voice.transcription_language),
-                discard,
-            )
-            .await;
+        let upload = client.transcribe(
+            &wav,
+            &voice.transcription_model,
+            Some(&voice.transcription_language),
+            discard,
+        );
+        let became_local_only = async { restriction.wait_for(|only| *only).await.is_ok() };
+        let transcribed = tokio::select! {
+            biased;
+            true = became_local_only, if !local_network_only => {
+                // Leaving the `select!` drops the request, which stops the upload.
+                hold = Some(
+                    "The upload was stopped, because you chose a local only preset. Part of the recording may already have been sent."
+                        .into(),
+                );
+                continue;
+            }
+            transcribed = upload => transcribed,
+        };
         match transcribed {
             Ok(text) if text.is_empty() => {
                 return Err(VoiceFailure::Error("No speech was recognized.".into()));
@@ -545,7 +600,10 @@ async fn run_read_aloud(
         () = cancel.cancelled() => return Err(VoiceFailure::Cancelled),
         output = speech_output.lock() => output,
     };
-    let voice = state.latest_voice_settings().await;
+    let voice = state
+        .latest_voice_settings()
+        .await
+        .map_err(VoiceFailure::Error)?;
     let passages = split_speech_chunks(&speakable_text(content), MAX_SPEECH_CHUNK_CHARS);
     if passages.is_empty() {
         return Err(VoiceFailure::Error(
@@ -594,7 +652,10 @@ async fn speak_through_endpoint(
                 .resolve_audio_client(&voice.speech_endpoint_url, restricted)
                 .await
                 .map_err(VoiceFailure::Error)?;
-            let latest = state.latest_voice_settings().await;
+            let latest = state
+                .latest_voice_settings()
+                .await
+                .map_err(VoiceFailure::Error)?;
             if latest.speech_engine != voice.speech_engine
                 || latest.speech_endpoint_url != voice.speech_endpoint_url
             {

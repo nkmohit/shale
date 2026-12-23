@@ -18,8 +18,20 @@ use super::*;
 pub(super) async fn handle_select_preset(state: &Arc<EngineState>, preset_id: PresetId) {
     let store = Arc::clone(&state.store);
     let id_str = preset_id.to_string();
-    match tokio::task::spawn_blocking(move || store.set_setting(ACTIVE_PRESET_SETTING_KEY, &id_str))
-        .await
+    let voice_state = Arc::clone(state);
+    match tokio::task::spawn_blocking(move || {
+        // Before the save, because the window shows the preset as active even
+        // when the save fails.
+        if store.list_presets().is_ok_and(|presets| {
+            presets
+                .iter()
+                .any(|preset| preset.id == preset_id && preset.is_local_only())
+        }) {
+            voice_state.keep_voice_on_local_network();
+        }
+        store.set_setting(ACTIVE_PRESET_SETTING_KEY, &id_str)
+    })
+    .await
     {
         Ok(Ok(())) => state.emit_presets_updated().await,
         Ok(Err(err)) => {
@@ -104,13 +116,19 @@ pub(super) async fn handle_save_preferences(
     preferences.sanitize();
     let store = Arc::clone(&state.store);
     let to_save = preferences.clone();
-    match tokio::task::spawn_blocking(move || {
+    let saved = tokio::task::spawn_blocking(move || {
         store.set_setting_json(PREFERENCES_SETTING_KEY, &to_save)
     })
-    .await
-    {
+    .await;
+    if !matches!(saved, Ok(Ok(()))) {
+        // The window already shows the new settings, while the engine still has
+        // the old ones.
+        state.set_voice_settings_unsaved(preferences.voice != state.current_preferences().voice);
+    }
+    match saved {
         Ok(Ok(())) => {
             state.set_cached_preferences(&preferences);
+            state.set_voice_settings_unsaved(false);
             reconcile_mcp_always_allow_from_preferences(state, &preferences.always_allow_tools);
             state.emit(CoreEvent::PreferencesLoaded { preferences });
             state.reevaluate_monthly_spend_guardrail_from_cache();
@@ -327,7 +345,7 @@ impl EngineState {
                     .iter()
                     .any(|preset| Some(preset.id) == active_preset_id && preset.is_local_only())
                 {
-                    self.keep_read_aloud_on_local_network();
+                    self.keep_voice_on_local_network();
                 }
                 self.emit(CoreEvent::PresetsUpdated {
                     presets,
