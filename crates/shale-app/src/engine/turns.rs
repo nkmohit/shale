@@ -430,7 +430,7 @@ pub(super) fn resolve_cancelled_usage(
     }
 }
 
-/// Records a cancelled reply whose conversation was deleted mid-stream. There
+/// Records a stopped or failed reply whose conversation was deleted mid-stream. There
 /// is no message row left to carry its usage, but the tokens were still billed.
 async fn record_discarded_usage(
     state: &Arc<EngineState>,
@@ -533,6 +533,8 @@ pub(super) async fn finalize_cancelled(
     }
 }
 
+/// Finishes a failed turn. The caller sets `assistant_msg.usage` to whatever the
+/// provider already reported, such as earlier tool rounds, so it is counted.
 pub(super) async fn persist_and_emit_stream_error(
     state: &Arc<EngineState>,
     assistant_msg: &mut Message,
@@ -543,6 +545,7 @@ pub(super) async fn persist_and_emit_stream_error(
     let conversation_id = assistant_msg.conversation_id;
     let message_id = assistant_msg.id;
     if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id) {
+        record_discarded_usage(state, assistant_msg, assistant_msg.usage).await;
         return false;
     }
 
@@ -551,6 +554,7 @@ pub(super) async fn persist_and_emit_stream_error(
         let _persist_guard = persist_lock.lock().await;
         if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id)
         {
+            record_discarded_usage(state, assistant_msg, assistant_msg.usage).await;
             return false;
         }
         let store = Arc::clone(&state.store);
@@ -561,6 +565,7 @@ pub(super) async fn persist_and_emit_stream_error(
                 if suppress_events.load(Ordering::SeqCst)
                     || state.is_conversation_deleted(conversation_id) =>
             {
+                record_discarded_usage(state, assistant_msg, assistant_msg.usage).await;
                 return false;
             }
             Ok(Err(err)) => {
@@ -572,7 +577,7 @@ pub(super) async fn persist_and_emit_stream_error(
         }
     }
 
-    state.finalize_stream_and_emit(
+    let emitted = state.finalize_stream_and_emit(
         conversation_id,
         message_id,
         suppress_events,
@@ -582,7 +587,11 @@ pub(super) async fn persist_and_emit_stream_error(
             message_id,
             error,
         },
-    )
+    );
+    if emitted {
+        state.record_message_cost(assistant_msg).await;
+    }
+    emitted
 }
 
 pub(super) fn combine_usage(a: Option<TokenUsage>, b: Option<TokenUsage>) -> Option<TokenUsage> {

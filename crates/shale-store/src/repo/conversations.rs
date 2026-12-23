@@ -9,8 +9,9 @@ use shale_core::{
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 
-use super::messages::{MESSAGE_COLUMNS, MessageRow, insert_message_row, insert_message_tx};
-use super::usage_ledger::mark_message_usage_counted_tx;
+use super::messages::{
+    MESSAGE_COLUMNS, MessageRow, insert_message_tx, insert_message_without_spend_tx,
+};
 use super::{
     expect_one, from_micros, parse_id, parse_opt_id, to_micros, validate_message_in_conversation,
     validate_parent_in_conversation,
@@ -187,13 +188,7 @@ impl Store {
     /// the usage ledger (a promoted Quick Ask answer). The usage stays visible
     /// on the messages but is not counted again.
     pub fn save_tree_with_counted_usage(&self, tree: &ConversationTree) -> StoreResult<()> {
-        self.save_tree_with(tree, |conn, m| {
-            insert_message_row(conn, m)?;
-            if m.usage.is_some() {
-                mark_message_usage_counted_tx(conn, m.id)?;
-            }
-            Ok(())
-        })
+        self.save_tree_with(tree, insert_message_without_spend_tx)
     }
 
     fn save_tree_with(

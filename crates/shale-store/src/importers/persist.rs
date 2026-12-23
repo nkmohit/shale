@@ -6,7 +6,9 @@ use rusqlite::OptionalExtension;
 use shale_core::{ConversationId, ConversationTree, Message, MessageId};
 
 use crate::error::StoreResult;
-use crate::repo::{conversation_exists_tx, insert_conversation_tx, insert_message_tx};
+use crate::repo::{
+    conversation_exists_tx, insert_conversation_tx, insert_message_without_spend_tx,
+};
 
 use super::common::{derive_uuid, format_namespace};
 use super::types::{ImportReport, ImportSourceFormat};
@@ -73,7 +75,9 @@ pub(super) fn persist_tree_tx(
 
     insert_conversation_tx(tx, &conv)?;
     for msg in &messages {
-        insert_message_tx(tx, msg)?;
+        // The file may come from another person or computer, or hold spend that
+        // this ledger kept when the chat was deleted, so it never adds spend.
+        insert_message_without_spend_tx(tx, msg)?;
     }
 
     report.conversations_imported += 1;
@@ -113,7 +117,7 @@ fn remap_tree_ids(
         }
         msg.parent_id = msg.parent_id.and_then(|pid| id_map.get(&pid).copied());
         // Remapped trees duplicate existing conversation/message rows in this store;
-        // clear usage and latency so cost analytics do not double-count spend.
+        // clear usage and latency so the copy does not claim them again.
         msg.usage = None;
         msg.latency = None;
     }

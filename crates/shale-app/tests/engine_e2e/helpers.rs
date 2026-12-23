@@ -79,6 +79,15 @@ pub(super) async fn wait_bootstrap(rx: &mut mpsc::UnboundedReceiver<CoreEvent>) 
 pub(super) async fn spawn_tool_call_mock_server(
     calls_per_turn: usize,
 ) -> (String, tokio::task::JoinHandle<()>) {
+    spawn_tool_call_mock_server_with_round_2(calls_per_turn, None).await
+}
+
+/// Like [`spawn_tool_call_mock_server`], but answers Round 2 with the given
+/// status line and body when `round_2` is set.
+pub(super) async fn spawn_tool_call_mock_server_with_round_2(
+    calls_per_turn: usize,
+    round_2: Option<(&'static str, &'static str)>,
+) -> (String, tokio::task::JoinHandle<()>) {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -138,8 +147,12 @@ pub(super) async fn spawn_tool_call_mock_server(
                             .any(|msg| msg.get("role").and_then(|r| r.as_str()) == Some("tool"))
                     });
 
+                let mut status = "200 OK";
                 let mut sse = String::new();
-                if has_tool_result {
+                if let Some((round_2_status, body)) = round_2.filter(|_| has_tool_result) {
+                    status = round_2_status;
+                    sse.push_str(body);
+                } else if has_tool_result {
                     let chunk1 = serde_json::json!({
                         "id": "chatcmpl-round2",
                         "object": "chat.completion.chunk",
@@ -219,7 +232,7 @@ pub(super) async fn spawn_tool_call_mock_server(
                 }
 
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     sse.len(),
                     sse
                 );

@@ -12,7 +12,7 @@ use shale_core::{
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 
-use super::usage_ledger::sync_message_usage_tx;
+use super::usage_ledger::{mark_message_usage_counted_tx, sync_message_usage_tx};
 use super::{
     bump_updated_at, enum_from_string, enum_to_string, expect_one, from_micros, opt_to_json,
     parse_id, parse_json, parse_opt_id, parse_opt_json, to_micros, validate_parent_in_conversation,
@@ -145,7 +145,17 @@ pub(crate) fn insert_message_tx(conn: &Connection, m: &Message) -> StoreResult<(
     Ok(())
 }
 
-pub(super) fn insert_message_row(conn: &Connection, m: &Message) -> StoreResult<()> {
+/// Inserts a message whose usage is shown but never added to the usage ledger,
+/// now or by a later save: promoted Quick Ask answers and imported messages.
+pub(crate) fn insert_message_without_spend_tx(conn: &Connection, m: &Message) -> StoreResult<()> {
+    insert_message_row(conn, m)?;
+    if m.usage.is_some() {
+        mark_message_usage_counted_tx(conn, m.id)?;
+    }
+    Ok(())
+}
+
+fn insert_message_row(conn: &Connection, m: &Message) -> StoreResult<()> {
     let (in_tok, out_tok, reason_tok, cache_tok, cache_create_tok) =
         usage_columns(m.usage.as_ref());
     conn.prepare_cached(

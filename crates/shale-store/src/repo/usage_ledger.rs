@@ -15,8 +15,9 @@ use crate::error::StoreResult;
 use super::messages::usage_columns;
 use super::{enum_to_string, parse_json, to_micros};
 
-/// `messages.usage_ledger_id` value for usage that another ledger row already
-/// covers. Real ledger ids start at 1.
+/// `messages.usage_ledger_id` value for usage that must not add a ledger row:
+/// another row already covers it, or it was imported and this installation may
+/// not have spent it. Real ledger ids start at 1.
 const COUNTED_ELSEWHERE: i64 = 0;
 
 impl Store {
@@ -85,47 +86,22 @@ pub(super) fn sync_message_usage_tx(conn: &Connection, id: MessageId) -> StoreRe
             .execute(params![id])?;
             return Ok(());
         }
-        Some(None) => match find_unlinked_entry(conn, &id)? {
-            Some(existing) => existing,
-            None => {
-                conn.prepare_cached(
-                    "INSERT INTO usage_ledger (source, provider_id, model_id, occurred_at,
-                         input_tokens, output_tokens, reasoning_tokens, cached_tokens,
-                         cache_creation_tokens)
-                     SELECT 'chat', provider_id, model_id, created_at, usage_input_tokens,
-                         COALESCE(usage_output_tokens, 0), COALESCE(usage_reasoning_tokens, 0),
-                         COALESCE(usage_cached_tokens, 0),
-                         COALESCE(usage_cache_creation_tokens, 0)
-                     FROM messages WHERE id = ?1",
-                )?
-                .execute(params![id])?;
-                conn.last_insert_rowid()
-            }
-        },
+        Some(None) => {
+            conn.prepare_cached(
+                "INSERT INTO usage_ledger (source, provider_id, model_id, occurred_at,
+                     input_tokens, output_tokens, reasoning_tokens, cached_tokens,
+                     cache_creation_tokens)
+                 SELECT 'chat', provider_id, model_id, created_at, usage_input_tokens,
+                     COALESCE(usage_output_tokens, 0), COALESCE(usage_reasoning_tokens, 0),
+                     COALESCE(usage_cached_tokens, 0),
+                     COALESCE(usage_cache_creation_tokens, 0)
+                 FROM messages WHERE id = ?1",
+            )?
+            .execute(params![id])?;
+            conn.last_insert_rowid()
+        }
     };
     set_message_link(conn, &id, ledger_id)
-}
-
-/// Finds the entry left behind when this same message was deleted earlier, so
-/// that exporting, deleting, and re-importing a chat does not count it twice.
-/// Without a stored message id, the match is on time, model, and token counts.
-fn find_unlinked_entry(conn: &Connection, message_id: &str) -> StoreResult<Option<i64>> {
-    Ok(conn
-        .prepare_cached(
-            "SELECT l.id FROM messages m
-             JOIN usage_ledger l ON l.occurred_at = m.created_at
-             WHERE m.id = ?1 AND l.source = 'chat'
-               AND l.provider_id = m.provider_id AND l.model_id = m.model_id
-               AND l.input_tokens = m.usage_input_tokens
-               AND l.output_tokens = COALESCE(m.usage_output_tokens, 0)
-               AND l.reasoning_tokens = COALESCE(m.usage_reasoning_tokens, 0)
-               AND l.cached_tokens = COALESCE(m.usage_cached_tokens, 0)
-               AND l.cache_creation_tokens = COALESCE(m.usage_cache_creation_tokens, 0)
-               AND NOT EXISTS (SELECT 1 FROM messages o WHERE o.usage_ledger_id = l.id)
-             LIMIT 1",
-        )?
-        .query_row(params![message_id], |r| r.get(0))
-        .optional()?)
 }
 
 fn set_message_link(conn: &Connection, message_id: &str, ledger_id: i64) -> StoreResult<()> {
@@ -134,8 +110,8 @@ fn set_message_link(conn: &Connection, message_id: &str, ledger_id: i64) -> Stor
     Ok(())
 }
 
-/// Marks a message whose displayed usage is already in the ledger under
-/// another source, such as a promoted Quick Ask answer.
+/// Marks a message whose displayed usage must not be added to the ledger, such
+/// as a promoted Quick Ask answer or an imported message.
 pub(super) fn mark_message_usage_counted_tx(conn: &Connection, id: MessageId) -> StoreResult<()> {
     set_message_link(conn, &id.to_string(), COUNTED_ELSEWHERE)
 }

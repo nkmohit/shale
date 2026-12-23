@@ -430,9 +430,6 @@ WHERE usage_input_tokens IS NOT NULL AND provider_id IS NOT NULL AND model_id IS
 UPDATE messages SET usage_ledger_id = seq
 WHERE usage_input_tokens IS NOT NULL AND provider_id IS NOT NULL AND model_id IS NOT NULL;
 
-CREATE INDEX idx_messages_usage_ledger ON messages(usage_ledger_id)
-    WHERE usage_ledger_id IS NOT NULL;
-
 CREATE TEMP TABLE usage_ledger_arena_seed AS
 SELECT (SELECT COALESCE(MAX(id), 0) FROM usage_ledger)
            + ROW_NUMBER() OVER (ORDER BY a.created_at, a.id, col.key) AS ledger_id,

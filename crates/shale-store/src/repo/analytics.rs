@@ -49,10 +49,13 @@ impl Store {
                 HashMap::new();
             // Rows with and without a recorded cost are grouped separately
             // because only the latter are priced from their token counts.
+            // `TOTAL` is used because `SUM` fails the whole query when integers
+            // overflow. It is exact up to 2^53 tokens and converts back to `u64`
+            // with saturation, so one absurd row cannot stop cost tracking.
             let mut stmt = conn.prepare_cached(
                 "SELECT provider_id, model_id, COUNT(*),
-                        SUM(input_tokens), SUM(output_tokens), SUM(reasoning_tokens),
-                        SUM(cached_tokens), SUM(cache_creation_tokens), SUM(cost_usd)
+                        TOTAL(input_tokens), TOTAL(output_tokens), TOTAL(reasoning_tokens),
+                        TOTAL(cached_tokens), TOTAL(cache_creation_tokens), SUM(cost_usd)
                  FROM usage_ledger
                  WHERE occurred_at >= ?1
                  GROUP BY provider_id, model_id, cost_usd IS NULL",
@@ -65,16 +68,17 @@ impl Store {
                 else {
                     continue;
                 };
-                let count = |index: usize| -> rusqlite::Result<u64> {
-                    Ok(u64::try_from(row.get::<_, i64>(index)?).unwrap_or(0))
+                // Float casts saturate and turn negative totals into 0.
+                let tokens = |index: usize| -> rusqlite::Result<u64> {
+                    Ok(row.get::<_, f64>(index)? as u64)
                 };
-                let requests = count(2)?;
+                let requests = u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0);
                 let usage = TokenUsage {
-                    input_tokens: count(3)?,
-                    output_tokens: count(4)?,
-                    reasoning_tokens: count(5)?,
-                    cached_tokens: count(6)?,
-                    cache_creation_tokens: count(7)?,
+                    input_tokens: tokens(3)?,
+                    output_tokens: tokens(4)?,
+                    reasoning_tokens: tokens(5)?,
+                    cached_tokens: tokens(6)?,
+                    cache_creation_tokens: tokens(7)?,
                 };
                 let cost = row
                     .get::<_, Option<f64>>(8)?

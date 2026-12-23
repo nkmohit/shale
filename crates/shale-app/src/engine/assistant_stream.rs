@@ -308,6 +308,8 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         )
                         .await;
                     } else {
+                        // Earlier tool rounds of this turn were already billed.
+                        assistant_msg.usage = total_usage;
                         persist_and_emit_stream_error(
                             &state,
                             &mut assistant_msg,
@@ -451,6 +453,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                             )
                             .await;
                         } else {
+                            assistant_msg.usage = combine_usage(total_usage, round_usage);
                             persist_and_emit_stream_error(
                                 &state,
                                 &mut assistant_msg,
@@ -519,7 +522,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     .await;
                 }
                 assistant_msg.usage = total_usage;
-                let emitted = persist_and_emit_stream_error(
+                persist_and_emit_stream_error(
                     &state,
                     &mut assistant_msg,
                     reason.to_owned(),
@@ -527,9 +530,6 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     &persist_lock,
                 )
                 .await;
-                if emitted {
-                    state.record_message_cost(&assistant_msg).await;
-                }
                 return;
             }
 
@@ -683,7 +683,6 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         "Tool Round Limit Reached",
                         error_msg,
                     );
-                    state.record_message_cost(&assistant_msg).await;
                     state
                         .emit_conversation_summary_updated(conversation_id)
                         .await;

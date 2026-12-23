@@ -183,6 +183,83 @@ fn reimporting_a_deleted_chat_does_not_count_it_again() {
 }
 
 #[test]
+fn imported_usage_is_shown_but_never_counted() {
+    let store = mem_store();
+    let tree = chat_tree();
+    let exported = export_conversation_json(&tree).unwrap();
+    store
+        .import_auto(exported.as_bytes(), ImportOptions::default())
+        .unwrap();
+
+    let conv_id = tree.conversation().id;
+    let imported = store.load_tree(conv_id).unwrap();
+    let reply = imported.all_messages().find(|m| m.usage.is_some()).unwrap();
+    assert_eq!(reply.usage, Some(USAGE));
+    assert_spend(&store, 0, 0.0);
+
+    // Saving the message again or deleting the chat does not add it either.
+    store.update_message(reply).unwrap();
+    assert_spend(&store, 0, 0.0);
+    store.delete_conversation(conv_id).unwrap();
+    assert_spend(&store, 0, 0.0);
+}
+
+#[test]
+fn reimporting_a_promoted_quick_ask_does_not_count_it_again() {
+    let store = mem_store();
+    store
+        .record_usage(&UsageRecord {
+            source: UsageSource::QuickAsk,
+            provider_kind: ProviderKind::OpenAi,
+            model_id: "gpt-4o".into(),
+            occurred_at: Utc::now(),
+            usage: USAGE,
+            cost_usd: None,
+        })
+        .unwrap();
+    let tree = chat_tree();
+    store.save_tree_with_counted_usage(&tree).unwrap();
+    let exported = export_conversation_json(&tree).unwrap();
+
+    for _ in 0..2 {
+        store.delete_conversation(tree.conversation().id).unwrap();
+        store
+            .import_auto(exported.as_bytes(), ImportOptions::default())
+            .unwrap();
+        assert_spend(&store, 1, 2.5);
+    }
+}
+
+#[test]
+fn absurd_token_counts_saturate_instead_of_breaking_totals() {
+    let store = mem_store();
+    let absurd = TokenUsage {
+        input_tokens: u64::MAX,
+        output_tokens: u64::MAX,
+        reasoning_tokens: u64::MAX,
+        cached_tokens: u64::MAX,
+        cache_creation_tokens: u64::MAX,
+    };
+    // Stored counts are capped at `i64::MAX`, so three rows exceed `u64::MAX`.
+    for usage in [absurd, absurd, absurd, USAGE] {
+        store
+            .record_usage(&UsageRecord {
+                source: UsageSource::Chat,
+                provider_kind: ProviderKind::OpenAi,
+                model_id: "gpt-4o".into(),
+                occurred_at: Utc::now(),
+                usage,
+                cost_usd: None,
+            })
+            .unwrap();
+    }
+    let summary = store.compute_cost_summary().unwrap();
+    assert_eq!(summary.total_requests, 4);
+    assert_eq!(summary.total_usage, absurd);
+    assert!(summary.total_cost_usd.is_finite() && summary.total_cost_usd > 0.0);
+}
+
+#[test]
 fn promoted_quick_ask_shows_usage_without_counting_it_twice() {
     let store = mem_store();
     store
