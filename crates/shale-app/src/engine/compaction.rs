@@ -203,7 +203,8 @@ pub(super) async fn handle_compact_branch(
             None => store.load_tree(conversation_id)?,
         };
         let summary_msg = Message::system(conversation_id, None, summary_text);
-        let summary_id = tree.insert_message(summary_msg.clone())?;
+        let summary_msg = tree.insert_new_message(summary_msg)?;
+        let summary_id = summary_msg.id;
         store.insert_message(&summary_msg)?;
         store.set_active_leaf(conversation_id, Some(summary_id))?;
         let new_path = tree.active_path(summary_id);

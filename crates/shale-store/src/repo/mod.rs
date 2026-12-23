@@ -104,13 +104,14 @@ pub(super) fn next_sort(conn: &Connection, table: &'static str) -> StoreResult<i
     Ok(conn.query_row(&sql, [], |r| r.get(0))?)
 }
 
-pub(super) fn bump_updated_at(
-    conn: &Connection,
-    id: ConversationId,
-    at: DateTime<Utc>,
-) -> StoreResult<()> {
-    conn.prepare_cached("UPDATE conversations SET updated_at = MAX(updated_at, ?2) WHERE id = ?1")?
-        .execute(params![id.to_string(), to_micros(at)])?;
+/// Marks a conversation as active now.
+///
+/// Deliberately not `MAX(updated_at, now)`: if the clock was ahead and has been
+/// corrected, the old value is in the future and would pin the conversation above
+/// newer activity until the clock caught up.
+pub(super) fn bump_updated_at(conn: &Connection, id: ConversationId) -> StoreResult<()> {
+    conn.prepare_cached("UPDATE conversations SET updated_at = ?2 WHERE id = ?1")?
+        .execute(params![id.to_string(), to_micros(Utc::now())])?;
     Ok(())
 }
 

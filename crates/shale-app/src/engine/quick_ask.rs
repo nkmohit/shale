@@ -316,7 +316,8 @@ pub(super) async fn handle_promote_quick_ask(
         let conv_id = conv.id;
         let mut tree = shale_core::ConversationTree::new(conv);
         let user_msg = Message::user(conv_id, None, prompt);
-        let u_id = tree.insert_message(user_msg.clone())?;
+        let user_msg = tree.insert_new_message(user_msg)?;
+        let u_id = user_msg.id;
 
         let stream_payload = if should_stream {
             let params = resolve_active_preset_params(&store)?.unwrap_or_default();
@@ -328,7 +329,7 @@ pub(super) async fn handle_promote_quick_ask(
                 "",
                 MessageStatus::Streaming,
             );
-            tree.insert_message(assistant_msg.clone())?;
+            let assistant_msg = tree.insert_new_message(assistant_msg)?;
             Some((conv_id, assistant_msg, vec![user_msg], params))
         } else {
             let mut assistant_msg = Message::assistant(
@@ -341,7 +342,7 @@ pub(super) async fn handle_promote_quick_ask(
             );
             assistant_msg.usage = usage;
             assistant_msg.latency = latency;
-            tree.insert_message(assistant_msg)?;
+            tree.insert_new_message(assistant_msg)?;
             None
         };
 

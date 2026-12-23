@@ -1,8 +1,7 @@
 //! Message CRUD, streaming checkpoints, usage updates, and crash recovery.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 
-use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use shale_core::{
     ConversationId, Message, MessageId, MessageStatus, ProviderKind, ResponseLatency, Role,
@@ -172,7 +171,7 @@ pub(crate) fn insert_message_tx(conn: &Connection, m: &Message) -> StoreResult<(
 
 /// Messages.
 impl Store {
-    /// Inserts one message and bumps the conversation's `updated_at`.
+    /// Inserts one message and sets the conversation's `updated_at` to the current time.
     pub fn insert_message(&self, message: &Message) -> StoreResult<()> {
         self.with_tx(|tx| {
             if let Some(parent_id) = message.parent_id {
@@ -184,28 +183,26 @@ impl Store {
                 )?;
             }
             insert_message_tx(tx, message)?;
-            bump_updated_at(tx, message.conversation_id, message.created_at)
+            bump_updated_at(tx, message.conversation_id)
         })
     }
 
-    /// Inserts many messages atomically (parents may appear after children).
+    /// Inserts many messages atomically (parents may appear after children) and sets
+    /// `updated_at` of each affected conversation to the current time.
     pub fn insert_messages(&self, messages: &[Message]) -> StoreResult<()> {
         self.with_tx(|tx| {
-            let mut latest: HashMap<ConversationId, DateTime<Utc>> = HashMap::new();
+            let mut touched: HashSet<ConversationId> = HashSet::new();
             for m in messages {
                 insert_message_tx(tx, m)?;
-                latest
-                    .entry(m.conversation_id)
-                    .and_modify(|t| *t = (*t).max(m.created_at))
-                    .or_insert(m.created_at);
+                touched.insert(m.conversation_id);
             }
             for m in messages {
                 if let Some(parent_id) = m.parent_id {
                     validate_parent_in_conversation(tx, m.conversation_id, m.id, parent_id)?;
                 }
             }
-            for (id, at) in latest {
-                bump_updated_at(tx, id, at)?;
+            for id in touched {
+                bump_updated_at(tx, id)?;
             }
             Ok(())
         })

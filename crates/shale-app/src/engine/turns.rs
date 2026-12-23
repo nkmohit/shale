@@ -107,7 +107,8 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
 
         let mut user_msg = Message::user(conversation_id, effective_parent, content_clone);
         user_msg.attachments = attachments;
-        let user_id = tree.insert_message(user_msg.clone())?;
+        let user_msg = tree.insert_new_message(user_msg)?;
+        let user_id = user_msg.id;
         store.insert_message(&user_msg)?;
 
         // Auto-title brand new conversations from the first user prompt.
@@ -135,9 +136,9 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             "",
             MessageStatus::Streaming,
         );
-        let assistant_id = tree.insert_message(assistant_msg.clone())?;
+        let assistant_msg = tree.insert_new_message(assistant_msg)?;
         store.insert_message(&assistant_msg)?;
-        store.set_active_leaf(conversation_id, Some(assistant_id))?;
+        store.set_active_leaf(conversation_id, Some(assistant_msg.id))?;
 
         Ok::<_, shale_store::StoreError>((
             tree,
@@ -246,9 +247,9 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
             "",
             MessageStatus::Streaming,
         );
-        let assistant_id = tree.insert_message(assistant_msg.clone())?;
+        let assistant_msg = tree.insert_new_message(assistant_msg)?;
         store.insert_message(&assistant_msg)?;
-        store.set_active_leaf(conversation_id, Some(assistant_id))?;
+        store.set_active_leaf(conversation_id, Some(assistant_msg.id))?;
 
         Ok::<_, shale_store::StoreError>((tree, assistant_msg, history))
     })
@@ -342,9 +343,9 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
             "",
             MessageStatus::Streaming,
         );
-        let assistant_id = tree.insert_message(assistant_msg.clone())?;
+        let assistant_msg = tree.insert_new_message(assistant_msg)?;
         store.insert_message(&assistant_msg)?;
-        store.set_active_leaf(conversation_id, Some(assistant_id))?;
+        store.set_active_leaf(conversation_id, Some(assistant_msg.id))?;
 
         Ok::<_, shale_store::StoreError>((tree, assistant_msg, history))
     })

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use chrono::Utc;
 use rusqlite::OptionalExtension;
 use shale_core::{ConversationId, ConversationTree, Message, MessageId};
 
@@ -47,6 +48,7 @@ pub(super) fn persist_tree_tx(
     if needs_remap {
         tree = remap_tree_ids(tree, exists, format)?;
     }
+    tree.clamp_future_timestamps(Utc::now());
 
     // Ensure foreign-key integrity if an imported Shale conversation references a folder
     // that does not exist in the destination database.

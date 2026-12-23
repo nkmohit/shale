@@ -105,6 +105,7 @@ Raw SSE streams from fast models—or 4 concurrent Arena columns running at `80 
 Every conversation is stored as a rooted tree (`shale_core::tree::ConversationTree`) rather than a flat list:
 
 - **Indexed structure**: Messages live in `HashMap<MessageId, Message>`, paired with chronologically ordered `children: HashMap<Option<MessageId>, Vec<MessageId>>` and `preferred_child: HashMap<MessageId, MessageId>` for remembering the last visited leaf under every fork.
+- **Order survives clock changes**: Siblings sort by `created_at`. `insert_new_message` stamps each new message later than every message already in the conversation, even if the system clock moved backwards, and imports clamp future timestamps to the import time. `Conversation::updated_at` is the plain wall-clock time of the last write.
 - **`O(N)` load validation**: `ConversationTree::from_messages` validates every `parent_id`, rejects duplicate `MessageId`s, and checks for cycles in linear time using 3-state (`Unvisited` / `Visiting` / `Verified`) memoized traversal—loading 10,000 messages in `< 10 ms`.
 - **Sub-millisecond branch navigation**: `active_path`, `siblings`, `switch_sibling`, `switch_to_branch`, and non-destructive `edit_and_branch` walk only the active root-to-leaf path in `O(depth)` (`< 1 ms` even at depth 1,000). `subtree_map` projects the tree cleanly for the Inspector's Branch Map.
 
