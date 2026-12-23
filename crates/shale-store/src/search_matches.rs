@@ -14,6 +14,7 @@ use shale_core::{SNIPPET_CLOSE, SNIPPET_OPEN};
 use unicode_segmentation::GraphemeCursor;
 
 use crate::error::StoreResult;
+use crate::fts_text::{is_unspaced_script, separate_unspaced_scripts};
 
 /// The tokenizer must be the one of `messages_fts`, or the matches differ.
 const SCHEMA: &str = "
@@ -44,10 +45,15 @@ pub(crate) struct MatchFinder {
 
 impl MatchFinder {
     /// `terms` are the quoted FTS5 phrases of the query.
-    pub(crate) fn new(terms: Vec<String>) -> StoreResult<Self> {
+    pub(crate) fn new(terms: &[String]) -> StoreResult<Self> {
         let index = Connection::open_in_memory()?;
         index.execute_batch(SCHEMA)?;
         let longest_term = terms.iter().map(String::len).max().unwrap_or(0);
+        // Tokenized like the messages. Spaces are only added inside the quotes.
+        let terms: Vec<String> = terms
+            .iter()
+            .map(|term| separate_unspaced_scripts(term).into_owned())
+            .collect();
         Ok(Self {
             index,
             any_term: terms.join(" OR "),
@@ -123,7 +129,7 @@ impl MatchFinder {
         // Rolled back on drop, so the index is empty again for the next piece.
         let tx = self.index.unchecked_transaction()?;
         tx.prepare_cached("INSERT INTO pieces(content) VALUES (?1)")?
-            .execute(params![text])?;
+            .execute(params![separate_unspaced_scripts(&text)])?;
         let ranges = tx
             .prepare_cached(
                 "SELECT highlight(pieces, 0, ?2, ?3) FROM pieces WHERE pieces MATCH ?1",
@@ -215,10 +221,11 @@ fn begins_with(text: &str, folded: &str) -> bool {
     })
 }
 
-/// Whether the tokenizer never makes `c` part of a word. Not complete: characters that
+/// Whether the index never joins `c` with other characters into a word. Not complete: characters that
 /// are missing here are only not used to cut the text.
 fn is_separator(c: char) -> bool {
     c.is_whitespace()
+        || is_unspaced_script(c)
         || (c.is_ascii() && !c.is_ascii_alphanumeric())
         || matches!(c, '\u{2010}'..='\u{2027}' | '\u{3001}'..='\u{3003}' | '\u{ff01}'..='\u{ff0f}')
 }
@@ -311,7 +318,7 @@ mod tests {
     use crate::search::quoted_terms;
 
     fn matched<'a>(content: &'a str, query: &str) -> Vec<&'a str> {
-        let finder = MatchFinder::new(quoted_terms(query)).unwrap();
+        let finder = MatchFinder::new(&quoted_terms(query)).unwrap();
         let ranges = finder.find(content).unwrap();
         ranges.into_iter().map(|range| &content[range]).collect()
     }
@@ -326,6 +333,8 @@ mod tests {
             ("Crème", "creme"),
             ("ДОМ", "дом"),
             ("भाषा", "भाषा"),
+            ("编程", "编程"),
+            ("ภาษา", "ภาษา"),
             ("quick\0brown fox", "\"the quick brown fox\""),
         ] {
             let word = word.replace("quick", "the quick");
@@ -339,7 +348,7 @@ mod tests {
 
         // Without any likely place, the text is read from its start.
         let content = format!("{}rates {filler}", "words ".repeat(2_000));
-        let finder = MatchFinder::new(quoted_terms("rate")).unwrap();
+        let finder = MatchFinder::new(&quoted_terms("rate")).unwrap();
         let ranges = finder.first_matching_piece(&content, Some).unwrap();
         assert_eq!(&content[ranges[0].clone()], "rates");
     }
@@ -372,7 +381,7 @@ mod tests {
             );
         }
         // An unbroken run is cut anyway, so that no piece is larger than intended.
-        let run = "漢".repeat(20_000);
+        let run = "д".repeat(30_000);
         let position = run.floor_char_boundary(30_000);
         assert_eq!(cut_before(&run, position), position);
         assert_eq!(cut_after(&run, position), position);

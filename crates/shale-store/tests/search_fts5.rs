@@ -306,9 +306,17 @@ fn fts5_search_stays_fast_when_long_messages_match_often() {
         .collect();
     messages.extend((0..47).map(|_| Message::user(conv.id, None, common.as_str())));
     messages.push(Message::user(conv.id, None, late));
+    // In unspaced scripts, a query of one character matches all over a text.
+    let chinese = "我们的项目的日志里的错误".repeat(1_000);
+    messages.extend((0..50).map(|_| Message::user(conv.id, None, chinese.as_str())));
     store.insert_messages(&messages).unwrap();
 
-    for (query, expected_hits) in [("error", 50), ("connections", 3), ("xylophones", 1)] {
+    for (query, expected_hits) in [
+        ("error", 50),
+        ("connections", 3),
+        ("xylophones", 1),
+        ("的", 50),
+    ] {
         let mut fastest_ms = u64::MAX;
         for _ in 0..5 {
             let (hits, ms) = store.search_messages(query, 50).unwrap();

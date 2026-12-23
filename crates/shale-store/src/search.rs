@@ -4,6 +4,7 @@
 //! into a conjunction of quoted phrases so operators and punctuation (`"`, `*`,
 //! `-`, `:`, `OR`, `NEAR(`, parentheses, …) can never raise an FTS5 syntax error.
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::time::Instant;
 
@@ -13,11 +14,21 @@ pub use shale_core::{SNIPPET_CLOSE, SNIPPET_OPEN};
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
-use crate::repo::{enum_from_string, from_micros};
+use crate::fts_text::{REINDEX_BEFORE_SETTING_KEY, is_unspaced_script, separate_unspaced_scripts};
+use crate::repo::{enum_from_string, from_micros, get_setting_tx, set_setting_tx};
 use crate::search_matches::MatchFinder;
 
 /// Maximum number of terms honoured in a single query.
 const MAX_TERMS: usize = 16;
+/// Maximum number of unspaced-script characters honoured in a single query. Each
+/// one is its own index token and costs a posting list scan, so a pasted
+/// paragraph would otherwise take seconds.
+const MAX_UNSPACED_CHARS: usize = 64;
+/// Maximum number of rows one [`Store::reindex_unspaced_text_batch`] call visits.
+const REINDEX_BATCH_ROWS: usize = 500;
+/// Number of characters after which such a batch ends early, so that a batch of
+/// long messages does not hold the write lock for long either.
+const REINDEX_BATCH_CHARS: i64 = 100_000;
 /// Maximum number of snippet tokens.
 const SNIPPET_TOKENS: usize = 18;
 /// Maximum number of Unicode scalar values in [`SearchHit::snippet`],
@@ -93,19 +104,42 @@ pub(crate) fn quoted_terms(input: &str) -> Vec<String> {
     terms
 }
 
+/// Result of one [`Store::reindex_unspaced_text_batch`] call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReindexBatch {
+    /// Number of index rows this batch rewrote.
+    pub updated: usize,
+    /// `true` once no rows are left to visit.
+    pub finished: bool,
+}
+
 impl Store {
     /// Searches message content, returning up to `limit` hits ranked by BM25
     /// (best first) with highlighted snippets, plus the elapsed milliseconds.
     ///
+    /// Text in scripts written without spaces between words (Chinese, Japanese,
+    /// Thai, …) matches at any position inside a sentence. Of such text, only the
+    /// first 64 characters of the query are used; anything after is ignored.
+    ///
     /// Empty or punctuation-only queries return no hits.
     pub fn search_messages(&self, query: &str, limit: usize) -> StoreResult<(Vec<SearchHit>, u64)> {
         let started = Instant::now();
-        let terms = quoted_terms(query);
+        let terms = quoted_terms(truncate_unspaced_query(query));
         if terms.is_empty() || limit == 0 {
             return Ok((Vec::new(), elapsed_ms(started)));
         }
         let expr = terms.join(" ");
-        let match_finder = MatchFinder::new(terms)?;
+        // Tokenize the query the way the index triggers tokenize content. Spaces
+        // are only added inside the quoted phrases, so the expression stays valid.
+        let expr = match separate_unspaced_scripts(&expr) {
+            // Rows that are not converted yet still hold the text as written, so ask
+            // for that form too. Otherwise the update would hide matches until then.
+            Cow::Owned(separated) if self.search_reindex_progress()?.is_some() => {
+                format!("({expr}) OR ({separated})")
+            }
+            separated => separated.into_owned(),
+        };
+        let match_finder = MatchFinder::new(&terms)?;
         let limit_sql = i64::try_from(limit).unwrap_or(i64::MAX);
 
         let hits = self.with_read_conn(|conn| {
@@ -151,6 +185,91 @@ impl Store {
         Ok((hits, elapsed_ms(started)))
     }
 
+    /// Returns `None` if [`Self::search_messages`] covers every message, or roughly how
+    /// many percent of the messages stored before schema version 9 are converted while
+    /// [`Self::reindex_unspaced_text_batch`] still has work to do.
+    ///
+    /// Read it before searching, not after: otherwise the conversion may finish in
+    /// between, and an incomplete result would pass for a complete one.
+    pub fn search_reindex_progress(&self) -> StoreResult<Option<u8>> {
+        self.with_read_conn(|conn| {
+            let Some(raw) = get_setting_tx(conn, REINDEX_BEFORE_SETTING_KEY)? else {
+                return Ok(None);
+            };
+            // Rows are visited from the highest `seq` down, so the saved bound also
+            // tells the progress after a restart.
+            let newest: Option<i64> =
+                conn.query_row("SELECT MAX(seq) FROM messages", [], |r| r.get(0))?;
+            let end = newest.unwrap_or(0).max(0).saturating_add(1);
+            let before = raw.parse::<i64>().unwrap_or(end).clamp(0, end);
+            let percent = i128::from(end - before) * 100 / i128::from(end);
+            Ok(Some(u8::try_from(percent).unwrap_or(100)))
+        })
+    }
+
+    /// Converts the next batch of search index rows written before schema version 9
+    /// to one token per unspaced-script character, newest messages first.
+    ///
+    /// Call it repeatedly until [`ReindexBatch::finished`], with pauses in between
+    /// so other writers get their turn. Each batch commits together with its
+    /// progress, so stopping at any point is safe and a later call, also after a
+    /// restart, carries on from there. Until then, searches for such text can miss
+    /// messages that have not been visited yet. Message rows are never modified.
+    pub fn reindex_unspaced_text_batch(&self) -> StoreResult<ReindexBatch> {
+        const DONE: ReindexBatch = ReindexBatch {
+            updated: 0,
+            finished: true,
+        };
+        // Nearly every launch ends here, without taking the write lock.
+        if self.get_setting(REINDEX_BEFORE_SETTING_KEY)?.is_none() {
+            return Ok(DONE);
+        }
+        self.with_tx(|tx| {
+            // Read again under the write lock: another process may have advanced it.
+            let Some(raw) = get_setting_tx(tx, REINDEX_BEFORE_SETTING_KEY)? else {
+                return Ok(DONE);
+            };
+            // Visiting a row twice is harmless, so start over on a damaged value.
+            let before = raw.parse::<i64>().unwrap_or(i64::MAX);
+
+            let mut lowest = None;
+            let mut visited = 0;
+            let mut chars = 0;
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT rowid, length(content) FROM messages_fts
+                     WHERE rowid < ?1 ORDER BY rowid DESC",
+                )?;
+                let mut rows = stmt.query(params![before])?;
+                while visited < REINDEX_BATCH_ROWS
+                    && chars < REINDEX_BATCH_CHARS
+                    && let Some(row) = rows.next()?
+                {
+                    lowest = Some(row.get::<_, i64>(0)?);
+                    chars += row.get::<_, i64>(1)?;
+                    visited += 1;
+                }
+            }
+            let Some(lowest) = lowest else {
+                tx.execute(
+                    "DELETE FROM app_settings WHERE key = ?1",
+                    params![REINDEX_BEFORE_SETTING_KEY],
+                )?;
+                return Ok(DONE);
+            };
+            let updated = tx.execute(
+                "UPDATE messages_fts SET content = shale_fts_text(content)
+                 WHERE rowid >= ?1 AND rowid < ?2 AND shale_fts_text(content) != content",
+                params![lowest, before],
+            )?;
+            set_setting_tx(tx, REINDEX_BEFORE_SETTING_KEY, &lowest.to_string())?;
+            Ok(ReindexBatch {
+                updated,
+                finished: false,
+            })
+        })
+    }
+
     /// Merges FTS5 b-tree segments for optimal full-text query latency after bulk writes.
     pub fn optimize_fts(&self) -> StoreResult<()> {
         self.with_conn(|conn| {
@@ -161,6 +280,16 @@ impl Store {
             Ok(())
         })
     }
+}
+
+/// Cuts `query` before its unspaced-script character number
+/// `MAX_UNSPACED_CHARS + 1`. A shorter query can only match more, never miss.
+fn truncate_unspaced_query(query: &str) -> &str {
+    query
+        .char_indices()
+        .filter(|&(_, c)| is_unspaced_script(c))
+        .nth(MAX_UNSPACED_CHARS)
+        .map_or(query, |(end, _)| &query[..end])
 }
 
 /// Returns `(byte_len, char_count)` for the longest prefix of `s` containing at
