@@ -29,6 +29,7 @@ pub(super) fn knowledge_folder_to_summary(
         chunk_count: f.chunk_count,
         semantic_chunk_count,
         last_indexed_at: f.last_indexed_at,
+        index_report: f.index_report,
     }
 }
 
@@ -856,6 +857,7 @@ mod tests {
                 doc_count: 0,
                 chunk_count: 0,
                 last_indexed_at: None,
+                index_report: None,
             })
             .collect();
         let names = distinct_folder_names(stored, Some(Path::new("/Users/sam")));

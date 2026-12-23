@@ -533,6 +533,12 @@ const V11_MESSAGE_REASONING_ORIGIN: &str = r#"
 ALTER TABLE messages ADD COLUMN reasoning_origin TEXT;
 "#;
 
+/// Schema version 12: JSON report of the files the last index run of a knowledge
+/// folder left out (`NULL` until the folder is indexed by a build that writes it).
+const V12_KNOWLEDGE_INDEX_REPORT: &str = r#"
+ALTER TABLE knowledge_folders ADD COLUMN index_report_json TEXT;
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -589,6 +595,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 11,
         name: "message_reasoning_origin",
         sql: V11_MESSAGE_REASONING_ORIGIN,
+    },
+    Migration {
+        version: 12,
+        name: "knowledge_index_report",
+        sql: V12_KNOWLEDGE_INDEX_REPORT,
     },
 ];
 
