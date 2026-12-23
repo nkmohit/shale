@@ -67,6 +67,9 @@ use crate::theme::{
 /// (optionally focused on a specific conversation).
 pub type NewWindowCallback = Arc<dyn Fn(Option<ConversationId>) + Send + Sync>;
 
+/// Help shown next to the Reasoning level in the Inspector and the preset editor.
+pub(crate) const REASONING_LEVEL_HINT: &str = "Set a level for models that can reason. If a local model shows its reasoning in the answer, a level can separate the two, but text may then appear later. If replies stop streaming, choose Off.";
+
 /// Returns a persistent, keyed [`FocusHandle`] for custom interactive controls so they participate
 /// in Tab focus traversal and keyboard activation (`Enter` / `Space`).
 pub(crate) fn keyed_focus_handle(
