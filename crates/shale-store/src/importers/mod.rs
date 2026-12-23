@@ -19,7 +19,7 @@
 mod chatbox;
 mod cherry;
 mod claude;
-mod common;
+pub(crate) mod common;
 mod detect;
 mod jsonl;
 mod markdown;

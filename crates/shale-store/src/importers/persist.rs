@@ -8,6 +8,7 @@ use shale_core::{
 };
 
 use crate::error::StoreResult;
+use crate::export::redact_attachment_sources;
 use crate::repo::{
     advance_conversation_tx, conversation_exists_tx, insert_conversation_tx, insert_message_tx,
 };
@@ -123,7 +124,8 @@ pub(super) fn persist_tree_tx(
 
     insert_conversation_tx(tx, &conv)?;
     for msg in &messages {
-        insert_message_tx(tx, msg)?;
+        // Exports written by older versions contain local paths and secret URLs.
+        insert_message_tx(tx, &redact_attachment_sources(msg))?;
     }
 
     report.conversations_imported += 1;
@@ -228,7 +230,8 @@ fn merge_new_messages_tx(
 
     new_messages.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
     for msg in &new_messages {
-        insert_message_tx(tx, msg)?;
+        // As for a new conversation: older exports hold local paths and secret URLs.
+        insert_message_tx(tx, &redact_attachment_sources(msg))?;
     }
     advance_conversation_tx(tx, conv)?;
 

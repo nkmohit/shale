@@ -9,8 +9,8 @@ use shale_core::{
 use shale_store::export::parse_conversation_json;
 use shale_store::import_chatgpt::import_chatgpt_export_with_progress;
 use shale_store::{
-    MemorySecretStore, Store, StoreError, export_conversation_json, export_conversation_markdown,
-    import_chatgpt_export, import_chatgpt_reader,
+    ImportOptions, MemorySecretStore, Store, StoreError, export_conversation_json,
+    export_conversation_markdown, import_chatgpt_export, import_chatgpt_reader,
 };
 use tempfile::tempdir;
 
@@ -94,6 +94,109 @@ fn export_markdown_and_json_roundtrip_with_branches_and_metadata() {
         ),
         Err(StoreError::Json(_)) | Err(StoreError::Import(_))
     ));
+}
+
+/// A conversation as older versions saved it, with local paths and secret URLs,
+/// and its message as it may be exported or imported.
+fn tree_with_old_attachment_sources() -> (ConversationTree, Message) {
+    let conv = Conversation::new("Attachment paths");
+    let mut message = Message::user(conv.id, None, "See attached");
+    // (name, path) before and after redaction.
+    let cases = [
+        (("a.pdf", Some("/Users/alice/a.pdf")), ("a.pdf", None)),
+        (("b.pdf", Some("C:\\Users\\alice\\b.pdf")), ("b.pdf", None)),
+        (("c.pdf", Some("\\\\server\\alice\\c.pdf")), ("c.pdf", None)),
+        (("d.pdf", Some("file:///home/alice/d.pdf")), ("d.pdf", None)),
+        (
+            (
+                "example.com/doc",
+                Some("HTTPS://alice:pw@example.com:8443/doc?X-Amz-Signature=s3cr3t#token=fr4g"),
+            ),
+            ("example.com/…", Some("https://example.com:8443")),
+        ),
+        (
+            (
+                "files.example.com/s/s3cr3t/a.txt",
+                Some("https://files.example.com/s/s3cr3t/a.txt"),
+            ),
+            ("files.example.com/…", Some("https://files.example.com")),
+        ),
+        (
+            ("example.com", Some("https://example.com/")),
+            ("example.com", Some("https://example.com")),
+        ),
+        (("notes/e.md", None), ("notes/e.md", None)),
+    ];
+    let mut expected = message.clone();
+    for ((name, path), (safe_name, safe_path)) in cases {
+        let attachment = Attachment {
+            id: AttachmentId::new(),
+            name: name.into(),
+            mime_type: "text/plain".into(),
+            kind: AttachmentKind::File,
+            size_bytes: 4,
+            path: path.map(str::to_owned),
+            data_base64: Some("Qm9keQ==".into()),
+        };
+        expected.attachments.push(Attachment {
+            name: safe_name.into(),
+            path: safe_path.map(str::to_owned),
+            ..attachment.clone()
+        });
+        message.attachments.push(attachment);
+    }
+    let mut tree = ConversationTree::new(conv);
+    tree.insert_message(message).unwrap();
+    (tree, expected)
+}
+
+#[test]
+fn exports_leave_out_local_attachment_paths_and_url_secrets() {
+    let (tree, expected) = tree_with_old_attachment_sources();
+
+    let json = export_conversation_json(&tree).unwrap();
+    let markdown = export_conversation_markdown(&tree);
+    for leaked in ["alice", "s3cr3t", "fr4g"] {
+        assert!(!json.contains(leaked), "{leaked} in {json}");
+        assert!(!markdown.contains(leaked), "{leaked} in {markdown}");
+    }
+
+    // Everything except the sources survives, and a second trip changes nothing.
+    let parsed = parse_conversation_json(&json).unwrap();
+    assert_eq!(parsed.get(expected.id), Some(&expected));
+    assert_eq!(export_conversation_json(&parsed).unwrap(), json);
+}
+
+#[test]
+fn importing_an_old_json_export_drops_local_attachment_paths_and_url_secrets() {
+    let (tree, expected) = tree_with_old_attachment_sources();
+    // Older versions wrote messages without redacting them.
+    let old_export = json!({
+        "format": "shale.conversation",
+        "version": 1,
+        "conversation": tree.conversation(),
+        "messages": tree.all_messages().collect::<Vec<_>>(),
+    })
+    .to_string();
+    assert!(old_export.contains("/Users/alice/a.pdf"));
+
+    let store = mem_store();
+    let report = store
+        .import_auto(old_export.as_str(), ImportOptions::default())
+        .unwrap();
+    assert_eq!(report.messages_imported, 1);
+    let stored = store.get_message(expected.id).unwrap();
+    assert_eq!(stored.attachments, expected.attachments);
+
+    // The same holds for messages added to a conversation that is already stored.
+    let store = mem_store();
+    store.create_conversation(tree.conversation()).unwrap();
+    let report = store
+        .import_auto(old_export.as_str(), ImportOptions::default())
+        .unwrap();
+    assert_eq!(report.messages_merged, 1);
+    let stored = store.get_message(expected.id).unwrap();
+    assert_eq!(stored.attachments, expected.attachments);
 }
 
 fn chatgpt_msg(
