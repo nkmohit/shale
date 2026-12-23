@@ -103,11 +103,11 @@ pub fn portable_file_name(name: &str) -> String {
 
 /// Reduces a generated `name` to ASCII, for a file system that rejected it.
 ///
-/// Uses `default_stem` if the part before the extension has no ASCII letters or digits.
+/// Uses `default_stem` if the part before the first dot has no ASCII letters or digits.
 #[must_use]
 pub fn ascii_fallback_file_name(name: &str, default_stem: &str) -> String {
     let ascii: String = name.chars().filter(char::is_ascii).collect();
-    let (stem, extension) = match ascii.rfind('.') {
+    let (stem, extension) = match ascii.find('.') {
         Some(dot) => ascii.split_at(dot),
         None => (ascii.as_str(), ""),
     };
@@ -204,7 +204,7 @@ mod tests {
             ("\u{378}-trip-notes.md", "trip-notes.md"),
             ("trip-plan-\u{378}.md", "trip-plan.md"),
             ("日本語.md", "conversation.md"),
-            ("データ.tar.gz", "conversation.gz"),
+            ("データ.tar.gz", "conversation.tar.gz"),
             ("日本語", "conversation"),
             ("con語.md", "con_.md"),
         ] {
