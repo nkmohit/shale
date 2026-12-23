@@ -373,6 +373,13 @@ impl EngineState {
         }
     }
 
+    /// How long a chat request may wait for response headers, from preferences.
+    pub(super) fn response_header_timeout(&self) -> Duration {
+        Duration::from_secs(u64::from(
+            self.current_preferences().response_header_timeout_secs,
+        ))
+    }
+
     pub(super) fn set_cached_preferences(&self, prefs: &AppPreferences) {
         if let Ok(mut guard) = self.preferences.lock() {
             *guard = prefs.clone();

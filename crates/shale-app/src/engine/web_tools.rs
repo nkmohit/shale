@@ -215,6 +215,7 @@ impl WebTurn {
         citations.push(KnowledgeCitation {
             citation_index,
             folder_id: BUILTIN_WEB_SERVER_ID.to_owned(),
+            folder_name: "Web".to_owned(),
             relative_path: if page.title.trim().is_empty() {
                 page.url.clone()
             } else {
@@ -495,6 +496,7 @@ mod tests {
         let knowledge = KnowledgeCitation {
             citation_index: 2,
             folder_id: "docs".into(),
+            folder_name: "docs".into(),
             relative_path: "a.md".into(),
             start_line: 1,
             end_line: 1,

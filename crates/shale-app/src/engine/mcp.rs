@@ -633,6 +633,7 @@ pub(super) async fn handle_set_tool_always_allow(
 pub(super) async fn handle_save_mcp_server(state: &Arc<EngineState>, config: McpServerConfig) {
     let store = Arc::clone(&state.store);
     let server_id = config.id.clone();
+    let name = config.name.clone();
     let cfg_for_store = config;
     match tokio::task::spawn_blocking(move || {
         store.upsert_mcp_server(&cfg_for_store)?;
@@ -645,6 +646,11 @@ pub(super) async fn handle_save_mcp_server(state: &Arc<EngineState>, config: Mcp
             state.mcp.upsert_server(rehydrated).await;
             prune_saved_always_allow_for_server(state, &server_id).await;
             state.emit_mcp_snapshot();
+            state.notify(
+                NotificationLevel::Success,
+                "MCP Server Saved",
+                format!("Saved MCP server \"{name}\"."),
+            );
 
             if should_connect {
                 let s = Arc::clone(state);

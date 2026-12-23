@@ -222,8 +222,13 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 .await;
             });
         }
-        AppCommand::SearchConversations { query, limit } => {
-            state.enqueue_search(query, limit);
+        AppCommand::SearchConversations {
+            window_id,
+            request_seq,
+            query,
+            limit,
+        } => {
+            state.enqueue_search(window_id, request_seq, query, limit);
         }
         AppCommand::SelectConversation { conversation_id } => {
             let selection_seq = state.next_selection_seq();

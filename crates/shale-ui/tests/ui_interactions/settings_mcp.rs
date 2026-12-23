@@ -925,6 +925,7 @@ fn web_search_toggle_backend_key_and_citation_flow(cx: &mut TestAppContext) {
                     citations: vec![shale_core::KnowledgeCitation {
                         citation_index: 1,
                         folder_id: shale_core::BUILTIN_WEB_SERVER_ID.into(),
+                        folder_name: "Web".into(),
                         relative_path: "Example page".into(),
                         start_line: 1,
                         end_line: 1,
@@ -937,7 +938,7 @@ fn web_search_toggle_backend_key_and_citation_flow(cx: &mut TestAppContext) {
                 cx,
             );
             assert_eq!(
-                v.state().message_citations[&message_id][0].label(),
+                v.state().message_citations[&message_id][0].location(),
                 "Example page"
             );
             v.state_mut().mode = AppMode::Settings;

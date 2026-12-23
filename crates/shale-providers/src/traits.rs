@@ -2,11 +2,13 @@
 
 use std::collections::HashMap;
 use std::pin::Pin;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use shale_core::events::DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS;
 use shale_core::mcp::McpToolSpec;
 use shale_core::provider::{ModelInfo, ModelParams, ProviderKind, TokenUsage};
 use shale_core::tree::Message;
@@ -139,6 +141,9 @@ pub struct ChatRequest {
     /// Ask the provider to run its own server-side web search. Only set this
     /// when [`LlmProvider::supports_native_web_search`] returns `true`.
     pub native_web_search: bool,
+    /// Longest wait for response headers on each HTTP attempt. Separate from
+    /// the per-chunk idle timeout, which only starts once headers arrive.
+    pub response_header_timeout: Duration,
 }
 
 impl ChatRequest {
@@ -154,6 +159,9 @@ impl ChatRequest {
             replay_state: HashMap::new(),
             discovered_max_output_tokens: None,
             native_web_search: false,
+            response_header_timeout: Duration::from_secs(u64::from(
+                DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
+            )),
         }
     }
 
@@ -187,6 +195,13 @@ impl ChatRequest {
     #[must_use]
     pub const fn with_native_web_search(mut self, enabled: bool) -> Self {
         self.native_web_search = enabled;
+        self
+    }
+
+    /// Overrides how long each HTTP attempt may wait for response headers.
+    #[must_use]
+    pub const fn with_response_header_timeout(mut self, timeout: Duration) -> Self {
+        self.response_header_timeout = timeout;
         self
     }
 

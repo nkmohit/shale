@@ -10,7 +10,7 @@ use crate::analytics::{CostPeriod, CostSummary, SearchHit};
 use crate::arena::ArenaSession;
 use crate::context_budget::SpendScope;
 use crate::ids::{
-    ArenaSessionId, ConversationId, FolderId, MessageId, PresetId, ProviderId, ToolCallId,
+    ArenaSessionId, ConversationId, FolderId, MessageId, PresetId, ProviderId, ToolCallId, WindowId,
 };
 use crate::mcp::{
     McpServerConfig, McpServerStatus, McpToolSpec, ToolCallRecord, parse_scoped_tool_key,
@@ -56,6 +56,16 @@ pub enum SendMode {
 
 /// Default portable accelerator for toggling the system-wide Quick Ask overlay.
 pub const DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT: &str = "CmdOrCtrl+Shift+Space";
+
+/// Default seconds to wait for a model server to send response headers.
+///
+/// Local servers can take minutes to load a model or process a long prompt
+/// before they answer, so this is far longer than a cloud provider needs.
+pub const DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS: u32 = 300;
+/// Smallest accepted [`AppPreferences::response_header_timeout_secs`].
+pub const MIN_RESPONSE_HEADER_TIMEOUT_SECS: u32 = 30;
+/// Largest accepted [`AppPreferences::response_header_timeout_secs`].
+pub const MAX_RESPONSE_HEADER_TIMEOUT_SECS: u32 = 3600;
 
 /// Lifecycle state of the native global hotkey daemon surfaced to Settings UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -196,6 +206,9 @@ pub struct AppPreferences {
     pub global_quick_ask_shortcut: String,
     /// Whether closing the main window keeps Shale resident in the system tray / menu bar.
     pub keep_in_tray: bool,
+    /// Seconds a chat request may wait for response headers before it fails.
+    /// Separate from the idle timeout, which only starts once headers arrive.
+    pub response_header_timeout_secs: u32,
     #[serde(default)]
     pub knowledge_embeddings: KnowledgeEmbeddingConfig,
     /// Built-in web search toggle and backend selection (never contains API keys).
@@ -233,6 +246,7 @@ impl Default for AppPreferences {
             knowledge_rag_enabled: true,
             global_quick_ask_shortcut: DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
             keep_in_tray: false,
+            response_header_timeout_secs: DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
             knowledge_embeddings: KnowledgeEmbeddingConfig::default(),
             web_search: WebSearchConfig::default(),
             always_allow_tools: Vec::new(),
@@ -296,6 +310,10 @@ impl AppPreferences {
         } else if trimmed_shortcut.len() != self.global_quick_ask_shortcut.len() {
             self.global_quick_ask_shortcut = trimmed_shortcut.to_owned();
         }
+        self.response_header_timeout_secs = self.response_header_timeout_secs.clamp(
+            MIN_RESPONSE_HEADER_TIMEOUT_SECS,
+            MAX_RESPONSE_HEADER_TIMEOUT_SECS,
+        );
         self.knowledge_embeddings.sanitize();
         self.web_search.sanitize();
 
@@ -332,6 +350,9 @@ pub struct KnowledgeCitation {
     pub citation_index: usize,
     /// Owning knowledge folder identifier.
     pub folder_id: String,
+    /// Display name of the owning knowledge folder, or `Web` for web citations.
+    #[serde(default)]
+    pub folder_name: String,
     /// Forward-slash-normalized path relative to the knowledge folder root, or
     /// the page title for web citations.
     pub relative_path: String,
@@ -547,8 +568,14 @@ pub enum AppCommand {
         usage: Option<TokenUsage>,
         latency: Option<ResponseLatency>,
     },
-    /// Executes an FTS5 full-text search across stored conversations.
-    SearchConversations { query: String, limit: usize },
+    /// Executes an FTS5 full-text search across stored conversations, scoped
+    /// to the originating window and monotonic per-window request sequence.
+    SearchConversations {
+        window_id: WindowId,
+        request_seq: u64,
+        query: String,
+        limit: usize,
+    },
     /// Loads and selects a conversation tree for display.
     SelectConversation { conversation_id: ConversationId },
     /// Creates a new empty conversation.
@@ -853,8 +880,11 @@ pub enum CoreEvent {
         servers: Vec<(McpServerConfig, McpServerStatus)>,
         tools: Vec<McpToolSpec>,
     },
-    /// Full-text search hits returned along with server-side query latency.
+    /// Full-text search hits returned along with server-side query latency,
+    /// scoped to the originating window and request sequence.
     SearchResults {
+        window_id: WindowId,
+        request_seq: u64,
         query: String,
         hits: Vec<SearchHit>,
         elapsed_ms: u64,
