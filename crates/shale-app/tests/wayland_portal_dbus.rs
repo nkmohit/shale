@@ -53,9 +53,9 @@ mod mock_bus_portal_tests {
     use super::*;
     use futures::StreamExt as _;
     use shale_app::hotkey::{
-        BackendKind, DaemonStartOutcome, HotkeyAction, HotkeyEvent, ShortcutBinding,
-        WaylandPortalBackend, XDG_GLOBAL_SHORTCUTS_INTERFACE, XDG_PORTAL_OBJECT_PATH,
-        XDG_REQUEST_INTERFACE,
+        BackendKind, DaemonStartOutcome, GlobalShortcut, HotkeyAction, HotkeyEvent,
+        ShortcutBinding, WaylandPortalBackend, XDG_GLOBAL_SHORTCUTS_INTERFACE,
+        XDG_PORTAL_OBJECT_PATH, XDG_REQUEST_INTERFACE,
     };
     use std::collections::HashMap;
     use std::io::{Read as _, Write as _};
@@ -95,6 +95,8 @@ mod mock_bus_portal_tests {
     struct Observed {
         match_rules: Vec<String>,
         request_paths: Vec<String>,
+        /// Trigger that each `BindShortcuts` call asked for.
+        preferred_triggers: Vec<String>,
         /// `(member or error name)` of each answer to a call made to the client.
         client_answers: Vec<String>,
         closed: bool,
@@ -226,7 +228,8 @@ mod mock_bus_portal_tests {
                     assert_eq!(bound_session.as_str(), session);
                     assert_eq!(requested.len(), 1);
                     assert_eq!(requested[0].0, QUICK_ASK_SHORTCUT_ID);
-                    assert!(token(&requested[0].1, "preferred_trigger").contains("space"));
+                    let trigger = token(&requested[0].1, "preferred_trigger");
+                    observed.preferred_triggers.push(trigger.clone());
 
                     let request = client_path("request", &token(&options, "handle_token"));
                     let handle = ObjectPath::try_from(request.as_str()).expect("request path");
@@ -250,7 +253,7 @@ mod mock_bus_portal_tests {
 
                     let properties = HashMap::from([
                         ("description", Value::from("Toggle Shale Quick Ask")),
-                        ("trigger_description", Value::from("<Control><Shift>space")),
+                        ("trigger_description", Value::from(trigger)),
                     ]);
                     let granted = vec![(QUICK_ASK_SHORTCUT_ID, properties)];
                     let results = HashMap::from([("shortcuts", Value::from(granted))]);
@@ -336,6 +339,23 @@ mod mock_bus_portal_tests {
         )))
     }
 
+    /// Waits for the next `Triggered` event and returns the shortcut it names.
+    fn next_triggered_shortcut(
+        events: &mut tokio::sync::mpsc::UnboundedReceiver<HotkeyEvent>,
+    ) -> GlobalShortcut {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(HotkeyEvent::Triggered { shortcut, .. }) = events.try_recv() {
+                return shortcut;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no Triggered event from Activated"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Collects the timestamps of all `Triggered` events that arrive within `window`.
     fn triggered_timestamps(
         events: &mut tokio::sync::mpsc::UnboundedReceiver<HotkeyEvent>,
@@ -405,6 +425,52 @@ mod mock_bus_portal_tests {
         daemon.shutdown().expect("clean daemon shutdown");
         let connections = server.join().expect("mock bus thread");
         assert!(connections[1].closed, "Session.Close must be called");
+    }
+
+    /// The portal allows one `BindShortcuts` per session, so changing the
+    /// shortcut has to close the session and bind the new one in a fresh one.
+    #[test]
+    fn rebind_replaces_the_portal_session_and_triggers_the_new_shortcut() {
+        const REPLACEMENT: &str = "Ctrl+Alt+K";
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("bus");
+        // One connection for the probe and one for each of the two sessions.
+        let server = spawn_bus(&socket, 3, Some(BindBehavior::Grant));
+        let (mut daemon, mut events) = portal_daemon("GNOME", &socket, Duration::from_secs(5));
+        assert!(matches!(daemon.start(), DaemonStartOutcome::Active { .. }));
+        daemon
+            .register(ShortcutBinding::default_quick_ask())
+            .expect("register Quick Ask");
+        assert_eq!(
+            next_triggered_shortcut(&mut events),
+            GlobalShortcut::default_quick_ask().normalize_for_platform(Platform::Linux)
+        );
+
+        let status = daemon.apply_quick_ask_shortcut(REPLACEMENT);
+        assert_eq!(status.state, GlobalHotkeyState::Active, "{status:?}");
+        assert_eq!(
+            status.portal_trigger_description.as_deref(),
+            Some("<Control><Alt>k")
+        );
+        // The signal callback must keep working on the second connection.
+        assert_eq!(
+            next_triggered_shortcut(&mut events),
+            parse_shortcut(REPLACEMENT)
+                .expect("replacement parses")
+                .normalize_for_platform(Platform::Linux)
+        );
+
+        daemon.shutdown().expect("clean daemon shutdown");
+        let connections = server.join().expect("mock bus thread");
+        assert_eq!(
+            connections[1].preferred_triggers,
+            ["<Control><Shift>space"],
+            "a session must not bind twice"
+        );
+        assert!(connections[1].closed, "the old session must be closed");
+        assert_eq!(connections[2].preferred_triggers, ["<Control><Alt>k"]);
+        assert!(connections[2].closed, "Session.Close must be called");
     }
 
     #[test]
