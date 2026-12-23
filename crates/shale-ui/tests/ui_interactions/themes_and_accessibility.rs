@@ -620,14 +620,18 @@ fn issue_365_settings_switches_expose_accessible_names_and_keyboard_state(cx: &m
             Some(initial_timestamps)
         );
 
-        // 2. Audit switches across every other Settings tab so no unlabeled switch slips through.
-        for (tab, min_switches) in [
-            (SettingsTab::Appearance, 2usize),
-            (SettingsTab::UsageCost, 1),
-            (SettingsTab::Keybindings, 1),
-            (SettingsTab::Mcp, 1),
-            (SettingsTab::Data, 2),
-        ] {
+        // 2. Audit switches on every Settings tab so no unlabeled switch slips through. The match
+        // is exhaustive, so a new tab must state how many switches it is expected to show.
+        for &tab in SettingsTab::ALL {
+            let min_switches = match tab {
+                SettingsTab::General => 3,
+                SettingsTab::Appearance | SettingsTab::Data => 2,
+                SettingsTab::Mcp
+                | SettingsTab::Prompts
+                | SettingsTab::Keybindings
+                | SettingsTab::UsageCost => 1,
+                SettingsTab::Providers | SettingsTab::Presets => 0,
+            };
             view.update(cx, |v, cx| {
                 v.state.settings_tab = tab;
                 cx.notify();
@@ -767,6 +771,59 @@ fn issue_365_inspector_sliders_and_switches_expose_accessible_names_and_keyboard
             gpui_kit::Role::Switch,
             "Chat + Inspector",
         );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_365_same_named_knowledge_folders_get_distinct_switch_names(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+
+    let mut state = demo_showcase_state();
+    state.inspector_collapsed = false;
+    let docs = state.knowledge_folders[0].clone();
+    for path in ["work/notes", "personal/notes"] {
+        let mut folder = docs.clone();
+        folder.id = path.into();
+        folder.name = "notes".into();
+        folder.path = path.into();
+        state.knowledge_folders.push(folder);
+    }
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        for switch_id in ["inspector-knowledge-switch", "settings-knowledge-toggle"] {
+            if switch_id == "settings-knowledge-toggle" {
+                window.render_frame(cx);
+                window.click("sidebar-settings", cx);
+                view.update(cx, |v, cx| {
+                    v.state.settings_tab = SettingsTab::Data;
+                    cx.notify();
+                });
+            }
+            window.render_frame(cx);
+
+            // A unique name stays short; a shared one is told apart by its path.
+            for (idx, expected_label) in [
+                "Enable knowledge folder docs",
+                "Enable knowledge folder notes (work/notes)",
+                "Enable knowledge folder notes (personal/notes)",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_eq!(
+                    window.find((switch_id, idx)).label(),
+                    Some(expected_label),
+                    "{switch_id} {idx}"
+                );
+            }
+            assert_all_controls_have_distinct_names(
+                &window.find_all_by_role(gpui_kit::Role::Switch),
+                gpui_kit::Role::Switch,
+                switch_id,
+            );
+        }
     })
     .unwrap();
 }

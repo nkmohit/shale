@@ -681,7 +681,7 @@ impl ShaleRootView {
                                         .checked(enabled)
                                         .accessibility_label(format!(
                                             "Enable knowledge folder {}",
-                                            folder.name
+                                            self.state.distinct_knowledge_folder_name(folder)
                                         ))
                                         .on_change(cx.listener(move |this, checked, _, cx| {
                                             if let Some(f) =

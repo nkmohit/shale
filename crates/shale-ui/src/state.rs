@@ -4126,6 +4126,23 @@ impl ShaleUiState {
         self.knowledge_folders.iter().find(|f| f.enabled)
     }
 
+    /// Returns a name for `folder` that no other registered knowledge folder shares.
+    ///
+    /// Folder names default to the last path component, so `work/notes` and `personal/notes` are
+    /// both called "notes". The unique root path is appended only when names collide.
+    #[must_use]
+    pub fn distinct_knowledge_folder_name(&self, folder: &KnowledgeFolder) -> String {
+        let name_is_shared = self
+            .knowledge_folders
+            .iter()
+            .any(|other| other.id != folder.id && other.name.eq_ignore_ascii_case(&folder.name));
+        if name_is_shared {
+            format!("{} ({})", folder.name, folder.path)
+        } else {
+            folder.name.clone()
+        }
+    }
+
     /// Snapshots current workspace settings into a sanitized [`AppPreferences`] ready for persistence.
     #[must_use]
     pub fn to_preferences(&self) -> AppPreferences {
