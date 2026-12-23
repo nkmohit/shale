@@ -142,14 +142,18 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             // the startup warning notification toast.
             let probe_view = win_view.clone();
             let probe_secrets = Arc::clone(&win_secrets);
+            let win_status_secrets = Arc::clone(&win_secrets);
             let probe_win = win_handle;
             cx.spawn(async move |cx| {
                 let status = cx
                     .background_executor()
                     .spawn(async move { probe_secrets.wait_status() })
                     .await;
-                let status_event = secret_store_status_event(&status);
                 let _ = probe_win.update(cx, |_, window, cx| {
+                    // A late probe may have upgraded the store since the wait ended;
+                    // never overwrite its event with the older status.
+                    let status = win_status_secrets.try_status().unwrap_or(status);
+                    let status_event = secret_store_status_event(&status);
                     probe_view.update(cx, |v, cx| {
                         v.apply_core_event(status_event, window, cx);
                     });
@@ -358,20 +362,24 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         // volatile memory.
         let probe_view = view.clone();
         let probe_secrets = Arc::clone(&deferred_secrets);
+        let status_secrets = Arc::clone(&deferred_secrets);
         cx.spawn(async move |cx| {
             let status = cx
                 .background_executor()
                 .spawn(async move { probe_secrets.wait_status() })
                 .await;
-            let status_event = secret_store_status_event(&status);
-            let warning = status.warning_message();
-            if warning.is_some() {
-                tracing::warn!(
-                    backend = status.label(),
-                    "running with volatile in-memory secret store"
-                );
-            }
             let _ = window_handle.update(cx, |_, window, cx| {
+                // A late probe may have upgraded the store since the wait ended;
+                // never overwrite its event with the older status.
+                let status = status_secrets.try_status().unwrap_or(status);
+                let status_event = secret_store_status_event(&status);
+                let warning = status.warning_message();
+                if warning.is_some() {
+                    tracing::warn!(
+                        backend = status.label(),
+                        "running with volatile in-memory secret store"
+                    );
+                }
                 probe_view.update(cx, |v, cx| {
                     v.apply_core_event(status_event, window, cx);
                     if let Some(warning) = warning {
