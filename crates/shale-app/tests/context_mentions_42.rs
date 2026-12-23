@@ -170,8 +170,14 @@ async fn attach_files_ingests_text_png_folder_and_rejects_binary() {
             paths: vec![kb_dir.to_string_lossy().into_owned()],
         })
         .expect("send attach folder");
+    // The window that attached the binary file in step 3 raises its own warning toast. A
+    // `Notification` sent along with that failure would show it in every window, and would
+    // arrive here, before the folder is indexed.
     let files = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
         CoreEvent::IndexedFilesLoaded { files } if !files.is_empty() => Some(files),
+        CoreEvent::Notification { title, .. } if title == "Attachment Skipped" => {
+            panic!("a skipped file was announced in every window")
+        }
         _ => None,
     })
     .await;
