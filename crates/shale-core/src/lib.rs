@@ -10,6 +10,7 @@ pub mod context_budget;
 pub mod diff;
 pub mod error;
 pub mod events;
+pub mod filename;
 pub mod hidden_text;
 pub mod ids;
 pub mod markdown;
@@ -61,6 +62,7 @@ pub use events::{
     KnowledgePreviewHit, MAX_RESPONSE_HEADER_TIMEOUT_SECS, MIN_RESPONSE_HEADER_TIMEOUT_SECS,
     NotificationLevel, SendMode, UpdateCheckStatus,
 };
+pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file_name};
 pub use hidden_text::{is_invisible_char, strip_invisible_chars};
 pub use ids::{
     ArenaSessionId, AttachmentId, ConversationId, FolderId, McpRequestId, MessageId, PresetId,

@@ -146,16 +146,15 @@ sed \
 chmod 0644 "${METAINFO_DEST}"
 appstreamcli validate --no-net "${METAINFO_DEST}"
 
-# Bundle non-core XKB/XCB/BSD shared libraries dynamically linked by Shale that
-# are not guaranteed to be present on every target Linux distribution.
+# Bundle non-core XKB/XCB shared libraries dynamically linked by Shale that are
+# not guaranteed to be present on every target Linux distribution.
 # Core system / GPU libraries (libc, libm, libgcc_s, libxcb, Vulkan/Mesa) stay
-# on the host per the AppImage excludelist.
+# on the host per the AppImage excludelist. So do libbsd and libmd: only the
+# host's libxcb needs them (through libXdmcp), and it must get the host's copies.
 BUNDLE_LIB_PATTERNS=(
   "libxkbcommon.so.*"
   "libxkbcommon-x11.so.*"
   "libxcb-xkb.so.*"
-  "libbsd.so.*"
-  "libmd.so.*"
 )
 
 if command -v ldd >/dev/null 2>&1; then
@@ -165,6 +164,17 @@ if command -v ldd >/dev/null 2>&1; then
     printf '%s\n' "${LDD_OUT}" | grep "=> not found" >&2
     exit 1
   fi
+
+  if ! command -v patchelf >/dev/null 2>&1; then
+    echo "error: patchelf not found on PATH (install patchelf)" >&2
+    exit 1
+  fi
+  # Shale finds its bundled libraries through an rpath, not LD_LIBRARY_PATH, which
+  # every program it starts would inherit. patchelf writes DT_RUNPATH, which covers
+  # only the direct dependencies of a file. Each bundled library therefore needs
+  # its own entry, and host libraries keep loading host libraries.
+  # shellcheck disable=SC2016 # the dynamic loader expands $ORIGIN
+  patchelf --set-rpath '$ORIGIN/../lib' "${APPDIR}/usr/bin/shale"
 
   BUNDLED_COUNT=0
   while IFS= read -r line; do
@@ -178,6 +188,8 @@ if command -v ldd >/dev/null 2>&1; then
       if [[ "${soname}" == ${pattern} ]]; then
         cp -L "${libpath}" "${APPDIR}/usr/lib/${soname}"
         chmod 0644 "${APPDIR}/usr/lib/${soname}"
+        # shellcheck disable=SC2016
+        patchelf --set-rpath '$ORIGIN' "${APPDIR}/usr/lib/${soname}"
         copy_bundled_library_notice "${soname}" "${libpath}" "${APPDIR}/usr/share/licenses/bundled"
         BUNDLED_COUNT=$((BUNDLED_COUNT + 1))
         echo "Bundled shared library: ${soname} (${libpath})"
@@ -196,15 +208,7 @@ ln -sf "shale.svg" "${APPDIR}/.DirIcon"
 # Validate the assembled AppDir tree so metainfo/desktop/icon mismatches fail early.
 appstreamcli validate-tree --no-net "${APPDIR}"
 
-cat > "${APPDIR}/AppRun" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-APPDIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-export PATH="${APPDIR}/usr/bin:${PATH}"
-export LD_LIBRARY_PATH="${APPDIR}/usr/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-exec "${APPDIR}/usr/bin/shale" "$@"
-EOF
-chmod 0755 "${APPDIR}/AppRun"
+install -m 0755 "${SCRIPT_DIR}/AppRun" "${APPDIR}/AppRun"
 
 TOOL="${APPIMAGETOOL:-}"
 if [ -z "${TOOL}" ]; then
