@@ -17,10 +17,19 @@ fn manifest(contents: &[u8]) -> String {
 /// Serves release `tag` with a platform archive, and with `sums` and
 /// `signature` as release assets when they are present.
 async fn spawn_release(tag: &str, sums: Option<String>, signature: Option<String>) -> String {
+    spawn_release_with_asset(tag, &linux_asset(), sums, signature).await
+}
+
+async fn spawn_release_with_asset(
+    tag: &str,
+    asset: &str,
+    sums: Option<String>,
+    signature: Option<String>,
+) -> String {
     let base_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let base_srv = Arc::clone(&base_holder);
     let tag = tag.to_owned();
-    let mut names = vec![linux_asset()];
+    let mut names = vec![asset.to_owned()];
     let mut app = Router::new();
     for (name, body) in [
         ("SHA256SUMS.txt", sums),
@@ -116,6 +125,32 @@ async fn updater_rejects_missing_manifests_and_missing_signatures() {
     // Removing both files must not downgrade to an unverified release either.
     let bare = spawn_release(TAG, None, None).await;
     assert_unverified(check(bare, &public_key).await, TAG, "no SHA256SUMS.txt");
+}
+
+/// A file name that matches no platform must not turn a release without a
+/// signed manifest into a normal update.
+#[tokio::test]
+async fn updater_rejects_unsigned_releases_whose_files_match_no_platform() {
+    let public_key = ReleaseSigner::new().public_key();
+    for asset in [
+        "Shale-9.9.9-linux.AppImage".to_owned(),
+        format!("shale-9.9.9-{TARGET_LINUX_X86_64}.AppImage.zsync"),
+    ] {
+        let no_manifest = spawn_release_with_asset("v9.9.9", &asset, None, None).await;
+        assert_unverified(
+            check(no_manifest, &public_key).await,
+            "v9.9.9",
+            "no SHA256SUMS.txt",
+        );
+
+        let sums = format!("{}  {asset}\n", sha256_hex(b"malicious"));
+        let no_signature = spawn_release_with_asset("v9.9.9", &asset, Some(sums), None).await;
+        assert_unverified(
+            check(no_signature, &public_key).await,
+            "v9.9.9",
+            "release has no `SHA256SUMS.txt.minisig`",
+        );
+    }
 }
 
 #[tokio::test]

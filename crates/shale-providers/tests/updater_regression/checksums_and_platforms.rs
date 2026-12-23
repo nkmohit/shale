@@ -473,6 +473,14 @@ async fn linux_updater_matches_short_arch_appimage_and_never_selects_zsync_only(
                             {
                                 "name": format!("shale-0.4.0-{TARGET_LINUX_X86_64}.AppImage.zsync"),
                                 "browser_download_url": format!("{base}/dl/shale.AppImage.zsync")
+                            },
+                            {
+                                "name": "SHA256SUMS.txt",
+                                "browser_download_url": format!("{base}/dl/SHA256SUMS.txt")
+                            },
+                            {
+                                "name": "SHA256SUMS.txt.minisig",
+                                "browser_download_url": format!("{base}/dl/SHA256SUMS.txt.minisig")
                             }
                         ]
                     }))

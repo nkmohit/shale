@@ -3,49 +3,84 @@
 
 use super::*;
 
-const CHECKSUM_SIGNING: &[(&str, &str)] = &[
-    ("MINISIGN_SECRET_KEY", "SENTINEL_MINISIGN_KEY"),
-    ("MINISIGN_PASSWORD", "SENTINEL_MINISIGN_PASSWORD"),
-];
-const CHECKSUM_SENTINELS: &[&str] = &["SENTINEL_MINISIGN_KEY", "SENTINEL_MINISIGN_PASSWORD"];
-
 /// Runs `checksums-plan` against a key file with the given contents.
-fn checksums_plan(key_file: &str, secrets: &[(&str, &str)], event: &str) -> Output {
+fn checksums_plan(key_file: &str, secrets_exposed: &str, event: &str) -> Output {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("release-signing.pub");
     fs::write(&path, key_file).expect("write key file");
     let path = path.to_string_lossy().replace('\\', "/");
-    let mut env = secrets.to_vec();
-    env.push(("GITHUB_EVENT_NAME", event));
-    env.push(("RELEASE_PUBLIC_KEY_FILE", &path));
-    let output = run(&["checksums-plan"], &env);
-    assert_secrets_redacted(&output, CHECKSUM_SENTINELS);
-    output
+    run(
+        &["checksums-plan"],
+        &[
+            ("GITHUB_EVENT_NAME", event),
+            ("MINISIGN_SECRETS_EXPOSED", secrets_exposed),
+            ("RELEASE_PUBLIC_KEY_FILE", &path),
+        ],
+    )
 }
 
 const PINNED: &str = "untrusted comment: minisign public key\r\nRWQexample\r\n";
 const UNPINNED: &str = "untrusted comment: none pinned yet\r\n\r\n";
 
 #[test]
-fn tag_push_requires_the_checksum_signing_secrets_and_a_pinned_public_key() {
-    let ready = checksums_plan(PINNED, CHECKSUM_SIGNING, "push");
+fn tag_push_requires_a_pinned_public_key() {
+    let ready = checksums_plan(PINNED, "false", "push");
     assert_ok(&ready);
     assert_eq!(stdout(&ready), "signing=yes\n");
 
-    let no_secrets = checksums_plan(PINNED, &[], "push");
-    assert_failed(&no_secrets);
-    assert!(stderr(&no_secrets).contains("MINISIGN_SECRET_KEY, MINISIGN_PASSWORD"));
-
-    let no_public_key = checksums_plan(UNPINNED, CHECKSUM_SIGNING, "push");
+    let no_public_key = checksums_plan(UNPINNED, "false", "push");
     assert_failed(&no_public_key);
     assert!(stderr(&no_public_key).contains("release-signing.pub"));
 }
 
 #[test]
+fn tag_push_fails_when_the_signing_secrets_are_readable_outside_the_environment() {
+    let exposed = checksums_plan(PINNED, "true", "push");
+    assert_failed(&exposed);
+    assert!(stderr(&exposed).contains("only in the release environment"));
+}
+
+#[test]
 fn workflow_dispatch_does_not_require_the_checksum_signing_key() {
-    let output = checksums_plan(UNPINNED, &[], "workflow_dispatch");
+    let output = checksums_plan(UNPINNED, "false", "workflow_dispatch");
     assert_ok(&output);
     assert_eq!(stdout(&output), "signing=no\n");
+}
+
+#[test]
+fn only_the_publish_job_can_read_the_signing_secrets() {
+    let workflow = jobs_section(RELEASE_WORKFLOW);
+    let publish = job_block(RELEASE_WORKFLOW, "publish");
+    // Matching the whole line also proves that no other job enters the environment.
+    for line in [
+        "    environment: release",
+        "          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}",
+        "          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}",
+    ] {
+        let count = |text: &str| text.lines().filter(|found| *found == line).count();
+        assert_eq!(count(&publish), 1, "publish job must contain `{line}` once");
+        assert_eq!(count(&workflow), 1, "only publish may contain `{line}`");
+    }
+    assert_eq!(workflow.matches("environment:").count(), 1);
+    // The early guard learns whether the secrets leak out of the environment,
+    // and nothing else.
+    let exposed = "${{ secrets.MINISIGN_SECRET_KEY != '' || secrets.MINISIGN_PASSWORD != '' }}";
+    assert!(job_block(RELEASE_WORKFLOW, "verify-tag-version").contains(exposed));
+    assert_eq!(workflow.matches("secrets.MINISIGN_").count(), 4);
+}
+
+#[test]
+fn signing_script_fails_without_the_environment_secrets() {
+    let mut command = Command::new(resolve_bash_program());
+    command
+        .arg(repo_root().join("packaging/scripts/sign_checksums.sh"))
+        .args(["SHA256SUMS.txt", "v0.0.0"]);
+    for name in SECRET_NAMES {
+        command.env_remove(name);
+    }
+    let output = command.output().expect("run sign_checksums.sh");
+    assert_failed(&output);
+    assert!(stderr(&output).contains("add it to the release environment"));
 }
 
 #[test]

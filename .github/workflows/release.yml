@@ -621,12 +621,13 @@ jobs:
         run: bash packaging/scripts/release_guards.sh assert-tag-version
 
       # Checked here, before any build starts, because the publish job that
-      # signs the manifest runs last.
+      # signs the manifest runs last. This job is outside the `release`
+      # environment, so it must not see the signing secrets at all. The
+      # expression only passes on true or false, never a secret value.
       - name: Check checksum signing plan
         if: startsWith(github.ref, 'refs/tags/v')
         env:
-          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
-          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+          MINISIGN_SECRETS_EXPOSED: ${{ secrets.MINISIGN_SECRET_KEY != '' || secrets.MINISIGN_PASSWORD != '' }}
         run: bash packaging/scripts/release_guards.sh checksums-plan
 
   test:
@@ -755,6 +756,10 @@ jobs:
       - sbom
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    # Holds the checksum signing secrets and waits for a required reviewer, so a
+    # pushed tag alone cannot reach the key. No other job may use it. See
+    # "Release Signing" in CONTRIBUTING.md for the setup.
+    environment: release
     permissions:
       contents: write
       # Both are needed to sign and store the build provenance attestation.

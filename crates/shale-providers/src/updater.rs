@@ -1259,41 +1259,35 @@ impl UpdateChecker {
             None => (None, None),
         };
 
-        let expected_sha256 = if let Some(sums_asset) = find_checksums_asset(&payload.assets) {
-            let sums_url = validate_endpoint_url(
-                &sums_asset.browser_download_url,
-                self.allow_loopback_assets,
-            )?
-            .url;
-            let sums_bytes = self
-                .fetch_capped(&sums_url, false, MAX_ASSET_REDIRECTS)
-                .await?;
-            self.authenticate_manifest(&payload, sums_asset, &sums_bytes)
-                .await
-                .map_err(|cause| unverified_release(&latest, &cause))?;
-            let sums_text = String::from_utf8(sums_bytes).map_err(|_| {
-                UpdateError::InvalidPayload("SHA256SUMS manifest is not valid UTF-8".to_owned())
-            })?;
-            let sums = parse_sha256_sums(&sums_text);
-            match asset_name.as_deref() {
-                Some(name) => {
-                    let digest = sums.get(name).cloned().ok_or_else(|| {
-                        UpdateError::InvalidPayload(format!(
-                            "SHA256SUMS manifest missing valid checksum entry for `{name}`"
-                        ))
-                    })?;
-                    Some(digest)
-                }
-                None => None,
-            }
-        } else if let Some(name) = asset_name.as_deref() {
-            // Deleting the manifest must not be a way around its signature.
-            let cause = UpdateError::UntrustedManifest(format!(
-                "release has no SHA256SUMS.txt covering `{name}`"
-            ));
+        // Every genuine release has a signed manifest. Without one nothing shows
+        // who published the release, whether or not a file matches this platform.
+        let Some(sums_asset) = find_checksums_asset(&payload.assets) else {
+            let cause = UpdateError::UntrustedManifest("release has no SHA256SUMS.txt".to_owned());
             return Err(unverified_release(&latest, &cause));
-        } else {
-            None
+        };
+        let sums_url =
+            validate_endpoint_url(&sums_asset.browser_download_url, self.allow_loopback_assets)?
+                .url;
+        let sums_bytes = self
+            .fetch_capped(&sums_url, false, MAX_ASSET_REDIRECTS)
+            .await?;
+        self.authenticate_manifest(&payload, sums_asset, &sums_bytes)
+            .await
+            .map_err(|cause| unverified_release(&latest, &cause))?;
+        let sums_text = String::from_utf8(sums_bytes).map_err(|_| {
+            UpdateError::InvalidPayload("SHA256SUMS manifest is not valid UTF-8".to_owned())
+        })?;
+        let sums = parse_sha256_sums(&sums_text);
+        let expected_sha256 = match asset_name.as_deref() {
+            Some(name) => {
+                let digest = sums.get(name).cloned().ok_or_else(|| {
+                    UpdateError::InvalidPayload(format!(
+                        "SHA256SUMS manifest missing valid checksum entry for `{name}`"
+                    ))
+                })?;
+                Some(digest)
+            }
+            None => None,
         };
 
         Ok(UpdateStatus::UpdateAvailable(ReleaseUpdateInfo {

@@ -7,6 +7,7 @@
 # Requires minisign on PATH, plus:
 #   MINISIGN_SECRET_KEY  contents of the password-protected secret key file
 #   MINISIGN_PASSWORD    password of that key
+# Both come from the protected `release` environment of the repository.
 #
 # Writes <SHA256SUMS.txt>.minisig. Signing fails unless the secret key matches
 # the public key compiled into Shale, so a release can never carry a signature
@@ -15,8 +16,8 @@ set -euo pipefail
 
 MANIFEST="${1:?checksum manifest path}"
 TAG="${2:?release tag}"
-: "${MINISIGN_SECRET_KEY:?MINISIGN_SECRET_KEY is not set}"
-: "${MINISIGN_PASSWORD:?MINISIGN_PASSWORD is not set}"
+: "${MINISIGN_SECRET_KEY:?not set, add it to the release environment}"
+: "${MINISIGN_PASSWORD:?not set, add it to the release environment}"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PUBLIC_KEY="${REPO_ROOT}/crates/shale-providers/release-signing.pub"

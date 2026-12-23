@@ -2,8 +2,8 @@
 # Release guards for tag pushes.
 #
 # Tag pushes (any event other than workflow_dispatch) fail closed when Apple
-# signing/notarization secrets, Windows Authenticode secrets, or the checksum
-# manifest signing key are missing.
+# signing/notarization secrets, Windows Authenticode secrets, or the public key
+# for the checksum manifest are missing.
 # workflow_dispatch keeps the unsigned dry-run path.
 #
 # stdout is a machine-readable plan or a version string. Secret values are
@@ -16,8 +16,12 @@
 #     signing=yes|no
 #   checksums-plan
 #     signing=yes|no
-#     Also requires a public key in crates/shale-providers/release-signing.pub
-#     (override the path with RELEASE_PUBLIC_KEY_FILE in tests).
+#     Requires a public key in crates/shale-providers/release-signing.pub
+#     (override the path with RELEASE_PUBLIC_KEY_FILE in tests). Rejects
+#     MINISIGN_SECRETS_EXPOSED=true, which means that the signing secrets are
+#     readable outside the protected `release` environment. Whether that
+#     environment holds them is only known to sign_checksums.sh, which fails
+#     without them.
 #   print-workspace-version
 #   compare-versions <ref-name> <workspace-version>
 #   assert-tag-version
@@ -136,18 +140,13 @@ release_public_key_pinned() {
 }
 
 checksums_plan() {
-  local missing=()
-  local name
-  while IFS= read -r name; do
-    [[ -n "${name}" ]] && missing+=("${name}")
-  done < <(collect_missing MINISIGN_SECRET_KEY MINISIGN_PASSWORD)
-  if ! release_public_key_pinned; then
-    missing+=("public key in crates/shale-providers/release-signing.pub")
+  if [[ "${MINISIGN_SECRETS_EXPOSED:-false}" == "true" ]]; then
+    echo "::error::MINISIGN_SECRET_KEY and MINISIGN_PASSWORD must exist only in the release environment. Delete the repository or organization secrets." >&2
+    exit 1
   fi
-
-  if (( ${#missing[@]} > 0 )); then
+  if ! release_public_key_pinned; then
     if [[ "$(signing_mode)" == "required" ]]; then
-      echo "::error::Tag release requires the checksum signing key: $(join_by ', ' "${missing[@]}")" >&2
+      echo "::error::Tag release requires a public key in crates/shale-providers/release-signing.pub" >&2
       exit 1
     fi
     printf 'signing=no\n'

@@ -494,65 +494,71 @@ fn semver_prerelease_precedence_matches_spec() {
 
 #[tokio::test]
 async fn updater_gates_prereleases_by_default_and_supports_opt_in_and_rc_upgrades() {
-    let app = Router::new()
-        .route(
-            "/prerelease-flag",
-            get(|| async {
-                axum::Json(json!({
-                    "tag_name": "v0.2.0",
-                    "html_url": "https://github.com/nkmohit/shale/releases/tag/v0.2.0",
-                    "body": "Flagged prerelease",
-                    "draft": false,
-                    "prerelease": true,
-                    "assets": []
-                }))
-            }),
-        )
-        .route(
-            "/prerelease-tag",
-            get(|| async {
-                axum::Json(json!({
-                    "tag_name": "v0.2.0-rc.1",
-                    "html_url": "https://github.com/nkmohit/shale/releases/tag/v0.2.0-rc.1",
-                    "body": "RC tag without explicit prerelease flag",
-                    "draft": false,
-                    "prerelease": false,
-                    "assets": []
-                }))
-            }),
-        )
-        .route(
-            "/rc2",
-            get(|| async {
-                axum::Json(json!({
-                    "tag_name": "v1.0.0-rc.2",
-                    "html_url": "https://github.com/nkmohit/shale/releases/tag/v1.0.0-rc.2",
-                    "body": "RC 2",
-                    "draft": false,
-                    "prerelease": true,
-                    "assets": []
-                }))
-            }),
-        )
-        .route(
-            "/stable-1-0-0",
-            get(|| async {
-                axum::Json(json!({
-                    "tag_name": "v1.0.0",
-                    "html_url": "https://github.com/nkmohit/shale/releases/tag/v1.0.0",
-                    "body": "Stable 1.0.0",
-                    "draft": false,
-                    "prerelease": false,
-                    "assets": []
-                }))
-            }),
-        );
+    let signer = ReleaseSigner::new();
+    let base_holder = Arc::new(Mutex::new(String::new()));
+    let sums_body = format!("{}  shale-source.tar.gz\n", "a".repeat(64));
+
+    let mut app = Router::new();
+    for (route, tag, notes, prerelease) in [
+        ("prerelease-flag", "v0.2.0", "Flagged prerelease", true),
+        (
+            "prerelease-tag",
+            "v0.2.0-rc.1",
+            "RC tag without explicit prerelease flag",
+            false,
+        ),
+        ("rc2", "v1.0.0-rc.2", "RC 2", true),
+        ("stable-1-0-0", "v1.0.0", "Stable 1.0.0", false),
+    ] {
+        // Only a release with a signed manifest is ever offered.
+        let sums = sums_body.clone();
+        let signature = signer.sign(&sums_body, tag);
+        let base_for_release = Arc::clone(&base_holder);
+        app = app
+            .route(
+                &format!("/dl/{tag}/SHA256SUMS.txt"),
+                get(move || async move { sums }),
+            )
+            .route(
+                &format!("/dl/{tag}/SHA256SUMS.txt.minisig"),
+                get(move || async move { signature }),
+            )
+            .route(
+                &format!("/{route}"),
+                get(move || async move {
+                    let base = base_for_release.lock().await.clone();
+                    axum::Json(json!({
+                        "tag_name": tag,
+                        "html_url": format!("https://github.com/nkmohit/shale/releases/tag/{tag}"),
+                        "body": notes,
+                        "draft": false,
+                        "prerelease": prerelease,
+                        "assets": [
+                            {
+                                "name": "SHA256SUMS.txt",
+                                "browser_download_url": format!("{base}/dl/{tag}/SHA256SUMS.txt")
+                            },
+                            {
+                                "name": "SHA256SUMS.txt.minisig",
+                                "browser_download_url": format!("{base}/dl/{tag}/SHA256SUMS.txt.minisig")
+                            }
+                        ]
+                    }))
+                }),
+            );
+    }
 
     let base = spawn_mock(app).await;
+    *base_holder.lock().await = base.clone();
+    let checker = |route: &str| {
+        UpdateChecker::with_endpoint(format!("{base}/{route}"))
+            .expect("checker")
+            .with_release_public_key(&signer.public_key())
+            .expect("release key")
+    };
 
     // Stable user ignores `"prerelease": true` by default.
-    let flag_checker =
-        UpdateChecker::with_endpoint(format!("{base}/prerelease-flag")).expect("checker");
+    let flag_checker = checker("prerelease-flag");
     assert_eq!(
         flag_checker
             .check_latest_release("0.1.0")
@@ -572,8 +578,7 @@ async fn updater_gates_prereleases_by_default_and_supports_opt_in_and_rc_upgrade
     ));
 
     // Stable user ignores `-rc.1` tag even when `"prerelease": false`.
-    let tag_checker =
-        UpdateChecker::with_endpoint(format!("{base}/prerelease-tag")).expect("checker");
+    let tag_checker = checker("prerelease-tag");
     assert_eq!(
         tag_checker
             .check_latest_release("0.1.0")
@@ -592,7 +597,7 @@ async fn updater_gates_prereleases_by_default_and_supports_opt_in_and_rc_upgrade
     ));
 
     // User already on `1.0.0-rc.1` sees `1.0.0-rc.2` and `1.0.0` without extra opt-in.
-    let rc2_checker = UpdateChecker::with_endpoint(format!("{base}/rc2")).expect("checker");
+    let rc2_checker = checker("rc2");
     assert!(matches!(
         rc2_checker
             .check_latest_release("1.0.0-rc.1")
@@ -611,8 +616,7 @@ async fn updater_gates_prereleases_by_default_and_supports_opt_in_and_rc_upgrade
     );
 
     // `1.0.0-rc.1` upgrades to stable `1.0.0`.
-    let stable_checker =
-        UpdateChecker::with_endpoint(format!("{base}/stable-1-0-0")).expect("checker");
+    let stable_checker = checker("stable-1-0-0");
     assert!(matches!(
         stable_checker
             .check_latest_release("1.0.0-rc.1")
