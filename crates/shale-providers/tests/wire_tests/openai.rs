@@ -96,7 +96,7 @@ async fn openai_split_multibyte_utf8_empty_choices_usage_and_parallel_tools() {
             StreamPart::Usage(u) => usage = Some(u),
             StreamPart::Finish(f) => finish = Some(f),
             StreamPart::Image(_) => panic!("unexpected image"),
-            StreamPart::Reasoning(_) => {}
+            StreamPart::OutputStarted | StreamPart::Reasoning(_) => {}
         }
     }
 

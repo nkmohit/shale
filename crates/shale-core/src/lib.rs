@@ -20,6 +20,7 @@ pub mod preset;
 pub mod prompts;
 pub mod provider;
 pub mod proxy_env;
+pub mod text;
 pub mod theme;
 pub mod tokens;
 pub mod tree;
@@ -41,7 +42,7 @@ pub use context_budget::{
     calculate_context_budget_from_history_tokens_with_thresholds,
     calculate_context_budget_with_thresholds, evaluate_session_and_monthly_spend,
     generate_auto_title, generate_auto_title_with_max_chars, plan_branch_compaction,
-    plan_branch_compaction_for_budget,
+    plan_branch_compaction_for_budget, truncate_conversation_title,
 };
 pub use diff::{
     ArtifactKind, DetectedArtifact, DiffHunk, DiffLine, DiffStats, LineDiff,
@@ -102,9 +103,10 @@ pub use provider::{
     estimate_cost_with_images, estimate_cost_with_images_at, is_image_generation_model,
     pricing_change_instants, scheduled_model_pricing_at,
 };
+pub use text::{fold_for_match, grapheme_count, normalize_lowercase_char, truncate_graphemes};
 pub use theme::{
     LayoutTokens, RgbaColor, ShaleThemeTokens, SyntaxColors, ThemeAppearance, TypographyTokens,
-    builtin_community_themes, import_zed_theme_json,
+    builtin_community_themes, builtin_themes, contrasting_accent_foreground, import_zed_theme_json,
 };
 pub use tokens::{
     ContextBudget, IMAGE_ATTACHMENT_ESTIMATE_TOKENS, MAX_INLINE_TEXT_ATTACHMENT_BYTES,
@@ -1089,6 +1091,78 @@ mod tests {
                 theme.name
             );
         }
+    }
+
+    #[test]
+    fn all_builtin_themes_meet_wcag_aa_contrast_across_all_surfaces() {
+        const WCAG_AA_NORMAL_TEXT: f64 = 4.5;
+
+        let themes = builtin_themes();
+        assert_eq!(themes.len(), 8, "expected all 8 built-in themes");
+
+        for theme in &themes {
+            let surfaces = [
+                ("background", theme.background),
+                ("surface", theme.surface),
+                ("elevated_surface", theme.elevated_surface),
+            ];
+            let foregrounds = [
+                ("text", theme.text),
+                ("text_muted", theme.text_muted),
+                ("text_accent", theme.text_accent),
+                ("accent", theme.accent),
+                ("success", theme.success),
+                ("warning", theme.warning),
+                ("error", theme.error),
+                ("syntax.keyword", theme.syntax.keyword),
+                ("syntax.string", theme.syntax.string),
+                ("syntax.comment", theme.syntax.comment),
+                ("syntax.function", theme.syntax.function),
+                ("syntax.type_name", theme.syntax.type_name),
+                ("syntax.number", theme.syntax.number),
+                ("syntax.operator", theme.syntax.operator),
+                ("syntax.constant", theme.syntax.constant),
+                ("syntax.variable", theme.syntax.variable),
+                ("syntax.punctuation", theme.syntax.punctuation),
+            ];
+
+            for (fg_name, fg) in foregrounds {
+                for (bg_name, bg) in surfaces {
+                    let ratio = fg.contrast_ratio_over(bg);
+                    assert!(
+                        ratio >= WCAG_AA_NORMAL_TEXT,
+                        "{}: {fg_name} ({fg}) on {bg_name} ({bg}) contrast {ratio:.2}:1 < {WCAG_AA_NORMAL_TEXT:.1}:1",
+                        theme.name
+                    );
+                }
+            }
+
+            let accent_ratio = theme.accent_foreground.contrast_ratio_over(theme.accent);
+            assert!(
+                accent_ratio >= WCAG_AA_NORMAL_TEXT,
+                "{}: accent_foreground ({}) on accent ({}) contrast {accent_ratio:.2}:1 < {WCAG_AA_NORMAL_TEXT:.1}:1",
+                theme.name,
+                theme.accent_foreground,
+                theme.accent
+            );
+        }
+    }
+
+    #[test]
+    fn rgba_composite_over_evaluates_translucent_contrast_accurately() {
+        let bg = RgbaColor::rgb(0x00, 0x00, 0x00);
+        let half_white = RgbaColor::rgba(0xFF, 0xFF, 0xFF, 0x80);
+        let composited = half_white.composite_over(bg);
+        assert_eq!(composited, RgbaColor::rgb(0x80, 0x80, 0x80));
+        let ratio = half_white.contrast_ratio_over(bg);
+        assert!(
+            (ratio - composited.contrast_ratio(bg)).abs() < 1e-9,
+            "contrast_ratio_over must match contrast of composited sRGB color"
+        );
+        assert!(
+            ratio > 5.0 && ratio < 5.5,
+            "50% white on black expected ~5.32:1, got {ratio:.2}:1"
+        );
     }
 
     #[test]

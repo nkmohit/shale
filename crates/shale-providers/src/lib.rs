@@ -51,7 +51,7 @@ pub use convert::{
     ALLOWED_IMAGE_MIMES, MAX_IMAGE_BASE64_BYTES, MAX_IMAGE_BYTES, MAX_INLINE_TEXT_BYTES,
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN,
 };
-pub use embeddings::{MAX_EMBEDDING_BATCH_SIZE, OpenAiEmbeddingClient};
+pub use embeddings::{MAX_EMBEDDING_BATCH_SIZE, OpenAiEmbeddingClient, resolve_embeddings_url};
 pub use error::{ProviderError, ProviderResult, redact};
 pub use gemini::{
     GeminiProvider, MAX_SCHEMA_DEPTH, format_fallback_tool_result, sanitize_openapi_schema,

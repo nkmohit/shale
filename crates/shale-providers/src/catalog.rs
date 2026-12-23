@@ -179,6 +179,92 @@ pub(crate) fn emits_inline_think(id: &str) -> bool {
     INLINE_THINK_NEEDLES.iter().any(|k| bare.contains(k)) || bare.starts_with("r1-")
 }
 
+/// Returns `true` when the start of a response from `id` should be held back
+/// because it may be reasoning that ends in `</think>` with the opening tag left
+/// in the server's chat template (e.g. Qwen3 Thinking-2507, DeepSeek-R1-0528).
+///
+/// An answer without reasoning does not stream while it is held back, so the
+/// name alone decides only for models that always reason. Models whose reasoning
+/// can be switched off on the server (GLM-4.7, Kimi-K2.5, DeepSeek-V3.1,
+/// Nemotron-3-Nano, hybrid Qwen3) and unrecognized ids such as custom served
+/// aliases need `reasoning_requested`. Families that never use this format are
+/// exempt even then, because the reasoning level stays set when the user
+/// switches models.
+pub(crate) fn uses_implicit_open_think(id: &str, reasoning_requested: bool) -> bool {
+    let bare = bare_model(id);
+    if always_reasons_inline(&bare) {
+        return true;
+    }
+    reasoning_requested && !never_omits_open_think(&bare)
+}
+
+/// Think-tag models that reason in every response. `bare` is a [`bare_model`] id.
+fn always_reasons_inline(bare: &str) -> bool {
+    if reports_reasoning_separately(bare) || has_reasoning_disabled(bare) {
+        return false;
+    }
+    [
+        "think",
+        "deepcoder",
+        "deepseek-r1",
+        "deepseek-reasoner",
+        "qwq",
+        "minimax-m2",
+    ]
+    .iter()
+    .any(|k| bare.contains(k))
+        || bare
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|segment| segment == "r1")
+}
+
+/// Hosted families that never put reasoning into the text, also under gateway
+/// aliases such as `gpt-5-thinking`. `bare` is a [`bare_model`] id.
+fn reports_reasoning_separately(bare: &str) -> bool {
+    ["gpt-", "chatgpt-", "claude-", "gemini-", "grok-"]
+        .iter()
+        .any(|prefix| bare.starts_with(prefix))
+        || is_openai_reasoning_model(bare)
+}
+
+/// Returns `true` for served names such as `qwen3-8b-nothink`.
+fn has_reasoning_disabled(bare: &str) -> bool {
+    ["no-think", "nothink", "no_think", "non-think", "nonthink"]
+        .iter()
+        .any(|k| bare.contains(k))
+}
+
+/// Model families that never stream a lone `</think>`: they do not reason, or
+/// they report reasoning in another format. `bare` is a [`bare_model`] id.
+fn never_omits_open_think(bare: &str) -> bool {
+    const PLAIN_PREFIXES: &[&str] = &[
+        "llama",
+        "meta-llama",
+        "codellama",
+        "mistral",
+        "mixtral",
+        "ministral",
+        "codestral",
+        "devstral",
+        "magistral",
+        "pixtral",
+        "gemma",
+        "phi",
+        "qwen2",
+        "command-",
+        "deepseek-chat",
+    ];
+    // The 2507 update split Qwen3 into Thinking and Instruct models, and some
+    // hosts drop `Instruct` from the id (`qwen3-235b-a22b-2507`).
+    let is_qwen3_instruct = bare.starts_with("qwen3") && bare.contains("2507");
+    reports_reasoning_separately(bare)
+        || is_qwen3_instruct
+        || has_reasoning_disabled(bare)
+        || bare.contains("instruct")
+        || bare.contains("coder")
+        || (PLAIN_PREFIXES.iter().any(|p| bare.starts_with(p)) && !bare.contains("nemotron"))
+}
+
 /// Infers metadata for OpenAI-compatible models (Together, Groq, DeepSeek,
 /// Mistral, vLLM, etc.), including non-OpenAI reasoning and vision families.
 pub(crate) fn compat_meta(id: &str) -> ModelMeta {

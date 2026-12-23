@@ -1384,6 +1384,7 @@ async fn consume_single_column(
                 coalesced_flushes += 1;
                 flush_cpu_samples_ms.push(cpu_ms);
             }
+            CoalescedEvent::OutputStarted => {}
             CoalescedEvent::ToolCall { .. } => {
                 tool_calls_received += 1;
             }

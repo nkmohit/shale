@@ -163,6 +163,7 @@ async fn anthropic_full_sse_thinking_signature_tool_use_cache_accounting_and_rep
             StreamPart::Usage(u) => usage = Some(u),
             StreamPart::Finish(f) => finish = Some(f),
             StreamPart::Image(_) => panic!("unexpected image"),
+            StreamPart::OutputStarted => {}
         }
     }
 
@@ -393,6 +394,7 @@ async fn gemini_crlf_sse_thought_function_call_usage_and_no_key_in_uri() {
             StreamPart::Usage(u) => usage = Some(u),
             StreamPart::Finish(f) => finish = Some(f),
             StreamPart::Image(_) => panic!("unexpected image"),
+            StreamPart::OutputStarted => {}
         }
     }
 
