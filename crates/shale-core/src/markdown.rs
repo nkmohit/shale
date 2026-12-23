@@ -13,6 +13,10 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
+mod fenced_code;
+
+pub(crate) use fenced_code::extract_fenced_code;
+
 /// Structural classification of a top-level Markdown block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

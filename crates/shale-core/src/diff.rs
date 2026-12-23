@@ -9,7 +9,7 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
-use crate::markdown::{MarkdownBlockKind, split_markdown_blocks};
+use crate::markdown::extract_fenced_code;
 
 /// Maximum combined trimmed line count before falling back to a linear replace script.
 pub const MAX_MYERS_COMBINED_LINES: usize = 20_000;
@@ -209,7 +209,8 @@ pub struct DetectedArtifact {
     pub content: String,
     /// Number of lines in `content`.
     pub line_count: usize,
-    /// `true` if the fenced block has a matching closing delimiter.
+    /// `true` once the block is complete: it has a matching closing delimiter, or the list
+    /// item that holds it ended.
     pub closed: bool,
     /// UTF-8 byte range of the full fenced block in the original Markdown source.
     pub start: usize,
@@ -594,90 +595,38 @@ pub fn detect_artifact_kind(fence_info: Option<&str>, content: &str) -> Artifact
     ArtifactKind::Code
 }
 
-/// Extracts all fenced code/artifact blocks from `markdown` using `shale-core`'s
-/// incremental Markdown block splitter and classifies each block with [`detect_artifact_kind`].
+/// Extracts all fenced code/artifact blocks from `markdown`, including those inside list
+/// items, and classifies each block with [`detect_artifact_kind`].
+///
+/// `content` is the code as CommonMark defines it: the indentation of the enclosing list
+/// items and of the opening fence is removed from every line. Fences inside blockquotes are
+/// not extracted.
 #[must_use]
 pub fn extract_fenced_artifacts(markdown: &str) -> Vec<DetectedArtifact> {
-    let blocks = split_markdown_blocks(markdown);
-    let mut artifacts = Vec::new();
-
-    for block in blocks {
-        if let MarkdownBlockKind::CodeFence {
-            ref language,
-            closed,
-            ..
-        } = block.kind
-        {
-            let raw = block.as_str(markdown);
-            let (raw_info, body) = split_fenced_block_body(raw, closed);
-            let effective_info = raw_info.or(language.as_deref());
-            let (norm_lang, filename) = parse_fence_info(effective_info);
-            let kind = detect_artifact_kind(effective_info, body);
-            let line_count = if body.is_empty() {
+    extract_fenced_code(markdown)
+        .into_iter()
+        .map(|block| {
+            let info = (!block.info.is_empty()).then_some(block.info);
+            let (language, filename) = parse_fence_info(info);
+            let kind = detect_artifact_kind(info, &block.content);
+            let line_count = if block.content.is_empty() {
                 0
             } else {
-                split_diff_lines(body).len()
+                split_diff_lines(&block.content).len()
             };
 
-            artifacts.push(DetectedArtifact {
+            DetectedArtifact {
                 kind,
-                language: norm_lang,
+                language,
                 filename,
-                content: body.to_owned(),
+                content: block.content,
                 line_count,
-                closed,
+                closed: block.closed,
                 start: block.start,
                 end: block.end,
-            });
-        }
-    }
-
-    artifacts
-}
-
-fn split_fenced_block_body(raw_block: &str, closed: bool) -> (Option<&str>, &str) {
-    let Some(first_nl) = raw_block.find('\n') else {
-        // Opening fence line with no newline yet (early streaming token).
-        let info = strip_opening_fence_prefix(raw_block);
-        return (info, "");
-    };
-
-    let open_line = raw_block
-        .get(..first_nl)
-        .unwrap_or("")
-        .strip_suffix('\r')
-        .unwrap_or(raw_block.get(..first_nl).unwrap_or(""));
-    let info = strip_opening_fence_prefix(open_line);
-
-    let after_open = raw_block.get(first_nl + 1..).unwrap_or("");
-    if !closed {
-        return (info, after_open);
-    }
-
-    // Strip the final closing fence line (ignoring an optional trailing newline).
-    let trimmed_end = after_open
-        .strip_suffix('\n')
-        .unwrap_or(after_open)
-        .strip_suffix('\r')
-        .unwrap_or(after_open.strip_suffix('\n').unwrap_or(after_open));
-
-    let body = match trimmed_end.rfind('\n') {
-        Some(prev_nl) => trimmed_end.get(..prev_nl).unwrap_or(""),
-        None => "",
-    };
-    let body = body.strip_suffix('\r').unwrap_or(body);
-    (info, body)
-}
-
-fn strip_opening_fence_prefix(line: &str) -> Option<&str> {
-    let trimmed = line.trim_start();
-    let first_byte = *trimmed.as_bytes().first()?;
-    if first_byte != b'`' && first_byte != b'~' {
-        return None;
-    }
-    let fence_len = trimmed.bytes().take_while(|&b| b == first_byte).count();
-    let rest = trimmed.get(fence_len..)?.trim();
-    if rest.is_empty() { None } else { Some(rest) }
+            }
+        })
+        .collect()
 }
 
 fn parse_fence_info(info: Option<&str>) -> (Option<String>, Option<String>) {

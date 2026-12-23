@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 
 use proptest::prelude::*;
+use shale_core::diff::extract_fenced_artifacts;
 use shale_core::markdown::split_markdown_blocks;
 use shale_core::math::{find_math_spans, parse_latex_detailed, render_inline_math_unicode};
 use shale_core::mermaid::parse_and_layout_mermaid;
@@ -237,5 +238,34 @@ proptest! {
         let _ = parse_latex_detailed(&joined);
         let _ = render_inline_math_unicode(&joined);
         let _ = parse_and_layout_mermaid(&joined);
+    }
+
+    #[test]
+    fn fenced_artifact_ranges_stay_ordered_and_in_bounds_for_nested_containers(
+        tokens in prop::collection::vec(
+            prop_oneof![
+                Just("```"),
+                Just("~~~"),
+                Just("- "),
+                Just("1. "),
+                Just("> "),
+                Just(" "),
+                Just("    "),
+                Just("\t"),
+                Just("\n"),
+                Just("\r\n"),
+                Just("αβγ"),
+            ],
+            0..80
+        )
+    ) {
+        let input = tokens.concat();
+        let mut previous_end = 0;
+        for artifact in extract_fenced_artifacts(&input) {
+            prop_assert!(artifact.start >= previous_end);
+            prop_assert!(artifact.start < artifact.end);
+            prop_assert!(input.get(artifact.byte_range()).is_some());
+            previous_end = artifact.end;
+        }
     }
 }

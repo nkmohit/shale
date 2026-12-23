@@ -54,7 +54,7 @@ pub struct ArtifactRevision {
     pub line_count: usize,
     /// UTF-8 byte length of `content`.
     pub byte_len: usize,
-    /// `true` when the fenced block has a closing delimiter (`false` while streaming).
+    /// `true` when the fenced block is complete (`false` while streaming).
     pub closed: bool,
     /// Inclusive UTF-8 byte start offset in the source message content.
     pub start: usize,
