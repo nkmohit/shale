@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, FixedOffset, Local, TimeZone, Utc};
 use serde_json::json;
 use shale_core::mcp::parse_scoped_tool_key;
 use shale_core::{
@@ -23,8 +23,8 @@ use shale_core::{
     MentionCategory, MentionTrigger, Message, MessageId, MessageStatus, ModelCostBreakdown,
     ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary, PromptTemplate,
     ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit,
-    ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenUsage, ToolCallId,
-    ToolCallRecord, UpdateCheckStatus, builtin_model_catalog, builtin_presets,
+    ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator, TokenUsage,
+    ToolCallId, ToolCallRecord, UpdateCheckStatus, builtin_model_catalog, builtin_presets,
     calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
     estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
     extract_tree_artifacts,
@@ -847,10 +847,86 @@ struct ActivePathCache {
     active_usage: TokenUsage,
     active_cost_usd: f64,
     history_tokens: usize,
+    streaming_tokens: Option<StreamingTokenEstimate>,
+    streaming_token_scans: u64,
     rebuild_count: u64,
 }
 
+/// Running token estimate of the message currently receiving stream deltas, so each delta
+/// updates [`ActivePathCache::history_tokens`] in `O(|delta|)` instead of rescanning the message.
+#[derive(Debug, Clone, Copy)]
+struct StreamingTokenEstimate {
+    message_id: MessageId,
+    content: TokenEstimator,
+    reasoning: TokenEstimator,
+}
+
+impl StreamingTokenEstimate {
+    fn scan(msg: &Message) -> Self {
+        Self {
+            message_id: msg.id,
+            content: TokenEstimator::from_text(&msg.content),
+            reasoning: TokenEstimator::from_text(msg.reasoning.as_deref().unwrap_or_default()),
+        }
+    }
+
+    /// Whether this estimate still describes `msg`. The length checks catch text added or
+    /// removed outside the delta path (`active_tree` is public) without rescanning it.
+    fn matches(&self, msg: &Message) -> bool {
+        self.message_id == msg.id
+            && msg.status == MessageStatus::Streaming
+            && self.content.byte_len() == msg.content.len()
+            && self.reasoning.byte_len() == msg.reasoning.as_deref().map_or(0, str::len)
+    }
+
+    fn tokens(&self) -> usize {
+        self.content
+            .tokens()
+            .saturating_add(self.reasoning.tokens())
+    }
+}
+
 impl ActivePathCache {
+    /// Appends a stream delta to `msg`, an active-path message already counted in
+    /// `history_tokens`, and applies the resulting token change.
+    ///
+    /// The first delta scans the existing message once; later ones only scan the delta.
+    fn append_stream_delta(
+        &mut self,
+        msg: &mut Message,
+        text_delta: &str,
+        reasoning_delta: Option<&str>,
+    ) {
+        let mut estimate = match self.streaming_tokens.take() {
+            Some(estimate) if estimate.matches(msg) => estimate,
+            _ => {
+                self.streaming_token_scans = self.streaming_token_scans.saturating_add(1);
+                // Entering `Streaming` can itself change the estimate, because reasoning
+                // only counts while a message is in flight.
+                let before = estimate_message_tokens(msg);
+                msg.status = MessageStatus::Streaming;
+                self.replace_history_tokens(before, estimate_message_tokens(msg));
+                StreamingTokenEstimate::scan(msg)
+            }
+        };
+
+        let before = estimate.tokens();
+        append_delta_text(msg, text_delta, reasoning_delta);
+        estimate.content.push_str(text_delta);
+        estimate
+            .reasoning
+            .push_str(reasoning_delta.unwrap_or_default());
+        self.replace_history_tokens(before, estimate.tokens());
+        self.streaming_tokens = Some(estimate);
+    }
+
+    fn replace_history_tokens(&mut self, before: usize, after: usize) {
+        self.history_tokens = self
+            .history_tokens
+            .saturating_sub(before)
+            .saturating_add(after);
+    }
+
     fn is_fresh_for(&self, tree: Option<&ConversationTree>) -> bool {
         if !self.valid {
             return false;
@@ -875,6 +951,7 @@ impl ActivePathCache {
         self.active_usage = TokenUsage::default();
         self.active_cost_usd = 0.0;
         self.history_tokens = 0;
+        self.streaming_tokens = None;
 
         match tree {
             None => {
@@ -932,6 +1009,17 @@ impl ActivePathCache {
         self.valid = true;
         self.rebuild_count = self.rebuild_count.saturating_add(1);
     }
+}
+
+/// Appends streamed text to `msg` and marks it as streaming.
+fn append_delta_text(msg: &mut Message, text_delta: &str, reasoning_delta: Option<&str>) {
+    msg.content.push_str(text_delta);
+    if let Some(reasoning_delta) = reasoning_delta {
+        msg.reasoning
+            .get_or_insert_with(String::new)
+            .push_str(reasoning_delta);
+    }
+    msg.status = MessageStatus::Streaming;
 }
 
 /// Cached immutable `Arc<str>` snapshots for a single Arena column so repeated frames
@@ -1606,6 +1694,12 @@ pub struct ShaleUiState {
     pub auto_title_conversations: bool,
     pub auto_title_mode: AutoTitleMode,
     pub show_timestamps: bool,
+    /// Optional explicit timezone offset for message header timestamps.
+    ///
+    /// When `None` (default), message headers format timestamps in the system's
+    /// local timezone (`chrono::Local`). Setting a fixed offset enables deterministic
+    /// timezone rendering in tests and previews.
+    pub timestamp_offset: Option<FixedOffset>,
     pub update_check_status: Option<String>,
     pub update_check_result: Option<UpdateCheckStatus>,
     pub global_quick_ask_shortcut: String,
@@ -1763,6 +1857,7 @@ impl Default for ShaleUiState {
             auto_title_conversations: true,
             auto_title_mode: AutoTitleMode::ActiveModel,
             show_timestamps: true,
+            timestamp_offset: None,
             update_check_status: None,
             update_check_result: None,
             global_quick_ask_shortcut: DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
@@ -2124,6 +2219,13 @@ impl ShaleUiState {
     pub fn active_history_tokens(&self) -> usize {
         self.ensure_active_path_cache();
         self.active_path_cache.borrow().history_tokens
+    }
+
+    /// Number of times a stream delta had to scan a whole message to start its running token
+    /// estimate (diagnostic/test metric). Stays at one per uninterrupted response.
+    #[must_use]
+    pub fn streaming_token_scans(&self) -> u64 {
+        self.active_path_cache.borrow().streaming_token_scans
     }
 
     /// Marks `conversation_id` as actively compacting and updates [`Self::compaction_in_progress`].
@@ -2744,37 +2846,31 @@ impl ShaleUiState {
                 let sample = (delta_tokens * 22.0).clamp(18.0, 140.0);
                 self.push_token_rate_sample(sample);
 
-                let mut matched_active = false;
-                let mut token_delta: Option<(usize, usize)> = None;
-                if let Some(tree) = &mut self.active_tree
-                    && tree.conversation().id == conversation_id
-                {
-                    if let Some(msg) = tree.get_mut(message_id) {
-                        let before = estimate_message_tokens(msg);
-                        msg.content.push_str(&text_delta);
-                        if let Some(r_delta) = reasoning_delta {
-                            msg.reasoning
-                                .get_or_insert_with(String::new)
-                                .push_str(&r_delta);
+                if self.active_conversation_id() == Some(conversation_id) {
+                    // Resolve the row first: this refreshes a stale cache from the message
+                    // as it was before the delta, so the delta is never counted twice.
+                    let row_ix = self.active_row_index(message_id);
+                    if let Some(msg) = self
+                        .active_tree
+                        .as_mut()
+                        .and_then(|tree| tree.get_mut(message_id))
+                    {
+                        if row_ix.is_some() {
+                            self.active_path_cache.get_mut().append_stream_delta(
+                                msg,
+                                &text_delta,
+                                reasoning_delta.as_deref(),
+                            );
+                        } else {
+                            append_delta_text(msg, &text_delta, reasoning_delta.as_deref());
                         }
-                        msg.status = MessageStatus::Streaming;
-                        let after = estimate_message_tokens(msg);
-                        token_delta = Some((before, after));
                     }
-                    matched_active = true;
-                }
-                if matched_active && let Some(ix) = self.active_row_index(message_id) {
-                    if !text_delta.is_empty() {
-                        self.mark_message_text_dirty(message_id);
+                    if let Some(ix) = row_ix {
+                        if !text_delta.is_empty() {
+                            self.mark_message_text_dirty(message_id);
+                        }
+                        effect.remeasure_row = Some(ix);
                     }
-                    if let Some((before, after)) = token_delta {
-                        let cache = self.active_path_cache.get_mut();
-                        cache.history_tokens = cache
-                            .history_tokens
-                            .saturating_sub(before)
-                            .saturating_add(after);
-                    }
-                    effect.remeasure_row = Some(ix);
                 }
             }
             CoreEvent::StreamFinished {
@@ -5477,6 +5573,18 @@ pub fn short_preset_label(name: &str) -> String {
 }
 
 impl ShaleUiState {
+    /// Formats a UTC message timestamp as `HH:MM` for display in message headers.
+    ///
+    /// Uses [`Self::timestamp_offset`] when explicitly configured; otherwise converts
+    /// the stored UTC timestamp into the system's local timezone without mutating it.
+    #[must_use]
+    pub fn format_message_timestamp(&self, ts: DateTime<Utc>) -> String {
+        match self.timestamp_offset {
+            Some(offset) => format_message_timestamp_in(ts, &offset),
+            None => format_message_timestamp_local(ts),
+        }
+    }
+
     /// Filters both saved [`PromptTemplate`]s (sorted by fuzzy relevance & `use_count`)
     /// and built-in slash action commands (`/fork`, `/arena`, `/system`, `/export`, `/theme`, `/clear`).
     ///
@@ -5887,6 +5995,24 @@ pub fn relative_time_short_at(ts: chrono::DateTime<Utc>, now: chrono::DateTime<U
 #[must_use]
 pub fn relative_time_short(ts: chrono::DateTime<Utc>) -> String {
     relative_time_short_at(ts, Utc::now())
+}
+
+/// Formats a UTC message timestamp as `HH:MM` in an explicit timezone.
+///
+/// Accepting an explicit [`chrono::TimeZone`] (such as [`chrono::FixedOffset`])
+/// keeps timestamp conversion tests deterministic regardless of the host timezone.
+#[must_use]
+pub fn format_message_timestamp_in<Tz: TimeZone>(ts: DateTime<Utc>, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    ts.with_timezone(tz).format("%H:%M").to_string()
+}
+
+/// Formats a UTC message timestamp as `HH:MM` in the user's local timezone.
+#[must_use]
+pub fn format_message_timestamp_local(ts: DateTime<Utc>) -> String {
+    format_message_timestamp_in(ts, &Local)
 }
 
 /// Builds a rich, realistic showcase state for demo previews and offscreen visual tests.
@@ -9021,6 +9147,158 @@ mod tests {
     }
 
     #[test]
+    fn multi_window_promote_loads_in_initiating_window_without_hijacking_other_windows() {
+        let win2_conv = Conversation::new("Window 2 Existing Chat");
+        let win2_conv_id = win2_conv.id;
+        let win2_tree = ConversationTree::new(win2_conv);
+
+        let unrelated_conv = Conversation::new("Unrelated Other Window Click");
+        let unrelated_tree = ConversationTree::new(unrelated_conv);
+
+        // Window 1 starts blank after empty-store bootstrap (`accept_initial_conversation = false`).
+        let mut win1 = ShaleUiState {
+            multi_window_scoped: true,
+            accept_initial_conversation: false,
+            ..ShaleUiState::default()
+        };
+        // Window 2 already displays its own active conversation.
+        let mut win2 = ShaleUiState {
+            multi_window_scoped: true,
+            accept_initial_conversation: false,
+            active_tree: Some(win2_tree),
+            ..ShaleUiState::default()
+        };
+
+        // 1. Arena "Continue in chat" from blank Window 1 pre-allocates `arena_id`.
+        let arena_id = ConversationId::new();
+        win1.pending_conversation_id = Some(arena_id);
+
+        // An unrelated ConversationLoaded arriving before `arena_id` must be ignored
+        // and must NOT clear `pending_conversation_id`.
+        win1.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(unrelated_tree.clone()),
+        });
+        win2.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(unrelated_tree),
+        });
+        assert!(win1.active_tree.is_none());
+        assert_eq!(win1.pending_conversation_id, Some(arena_id));
+        assert_eq!(win2.active_conversation_id(), Some(win2_conv_id));
+
+        let mut arena_conv = Conversation::new("Compare four models");
+        arena_conv.id = arena_id;
+        let mut arena_tree = ConversationTree::new(arena_conv);
+        let u1 = arena_tree
+            .insert_message(Message::user(arena_id, None, "Compare four models"))
+            .unwrap();
+        arena_tree
+            .insert_message(Message::assistant(
+                arena_id,
+                Some(u1),
+                ProviderKind::OpenAi,
+                "gpt-4.1",
+                "Winning arena answer.",
+                MessageStatus::Complete,
+            ))
+            .unwrap();
+        let arena_summary = ConversationSummary {
+            id: arena_id,
+            title: "Compare four models".into(),
+            folder_id: None,
+            pinned: false,
+            preset_id: None,
+            created_at: arena_tree.conversation().created_at,
+            updated_at: arena_tree.conversation().updated_at,
+            message_count: 2,
+            preview: Some("Winning arena answer.".into()),
+        };
+
+        let eff1 = win1.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(arena_tree.clone()),
+        });
+        win1.apply_core_event(CoreEvent::ConversationSummaryUpdated {
+            summary: arena_summary.clone(),
+        });
+        win2.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(arena_tree),
+        });
+        win2.apply_core_event(CoreEvent::ConversationSummaryUpdated {
+            summary: arena_summary,
+        });
+
+        assert_eq!(win1.active_conversation_id(), Some(arena_id));
+        assert_eq!(win1.pending_conversation_id, None);
+        assert_eq!(win1.active_message_count(), 2);
+        assert_eq!(eff1.reset_scroller, Some(2));
+        assert!(eff1.scroll_to_end);
+        assert!(win1.conversations.iter().any(|c| c.id == arena_id));
+        assert_eq!(
+            win2.active_conversation_id(),
+            Some(win2_conv_id),
+            "second window must retain its own conversation on broadcast promotion"
+        );
+        assert!(win2.conversations.iter().any(|c| c.id == arena_id));
+
+        // 2. Quick Ask "Open in full chat" from non-blank Window 1 replaces the old conversation.
+        let qa_id = ConversationId::new();
+        win1.pending_conversation_id = Some(qa_id);
+        let mut qa_conv = Conversation::new("Explain WAL checkpoints");
+        qa_conv.id = qa_id;
+        let mut qa_tree = ConversationTree::new(qa_conv);
+        let u2 = qa_tree
+            .insert_message(Message::user(qa_id, None, "Explain WAL checkpoints"))
+            .unwrap();
+        qa_tree
+            .insert_message(Message::assistant(
+                qa_id,
+                Some(u2),
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                "Checkpoints copy frames back to the main DB.",
+                MessageStatus::Complete,
+            ))
+            .unwrap();
+        let qa_summary = ConversationSummary {
+            id: qa_id,
+            title: "Explain WAL checkpoints".into(),
+            folder_id: None,
+            pinned: false,
+            preset_id: None,
+            created_at: qa_tree.conversation().created_at,
+            updated_at: qa_tree.conversation().updated_at,
+            message_count: 2,
+            preview: Some("Checkpoints copy frames back to the main DB.".into()),
+        };
+
+        let eff2 = win1.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(qa_tree.clone()),
+        });
+        win1.apply_core_event(CoreEvent::ConversationSummaryUpdated {
+            summary: qa_summary.clone(),
+        });
+        win2.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(qa_tree),
+        });
+        win2.apply_core_event(CoreEvent::ConversationSummaryUpdated {
+            summary: qa_summary,
+        });
+
+        assert_eq!(win1.active_conversation_id(), Some(qa_id));
+        assert_eq!(win1.pending_conversation_id, None);
+        assert_eq!(eff2.reset_scroller, Some(2));
+        assert!(eff2.scroll_to_end);
+        assert_eq!(
+            win1.active_tree.as_ref().unwrap().current_active_path()[1].content,
+            "Checkpoints copy frames back to the main DB."
+        );
+        assert_eq!(
+            win2.active_conversation_id(),
+            Some(win2_conv_id),
+            "second window must still retain its own conversation after second promotion"
+        );
+    }
+
+    #[test]
     fn zoom_scale_steps_in_5_percent_increments_across_85_to_140() {
         let mut state = ShaleUiState::default();
         assert!((state.ui_font_scale - 1.0).abs() < 1e-6);
@@ -9191,6 +9469,151 @@ mod tests {
         assert!(
             with_custom.breakdown.system_tokens > with_preset.breakdown.system_tokens,
             "model_params.system_prompt must be reflected in next_turn_context_budget"
+        );
+    }
+
+    /// Loads a two-message thread whose assistant reply is mid-stream with the given text.
+    fn streaming_state(
+        content: &str,
+        reasoning: Option<&str>,
+    ) -> (ShaleUiState, ConversationId, MessageId) {
+        let conv = Conversation::new("Streaming tokens");
+        let conv_id = conv.id;
+        let user = Message::user(conv_id, None, "Explain incremental estimates.");
+        let mut reply = Message::assistant(
+            conv_id,
+            Some(user.id),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            content,
+            MessageStatus::Streaming,
+        );
+        reply.reasoning = reasoning.map(str::to_owned);
+        let reply_id = reply.id;
+        let mut state = ShaleUiState::default();
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(ConversationTree::from_messages(conv, vec![user, reply]).expect("tree")),
+        });
+        (state, conv_id, reply_id)
+    }
+
+    fn rescanned_history_tokens(state: &ShaleUiState) -> usize {
+        state
+            .active_messages()
+            .into_iter()
+            .map(estimate_message_tokens)
+            .sum()
+    }
+
+    #[test]
+    fn stream_deltas_keep_history_tokens_equal_to_a_full_rescan() {
+        let (mut state, conv_id, reply_id) = streaming_state("", None);
+        let rebuilds = state.active_path_cache_rebuilds();
+
+        // Deltas split words, digit runs, operators, indentation, and CRLF pairs.
+        let deltas = [
+            ("", Some("Consider the incremen")),
+            ("", Some("talisation of 12")),
+            ("inter", Some("3456 tokens.\r")),
+            ("nationalization ", None),
+            ("  ", Some("\n    done")),
+            ("      let x =", None),
+            ("= 1234", None),
+            ("5678;\r", None),
+            ("\n\u{fc}\u{e9}", None),
+            ("\u{e8}\u{4e16}\u{754c}\u{1f980}", None),
+        ];
+        for (text, reasoning) in deltas {
+            let effect = state.apply_core_event(CoreEvent::StreamDelta {
+                conversation_id: conv_id,
+                message_id: reply_id,
+                text_delta: text.into(),
+                reasoning_delta: reasoning.map(str::to_owned),
+            });
+            assert_eq!(effect.remeasure_row, Some(1));
+            assert_eq!(
+                state.active_history_tokens(),
+                rescanned_history_tokens(&state),
+                "history_tokens drifted after {text:?} / {reasoning:?}"
+            );
+        }
+        assert_eq!(state.streaming_token_scans(), 1);
+
+        // A delta that finds the cache stale must not be counted twice.
+        state
+            .active_tree
+            .as_mut()
+            .and_then(|tree| tree.get_mut(reply_id))
+            .expect("reply")
+            .content
+            .push_str(" edited");
+        state.invalidate_active_path_cache();
+        let more = |text: &str| CoreEvent::StreamDelta {
+            conversation_id: conv_id,
+            message_id: reply_id,
+            text_delta: text.into(),
+            reasoning_delta: None,
+        };
+        state.apply_core_event(more(" and continued"));
+        assert_eq!(
+            state.active_history_tokens(),
+            rescanned_history_tokens(&state)
+        );
+        assert_eq!(state.active_path_cache_rebuilds(), rebuilds + 1);
+
+        // Finishing drops reasoning from the estimate; a late delta counts it again.
+        state.apply_core_event(CoreEvent::StreamFinished {
+            conversation_id: conv_id,
+            message_id: reply_id,
+            usage: None,
+            latency: None,
+            status: MessageStatus::Complete,
+        });
+        assert_eq!(
+            state.active_history_tokens(),
+            rescanned_history_tokens(&state)
+        );
+        state.apply_core_event(more(" late"));
+        assert_eq!(
+            state.active_history_tokens(),
+            rescanned_history_tokens(&state)
+        );
+    }
+
+    #[test]
+    fn stream_delta_cost_does_not_grow_with_message_length() {
+        // Median time to apply one fixed-size delta to a reply that already holds `bytes` of
+        // content and twice as much reasoning.
+        let median_delta_time = |bytes: usize| {
+            let text = "streamed words ".repeat(bytes / 15);
+            let (mut state, conv_id, reply_id) = streaming_state(&text, Some(&text.repeat(2)));
+            let mut apply = || {
+                let event = CoreEvent::StreamDelta {
+                    conversation_id: conv_id,
+                    message_id: reply_id,
+                    text_delta: "next words of the reply".into(),
+                    reasoning_delta: Some("next words of the reasoning".into()),
+                };
+                let started = std::time::Instant::now();
+                state.apply_core_event(event);
+                started.elapsed()
+            };
+            // The first delta scans the existing text once to start the running estimate.
+            apply();
+            let mut samples: Vec<_> = (0..101).map(|_| apply()).collect();
+            samples.sort_unstable();
+            assert_eq!(state.streaming_token_scans(), 1);
+            samples[samples.len() / 2]
+        };
+
+        let short = median_delta_time(1_000);
+        let long = median_delta_time(1_000_000);
+        println!("median StreamDelta: 3 KB reply {short:?}, 3 MB reply {long:?}");
+        // Rescanning would make the long reply about 1000x slower (milliseconds per delta).
+        // The fixed allowance absorbs scheduler noise on loaded CI runners.
+        assert!(
+            long < short * 10 + std::time::Duration::from_micros(500),
+            "per-delta cost grew with message length: {short:?} -> {long:?}"
         );
     }
 
@@ -9771,5 +10194,58 @@ mod tests {
         assert_eq!(off_branch_effect.remeasure_row, Some(second_oldest_row));
         assert!(off_branch_effect.extra_remeasure_rows.is_empty());
         assert_eq!(off_branch_effect.remeasure_rows(), vec![second_oldest_row]);
+    }
+
+    #[test]
+    fn message_timestamp_converts_fractional_hour_and_midnight_offsets() {
+        let ist = FixedOffset::east_opt(5 * 3600 + 30 * 60).expect("UTC+05:30");
+        let npt = FixedOffset::east_opt(5 * 3600 + 45 * 60).expect("UTC+05:45");
+        let nst = FixedOffset::west_opt(3 * 3600 + 30 * 60).expect("UTC-03:30");
+        let pst = FixedOffset::west_opt(8 * 3600).expect("UTC-08:00");
+        let utc_zero = FixedOffset::east_opt(0).expect("UTC+00:00");
+
+        // Exact issue #363 scenario: 17:46 UTC in Asia/Kolkata (+05:30) displays 23:16.
+        let ts_evening = Utc.with_ymd_and_hms(2026, 12, 19, 17, 46, 0).unwrap();
+        assert_eq!(format_message_timestamp_in(ts_evening, &ist), "23:16");
+        assert_eq!(format_message_timestamp_in(ts_evening, &utc_zero), "17:46");
+
+        // Forward midnight rollover across a fractional-hour offset (+05:30 and +05:45).
+        let ts_late_utc = Utc.with_ymd_and_hms(2026, 12, 19, 20, 45, 0).unwrap();
+        assert_eq!(format_message_timestamp_in(ts_late_utc, &ist), "02:15");
+        let ts_midnight_boundary = Utc.with_ymd_and_hms(2026, 12, 19, 18, 30, 0).unwrap();
+        assert_eq!(
+            format_message_timestamp_in(ts_midnight_boundary, &ist),
+            "00:00"
+        );
+        assert_eq!(
+            format_message_timestamp_in(ts_midnight_boundary, &npt),
+            "00:15"
+        );
+
+        // Backward midnight rollover across negative fractional and whole-hour offsets.
+        let ts_early_utc = Utc.with_ymd_and_hms(2026, 12, 19, 2, 15, 0).unwrap();
+        assert_eq!(format_message_timestamp_in(ts_early_utc, &nst), "22:45");
+        let ts_early_pst = Utc.with_ymd_and_hms(2026, 12, 19, 3, 5, 0).unwrap();
+        assert_eq!(format_message_timestamp_in(ts_early_pst, &pst), "19:05");
+
+        // Local helper matches chrono::Local directly.
+        assert_eq!(
+            format_message_timestamp_local(ts_evening),
+            ts_evening.with_timezone(&Local).format("%H:%M").to_string()
+        );
+
+        // ShaleUiState honors explicit timestamp_offset and falls back to Local without
+        // altering the stored UTC timestamp on Message.
+        let mut msg = Message::user(ConversationId::new(), None, "Check timestamp");
+        msg.created_at = ts_evening;
+
+        let mut state = ShaleUiState::default();
+        assert_eq!(
+            state.format_message_timestamp(msg.created_at),
+            format_message_timestamp_local(ts_evening)
+        );
+        state.timestamp_offset = Some(ist);
+        assert_eq!(state.format_message_timestamp(msg.created_at), "23:16");
+        assert_eq!(msg.created_at, ts_evening);
     }
 }
