@@ -10,6 +10,8 @@ Shale includes a native Rust MCP client (`shale-mcp`) supporting both **stdio** 
 
 Manage servers from **Settings → MCP Servers** or toggle enabled servers per session from the right **Inspector** (`⌘I` / `Ctrl+I`). You can also import existing MCP server configurations directly in **Settings → MCP Servers** via one-click buttons for **Claude Desktop**, **Cursor**, **VS Code**, and **Zed**, or by entering a custom JSON path (**Import file** / **Settings → Data → Import External IDE / App Config**). Servers can also be bound to an [Assistant Preset](KEYBINDINGS.md#assistant-presets) via `AssistantPreset.enabled_mcp_servers`.
 
+Importing never replaces a server you already have. If an imported server's id is taken, it is added under the next free id (`github` becomes `github-2`) and a warning names it. Imported servers never reuse stored secrets or saved **Always allow** approvals: an empty `env` or `headers` value means no secret. Importing an unchanged definition again adds nothing.
+
 Each server is represented by `shale_core::mcp::McpServerConfig`:
 
 ```json
@@ -36,7 +38,7 @@ Runs a local MCP server as a child process speaking newline-delimited JSON-RPC 2
 | GUI `PATH` resolution | Augments minimal desktop `PATH` with `/opt/homebrew/bin`, `/usr/local/bin`, `~/.cargo/bin`, and `~/.local/bin` |
 | Framing | Compact UTF-8 JSON per line (`\n`); `stdout` lines capped at `4 MiB`; non-JSON startup banners are logged at debug and skipped |
 | `stderr` handling | Continuously drained by a dedicated task into a bounded `64 KiB` (200-line) diagnostic ring buffer; never parsed as JSON-RPC |
-| Lifecycle & shutdown | `.kill_on_drop(true)`; on disconnect closes `stdin`, waits up to `500 ms`, then explicitly kills and reaps the child |
+| Lifecycle & shutdown | `.kill_on_drop(true)`; on disconnect closes `stdin`, waits up to `500 ms`, then explicitly kills and reaps the child. If a termination signal has to force Shale to exit, it first sends `SIGKILL` to the process group of every running server. If Shale itself is killed or crashes, Linux sends the server `SIGTERM` (`PR_SET_PDEATHSIG`) and Windows closes its Job Object; macOS has no equivalent |
 
 ### Streamable HTTP Transport (`"type": "http"`)
 
@@ -97,13 +99,13 @@ flowchart LR
 
 - **Deny-by-default**: Every `ToolCallRecord` starts in `ToolApprovalState::Pending`. Server-declared tool annotations (such as `annotations.readOnlyHint`) are untrusted metadata and **never** auto-approve execution.
 - **Server-reported hints**: While a call is pending, the card shows the tool's `title` next to its raw name and badges taken from its annotations: **Destructive** (`destructiveHint: true`, or `readOnlyHint: false` without an explicit `destructiveHint: false`), **Read-only** and **Open-world**. A destructive tool also gets a danger-colored border. If a tool claims to be both read-only and destructive, only the warning is shown. The card marks all of this as reported by the server and not verified. A tool without annotations gets no badge, which does not mean that it is safe.
-- **Definition-bound "Always allow"**: A grant is bound to the tool's input schema, title, annotations and output schema. If the server changes any of them, the grant is revoked and Shale asks again.
 - **Output schema validation**: If a tool declares an `outputSchema`, Shale checks `structuredContent` against it. A result that does not conform is marked as an error, with a note that the tool did run, and its content is kept. References to other documents are never fetched, and evaluation has a fixed step budget. A result that cannot be fully checked within these limits, or that has no `structuredContent`, is passed on unchanged and logged as unverified. An `outputSchema` over the size or depth limit is ignored.
 - **Full argument inspection**: The inline approval card displays the server ID, tool name, any server-reported title and hints, and full pretty-printed JSON arguments before you decide.
+- **Definition-bound "Always allow"**: Turning on **Always allow** for a tool is saved per `(server_id, tool_name)` together with a SHA-256 fingerprint of the tool's definition and the server's transport. The definition is the input schema, title, annotations and output schema. The transport is the command, arguments, and environment variable names, or the URL without its query and the header names. If the server changes any part of the definition while it is connected, the grant is revoked and Shale asks again. After a restart, a reconnect, or a preferences save, the grant is applied only if both still match. If the definition or the transport changed or the tool is gone, the saved grant is removed, and Shale says so and asks again. Grants saved by versions that did not record this also ask again once. Secret values are not part of the fingerprint. Editing or deleting a server in Settings always removes its grants. Whether a call may run without asking is decided only in the engine, against the grants that are active at that moment. The list in a window is for display. Turning **Always allow** off takes effect immediately in every window, even while other settings are still being saved. A call that was approved automatically but has not been sent yet is asked about again. If a change to **Always allow** cannot be saved, Shale shows an error and asks before each call of that tool. A grant that was turned off or removed can then still be on disk. The next preferences change that is saved removes it, but if Shale restarts before that, the tool is allowed again when its definition and transport match the saved grant.
 - **Single-use transitions**: Only `Pending → Approved` and `Pending → Denied` are valid decisions. Duplicate, unknown, or already-decided `ToolCallId`s are rejected. Stopping a call that has already been dispatched does not deny it; the record becomes `Cancelled`.
 - **Unknown tool & size validation**: Tool names not present in the server's `tools/list` catalog and serialized argument payloads exceeding `256 KiB` (or JSON nesting depth `> 32`) are rejected before execution.
 - **Clean denial & cancellation**: Clicking **Deny** on the approval card—or cancelling the stream (`⌘.` / `Ctrl+.`) while an approval is pending—never contacts the MCP server and returns `"User denied this tool call: <reason>"` (`is_error: true`) so the conversation stays coherent. Stopping generation after `tools/call` has started sends `notifications/cancelled` (`reason: "user cancelled"`) and records `"cancelled after start; may have side effects"` (`Cancelled`, not `Denied`).
-- **Timeouts & output bounds**: Each `tools/call` defaults to a `60 s` timeout (clamped up to `600 s` max, sending `notifications/cancelled` on expiry). Tool outputs are capped at `512 KiB` on a clean UTF-8 character boundary with a `"[truncated]"` marker, and tool loops are bounded to prevent runaway turns.
+- **Timeouts & output bounds**: Each `tools/call` defaults to a `60 s` timeout (clamped up to `600 s` max, sending `notifications/cancelled` on expiry). Tool outputs are capped at `512 KiB` on a clean UTF-8 character boundary with a `"[truncated]"` marker, and tool loops are bounded to prevent runaway turns. The copy sent back to the model has a smaller budget: about a quarter of the model's context window in total, at most about 50,000 tokens (`128 KiB` when the window is unknown). When a new round exceeds it, the largest older outputs are shortened first, with some room to spare so that the next requests keep a stable prefix for provider prompt caching. Older outputs are omitted, oldest first, only when too many would have to share the budget. Stored and displayed outputs are not affected.
 - **Cross-provider tool names**: Because providers restrict tool identifiers to `^[a-zA-Z0-9_-]{1,64}$`, Shale deterministically maps each tool to `{server_slug}__{tool}` (sanitized and length-bounded with a reverse lookup map back to `(server_id, real_tool_name)`).
 
 ---
@@ -112,13 +114,23 @@ flowchart LR
 
 ### Why LLM API Keys Are Never Inherited
 
-Desktop AI apps commonly have `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, or `OPENROUTER_API_KEY` set in the user's shell environment. If an MCP stdio server inherited the parent process environment, any third-party tool server could silently read your LLM credentials.
+Desktop AI apps commonly have `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, or `OPENROUTER_API_KEY` set in the user's shell environment. If an MCP stdio server inherited the parent process environment, any third-party tool server would receive your LLM credentials without asking for them.
 
 Shale prevents this at process spawn:
 
 1. `shale-mcp` calls **`.env_clear()`** on every `tokio::process::Command`.
-2. It passes **only** a minimal allowlist of safe host variables required for executables to function: `PATH` (augmented for GUI launches), `HOME`, `USER`, `LANG`, `LC_*`, `TERM`, `TMPDIR`, and `XDG_*`.
+2. It passes **only** a minimal allowlist of safe host variables required for executables to function: `PATH` (augmented for GUI launches), `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_*`, `TERM`, `TMPDIR`, and `XDG_*`. On Windows, variable names are matched case-insensitively (the host variable is usually spelled `Path`) and the list also covers the MCP SDK defaults such as `PATHEXT`, `USERNAME`, `USERPROFILE`, `APPDATA`, `PROGRAMFILES`, `SYSTEMDRIVE`, and `WINDIR`.
+   On Linux and BSD it also passes the variables that a server needs to reach the desktop session: `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`, `DBUS_SESSION_BUS_ADDRESS`, and `SSH_AUTH_SOCK`. They hold addresses and paths, not keys. A server can use them to open windows, ask a running SSH agent to sign, and reach session services.
 3. It then merges **only** the explicit `env` map configured for that specific MCP server.
+
+### Install Only Servers That You Trust
+
+A clean environment keeps keys from being handed to a server by accident. **It is not a sandbox.** A local (stdio) MCP server is a program that runs with all the rights of your user account, from the moment it starts and without waiting for a tool call to be approved. It can read your files and use the network. On Linux it can also:
+
+- **Reach the session keyring, including Shale's own keys.** Shale stores provider API keys and MCP credentials in the Secret Service (GNOME Keyring or KWallet) on the session bus. While the keyring is unlocked, other programs of the same user can usually read those entries.
+- **Reach other windows on X11, including Shale's approval card.** An X11 program can read the screen and the keyboard, and can send clicks and keys to other windows, so it could approve a tool call itself. Wayland does not normally allow this between native Wayland windows.
+
+Withholding the desktop session variables would not prevent either. The session bus and display sockets are at well-known paths, and a program can usually read the environment of other programs of the same user, including Shale's. Install only servers that you trust as much as any other program on your computer, or run them under a separate user account, in a virtual machine or in a container.
 
 ### Secret Storage for MCP Credentials
 

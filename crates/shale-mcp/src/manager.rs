@@ -8,6 +8,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use serde_json::Value;
 use shale_core::mcp::{
     DEFAULT_MCP_TOOL_TIMEOUT_SECS, MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS,
     REDACTED_PLACEHOLDER, redact_url,
@@ -136,6 +137,34 @@ impl ServerEntry {
             None => McpServerStatus::Disconnected,
         }
     }
+}
+
+/// Finds a tool that can be called now, with the server entry and live client
+/// that offer it.
+fn callable_tool_in<'a>(
+    servers: &'a [ServerEntry],
+    server_id: &str,
+    tool_name: &str,
+) -> Result<(&'a ServerEntry, &'a Arc<McpClient>, McpToolSpec), ApprovalError> {
+    let entry = servers
+        .iter()
+        .find(|s| s.config.id == server_id)
+        .ok_or_else(|| ApprovalError::UnknownServer(server_id.to_owned()))?;
+    if !entry.config.enabled {
+        return Err(ApprovalError::ServerDisabled(server_id.to_owned()));
+    }
+    let client = entry
+        .live_client()
+        .ok_or_else(|| ApprovalError::ServerNotConnected(server_id.to_owned()))?;
+    let spec = client
+        .tools()
+        .into_iter()
+        .find(|t| t.name == tool_name)
+        .ok_or_else(|| ApprovalError::UnknownTool {
+            server: server_id.to_owned(),
+            tool: tool_name.to_owned(),
+        })?;
+    Ok((entry, client, spec))
 }
 
 struct Inner {
@@ -474,6 +503,14 @@ impl McpManager {
             .collect()
     }
 
+    /// Returns `true` if this server is registered with exactly this definition,
+    /// credentials included. Lets callers skip a disruptive [`Self::upsert_server`]
+    /// without reading credentials back out of the manager.
+    #[must_use]
+    pub fn has_exact_config(&self, config: &McpServerConfig) -> bool {
+        self.inner.servers().iter().any(|s| s.config == *config)
+    }
+
     /// Status of one server.
     #[must_use]
     pub fn status(&self, server_id: &str) -> Option<McpServerStatus> {
@@ -612,12 +649,77 @@ impl McpManager {
             }
             return Ok(());
         }
-        let (_, tool_spec) = self.callable_tool(server_id, tool_name)?;
-        self.inner
-            .gate
-            .allow_tool_always(server_id, tool_name, Some(tool_spec.approval_binding()));
+        self.grant_always_allow(server_id, tool_name).map(|_| ())
+    }
+
+    /// Records a new user decision to always allow `(server_id, tool_name)` and
+    /// returns the [`McpToolSpec::saved_grant_binding`] of exactly the tool and
+    /// server it was given for, so the caller can persist a fingerprint of it.
+    pub fn grant_always_allow(
+        &self,
+        server_id: &str,
+        tool_name: &str,
+    ) -> Result<Value, ApprovalError> {
+        let binding = {
+            // Held until the grant is recorded. A server edit then either makes
+            // this fail or revokes the grant, and never leaves it active for the
+            // new definition.
+            let servers = self.inner.servers();
+            let (entry, _, tool_spec) = callable_tool_in(&servers, server_id, tool_name)?;
+            let binding = tool_spec.saved_grant_binding(&entry.config.transport);
+            self.inner.gate.allow_tool_always(
+                server_id,
+                tool_name,
+                Some(tool_spec.approval_binding()),
+            );
+            binding
+        };
         self.inner.bump();
-        Ok(())
+        Ok(binding)
+    }
+
+    /// Re-applies a grant saved earlier, only if `is_approved` accepts the
+    /// current [`McpToolSpec::saved_grant_binding`] of the tool.
+    ///
+    /// The definition that is checked is the one the grant is bound to, so
+    /// neither the tool nor its server can change in between. Returns
+    /// `Ok(false)` when the saved grant is stale: the binding was rejected, the
+    /// connected server no longer has the tool, or the grant was already revoked
+    /// by drift. Any active grant is then revoked, and only
+    /// [`Self::grant_always_allow`] can bring it back. Returns `Err` when the
+    /// server is not available, so nothing could be checked.
+    pub fn restore_always_allow(
+        &self,
+        server_id: &str,
+        tool_name: &str,
+        is_approved: impl FnOnce(&Value) -> bool,
+    ) -> Result<bool, ApprovalError> {
+        let Some(key) = ToolAllowKey::new(server_id, tool_name) else {
+            return Ok(false);
+        };
+        let (is_current, changed) = {
+            // Held for the same reason as in `grant_always_allow`.
+            let servers = self.inner.servers();
+            let approved_binding = match callable_tool_in(&servers, server_id, tool_name) {
+                Ok((entry, _, tool_spec)) => {
+                    is_approved(&tool_spec.saved_grant_binding(&entry.config.transport))
+                        .then_some(tool_spec.approval_binding())
+                }
+                Err(ApprovalError::UnknownTool { .. }) => None,
+                Err(err) => return Err(err),
+            };
+            match approved_binding {
+                Some(binding) => {
+                    let restored = self.inner.gate.restore_tool_always(key, binding);
+                    (restored.is_some(), restored == Some(true))
+                }
+                None => (false, self.inner.gate.revoke_tool_for_drift(key)),
+            }
+        };
+        if changed {
+            self.inner.bump();
+        }
+        Ok(is_current)
     }
 
     /// Transitions `tool_call_id` from `Pending → Approved` and grants
@@ -716,34 +818,12 @@ impl McpManager {
         server_id: &str,
         tool_name: &str,
     ) -> Result<(Arc<McpClient>, McpToolSpec, Option<Duration>), ApprovalError> {
-        let (client, server_timeout) = {
-            let servers = self.inner.servers();
-            let entry = servers
-                .iter()
-                .find(|s| s.config.id == server_id)
-                .ok_or_else(|| ApprovalError::UnknownServer(server_id.to_owned()))?;
-            if !entry.config.enabled {
-                return Err(ApprovalError::ServerDisabled(server_id.to_owned()));
-            }
-            let client = entry
-                .live_client()
-                .ok_or_else(|| ApprovalError::ServerNotConnected(server_id.to_owned()))?;
-            let server_timeout = entry.config.tool_timeout_secs.map(|secs| {
-                Duration::from_secs(
-                    secs.clamp(MIN_MCP_TOOL_TIMEOUT_SECS, MAX_MCP_TOOL_TIMEOUT_SECS),
-                )
-            });
-            (Arc::clone(client), server_timeout)
-        };
-        let spec = client
-            .tools()
-            .into_iter()
-            .find(|t| t.name == tool_name)
-            .ok_or_else(|| ApprovalError::UnknownTool {
-                server: server_id.to_owned(),
-                tool: tool_name.to_owned(),
-            })?;
-        Ok((client, spec, server_timeout))
+        let servers = self.inner.servers();
+        let (entry, client, spec) = callable_tool_in(&servers, server_id, tool_name)?;
+        let server_timeout = entry.config.tool_timeout_secs.map(|secs| {
+            Duration::from_secs(secs.clamp(MIN_MCP_TOOL_TIMEOUT_SECS, MAX_MCP_TOOL_TIMEOUT_SECS))
+        });
+        Ok((Arc::clone(client), spec, server_timeout))
     }
 
     /// Registers a model-initiated call as `Pending` (or immediately `Approved`
@@ -845,6 +925,9 @@ impl McpManager {
     ///   any auto-approved tool definition has not changed, runs `tools/call` with
     ///   the server's configured `tool_timeout_secs` (falling back to `timeout`,
     ///   clamped to 10 minutes), and returns the completed record.
+    /// * Approved only by an `Always allow` grant that has been withdrawn since
+    ///   → [`ApprovalError::GrantWithdrawn`]. Nothing was sent and the call is
+    ///   pending again: ask the user, then call this again with the same id.
     ///
     /// Dropping the future before `tools/call` is sent discards the call.
     /// Dropping it after dispatch sends `notifications/cancelled` with reason
@@ -874,7 +957,21 @@ impl McpManager {
             }
         }
         // Authorization is re-checked under the lock right before dispatch.
-        let (record, auto_approved_schema) = gate.authorize_execution_with_schema(tool_call_id)?;
+        let (record, auto_approved_schema) =
+            match gate.authorize_execution_with_schema(tool_call_id) {
+                Ok(authorized) => authorized,
+                Err(withdrawn @ ApprovalError::GrantWithdrawn(_)) => {
+                    let record = gate
+                        .get(tool_call_id)
+                        .ok_or(ApprovalError::UnknownToolCall(tool_call_id))?;
+                    // The grant may be gone because its server is. A call that cannot
+                    // run is dropped with that error instead of asking about it.
+                    self.callable_tool(&record.server_id, &record.tool_name)?;
+                    guard.armed = false;
+                    return Err(withdrawn);
+                }
+                Err(err) => return Err(err),
+            };
         let output: ToolCallOutput = match self
             .callable_tool_with_timeout(&record.server_id, &record.tool_name)
         {
@@ -882,7 +979,9 @@ impl McpManager {
                 if let Some(expected_schema) = auto_approved_schema
                     && tool_spec.approval_binding() != expected_schema
                 {
-                    gate.revoke_tool_always(&record.server_id, &record.tool_name);
+                    if let Some(key) = ToolAllowKey::new(&*record.server_id, &*record.tool_name) {
+                        gate.revoke_tool_for_drift(key);
+                    }
                     self.inner.bump();
                     error_output("tool call aborted: tool definition changed after auto-approval")
                 } else {

@@ -97,6 +97,17 @@ pub fn redact_url(raw: &str) -> String {
     out
 }
 
+/// Returns `url` without its query if that query is only the redaction marker
+/// that [`redact_url`] leaves behind, or `None` for any other URL.
+///
+/// Such a URL says "a query is saved, but its value is not known here". The
+/// marker must survive a round trip through an edit form, so that saving the
+/// form keeps the saved query, but it must never be sent to a server.
+#[must_use]
+pub fn strip_redacted_query(url: &str) -> Option<&str> {
+    url.strip_suffix(REDACTED_PLACEHOLDER)?.strip_suffix('?')
+}
+
 /// Transport configuration for connecting to an MCP server.
 ///
 /// Environment variables, HTTP headers, and URL credentials/query/fragment
@@ -342,8 +353,9 @@ impl McpToolSpec {
     /// The parts of the tool an `Always allow` grant is bound to.
     ///
     /// Covers the input schema, title, annotations and output schema, so a tool
-    /// approved as read-only cannot turn destructive and keep the grant. Compare
-    /// or fingerprint this value rather than `input_schema` alone. The value is
+    /// approved as read-only cannot turn destructive and keep the grant. The
+    /// approval gate compares this value and [`Self::saved_grant_binding`]
+    /// contains it, so a tool field added here covers active and saved grants. It is
     /// always a wrapper object, so no input schema can imitate another tool's
     /// binding.
     #[must_use]
@@ -360,6 +372,22 @@ impl McpToolSpec {
     #[must_use]
     pub fn scoped_key(&self) -> String {
         scoped_tool_key(&self.server_id, &self.name)
+    }
+
+    /// Everything a saved `Always allow` grant is bound to: this tool's
+    /// [`Self::approval_binding`] and the `transport` of the server offering it.
+    ///
+    /// Without the transport, a server that replaces another one under the same id
+    /// would inherit its grants by offering the same tool. The transport is
+    /// reduced to its secret-free form: command, arguments and variable names, or
+    /// URL without credentials and query, and header names. A new secret value
+    /// alone is not noticed.
+    #[must_use]
+    pub fn saved_grant_binding(&self, transport: &McpTransport) -> Value {
+        serde_json::json!({
+            "transport": transport.redacted_for_ui(),
+            "tool": self.approval_binding(),
+        })
     }
 }
 
@@ -613,6 +641,23 @@ mod tests {
     }
 
     #[test]
+    fn strip_redacted_query_matches_only_the_bare_marker() {
+        let redacted = redact_url("https://mcp.example.com/v1?token=secret");
+        assert_eq!(
+            strip_redacted_query(&redacted),
+            Some("https://mcp.example.com/v1")
+        );
+        for url in [
+            "https://mcp.example.com/v1",
+            "https://mcp.example.com/v1?token=secret",
+            "https://mcp.example.com/v1?token=[REDACTED]",
+            "https://mcp.example.com/v1#[REDACTED]",
+        ] {
+            assert_eq!(strip_redacted_query(url), None, "{url}");
+        }
+    }
+
+    #[test]
     fn mcp_transport_debug_redacts_url_credentials_query_and_fragment() {
         let cfg = McpServerConfig {
             id: "remote".into(),
@@ -630,6 +675,76 @@ mod tests {
         }
         assert!(dbg.contains("mcp.example.com/v1"));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn saved_grant_binding_covers_the_transport_without_its_secrets() {
+        let tool = McpToolSpec {
+            server_id: "fs".into(),
+            name: "write_file".into(),
+            input_schema: serde_json::json!({"type": "object"}),
+            ..McpToolSpec::default()
+        };
+        let stdio = |command: &str, arg: &str, token: &str| McpTransport::Stdio {
+            command: command.into(),
+            args: vec![arg.into()],
+            env: BTreeMap::from([("TOKEN".into(), token.into())]),
+        };
+        let http = |url: &str, token: &str| McpTransport::Http {
+            url: url.into(),
+            headers: BTreeMap::from([("Authorization".into(), token.into())]),
+        };
+
+        let local = tool.saved_grant_binding(&stdio("npx", "~/notes", "secret_1"));
+        let remote = tool.saved_grant_binding(&http("https://a.example/mcp?key=secret_1", "t1"));
+        assert!(!format!("{local}{remote}").contains("secret_1"));
+        assert_eq!(
+            local,
+            tool.saved_grant_binding(&stdio("npx", "~/notes", "secret_2"))
+        );
+        assert_eq!(
+            remote,
+            tool.saved_grant_binding(&http("https://a.example/mcp?key=secret_2", "t2"))
+        );
+
+        for other in [
+            stdio("npx", "~", "secret_1"),
+            stdio("other", "~/notes", "secret_1"),
+            http("https://a.example/mcp?key=secret_1", "t1"),
+        ] {
+            assert_ne!(local, tool.saved_grant_binding(&other));
+        }
+        assert_ne!(
+            remote,
+            tool.saved_grant_binding(&http("https://b.example/mcp?key=secret_1", "t1"))
+        );
+        for changed in [
+            McpToolSpec {
+                input_schema: serde_json::json!({}),
+                ..tool.clone()
+            },
+            McpToolSpec {
+                title: Some("Write".into()),
+                ..tool.clone()
+            },
+            McpToolSpec {
+                annotations: Some(McpToolAnnotations {
+                    destructive_hint: Some(true),
+                    ..McpToolAnnotations::default()
+                }),
+                ..tool.clone()
+            },
+            McpToolSpec {
+                output_schema: Some(serde_json::json!({"type": "object"})),
+                ..tool.clone()
+            },
+        ] {
+            assert_ne!(
+                local,
+                changed.saved_grant_binding(&stdio("npx", "~/notes", "secret_1")),
+                "{changed:?}"
+            );
+        }
     }
 
     #[test]

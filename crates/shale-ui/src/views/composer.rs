@@ -32,8 +32,8 @@ use crate::theme::{
 use crate::views::{ShaleRootView, keyed_focus_handle};
 
 /// Center pane width below which the composer toolbar uses compact pill widths.
-const COMPACT_TOOLBAR_WIDTH: f32 = 640.0;
-/// Center pane width below which the composer toolbar hides secondary chip text.
+const COMPACT_TOOLBAR_WIDTH: f32 = 680.0;
+/// Center pane width below which the composer toolbar uses ultra-compact pill widths.
 const ULTRA_COMPACT_TOOLBAR_WIDTH: f32 = 540.0;
 /// Fixed width (px) of the composer model picker pill at standard widths.
 const COMPOSER_MODEL_PILL_WIDTH: f32 = 188.0;
@@ -1320,20 +1320,28 @@ impl ShaleRootView {
             )
             .child(
                 h_flex()
-                    .h(px(32.))
+                    .id("composer-toolbar")
+                    .test_support()
+                    .w_full()
+                    .min_h(px(32.))
                     .px_2()
                     .pb_1()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.))
+                    .flex_wrap()
+                    .gap_x(px(8.))
+                    .gap_y(px(6.))
                     .min_w_0()
                     .child(
-                        // Left controls: paperclip attach, model picker, preset pill, MCP toggle
+                        // Left controls: paperclip attach, model picker, preset pill, MCP toggle, RAG toggle
                         h_flex()
-                            .flex_1()
+                            .id("composer-toolbar-left")
+                            .test_support()
                             .min_w_0()
-                            .overflow_hidden()
-                            .gap(px(6.))
+                            .max_w_full()
+                            .flex_wrap()
+                            .gap_x(px(6.))
+                            .gap_y(px(4.))
                             .items_center()
                             .child(
                                 div()
@@ -1444,7 +1452,7 @@ impl ShaleRootView {
                                     .max_w(px(preset_pill_max_w))
                                     .px_2()
                                     .rounded_md()
-                                    .text_sm()
+                                    .text_size(px(12.))
                                     .border_1()
                                     .border_color(p.border)
                                     .hover(|s| s.bg(p.sidebar_hover))
@@ -1596,20 +1604,20 @@ impl ShaleRootView {
                                                 p.muted_foreground
                                             },
                                         ))
-                                        .when(!ultra_compact_toolbar, |el| {
-                                            el.child(
-                                                div()
-                                                    .text_size(px(11.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(if active_rag {
-                                                        p.primary
-                                                    } else {
-                                                        p.muted_foreground
-                                                    })
-                                                    .whitespace_nowrap()
-                                                    .child("RAG"),
-                                            )
-                                        })
+                                        .child(
+                                            div()
+                                                .id("composer-knowledge-toggle-label")
+                                                .test_support()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if active_rag {
+                                                    p.primary
+                                                } else {
+                                                    p.muted_foreground
+                                                })
+                                                .whitespace_nowrap()
+                                                .child("RAG"),
+                                        )
                                         .child(
                                             div()
                                                 .h(px(16.))
@@ -1653,6 +1661,10 @@ impl ShaleRootView {
                             shale_core::BudgetStatus::Warning => p.warning,
                             shale_core::BudgetStatus::Critical => p.danger,
                         };
+                        let compact_chip_text = match next_budget.status {
+                            shale_core::BudgetStatus::Warning => p.warning_on_tint,
+                            _ => gauge_color,
+                        };
                         let gauge_pct_display = next_budget.utilization_pct.round() as u64;
                         let gauge_ratio =
                             (next_budget.utilization_pct / 100.0).clamp(0.0, 1.0) as f32;
@@ -1693,9 +1705,16 @@ impl ShaleRootView {
 
                         // Right controls: optional compact chip + live context gauge + draft estimate + Send/Stop
                         h_flex()
-                            .gap(px(6.))
+                            .id("composer-toolbar-right")
+                            .test_support()
+                            .min_w_0()
+                            .max_w_full()
+                            .ml_auto()
+                            .flex_wrap()
+                            .justify_end()
+                            .gap_x(px(6.))
+                            .gap_y(px(4.))
                             .items_center()
-                            .flex_shrink_0()
                             .when(show_compact_chip, |this| {
                                 this.child(
                                     div()
@@ -1709,10 +1728,10 @@ impl ShaleRootView {
                                         .h(px(24.))
                                         .px(px(7.))
                                         .rounded_md()
-                                        .bg(gauge_color.opacity(0.14))
+                                        .bg(gauge_color.opacity(0.10))
                                         .border_1()
                                         .border_color(gauge_color.opacity(0.42))
-                                        .hover(|s| s.bg(gauge_color.opacity(0.22)))
+                                        .hover(|s| s.bg(gauge_color.opacity(0.14)))
                                         .focus_visible(|s| {
                                             s.border_color(p.primary).shadow(focus_ring_shadow(p))
                                         })
@@ -1734,7 +1753,7 @@ impl ShaleRootView {
                                             div()
                                                 .text_size(px(11.))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(gauge_color)
+                                                .text_color(compact_chip_text)
                                                 .whitespace_nowrap()
                                                 .child(if compacting {
                                                     "Compacting…"
