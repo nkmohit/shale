@@ -55,6 +55,9 @@ async fn flush_command_queue_barrier(
 ) {
     handle
         .send(AppCommand::SearchConversations {
+            // A new window per barrier, so no earlier search can make this one count as stale.
+            window_id: shale_core::WindowId::new(),
+            request_seq: 1,
             query: query.to_owned(),
             limit: 1,
         })
