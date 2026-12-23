@@ -236,7 +236,7 @@ Shale separates provider metadata from secrets at the type-system level:
 1. **Zero plaintext persistence**: `ProviderConfig` contains only `id`, `kind`, `display_name`, `base_url`, `enabled`, and `keychain_account` (e.g., `"provider:anthropic"`, `"provider:groq"`). Raw keys are never written to SQLite, FTS5, settings files, or conversation exports.
 2. **Native OS Keychain (`KeyringSecretStore`)**: All secrets are stored via `shale_core::SecretStore` under service name `"shale"` (`keyring` v3 with `apple-native`, `windows-native`, `async-secret-service`, `async-io`, and `crypto-rust`):
    - **macOS**: macOS Keychain
-   - **Windows**: Windows Credential Manager
+   - **Windows**: Windows Credential Manager. One credential holds at most 1,280 UTF-16 units, so a longer secret is split: the account entry holds a manifest, and the parts are in `<account>#shale-split-<slot>-<index>` entries. Deleting the secret in Shale removes all of them, also if some parts were already removed by hand.
    - **Linux**: D-Bus Secret Service (GNOME Keyring or KWallet). A Secret Service daemon must be running on the session bus.
    - **Headless / no Secret Service / tests**: `MemorySecretStore` (volatile in-memory). Keys are never written to disk and are discarded when the process exits.
    - **Slow or locked keychain**: Shale waits 3 seconds for the keychain at startup, then uses session-only memory so the app stays usable. If the keychain answers later (for example after you unlock it), Shale switches to it, saves the keys entered in the meantime, applies the removals, and reloads provider and MCP credentials. It lists any change the keychain rejects. Press **Save** on that provider or MCP server again to retry; a secret field can stay blank.
