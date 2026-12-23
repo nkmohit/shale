@@ -136,6 +136,17 @@ mod unix {
                 .collect();
             assert_eq!(names, [path]);
         }
+        let data = home.join(".local/share");
+        assert_no_temporary_files_beside(&data.join("dev.shale.app.installed-files"));
+    }
+
+    /// Checks that the folder of `path` holds no temporary file of the installer.
+    fn assert_no_temporary_files_beside(path: &Path) {
+        for entry in fs::read_dir(path.parent().unwrap()).expect("read target folder") {
+            let name = entry.expect("folder entry").file_name();
+            let name = name.to_string_lossy();
+            assert!(!name.starts_with(".shale-install."), "{name} was left");
+        }
     }
 
     /// Runs `install.sh` from a staged archive and returns the `Exec` value.
@@ -241,8 +252,13 @@ mod unix {
             let before = sources.each_ref().map(|path| fs::read(path).unwrap());
 
             // The second run updates the files that the first one put in place.
-            for _ in 0..2 {
-                assert_ok(&run_installer(&stage, &home));
+            for option in [Some("--replace"), None] {
+                let output = isolated_command("bash", &home)
+                    .arg(stage.join("install.sh"))
+                    .args(option)
+                    .output()
+                    .expect("run install.sh");
+                assert_ok(&output);
                 let after = sources.each_ref().map(|path| fs::read(path).unwrap());
                 assert_eq!(after, before, "a linked file was changed");
                 for target in &targets {
@@ -257,6 +273,81 @@ mod unix {
                 assert!(entry.contains(&format!("Exec=\"{}\"", targets[0].display())));
                 assert_no_temporary_files(&home);
             }
+        }
+    }
+
+    #[test]
+    fn installer_replaces_a_foreign_or_changed_file_only_when_asked() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let stage = dir.path().join("stage");
+        stage_archive(&stage);
+
+        for installed_before in [false, true] {
+            for index in 0..4 {
+                let home = dir.path().join(format!("home {installed_before} {index}"));
+                fs::create_dir_all(&home).expect("create home");
+                let targets = installed_paths(&home);
+                if installed_before {
+                    assert_ok(&run_installer(&stage, &home));
+                }
+                let target = &targets[index];
+                fs::create_dir_all(target.parent().unwrap()).expect("create target folder");
+                fs::write(target, "the user's own file\n").expect("write foreign file");
+                let before = targets.each_ref().map(|path| fs::read(path).ok());
+
+                let output = run_installer(&stage, &home);
+                assert_installer_failed(&output, &format!("  {}\n", target.display()));
+                assert!(stderr(&output).contains("--replace"));
+                let after = targets.each_ref().map(|path| fs::read(path).ok());
+                assert_eq!(after, before, "a refused run changed a file");
+                assert_no_temporary_files_beside(target);
+
+                let replaced = isolated_command("bash", &home)
+                    .arg(stage.join("install.sh"))
+                    .arg("--replace")
+                    .output()
+                    .expect("run install.sh --replace");
+                assert_ok(&replaced);
+                assert_ne!(fs::read(target).unwrap(), b"the user's own file\n");
+                assert_ok(&run_installer(&stage, &home));
+            }
+        }
+    }
+
+    #[test]
+    fn interrupted_installer_cleans_up_and_the_next_version_still_installs() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let stage = dir.path().join("stage");
+        let fake_bin = dir.path().join("bin");
+        fs::create_dir_all(&fake_bin).expect("create fake bin");
+        stage_archive(&stage);
+        // Signals the installer after the given number of renames.
+        write_executable(
+            &fake_bin.join("mv"),
+            "#!/bin/sh\n/bin/mv \"$@\" || exit\necho >> \"$HOME/renames\"\n\
+             [ $(wc -l < \"$HOME/renames\") -ne \"$STOP_AFTER\" ] || kill -s \"$SIGNAL\" $PPID\n",
+        );
+
+        for (signal, code, stop_after) in [("INT", 130, 1), ("TERM", 143, 2), ("HUP", 129, 4)] {
+            let home = dir.path().join(signal);
+            fs::create_dir_all(&home).expect("create home");
+            write_executable(&stage.join("shale"), "#!/bin/sh\necho first\n");
+            assert_ok(&run_installer(&stage, &home));
+
+            write_executable(&stage.join("shale"), "#!/bin/sh\necho second\n");
+            let output = isolated_command("bash", &home)
+                .env("PATH", format!("{}:{HOST_PATH}", fake_bin.display()))
+                .env("SIGNAL", signal)
+                .env("STOP_AFTER", stop_after.to_string())
+                .arg(stage.join("install.sh"))
+                .output()
+                .expect("run install.sh and interrupt it");
+            assert_eq!(output.status.code(), Some(code), "{}", stderr(&output));
+            assert_installer_failed(&output, "did not finish");
+            assert_no_temporary_files(&home);
+
+            write_executable(&stage.join("shale"), "#!/bin/sh\necho third\n");
+            assert_ok(&run_installer(&stage, &home));
         }
     }
 

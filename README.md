@@ -199,7 +199,7 @@ cd shale-<version>-x86_64-unknown-linux-gnu
 ./install.sh
 ```
 
-It copies the binary to `~/.local/bin/shale`, and the desktop entry, icon, and AppStream metadata to `${XDG_DATA_HOME:-~/.local/share}`. The desktop entry uses the absolute path of the binary, so the app launcher works even when `~/.local/bin` is not on `PATH`. To uninstall, delete `~/.local/bin/shale` and, under the data directory, `applications/dev.shale.app.desktop`, `icons/hicolor/scalable/apps/shale.svg`, and `metainfo/dev.shale.app.metainfo.xml`.
+It copies the binary to `~/.local/bin/shale`, and the desktop entry, icon, and AppStream metadata to `${XDG_DATA_HOME:-~/.local/share}`. The desktop entry uses the absolute path of the binary, so the app launcher works even when `~/.local/bin` is not on `PATH`. Run a newer archive's `install.sh` to update. If one of these files was not put there by the installer, or was changed since, the installer names it and stops without replacing anything; `./install.sh --replace` replaces it. To uninstall, delete `~/.local/bin/shale` and, under the data directory, `applications/dev.shale.app.desktop`, `icons/hicolor/scalable/apps/shale.svg`, `metainfo/dev.shale.app.metainfo.xml`, and `dev.shale.app.installed-files`.
 
 ---
 
