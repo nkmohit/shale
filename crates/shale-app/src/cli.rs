@@ -731,7 +731,7 @@ mod tests {
         let capture = shale_ui::NativeLatencyCapture {
             schema_version: shale_ui::NATIVE_LATENCY_SCHEMA_VERSION,
             clock_domain: "std::time::Instant".to_owned(),
-            present_boundary_method: "gpui_paint_commit_and_post_present_next_frame".to_owned(),
+            present_boundary_method: shale_ui::PRESENT_BOUNDARY_METHOD.to_owned(),
             platform: std::env::consts::OS.to_owned(),
             arch: std::env::consts::ARCH.to_owned(),
             build_profile: "debug".to_owned(),

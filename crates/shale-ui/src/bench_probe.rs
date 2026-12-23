@@ -12,8 +12,14 @@
 //!    - Correlates each keystroke with the **first frame whose paint visibly contains the
 //!      expected updated composer text**, ignoring unrelated intermediate paints.
 //!    - Records CPU-only `cpu_dispatch_ms` and `frame_cpu_ms`, `input_to_paint_ms` (right
-//!      before GPU `window.present()`), and `input_to_present_ms` (first post-present
-//!      compositor `on_next_frame` boundary after `window.present()` completes).
+//!      before GPU `window.present()`), and `input_to_present_ms` (when `window.present()`
+//!      returned after submitting that frame). GPU completion and scan-out come later and are
+//!      not observable through GPUI.
+//!    - Records `display_wait_ms`, the part spent waiting for the display's next refresh tick,
+//!      so the app's own latency can be reported apart from the refresh rate.
+//!    - Spaces inputs with an offset that covers one refresh interval evenly, so samples are
+//!      not locked to one display phase. Injected inputs always wait for a tick. Real macOS
+//!      key events can be drawn early, so the wait is an upper bound for real typing there.
 //!    - Verifies that all typed characters appeared in exact order.
 //! 2. **Discrete one-page scroll** (default 30 one-page scroll inputs):
 //!    - Dispatches discrete one-page [`gpui_kit::ScrollEvent`] inputs against the measured
@@ -41,7 +47,7 @@ use serde::{Deserialize, Serialize};
 use crate::views::ShaleRootView;
 
 /// Schema version for serialized [`NativeLatencyCapture`] JSON payloads.
-pub const NATIVE_LATENCY_SCHEMA_VERSION: u32 = 1;
+pub const NATIVE_LATENCY_SCHEMA_VERSION: u32 = 2;
 
 /// Default number of single-character keystroke samples (matches #362).
 pub const DEFAULT_KEYSTROKE_SAMPLES: usize = 20;
@@ -61,9 +67,10 @@ pub const DEFAULT_CONTINUOUS_SCROLL_FRAMES: usize = 120;
 /// Default vertical pixel step per frame during uninterrupted continuous scroll.
 pub const DEFAULT_CONTINUOUS_SCROLL_PX_PER_FRAME: f32 = 48.0;
 
-/// Default non-harmonic delay (ms) between discrete inputs so native runs sample realistic
-/// phases across both 60 Hz (16.67 ms) and 120 Hz (8.33 ms) display cycles without
-/// phase-locking to VSync. Set to `0` in fast deterministic headless tests.
+/// Default minimum delay (ms) between discrete inputs. The delay timer starts on a display
+/// tick, so a fixed delay alone would land every input on the same phase; a per-input offset
+/// from [`input_phase_offset`] is added on top. `0` disables both and dispatches each input
+/// on the tick itself, which is only meaningful in fast headless tests.
 pub const DEFAULT_DISCRETE_INPUT_GAP_MS: u64 = 13;
 
 /// Default active-stall threshold in ms (aligned with `DesktopBudgets::scroll_frame_p95_ms`).
@@ -71,6 +78,19 @@ pub const DEFAULT_STALL_THRESHOLD_MS: f64 = 12.0;
 
 /// Default maximum frames to wait for a single input correlation before recording a timeout.
 pub const DEFAULT_MAX_WAIT_FRAMES_PER_INPUT: usize = 60;
+
+/// `present_boundary_method` recorded by the probe.
+pub const PRESENT_BOUNDARY_METHOD: &str = "gpui_present_submission_returned";
+
+/// Dispatch mode recorded when every keystroke reached the composer through GPUI input dispatch.
+pub const KEYSTROKE_DISPATCH_NATIVE: &str = "window_dispatch_keystroke";
+
+/// Dispatch mode recorded when every scroll moved the thread through a GPUI wheel event.
+pub const SCROLL_DISPATCH_NATIVE: &str = "window_scroll_event";
+
+/// Refresh interval assumed for spreading inputs when the platform reports none (60 Hz).
+/// It is also a whole number of 120 Hz intervals, so phases stay evenly covered there.
+const FALLBACK_PHASE_SPREAD: Duration = Duration::from_micros(16_667);
 
 /// Maximum number of individual active stall records retained in [`ContinuousScrollCapture`].
 const MAX_RECORDED_ACTIVE_STALLS: usize = 64;
@@ -210,15 +230,80 @@ pub struct NativeLatencySample {
     /// Delay (ms) from input receipt to the end of `paint()` of the first frame visibly
     /// containing the expected state change (immediately prior to GPU `window.present()`).
     pub input_to_paint_ms: f64,
-    /// Delay (ms) from input receipt to the first post-present compositor `on_next_frame`
-    /// boundary after the correlated frame's `window.present()` completed.
+    /// Delay (ms) from input receipt until `window.present()` returned for the correlated
+    /// frame. Includes `display_wait_ms`; excludes the idle time until the following tick.
     pub input_to_present_ms: f64,
+    /// Part of `input_to_present_ms` (ms) spent waiting for the first display tick after
+    /// dispatch. At most one refresh interval: a later tick means the app held up the frame.
+    /// `0` when the platform reports no refresh interval, so nothing is excused unproven.
+    pub display_wait_ms: f64,
     /// Number of unrelated frames painted between input receipt and the first correlated frame.
     pub skipped_unrelated_frames: usize,
     /// `true` if the expected visible change was verified in a painted frame.
     pub correlated: bool,
     /// Human-readable detail (typed character or `before_ix->after_ix` scroll transition).
     pub detail: String,
+}
+
+impl NativeLatencySample {
+    /// Input-to-present latency (ms) without the wait for the display's refresh tick.
+    #[must_use]
+    pub fn app_latency_ms(&self) -> f64 {
+        (self.input_to_present_ms - self.display_wait_ms).max(0.0)
+    }
+}
+
+/// Timestamps collected while one input travels to its first visible frame.
+#[derive(Debug, Clone, Copy)]
+struct InputFrameMarks {
+    received_at: Instant,
+    dispatched_at: Instant,
+    first_tick_at: Option<Instant>,
+    painted_at: Option<Instant>,
+    presented_at: Option<Instant>,
+}
+
+/// [`InputFrameMarks`] resolved into the durations stored in [`NativeLatencySample`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct InputFrameTimings {
+    input_to_paint_ms: f64,
+    input_to_present_ms: f64,
+    display_wait_ms: f64,
+}
+
+impl InputFrameMarks {
+    fn new(received_at: Instant, dispatched_at: Instant) -> Self {
+        Self {
+            received_at,
+            dispatched_at,
+            first_tick_at: None,
+            painted_at: None,
+            presented_at: None,
+        }
+    }
+
+    /// Returns `None` until both the correlated paint and its present were observed.
+    fn timings(&self, refresh_interval_ms: Option<f64>) -> Option<InputFrameTimings> {
+        let painted_at = self.painted_at?;
+        let presented_at = self.presented_at?;
+        // Without a tick between dispatch and paint, the input was drawn in the tick that
+        // delivered it and never waited.
+        let display_wait_ms = match (self.first_tick_at, refresh_interval_ms) {
+            (Some(tick_at), Some(interval_ms)) => {
+                elapsed_ms(self.dispatched_at, tick_at).min(interval_ms)
+            }
+            _ => 0.0,
+        };
+        Some(InputFrameTimings {
+            input_to_paint_ms: elapsed_ms(self.received_at, painted_at),
+            input_to_present_ms: elapsed_ms(self.received_at, presented_at),
+            display_wait_ms,
+        })
+    }
+}
+
+fn elapsed_ms(from: Instant, to: Instant) -> f64 {
+    to.saturating_duration_since(from).as_secs_f64() * 1_000.0
 }
 
 /// Individual active stall detected during uninterrupted continuous scrolling.
@@ -243,7 +328,8 @@ pub struct ContinuousScrollCapture {
     pub frame_intervals_ms: Vec<f64>,
     /// CPU-only render+paint durations in ms per actively-driven frame (kept separate).
     pub frame_cpu_ms: Vec<f64>,
-    /// Active stall threshold in ms (default 12.0 ms).
+    /// Active stall threshold in ms after [`active_stall_threshold_ms`] adjusted the
+    /// configured value for displays that refresh more slowly than it.
     pub stall_threshold_ms: f64,
     /// Display-refresh-derived dropped-frame threshold in ms (`1.5 * refresh_interval_ms`, or
     /// `1.5 * 8.333 ms = 12.5 ms` fallback when display refresh rate is unavailable).
@@ -290,9 +376,8 @@ enum PendingCorrelation {
         is_warmup: bool,
         ch: char,
         expected_text: String,
-        input_received_at: Instant,
+        marks: InputFrameMarks,
         cpu_dispatch_ms: f64,
-        paint_committed_at: Option<Instant>,
         frame_cpu_ms: f64,
         skipped_unrelated_frames: usize,
         wait_frames: usize,
@@ -302,13 +387,20 @@ enum PendingCorrelation {
         is_warmup: bool,
         before_top: ListOffset,
         after_top: Option<ListOffset>,
-        input_received_at: Instant,
+        marks: InputFrameMarks,
         cpu_dispatch_ms: f64,
-        paint_committed_at: Option<Instant>,
         frame_cpu_ms: f64,
         skipped_unrelated_frames: usize,
         wait_frames: usize,
     },
+}
+
+impl PendingCorrelation {
+    fn marks_mut(&mut self) -> &mut InputFrameMarks {
+        match self {
+            Self::Keystroke { marks, .. } | Self::DiscreteScroll { marks, .. } => marks,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,6 +423,8 @@ struct ProbeShared {
     stage: ProbeStage,
     scheduled_frame: bool,
     waiting_gap_timer: bool,
+    /// Number of inter-input gaps started so far; selects the next phase offset.
+    discrete_gaps_started: u32,
     thread_viewport_bounds: Option<Bounds<Pixels>>,
     current_render_started_at: Option<Instant>,
     last_frame_cpu_ms: f64,
@@ -384,6 +478,7 @@ impl NativeLatencyProbe {
                 stage: ProbeStage::WaitingForDataset,
                 scheduled_frame: false,
                 waiting_gap_timer: false,
+                discrete_gaps_started: 0,
                 thread_viewport_bounds: None,
                 current_render_started_at: None,
                 last_frame_cpu_ms: 0.0,
@@ -460,8 +555,10 @@ impl NativeLatencyProbe {
         composer_text: &str,
         scroll_top: ListOffset,
         window: &mut Window,
+        cx: &mut App,
     ) {
         let paint_at = Instant::now();
+        let mut correlated = false;
         let needs_next_frame = {
             let mut s = self.shared.borrow_mut();
             let frame_cpu_ms = s.current_render_started_at.take().map_or(0.0, |t0| {
@@ -470,19 +567,18 @@ impl NativeLatencyProbe {
             s.last_frame_cpu_ms = frame_cpu_ms;
             s.last_scroll_top = Some(scroll_top);
 
-            let mut request_post_present = false;
             match s.pending.as_mut() {
                 Some(PendingCorrelation::Keystroke {
                     expected_text,
-                    paint_committed_at,
+                    marks,
                     frame_cpu_ms: sample_cpu,
                     skipped_unrelated_frames,
                     ..
-                }) if paint_committed_at.is_none() => {
+                }) if marks.painted_at.is_none() => {
                     if composer_text == expected_text.as_str() {
-                        *paint_committed_at = Some(paint_at);
+                        marks.painted_at = Some(paint_at);
                         *sample_cpu = frame_cpu_ms;
-                        request_post_present = true;
+                        correlated = true;
                     } else {
                         *skipped_unrelated_frames = skipped_unrelated_frames.saturating_add(1);
                     }
@@ -490,16 +586,16 @@ impl NativeLatencyProbe {
                 Some(PendingCorrelation::DiscreteScroll {
                     before_top,
                     after_top,
-                    paint_committed_at,
+                    marks,
                     frame_cpu_ms: sample_cpu,
                     skipped_unrelated_frames,
                     ..
-                }) if paint_committed_at.is_none() => {
+                }) if marks.painted_at.is_none() => {
                     if scroll_top != *before_top {
-                        *paint_committed_at = Some(paint_at);
+                        marks.painted_at = Some(paint_at);
                         *after_top = Some(scroll_top);
                         *sample_cpu = frame_cpu_ms;
-                        request_post_present = true;
+                        correlated = true;
                     } else {
                         *skipped_unrelated_frames = skipped_unrelated_frames.saturating_add(1);
                     }
@@ -507,7 +603,7 @@ impl NativeLatencyProbe {
                 _ => {}
             }
 
-            if request_post_present && !s.scheduled_frame {
+            if correlated && !s.scheduled_frame {
                 s.scheduled_frame = true;
                 true
             } else {
@@ -515,6 +611,18 @@ impl NativeLatencyProbe {
             }
         };
 
+        if correlated {
+            // GPUI draws and presents a frame inside one window update and flushes deferred
+            // effects when that update ends, so this runs right after `present()` returns.
+            // An `on_next_frame` callback would only run at the following display tick and
+            // add up to a whole idle refresh interval to the measurement.
+            let shared = Rc::clone(&self.shared);
+            cx.defer(move |_| {
+                if let Some(pending) = shared.borrow_mut().pending.as_mut() {
+                    pending.marks_mut().presented_at = Some(Instant::now());
+                }
+            });
+        }
         if needs_next_frame {
             schedule_probe_next_frame(weak_view.clone(), window);
         }
@@ -569,6 +677,13 @@ impl NativeLatencyProbe {
             if s.stage == ProbeStage::Completed {
                 return;
             }
+            // GPUI runs these callbacks at the start of a display tick, before it draws.
+            if let Some(pending) = s.pending.as_mut() {
+                let marks = pending.marks_mut();
+                if marks.painted_at.is_none() && marks.first_tick_at.is_none() {
+                    marks.first_tick_at = Some(callback_now);
+                }
+            }
         }
 
         // First: finalize any correlated paint that just finished `window.present()`.
@@ -609,13 +724,14 @@ impl NativeLatencyProbe {
 
     fn resolve_pending_after_present(
         &self,
-        present_at: Instant,
+        tick_at: Instant,
         view: &gpui_kit::Entity<ShaleRootView>,
         cx: &App,
     ) -> PendingResolution {
         let mut s = self.shared.borrow_mut();
         let max_wait = s.config.max_wait_frames_per_input;
         let gap_ms = s.config.discrete_input_gap_ms;
+        let refresh_interval_ms = s.display_refresh_interval_ms;
 
         let Some(pending) = s.pending.take() else {
             return PendingResolution::NonePending;
@@ -630,27 +746,21 @@ impl NativeLatencyProbe {
                 is_warmup,
                 ch,
                 expected_text,
-                input_received_at,
+                marks,
                 cpu_dispatch_ms,
-                paint_committed_at,
                 frame_cpu_ms,
                 skipped_unrelated_frames,
                 mut wait_frames,
             } => {
-                if let Some(paint_at) = paint_committed_at {
+                if let Some(timings) = marks.timings(refresh_interval_ms) {
                     if !is_warmup {
                         let sample = NativeLatencySample {
                             index,
                             cpu_dispatch_ms,
                             frame_cpu_ms,
-                            input_to_paint_ms: paint_at
-                                .saturating_duration_since(input_received_at)
-                                .as_secs_f64()
-                                * 1_000.0,
-                            input_to_present_ms: present_at
-                                .saturating_duration_since(input_received_at)
-                                .as_secs_f64()
-                                * 1_000.0,
+                            input_to_paint_ms: timings.input_to_paint_ms,
+                            input_to_present_ms: timings.input_to_present_ms,
+                            display_wait_ms: timings.display_wait_ms,
                             skipped_unrelated_frames,
                             correlated: true,
                             detail: ch.to_string(),
@@ -671,9 +781,8 @@ impl NativeLatencyProbe {
                             is_warmup,
                             ch,
                             expected_text,
-                            input_received_at,
+                            marks,
                             cpu_dispatch_ms,
-                            paint_committed_at: None,
                             frame_cpu_ms,
                             skipped_unrelated_frames,
                             wait_frames,
@@ -681,17 +790,15 @@ impl NativeLatencyProbe {
                         PendingResolution::StillWaiting
                     } else {
                         if !is_warmup {
-                            let elapsed_ms = present_at
-                                .saturating_duration_since(input_received_at)
-                                .as_secs_f64()
-                                * 1_000.0;
+                            let waited_ms = elapsed_ms(marks.received_at, tick_at);
                             let last_cpu = s.last_frame_cpu_ms;
                             s.keystroke_samples.push(NativeLatencySample {
                                 index,
                                 cpu_dispatch_ms,
                                 frame_cpu_ms: last_cpu,
-                                input_to_paint_ms: elapsed_ms,
-                                input_to_present_ms: elapsed_ms,
+                                input_to_paint_ms: waited_ms,
+                                input_to_present_ms: waited_ms,
+                                display_wait_ms: 0.0,
                                 skipped_unrelated_frames,
                                 correlated: false,
                                 detail: format!("{ch} (uncorrelated timeout)"),
@@ -707,14 +814,13 @@ impl NativeLatencyProbe {
                 is_warmup,
                 before_top,
                 after_top,
-                input_received_at,
+                marks,
                 cpu_dispatch_ms,
-                paint_committed_at,
                 frame_cpu_ms,
                 skipped_unrelated_frames,
                 mut wait_frames,
             } => {
-                if let Some(paint_at) = paint_committed_at {
+                if let Some(timings) = marks.timings(refresh_interval_ms) {
                     if !is_warmup {
                         let resolved_after =
                             after_top.unwrap_or_else(|| scroller.read(cx).logical_scroll_top());
@@ -722,14 +828,9 @@ impl NativeLatencyProbe {
                             index,
                             cpu_dispatch_ms,
                             frame_cpu_ms,
-                            input_to_paint_ms: paint_at
-                                .saturating_duration_since(input_received_at)
-                                .as_secs_f64()
-                                * 1_000.0,
-                            input_to_present_ms: present_at
-                                .saturating_duration_since(input_received_at)
-                                .as_secs_f64()
-                                * 1_000.0,
+                            input_to_paint_ms: timings.input_to_paint_ms,
+                            input_to_present_ms: timings.input_to_present_ms,
+                            display_wait_ms: timings.display_wait_ms,
                             skipped_unrelated_frames,
                             correlated: true,
                             detail: format!("{}->{}", before_top.item_ix, resolved_after.item_ix),
@@ -748,9 +849,8 @@ impl NativeLatencyProbe {
                             is_warmup,
                             before_top,
                             after_top,
-                            input_received_at,
+                            marks,
                             cpu_dispatch_ms,
-                            paint_committed_at: None,
                             frame_cpu_ms,
                             skipped_unrelated_frames,
                             wait_frames,
@@ -758,18 +858,16 @@ impl NativeLatencyProbe {
                         PendingResolution::StillWaiting
                     } else {
                         if !is_warmup {
-                            let elapsed_ms = present_at
-                                .saturating_duration_since(input_received_at)
-                                .as_secs_f64()
-                                * 1_000.0;
+                            let waited_ms = elapsed_ms(marks.received_at, tick_at);
                             let current = scroller.read(cx).logical_scroll_top();
                             let last_cpu = s.last_frame_cpu_ms;
                             s.discrete_scroll_samples.push(NativeLatencySample {
                                 index,
                                 cpu_dispatch_ms,
                                 frame_cpu_ms: last_cpu,
-                                input_to_paint_ms: elapsed_ms,
-                                input_to_present_ms: elapsed_ms,
+                                input_to_paint_ms: waited_ms,
+                                input_to_present_ms: waited_ms,
+                                display_wait_ms: 0.0,
                                 skipped_unrelated_frames,
                                 correlated: false,
                                 detail: format!(
@@ -939,7 +1037,11 @@ impl NativeLatencyProbe {
                     s.continuous_intervals_ms.push(interval_ms);
                     s.continuous_cpu_ms.push(frame_cpu_ms);
 
-                    if interval_ms > s.config.stall_threshold_ms {
+                    let stall_threshold = active_stall_threshold_ms(
+                        s.config.stall_threshold_ms,
+                        s.display_refresh_interval_ms,
+                    );
+                    if interval_ms > stall_threshold {
                         s.continuous_stalls_over_threshold += 1;
                         if s.continuous_active_stalls.len() < MAX_RECORDED_ACTIVE_STALLS {
                             s.continuous_active_stalls.push(ActiveScrollStall {
@@ -1007,7 +1109,8 @@ impl NativeLatencyProbe {
                 input.set_value(expected_text.clone(), window, cx);
             });
         }
-        let cpu_dispatch_ms = input_received_at.elapsed().as_secs_f64() * 1_000.0;
+        let dispatched_at = Instant::now();
+        let cpu_dispatch_ms = elapsed_ms(input_received_at, dispatched_at);
         view.update(cx, |_, cx| cx.notify());
 
         let mut s = self.shared.borrow_mut();
@@ -1022,9 +1125,8 @@ impl NativeLatencyProbe {
             is_warmup,
             ch,
             expected_text,
-            input_received_at,
+            marks: InputFrameMarks::new(input_received_at, dispatched_at),
             cpu_dispatch_ms,
-            paint_committed_at: None,
             frame_cpu_ms: 0.0,
             skipped_unrelated_frames: 0,
             wait_frames: 0,
@@ -1070,7 +1172,8 @@ impl NativeLatencyProbe {
             cx,
             &mut used_fallback,
         );
-        let cpu_dispatch_ms = input_received_at.elapsed().as_secs_f64() * 1_000.0;
+        let dispatched_at = Instant::now();
+        let cpu_dispatch_ms = elapsed_ms(input_received_at, dispatched_at);
         view.update(cx, |_, cx| cx.notify());
 
         let mut s = self.shared.borrow_mut();
@@ -1082,9 +1185,8 @@ impl NativeLatencyProbe {
             is_warmup,
             before_top,
             after_top: None,
-            input_received_at,
+            marks: InputFrameMarks::new(input_received_at, dispatched_at),
             cpu_dispatch_ms,
-            paint_committed_at: None,
             frame_cpu_ms: 0.0,
             skipped_unrelated_frames: 0,
             wait_frames: 0,
@@ -1224,18 +1326,20 @@ impl NativeLatencyProbe {
         window: &mut Window,
         cx: &mut App,
     ) {
-        {
+        let gap = {
             let mut s = self.shared.borrow_mut();
             if s.waiting_gap_timer || s.stage == ProbeStage::Completed {
                 return;
             }
             s.waiting_gap_timer = true;
-        }
+            let gap_index = s.discrete_gaps_started;
+            s.discrete_gaps_started = gap_index.wrapping_add(1);
+            Duration::from_millis(gap_ms)
+                + input_phase_offset(gap_index, s.display_refresh_interval_ms)
+        };
         window
             .spawn(cx, async move |cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(gap_ms))
-                    .await;
+                cx.background_executor().timer(gap).await;
                 let _ = cx.update(|window, app| {
                     step_latency_probe_after_gap_on_app(&weak_view, window, app);
                 });
@@ -1259,7 +1363,7 @@ impl NativeLatencyProbe {
             let capture = NativeLatencyCapture {
                 schema_version: NATIVE_LATENCY_SCHEMA_VERSION,
                 clock_domain: "std::time::Instant".to_owned(),
-                present_boundary_method: "gpui_paint_commit_and_post_present_next_frame".to_owned(),
+                present_boundary_method: PRESENT_BOUNDARY_METHOD.to_owned(),
                 platform: std::env::consts::OS.to_owned(),
                 arch: std::env::consts::ARCH.to_owned(),
                 build_profile: if cfg!(debug_assertions) {
@@ -1275,12 +1379,12 @@ impl NativeLatencyProbe {
                 keystroke_dispatch_mode: if s.keystroke_used_fallback {
                     "composer_state_fallback".to_owned()
                 } else {
-                    "window_dispatch_keystroke".to_owned()
+                    KEYSTROKE_DISPATCH_NATIVE.to_owned()
                 },
                 scroll_dispatch_mode: if s.scroll_used_fallback {
                     "scroller_state_fallback".to_owned()
                 } else {
-                    "window_scroll_event".to_owned()
+                    SCROLL_DISPATCH_NATIVE.to_owned()
                 },
                 config: s.config.clone(),
                 expected_typed_text: s.expected_typed_text.clone(),
@@ -1292,7 +1396,10 @@ impl NativeLatencyProbe {
                     frames_driven: s.continuous_intervals_ms.len(),
                     frame_intervals_ms: s.continuous_intervals_ms.clone(),
                     frame_cpu_ms: s.continuous_cpu_ms.clone(),
-                    stall_threshold_ms: s.config.stall_threshold_ms,
+                    stall_threshold_ms: active_stall_threshold_ms(
+                        s.config.stall_threshold_ms,
+                        s.display_refresh_interval_ms,
+                    ),
                     dropped_frame_threshold_ms: dropped_threshold,
                     stalls_over_threshold: s.continuous_stalls_over_threshold,
                     estimated_dropped_frames: s.continuous_estimated_dropped,
@@ -1387,9 +1494,101 @@ pub fn dropped_frame_threshold_ms(display_refresh_interval_ms: Option<f64>) -> f
     }
 }
 
+/// Extra delay for the `index`-th discrete input, within `[0, refresh interval)`.
+///
+/// Steps through the interval by the golden ratio, which spreads any number of consecutive
+/// inputs nearly evenly across display phases and gives the same sequence on every run.
+#[must_use]
+pub fn input_phase_offset(index: u32, display_refresh_interval_ms: Option<f64>) -> Duration {
+    const GOLDEN_RATIO_FRACTION: f64 = 0.618_033_988_749_894_9;
+    let spread = match display_refresh_interval_ms {
+        Some(ms) if ms.is_finite() && ms > 0.0 => Duration::from_secs_f64(ms / 1_000.0),
+        _ => FALLBACK_PHASE_SPREAD,
+    };
+    spread.mul_f64((f64::from(index) * GOLDEN_RATIO_FRACTION).fract())
+}
+
+/// Returns the stall threshold to apply on this display: the configured one, unless the
+/// display itself refreshes more slowly than that. Every healthy 60 Hz frame would count as a
+/// 12 ms stall, so such displays use the dropped-frame threshold instead.
+#[must_use]
+pub fn active_stall_threshold_ms(
+    configured_ms: f64,
+    display_refresh_interval_ms: Option<f64>,
+) -> f64 {
+    match display_refresh_interval_ms {
+        Some(ms) if ms.is_finite() && ms >= configured_ms => {
+            dropped_frame_threshold_ms(display_refresh_interval_ms)
+        }
+        _ => configured_ms,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn marks_at(offsets_ms: [f64; 5]) -> InputFrameMarks {
+        let start = Instant::now();
+        let at = |ms: f64| start + Duration::from_secs_f64(ms / 1_000.0);
+        let [received, dispatched, tick, painted, presented] = offsets_ms;
+        InputFrameMarks {
+            received_at: at(received),
+            dispatched_at: at(dispatched),
+            first_tick_at: Some(at(tick)),
+            painted_at: Some(at(painted)),
+            presented_at: Some(at(presented)),
+        }
+    }
+
+    #[test]
+    fn display_wait_is_separated_from_app_latency() {
+        // 0.5 ms dispatch, 6 ms until the next 120 Hz tick, 2 ms to draw and present.
+        let timings = marks_at([0.0, 0.5, 6.5, 8.0, 8.5])
+            .timings(Some(8.333))
+            .expect("resolved timings");
+        assert!((timings.input_to_paint_ms - 8.0).abs() < 1e-3);
+        assert!((timings.input_to_present_ms - 8.5).abs() < 1e-3);
+        assert!((timings.display_wait_ms - 6.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn display_wait_never_hides_a_blocked_app_or_an_unknown_display() {
+        // The first tick arrived 30 ms late: only one interval can be the display's doing.
+        let blocked = marks_at([0.0, 0.5, 30.5, 31.0, 32.0]);
+        let timings = blocked.timings(Some(8.333)).expect("resolved timings");
+        assert!((timings.display_wait_ms - 8.333).abs() < 1e-3);
+        assert!((timings.input_to_present_ms - 32.0).abs() < 1e-3);
+        assert_eq!(blocked.timings(None).expect("timings").display_wait_ms, 0.0);
+
+        let unpresented = InputFrameMarks {
+            presented_at: None,
+            ..blocked
+        };
+        assert_eq!(unpresented.timings(Some(8.333)), None);
+    }
+
+    #[test]
+    fn input_phase_offsets_cover_the_refresh_interval() {
+        for interval_ms in [1_000.0 / 120.0, 1_000.0 / 60.0] {
+            // Every tenth of the interval must be sampled by the default 20 keystrokes.
+            let mut tenths = [0usize; 10];
+            for index in 0..DEFAULT_KEYSTROKE_SAMPLES as u32 {
+                let offset_ms =
+                    input_phase_offset(index, Some(interval_ms)).as_secs_f64() * 1_000.0;
+                assert!((0.0..interval_ms).contains(&offset_ms));
+                tenths[(offset_ms / interval_ms * 10.0) as usize] += 1;
+            }
+            assert!(tenths.iter().all(|&n| (1..=3).contains(&n)), "{tenths:?}");
+        }
+    }
+
+    #[test]
+    fn stall_threshold_only_changes_for_displays_slower_than_it() {
+        assert_eq!(active_stall_threshold_ms(12.0, Some(8.333)), 12.0);
+        assert_eq!(active_stall_threshold_ms(12.0, None), 12.0);
+        assert!((active_stall_threshold_ms(12.0, Some(16.667)) - 25.0005).abs() < 1e-6);
+    }
 
     #[test]
     fn default_config_matches_issue_362_workloads() {
@@ -1437,7 +1636,7 @@ mod tests {
         let capture = NativeLatencyCapture {
             schema_version: NATIVE_LATENCY_SCHEMA_VERSION,
             clock_domain: "std::time::Instant".to_owned(),
-            present_boundary_method: "gpui_paint_commit_and_post_present_next_frame".to_owned(),
+            present_boundary_method: PRESENT_BOUNDARY_METHOD.to_owned(),
             platform: "macos".to_owned(),
             arch: "aarch64".to_owned(),
             build_profile: "release".to_owned(),
@@ -1458,6 +1657,7 @@ mod tests {
                 frame_cpu_ms: 0.85,
                 input_to_paint_ms: 1.9,
                 input_to_present_ms: 8.4,
+                display_wait_ms: 5.0,
                 skipped_unrelated_frames: 0,
                 correlated: true,
                 detail: "s".to_owned(),
@@ -1468,6 +1668,7 @@ mod tests {
                 frame_cpu_ms: 1.4,
                 input_to_paint_ms: 2.5,
                 input_to_present_ms: 9.1,
+                display_wait_ms: 5.0,
                 skipped_unrelated_frames: 1,
                 correlated: true,
                 detail: "9980->9965".to_owned(),
@@ -1576,25 +1777,26 @@ mod tests {
                 );
             });
             assert!(view.read(cx).has_native_latency_probe());
-
-            // Drive GPUI frames (`simulate_next_frame` -> `render_frame`) just like the native loop.
-            for _ in 0..250 {
-                let ran = window.simulate_next_frame(cx);
-                window.render_frame(cx);
-                if view.read(cx).is_native_latency_probe_completed() {
-                    break;
-                }
-                if ran == 0 {
-                    // One extra render in case a paint callback scheduled the next frame.
-                    window.render_frame(cx);
-                }
-            }
-            assert!(
-                view.read(cx).is_native_latency_probe_completed(),
-                "native latency probe should complete within bounded frames"
-            );
         })
-        .expect("run probe in headless GPUI window");
+        .expect("attach probe in headless GPUI window");
+
+        // Like GPUI's platform loop, give every frame its own window update.
+        for _ in 0..250 {
+            let completed = cx
+                .update_window(handle.into(), |_, window, cx| {
+                    window.simulate_next_frame(cx);
+                    window.render_frame(cx);
+                    view.read(cx).is_native_latency_probe_completed()
+                })
+                .expect("drive headless frame");
+            if completed {
+                break;
+            }
+        }
+        assert!(
+            cx.update(|cx| view.read(cx).is_native_latency_probe_completed()),
+            "native latency probe should complete within bounded frames"
+        );
 
         let report = captured
             .lock()
@@ -1716,17 +1918,27 @@ mod tests {
                 );
             });
             window.render_frame(cx);
-
-            for _ in 0..80 {
-                let _ = window.simulate_next_frame(cx);
-                window.render_frame(cx);
-                if view.read(cx).is_native_latency_probe_completed() {
-                    break;
-                }
-            }
-            assert!(view.read(cx).is_native_latency_probe_completed());
         })
         .expect("async load wake test");
+
+        // Stand-ins for a slow `present()` and for the idle time until the next display tick.
+        const PRESENT_COST: Duration = Duration::from_millis(3);
+        const IDLE_UNTIL_NEXT_TICK: Duration = Duration::from_millis(40);
+        for _ in 0..80 {
+            let completed = cx
+                .update_window(handle.into(), |_, window, cx| {
+                    window.simulate_next_frame(cx);
+                    window.render_frame(cx);
+                    std::thread::sleep(PRESENT_COST);
+                    view.read(cx).is_native_latency_probe_completed()
+                })
+                .expect("drive headless frame");
+            if completed {
+                break;
+            }
+            std::thread::sleep(IDLE_UNTIL_NEXT_TICK);
+        }
+        assert!(cx.update(|cx| view.read(cx).is_native_latency_probe_completed()));
 
         let report = captured
             .lock()
@@ -1737,6 +1949,22 @@ mod tests {
         assert_eq!(report.keystroke_samples.len(), 3);
         assert!(report.characters_in_order);
         assert_eq!(report.discrete_scroll_samples.len(), 2);
+
+        assert!(report.keystroke_samples.iter().all(|s| s.correlated));
+        // The present stamp must cover `present()` but not the idle time before the next tick.
+        let present_costs_ms: Vec<f64> = report
+            .keystroke_samples
+            .iter()
+            .map(|s| s.input_to_present_ms - s.input_to_paint_ms)
+            .collect();
+        assert!(
+            present_costs_ms.iter().all(|ms| *ms >= 3.0),
+            "{present_costs_ms:?}"
+        );
+        assert!(
+            present_costs_ms.iter().any(|ms| *ms < 40.0),
+            "{present_costs_ms:?}"
+        );
         assert_eq!(report.continuous_scroll.frames_driven, 4);
     }
 }

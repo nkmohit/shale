@@ -884,7 +884,7 @@ fn build_fixture_native_capture(passing: bool) -> shale_ui::NativeLatencyCapture
         vec![21.5, 22.1, 23.8, 26.3, 22.4, 24.0]
     };
     let continuous_intervals: Vec<f64> = if passing {
-        vec![8.3, 8.3, 8.4, 8.3, 8.2, 8.3, 8.4, 8.3]
+        vec![1_000.0 / 120.0; 8]
     } else {
         vec![8.3, 8.3, 18.9, 8.3, 25.1, 8.3, 8.4, 8.3]
     };
@@ -898,6 +898,7 @@ fn build_fixture_native_capture(passing: bool) -> shale_ui::NativeLatencyCapture
             frame_cpu_ms: 0.88,
             input_to_paint_ms: (present_ms - 4.0).max(0.6),
             input_to_present_ms: present_ms,
+            display_wait_ms: (present_ms - 5.0).clamp(0.0, 8.333),
             skipped_unrelated_frames: usize::from(i == 0),
             correlated: true,
             detail: "s".to_owned(),
@@ -910,6 +911,7 @@ fn build_fixture_native_capture(passing: bool) -> shale_ui::NativeLatencyCapture
             frame_cpu_ms: 1.35,
             input_to_paint_ms: 3.1,
             input_to_present_ms: 9.4,
+            display_wait_ms: 6.0,
             skipped_unrelated_frames: 0,
             correlated: true,
             detail: format!("{}->{}", 9900 - i * 10, 9890 - i * 10),
@@ -931,7 +933,7 @@ fn build_fixture_native_capture(passing: bool) -> shale_ui::NativeLatencyCapture
     shale_ui::NativeLatencyCapture {
         schema_version: shale_ui::NATIVE_LATENCY_SCHEMA_VERSION,
         clock_domain: "std::time::Instant".to_owned(),
-        present_boundary_method: "gpui_paint_commit_and_post_present_next_frame".to_owned(),
+        present_boundary_method: shale_ui::PRESENT_BOUNDARY_METHOD.to_owned(),
         platform: std::env::consts::OS.to_owned(),
         arch: std::env::consts::ARCH.to_owned(),
         build_profile: "release".to_owned(),
@@ -1026,7 +1028,7 @@ fn native_latency_harness_seeds_isolated_db_passes_env_vars_and_evaluates_captur
     assert_eq!(decoded.evaluation, report.evaluation);
 
     let md = format_native_latency_markdown(&report);
-    assert!(md.contains("Keystroke -> Post-Present Boundary"));
+    assert!(md.contains("Keystroke -> Frame Presented"));
     assert!(md.contains("Continuous 10k Scroll Frame Interval (Active Only)"));
     assert!(md.contains("CPU-Only Timing Breakdown (Strictly Separate from Presentation)"));
 }

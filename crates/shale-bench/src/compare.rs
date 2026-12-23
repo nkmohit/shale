@@ -755,7 +755,7 @@ fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn copy_sqlite_with_sidecars(src: &Path, dst: &Path) -> Result<()> {
+pub(crate) fn copy_sqlite_with_sidecars(src: &Path, dst: &Path) -> Result<()> {
     if let Some(parent) = dst.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -763,7 +763,7 @@ fn copy_sqlite_with_sidecars(src: &Path, dst: &Path) -> Result<()> {
     }
     fs::copy(src, dst).with_context(|| {
         format!(
-            "failed copying seeded SQLite {} to {}",
+            "failed copying SQLite database {} to {}",
             src.display(),
             dst.display()
         )

@@ -6053,7 +6053,13 @@ impl Render for ShaleRootView {
                         move |_, _, window, cx| {
                             let composer_text = composer_input.read(cx).value();
                             let scroll_top = scroller.read(cx).logical_scroll_top();
-                            probe.on_paint_commit(&weak_view, &composer_text, scroll_top, window);
+                            probe.on_paint_commit(
+                                &weak_view,
+                                &composer_text,
+                                scroll_top,
+                                window,
+                                cx,
+                            );
                         },
                     )
                     .size_full(),

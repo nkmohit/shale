@@ -865,8 +865,14 @@ fn cmd_native_latency(args: &[String]) -> Result<()> {
 
     if fail_on_budget && !report.evaluation.passed {
         bail!(
-            "native-latency hardware targets failed: {}",
-            report.evaluation.failure_reasons.join("; ")
+            "native-latency hardware targets not met ({}): {}",
+            report.evaluation.verdict.label(),
+            [
+                report.evaluation.failure_reasons.as_slice(),
+                report.evaluation.incomplete_reasons.as_slice(),
+            ]
+            .concat()
+            .join("; ")
         );
     }
 
@@ -1082,12 +1088,13 @@ OPTIONS:
     --scroll-warmup <N>         Discarded warmup scroll steps before measuring [default: 4]
     --continuous-frames <N>     Uninterrupted consecutive scroll frames to drive [default: 120]
     --scroll-px <PX>            Vertical scroll pixels per continuous frame [default: 48]
-    --discrete-gap-ms <MS>      Delay between discrete inputs (0 = back-to-back) [default: 13]
+    --discrete-gap-ms <MS>      Minimum delay between discrete inputs, plus a varying phase offset
+                                (0 = on the display tick, never a PASS) [default: 13]
     --stall-threshold-ms <MS>   Active continuous-scroll stall threshold in ms [default: 12.0]
     --timeout-ms <MS>           Max wall-clock wait for capture completion [default: 60000]
     --from-capture <PATH>       Evaluate an existing `SHALE_BENCH_LATENCY_OUT` JSON file offline
     --out, --out-json <PATH>    Write full native-latency JSON report
     --out-md <PATH>             Write publication-grade Markdown latency & stall report
-    --fail-on-budget            Exit non-zero if hardware presentation targets or correlation fail"
+    --fail-on-budget            Exit non-zero unless the verdict is PASS (FAIL and INCOMPLETE both fail)"
     );
 }
