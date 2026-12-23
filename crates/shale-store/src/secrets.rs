@@ -845,8 +845,26 @@ impl ProbeInner {
         lock_ignoring_poison(&self.declined_accounts).remove(account);
     }
 
-    /// Writes secrets that the user declined to create a keyring for, once there is
-    /// one, and returns the accounts that were saved. It never opens a prompt.
+    /// Writes a declined secret, unless the keychain has an entry for `account` by now.
+    /// It had none when the user declined, so that entry is newer: another Shale
+    /// process stored it.
+    fn store_declined(
+        keychain: &dyn SecretStore,
+        account: &str,
+        secret: &SecretKey,
+    ) -> CoreResult<()> {
+        if keychain.get(account)?.is_some() {
+            tracing::info!(
+                account,
+                "keeping the newer keychain entry instead of a session credential"
+            );
+            return Ok(());
+        }
+        keychain.set(account, secret)
+    }
+
+    /// Writes secrets that the user declined to create a keyring for, if there is one
+    /// by now, and returns the accounts that were saved. It never opens a prompt.
     ///
     /// The caller must hold `mutation_gate` exclusively, so that a newer value saved
     /// at the same time is not overwritten.
@@ -868,7 +886,7 @@ impl ProbeInner {
         declined.sort_by(|(a, _), (b, _)| a.cmp(b));
         let mut saved = Vec::new();
         for (account, secret) in declined {
-            match keychain.set(&account, &secret) {
+            match Self::store_declined(keychain, &account, &secret) {
                 Ok(()) => {
                     self.forget_session_change(&account);
                     saved.push(account);
@@ -1313,15 +1331,23 @@ impl SecretStore for DeferredSecretStore {
         let change = lock_ignoring_poison(&self.inner.session_changes)
             .get(account)
             .cloned();
+        let declined = lock_ignoring_poison(&self.inner.declined_accounts).contains(account);
         match &change {
-            Some(Some(secret)) => match keychain.set(account, secret) {
-                // Declined again: it stays in memory, as `is_session_only` reports.
-                Err(CoreError::SecretStorageDeclined(_)) => {
-                    self.inner.keep_declined(account, secret);
-                    return Ok(());
+            Some(Some(secret)) => {
+                let result = if declined {
+                    ProbeInner::store_declined(&*keychain, account, secret)
+                } else {
+                    keychain.set(account, secret)
+                };
+                match result {
+                    // Declined again: it stays in memory, as `is_session_only` reports.
+                    Err(CoreError::SecretStorageDeclined(_)) => {
+                        self.inner.keep_declined(account, secret);
+                        return Ok(());
+                    }
+                    result => result?,
                 }
-                result => result?,
-            },
+            }
             Some(None) => keychain.delete(account)?,
             None => return Ok(()),
         }

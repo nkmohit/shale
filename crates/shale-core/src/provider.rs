@@ -265,8 +265,9 @@ pub trait SecretStore: Send + Sync {
     /// Returns `true` if persistent storage is known to accept a secret for a new
     /// account without asking the user first.
     ///
-    /// Secrets that the user declined to create a place for are written once this
-    /// turns `true`, so a store that can report such a refusal must implement it.
+    /// This is checked only after a later save or removal of a secret. If it is
+    /// `true` then, secrets that the user declined to create a place for are written
+    /// too, so a store that can report such a refusal must implement it.
     fn stores_new_secrets_without_prompt(&self) -> bool {
         false
     }

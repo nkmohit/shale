@@ -578,3 +578,86 @@ async fn typing_a_declined_key_again_asks_once_and_settings_learn_where_it_is() 
 
     handle.shutdown_and_wait().await;
 }
+
+/// Deleting an MCP server can also save a declined provider key, so Settings must
+/// learn that the key is in the keychain now.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_an_mcp_server_updates_where_a_declined_provider_key_is() {
+    let keychain = Arc::new(PromptingKeychain {
+        inner: MemorySecretStore::new(),
+        answered: AtomicBool::new(true),
+        accepting: AtomicBool::new(false),
+        prompts: AtomicUsize::new(0),
+    });
+    let probed = Arc::clone(&keychain);
+    let secrets =
+        DeferredSecretStore::from_probe_fn(
+            TEST_DEADLINE,
+            move || Ok(probed as Arc<dyn SecretStore>),
+        ) as Arc<dyn SecretStore>;
+    let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).unwrap());
+    let mut provider = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    provider.base_url = "http://127.0.0.1:9/v1".to_owned();
+    provider.keychain_account = "provider:declined-delete".to_owned();
+    store.upsert_provider_config(&provider).unwrap();
+    store
+        .upsert_mcp_server(&McpServerConfig {
+            id: "docs".to_owned(),
+            name: "Docs".to_owned(),
+            transport: McpTransport::Http {
+                url: "http://127.0.0.1:9/mcp".to_owned(),
+                headers: BTreeMap::from([("X-Docs-Token".to_owned(), "typed-token".to_owned())]),
+            },
+            enabled: false,
+            tool_timeout_secs: None,
+        })
+        .unwrap();
+
+    let (handle, mut events) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        Arc::clone(&secrets),
+        EngineConfig {
+            auto_detect_local: false,
+            ..EngineConfig::default()
+        },
+    );
+    let lists_key_as_session_only = |event: &CoreEvent, expected: bool| {
+        matches!(
+            event,
+            CoreEvent::ProvidersUpdated {
+                configured_provider_ids,
+                session_only_provider_ids,
+                ..
+            } if configured_provider_ids.contains(&provider.id)
+                && session_only_provider_ids.contains(&provider.id) == expected
+        )
+    };
+    handle
+        .send(AppCommand::SaveApiKey {
+            provider_id: Some(provider.id),
+            provider: provider.kind,
+            account: provider.keychain_account.clone(),
+            api_key: SecretKey::new("sk-typed"),
+        })
+        .unwrap();
+    recv_until(&mut events, |event| lists_key_as_session_only(event, true)).await;
+
+    keychain.accepting.store(true, Ordering::SeqCst);
+    handle
+        .send(AppCommand::DeleteMcpServer {
+            server_id: "docs".to_owned(),
+        })
+        .unwrap();
+    recv_until(&mut events, |event| lists_key_as_session_only(event, false)).await;
+    assert_eq!(
+        keychain
+            .get(&provider.keychain_account)
+            .unwrap()
+            .as_ref()
+            .map(SecretKey::expose),
+        Some("sk-typed")
+    );
+
+    handle.shutdown_and_wait().await;
+}

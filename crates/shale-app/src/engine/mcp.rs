@@ -29,7 +29,9 @@ pub(super) fn upsert_tool_call_record(list: &mut Vec<ToolCallRecord>, record: To
 pub(super) async fn handle_delete_mcp_server(state: &Arc<EngineState>, server_id: String) {
     let store = Arc::clone(&state.store);
     let sid = server_id.clone();
-    match tokio::task::spawn_blocking(move || store.delete_mcp_server(&sid)).await {
+    let result = tokio::task::spawn_blocking(move || store.delete_mcp_server(&sid)).await;
+    state.refresh_session_only_keys();
+    match result {
         Ok(Ok(_)) => {
             state.mcp.remove_server(&server_id).await;
             prune_saved_always_allow_for_server(state, &server_id).await;

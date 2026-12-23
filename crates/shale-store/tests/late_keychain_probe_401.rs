@@ -249,6 +249,42 @@ fn saving_a_declined_secret_again_also_saves_the_other_ones() {
     assert_eq!(keychain.prompts.load(Ordering::SeqCst), 4);
 }
 
+/// A declined secret had no entry, so an entry that exists later is newer: another
+/// Shale process stored it.
+#[test]
+fn a_declined_secret_never_replaces_an_entry_stored_by_another_process() {
+    let keychain = NoDefaultKeyring::new();
+    let probed = Arc::clone(&keychain);
+    let deferred = DeferredSecretStore::from_probe_fn(TEST_DEADLINE, move || Ok(probed as _));
+    for account in ["moved", "saved-again", "typed-again"] {
+        deferred.set(account, &SecretKey::new("declined")).unwrap();
+    }
+
+    keychain.has_keyring.store(true, Ordering::SeqCst);
+    for account in ["moved", "saved-again", "typed-again"] {
+        keychain
+            .inner
+            .set(account, &SecretKey::new("newer"))
+            .unwrap();
+    }
+    // Saving with a blank field, typing a key, and a change to another secret.
+    deferred.persist_session_change("saved-again").unwrap();
+    deferred
+        .set("typed-again", &SecretKey::new("newest"))
+        .unwrap();
+    deferred.set("other", &SecretKey::new("other")).unwrap();
+
+    for (account, expected) in [
+        ("moved", "newer"),
+        ("saved-again", "newer"),
+        ("typed-again", "newest"),
+    ] {
+        assert!(!deferred.is_session_only(account), "{account}");
+        assert_eq!(value(&*keychain, account).as_deref(), Some(expected));
+        assert_eq!(value(&*deferred, account).as_deref(), Some(expected));
+    }
+}
+
 /// Keys that were declined while a late probe moved them are not left out.
 #[test]
 fn keys_declined_during_a_late_upgrade_are_saved_with_the_next_one() {
