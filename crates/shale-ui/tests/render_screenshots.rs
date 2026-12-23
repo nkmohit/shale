@@ -390,6 +390,111 @@ fn run_screenshots() {
         "All 15 Shale screenshots rendered cleanly into {}",
         out_dir.display()
     );
+
+    for (theme_name, is_dark) in [("Shale Light", false), ("Shale Dark", true)] {
+        assert_focus_rings_keep_controls_readable(&mut cx, theme_name, is_dark);
+    }
+}
+
+/// Compares the painted pixels of controls with no background or a translucent one before and
+/// after they show the keyboard focus ring. The ring must stand out from both sides (WCAG 2.2
+/// SC 1.4.11), and nothing inside it may change, so text keeps its contrast.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn assert_focus_rings_keep_controls_readable(
+    cx: &mut HeadlessAppContext,
+    theme_name: &str,
+    is_dark: bool,
+) {
+    let mut state = demo_showcase_state();
+    state.is_dark = is_dark;
+    state.active_theme_name = theme_name.into();
+    let handle: gpui_kit::AnyWindowHandle = cx
+        .open_window(size(px(1440.), px(900.)), |window, cx| {
+            let view = cx.new(|cx| ShaleRootView::with_state(state, Arc::new(|_| {}), window, cx));
+            cx.new(|cx| Root::new(view, window, cx))
+        })
+        .expect("open headless window")
+        .into();
+    for _ in 0..3 {
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    let empty_titlebar_spot = gpui_kit::point(px(560.), px(16.));
+    for id in [
+        "mode-arena",
+        "sidebar-folder-0",
+        "sidebar-cost-meter",
+        "composer-attach-btn",
+        "composer-preset-pill",
+        "composer-mcp-toggle",
+    ] {
+        let label = format!("{theme_name} {id}");
+        let bounds = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find(id).bounds()
+            })
+            .unwrap();
+        let unfocused = cx.capture_screenshot(handle).expect("capture window");
+
+        cx.update_window(handle, |_, window, cx| {
+            // Pressing the mouse focuses the control. Releasing it elsewhere avoids a click, and
+            // an unbound key then switches the window to keyboard input so the ring shows.
+            window.drag(bounds.center(), empty_titlebar_spot, cx);
+            window.press("f13", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find(id).focused(),
+                Some(true),
+                "{label}: not focused"
+            );
+        })
+        .unwrap();
+        let focused = cx.capture_screenshot(handle).expect("capture window");
+        assert_focus_ring_pixels(&label, bounds, &unfocused, &focused);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn assert_focus_ring_pixels(
+    label: &str,
+    bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+    unfocused: &image::RgbaImage,
+    focused: &image::RgbaImage,
+) {
+    let scale = focused.width() as f32 / 1440.;
+    let device = |v: gpui_kit::Pixels| f32::from(v) * scale;
+    let (left, right) = (device(bounds.left()), device(bounds.right()));
+    let (top, bottom) = (device(bounds.top()), device(bounds.bottom()));
+
+    // The ring is 2px wide. Skip two more pixels, which its rounded corners reach into.
+    let inner = 4. * scale;
+    for y in (top + inner).ceil() as u32..(bottom - inner).floor() as u32 {
+        for x in (left + inner).ceil() as u32..(right - inner).floor() as u32 {
+            assert_eq!(
+                focused.get_pixel(x, y),
+                unfocused.get_pixel(x, y),
+                "{label}: focus changed the inside of the control at {x},{y}"
+            );
+        }
+    }
+
+    // Sample along the top edge, away from the rounded corners: outside, on the ring, inside.
+    let x = ((left + right) / 2.) as u32;
+    let color_at = |offset: f32| {
+        let pixel = focused.get_pixel(x, (top + offset * scale) as u32);
+        shale_core::RgbaColor::rgb(pixel[0], pixel[1], pixel[2])
+    };
+    let ring = color_at(1.);
+    for (side, neighbor) in [("outside", color_at(-1.5)), ("inside", color_at(3.))] {
+        let ratio = ring.contrast_ratio(neighbor);
+        assert!(
+            ratio >= 3.0,
+            "{label}: focus ring {ring} is {ratio:.2}:1 against {neighbor} on the {side}"
+        );
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

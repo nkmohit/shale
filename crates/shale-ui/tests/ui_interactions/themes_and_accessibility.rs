@@ -586,6 +586,135 @@ fn issue_57_new_window_shortcut_and_pane_cycle_f6(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn issue_404_danger_colors_follow_theme_error_and_meet_contrast(cx: &mut TestAppContext) {
+    let (handle, _, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, _, cx| {
+        for tokens in shale_ui::builtin_all_themes() {
+            shale_ui::apply_shale_theme(&tokens, cx);
+            let name = &tokens.name;
+            let target = if shale_ui::is_high_contrast_theme_name(name) {
+                7.0
+            } else {
+                4.5
+            };
+            let theme = cx.theme();
+
+            // Buttons paint their background from `tokens`, so check that it was updated too.
+            assert_eq!(
+                gpui_kit::Background::from(theme.tokens.button_danger),
+                gpui_kit::Background::from(theme.button_danger),
+                "{name}: button_danger token is stale"
+            );
+
+            let label = shale_ui::hsla_to_core_rgba(theme.button_danger_foreground);
+            for (state, fill) in [
+                ("normal", theme.button_danger),
+                ("hover", theme.button_danger_hover),
+                ("active", theme.button_danger_active),
+            ] {
+                let fill = shale_ui::hsla_to_core_rgba(fill);
+                assert_eq!(
+                    (fill.r, fill.g, fill.b),
+                    (tokens.error.r, tokens.error.g, tokens.error.b),
+                    "{name}: {state} danger fill must be a tint of the theme's error color"
+                );
+                for surface in [tokens.background, tokens.surface, tokens.elevated_surface] {
+                    let ratio = label.contrast_ratio(fill.composite_over(surface));
+                    assert!(
+                        ratio >= target,
+                        "{name}: {state} danger button label is {ratio:.2}:1 on {surface}"
+                    );
+                }
+            }
+
+            let ink = shale_ui::hsla_to_core_rgba(theme.danger_foreground);
+            for fill in [theme.danger, theme.danger_active] {
+                let ratio = ink.contrast_ratio(shale_ui::hsla_to_core_rgba(fill));
+                assert!(
+                    ratio >= target,
+                    "{name}: danger_foreground is {ratio:.2}:1 on danger"
+                );
+            }
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_404_imported_zed_error_color_reaches_danger_buttons(cx: &mut TestAppContext) {
+    let (handle, _, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, _, cx| {
+        let zed_json = r##"{
+            "name": "Magenta",
+            "themes": [{
+                "name": "Magenta Errors",
+                "appearance": "dark",
+                "style": { "background": "#101014ff", "error": "#ff40c080" }
+            }]
+        }"##;
+        apply_zed_theme_json(zed_json, cx).expect("parse Zed theme");
+
+        let theme = cx.theme();
+        // The translucent error color is flattened over the background before it is used.
+        let danger = shale_ui::hsla_to_core_rgba(theme.danger);
+        assert_eq!(danger.to_hex(), "#88286a");
+        let fill = shale_ui::hsla_to_core_rgba(theme.button_danger);
+        assert_eq!((fill.r, fill.g, fill.b), (danger.r, danger.g, danger.b));
+        let backdrop = fill.composite_over(shale_ui::hsla_to_core_rgba(theme.background));
+        assert!(
+            shale_ui::hsla_to_core_rgba(theme.button_danger_foreground).contrast_ratio(backdrop)
+                >= 4.5
+        );
+        assert!(shale_ui::hsla_to_core_rgba(theme.danger_foreground).contrast_ratio(danger) >= 4.5);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_497_default_focus_ring_has_3_to_1_contrast_in_every_theme(cx: &mut TestAppContext) {
+    let (handle, _, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, _, cx| {
+        for tokens in shale_ui::builtin_all_themes() {
+            shale_ui::apply_shale_theme(&tokens, cx);
+            let palette = shale_ui::ShalePalette::from_app(cx);
+            let ring = &shale_ui::focus_ring_shadow_for(palette, false)[0];
+            assert_eq!(ring.spread_radius, gpui_kit::px(2.0));
+
+            // Controls without an opaque background use the inset ring. An outer shadow would be
+            // painted behind their content too. Many of them have an accent-tinted fill.
+            let inset_rings = shale_ui::focus_ring_inset_shadow(palette);
+            assert!(inset_rings.iter().all(|shadow| shadow.inset));
+            let inset_color = shale_ui::hsla_to_core_rgba(inset_rings[0].color);
+            let tint = shale_ui::hsla_to_core_rgba(palette.primary.opacity(0.14));
+            for surface in [tokens.background, tokens.surface, tokens.elevated_surface] {
+                for fill in [surface, tint.composite_over(surface)] {
+                    let ratio = inset_color.contrast_ratio(fill);
+                    assert!(
+                        ratio >= 3.0,
+                        "{}: inset focus ring is {ratio:.2}:1 on {fill}",
+                        tokens.name
+                    );
+                }
+            }
+
+            let ring_color = shale_ui::hsla_to_core_rgba(ring.color);
+            for surface in [tokens.background, tokens.surface, tokens.elevated_surface] {
+                let ratio = ring_color.composite_over(surface).contrast_ratio(surface);
+                assert!(
+                    ratio >= 3.0,
+                    "{}: default focus ring is {ratio:.2}:1 on {surface}",
+                    tokens.name
+                );
+            }
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn issue_57_zoom_5_percent_focus_rings_and_markdown_typography_wiring(cx: &mut TestAppContext) {
     let (handle, view, _) = mount_window(cx, demo_showcase_state());
 
@@ -618,7 +747,8 @@ fn issue_57_zoom_5_percent_focus_rings_and_markdown_typography_wiring(cx: &mut T
         let p_default = shale_ui::ShalePalette::from_app(cx);
         assert!(!p_default.always_visible_focus_rings);
         assert!(!p_default.high_visibility_focus_ring);
-        assert!(shale_ui::focus_ring_shadow(p_default)[0].color.a < 0.5);
+        // The default ring is nearly opaque so that it reaches 3:1 (issue #497).
+        assert!(shale_ui::focus_ring_shadow(p_default)[0].color.a >= 0.85);
 
         view.update(cx, |v, cx| {
             v.set_always_visible_focus_rings(true, cx);

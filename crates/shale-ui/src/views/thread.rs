@@ -816,7 +816,7 @@ fn render_message_row(
                         .id(pill_id)
                         .test_support()
                         .tab_index(0)
-                        .shale_focus_ring_shadow_only(p)
+                        .shale_focus_ring(p)
                         .items_center()
                         .gap(px(6.))
                         .px(px(9.))
