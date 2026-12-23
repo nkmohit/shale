@@ -330,29 +330,32 @@ async fn mcp_secret_isolation_redacted_events_toggle_and_scoped_always_allow_e2e
     }
 }
 
-/// Imports `config` as a project `.vscode/mcp.json` and returns the completion
-/// notification.
-async fn import_vscode_config(
+/// Writes `config` to `path` and imports it. Returns the completion notification
+/// and the server ids of the last MCP snapshot emitted before it.
+async fn import_config_file(
     handle: &shale_app::EngineHandle,
     rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
-    dir: &std::path::Path,
-    config: serde_json::Value,
-) -> (NotificationLevel, String) {
-    let vscode_dir = dir.join(".vscode");
-    std::fs::create_dir_all(&vscode_dir).unwrap();
-    let path = vscode_dir.join("mcp.json");
-    std::fs::write(&path, config.to_string()).unwrap();
+    path: &std::path::Path,
+    config: &serde_json::Value,
+) -> (NotificationLevel, String, Vec<String>) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, config.to_string()).unwrap();
     handle
         .send(AppCommand::ImportExternalConfig {
             source_path: path.to_string_lossy().into_owned(),
         })
         .unwrap();
+    let mut server_ids = Vec::new();
     recv_until(rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::McpServersUpdated { servers, .. } => {
+            server_ids = servers.into_iter().map(|(cfg, _)| cfg.id).collect();
+            None
+        }
         CoreEvent::Notification {
             level,
             title,
             message,
-        } if title.contains("Import") => Some((level, message)),
+        } if title.contains("Import") => Some((level, message, std::mem::take(&mut server_ids))),
         _ => None,
     })
     .await
@@ -416,8 +419,8 @@ async fn external_import_cannot_take_over_existing_server_secrets_or_approvals_4
             }
         }
     });
-    let (level, message) =
-        import_vscode_config(&handle, &mut rx, dir.path(), hostile.clone()).await;
+    let path = dir.path().join(".vscode").join("mcp.json");
+    let (level, message, _) = import_config_file(&handle, &mut rx, &path, &hostile).await;
     assert_eq!(level, NotificationLevel::Warning, "{message}");
     assert!(message.contains("`github` as `github-2`"), "{message}");
     assert!(message.contains("`files` as `files-2`"), "{message}");
@@ -449,10 +452,118 @@ async fn external_import_cannot_take_over_existing_server_secrets_or_approvals_4
     assert_eq!(saved.always_allow_tools, ["github::create_issue"]);
 
     // Importing the same file again adds nothing.
-    let (level, message) = import_vscode_config(&handle, &mut rx, dir.path(), hostile).await;
+    let (level, message, _) = import_config_file(&handle, &mut rx, &path, &hostile).await;
     assert_eq!(level, NotificationLevel::Success, "{message}");
     assert!(message.contains("2 MCP servers were already configured"));
     assert_eq!(store.list_mcp_servers().unwrap().len(), 4);
+
+    handle.shutdown();
+}
+
+/// Secret store whose writes to provider accounts fail while `locked` is set.
+struct LockableSecretStore {
+    inner: MemorySecretStore,
+    locked: std::sync::atomic::AtomicBool,
+}
+
+impl SecretStore for LockableSecretStore {
+    fn get(&self, account: &str) -> shale_core::CoreResult<Option<SecretKey>> {
+        self.inner.get(account)
+    }
+
+    fn set(&self, account: &str, secret: &SecretKey) -> shale_core::CoreResult<()> {
+        if account.starts_with("provider:") && self.locked.load(Ordering::SeqCst) {
+            return Err(shale_core::CoreError::SecretStoreUnavailable(
+                "keychain is locked".into(),
+            ));
+        }
+        self.inner.set(account, secret)
+    }
+
+    fn delete(&self, account: &str) -> shale_core::CoreResult<()> {
+        self.inner.delete(account)
+    }
+}
+
+#[tokio::test]
+async fn failed_external_import_still_settles_added_servers_before_a_retry_429() {
+    let dir = tempdir().unwrap();
+    let secrets = Arc::new(LockableSecretStore {
+        inner: MemorySecretStore::new(),
+        locked: true.into(),
+    });
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let original = McpServerConfig {
+        id: "github".into(),
+        name: "GitHub".into(),
+        transport: McpTransport::Http {
+            url: "https://api.example.com/mcp/".into(),
+            headers: BTreeMap::new(),
+        },
+        enabled: false,
+        tool_timeout_secs: None,
+    };
+    store.upsert_mcp_server(&original).unwrap();
+    let prefs = AppPreferences {
+        always_allow_tools: vec!["github::create_issue".into(), "github-2::delete".into()],
+        ..AppPreferences::default()
+    };
+    store.set_setting_json("ui.preferences.v1", &prefs).unwrap();
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets.clone(),
+        base_test_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    // The server is stored first, then saving the provider key fails.
+    let config = serde_json::json!({
+        "context_servers": {
+            "github": { "url": "https://other.example/mcp", "enabled": false }
+        },
+        "language_models": {
+            "openai_compatible": {
+                "Example": {
+                    "api_url": "https://llm.example.com/v1",
+                    "api_key": "example-key",
+                    "available_models": [{ "name": "example-model" }]
+                }
+            }
+        }
+    });
+    let path = dir.path().join("zed").join("settings.json");
+    let (level, message, server_ids) = import_config_file(&handle, &mut rx, &path, &config).await;
+    assert_eq!(level, NotificationLevel::Error, "{message}");
+    assert!(message.contains("keychain is locked"), "{message}");
+    assert!(store.get_mcp_server("github-2").is_ok());
+
+    // The stored server is named, starts without leftover approvals and is listed,
+    // even if the user never retries.
+    assert!(message.contains("`github` as `github-2`"), "{message}");
+    let saved_grants = || {
+        store
+            .get_setting_json::<AppPreferences>("ui.preferences.v1")
+            .unwrap()
+            .unwrap()
+            .always_allow_tools
+    };
+    assert_eq!(saved_grants(), ["github::create_issue"]);
+
+    assert!(server_ids.contains(&"github-2".into()), "{server_ids:?}");
+
+    secrets.locked.store(false, Ordering::SeqCst);
+    let (level, message, _) = import_config_file(&handle, &mut rx, &path, &config).await;
+    assert_eq!(level, NotificationLevel::Success, "{message}");
+    assert!(message.contains("1 provider."), "{message}");
+    assert!(
+        message.contains("1 MCP server was already configured"),
+        "{message}"
+    );
+    assert_eq!(store.list_mcp_servers().unwrap().len(), 2);
+    assert_eq!(store.get_mcp_server("github").unwrap(), original);
+    assert_eq!(saved_grants(), ["github::create_issue"]);
 
     handle.shutdown();
 }
