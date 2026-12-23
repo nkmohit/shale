@@ -1136,8 +1136,9 @@ fn parse_openrouter_pricing(pricing: Option<&Value>) -> Option<ModelPricing> {
     let cache_write = parse_per_million(obj, "input_cache_write");
     // Prompt-length tiers are `overrides` entries whose only condition is
     // `min_prompt_tokens` (an exclusive bound); omitted rates inherit the base ones.
-    // OpenRouter asks clients to skip entries with fields they do not recognize, which
-    // here also skips its time-of-day prices. `ModelPricing` holds one tier, so of
+    // OpenRouter asks clients to skip entries with conditions they do not recognize.
+    // Prices in an entry use the keys of the base object, so any other key is such a
+    // condition, for example a time-of-day window. `ModelPricing` holds one tier, so of
     // several the lowest threshold is kept.
     let long_context = obj
         .get("overrides")
@@ -1146,16 +1147,9 @@ fn parse_openrouter_pricing(pricing: Option<&Value>) -> Option<ModelPricing> {
         .flatten()
         .filter_map(Value::as_object)
         .filter(|entry| {
-            entry.keys().all(|key| {
-                matches!(
-                    key.as_str(),
-                    "min_prompt_tokens"
-                        | "prompt"
-                        | "completion"
-                        | "input_cache_read"
-                        | "input_cache_write"
-                )
-            })
+            entry
+                .keys()
+                .all(|key| key == "min_prompt_tokens" || obj.contains_key(key))
         })
         .filter_map(|entry| {
             Some(LongContextPricing {
@@ -1357,6 +1351,92 @@ mod tests {
                 "OpenRouter must allow inline <think> for {model}"
             );
         }
+    }
+
+    #[test]
+    fn openrouter_long_context_tier_survives_prices_shale_does_not_use() {
+        // `pricing` objects copied from the live listing on 2026-12-24. Their overrides
+        // also carry one-hour cache write and audio prices.
+        let listing = json!({
+            "data": [
+                {
+                    "id": "anthropic/claude-haiku-5.5",
+                    "pricing": {
+                        "prompt": "0.0000001",
+                        "completion": "0.0000005",
+                        "web_search": "0.01",
+                        "input_cache_read": "0.00000001",
+                        "input_cache_write": "0.000000125",
+                        "input_cache_write_1h": "0.0000002",
+                        "overrides": [{
+                            "min_prompt_tokens": 100000,
+                            "prompt": "0.0000005",
+                            "completion": "0.0000025",
+                            "input_cache_read": "0.00000005",
+                            "input_cache_write": "0.000000625",
+                            "input_cache_write_1h": "0.000001"
+                        }]
+                    }
+                },
+                {
+                    "id": "google/gemini-3.1-pro-preview",
+                    "pricing": {
+                        "prompt": "0.000002",
+                        "completion": "0.000012",
+                        "image": "0.000002",
+                        "audio": "0.000002",
+                        "input_audio_cache": "0.0000002",
+                        "web_search": "0.014",
+                        "internal_reasoning": "0.000012",
+                        "input_cache_read": "0.0000002",
+                        "input_cache_write": "0.000000375",
+                        "overrides": [{
+                            "min_prompt_tokens": 200000,
+                            "prompt": "0.000004",
+                            "completion": "0.000018",
+                            "audio": "0.000004",
+                            "input_audio_cache": "0.0000004",
+                            "input_cache_read": "0.0000004"
+                        }]
+                    }
+                }
+            ]
+        });
+        let models = parse_openrouter_models(&listing);
+        assert_eq!(models.len(), 2);
+
+        // (threshold, input, output, cache read, cache write), per million tokens. Gemini's
+        // override has no cache write price, so the base one stays.
+        for (model, (threshold, input, output, cache_read, cache_write)) in models.iter().zip([
+            (100_000, 0.50, 2.50, 0.05, 0.625),
+            (200_000, 4.00, 18.00, 0.40, 0.375),
+        ]) {
+            let id = &model.id;
+            let pricing = model.pricing.expect("pricing");
+            let tier = pricing.long_context.expect(id);
+            assert_eq!(tier.above_prompt_tokens, threshold, "{id}");
+            for (actual, expected) in [
+                (Some(tier.input_per_million_usd), input),
+                (Some(tier.output_per_million_usd), output),
+                (tier.cached_input_per_million_usd, cache_read),
+                (tier.cache_write_input_per_million_usd, cache_write),
+            ] {
+                let actual = actual.expect("rate");
+                assert!((actual - expected).abs() < 1e-9, "{id}: {actual}");
+            }
+        }
+
+        // The Arena records this amount for a 500,000-token prompt on Haiku 5.5.
+        let usage = TokenUsage {
+            input_tokens: 500_000,
+            output_tokens: 2_000,
+            ..TokenUsage::default()
+        };
+        let cost = models[0]
+            .pricing
+            .expect("pricing")
+            .estimate_cost_usd(&usage);
+        assert!((cost - 0.255).abs() < 1e-9, "got {cost}");
     }
 
     #[test]

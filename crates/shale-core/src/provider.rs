@@ -1186,6 +1186,8 @@ fn long_context_multipliers(normalized: &str) -> Option<LongContextMultipliers> 
         ("gpt-5.6-sol", OPENAI),
         ("gpt-5.6-terra", OPENAI),
         ("gpt-5.6-luna", OPENAI),
+        // Alias of `gpt-5.6-sol`.
+        ("gpt-5.6", OPENAI),
         ("gpt-5.5", OPENAI),
         // OpenAI lists no long rates for the small GPT-5.4 models.
         ("gpt-5.4-mini", None),
@@ -1838,6 +1840,18 @@ mod catalog_tests {
             });
             assert_eq!(base_rates, Some(expected), "{id}");
         }
+    }
+
+    /// Checks the tier table itself, so that it holds whether or not the alias has a row
+    /// in the price table.
+    #[test]
+    fn gpt_5_6_alias_has_the_long_context_tier_of_sol() {
+        let tier = |id| {
+            super::long_context_multipliers(id)
+                .map(|tier| (tier.above_prompt_tokens, tier.input, tier.output))
+        };
+        assert_eq!(tier("gpt-5.6"), Some((272_000, 2.0, 1.5)));
+        assert_eq!(tier("gpt-5.6"), tier("gpt-5.6-sol"));
     }
 
     #[test]

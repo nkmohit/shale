@@ -35,10 +35,22 @@ fn rates_switch_for_the_whole_request_at_each_published_threshold() {
     let cases: &[(ProviderKind, &str, u64, Rates, Rates)] = &[
         // Provider, model, largest prompt billed at the base rates, base, long.
         (OpenAi, "gpt-6.3-astra", 272_000, (8.00, 0.40, 40.00), (16.00, 0.80, 60.00)),
+        (OpenAi, "gpt-6.2-astra", 272_000, (8.00, 0.40, 40.00), (16.00, 0.80, 60.00)),
+        (OpenAi, "gpt-6-astra", 272_000, (10.00, 1.00, 50.00), (20.00, 2.00, 75.00)),
         (OpenAi, "gpt-6.2-sol", 272_000, (2.00, 0.10, 10.00), (4.00, 0.20, 15.00)),
         (OpenRouter, "openai/gpt-6.2-sol", 272_000, (2.00, 0.10, 10.00), (4.00, 0.20, 15.00)),
+        (OpenAi, "gpt-6.1-sol", 272_000, (2.00, 0.10, 10.00), (4.00, 0.20, 15.00)),
+        (OpenAi, "gpt-6-sol", 272_000, (2.00, 0.20, 10.00), (4.00, 0.40, 15.00)),
         (OpenAi, "gpt-6.1-terra", 272_000, (1.00, 0.05, 5.00), (2.00, 0.10, 7.50)),
         (OpenAi, "gpt-6-luna", 272_000, (0.10, 0.01, 0.50), (0.20, 0.02, 0.75)),
+        (OpenAi, "gpt-5.6-sol", 272_000, (5.00, 0.50, 30.00), (10.00, 1.00, 45.00)),
+        (OpenAi, "gpt-5.6-terra", 272_000, (2.00, 0.20, 12.00), (4.00, 0.40, 18.00)),
+        (OpenAi, "gpt-5.6-luna", 272_000, (0.20, 0.02, 1.20), (0.40, 0.04, 1.80)),
+        (OpenAi, "gpt-5.5", 272_000, (5.00, 0.50, 30.00), (10.00, 1.00, 45.00)),
+        // The `-pro` ids have no cached rate, so cached input costs the full input rate.
+        (OpenAi, "gpt-5.5-pro", 272_000, (30.00, 30.00, 180.00), (60.00, 60.00, 270.00)),
+        (OpenAi, "gpt-5.4", 272_000, (2.50, 0.25, 15.00), (5.00, 0.50, 22.50)),
+        (OpenAi, "gpt-5.4-pro", 272_000, (30.00, 30.00, 180.00), (60.00, 60.00, 270.00)),
         (Anthropic, "claude-haiku-5-5", 100_000, (0.10, 0.01, 0.50), (0.50, 0.05, 2.50)),
         (OpenRouter, "anthropic/claude-haiku-5.5", 100_000, (0.10, 0.01, 0.50), (0.50, 0.05, 2.50)),
         (Google, "gemini-3.1-pro-preview", 200_000, (2.00, 0.20, 12.00), (4.00, 0.40, 18.00)),
@@ -52,9 +64,14 @@ fn rates_switch_for_the_whole_request_at_each_published_threshold() {
     ];
 
     for &(provider, model, last_base_prompt, base, long) in cases {
-        for (input_tokens, (input, cached, output)) in
-            [(last_base_prompt, base), (last_base_prompt + 1, long)]
-        {
+        // Covers one token below, exactly at, and one above every published threshold. xAI's
+        // 200,000 is the first long prompt; the others are the last base prompt.
+        for (input_tokens, (input, cached, output)) in [
+            (last_base_prompt - 1, base),
+            (last_base_prompt, base),
+            (last_base_prompt + 1, long),
+            (last_base_prompt + 2, long),
+        ] {
             // Cache reads count toward the threshold and are billed at the tier's rate.
             let request = TokenUsage {
                 cached_tokens: 50_000,
@@ -99,30 +116,7 @@ fn haiku_cache_writes_count_toward_the_threshold_and_use_the_long_rate() {
 }
 
 #[test]
-fn only_models_with_published_long_rates_have_a_tier() {
-    for model in [
-        "gpt-5.6-sol",
-        "gpt-5.6-terra",
-        "gpt-5.6-luna",
-        "gpt-5.5",
-        "gpt-5.5-pro",
-        "gpt-5.4",
-        "gpt-5.4-pro",
-    ] {
-        let pricing = default_model_pricing(model).expect(model);
-        let tier = pricing.long_context.expect(model);
-        assert_eq!(tier.above_prompt_tokens, 272_000, "{model}");
-        assert_usd(
-            tier.input_per_million_usd,
-            pricing.input_per_million_usd * 2.0,
-            model,
-        );
-        assert_usd(
-            tier.output_per_million_usd,
-            pricing.output_per_million_usd * 1.5,
-            model,
-        );
-    }
+fn models_without_published_long_rates_have_no_tier() {
     for model in [
         "gpt-5.4-mini",
         "gpt-5.4-nano",

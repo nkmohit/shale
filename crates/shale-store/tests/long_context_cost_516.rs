@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, TimeZone, Utc};
 use serde_json::json;
 use shale_core::{
     Conversation, ConversationId, Message, MessageStatus, ProviderKind, TokenUsage, ToolCallRecord,
@@ -17,11 +17,22 @@ fn open_store() -> (Store, ConversationId) {
 }
 
 fn sol_reply(conversation: ConversationId, input_tokens: u64, output_tokens: u64) -> Message {
+    let (provider, model) = (ProviderKind::OpenAi, "gpt-6.2-sol");
+    reply(conversation, provider, model, input_tokens, output_tokens)
+}
+
+fn reply(
+    conversation: ConversationId,
+    provider: ProviderKind,
+    model: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+) -> Message {
     let mut reply = Message::assistant(
         conversation,
         None,
-        ProviderKind::OpenAi,
-        "gpt-6.2-sol",
+        provider,
+        model,
         "reply",
         MessageStatus::Complete,
     );
@@ -108,4 +119,61 @@ fn stored_tool_loops_cost_the_same_as_the_message_itself() {
         .unwrap();
     let removed_usd: f64 = removed.iter().filter_map(|entry| entry.4).sum();
     assert_usd(removed_usd, expected.iter().sum());
+}
+
+/// One summary and one deletion price every message by its own date and prompt length:
+/// Gemini 3.8 Flash doubles on 2027-01-01, and GPT-6.2 Sol costs more above 272k tokens.
+#[test]
+fn date_and_prompt_length_both_decide_the_stored_price() {
+    let (store, conversation) = open_store();
+    let change = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
+    let before = change - Duration::microseconds(1);
+    let mut messages = Vec::new();
+    let mut expected = 0.0;
+    for (provider, model, input_tokens, created_at, usd) in [
+        (
+            ProviderKind::Google,
+            "gemini-3.8-flash",
+            1_000_000,
+            before,
+            0.7875,
+        ),
+        (
+            ProviderKind::Google,
+            "gemini-3.8-flash",
+            1_000_000,
+            change,
+            1.575,
+        ),
+        (ProviderKind::OpenAi, "gpt-6.2-sol", 272_000, before, 0.644),
+        (
+            ProviderKind::OpenAi,
+            "gpt-6.2-sol",
+            272_001,
+            before,
+            1.238004,
+        ),
+        (ProviderKind::OpenAi, "gpt-6.2-sol", 272_000, change, 0.644),
+        (
+            ProviderKind::OpenAi,
+            "gpt-6.2-sol",
+            272_001,
+            change,
+            1.238004,
+        ),
+    ] {
+        let mut message = reply(conversation, provider, model, input_tokens, 10_000);
+        message.created_at = created_at;
+        assert_usd(message.estimated_cost_usd().unwrap(), usd);
+        messages.push(message);
+        expected += usd;
+    }
+    store.insert_messages(&messages).unwrap();
+
+    assert_usd(total_since(&store, None), expected);
+    assert_usd(total_since(&store, Some(change)), 1.575 + 0.644 + 1.238004);
+    let (_, removed) = store
+        .delete_conversation_returning_usage(conversation)
+        .unwrap();
+    assert_usd(removed.iter().filter_map(|entry| entry.4).sum(), expected);
 }
