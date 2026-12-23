@@ -11,6 +11,7 @@ use std::path::PathBuf;
 
 use std::process::{Command, Output};
 
+mod checksums_and_provenance;
 mod packaging_and_manifests;
 mod panic_strategy;
 mod signing_and_workflow;
@@ -30,6 +31,10 @@ const SECRET_NAMES: &[&str] = &[
     "WINDOWS_CERTIFICATE_PFX",
     "WINDOWS_CERTIFICATE_PASSWORD",
     "WINDOWS_TIMESTAMP_URL",
+    "MINISIGN_SECRET_KEY",
+    "MINISIGN_PASSWORD",
+    "MINISIGN_SECRETS_EXPOSED",
+    "RELEASE_PUBLIC_KEY_FILE",
 ];
 
 const APPLE_SIGNING: &[(&str, &str)] = &[

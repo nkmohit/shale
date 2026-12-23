@@ -44,6 +44,46 @@ All nine parsers that process untrusted bytes (provider SSE streams, Markdown bl
 - **Coverage-guided fuzzing (nightly):** `cargo +nightly fuzz build` and `cargo +nightly fuzz run <target> -- -max_total_time=60 -rss_limit_mb=2048`
 - **Automated smoke runs:** `.github/workflows/fuzz.yml` runs the stable corpus replay check on pull requests that touch the fuzz harness or the parser crates, and runs both the replay and time-bounded nightly `libFuzzer` smoke runs on schedule and on demand. Any crasher discovered by fuzzing is fixed with a dedicated regression test and added to the seed corpus.
 
+### 5. Release Integrity & Provenance
+
+Every tagged release is published by `.github/workflows/release.yml` with:
+
+- **A signed checksum manifest:** `SHA256SUMS.txt` with a detached minisign signature, `SHA256SUMS.txt.minisig`. The public key is committed at `crates/shale-providers/release-signing.pub` and compiled into Shale, and the update checker rejects a manifest that is missing, unsigned, tampered with, or signed for another release. The checker does not download the release itself, so [check the file you download](#checking-a-download-yourself).
+- **Build provenance:** a keyless GitHub attestation for every asset. Verify it with `gh attestation verify <asset> --repo nkmohit/shale`.
+- **An SBOM:** `shale-<version>-sbom.cdx.json` (CycloneDX) lists the Cargo dependencies for all targets and the WiX Toolset version that built the MSI.
+
+A tag cannot be released until the maintainer has configured the signing key. See [Release Signing](CONTRIBUTING.md#release-signing).
+
+#### Checking a download yourself
+
+A valid signature only proves that the manifest is genuine. The downloaded file is genuine only if its hash is also in that manifest, so do both steps.
+
+1. Put the downloaded file, `SHA256SUMS.txt`, and `SHA256SUMS.txt.minisig` from the same release in one folder. Add `release-signing.pub` from `crates/shale-providers/` on the `main` branch of this repository, not from the release page.
+2. Verify the signature on the manifest:
+
+   ```bash
+   minisign -V -p release-signing.pub -m SHA256SUMS.txt -x SHA256SUMS.txt.minisig
+   ```
+
+   It must report that the signature was verified, with the trusted comment `shale release <tag>` for the release you downloaded. Stop if it does not.
+3. Compare the hash of the downloaded file with the verified manifest:
+
+   ```bash
+   # Linux
+   sha256sum --ignore-missing -c SHA256SUMS.txt
+   # macOS
+   shasum -a 256 --ignore-missing -c SHA256SUMS.txt
+   ```
+
+   ```powershell
+   # Windows: prints True only if the manifest lists this exact name and hash
+   $file = "<downloaded file>"
+   $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLower()
+   (Get-Content SHA256SUMS.txt) -ccontains "$hash  $file"
+   ```
+
+   On Linux and macOS, the name of the downloaded file must appear followed by `OK`. Do not rename the file first. Do not run it if the name is missing, the check reports `FAILED`, or PowerShell prints `False`.
+
 ## Reporting a Vulnerability
 
 **Please do not report security vulnerabilities through public GitHub issues, pull requests, or discussions.**
