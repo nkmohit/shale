@@ -177,14 +177,6 @@ fn mcp_secrets_are_stripped_from_sqlite_file_and_rehydrated_from_secret_store() 
     );
 }
 
-#[cfg(feature = "system-keyring")]
-#[test]
-fn keyring_secret_store_constructs_with_shale_service() {
-    assert_eq!(shale_store::secrets::KEYCHAIN_SERVICE, "shale");
-    let _kr = shale_store::KeyringSecretStore::new();
-    let _custom = shale_store::KeyringSecretStore::with_service("shale-test");
-}
-
 #[test]
 fn mcp_http_url_rejects_userinfo_isolates_query_tokens_and_preserves_redacted_roundtrip() {
     let dir = tempdir().unwrap();

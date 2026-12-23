@@ -35,11 +35,14 @@ pub(super) async fn handle_select_conversation(
         return;
     }
 
-    let epoch = state.tree_cache_epoch();
-    let store = Arc::clone(&state.store);
-    match tokio::task::spawn_blocking(move || store.load_tree(conversation_id)).await {
+    // The stream may finish while the tree is being read. The stamp then no longer matches,
+    // so the snapshot is shown (overlaid with the terminal message) but not cached.
+    let stamp = state.tree_cache_stamp(conversation_id);
+    let task_state = Arc::clone(state);
+    match tokio::task::spawn_blocking(move || task_state.load_tree_blocking(conversation_id)).await
+    {
         Ok(Ok(tree)) => {
-            state.cache_tree_if_fresh(tree.clone(), epoch);
+            state.cache_loaded_tree_if_fresh(tree.clone(), stamp);
             state.overlay_and_emit_selected_conversation(
                 tree,
                 conversation_id,
@@ -212,7 +215,7 @@ pub(super) async fn handle_switch_branch(
         .cancel_and_drain_conversation_stream(conversation_id, None, false, "branch switched")
         .await;
 
-    let (cached, epoch) = state.take_cached_tree(conversation_id);
+    let (cached, stamp) = state.take_cached_tree(conversation_id);
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || {
         let mut tree = match cached {
@@ -226,7 +229,7 @@ pub(super) async fn handle_switch_branch(
     .await
     {
         Ok(Ok(tree)) => {
-            state.cache_tree_if_fresh(tree.clone(), epoch);
+            state.cache_loaded_tree_if_fresh(tree.clone(), stamp);
             let conv = tree.conversation().clone();
             state.emit(CoreEvent::ConversationUpdated { conversation: conv });
             state.emit(CoreEvent::ConversationLoaded {
@@ -253,7 +256,7 @@ pub(super) async fn handle_select_branch_node(
         .cancel_and_drain_conversation_stream(conversation_id, None, false, "branch switched")
         .await;
 
-    let (cached, epoch) = state.take_cached_tree(conversation_id);
+    let (cached, stamp) = state.take_cached_tree(conversation_id);
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || {
         let mut tree = match cached {
@@ -267,7 +270,7 @@ pub(super) async fn handle_select_branch_node(
     .await
     {
         Ok(Ok(tree)) => {
-            state.cache_tree_if_fresh(tree.clone(), epoch);
+            state.cache_loaded_tree_if_fresh(tree.clone(), stamp);
             let conv = tree.conversation().clone();
             state.emit(CoreEvent::ConversationUpdated { conversation: conv });
             state.emit(CoreEvent::ConversationLoaded {
@@ -293,16 +296,16 @@ pub(super) async fn handle_fork_conversation(
 ) {
     state.flush_dirty_active_streams().await;
     let epoch = state.tree_cache_epoch();
+    let source_stamp = state.tree_cache_stamp(conversation_id);
     let cached = state.cached_tree_clone(conversation_id);
-    let store = Arc::clone(&state.store);
-    let state_for_overlay = Arc::clone(state);
+    let task_state = Arc::clone(state);
     match tokio::task::spawn_blocking(move || {
         let (mut tree, loaded_from_store) = match cached {
             Some(tree) => (tree, false),
-            None => (store.load_tree(conversation_id)?, true),
+            None => (task_state.load_tree_blocking(conversation_id)?, true),
         };
         let source_for_cache = loaded_from_store.then(|| tree.clone());
-        state_for_overlay.overlay_live_stream_onto_tree(conversation_id, &mut tree);
+        task_state.overlay_live_stream_onto_tree(conversation_id, &mut tree);
         let title = new_title.unwrap_or_else(|| format!("{} (Fork)", tree.conversation().title));
         let mut forked = tree.fork_from(pivot_message_id, title)?;
         let in_progress_ids: Vec<MessageId> = forked
@@ -315,7 +318,7 @@ pub(super) async fn handle_fork_conversation(
                 msg.status = MessageStatus::Cancelled;
             }
         }
-        store.save_tree(&forked)?;
+        task_state.store.save_tree(&forked)?;
         Ok::<_, shale_store::StoreError>((source_for_cache, forked))
     })
     .await
@@ -323,7 +326,7 @@ pub(super) async fn handle_fork_conversation(
         Ok(Ok((source_for_cache, forked))) => {
             let forked_id = forked.conversation().id;
             if let Some(source) = source_for_cache {
-                state.cache_tree_if_fresh(source, epoch);
+                state.cache_loaded_tree_if_fresh(source, source_stamp);
             }
             state.cache_tree_if_fresh(forked.clone(), epoch);
             state.emit(CoreEvent::ConversationLoaded {
