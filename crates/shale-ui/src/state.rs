@@ -1840,8 +1840,9 @@ pub struct ShaleUiState {
     pub active_thread_menu_id: Option<ConversationId>,
     /// Message whose permanent deletion (with every reply below it) awaits confirmation.
     pub pending_delete_message_id: Option<MessageId>,
-    /// Confirmed deletions the engine has not answered yet. Edits and "Continue" wait for them,
-    /// because the message these commands name may be about to disappear.
+    /// Deletions confirmed in any window that the engine has not answered yet. Edits and
+    /// "Continue" wait for them, because the message these commands name may be about to
+    /// disappear.
     pub deleting_messages: HashSet<(ConversationId, MessageId)>,
     pub renaming_conversation_id: Option<ConversationId>,
     pub active_tree: Option<ConversationTree>,
@@ -3034,6 +3035,7 @@ impl ShaleUiState {
                 self.deleting_messages
                     .retain(|(id, _)| *id != conversation_id);
                 self.conversations.retain(|c| c.id != conversation_id);
+                effect.repeat_global_search = self.drop_search_hits_of(conversation_id);
                 self.bump_sidebar_generation();
                 if self.compacting_conversation_id == Some(conversation_id) {
                     self.compacting_conversation_id = None;
@@ -3052,6 +3054,12 @@ impl ShaleUiState {
                 }
                 self.sync_compaction_in_progress();
             }
+            CoreEvent::MessageDeletePending {
+                conversation_id,
+                message_id,
+            } => {
+                self.deleting_messages.insert((conversation_id, message_id));
+            }
             CoreEvent::MessageDeleted {
                 conversation_id,
                 message_id,
@@ -3059,6 +3067,7 @@ impl ShaleUiState {
             } => {
                 self.deleting_messages
                     .remove(&(conversation_id, message_id));
+                effect.repeat_global_search = self.drop_search_hits_of(conversation_id);
                 let removed = self
                     .active_tree
                     .as_mut()
@@ -4296,6 +4305,43 @@ impl ShaleUiState {
         self.global_search_selected = selected;
         self.search_is_repeat = is_repeat;
         command
+    }
+
+    /// Drops the Global Search hits of a conversation in which something was deleted: their
+    /// snippets and titles can hold the deleted text. Returns whether the search must be
+    /// repeated, which brings the hits that still exist back.
+    ///
+    /// The tree of the conversation may not be loaded here, so this cannot tell which of its
+    /// messages are gone.
+    fn drop_search_hits_of(&mut self, conversation_id: ConversationId) -> bool {
+        let selected = self
+            .filtered_search_hits()
+            .get(self.global_search_selected)
+            .map(|hit| hit.message_id);
+        let shown = self.search_hits.len();
+        self.search_hits
+            .retain(|hit| hit.conversation_id != conversation_id);
+        let dropped = self.search_hits.len() != shown;
+        if dropped {
+            self.global_search_selected = self
+                .filtered_search_hits()
+                .iter()
+                .position(|hit| Some(hit.message_id) == selected)
+                .unwrap_or(0);
+        }
+        // An answer still on its way may have been read before the deletion.
+        let answer_on_its_way = self.last_applied_search_seq < self.search_request_seq;
+        (dropped || answer_on_its_way) && !self.search_query.trim().is_empty()
+    }
+
+    /// Forgets what a missed deletion event would have removed. Returns whether Global Search
+    /// must be repeated. The caller then asks the engine for the current state, which also
+    /// announces deletions that are still waiting.
+    pub(crate) fn forget_after_missed_events(&mut self) -> bool {
+        self.deleting_messages.clear();
+        self.search_hits.clear();
+        self.global_search_selected = 0;
+        !self.search_query.trim().is_empty()
     }
 
     /// Text that tells the user why Global Search can miss messages, if it can.
@@ -10679,6 +10725,63 @@ mod tests {
     }
 
     #[test]
+    fn deleted_text_leaves_global_search_in_every_window() {
+        let conversation_id = ConversationId::new();
+        let hit = |conversation_id, snippet: &str| SearchHit {
+            conversation_id,
+            conversation_title: snippet.to_owned(),
+            message_id: MessageId::new(),
+            snippet: snippet.to_owned(),
+            role: Role::User,
+            created_at: Utc::now(),
+        };
+        let other = hit(ConversationId::new(), "another key");
+        let answer = |state: &ShaleUiState, hits: Vec<SearchHit>| CoreEvent::SearchResults {
+            window_id: state.window_id,
+            request_seq: state.search_request_seq,
+            query: "key".into(),
+            hits,
+            elapsed_ms: 1,
+        };
+        // Neither the window's own chat nor its loaded tree matters.
+        let message_id = MessageId::new();
+        for event in [
+            CoreEvent::MessageDeleted {
+                conversation_id,
+                message_id,
+                active_leaf: None,
+            },
+            CoreEvent::ConversationDeleted { conversation_id },
+        ] {
+            let mut state = ShaleUiState::default();
+            assert!(!state.apply_core_event(event.clone()).repeat_global_search);
+
+            let _ = state.begin_global_search("key".into(), 50);
+            // The answer on its way can still hold the deleted text, so it is replaced.
+            let late = answer(&state, vec![hit(conversation_id, "sk-zebra key")]);
+            assert!(state.apply_core_event(event.clone()).repeat_global_search);
+            let _ = state.repeat_global_search(50);
+            state.apply_core_event(late);
+            assert!(state.search_hits.is_empty());
+
+            let shown = vec![hit(conversation_id, "sk-zebra key"), other.clone()];
+            let shown = answer(&state, shown);
+            state.apply_core_event(shown);
+            state.global_search_selected = 1;
+            assert!(state.apply_core_event(event.clone()).repeat_global_search);
+            assert_eq!(state.search_hits, [other.clone()]);
+            assert_eq!(state.global_search_selected, 0);
+
+            // Nothing of this conversation is shown any more.
+            assert!(!state.apply_core_event(event).repeat_global_search);
+
+            // A window that missed events cannot know what is gone.
+            assert!(state.forget_after_missed_events());
+            assert!(state.search_hits.is_empty());
+        }
+    }
+
+    #[test]
     fn commands_on_a_message_are_held_only_in_a_conversation_with_an_unanswered_deletion() {
         let mut state = ShaleUiState::default();
         let (tree, answers) = build_rag_tree("Hold sends", 1);
@@ -10706,14 +10809,23 @@ mod tests {
             },
             CoreEvent::ConversationDeleted { conversation_id },
         ] {
-            state
-                .deleting_messages
-                .insert((conversation_id, message_id));
+            // The announcement also reaches windows that did not ask for the deletion.
+            state.apply_core_event(CoreEvent::MessageDeletePending {
+                conversation_id,
+                message_id,
+            });
             assert!(state.hold_send_during_deletion());
             state.apply_core_event(answer);
             assert!(!state.hold_send_during_deletion());
             assert_eq!(state.deleting_messages.len(), 1);
         }
+
+        // A window that missed the answer must not hold edits back forever.
+        state
+            .deleting_messages
+            .insert((conversation_id, message_id));
+        let _ = state.forget_after_missed_events();
+        assert!(!state.hold_send_during_deletion());
     }
 
     #[test]

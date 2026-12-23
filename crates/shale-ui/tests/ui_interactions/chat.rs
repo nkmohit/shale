@@ -1444,6 +1444,19 @@ fn message_context_menu_deletes_only_after_confirmation(cx: &mut TestAppContext)
         assert!(window.try_find("composer-delete-message-banner").is_none());
     })
     .unwrap();
+    // Switching branches takes the message in question off the screen, and the question with it.
+    open_confirmation(1, cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("composer-delete-message-banner").is_some());
+        window.click("branch-prev", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("branch-counter").label(), Some("1/2"));
+        assert!(window.try_find("composer-delete-message-banner").is_none());
+        window.click("branch-next", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
     assert!(
         !commands
             .lock()
@@ -1543,9 +1556,14 @@ fn deleting_the_message_being_edited_holds_the_edit_and_restores_the_draft(
             input.set_value("Reworked prompt", window, cx);
         });
 
-        // Submitting while the deletion is unanswered would lose the text with the message.
-        view.update(cx, |view, _| {
-            view.state_mut().deleting_messages.insert((conv_id, edited));
+        // Submitting while the deletion is unanswered would lose the text with the message. The
+        // deletion can come from another window.
+        view.update(cx, |view, cx| {
+            let pending = CoreEvent::MessageDeletePending {
+                conversation_id: conv_id,
+                message_id: edited,
+            };
+            view.apply_core_event(pending, window, cx);
         });
         commands.lock().unwrap().clear();
         window.render_frame(cx);
@@ -1569,6 +1587,34 @@ fn deleting_the_message_being_edited_holds_the_edit_and_restores_the_draft(
         // The edit is over, and the draft that it had replaced is back.
         assert_eq!(view.read(cx).state().editing_message_id, None);
         assert_eq!(composer.read(cx).value().as_ref(), "Unsent draft");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn an_open_rename_box_does_not_keep_a_title_that_was_replaced(cx: &mut TestAppContext) {
+    let state = demo_showcase_state();
+    let summary = state.conversations[0].clone();
+    let (handle, view, _commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        let input = view.read(cx).rename_input().clone();
+        input.update(cx, |s, cx| s.set_value(summary.title.clone(), window, cx));
+        let retitle = |title: &str, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+            let mut conversation = Conversation::new(title);
+            conversation.id = summary.id;
+            view.update(cx, |view, cx| {
+                view.state_mut().renaming_conversation_id = Some(summary.id);
+                let event = CoreEvent::ConversationUpdated { conversation };
+                view.apply_core_event(event, window, cx);
+            });
+        };
+        retitle("Plan a garden", window, cx);
+        assert_eq!(input.read(cx).value().as_ref(), "Plan a garden");
+
+        // What the user has typed stays.
+        input.update(cx, |s, cx| s.set_value("My title", window, cx));
+        retitle("New Chat", window, cx);
+        assert_eq!(input.read(cx).value().as_ref(), "My title");
     })
     .unwrap();
 }

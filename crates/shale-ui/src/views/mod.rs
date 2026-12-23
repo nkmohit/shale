@@ -1064,6 +1064,7 @@ impl ShaleRootView {
         if matches!(event, CoreEvent::ArenaStarted { .. }) {
             self.bump_arena_entrance_generation();
         }
+        self.refresh_untouched_rename_box(&event, window, cx);
         let mut effect = self.state.apply_core_event(event);
         if let Some(text) = effect.restore_composer_text.take() {
             self.replace_composer_text(text, window, cx);
@@ -1212,6 +1213,43 @@ impl ShaleRootView {
         }
         self.sync_frame_sampler(window, cx);
         self.ensure_toast_timer(cx);
+        cx.notify();
+    }
+
+    /// Shows a new title in an open rename box that still holds the old one unchanged. Deleting
+    /// the message behind an automatic title replaces the title, and confirming the box would
+    /// otherwise bring the old one back.
+    fn refresh_untouched_rename_box(
+        &mut self,
+        event: &CoreEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let CoreEvent::ConversationUpdated { conversation } = event else {
+            return;
+        };
+        if self.state.renaming_conversation_id != Some(conversation.id) {
+            return;
+        }
+        let untouched = self.state.conversations.iter().any(|summary| {
+            summary.id == conversation.id
+                && summary.title != conversation.title
+                && self.rename_input.read(cx).value().as_ref() == summary.title
+        });
+        if untouched {
+            let title = conversation.title.clone();
+            self.rename_input
+                .update(cx, |input, cx| input.set_value(title, window, cx));
+        }
+    }
+
+    /// Drops state that events this window has missed may have made wrong. Call it before
+    /// asking the engine for the current state with [`AppCommand::SyncWindowState`].
+    pub fn forget_after_missed_events(&mut self, cx: &mut Context<Self>) {
+        if self.state.forget_after_missed_events() {
+            let cmd = self.state.repeat_global_search(50);
+            self.emit_command(cmd);
+        }
         cx.notify();
     }
 
@@ -5506,6 +5544,8 @@ impl ShaleRootView {
                 && tree.switch_sibling(message_id, delta).is_ok()
         });
         if switched {
+            // The message in question may not be on the branch shown now.
+            self.state.pending_delete_message_id = None;
             self.state.rebuild_active_path_cache();
             let count = self.state.active_message_count();
             self.scroller.update(cx, |s, cx| s.reset(count, cx));
@@ -5551,6 +5591,8 @@ impl ShaleRootView {
             tree.conversation().id == conversation_id && tree.switch_to_branch(message_id).is_ok()
         });
         if switched {
+            // The message in question may not be on the branch shown now.
+            self.state.pending_delete_message_id = None;
             self.state.rebuild_active_path_cache();
             let count = self.state.active_message_count();
             self.scroller.update(cx, |s, cx| s.reset(count, cx));

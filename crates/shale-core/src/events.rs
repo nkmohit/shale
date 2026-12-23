@@ -634,7 +634,8 @@ pub enum AppCommand {
     /// Permanently deletes a message together with every reply below it on all branches.
     ///
     /// Refused with a warning notification while a response inside that subtree is streaming.
-    /// Always answered with [`CoreEvent::MessageDeleted`] or [`CoreEvent::MessageDeleteFailed`].
+    /// Announced to every window with [`CoreEvent::MessageDeletePending`], and always answered
+    /// with [`CoreEvent::MessageDeleted`] or [`CoreEvent::MessageDeleteFailed`].
     DeleteMessage {
         conversation_id: ConversationId,
         message_id: MessageId,
@@ -819,6 +820,12 @@ pub enum CoreEvent {
     ConversationSummaryUpdated { summary: ConversationSummary },
     /// A conversation was removed from storage.
     ConversationDeleted { conversation_id: ConversationId },
+    /// A message deletion was requested in some window and waits for its turn. Repeated for
+    /// every unanswered deletion after [`AppCommand::SyncWindowState`].
+    MessageDeletePending {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    },
     /// A message and every reply below it were removed from storage.
     MessageDeleted {
         conversation_id: ConversationId,

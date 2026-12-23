@@ -334,6 +334,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             conversation_id,
             message_id,
         } => {
+            state.announce_message_deletion(conversation_id, message_id);
             let s = Arc::clone(state);
             state.enqueue_conversation_task(conversation_id, async move {
                 handle_delete_message(&s, conversation_id, message_id).await;

@@ -27,7 +27,7 @@ fn is_placeholder_title(title: &str) -> bool {
 /// Returns the messages whose deletion must also replace the title of `tree`.
 ///
 /// Without a recorded origin, a title counts as automatic only if it is exactly what a
-/// prompt in the conversation would have produced. Anything else may have been typed by the
+/// message in the conversation would have produced. Anything else may have been typed by the
 /// user and is left alone.
 pub(super) fn automatic_title_sources(
     tree: &ConversationTree,
@@ -41,23 +41,39 @@ pub(super) fn automatic_title_sources(
                 .conversation()
                 .title
                 .trim()
-                .trim_end_matches(FORK_TITLE_SUFFIX);
+                .trim_end_matches(FORK_TITLE_SUFFIX)
+                .trim_end();
             if is_placeholder_title(title) {
                 return Vec::new();
             }
             tree.all_messages()
-                .filter(|m| m.role == Role::User)
                 .filter(|m| {
-                    let derived = clean_title_line(&m.content).is_some_and(|line| {
-                        truncate_conversation_title(&line) == title
-                            || shorten_title_like_older_versions(&line) == title
-                    });
-                    derived || shale_core::generate_auto_title(&m.content) == title
+                    is_import_title_of(title, &m.content)
+                        || (m.role == Role::User && is_prompt_title_of(title, &m.content))
                 })
                 .map(|m| m.id)
                 .collect()
         }
     }
+}
+
+/// Whether an importer would have given a chat without a title of its own the title `title`
+/// because of the message `content`. Importers use the first prompt, or the first message of
+/// any role if there is no prompt, joined to one line with its punctuation.
+fn is_import_title_of(title: &str, content: &str) -> bool {
+    let line = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_conversation_title(&line) == title
+        || shorten_title_like_older_versions(&line, "…") == title
+}
+
+/// Whether Shale would have named a new chat `title` after the prompt `content`.
+fn is_prompt_title_of(title: &str, content: &str) -> bool {
+    clean_title_line(content).is_some_and(|line| {
+        truncate_conversation_title(&line) == title
+            || shorten_title_like_older_versions(&line, "...") == title
+    }) || shale_core::generate_auto_title(content) == title
+        // Quick Ask, and the composer in older versions, cut the raw prompt.
+        || content.chars().take(48).collect::<String>().trim() == title
 }
 
 /// Names a conversation after what is left in it: the first usable prompt on the active
@@ -88,12 +104,12 @@ pub(super) fn title_from_remaining_messages(
 }
 
 /// Shortens a derived title the way versions without a recorded title origin stored it: 60
-/// characters followed by three dots.
-fn shorten_title_like_older_versions(line: &str) -> String {
+/// characters followed by `ellipsis`, which was `...` for prompts and `…` for imports.
+fn shorten_title_like_older_versions(line: &str, ellipsis: &str) -> String {
     let mut chars = line.chars();
     let head: String = chars.by_ref().take(60).collect();
     if chars.next().is_some() {
-        format!("{}...", head.trim_end())
+        format!("{}{ellipsis}", head.trim_end())
     } else {
         head
     }
@@ -327,8 +343,8 @@ pub(super) fn maybe_spawn_background_auto_title(
     });
 }
 
-/// Stores a title refined by a model, unless the user renamed the conversation or deleted
-/// it or the answer the title was made from in the meantime.
+/// Stores a title refined by a model, unless the user has typed a title (also before the last
+/// restart) or deleted the conversation or the answer the title was made from.
 pub(super) async fn persist_refined_title(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,
@@ -341,7 +357,9 @@ pub(super) async fn persist_refined_title(
     }
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || {
-        if !store.set_automatic_title(conversation_id, &title, source_message_id)? {
+        if store.conversation_title_origin(conversation_id)? == TitleOrigin::User
+            || !store.set_automatic_title(conversation_id, &title, source_message_id)?
+        {
             return Ok(None);
         }
         store.get_conversation(conversation_id).map(Some)
@@ -356,7 +374,7 @@ pub(super) async fn persist_refined_title(
                 .await;
         }
         Ok(Ok(None)) => {
-            tracing::debug!("background auto-title dropped: its source message was deleted");
+            tracing::debug!("background auto-title dropped: typed title or deleted source message");
         }
         Ok(Err(err)) => {
             tracing::debug!(error = %err, "background auto-title persistence skipped");
@@ -528,8 +546,42 @@ mod title_tests {
         assert!(sources(older));
         assert!(sources(&derive_conversation_title(prompt).expect("title")));
         assert!(sources(&shale_core::generate_auto_title(prompt)));
+        // Quick Ask cuts the raw prompt after 48 characters.
+        assert!(sources("Please rotate the staging key sk-zebra1234567890"));
         // Similar wording is not enough: the user may have typed it.
         assert!(!sources("Please rotate the staging key"));
+    }
+
+    #[test]
+    fn titles_that_importers_made_are_traced_to_their_message() {
+        let long = "- Rotate sk-zebra1234567890\nbefore the release on Friday, \
+                    then tell the whole team about it.";
+        let older = "- Rotate sk-zebra1234567890 before the release on Friday, th…";
+        let newer = "- Rotate sk-zebra1234567890 before the release on F…";
+        for (role, content, title) in [
+            (Role::User, "Is sk-zebra1234567890 still valid?", None),
+            (Role::User, long, Some(newer)),
+            (Role::User, long, Some(older)),
+            // A chat without any prompt is named after its first message.
+            (
+                Role::Assistant,
+                "Your key is\nsk-zebra1234567890.",
+                Some("Your key is sk-zebra1234567890."),
+            ),
+        ] {
+            let title = title.unwrap_or(content);
+            for title in [title.to_owned(), format!("{title}{FORK_TITLE_SUFFIX}")] {
+                let mut tree = ConversationTree::new(shale_core::Conversation::new(&title));
+                let mut message = Message::user(tree.conversation().id, None, content);
+                message.role = role;
+                let id = tree.insert_message(message).expect("insert message");
+                assert_eq!(
+                    automatic_title_sources(&tree, TitleOrigin::Unknown),
+                    [id],
+                    "{title}"
+                );
+            }
+        }
     }
 
     #[test]

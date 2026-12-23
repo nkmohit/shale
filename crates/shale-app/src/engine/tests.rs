@@ -2,6 +2,7 @@ use super::conversations::{
     handle_create_conversation, handle_delete_message, handle_fork_conversation,
     handle_select_conversation, handle_switch_branch,
 };
+use super::dispatch::dispatch_command;
 use super::import_export::{resolve_export_path, write_generated_file};
 use super::providers::{ProviderCacheKey, resolve_preset_for_config, select_provider_config};
 use super::settings::{
@@ -213,6 +214,7 @@ pub(super) fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<
         saved_always_allow: Mutex::new(Vec::new()),
         preferences: Mutex::new(AppPreferences::default()),
         manually_renamed_conversations: Mutex::new(HashSet::new()),
+        pending_message_deletions: Mutex::new(HashSet::new()),
         budget_alert_state: Mutex::new(BudgetAlertState::default()),
         active_cost_period: Mutex::new(CostPeriod::Last30Days),
         cost_cache: Mutex::new(None),
@@ -779,6 +781,74 @@ async fn deleting_the_prompt_behind_an_automatic_title_replaces_the_title() {
         handle_delete_message(&state, conv_id, other).await;
         assert_eq!(stored_title(&state, conv_id), "New Chat");
     }
+}
+
+#[tokio::test]
+async fn deleting_the_prompt_of_an_imported_untitled_chat_replaces_its_title() {
+    let (state, _event_rx) = test_engine_state();
+    let export = r#"[{"uuid": "6f1d2c3b-0000-4000-8000-000000000001", "name": "",
+        "created_at": "2025-01-01T00:00:00Z", "updated_at": "2025-01-01T00:00:00Z",
+        "chat_messages": [{"uuid": "6f1d2c3b-0000-4000-8000-000000000002", "sender": "human",
+            "text": "Is sk-zebra1234567890 still valid?",
+            "created_at": "2025-01-01T00:00:00Z"}]}]"#;
+    state
+        .store
+        .import_auto(export, shale_store::ImportOptions::default())
+        .expect("import");
+    let imported = state.store.list_conversations().expect("list").remove(0);
+    assert_eq!(imported.title, "Is sk-zebra1234567890 still valid?");
+    let tree = state.store.load_tree(imported.id).expect("load");
+    let prompt = tree.all_messages().next().expect("prompt").id;
+
+    handle_delete_message(&state, imported.id, prompt).await;
+    assert_eq!(stored_title(&state, imported.id), "New Chat");
+}
+
+#[tokio::test]
+async fn a_message_deletion_is_announced_until_it_is_answered() {
+    let (state, mut event_rx) = test_engine_state();
+    let (conv_id, _, [first, second]) = seed_two_answers(&state);
+    let pending = |message_id| CoreEvent::MessageDeletePending {
+        conversation_id: conv_id,
+        message_id,
+    };
+    dispatch_command(
+        &state,
+        AppCommand::DeleteMessage {
+            conversation_id: conv_id,
+            message_id: second,
+        },
+    );
+    // The test runtime has one thread, so the deletion itself has not started yet. A window
+    // that opens now, or has missed the announcement, asks for the state.
+    assert_eq!(event_rx.try_recv().expect("announcement"), pending(second));
+    state.resend_pending_message_deletions();
+    assert_eq!(event_rx.try_recv().expect("repeated"), pending(second));
+
+    let answer = tokio::time::timeout(Duration::from_secs(5), event_rx.recv());
+    assert_eq!(
+        answer.await.expect("answer in time").expect("answer"),
+        CoreEvent::MessageDeleted {
+            conversation_id: conv_id,
+            message_id: second,
+            active_leaf: Some(first),
+        }
+    );
+    assert!(state.pending_message_deletions.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_late_model_written_title_never_replaces_a_title_typed_before_a_restart() {
+    let (state, _event_rx) = test_engine_state();
+    let (conv_id, _, answer, _) = seed_secret_prompt(&state, "New Chat");
+    // Written to the store only: a restart forgets the in-memory rename marker.
+    state
+        .store
+        .rename_conversation(conv_id, "My title")
+        .expect("rename");
+    state.invalidate_cached_tree(conv_id);
+    persist_refined_title(&state, conv_id, "Zebra Credential".into(), answer).await;
+    assert_eq!(stored_title(&state, conv_id), "My title");
 }
 
 #[tokio::test]

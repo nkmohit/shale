@@ -308,6 +308,50 @@ async fn emit_stored_conversation(state: &Arc<EngineState>, conversation_id: Con
     }
 }
 
+impl EngineState {
+    /// Tells every window that a deletion is waiting, so that none of them sends a command that
+    /// names a message which may be about to go.
+    pub(super) fn announce_message_deletion(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    ) {
+        if let Ok(mut pending) = self.pending_message_deletions.lock() {
+            pending.insert((conversation_id, message_id));
+            self.emit(CoreEvent::MessageDeletePending {
+                conversation_id,
+                message_id,
+            });
+        }
+    }
+
+    /// Emits the outcome of a deletion and stops announcing it.
+    fn answer_message_deletion(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        answer: CoreEvent,
+    ) {
+        let mut pending = self.pending_message_deletions.lock();
+        if let Ok(pending) = &mut pending {
+            pending.remove(&(conversation_id, message_id));
+        }
+        self.emit(answer);
+    }
+
+    /// Repeats the unanswered deletions for a window that has just opened or missed events.
+    pub(super) fn resend_pending_message_deletions(&self) {
+        if let Ok(pending) = self.pending_message_deletions.lock() {
+            for &(conversation_id, message_id) in pending.iter() {
+                self.emit(CoreEvent::MessageDeletePending {
+                    conversation_id,
+                    message_id,
+                });
+            }
+        }
+    }
+}
+
 pub(super) async fn handle_delete_message(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,
@@ -353,11 +397,15 @@ pub(super) async fn handle_delete_message(
     {
         Ok(Ok(Some((active_leaf, removed_usage, retitled)))) => {
             state.remove_cached_subtree(conversation_id, message_id);
-            state.emit(CoreEvent::MessageDeleted {
+            state.answer_message_deletion(
                 conversation_id,
                 message_id,
-                active_leaf,
-            });
+                CoreEvent::MessageDeleted {
+                    conversation_id,
+                    message_id,
+                    active_leaf,
+                },
+            );
             if retitled.is_some() {
                 emit_stored_conversation(state, conversation_id).await;
             }
@@ -389,11 +437,15 @@ pub(super) async fn handle_delete_message(
         }
     };
     if !deleted {
-        // The UI holds back new messages in this conversation until it hears the outcome.
-        state.emit(CoreEvent::MessageDeleteFailed {
+        // The UI holds back edits in this conversation until it hears the outcome.
+        state.answer_message_deletion(
             conversation_id,
             message_id,
-        });
+            CoreEvent::MessageDeleteFailed {
+                conversation_id,
+                message_id,
+            },
+        );
     }
 }
 
