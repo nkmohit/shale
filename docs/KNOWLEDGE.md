@@ -82,7 +82,7 @@ During `index_knowledge_folder`, Shale walks the canonical folder root in determ
 
 | Category | Supported Extensions | Notes |
 | --- | --- | --- |
-| Source code | `rs`, `ts`, `tsx`, `js`, `jsx`, `py`, `go`, `java`, `c`, `cpp`, `h`, `hpp`, `sql`, `sh`, `css`, `html` | UTF-8 validated; any file containing NUL (`0x00`) bytes is rejected as binary |
+| Source code | `rs`, `ts`, `tsx`, `js`, `jsx`, `py`, `go`, `java`, `c`, `cpp`, `h`, `hpp`, `sql`, `sh`, `css`, `html` | Decoded as UTF-8, UTF-16 (with a BOM, or mostly-ASCII text without one), or a detected legacy encoding such as Windows-1252, Shift_JIS, or GBK; byte-order marks are stripped and binary content is rejected |
 | Documentation & config | `md`, `markdown`, `txt`, `rst`, `toml`, `json`, `yaml`, `yml` | Whitespace-only files are skipped |
 | PDF documents | `pdf` | Pure-Rust best-effort text-stream extractor (`extract_pdf_text`) parsing uncompressed `BT..ET` / `stream..endstream` text objects; compressed/binary `FlateDecode` streams are skipped safely without panicking |
 
@@ -202,7 +202,7 @@ Migration V2 (`local_knowledge_base`) and Migration V7 (`knowledge_semantic_embe
 
 - **100% offline by default**: With semantic embeddings disabled (the default), files are read locally, hashed, chunked, vectorized, and stored inside your local `shale.db` with zero network requests. When you explicitly enable an embedding endpoint, prefer a local loopback Ollama or LM Studio server to keep all chunk text on-machine; all embedding HTTP calls enforce Shale's connect-time DNS pinning, SSRF blocking, and redirect-disabled hardened client.
 - **Selective prompt disclosure**: Only the top-`K` retrieved excerpts you attach to a turn are sent to the active LLM provider (and stay 100% on-machine when paired with local Ollama or LM Studio models).
-- **Root containment & secret avoidance**: Symlinks are never followed, dotfiles/dotdirs (such as `.env` and `.git`) are skipped automatically, binary files (NUL bytes) and files over `2 MiB` are ignored, pre-indexing secret redaction runs before chunking or embedding, and all SQL queries are parameterized with sanitized FTS5 expressions to prevent query injection or FTS5 syntax errors.
+- **Root containment & secret avoidance**: Symlinks are never followed, dotfiles/dotdirs (such as `.env` and `.git`) are skipped automatically, binary files and files over `2 MiB` are ignored, pre-indexing secret redaction runs before chunking or embedding, and all SQL queries are parameterized with sanitized FTS5 expressions to prevent query injection or FTS5 syntax errors.
 
 ---
 

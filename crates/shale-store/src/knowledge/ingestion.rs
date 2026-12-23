@@ -685,15 +685,10 @@ pub(super) fn normalize_relative_path(root: &Path, path: &Path) -> Option<String
     }
 }
 
-pub(super) fn extract_utf8_text(bytes: &[u8]) -> Option<String> {
-    // Reject binary payloads via NUL-byte detection before UTF-8 decoding.
-    if bytes.contains(&0) {
-        return None;
-    }
-    let text = std::str::from_utf8(bytes).ok()?;
-    if text.trim().is_empty() {
-        None
-    } else {
-        Some(text.to_owned())
-    }
+/// Decodes a non-PDF document with the same rules as chat attachments, returning
+/// `None` for binary payloads and files without any visible text.
+pub(super) fn extract_plain_text(bytes: &[u8]) -> Option<String> {
+    // `read_file_safely_within_root` returns whole files only, never a prefix.
+    let text = shale_core::decode_text_bytes(bytes, false).ok()?;
+    (!text.trim().is_empty()).then_some(text)
 }

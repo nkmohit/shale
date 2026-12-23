@@ -18,7 +18,7 @@ use super::embeddings::{
     compute_semantic_chunk_blobs, content_hash_hex, embed_chunk, quantize_embedding,
 };
 use super::ingestion::{
-    ExistingDoc, PendingDoc, PreparedChunk, extract_utf8_text, metadata_modified_unix,
+    ExistingDoc, PendingDoc, PreparedChunk, extract_plain_text, metadata_modified_unix,
     normalize_relative_path, read_file_safely_within_root, stat_file_safely_within_root,
     walk_indexable_files,
 };
@@ -195,7 +195,7 @@ impl Store {
                 continue;
             };
 
-            // Compute content hash before UTF-8/PDF parsing so unchanged files
+            // Compute content hash before text decoding/PDF parsing so unchanged files
             // inside the same-second window or with touched mtime skip parsing.
             let content_hash = content_hash_hex(&bytes);
             if let Some(prev) = existing_docs.get(&rel_path)
@@ -220,7 +220,7 @@ impl Store {
             let content_opt = if file.is_pdf {
                 extract_pdf_text(&bytes)
             } else {
-                extract_utf8_text(&bytes)
+                extract_plain_text(&bytes)
             };
             let Some(text) = content_opt else {
                 files_skipped += 1;

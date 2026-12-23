@@ -193,29 +193,21 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
         .read_to_end(&mut bytes)
         .map_err(|err| format!("unable to read file: {err}"))?;
 
-    let truncated = bytes.len() > max_text;
+    let mut truncated = bytes.len() > max_text;
     if truncated {
         bytes.truncate(max_text);
     }
 
-    if bytes.contains(&0) {
-        return Err("unsupported binary file (only text, code, Markdown, PDF, and PNG/JPEG/WebP/GIF images are supported)".into());
+    let mut text = shale_core::decode_text_bytes(&bytes, truncated).map_err(|_| {
+        "unsupported binary file (only text, code, Markdown, PDF, and PNG/JPEG/WebP/GIF images are supported)".to_owned()
+    })?;
+
+    // UTF-16 and legacy encodings can grow when converted to UTF-8, so the
+    // provider-facing limit has to be applied to the decoded text as well.
+    if text.len() > max_text {
+        text.truncate(text.floor_char_boundary(max_text));
+        truncated = true;
     }
-
-    let mut text = if truncated {
-        match std::str::from_utf8(&bytes) {
-            Ok(s) => s.to_owned(),
-            Err(err) if err.error_len().is_none() => bytes
-                .get(..err.valid_up_to())
-                .and_then(|valid| std::str::from_utf8(valid).ok())
-                .map(str::to_owned)
-                .ok_or_else(|| "unsupported non-UTF-8 binary file".to_owned())?,
-            Err(_) => return Err("unsupported non-UTF-8 binary file".into()),
-        }
-    } else {
-        String::from_utf8(bytes).map_err(|_| "unsupported non-UTF-8 binary file".to_owned())?
-    };
-
     if truncated {
         text.push_str("\n\n[Truncated at 512 KiB limit]");
     }

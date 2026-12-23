@@ -572,3 +572,52 @@ fn issue_294_out_of_domain_queries_rejected_while_preserving_vector_recall() {
     assert_eq!(morph.passages.len(), 1);
     assert_eq!(morph.passages[0].relative_path, "scorer.rs");
 }
+
+#[test]
+fn utf16_bom_and_legacy_encoded_files_are_indexed_as_clean_text() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let text = "# Turbine manual\nCalibrate the turbine “quoted” valve.\n";
+    let utf16 = |bom: [u8; 2], to_bytes: fn(u16) -> [u8; 2]| -> Vec<u8> {
+        bom.into_iter()
+            .chain(text.encode_utf16().flat_map(to_bytes))
+            .collect()
+    };
+    let fixtures = [
+        ("utf16le.txt", utf16([0xFF, 0xFE], u16::to_le_bytes)),
+        ("utf16be.txt", utf16([0xFE, 0xFF], u16::to_be_bytes)),
+        ("utf8bom.md", [b"\xEF\xBB\xBF", text.as_bytes()].concat()),
+        (
+            "windows1252.md",
+            b"# Turbine manual\nCalibrate the turbine \x93quoted\x94 valve.\n".to_vec(),
+        ),
+    ];
+    for (name, bytes) in &fixtures {
+        fs::write(root.join(name), bytes).unwrap();
+    }
+    // Neither the NUL pattern nor a leading byte-order mark makes these text.
+    fs::write(root.join("binary.txt"), b"turbine\0\x01\x02\xFFvalve").unwrap();
+    fs::write(root.join("marked_binary.txt"), b"\xFF\xFE\x01\0\0\0\x02\0").unwrap();
+
+    let store = mem_store();
+    let folder = store.add_knowledge_folder("Manuals", root).unwrap();
+    let stats = store.index_knowledge_folder(&folder.id).unwrap();
+    assert_eq!(stats.files_indexed, fixtures.len());
+    assert_eq!(stats.files_skipped, 2);
+
+    let hits = store
+        .query_knowledge(None, "calibrate turbine valve", 10)
+        .unwrap();
+    for (name, _) in &fixtures {
+        let passage = hits
+            .passages
+            .iter()
+            .find(|p| p.relative_path == *name)
+            .unwrap_or_else(|| panic!("no passage for {name}: {:?}", hits.passages));
+        assert!(
+            passage.excerpt.starts_with("# Turbine manual") && passage.excerpt.contains("“quoted”"),
+            "{name}: {:?}",
+            passage.excerpt
+        );
+    }
+}

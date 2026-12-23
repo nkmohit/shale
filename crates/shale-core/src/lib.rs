@@ -20,6 +20,7 @@ pub mod preset;
 pub mod prompts;
 pub mod provider;
 pub mod proxy_env;
+pub mod text_encoding;
 pub mod theme;
 pub mod tokens;
 pub mod tree;
@@ -98,6 +99,7 @@ pub use provider::{
     ReasoningEffort, ResponseLatency, SecretKey, SecretStore, TokenUsage, builtin_model_catalog,
     default_model_pricing, estimate_cost_for_model,
 };
+pub use text_encoding::{BinaryContentError, decode_text_bytes};
 pub use theme::{
     LayoutTokens, RgbaColor, ShaleThemeTokens, SyntaxColors, ThemeAppearance, TypographyTokens,
     builtin_community_themes, import_zed_theme_json,
