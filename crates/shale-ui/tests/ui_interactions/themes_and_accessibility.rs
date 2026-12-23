@@ -481,6 +481,423 @@ fn issue_57_zoom_5_percent_focus_rings_and_markdown_typography_wiring(cx: &mut T
     .unwrap();
 }
 
+/// Renders a Markdown table inside a `Root` window with Shale's real theme and
+/// `build_markdown_style_with_typography` at `(prose_size_px, ui_font_scale)` and returns
+/// `(row_heights_px, max_row_width_px)` measured from the painted cell quads.
+fn measure_markdown_table_layout(
+    cx: &mut TestAppContext,
+    markdown: &str,
+    container_width: f32,
+    prose_size_px: f32,
+    ui_font_scale: f32,
+) -> (Vec<f32>, f32) {
+    use gpui_kit::component::text::TextView;
+    use gpui_kit::{
+        Context, IntoElement, ParentElement as _, Render, Styled as _, Window, div, rgb,
+    };
+
+    const SENTINEL_CELL_BG: u32 = 0x13_89_5B;
+
+    struct TableHarness {
+        markdown: gpui_kit::SharedString,
+        container_width: f32,
+        prose_size_px: f32,
+    }
+
+    impl Render for TableHarness {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let p = shale_ui::ShalePalette::from_app(cx);
+            let mut style = shale_ui::views::thread::build_markdown_style_with_typography(
+                p,
+                self.prose_size_px,
+                1.55,
+            );
+            style.table_cell = style.table_cell.bg(rgb(SENTINEL_CELL_BG));
+            div().w(px(self.container_width)).child(
+                TextView::markdown("issue-354-table", self.markdown.clone())
+                    .style(style)
+                    .selectable(true),
+            )
+        }
+    }
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        let dark = shale_ui::shale_dark_tokens();
+        shale_ui::apply_shale_theme_with_typography(&dark, ui_font_scale, prose_size_px, 13.0, cx);
+    });
+
+    let md: gpui_kit::SharedString = markdown.to_owned().into();
+    let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+        let view = cx.new(|_| TableHarness {
+            markdown: md,
+            container_width,
+            prose_size_px,
+        });
+        Root::new(view, window, cx)
+    });
+
+    // Two frames ensure Root::render sets window.rem_size(theme.font_size) and TextView
+    // settles its async/cached Markdown table layout.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let sentinel: gpui_kit::Background = rgb(SENTINEL_CELL_BG).into();
+        let mut cell_bounds: Vec<_> = window
+            .painted_quads()
+            .into_iter()
+            .filter(|quad| quad.background == sentinel)
+            .map(|quad| quad.bounds)
+            .collect();
+        let scale_factor = window.scale_factor();
+        cell_bounds.sort_by(|a, b| {
+            a.origin
+                .y
+                .0
+                .total_cmp(&b.origin.y.0)
+                .then_with(|| a.origin.x.0.total_cmp(&b.origin.x.0))
+        });
+
+        let mut rows: Vec<(f32, f32, f32, f32)> = Vec::new();
+        for b in cell_bounds {
+            let y = b.origin.y.0 / scale_factor;
+            let h = b.size.height.0 / scale_factor;
+            let left = b.origin.x.0 / scale_factor;
+            let right = left + b.size.width.0 / scale_factor;
+            if let Some(last) = rows.last_mut()
+                && (last.0 - y).abs() < 1.0
+            {
+                last.1 = last.1.max(h);
+                last.2 = last.2.min(left);
+                last.3 = last.3.max(right);
+            } else {
+                rows.push((y, h, left, right));
+            }
+        }
+
+        let row_heights = rows.iter().map(|r| r.1).collect::<Vec<_>>();
+        let max_row_width = rows.iter().map(|r| r.3 - r.2).fold(0.0_f32, f32::max);
+        (row_heights, max_row_width)
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn issue_354_markdown_tables_preserve_short_words_and_numbers_at_140_scale(
+    cx: &mut TestAppContext,
+) {
+    // Exact metrics table from `benchmark_10k_state()` turn #9999.
+    let metrics_table = "\
+| Metric | Value | Budget | Status |
+| --- | --- | --- | --- |
+| Frame p50 | 2.1 ms | 8.3 ms | Pass |
+| RSS | 39 MB | 50 MB | Pass |
+| Row | #9999 | 10,000 | Active |";
+
+    let single_line_ref = "\
+| a | b | c | d |
+| --- | --- | --- | --- |
+| x | y | z | w |";
+
+    // Test at 100%, 140% (default 14px prose -> 19.6px rem), and 140% with max 20px prose (28px rem)
+    // inside a 600px chat column (matching 900x600 window with sidebar open).
+    for (prose_px, scale) in [(14.0_f32, 1.0_f32), (14.0, 1.4), (20.0, 1.4)] {
+        let (ref_heights, _) =
+            measure_markdown_table_layout(cx, single_line_ref, 600.0, prose_px, scale);
+        assert_eq!(ref_heights.len(), 2, "reference table must render 2 rows");
+        let single_line_h = ref_heights[0];
+
+        let (metrics_heights, _) =
+            measure_markdown_table_layout(cx, metrics_table, 600.0, prose_px, scale);
+        assert_eq!(
+            metrics_heights.len(),
+            4,
+            "metrics table must render 4 rows at prose={prose_px}, scale={scale}"
+        );
+        for (row_ix, &h) in metrics_heights.iter().enumerate() {
+            assert!(
+                (h - single_line_h).abs() <= 1.0,
+                "row {row_ix} wrapped unexpectedly at prose={prose_px}, scale={scale}: \
+                 got height {h:.1}px vs single-line {single_line_h:.1}px (all rows: {metrics_heights:?})"
+            );
+        }
+    }
+
+    // Mixed short values and long prose together at both 100% and 140% scale:
+    // short cells stay intact on a single line while the prose cell wraps cleanly.
+    let mixed_table = "\
+| Metric | Value | Budget | Notes |
+| --- | --- | --- | --- |
+| Frame p50 | 2.1 ms | 8.3 ms | Virtualized SumTree rendering keeps frame times stable across ten thousand variable height conversation turns without squeezing adjacent metric columns. |
+| Row | #9999 | 10,000 | Active |";
+
+    for scale in [1.0_f32, 1.4_f32] {
+        let (ref_heights, _) =
+            measure_markdown_table_layout(cx, single_line_ref, 600.0, 14.0, scale);
+        let single_line_h = ref_heights[0];
+
+        let (mixed_heights, _) = measure_markdown_table_layout(cx, mixed_table, 600.0, 14.0, scale);
+        assert_eq!(mixed_heights.len(), 3);
+        assert!(
+            (mixed_heights[0] - single_line_h).abs() <= 1.0,
+            "header row wrapped at scale={scale}: {mixed_heights:?} vs {single_line_h:.1}px"
+        );
+        assert!(
+            mixed_heights[1] > single_line_h + 10.0,
+            "long prose row should wrap across multiple lines at scale={scale}: {mixed_heights:?}"
+        );
+        assert!(
+            (mixed_heights[2] - single_line_h).abs() <= 1.0,
+            "short metric row (#9999 / 10,000 / Active) wrapped alongside prose column at scale={scale}: \
+             got {:.1}px vs single-line {single_line_h:.1}px",
+            mixed_heights[2]
+        );
+    }
+
+    // Genuine horizontal overflow: many short metric columns at 140% inside a narrow 500px column
+    // stay single-line and expand the scrollable row track beyond the viewport instead of
+    // splitting numbers mid-digit.
+    let wide_metrics_table = "\
+| Metric | Value | Budget | P95 | P99 | Row | Status |
+| --- | --- | --- | --- | --- | --- | --- |
+| Frame | 2.1 ms | 8.3 ms | 4.2 ms | 6.8 ms | #9999 | Active |
+| Memory | 39 MB | 50 MB | 44 MB | 48 MB | 10,000 | Pass |";
+
+    let (ref_heights_140, _) = measure_markdown_table_layout(cx, single_line_ref, 500.0, 14.0, 1.4);
+    let single_line_140 = ref_heights_140[0];
+    let (wide_heights, wide_row_width) =
+        measure_markdown_table_layout(cx, wide_metrics_table, 500.0, 14.0, 1.4);
+    assert_eq!(wide_heights.len(), 3);
+    for (row_ix, &h) in wide_heights.iter().enumerate() {
+        assert!(
+            (h - single_line_140).abs() <= 1.0,
+            "overflowing metric row {row_ix} split instead of scrolling horizontally: \
+             got {h:.1}px vs single-line {single_line_140:.1}px"
+        );
+    }
+    assert!(
+        wide_row_width > 500.0,
+        "wide metrics table should exceed 500px viewport for horizontal scrolling, got {wide_row_width:.1}px"
+    );
+
+    // Inline code and bold formatted short values/identifiers stay intact at 140% scale.
+    let formatted_table = "\
+| **Metric** | **Value** | **Budget** | **Status** |
+| --- | --- | --- | --- |
+| `Frame p50` | `2.1 ms` | `8.3 ms` | **Pass** |
+| `Row` | `#9999` | `10,000` | **Active** |";
+    let (fmt_ref_140, _) = measure_markdown_table_layout(cx, single_line_ref, 600.0, 14.0, 1.4);
+    let (fmt_heights, _) = measure_markdown_table_layout(cx, formatted_table, 600.0, 14.0, 1.4);
+    assert_eq!(fmt_heights.len(), 3);
+    for (row_ix, &h) in fmt_heights.iter().enumerate() {
+        assert!(
+            (h - fmt_ref_140[0]).abs() <= 2.0,
+            "formatted metric row {row_ix} wrapped unexpectedly at 140%: \
+             got {h:.1}px vs single-line {:.1}px (all rows: {fmt_heights:?})",
+            fmt_ref_140[0]
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn issue_354_benchmark_10k_turn_9999_table_at_900x600_with_sidebar_open_at_140_scale(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings(cx);
+    });
+
+    let state = benchmark_10k_state();
+    assert!(
+        !state.sidebar_collapsed,
+        "issue #354 repro requires sidebar open at 900x600"
+    );
+
+    let captured: Arc<Mutex<Vec<AppCommand>>> = Arc::new(Mutex::new(Vec::new()));
+    let cb: CommandCallback = Arc::new(move |cmd| {
+        if let Ok(mut guard) = captured.lock() {
+            guard.push(cmd);
+        }
+    });
+
+    let mut content = None;
+    let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+        let view = cx.new(|cx| ShaleRootView::with_state(state, cb, window, cx));
+        content = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = content.expect("root view constructed");
+
+    // Extracts `(frame_w, frame_h, header_h)` for the visible turn #9999 metrics table.
+    // The table frame is a rounded-8px 1px-bordered box whose inner top strip is the
+    // 1px-inset header row (`border_b_1`, `w == frame_w - 2`). Checking both `header_h`
+    // and `frame_h ≈ 4 * header_h` verifies that neither the header nor any of the 3 data
+    // rows wrapped onto a second line.
+    let extract_table_metrics = |window: &gpui_kit::Window| -> (f32, f32, f32) {
+        let scale_factor = window.scale_factor();
+        let quads = window.painted_quads();
+        let header_candidates: Vec<(f32, f32, f32, f32)> = quads
+            .iter()
+            .filter_map(|q| {
+                let b = q.border_widths.bottom.0 / scale_factor;
+                let t = q.border_widths.top.0 / scale_factor;
+                let w = q.bounds.size.width.0 / scale_factor;
+                let h = q.bounds.size.height.0 / scale_factor;
+                if (b - 1.0).abs() < 0.25 && t < 0.1 && w >= 250.0 && h >= 20.0 {
+                    Some((
+                        q.bounds.origin.x.0 / scale_factor,
+                        q.bounds.origin.y.0 / scale_factor,
+                        w,
+                        h,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        quads
+            .iter()
+            .filter_map(|q| {
+                let r = q.corner_radii.top_left.0 / scale_factor;
+                let bw = q.border_widths.top.0 / scale_factor;
+                let fx = q.bounds.origin.x.0 / scale_factor;
+                let fy = q.bounds.origin.y.0 / scale_factor;
+                let fw = q.bounds.size.width.0 / scale_factor;
+                let fh = q.bounds.size.height.0 / scale_factor;
+                if (r - 8.0).abs() >= 0.5 || (bw - 1.0).abs() >= 0.25 || fw < 250.0 || fh < 80.0 {
+                    return None;
+                }
+                let header_h = header_candidates.iter().find_map(|&(hx, hy, hw, hh)| {
+                    if (hx - (fx + 1.0)).abs() <= 1.5
+                        && (hy - (fy + 1.0)).abs() <= 1.5
+                        && (hw - (fw - 2.0)).abs() <= 2.0
+                    {
+                        Some(hh)
+                    } else {
+                        None
+                    }
+                })?;
+                Some((fy, fw, fh, header_h))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, fw, fh, hh)| (fw, fh, hh))
+            .expect("turn #9999 metrics table frame + header row should be painted at 900x600")
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let scroller = view.read(cx).scroller().clone();
+        scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        window.render_frame(cx);
+        window.render_frame(cx);
+
+        // 100% scale: all 4 rows of turn #9999 metrics table have uniform single-line height.
+        let (frame_w_100, frame_h_100, header_h_100) = extract_table_metrics(window);
+        assert!(
+            (400.0..=700.0).contains(&frame_w_100),
+            "expected metrics table inside 900px window with sidebar open, got width {frame_w_100:.1}px"
+        );
+        let expected_h_100 = 4.0 * header_h_100 + 1.0;
+        assert!(
+            (frame_h_100 - expected_h_100).abs() <= 4.0,
+            "turn #9999 table rows should all be single-line at 100% scale: \
+             frame_h={frame_h_100:.1}px, header_h={header_h_100:.1}px (expected ~{expected_h_100:.1}px)"
+        );
+
+        // Live switch to 140% scale (exact issue #354 repro: 900x600, sidebar open, turn #9999).
+        view.update(cx, |v, cx| {
+            v.set_ui_font_scale(1.40, cx);
+        });
+        window.render_frame(cx);
+        scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        window.render_frame(cx);
+        window.render_frame(cx);
+
+        assert!((view.read(cx).state().ui_font_scale - 1.40).abs() < 1e-4);
+        assert!(
+            (f32::from(window.rem_size()) - 19.6).abs() < 0.05,
+            "expected 19.6px rem_size at 140% scale, got {:?}",
+            window.rem_size()
+        );
+
+        let (_frame_w_140, frame_h_140, header_h_140) = extract_table_metrics(window);
+        // Header row must scale up smoothly without wrapping to 2 lines (~73px vs ~43.5px).
+        assert!(
+            header_h_140 > header_h_100 && header_h_140 < header_h_100 * 1.55,
+            "header row wrapped at 140% scale: header_h_100={header_h_100:.1}px, header_h_140={header_h_140:.1}px"
+        );
+        // Total 4-row table frame height must equal 4 uniform single-line rows (no body row wrap).
+        let expected_h_140 = 4.0 * header_h_140 + 1.0;
+        assert!(
+            (frame_h_140 - expected_h_140).abs() <= 4.0,
+            "turn #9999 metrics table body row wrapped at 140% scale (900x600 with sidebar open): \
+             frame_h={frame_h_140:.1}px, header_h={header_h_140:.1}px (expected ~{expected_h_140:.1}px)"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_351_theme_mono_and_prose_fonts_stay_resolved_across_switches_and_diffs(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Arena;
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Toggle Arena diff mode so both markdown code blocks and Myers diff rows render.
+        if window.try_find("arena-diff-toggle").is_some() {
+            window.click("arena-diff-toggle", cx);
+            window.render_frame(cx);
+        }
+
+        let initial_mono = cx.theme().mono_font_family.clone();
+        let initial_sans = cx.theme().font_family.clone();
+        assert!(!initial_mono.is_empty());
+        assert!(!initial_sans.is_empty());
+        assert_ne!(initial_mono.as_ref(), "Helvetica");
+        assert_eq!(
+            gpui_kit::base::Theme::global(cx).tokens.typography.mono,
+            initial_mono
+        );
+        assert_eq!(
+            gpui_kit::base::Theme::global(cx).tokens.typography.sans,
+            initial_sans
+        );
+
+        // Applying a custom theme with a missing mono/prose font resolves to fallbacks
+        // and propagates to both Theme and Base typography tokens.
+        let mut missing_font_theme = shale_ui::shale_light_tokens();
+        missing_font_theme.typography.mono_font = "Nonexistent Monospace Family".into();
+        missing_font_theme.typography.sans_font = "Nonexistent Prose Family".into();
+        view.update(cx, |v, cx| {
+            v.apply_named_theme(missing_font_theme, cx);
+        });
+        window.render_frame(cx);
+
+        assert_ne!(
+            cx.theme().mono_font_family.as_ref(),
+            "Nonexistent Monospace Family"
+        );
+        assert_ne!(cx.theme().mono_font_family.as_ref(), "Helvetica");
+        assert_ne!(cx.theme().font_family.as_ref(), "Nonexistent Prose Family");
+        assert_eq!(
+            gpui_kit::base::Theme::global(cx).tokens.typography.mono,
+            cx.theme().mono_font_family
+        );
+        assert_eq!(
+            gpui_kit::base::Theme::global(cx).tokens.typography.sans,
+            cx.theme().font_family
+        );
+    })
+    .unwrap();
+}
+
 fn imported_theme_549() -> shale_core::ShaleThemeTokens {
     let mut theme = shale_core::ShaleThemeTokens::shale_dark();
     theme.name = "My Imported Theme".into();
