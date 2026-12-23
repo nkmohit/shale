@@ -759,6 +759,9 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
 #[cfg(test)]
 mod tests {
     use gpui::TestAppContext;
+    use shale_app::rss_sampler::rss_telemetry_channel;
+    use shale_core::SecretStore;
+    use shale_store::secrets::MemorySecretStore;
 
     use super::*;
 
@@ -812,5 +815,200 @@ mod tests {
                 );
             }
         });
+    }
+
+    /// Two production secondary windows, both with the performance chip on, plus the
+    /// fan-out task, driven by hand-published readings instead of the engine's sampler.
+    struct RssHarness {
+        control: RssTelemetryControl,
+        readings: watch::Sender<RssSnapshot>,
+        coordinator: Arc<RssWindowCoordinator>,
+        windows: Vec<RssTestWindow>,
+        ui_stop: CancellationToken,
+        _new_window_tx: mpsc::UnboundedSender<Option<ConversationId>>,
+        _events: broadcast::Sender<CoreEvent>,
+    }
+
+    struct RssTestWindow {
+        slot: u64,
+        handle: AnyWindowHandle,
+        view: gpui_kit::Entity<ShaleRootView>,
+        repaints: Arc<AtomicU64>,
+        _observer: gpui_kit::Subscription,
+    }
+
+    impl RssHarness {
+        fn new(cx: &mut TestAppContext) -> Self {
+            let (control, _control_rx, readings) = rss_telemetry_channel(0);
+            let coordinator = RssWindowCoordinator::new(control.clone());
+            let ui_stop = CancellationToken::new();
+            let (events, _) = broadcast::channel(16);
+            let (new_window_tx, new_window_rx) = mpsc::unbounded_channel();
+            let secrets = DeferredSecretStore::from_probe_fn(Duration::from_secs(5), || {
+                Ok(Arc::new(MemorySecretStore::new()) as Arc<dyn SecretStore>)
+            });
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                spawn_rss_fanout_task(
+                    cx,
+                    Arc::clone(&coordinator),
+                    readings.subscribe(),
+                    ui_stop.clone(),
+                );
+                spawn_secondary_window_loop(
+                    cx,
+                    SecondaryWindowBridgeConfig {
+                        event_broadcaster: events.clone(),
+                        new_window_rx,
+                        on_command: Arc::new(|_| {}),
+                        on_new_window: Arc::new(|_| {}),
+                        rss_atomic: Arc::new(AtomicU64::new(0)),
+                        rss_coordinator: Arc::clone(&coordinator),
+                        deferred_secrets: secrets,
+                        hotkey_router: HotkeyWindowRouter::default(),
+                        ui_stop: ui_stop.clone(),
+                    },
+                );
+            });
+            for _ in 0..2 {
+                new_window_tx.send(None).expect("window loop is alive");
+            }
+            cx.run_until_parked();
+
+            let mut targets: Vec<_> = {
+                let state = coordinator.inner.lock().unwrap();
+                state
+                    .entries
+                    .iter()
+                    .map(|(&slot, entry)| (slot, entry.target.clone().expect("window attached")))
+                    .collect()
+            };
+            targets.sort_by_key(|(slot, _)| *slot);
+            let windows: Vec<_> = targets
+                .into_iter()
+                .map(|(slot, (handle, view))| {
+                    let view = view.upgrade().expect("view is open");
+                    cx.update_window(handle, |_, window, cx| {
+                        view.update(cx, |view, cx| view.set_show_perf_chip(true, window, cx));
+                    })
+                    .unwrap();
+                    let repaints = Arc::new(AtomicU64::new(0));
+                    let counter = Arc::clone(&repaints);
+                    let observer = cx.update(|cx| {
+                        cx.observe(&view, move |_, _| {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                        })
+                    });
+                    RssTestWindow {
+                        slot,
+                        handle,
+                        view,
+                        repaints,
+                        _observer: observer,
+                    }
+                })
+                .collect();
+            assert_eq!(windows.len(), 2);
+            Self {
+                control,
+                readings,
+                coordinator,
+                windows,
+                ui_stop,
+                _new_window_tx: new_window_tx,
+                _events: events,
+            }
+        }
+
+        fn focus(&self, index: usize, cx: &mut TestAppContext) {
+            cx.update_window(self.windows[index].handle, |_, window, _| {
+                window.activate_window();
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+
+        /// Publishes a reading and returns how often each window's view was notified for it.
+        fn publish(&self, mib: u64, cx: &mut TestAppContext) -> Vec<u64> {
+            for window in &self.windows {
+                window.repaints.store(0, Ordering::SeqCst);
+            }
+            self.readings.send_modify(|snapshot| {
+                snapshot.bytes = mib * 1024 * 1024;
+                snapshot.seq += 1;
+            });
+            cx.run_until_parked();
+            self.windows
+                .iter()
+                .map(|window| window.repaints.load(Ordering::SeqCst))
+                .collect()
+        }
+
+        fn shown_mib(&self, cx: &mut TestAppContext) -> Vec<f32> {
+            cx.read(|cx| {
+                self.windows
+                    .iter()
+                    .map(|window| window.view.read(cx).state().perf.rss_mb)
+                    .collect()
+            })
+        }
+
+        fn visible_slots(&self) -> Vec<u64> {
+            self.coordinator
+                .visible_targets()
+                .into_iter()
+                .map(|(slot, ..)| slot)
+                .collect()
+        }
+    }
+
+    impl Drop for RssHarness {
+        fn drop(&mut self) {
+            self.ui_stop.cancel();
+        }
+    }
+
+    #[gpui::test]
+    fn rss_readings_reach_and_wake_only_the_focused_window(cx: &mut TestAppContext) {
+        let harness = RssHarness::new(cx);
+
+        harness.focus(0, cx);
+        assert!(harness.control.is_active());
+        assert_eq!(harness.visible_slots(), [harness.windows[0].slot]);
+        assert_eq!(harness.publish(64, cx), [1, 0]);
+        assert_eq!(harness.shown_mib(cx), [64.0, 0.0]);
+
+        // The newly focused window asks for a fresh reading, and demand moves to it.
+        let refreshes = harness.control.refresh_gen();
+        harness.focus(1, cx);
+        assert!(harness.control.is_active());
+        assert!(harness.control.refresh_gen() > refreshes);
+        assert_eq!(harness.visible_slots(), [harness.windows[1].slot]);
+        assert_eq!(harness.publish(80, cx), [0, 1]);
+        assert_eq!(harness.shown_mib(cx), [64.0, 80.0]);
+    }
+
+    #[gpui::test]
+    fn closing_the_focused_window_pauses_rss_sampling(cx: &mut TestAppContext) {
+        let harness = RssHarness::new(cx);
+        harness.focus(1, cx);
+        assert!(harness.control.is_active());
+
+        // The harness still holds the closed window's view, as that window's event task does
+        // in the app, so only the close handler can end its demand.
+        cx.update_window(harness.windows[1].handle, |_, window, _| {
+            window.remove_window();
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(!harness.control.is_active());
+        assert!(harness.visible_slots().is_empty());
+        assert_eq!(harness.coordinator.inner.lock().unwrap().entries.len(), 1);
+        assert_eq!(harness.publish(64, cx), [0, 0]);
+
+        // The remaining window still works.
+        harness.focus(0, cx);
+        assert!(harness.control.is_active());
+        assert_eq!(harness.publish(72, cx), [1, 0]);
     }
 }

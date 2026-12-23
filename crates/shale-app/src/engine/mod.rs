@@ -54,8 +54,7 @@ use tokio_util::sync::CancellationToken;
 use crate::hotkey::HotkeyRequestSender;
 use crate::rss::sample_process_rss_bytes;
 use crate::rss_sampler::{
-    AdaptiveRssConfig, RssSnapshot, RssTelemetryControl, rss_telemetry_channel,
-    run_adaptive_rss_sampler,
+    RssSnapshot, RssTelemetryControl, rss_telemetry_channel, run_rss_sampler,
 };
 
 use self::arena::ArenaRun;
@@ -489,7 +488,7 @@ impl ShaleEngine {
         let initial_rss_bytes = sample_process_rss_bytes().unwrap_or(0);
         let rss_bytes = Arc::new(AtomicU64::new(initial_rss_bytes));
         let (rss_control, rss_control_rx, rss_update_tx) = rss_telemetry_channel(initial_rss_bytes);
-        let rss_sampler_config = AdaptiveRssConfig::new(config.rss_poll_interval);
+        let rss_poll_interval = config.rss_poll_interval;
         let active_arena_count = Arc::new(AtomicUsize::new(0));
         let active_background_task_count = Arc::new(AtomicUsize::new(0));
 
@@ -538,8 +537,8 @@ impl ShaleEngine {
 
         // RSS sampler task: paused, with no timer armed, until a focused, visible window
         // shows the performance chip.
-        rt.spawn(run_adaptive_rss_sampler(
-            rss_sampler_config,
+        rt.spawn(run_rss_sampler(
+            rss_poll_interval,
             Arc::clone(&rss_bytes),
             rss_control_rx,
             rss_update_tx.clone(),

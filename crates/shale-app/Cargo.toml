@@ -52,6 +52,8 @@ rusqlite.workspace = true
 shale-bench = { path = "../shale-bench" }
 minisign.workspace = true
 tempfile.workspace = true
+# The paused clock proves that idle tasks arm no timers.
+tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # The `bus-impl` feature lets the portal tests play the session bus.

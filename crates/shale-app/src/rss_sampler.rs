@@ -13,11 +13,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 /// Minimum MiB delta required to publish a background RSS update and repaint the UI.
-pub const RSS_CHANGE_THRESHOLD_MIB: f32 = 0.1;
-
-/// Maximum polling interval reached via exponential backoff while RSS remains steady
-/// on an active, visible window displaying the perf chip.
-pub const MAX_ADAPTIVE_RSS_POLL_INTERVAL: Duration = Duration::from_secs(15);
+const RSS_CHANGE_THRESHOLD_MIB: f32 = 0.1;
 
 /// Converts a raw byte count into MiB (`0.0` when `bytes == 0`).
 #[must_use]
@@ -30,50 +26,10 @@ pub fn rss_bytes_to_mib(bytes: u64) -> f32 {
 
 /// Returns `true` when `next_mib` is positive, finite, and differs from `prev_mib`
 /// by at least [`RSS_CHANGE_THRESHOLD_MIB`].
-#[must_use]
-pub fn rss_mib_changed(prev_mib: f32, next_mib: f32) -> bool {
+fn rss_mib_changed(prev_mib: f32, next_mib: f32) -> bool {
     next_mib.is_finite()
         && next_mib > 0.0
         && (prev_mib - next_mib).abs() >= RSS_CHANGE_THRESHOLD_MIB
-}
-
-/// Computes the next adaptive polling interval: resets to `base` whenever RSS changed
-/// meaningfully, or backs off exponentially up to `max` when RSS is steady.
-#[must_use]
-pub fn next_adaptive_rss_interval(
-    current: Duration,
-    base: Duration,
-    max: Duration,
-    changed: bool,
-) -> Duration {
-    let base = base.max(Duration::from_millis(1));
-    let max = max.max(base);
-    if changed {
-        base
-    } else {
-        current.max(base).saturating_mul(2).min(max)
-    }
-}
-
-/// Timing configuration for [`run_adaptive_rss_sampler`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AdaptiveRssConfig {
-    /// Active polling interval used immediately after activation or an RSS change.
-    pub base_interval: Duration,
-    /// Upper bound for exponential backoff while RSS remains steady.
-    pub max_interval: Duration,
-}
-
-impl AdaptiveRssConfig {
-    /// Creates an adaptive RSS polling schedule anchored at `base_interval`.
-    #[must_use]
-    pub fn new(base_interval: Duration) -> Self {
-        let base = base_interval.max(Duration::from_millis(1));
-        Self {
-            base_interval: base,
-            max_interval: base.max(MAX_ADAPTIVE_RSS_POLL_INTERVAL),
-        }
-    }
 }
 
 /// Monotonically sequenced RSS reading published from the engine sampler to the UI.
@@ -92,7 +48,7 @@ struct RssControlState {
 }
 
 /// Thread-safe handle used by the UI coordinator to pause, resume, or trigger an
-/// immediate on-demand RSS sample in [`run_adaptive_rss_sampler`].
+/// immediate on-demand RSS sample in [`run_rss_sampler`].
 #[derive(Debug, Clone)]
 pub struct RssTelemetryControl {
     tx: watch::Sender<RssControlState>,
@@ -137,14 +93,14 @@ impl RssTelemetryControl {
     }
 }
 
-/// Receiver side of [`RssTelemetryControl`] consumed by [`run_adaptive_rss_sampler`].
+/// Receiver side of [`RssTelemetryControl`] consumed by [`run_rss_sampler`].
 #[derive(Debug)]
 pub struct RssControlReceiver {
     rx: watch::Receiver<RssControlState>,
 }
 
 /// Creates a paused-by-default control channel and snapshot broadcast sender for
-/// adaptive RSS telemetry.
+/// RSS telemetry.
 #[must_use]
 pub fn rss_telemetry_channel(
     initial_bytes: u64,
@@ -244,17 +200,16 @@ impl RssDemandTracker {
     }
 }
 
-/// Adaptive off-thread RSS sampler loop.
+/// Off-thread RSS sampler loop.
 ///
-/// - When inactive (default, unfocused, minimized, or perf chip hidden): parks on
-///   `control_rx.changed()` with **zero** armed timers and **zero** periodic wakeups.
-/// - On activation or explicit refresh: samples immediately and publishes a fresh
-///   [`RssSnapshot`] to wake the single UI fan-out coordinator.
-/// - While active: polls at `config.base_interval` when RSS changes by at least
-///   [`RSS_CHANGE_THRESHOLD_MIB`], and exponentially backs off up to `config.max_interval`
-///   without waking the UI when RSS is steady.
-pub async fn run_adaptive_rss_sampler<F>(
-    config: AdaptiveRssConfig,
+/// - While inactive (the default), it waits for a control change with no timer armed.
+/// - On activation or an explicit refresh, it samples at once and publishes the reading even
+///   if it did not change. If that sample fails, the refresh stays open until one succeeds.
+/// - While active, it samples every `interval` and publishes a reading that moved by at
+///   least [`RSS_CHANGE_THRESHOLD_MIB`]. The interval is fixed, so a jump in memory use
+///   is never shown later than one interval.
+pub async fn run_rss_sampler<F>(
+    interval: Duration,
     rss_bytes: Arc<AtomicU64>,
     mut control_rx: RssControlReceiver,
     update_tx: watch::Sender<RssSnapshot>,
@@ -263,118 +218,127 @@ pub async fn run_adaptive_rss_sampler<F>(
 ) where
     F: FnMut() -> Option<u64>,
 {
-    let base_interval = config.base_interval.max(Duration::from_millis(1));
-    let max_interval = config.max_interval.max(base_interval);
-
+    // A zero interval would turn the active loop into a busy loop.
+    let interval = interval.max(Duration::from_millis(1));
     let mut last_published_mib = rss_bytes_to_mib(rss_bytes.load(Ordering::Relaxed));
-    // Start with `None` rather than sampling `control_rx.rx.borrow().refresh_gen` so an
-    // `activate_and_refresh()` call that wins the race before this task is first polled
-    // still triggers a forced snapshot even if RSS matches `last_published_mib`.
-    let mut last_refresh_gen: Option<u64> = None;
-    let mut snapshot_seq: u64 = 0;
+    // The refresh generation answered last. `None` rather than the current generation, so
+    // that an activation which arrives before this task is first polled is still answered.
+    let mut handled_refresh_gen: Option<u64> = None;
+    let mut seq: u64 = 0;
 
     loop {
         let state = *control_rx.rx.borrow_and_update();
-        if !state.active {
-            // Completely paused: zero armed Tokio timers and zero periodic wakeups.
-            tokio::select! {
-                biased;
-                () = shutdown.cancelled() => break,
-                changed = control_rx.rx.changed() => {
-                    if changed.is_err() {
-                        break;
-                    }
-                    continue;
-                }
-            }
-        }
-
-        // Active: perform an immediate sample on transition or explicit refresh.
-        let force_publish = last_refresh_gen != Some(state.refresh_gen);
-        last_refresh_gen = Some(state.refresh_gen);
-        let mut current_interval = base_interval;
-
-        if let Some(bytes) = sample_fn() {
+        if state.active
+            && let Some(bytes) = sample_fn()
+        {
             rss_bytes.store(bytes, Ordering::Relaxed);
-            let next_mib = rss_bytes_to_mib(bytes);
-            if force_publish || rss_mib_changed(last_published_mib, next_mib) {
-                last_published_mib = next_mib;
-                snapshot_seq = snapshot_seq.wrapping_add(1);
-                let _ = update_tx.send(RssSnapshot {
-                    bytes,
-                    seq: snapshot_seq,
-                });
+            let mib = rss_bytes_to_mib(bytes);
+            if handled_refresh_gen != Some(state.refresh_gen)
+                || rss_mib_changed(last_published_mib, mib)
+            {
+                handled_refresh_gen = Some(state.refresh_gen);
+                last_published_mib = mib;
+                seq = seq.wrapping_add(1);
+                update_tx.send_replace(RssSnapshot { bytes, seq });
             }
         }
 
-        // Active adaptive loop: backs off when steady and exits immediately on pause/refresh/shutdown.
-        loop {
-            let sleep = tokio::time::sleep(current_interval);
-            tokio::pin!(sleep);
-
-            tokio::select! {
-                biased;
-                () = shutdown.cancelled() => return,
-                changed = control_rx.rx.changed() => {
-                    if changed.is_err() {
-                        return;
-                    }
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            changed = control_rx.rx.changed() => {
+                if changed.is_err() {
                     break;
                 }
-                () = &mut sleep => {
-                    if let Some(bytes) = sample_fn() {
-                        rss_bytes.store(bytes, Ordering::Relaxed);
-                        let next_mib = rss_bytes_to_mib(bytes);
-                        let changed = rss_mib_changed(last_published_mib, next_mib);
-                        current_interval = next_adaptive_rss_interval(
-                            current_interval,
-                            base_interval,
-                            max_interval,
-                            changed,
-                        );
-                        if changed {
-                            last_published_mib = next_mib;
-                            snapshot_seq = snapshot_seq.wrapping_add(1);
-                            let _ = update_tx.send(RssSnapshot {
-                                bytes,
-                                seq: snapshot_seq,
-                            });
-                        }
-                    } else {
-                        current_interval = next_adaptive_rss_interval(
-                            current_interval,
-                            base_interval,
-                            max_interval,
-                            false,
-                        );
-                    }
-                }
             }
+            () = tokio::time::sleep(interval), if state.active => {}
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
 
-    #[test]
-    fn adaptive_rss_backoff_doubles_when_steady_and_resets_on_change() {
-        let base = Duration::from_secs(2);
-        let max = Duration::from_secs(15);
+    const MIB: u64 = 1024 * 1024;
+    const INTERVAL: Duration = Duration::from_secs(2);
 
-        let d1 = next_adaptive_rss_interval(base, base, max, false);
-        assert_eq!(d1, Duration::from_secs(4));
-        let d2 = next_adaptive_rss_interval(d1, base, max, false);
-        assert_eq!(d2, Duration::from_secs(8));
-        let d3 = next_adaptive_rss_interval(d2, base, max, false);
-        assert_eq!(d3, Duration::from_secs(15));
-        let d4 = next_adaptive_rss_interval(d3, base, max, false);
-        assert_eq!(d4, Duration::from_secs(15));
+    /// A sampler on Tokio's paused clock. `polls` counts every wakeup of the sampler task,
+    /// `samples` every RSS read. A simulated reading of 0 stands for a failed read.
+    /// Tests check half a second after a sample is due, so timer rounding cannot matter.
+    struct Harness {
+        control: RssTelemetryControl,
+        updates: watch::Receiver<RssSnapshot>,
+        reading: Arc<AtomicU64>,
+        polls: Arc<AtomicUsize>,
+        samples: Arc<AtomicUsize>,
+        shutdown: CancellationToken,
+        task: tokio::task::JoinHandle<()>,
+    }
 
-        // Any meaningful RSS change immediately resets to base interval.
-        let reset = next_adaptive_rss_interval(d4, base, max, true);
-        assert_eq!(reset, base);
+    impl Harness {
+        fn spawn(initial: u64, reading: u64) -> Self {
+            let (control, control_rx, update_tx) = rss_telemetry_channel(initial);
+            let updates = update_tx.subscribe();
+            let reading = Arc::new(AtomicU64::new(reading));
+            let polls = Arc::new(AtomicUsize::new(0));
+            let samples = Arc::new(AtomicUsize::new(0));
+            let shutdown = CancellationToken::new();
+
+            let (source, sample_counter) = (Arc::clone(&reading), Arc::clone(&samples));
+            let mut sampler = Box::pin(run_rss_sampler(
+                INTERVAL,
+                Arc::new(AtomicU64::new(initial)),
+                control_rx,
+                update_tx,
+                shutdown.clone(),
+                move || {
+                    sample_counter.fetch_add(1, Ordering::SeqCst);
+                    Some(source.load(Ordering::SeqCst)).filter(|&bytes| bytes > 0)
+                },
+            ));
+            let poll_counter = Arc::clone(&polls);
+            let task = tokio::spawn(std::future::poll_fn(move |cx| {
+                poll_counter.fetch_add(1, Ordering::SeqCst);
+                sampler.as_mut().poll(cx)
+            }));
+            Self {
+                control,
+                updates,
+                reading,
+                polls,
+                samples,
+                shutdown,
+                task,
+            }
+        }
+
+        /// Moves the paused clock forward, running every timer that falls due on the way.
+        async fn advance(&self, by: Duration) {
+            tokio::time::sleep(by).await;
+        }
+
+        fn wakeups(&self) -> (usize, usize) {
+            (
+                self.polls.load(Ordering::SeqCst),
+                self.samples.load(Ordering::SeqCst),
+            )
+        }
+
+        fn published(&mut self) -> Option<RssSnapshot> {
+            self.updates
+                .has_changed()
+                .unwrap()
+                .then(|| *self.updates.borrow_and_update())
+        }
+
+        async fn stop(self) {
+            self.shutdown.cancel();
+            self.task.await.unwrap();
+        }
     }
 
     #[test]
@@ -423,172 +387,77 @@ mod tests {
         assert_eq!(tracker.visible_count(), 0);
     }
 
-    #[tokio::test]
-    async fn adaptive_rss_sampler_has_zero_wakeups_when_paused() {
-        use std::sync::atomic::AtomicUsize;
+    #[tokio::test(start_paused = true)]
+    async fn paused_sampler_never_wakes() {
+        let mut harness = Harness::spawn(40 * MIB, 55 * MIB);
 
-        let rss_bytes = Arc::new(AtomicU64::new(40 * 1024 * 1024));
-        let (control, control_rx, update_tx) = rss_telemetry_channel(40 * 1024 * 1024);
-        let update_rx = update_tx.subscribe();
-        let shutdown = CancellationToken::new();
-        let sample_count = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&sample_count);
-
-        let task = tokio::spawn(run_adaptive_rss_sampler(
-            AdaptiveRssConfig {
-                base_interval: Duration::from_millis(10),
-                max_interval: Duration::from_millis(80),
-            },
-            Arc::clone(&rss_bytes),
-            control_rx,
-            update_tx,
-            shutdown.clone(),
-            move || {
-                counter.fetch_add(1, Ordering::SeqCst);
-                Some(55 * 1024 * 1024)
-            },
-        ));
-
-        // Leave paused across >10 base intervals: must perform zero samples and emit zero updates.
-        assert!(!control.is_active());
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        harness.advance(Duration::from_secs(3600)).await;
         assert_eq!(
-            sample_count.load(Ordering::SeqCst),
-            0,
-            "paused RSS sampler must perform zero background wakeups"
+            harness.wakeups(),
+            (1, 0),
+            "only the first poll of the task may run while paused"
         );
-        assert!(
-            !update_rx.has_changed().unwrap(),
-            "paused RSS sampler must emit zero UI notifications"
-        );
+        assert_eq!(harness.published(), None);
 
-        shutdown.cancel();
-        task.await.unwrap();
+        // Pausing again after use must drop the timer as well.
+        harness.control.activate_and_refresh();
+        harness.advance(INTERVAL * 3).await;
+        assert!(harness.published().is_some());
+        harness.control.set_active(false);
+        harness.advance(Duration::from_millis(1)).await;
+        let after_pause = harness.wakeups();
+        harness.reading.store(72 * MIB, Ordering::SeqCst);
+        harness.advance(Duration::from_secs(3600)).await;
+        assert_eq!(harness.wakeups(), after_pause);
+        assert_eq!(harness.published(), None);
+        harness.stop().await;
     }
 
-    #[tokio::test]
-    async fn adaptive_rss_sampler_updates_when_active_skips_steady_ui_notifies_and_pauses_cleanly()
-    {
-        use std::sync::atomic::AtomicUsize;
+    #[tokio::test(start_paused = true)]
+    async fn steady_reading_is_published_once_and_a_jump_within_one_interval() {
+        let mut harness = Harness::spawn(40 * MIB, 40 * MIB);
 
-        let simulated_rss = Arc::new(AtomicU64::new(50 * 1024 * 1024));
-        let rss_bytes = Arc::new(AtomicU64::new(40 * 1024 * 1024));
-        let (control, control_rx, update_tx) = rss_telemetry_channel(40 * 1024 * 1024);
-        let mut update_rx = update_tx.subscribe();
-        let shutdown = CancellationToken::new();
-        let sample_count = Arc::new(AtomicUsize::new(0));
+        // Activated before the task is first polled, with a reading equal to the initial one.
+        harness.control.activate_and_refresh();
+        harness.advance(Duration::from_millis(500)).await;
+        let first = harness.published().expect("activation must publish");
+        assert_eq!((first.bytes, first.seq), (40 * MIB, 1));
 
-        let counter = Arc::clone(&sample_count);
-        let sim = Arc::clone(&simulated_rss);
-        let task = tokio::spawn(run_adaptive_rss_sampler(
-            AdaptiveRssConfig {
-                base_interval: Duration::from_millis(15),
-                max_interval: Duration::from_millis(120),
-            },
-            Arc::clone(&rss_bytes),
-            control_rx,
-            update_tx,
-            shutdown.clone(),
-            move || {
-                counter.fetch_add(1, Ordering::SeqCst);
-                Some(sim.load(Ordering::SeqCst))
-            },
-        ));
+        // Below the threshold: sampled for a minute, never published.
+        harness.reading.store(40 * MIB + 10_000, Ordering::SeqCst);
+        harness.advance(Duration::from_secs(60)).await;
+        assert_eq!(harness.samples.load(Ordering::SeqCst), 31);
+        assert_eq!(harness.published(), None);
 
-        // 1. Activate -> immediate sample & UI update.
-        control.activate_and_refresh();
-        tokio::time::timeout(Duration::from_secs(1), update_rx.changed())
-            .await
-            .expect("activation must publish immediately")
-            .unwrap();
-        let snap1 = *update_rx.borrow_and_update();
-        assert_eq!(snap1.bytes, 50 * 1024 * 1024);
-        assert_eq!(rss_bytes.load(Ordering::Relaxed), 50 * 1024 * 1024);
-
-        // 2. While RSS stays steady (within 0.1 MiB), background ticks must NOT emit redundant UI notifications.
-        simulated_rss.store(50 * 1024 * 1024 + 10_000, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(90)).await;
-        assert!(
-            !update_rx.has_changed().unwrap(),
-            "steady RSS must not wake the GPUI coordinator"
-        );
-
-        // 3. When RSS increases meaningfully (+4 MiB), the sampler publishes the updated reading.
-        simulated_rss.store(54 * 1024 * 1024, Ordering::SeqCst);
-        tokio::time::timeout(Duration::from_secs(1), update_rx.changed())
-            .await
-            .expect("meaningful RSS change must publish to UI")
-            .unwrap();
-        let snap2 = *update_rx.borrow_and_update();
-        assert_eq!(snap2.bytes, 54 * 1024 * 1024);
-        assert!(snap2.seq > snap1.seq);
-
-        // 4. Pause -> wait briefly for any in-flight tick to settle, then confirm zero further wakeups.
-        control.set_active(false);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let count_after_pause = sample_count.load(Ordering::SeqCst);
-        let _ = update_rx.borrow_and_update();
-        simulated_rss.store(72 * 1024 * 1024, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        assert_eq!(
-            sample_count.load(Ordering::SeqCst),
-            count_after_pause,
-            "deactivated RSS sampler must perform zero additional samples"
-        );
-        assert!(
-            !update_rx.has_changed().unwrap(),
-            "deactivated RSS sampler must emit zero UI notifications"
-        );
-
-        shutdown.cancel();
-        task.await.unwrap();
+        // A long steady phase must not delay the next change.
+        harness.reading.store(54 * MIB, Ordering::SeqCst);
+        harness.advance(INTERVAL).await;
+        let jump = harness
+            .published()
+            .expect("a jump must be published within one interval");
+        assert_eq!((jump.bytes, jump.seq), (54 * MIB, 2));
+        harness.stop().await;
     }
 
-    #[tokio::test]
-    async fn adaptive_rss_sampler_publishes_first_refresh_when_pre_activated_with_steady_sample() {
-        let initial_bytes = 40 * 1024 * 1024;
-        let rss_bytes = Arc::new(AtomicU64::new(initial_bytes));
-        let (control, control_rx, update_tx) = rss_telemetry_channel(initial_bytes);
+    #[tokio::test(start_paused = true)]
+    async fn refresh_stays_open_until_a_sample_succeeds() {
+        let mut harness = Harness::spawn(40 * MIB, 0);
 
-        // Activate before the sampler task is spawned/first polled, then subscribe.
-        control.activate_and_refresh();
-        let mut update_rx = update_tx.subscribe();
-        assert_eq!(update_rx.borrow().seq, 0);
+        harness.control.activate_and_refresh();
+        harness.advance(Duration::from_millis(500)).await;
+        assert_eq!(harness.samples.load(Ordering::SeqCst), 1);
+        assert_eq!(harness.published(), None);
 
-        let shutdown = CancellationToken::new();
-        let task = tokio::spawn(run_adaptive_rss_sampler(
-            AdaptiveRssConfig {
-                base_interval: Duration::from_millis(15),
-                max_interval: Duration::from_millis(120),
-            },
-            Arc::clone(&rss_bytes),
-            control_rx,
-            update_tx,
-            shutdown.clone(),
-            // Return the exact initial RSS on every sample so only a forced refresh can publish.
-            move || Some(initial_bytes),
-        ));
+        // The reading equals the initial value, so only the open refresh can publish it.
+        harness.reading.store(40 * MIB, Ordering::SeqCst);
+        harness.advance(INTERVAL).await;
+        let snapshot = harness
+            .published()
+            .expect("the refresh must be answered by the first sample that succeeds");
+        assert_eq!((snapshot.bytes, snapshot.seq), (40 * MIB, 1));
 
-        tokio::time::timeout(Duration::from_secs(1), update_rx.changed())
-            .await
-            .expect("pre-activated sampler must publish the requested initial snapshot")
-            .unwrap();
-        let snap = *update_rx.borrow_and_update();
-        assert_eq!(snap.bytes, initial_bytes);
-        assert!(
-            snap.seq > 0,
-            "expected a new snapshot sequence number, got {}",
-            snap.seq
-        );
-
-        // Subsequent steady ticks must not emit redundant UI notifications.
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        assert!(
-            !update_rx.has_changed().unwrap(),
-            "steady RSS after initial forced refresh must not emit redundant notifications"
-        );
-
-        shutdown.cancel();
-        task.await.unwrap();
+        harness.advance(INTERVAL * 5).await;
+        assert_eq!(harness.published(), None, "a refresh is answered only once");
+        harness.stop().await;
     }
 }

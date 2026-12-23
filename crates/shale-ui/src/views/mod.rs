@@ -953,18 +953,21 @@ impl ShaleRootView {
             let vw: f32 = window.viewport_size().width.into();
             this.state.sync_responsive_inspector_for_width(vw);
             this.sync_live_rss_visibility(window);
+            this.sync_frame_sampler(window, cx);
             cx.notify();
         }));
 
-        // Pause live RSS telemetry when the window loses OS focus or is minimized/hidden,
-        // and resume immediately when focused and visible again.
-        subscriptions.push(cx.observe_window_activation(window, |this, window, _cx| {
+        // Pause both live readouts of the performance chip (RSS and frame rate) when the
+        // window loses OS focus or is minimized/hidden, and resume them when it returns.
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             this.sync_live_rss_visibility(window);
+            this.sync_frame_sampler(window, cx);
         }));
         subscriptions.push(cx.observe_window_visibility(
             window,
-            |this, _visibility, window, _cx| {
+            |this, _visibility, window, cx| {
                 this.sync_live_rss_visibility(window);
+                this.sync_frame_sampler(window, cx);
             },
         ));
 
@@ -1318,10 +1321,15 @@ impl ShaleRootView {
     }
 
     /// Starts or stops the `window.on_next_frame` frame-interval sampler based on
-    /// whether the performance chip is enabled. When disabled, no frame callbacks
-    /// are scheduled and stale samples are cleared.
+    /// whether the user can currently watch the performance chip in this window
+    /// ([`Self::is_live_rss_visible`]). Otherwise no frame callbacks are scheduled and
+    /// stale samples are cleared, so the gap is not measured as one slow frame.
     pub(crate) fn sync_frame_sampler(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.state.show_perf_chip {
+        if !self.is_live_rss_visible(window) {
+            // One last repaint, so that an unfocused window does not keep showing an old rate.
+            if self.state.perf.fps.is_some() {
+                cx.notify();
+            }
             self.frame_sampler_generation = self.frame_sampler_generation.wrapping_add(1);
             self.frame_sampler_scheduled = false;
             self.frame_timing.reset();
@@ -6719,6 +6727,67 @@ mod rss_telemetry_visibility_tests {
             0,
             "unfocused window must receive zero cx.notify() wakeups from RSS updates"
         );
+    }
+
+    /// Delivers simulated frames until none is requested, returning how many ran.
+    /// Stops at a limit, because a running sampler requests the next frame every time.
+    fn frames_until_idle(
+        handle: gpui_kit::WindowHandle<Root>,
+        limit: usize,
+        cx: &mut TestAppContext,
+    ) -> usize {
+        cx.update_window(handle.into(), |_, window, cx| {
+            (0..limit)
+                .take_while(|_| window.simulate_next_frame(cx) > 0)
+                .count()
+        })
+        .unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn frame_sampler_requests_no_frames_while_unfocused_or_hidden(cx: &mut TestAppContext) {
+        const LIMIT: usize = 20;
+        let mut state = ShaleUiState::default();
+        state.show_perf_chip = true;
+        let (handle, view) = open_test_view(cx, state, 1440.0, Arc::default());
+        let (other, _other_view) =
+            open_test_view(cx, ShaleUiState::default(), 1440.0, Arc::default());
+        let focus = |window: gpui_kit::WindowHandle<Root>, cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, _| window.activate_window())
+                .unwrap();
+            cx.run_until_parked();
+        };
+        let frame_requested = |cx: &mut TestAppContext| {
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.simulate_next_frame(cx) > 0
+            })
+            .unwrap()
+        };
+
+        focus(handle, cx);
+        assert!(frame_requested(cx), "a focused chip measures frames");
+        cx.update_window(handle.into(), |_, _, cx| {
+            view.update(cx, |view, cx| {
+                let start = std::time::Instant::now();
+                view.record_frame_timestamp(start, cx);
+                view.record_frame_timestamp(start + Duration::from_micros(16_667), cx);
+                assert!(view.state().perf.fps.is_some());
+            });
+        })
+        .unwrap();
+
+        // Visible, but another window has the focus: at most the frame already requested runs.
+        focus(other, cx);
+        assert!(frames_until_idle(handle, LIMIT, cx) <= 1);
+        assert_eq!(frames_until_idle(handle, LIMIT, cx), 0);
+        cx.read(|cx| assert_eq!(view.read(cx).state().perf.fps, None));
+
+        focus(handle, cx);
+        assert!(frame_requested(cx), "measuring resumes with the focus");
+
+        cx.simulate_window_visibility_change(handle.into(), WindowVisibility::Hidden);
+        assert!(frames_until_idle(handle, LIMIT, cx) <= 1);
+        assert_eq!(frames_until_idle(handle, LIMIT, cx), 0);
     }
 
     #[gpui_kit::test]

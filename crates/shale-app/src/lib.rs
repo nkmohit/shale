@@ -39,9 +39,5 @@ pub use hotkey::{
     parse_xdg_trigger,
 };
 pub use rss::{format_rss_mb, sample_process_rss_bytes, sample_process_rss_mb};
-pub use rss_sampler::{
-    AdaptiveRssConfig, MAX_ADAPTIVE_RSS_POLL_INTERVAL, RSS_CHANGE_THRESHOLD_MIB, RssDemandTracker,
-    RssSnapshot, RssTelemetryControl, next_adaptive_rss_interval, rss_bytes_to_mib,
-    rss_mib_changed,
-};
+pub use rss_sampler::{RssDemandTracker, RssSnapshot, RssTelemetryControl, rss_bytes_to_mib};
 pub use shale_mcp::ToolOutputBudget;
