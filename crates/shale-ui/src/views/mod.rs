@@ -29,7 +29,7 @@ use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
     ListAlignment, ListOffset, ListState, ParentElement as _, Pixels, Render, ScrollHandle,
-    Styled as _, Subscription, Task, Window, div, point, prelude::*, px,
+    Styled as _, Subscription, Task, WeakFocusHandle, Window, div, point, prelude::*, px,
 };
 use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
@@ -66,6 +66,9 @@ use crate::theme::{
 /// Callback invoked when the user requests opening a new independent workspace window
 /// (optionally focused on a specific conversation).
 pub type NewWindowCallback = Arc<dyn Fn(Option<ConversationId>) + Send + Sync>;
+
+/// Help shown next to the Reasoning level in the Inspector and the preset editor.
+pub(crate) const REASONING_LEVEL_HINT: &str = "Set a level for models that can reason. If a local model shows its reasoning in the answer, a level can separate the two, but text may then appear later. If replies stop streaming, choose Off.";
 
 /// Returns a persistent, keyed [`FocusHandle`] for custom interactive controls so they participate
 /// in Tab focus traversal and keyboard activation (`Enter` / `Space`).
@@ -140,7 +143,10 @@ pub struct ShaleRootView {
     pub(crate) sidebar_list_sync_key: SidebarListSyncKey,
     pub(crate) scroller: Entity<MessageScrollerState>,
     pub(crate) arena_scroll_handles: Vec<ScrollHandle>,
+    pub(crate) arena_track_scroll_handle: ScrollHandle,
     arena_last_offsets: Vec<f32>,
+    /// Focus seen by the last Arena render, used to notice when the keyboard moves it.
+    arena_last_focused: RefCell<Option<WeakFocusHandle>>,
     arena_sync_in_progress: bool,
     pub(crate) arena_entrance_generation: u64,
     pub(crate) sidebar_search_input: Entity<InputState>,
@@ -174,6 +180,9 @@ pub struct ShaleRootView {
     picked_export: Option<PickedExport>,
     /// The latest click on an export button, used to ignore repeated clicks.
     last_export_click: Option<ExportClick>,
+    /// The export that may lead to a question about replacing a file. Every window receives the
+    /// engine's answer, and only the window that sent the export may ask.
+    unconfirmed_export: Option<(ConversationId, shale_core::ExportFormat, std::path::PathBuf)>,
     pub(crate) monthly_budget_input: Entity<InputState>,
     pub(crate) editing_preset_id: Option<PresetId>,
     pub(crate) new_preset_name_input: Entity<InputState>,
@@ -289,6 +298,7 @@ impl ShaleRootView {
         let arena_scroll_handles: Vec<ScrollHandle> = (0..MAX_ARENA_COLUMNS)
             .map(|_| ScrollHandle::new())
             .collect();
+        let arena_track_scroll_handle = ScrollHandle::new();
         let arena_last_offsets = vec![0.0; MAX_ARENA_COLUMNS];
 
         let sidebar_search_input = cx.new(|cx| {
@@ -956,7 +966,9 @@ impl ShaleRootView {
             sidebar_list_sync_key: SidebarListSyncKey::default(),
             scroller,
             arena_scroll_handles,
+            arena_track_scroll_handle,
             arena_last_offsets,
+            arena_last_focused: RefCell::default(),
             arena_sync_in_progress: false,
             arena_entrance_generation: 0,
             sidebar_search_input,
@@ -985,6 +997,7 @@ impl ShaleRootView {
             export_path_input,
             picked_export: None,
             last_export_click: None,
+            unconfirmed_export: None,
             monthly_budget_input,
             editing_preset_id: None,
             new_preset_name_input,
@@ -1064,7 +1077,19 @@ impl ShaleRootView {
         if matches!(event, CoreEvent::ArenaStarted { .. }) {
             self.bump_arena_entrance_generation();
         }
-        let effect = self.state.apply_core_event(event);
+        if let CoreEvent::ExportNeedsReplaceConfirmation {
+            conversation_id,
+            format,
+            destination,
+        } = event
+        {
+            self.ask_before_replacing_export(conversation_id, format, destination, window, cx);
+            return;
+        }
+        let mut effect = self.state.apply_core_event(event);
+        if let Some(text) = effect.restore_composer_text.take() {
+            self.replace_composer_text(text, window, cx);
+        }
         if let Some(ref edit_id) = self.editing_mcp_server_id
             && !self.state.mcp_servers.iter().any(|(c, _)| c.id == *edit_id)
         {
@@ -1181,15 +1206,9 @@ impl ShaleRootView {
         if let Some(persisted_conv_id) = effect.flush_pending_send
             && let Some(pending) = self.state.pending_send.take()
         {
-            let parent_id = self
-                .state
-                .active_tree
-                .as_ref()
-                .filter(|t| t.conversation().id == persisted_conv_id)
-                .and_then(|t| t.conversation().active_leaf);
             self.emit_command(AppCommand::SendMessage {
                 conversation_id: persisted_conv_id,
-                parent_id,
+                parent_id: None,
                 content: pending.content,
                 attachments: pending.attachments,
                 provider_id: pending.provider_id,
@@ -1340,17 +1359,17 @@ impl ShaleRootView {
         });
     }
 
-    /// Validates and applies a new global Quick Ask shortcut, persisting preferences
-    /// and emitting [`AppCommand::RebindGlobalShortcut`], or surfacing a conflict banner.
+    /// Validates a new global Quick Ask shortcut and requests it with
+    /// [`AppCommand::RebindGlobalShortcut`], or surfaces a conflict banner.
+    ///
+    /// The saved shortcut stays as it is until the engine reports the new one in
+    /// [`CoreEvent::PreferencesLoaded`]. The system may still reject it, and any
+    /// preference save meanwhile must not store a shortcut that does not work.
     pub(crate) fn apply_global_shortcut_rebind(&mut self, raw: &str, cx: &mut Context<Self>) {
         self.state.recording_global_shortcut = false;
         match crate::state::validate_global_shortcut_input(raw) {
             Ok(canonical) => {
                 self.state.global_shortcut_conflict = None;
-                self.state.global_quick_ask_shortcut = canonical.clone();
-                self.state.global_hotkey_status.shortcut =
-                    crate::state::format_global_shortcut_display(&canonical);
-                self.persist_preferences();
                 self.emit_command(AppCommand::RebindGlobalShortcut {
                     shortcut: canonical,
                 });
@@ -1989,6 +2008,40 @@ impl ShaleRootView {
             "Indexing knowledge folder",
             format!("Queued {path} for local knowledge indexing."),
         );
+        cx.notify();
+    }
+
+    /// Requests a test of the embedding endpoint and model as currently typed,
+    /// without saving them. The engine reports the result as a notification.
+    pub(crate) fn test_knowledge_embedding_settings(&mut self, cx: &mut Context<Self>) {
+        let mut config = shale_core::KnowledgeEmbeddingConfig {
+            enabled: true,
+            endpoint_url: self
+                .knowledge_embed_endpoint_input
+                .read(cx)
+                .value()
+                .to_string(),
+            model: self
+                .knowledge_embed_model_input
+                .read(cx)
+                .value()
+                .to_string(),
+        };
+        config.sanitize();
+        if config.is_configured() {
+            self.state.push_notification(
+                NotificationLevel::Info,
+                "Testing embeddings",
+                format!("Requesting a test vector from {}.", config.model),
+            );
+            self.emit_command(AppCommand::TestKnowledgeEmbeddings { config });
+        } else {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "Embeddings endpoint required",
+                "Enter an endpoint URL and a model name to test.",
+            );
+        }
         cx.notify();
     }
 
@@ -3589,6 +3642,18 @@ impl ShaleRootView {
             let Ok(selection) = rx.await else { return };
             let selection = selection.map(|paths| paths.and_then(|p| p.into_iter().next()));
             let _ = weak.update_in(cx, |this, window, cx| {
+                // The field holds text, so such a path would name a file that does not exist.
+                if let Ok(Some(path)) = &selection
+                    && path.to_str().is_none()
+                {
+                    this.state.push_notification(
+                        NotificationLevel::Error,
+                        "Cannot import this file",
+                        "Its name or folder contains characters that are not valid text. Rename it, then browse again.",
+                    );
+                    cx.notify();
+                    return;
+                }
                 this.apply_picked_path(&input, selection, window, cx);
             });
         })
@@ -3611,7 +3676,12 @@ impl ShaleRootView {
         let directory = home_dir_from_env()
             .map(|home| home.join("Downloads"))
             .unwrap_or_default();
-        let rx = cx.prompt_for_new_path(&directory, Some(suggested_name));
+        let suggested_name = if cfg!(target_os = "macos") {
+            name_kept_by_save_panel(suggested_name)
+        } else {
+            suggested_name.to_owned()
+        };
+        let rx = cx.prompt_for_new_path(&directory, Some(&suggested_name));
         let input = self.export_path_input.clone();
         cx.spawn_in(window, async move |weak, cx| {
             let Ok(selection) = rx.await else { return };
@@ -3673,15 +3743,19 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) {
         let now = cx.background_executor().now();
+        let text = self.export_path_input.read(cx).value().to_string();
         // Ignored clicks count too, so a held key or a run of clicks stays one request.
         let previous = self.last_export_click.replace(ExportClick {
             conversation_id,
             format,
             at: now,
+            text_after: text.clone(),
         });
         let repeated = previous.is_some_and(|p| {
             p.conversation_id == conversation_id
                 && p.format == format
+                // Another path in the field is a new request, however soon it comes.
+                && p.text_after == text
                 && now.saturating_duration_since(p.at) < EXPORT_REPEAT_INTERVAL
         });
         // The system's double-click interval can be longer than ours.
@@ -3689,11 +3763,13 @@ impl ShaleRootView {
             return;
         }
 
-        let text = self.export_path_input.read(cx).value().to_string();
         let picked = self.picked_export.take();
         if picked.is_some() {
             self.export_path_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
+            if let Some(click) = &mut self.last_export_click {
+                click.text_after.clear();
+            }
         }
         let picked_for_other = picked
             .as_ref()
@@ -3702,10 +3778,16 @@ impl ShaleRootView {
             && !picked_for_other
             && picked.shown == text
         {
+            let replace_confirmed =
+                !(cfg!(target_os = "macos") && save_panel_may_have_shortened(&picked.path));
+            if !replace_confirmed {
+                self.unconfirmed_export = Some((conversation_id, format, picked.path.clone()));
+            }
             self.emit_command(AppCommand::ExportConversationToConfirmedPath {
                 conversation_id,
                 format,
                 destination: picked.path,
+                replace_confirmed,
             });
             cx.notify();
             return;
@@ -3722,6 +3804,53 @@ impl ShaleRootView {
             destination_path,
         });
         cx.notify();
+    }
+
+    /// Asks whether an export may replace `destination`, and exports again if the user agrees.
+    ///
+    /// Does nothing in a window that did not send this export.
+    fn ask_before_replacing_export(
+        &mut self,
+        conversation_id: ConversationId,
+        format: shale_core::ExportFormat,
+        destination: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sent = (conversation_id, format, destination);
+        if self.unconfirmed_export.as_ref() != Some(&sent) {
+            return;
+        }
+        self.unconfirmed_export = None;
+        let (conversation_id, format, destination) = sent;
+        let name = destination.file_name().unwrap_or_default();
+        let folder = destination.parent().unwrap_or(&destination);
+        // The first button gets the Return key on macOS, so Replace must not come first.
+        let answer = window.prompt(
+            gpui_kit::PromptLevel::Warning,
+            &format!("Replace \u{201c}{}\u{201d}?", name.display()),
+            Some(&format!(
+                "A file with this name already exists in {}. Replacing it overwrites its contents.",
+                folder.display()
+            )),
+            &["Cancel", "Replace"],
+            cx,
+        );
+        cx.spawn_in(window, async move |weak, cx| {
+            if answer.await != Ok(1) {
+                return;
+            }
+            let _ = weak.update_in(cx, |this, _, cx| {
+                this.emit_command(AppCommand::ExportConversationToConfirmedPath {
+                    conversation_id,
+                    format,
+                    destination,
+                    replace_confirmed: true,
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Writes a picker result into `input`. Cancelling keeps the current text, and a picker that
@@ -4992,9 +5121,37 @@ impl ShaleRootView {
     }
 
     pub(crate) fn cancel_edit_and_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.state.editing_message_id = None;
-        self.composer_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        if let Some(draft) = self.state.end_message_edit() {
+            self.replace_composer_text(draft, window, cx);
+        }
+    }
+
+    /// Loads `message_id` into the composer for Edit & Branch, setting any unsent draft aside.
+    pub(crate) fn start_edit_and_branch(
+        &mut self,
+        message_id: MessageId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current_text = self.composer_input.read(cx).value();
+        if let Some(content) = self.state.begin_message_edit(message_id, &current_text) {
+            self.replace_composer_text(content, window, cx);
+            self.composer_input.update(cx, |s, cx| s.focus(window, cx));
+        }
+    }
+
+    /// Shows `text` in the composer after its draft was swapped, with the caret at the end so that
+    /// typing continues it. Focus does not move, because background events also swap drafts.
+    fn replace_composer_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Ok(mut cache) = self.composer_attachment_preview_cache.try_borrow_mut() {
+            cache.clear();
+        }
+        self.composer_input.update(cx, |s, cx| {
+            let end = text.len();
+            s.set_value(text, window, cx);
+            // `set_value` leaves a multi-line caret at 0; `set_cursor_position` would take focus.
+            s.set_selected_range(end..end, cx);
+        });
         cx.notify();
     }
 
@@ -5008,6 +5165,31 @@ impl ShaleRootView {
     #[must_use]
     pub fn arena_scroll_handle(&self, column_index: usize) -> Option<&ScrollHandle> {
         self.arena_scroll_handles.get(column_index)
+    }
+
+    /// Returns the tracked horizontal [`ScrollHandle`] for the Arena column track.
+    #[must_use]
+    pub fn arena_track_scroll_handle(&self) -> &ScrollHandle {
+        &self.arena_track_scroll_handle
+    }
+
+    /// Scrolls the horizontal Arena column track so `column_index` sits cleanly inside the viewport.
+    pub fn scroll_arena_column_into_view(
+        &self,
+        column_index: usize,
+        col_width: f32,
+        available_width: f32,
+        col_count: usize,
+    ) {
+        let target_x = crate::views::arena::arena_column_scroll_target_x(
+            column_index,
+            col_width,
+            available_width,
+            col_count,
+            f32::from(self.arena_track_scroll_handle.max_offset().x),
+        );
+        self.arena_track_scroll_handle
+            .set_offset(point(px(-target_x), px(0.)));
     }
 
     /// Returns the masked API-key [`InputState`] entity for the first provider matching `kind`.
@@ -5294,7 +5476,7 @@ impl ShaleRootView {
         self.state.mode = AppMode::Chat;
         self.state.active_tree = None;
         self.state.invalidate_active_path_cache();
-        self.state.editing_message_id = None;
+        self.cancel_edit_and_branch(window, cx);
         self.state.highlighted_message_id = None;
         self.state.pending_send = None;
         self.state.awaiting_new_conversation = true;
@@ -5354,7 +5536,11 @@ impl ShaleRootView {
         let use_knowledge = self.state.knowledge_rag_enabled
             && self.state.knowledge_folders.iter().any(|f| f.enabled);
 
-        if let Some(target_id) = self.state.editing_message_id.take()
+        // The edit is consumed by this send, so hand the composer back to the draft it replaced.
+        let editing_target = self.state.editing_message_id;
+        self.cancel_edit_and_branch(window, cx);
+
+        if let Some(target_id) = editing_target
             && let Some(conv_id) = self.state.active_tree.as_mut().map(|tree| {
                 let conv_id = tree.conversation().id;
                 let _ = tree.edit_and_branch(target_id, content.clone(), attachments.clone());
@@ -5386,10 +5572,11 @@ impl ShaleRootView {
         // Emit CreateConversation first and flush the queued SendMessage once ConversationLoaded arrives.
         if let Some(tree) = &self.state.active_tree {
             let conv_id = tree.conversation().id;
-            let parent_id = tree.conversation().active_leaf;
             self.emit_command(AppCommand::SendMessage {
                 conversation_id: conv_id,
-                parent_id,
+                // Resolve ordinary follow-ups against the engine's current active leaf at
+                // execution time so queued CompactBranch / SwitchBranch commands take effect first.
+                parent_id: None,
                 content,
                 attachments,
                 provider_id: self.state.active_provider_id,
@@ -5936,13 +6123,7 @@ impl Render for ShaleRootView {
                     .find(|m| m.role == shale_core::Role::User)
                 {
                     let id = last_user.id;
-                    let text = last_user.content.clone();
-                    this.state.editing_message_id = Some(id);
-                    this.composer_input.update(cx, |s, cx| {
-                        s.set_value(text, window, cx);
-                        s.focus(window, cx);
-                    });
-                    cx.notify();
+                    this.start_edit_and_branch(id, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &StopGeneration, _, cx| {
@@ -6187,10 +6368,32 @@ impl Render for ShaleRootView {
 /// How long after a click on an export button another click on it counts as a repeat.
 const EXPORT_REPEAT_INTERVAL: Duration = Duration::from_secs(1);
 
-/// An export destination that the user confirmed in the save panel.
+/// Returns `true` if `path` may be shorter than the name the macOS save panel showed.
+///
+/// To undo an extra extension that macOS 15 sometimes adds, GPUI drops the last extension after
+/// the panel has closed: `a.md.md` and `a.md.m` both arrive as `a.md`. The panel then asked about
+/// the longer name, or about nothing. GPUI does not report this, but it only changes names with
+/// exactly two dots, so every changed name has exactly one.
+fn save_panel_may_have_shortened(path: &std::path::Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.to_string_lossy().matches('.').count() == 1)
+}
+
+/// Returns `name`, changed only if GPUI would shorten it as described at
+/// [`save_panel_may_have_shortened`], so that the panel shows the name that is written.
+fn name_kept_by_save_panel(name: &str) -> String {
+    match name.split('.').collect::<Vec<_>>()[..] {
+        [stem, middle, last] if middle == last => format!("{stem}.{last}"),
+        [stem, middle, last] if middle.starts_with(last) => format!("{stem}-{middle}.{last}"),
+        _ => name.to_owned(),
+    }
+}
+
+/// An export destination that the user chose in the save panel.
 struct PickedExport {
     conversation_id: ConversationId,
-    /// Exactly what the panel returned.
+    /// Exactly what GPUI returned for the panel. On macOS, the name can be shorter than the one
+    /// the panel showed: see [`save_panel_may_have_shortened`].
     path: std::path::PathBuf,
     /// The field text after it was filled. The field can drop or replace characters of `path`,
     /// so this only serves to notice that the user edited it.
@@ -6202,6 +6405,8 @@ struct ExportClick {
     conversation_id: ConversationId,
     format: shale_core::ExportFormat,
     at: std::time::Instant,
+    /// The text that the click left in the path field.
+    text_after: String,
 }
 
 /// Returns the user's home directory from the environment, without any filesystem I/O.
@@ -6485,6 +6690,36 @@ mod path_picker_tests {
     use super::*;
 
     // GPUI's simulated dialogs can only answer or cancel, so the failure is passed in directly.
+    /// Repeats what GPUI does to a name after the macOS save panel closed.
+    fn shortened_by_gpui(name: &str) -> String {
+        match name.split('.').collect::<Vec<_>>()[..] {
+            [stem, second, third] if second.starts_with(third) => format!("{stem}.{second}"),
+            _ => name.to_owned(),
+        }
+    }
+
+    #[test]
+    fn save_panel_names_that_gpui_shortens_are_recognized_and_not_suggested_426() {
+        for name in ["notes.md.md", "notes.md.m", "notes.md.", "chat 1.10.1"] {
+            let shortened = shortened_by_gpui(name);
+            assert_ne!(shortened, name);
+            assert!(super::save_panel_may_have_shortened(shortened.as_ref()));
+        }
+        for name in ["notes", "notes.v2.md", "a.b.c.md"] {
+            assert_eq!(shortened_by_gpui(name), name);
+            assert!(!super::save_panel_may_have_shortened(name.as_ref()));
+        }
+        for (name, suggested) in [
+            ("notes.md", "notes.md"),
+            ("notes.v2.md", "notes.v2.md"),
+            ("notes.md.md", "notes.md"),
+            ("notes.mdraft.md", "notes-mdraft.md"),
+        ] {
+            assert_eq!(super::name_kept_by_save_panel(name), suggested);
+            assert_eq!(shortened_by_gpui(suggested), suggested);
+        }
+    }
+
     #[gpui_kit::test]
     fn picker_that_cannot_open_reports_an_error_and_keeps_the_path(
         cx: &mut gpui_kit::TestAppContext,

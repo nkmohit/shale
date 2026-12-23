@@ -164,6 +164,47 @@ fn provider_url_sync_preset_sliders_ollama_detection_and_theme_bootstrap(cx: &mu
 }
 
 #[gpui_kit::test]
+fn long_citation_paths_and_folder_names_keep_the_line_range_visible(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    for cite in state.message_citations.values_mut().flatten() {
+        cite.path = format!("{}/thread.rs", "deeply-nested-directory/".repeat(8));
+        cite.folder_name = format!("{}/docs", "long-project-name-".repeat(8));
+    }
+    // Narrow, but tall enough to show the whole cited message.
+    let (handle, view, _commands) = mount_window_with_size(cx, state, size(px(900.), px(2000.)));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let scroller = view.read(cx).scroller().clone();
+        scroller.update(cx, |s, cx| {
+            s.scroll_to_offset(
+                gpui_kit::ListOffset {
+                    item_ix: 1,
+                    offset_in_item: px(0.),
+                },
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        window.click("citation-pill-1", cx);
+
+        for container_id in ["citation-pill-1", "sources-drawer-panel"] {
+            let container = window.find(container_id).bounds();
+            let lines = window
+                .within(container_id)
+                .find(("citation-lines", 1_usize))
+                .bounds();
+            assert!(
+                lines.size.width > px(0.)
+                    && lines.left() >= container.left()
+                    && lines.right() <= container.right(),
+                "{container_id}: line range {lines:?} is cut off by {container:?}"
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn knowledge_sources_drawer_provider_presets_update_check_and_copy_plain(cx: &mut TestAppContext) {
     // Plain-text Markdown stripper verification
     let plain = shale_ui::strip_markdown_plain("### Heading\n> **Bold** `code` text");
@@ -186,6 +227,10 @@ fn knowledge_sources_drawer_provider_presets_update_check_and_copy_plain(cx: &mu
 
         // Clicking `[1]` citation pill expands Sources (2) drawer
         assert!(window.try_find("sources-drawer-panel").is_none());
+        assert_eq!(
+            window.find("citation-pill-1").label(),
+            Some("Citation [1] crates/shale-ui/src/views/thread.rs:44-78, shale")
+        );
         window.click("citation-pill-1", cx);
         assert!(window.try_find("sources-drawer-panel").is_some());
 
@@ -504,7 +549,11 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
             "GPUI Virtualized Scroll & MCP Tools",
             shale_core::ExportFormat::Markdown
         ),
-        "gpui-virtualized-scroll-mcp-tools.md"
+        "gpui-virtualized-scroll-&-mcp-tools.md"
+    );
+    assert_eq!(
+        shale_ui::sanitized_export_filename("日本語メモ", shale_core::ExportFormat::Markdown),
+        "日本語メモ.md"
     );
     assert_eq!(
         shale_ui::sanitized_export_filename("   ", shale_core::ExportFormat::Json),
@@ -578,8 +627,9 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
         );
 
         // 4. Safe title-derived sanitized exports (never bare "conversation.md" / "conversation.json")
-        window.click("export-md-btn", cx);
-        window.click("export-json-btn", cx);
+        // A double click must export once, because a second export would leave a numbered copy.
+        window.double_click("export-md-btn", cx);
+        window.double_click("export-json-btn", cx);
     })
     .unwrap();
 
@@ -602,13 +652,18 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
     assert!(cmds.iter().any(|c| matches!(
         c,
         AppCommand::ExportConversation { format: shale_core::ExportFormat::Markdown, destination_path, .. }
-        if destination_path == "gpui-virtualized-scroll-mcp-tools.md"
+        if destination_path == "gpui-virtualized-scroll-&-mcp-tools.md"
     )));
     assert!(cmds.iter().any(|c| matches!(
         c,
         AppCommand::ExportConversation { format: shale_core::ExportFormat::Json, destination_path, .. }
-        if destination_path == "gpui-virtualized-scroll-mcp-tools.json"
+        if destination_path == "gpui-virtualized-scroll-&-mcp-tools.json"
     )));
+    let exports = cmds
+        .iter()
+        .filter(|c| matches!(c, AppCommand::ExportConversation { .. }))
+        .count();
+    assert_eq!(exports, 2, "one export per double-clicked button");
 }
 
 #[gpui_kit::test]
@@ -817,7 +872,7 @@ fn repeated_export_clicks_write_the_picked_destination_only_426(cx: &mut TestApp
     let mut state = demo_showcase_state();
     state.mode = AppMode::Settings;
     state.settings_tab = SettingsTab::Data;
-    let (handle, _view, commands) = mount_window(cx, state);
+    let (handle, view, commands) = mount_window(cx, state);
     let exports = || {
         let is_export = |c: &AppCommand| {
             matches!(
@@ -895,7 +950,137 @@ fn repeated_export_clicks_write_the_picked_destination_only_426(cx: &mut TestApp
             exports().as_slice(),
             [AppCommand::ExportConversation { .. }]
         ));
+
+        // So is another path in the field, however soon the click comes.
+        cx.update_window(handle.into(), |_, window, cx| {
+            let input = view.read(cx).export_path_input().clone();
+            input.update(cx, |s, cx| s.set_value("/tmp/pasted/b.md", window, cx));
+        })
+        .unwrap();
+        click_with_count(cx, button, 1);
+        click_with_count(cx, button, 1);
+        let written = exports();
+        assert!(
+            matches!(
+                written.as_slice(),
+                [AppCommand::ExportConversation { destination_path, .. }]
+                    if destination_path == "/tmp/pasted/b.md"
+            ),
+            "{button}: {written:?}"
+        );
+        cx.update_window(handle.into(), |_, window, cx| {
+            let input = view.read(cx).export_path_input().clone();
+            input.update(cx, |s, cx| s.set_value("", window, cx));
+        })
+        .unwrap();
     }
+}
+
+/// GPUI can shorten `a.md.md` to `a.md` after the macOS save panel closed, so the panel may never
+/// have asked about `a.md`. Shale asks before it replaces such a file.
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn picked_name_that_may_be_shortened_is_replaced_only_after_a_question_426(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Data;
+    let (handle, view, commands) = mount_window(cx, state);
+    // The path and whether replacing was confirmed, for each export sent since the last call.
+    let exports = || {
+        let mut commands = commands.lock().unwrap();
+        commands
+            .drain(..)
+            .filter_map(|c| match c {
+                AppCommand::ExportConversationToConfirmedPath {
+                    conversation_id,
+                    destination,
+                    replace_confirmed,
+                    ..
+                } => Some((conversation_id, destination, replace_confirmed)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let export_to = |cx: &mut TestAppContext, path: &'static str| {
+        for id in ["settings-export-browse-btn", "export-md-btn"] {
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.click(id, cx);
+            })
+            .unwrap();
+            if cx.did_prompt_for_new_path() {
+                cx.simulate_new_path_selection(|_| Some(path.into()));
+                cx.run_until_parked();
+            }
+        }
+    };
+    let report_existing_file = |cx: &mut TestAppContext, conversation_id, path: &str| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::ExportNeedsReplaceConfirmation {
+                        conversation_id,
+                        format: shale_core::ExportFormat::Markdown,
+                        destination: path.into(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+    };
+
+    // GPUI never changes a name into one with two dots, so the panel's own question counts.
+    export_to(cx, "/tmp/picked/notes.v2.md");
+    let sent = exports();
+    let id = sent[0].0;
+    assert_eq!(sent, [(id, "/tmp/picked/notes.v2.md".into(), true)]);
+
+    for (answer, resent) in [("Cancel", false), ("Replace", true)] {
+        export_to(cx, "/tmp/picked/notes.md");
+        assert_eq!(exports(), [(id, "/tmp/picked/notes.md".into(), false)]);
+        // Every window gets the event. One that did not send this export stays quiet.
+        report_existing_file(cx, id, "/tmp/other/window.md");
+        assert!(!cx.has_pending_prompt());
+
+        report_existing_file(cx, id, "/tmp/picked/notes.md");
+        let (question, detail) = cx.pending_prompt().expect("Shale asks before replacing");
+        assert!(question.contains("notes.md"), "{question}");
+        assert!(detail.contains("/tmp/picked"), "{detail}");
+        cx.simulate_prompt_answer(answer);
+        cx.run_until_parked();
+        let expected = resent.then(|| (id, "/tmp/picked/notes.md".into(), true));
+        assert_eq!(exports(), Vec::from_iter(expected));
+    }
+}
+
+/// The import fields hold text, so a path that is not text would name a missing file.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn picked_import_file_with_a_non_utf8_name_is_reported_426(cx: &mut TestAppContext) {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Data;
+    let (handle, view, _commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-import-auto-browse-btn", cx);
+    })
+    .unwrap();
+    let picked = std::ffi::OsString::from_vec(b"/tmp/chats\xff.json".to_vec());
+    cx.simulate_path_prompt_response(|_| Some(vec![picked.into()]));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.import_path_input().read(cx).value(), "");
+        let mut notifications = view.state().notifications.iter();
+        assert!(notifications.any(|n| n.title == "Cannot import this file"));
+    });
 }
 
 /// A file name that is not UTF-8 cannot be shown exactly, but it must still be used exactly.
@@ -1183,6 +1368,38 @@ fn issue_150_honest_local_detection_session_only_badges_and_pluralization(cx: &m
 }
 
 #[gpui_kit::test]
+fn test_embeddings_button_sends_the_typed_endpoint_without_saving(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.knowledge_embeddings = shale_core::KnowledgeEmbeddingConfig {
+        enabled: true,
+        endpoint_url: " http://127.0.0.1:11434 ".into(),
+        model: "nomic-embed-text".into(),
+    };
+    let (handle, _view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-settings", cx);
+        window.click("settings-nav-Data", cx);
+        window.click("settings-knowledge-embed-test-btn", cx);
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::TestKnowledgeEmbeddings { config }
+            if config.endpoint_url == "http://127.0.0.1:11434"
+                && config.model == "nomic-embed-text"
+    )));
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c, AppCommand::SavePreferences { .. }))
+    );
+}
+
+#[gpui_kit::test]
 fn issue_353_settings_presets_actions_stay_in_bounds_at_900x600(cx: &mut TestAppContext) {
     let mut state = demo_showcase_state();
     state.sidebar_collapsed = false;
@@ -1252,6 +1469,7 @@ fn issue_353_settings_presets_actions_stay_in_bounds_at_900x600(cx: &mut TestApp
             "settings-preset-temp-label",
             "settings-preset-top-p-label",
             "settings-preset-max-tokens-label",
+            "settings-preset-reasoning-hint",
             "settings-preset-prompt-label",
         ] {
             assert_in_horizontal_bounds(window, label_id, pane_left, pane_right, ctx_label);

@@ -143,7 +143,8 @@ pub struct KnowledgeEmbeddingConfig {
     /// Whether to use an external/local `/v1/embeddings` endpoint for semantic retrieval.
     pub enabled: bool,
     /// Base URL of an Ollama or OpenAI-compatible server (e.g.
-    /// `http://127.0.0.1:11434/v1` or `https://api.openai.com/v1`).
+    /// `http://127.0.0.1:11434/v1` or `https://api.openai.com/v1`). `/v1` is
+    /// added when only the server root is given.
     pub endpoint_url: String,
     /// Embedding model identifier (e.g. `nomic-embed-text`, `text-embedding-3-small`).
     pub model: String,
@@ -345,6 +346,9 @@ pub struct KnowledgeCitation {
     pub citation_index: usize,
     /// Owning knowledge folder identifier.
     pub folder_id: String,
+    /// Display name of the owning knowledge folder.
+    #[serde(default)]
+    pub folder_name: String,
     /// Forward-slash-normalized path relative to the knowledge folder root.
     pub relative_path: String,
     /// 1-indexed inclusive starting line number.
@@ -484,6 +488,11 @@ pub enum AppCommand {
     /// Appends a user message and initiates streaming assistant generation.
     SendMessage {
         conversation_id: ConversationId,
+        /// Optional explicit parent message to branch or reply from.
+        ///
+        /// When `None`, the engine appends to the conversation's active leaf at execution
+        /// time so queued branch mutations (such as [`AppCommand::CompactBranch`] or
+        /// [`AppCommand::SwitchBranch`]) take effect first.
         parent_id: Option<MessageId>,
         content: String,
         attachments: Vec<Attachment>,
@@ -656,12 +665,17 @@ pub enum AppCommand {
         account: String,
     },
     /// Exports a conversation to Markdown or JSON on disk.
+    ///
+    /// Never replaces an existing file: if the name is taken, the export gets a numbered
+    /// name such as `name (2).md`.
     ExportConversation {
         conversation_id: ConversationId,
         format: ExportFormat,
         destination_path: String,
     },
-    /// Exports a conversation to the exact file that the user confirmed in a save dialog.
+    /// Exports a conversation to the exact file that the user chose in a save dialog.
+    ///
+    /// This is the only export that may replace an existing file.
     ///
     /// The path is not text: trimming it or converting it to a `String` could name another
     /// existing file that the dialog never asked about.
@@ -669,8 +683,15 @@ pub enum AppCommand {
         conversation_id: ConversationId,
         format: ExportFormat,
         destination: std::path::PathBuf,
+        /// Whether the dialog, or Shale itself, asked about replacing this exact file.
+        ///
+        /// If not, an existing file is kept, nothing is written, and the engine answers with
+        /// [`CoreEvent::ExportNeedsReplaceConfirmation`].
+        replace_confirmed: bool,
     },
     /// Exports an artifact revision's raw content to a file on disk off the UI thread.
+    ///
+    /// Never replaces an existing file: a taken name gets a number instead.
     ExportArtifact { filename: String, content: String },
     /// Imports a ChatGPT `conversations.json` archive into the local SQLite database.
     ImportChatGpt { source_path: String },
@@ -688,6 +709,9 @@ pub enum AppCommand {
     ToggleKnowledgeFolder { folder_id: String, enabled: bool },
     /// Incrementally re-indexes an existing knowledge folder.
     ReindexKnowledgeFolder { folder_id: String },
+    /// Sends one test request to a semantic embeddings endpoint and reports the
+    /// vector dimensions or the error via [`CoreEvent::Notification`].
+    TestKnowledgeEmbeddings { config: KnowledgeEmbeddingConfig },
     /// Ingests local files (text, code, Markdown, PDF, images) or indexes dropped
     /// folders off-thread, emitting [`CoreEvent::ContextAttachmentReady`].
     AttachFiles { paths: Vec<String> },
@@ -992,6 +1016,13 @@ pub enum CoreEvent {
     BranchCompactionFailed {
         conversation_id: ConversationId,
         reason: String,
+    },
+    /// An export wrote nothing, because a file exists at `destination` and the user has not
+    /// confirmed replacing it. Answers [`AppCommand::ExportConversationToConfirmedPath`].
+    ExportNeedsReplaceConfirmation {
+        conversation_id: ConversationId,
+        format: ExportFormat,
+        destination: std::path::PathBuf,
     },
     /// User-facing status toast notification.
     Notification {

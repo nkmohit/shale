@@ -491,6 +491,13 @@ async fn export_conversation_deduplicates_and_drains_on_shutdown() {
         })
         .expect("send export 2");
 
+    // The second request is dropped, and the user is told.
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::Notification { title, .. } if title == "Export Already Running" => Some(()),
+        CoreEvent::Notification { title, .. } => panic!("unexpected notification: {title}"),
+        _ => None,
+    })
+    .await;
     recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
         CoreEvent::Notification {
             level: NotificationLevel::Success,
