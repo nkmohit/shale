@@ -396,7 +396,8 @@ impl AppPreferences {
                 for (key, value) in after {
                     let old = before.get(key).unwrap_or(&Value::Null);
                     if old != value {
-                        merge_changed(target.entry(key.clone()).or_default(), old, value);
+                        let slot = target.entry(key.clone()).or_insert(Value::Null);
+                        merge_changed(slot, old, value);
                     }
                 }
             } else {
