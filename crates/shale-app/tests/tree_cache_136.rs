@@ -497,6 +497,7 @@ async fn cached_tree_eliminates_reloads_across_send_branch_edit_regenerate_fork_
             conversation_id: conv_id,
             format: ExportFormat::Json,
             destination_path: "cached-export.json".into(),
+            overwrite_existing: false,
         })
         .expect("export");
     recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
