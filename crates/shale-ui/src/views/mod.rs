@@ -689,9 +689,8 @@ impl ShaleRootView {
             |this, state, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     let query = state.read(cx).value().to_string();
-                    this.state.search_query = query.clone();
-                    this.state.global_search_selected = 0;
-                    this.emit_command(AppCommand::SearchConversations { query, limit: 50 });
+                    let cmd = this.state.begin_global_search(query, 50);
+                    this.emit_command(cmd);
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
@@ -702,8 +701,8 @@ impl ShaleRootView {
                         this.open_selected_global_search_hit(window, cx);
                     } else {
                         let query = state.read(cx).value().to_string();
-                        this.state.search_query = query.clone();
-                        this.emit_command(AppCommand::SearchConversations { query, limit: 50 });
+                        let cmd = this.state.begin_global_search(query, 50);
+                        this.emit_command(cmd);
                         cx.notify();
                     }
                 }
@@ -1895,6 +1894,16 @@ impl ShaleRootView {
             .push(Folder::new(name.clone(), next_order));
         self.state.bump_sidebar_generation();
         self.emit_command(AppCommand::CreateFolder { name });
+        cx.notify();
+    }
+
+    /// Clears the sidebar filter and returns focus to its input so the user can type again.
+    pub(crate) fn clear_sidebar_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // `sync_live_input_values` copies the cleared value into the state on the next render.
+        self.sidebar_search_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
         cx.notify();
     }
 
