@@ -1267,7 +1267,11 @@ pub(crate) fn render_mermaid_diagram_card_with_id_suffix(
         (DiagramKind::Sequence, _) => "sequenceDiagram",
         (DiagramKind::State, _) => "stateDiagram-v2",
     };
-    let stats_label = format!("{} nodes · {} edges", graph.nodes.len(), graph.edges.len());
+    let mut stats_label = format!("{} nodes · {} edges", graph.nodes.len(), graph.edges.len());
+    if !graph.groups.is_empty() {
+        let plural = if graph.groups.len() == 1 { "" } else { "s" };
+        stats_label.push_str(&format!(" · {} group{plural}", graph.groups.len()));
+    }
     let metrics = compute_mermaid_canvas_metrics(graph.width, graph.height, available_width);
     let scroll_hint_id: SharedString = format!("mermaid-scroll-hint-{id_suffix}").into();
 
@@ -1659,8 +1663,42 @@ fn render_mermaid_canvas(
         .relative()
         .w(px(canvas_w))
         .h(px(canvas_h))
-        .flex_shrink_0()
-        .child(edge_layer);
+        .flex_shrink_0();
+
+    // Paint subgraph / composite-state containers underneath the edges, outermost first.
+    for (g_idx, group) in graph.groups.iter().enumerate() {
+        stage = stage.child(
+            div()
+                .id(SharedString::from(format!(
+                    "mermaid-group-{id_suffix}-{g_idx}"
+                )))
+                .test_support()
+                .a11y_static_text(group.title.clone())
+                .absolute()
+                .left(px(group.x * scale))
+                .top(px(group.y * scale))
+                .w(px(group.w * scale))
+                .h(px(group.h * scale))
+                .px(px(10. * scale))
+                .pt(px(6. * scale))
+                .rounded(px(8.))
+                .bg(p.muted.opacity(0.45))
+                .border_1()
+                .border_color(p.border)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px((11.5 * scale).clamp(10.0, 11.5)))
+                        .line_height(px(16. * scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.muted_foreground)
+                        .truncate()
+                        .child(group.title.clone()),
+                ),
+        );
+    }
+    stage = stage.child(edge_layer);
 
     // Paint positioned LayoutNode cards/pills.
     for (n_idx, node) in graph.nodes.iter().enumerate() {
@@ -1713,6 +1751,21 @@ fn render_mermaid_canvas(
                         .justify_center()
                         .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(p.primary)),
                 )
+                .into_any_element(),
+            // The bar keeps its laid-out thickness, which is below the minimum card size.
+            NodeShape::StateFork => div()
+                .id(SharedString::from(format!(
+                    "mermaid-node-{id_suffix}-{n_idx}"
+                )))
+                .test_support()
+                .a11y_static_text(node.label.clone())
+                .absolute()
+                .left(px(nx))
+                .top(px(ny))
+                .w(px(node.w * scale))
+                .h(px(node.h * scale))
+                .rounded(px(2.))
+                .bg(p.primary)
                 .into_any_element(),
             shape => {
                 let (radius, bg, border, is_participant, is_decision) = match shape {
