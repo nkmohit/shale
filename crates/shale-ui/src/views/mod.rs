@@ -1175,15 +1175,9 @@ impl ShaleRootView {
         if let Some(persisted_conv_id) = effect.flush_pending_send
             && let Some(pending) = self.state.pending_send.take()
         {
-            let parent_id = self
-                .state
-                .active_tree
-                .as_ref()
-                .filter(|t| t.conversation().id == persisted_conv_id)
-                .and_then(|t| t.conversation().active_leaf);
             self.emit_command(AppCommand::SendMessage {
                 conversation_id: persisted_conv_id,
-                parent_id,
+                parent_id: None,
                 content: pending.content,
                 attachments: pending.attachments,
                 provider_id: pending.provider_id,
@@ -1334,17 +1328,17 @@ impl ShaleRootView {
         });
     }
 
-    /// Validates and applies a new global Quick Ask shortcut, persisting preferences
-    /// and emitting [`AppCommand::RebindGlobalShortcut`], or surfacing a conflict banner.
+    /// Validates a new global Quick Ask shortcut and requests it with
+    /// [`AppCommand::RebindGlobalShortcut`], or surfaces a conflict banner.
+    ///
+    /// The saved shortcut stays as it is until the engine reports the new one in
+    /// [`CoreEvent::PreferencesLoaded`]. The system may still reject it, and any
+    /// preference save meanwhile must not store a shortcut that does not work.
     pub(crate) fn apply_global_shortcut_rebind(&mut self, raw: &str, cx: &mut Context<Self>) {
         self.state.recording_global_shortcut = false;
         match crate::state::validate_global_shortcut_input(raw) {
             Ok(canonical) => {
                 self.state.global_shortcut_conflict = None;
-                self.state.global_quick_ask_shortcut = canonical.clone();
-                self.state.global_hotkey_status.shortcut =
-                    crate::state::format_global_shortcut_display(&canonical);
-                self.persist_preferences();
                 self.emit_command(AppCommand::RebindGlobalShortcut {
                     shortcut: canonical,
                 });
@@ -5232,10 +5226,11 @@ impl ShaleRootView {
         // Emit CreateConversation first and flush the queued SendMessage once ConversationLoaded arrives.
         if let Some(tree) = &self.state.active_tree {
             let conv_id = tree.conversation().id;
-            let parent_id = tree.conversation().active_leaf;
             self.emit_command(AppCommand::SendMessage {
                 conversation_id: conv_id,
-                parent_id,
+                // Resolve ordinary follow-ups against the engine's current active leaf at
+                // execution time so queued CompactBranch / SwitchBranch commands take effect first.
+                parent_id: None,
                 content,
                 attachments,
                 provider_id: self.state.active_provider_id,

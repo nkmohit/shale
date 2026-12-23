@@ -82,6 +82,38 @@ impl HotkeyDaemon {
         }
     }
 
+    /// Reports the Quick Ask shortcut status, first retrying registration when a
+    /// running daemon does not hold `configured_shortcut` (for example because
+    /// another application owned it earlier). A degraded daemon probes its
+    /// backend again first, because the desktop portal may have started since.
+    ///
+    /// Compares against the *requested* shortcut because a desktop portal may
+    /// legitimately grant a different effective one, which must not be rebound
+    /// on every refresh.
+    pub fn refresh_quick_ask_status(
+        &mut self,
+        configured_shortcut: &str,
+    ) -> shale_core::GlobalHotkeyStatus {
+        self.reprobe_if_degraded();
+        let platform = self.backend.platform();
+        let holds_configured = match (
+            self.bindings.get(QUICK_ASK_SHORTCUT_ID),
+            parse_shortcut(configured_shortcut),
+        ) {
+            (Some(binding), Ok(configured)) => {
+                binding.requested.normalize_for_platform(platform)
+                    == configured.normalize_for_platform(platform)
+            }
+            _ => false,
+        };
+        let can_register = matches!(self.state, DaemonState::Idle | DaemonState::Running { .. });
+        if can_register && !holds_configured {
+            self.apply_quick_ask_shortcut(configured_shortcut)
+        } else {
+            self.status_snapshot(QUICK_ASK_SHORTCUT_ID, configured_shortcut)
+        }
+    }
+
     /// Parses, validates, and registers or rebinds the Quick Ask global shortcut
     /// on this live [`HotkeyDaemon`], returning an honest status snapshot reflecting
     /// the actual registration outcome.
@@ -121,6 +153,7 @@ impl HotkeyDaemon {
             };
         }
 
+        self.reprobe_if_degraded();
         let outcome = if self.bindings.contains_key(QUICK_ASK_SHORTCUT_ID) {
             self.rebind(QUICK_ASK_SHORTCUT_ID, parsed)
         } else {
