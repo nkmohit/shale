@@ -7,6 +7,7 @@ mod composer;
 mod empty_state;
 mod inspector;
 pub mod overlays;
+mod provider_setup;
 mod quick_ask;
 pub mod rich_blocks;
 mod settings;
@@ -140,6 +141,9 @@ pub struct ShaleRootView {
     pub(crate) sidebar_list_sync_key: SidebarListSyncKey,
     pub(crate) scroller: Entity<MessageScrollerState>,
     pub(crate) arena_scroll_handles: Vec<ScrollHandle>,
+    pub(crate) settings_scroll_handle: ScrollHandle,
+    /// Provider card that Settings should scroll to once it has been laid out.
+    pub(crate) pending_provider_reveal: Option<ProviderId>,
     arena_last_offsets: Vec<f32>,
     arena_sync_in_progress: bool,
     pub(crate) arena_entrance_generation: u64,
@@ -942,6 +946,8 @@ impl ShaleRootView {
             sidebar_list_sync_key: SidebarListSyncKey::default(),
             scroller,
             arena_scroll_handles,
+            settings_scroll_handle: ScrollHandle::new(),
+            pending_provider_reveal: None,
             arena_last_offsets,
             arena_sync_in_progress: false,
             arena_entrance_generation: 0,
@@ -1406,6 +1412,11 @@ impl ShaleRootView {
     /// Switches the active workspace mode (`Chat`, `Arena`, `Settings`).
     pub fn set_mode(&mut self, mode: AppMode, window: &mut Window, cx: &mut Context<Self>) {
         let was_arena = self.state.mode == AppMode::Arena;
+        // Settings always opens at the top; a provider deep link scrolls on from there.
+        if mode == AppMode::Settings && self.state.mode != AppMode::Settings {
+            self.settings_scroll_handle.set_offset(Default::default());
+        }
+        self.pending_provider_reveal = None;
         self.close_quick_ask_state(cx);
         self.state.mode = mode;
         self.state.recording_global_shortcut = false;
@@ -5260,7 +5271,9 @@ impl ShaleRootView {
             return;
         }
         let targets: Vec<ArenaTarget> = self.state.resolved_arena_targets();
-        if targets.is_empty() {
+        // Keyboard submits bypass the disabled Run button. Keep the prompt: the notice above it
+        // already says which provider needs attention.
+        if targets.is_empty() || !self.state.unready_arena_targets().is_empty() {
             return;
         }
         let has_remote_target = targets.iter().any(|t| !t.provider_kind.is_local());

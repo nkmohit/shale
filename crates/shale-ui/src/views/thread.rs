@@ -24,7 +24,10 @@ use shale_core::{
 };
 
 use crate::motion::render_streaming_caret;
-use crate::state::{InChatFindField, estimate_tokens, strip_markdown_plain, word_count};
+use crate::state::{
+    InChatFindField, ModelPickerTarget, estimate_tokens, is_missing_key_error,
+    strip_markdown_plain, word_count,
+};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut,
     popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features,
@@ -723,7 +726,7 @@ fn render_message_row(
         // Error banner if message failed
         let error_banner = match &msg.status {
             MessageStatus::Error(err) => Some(
-                h_flex()
+                v_flex()
                     .w_full()
                     .px(px(12.))
                     .py(px(8.))
@@ -732,18 +735,63 @@ fn render_message_row(
                     .border_1()
                     .border_color(p.danger.opacity(0.35))
                     .gap(px(8.))
-                    .items_center()
                     .child(
-                        Icon::new(IconName::CircleAlert)
-                            .small()
-                            .text_color(p.danger),
+                        h_flex()
+                            .w_full()
+                            .gap(px(8.))
+                            .items_center()
+                            .child(
+                                Icon::new(IconName::CircleAlert)
+                                    .small()
+                                    .text_color(p.danger),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(p.danger)
+                                    .child(err.clone()),
+                            ),
                     )
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(p.danger)
-                            .child(err.clone()),
-                    ),
+                    .when(is_missing_key_error(err), |this| {
+                        let error_provider = msg.provider_id.unwrap_or(root.state.active_provider);
+                        let view_add_key = view.clone();
+                        let view_switch = view.clone();
+                        this.child(
+                            h_flex()
+                                .gap(px(6.))
+                                .child(
+                                    Button::new(("msg-add-api-key", ix))
+                                        .outline()
+                                        .xsmall()
+                                        .label("Add API key")
+                                        .on_click(move |_, window, cx| {
+                                            view_add_key.update(cx, |this, cx| {
+                                                this.open_provider_settings(
+                                                    None,
+                                                    error_provider,
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new(("msg-switch-model", ix))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Switch model")
+                                        .on_click(move |_, window, cx| {
+                                            view_switch.update(cx, |this, cx| {
+                                                this.open_model_picker(
+                                                    ModelPickerTarget::ActiveChat,
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                ),
+                        )
+                    }),
             ),
             _ => None,
         };
@@ -823,8 +871,12 @@ fn render_message_row(
         });
 
         let mut secondary_left = h_flex().items_center().gap(px(4.)).flex_wrap();
+        // A turn that failed before producing anything has nothing to copy or fork from.
+        let failed_without_output = matches!(msg.status, MessageStatus::Error(_))
+            && msg.content.trim().is_empty()
+            && msg.tool_calls.is_empty();
 
-        if !is_user {
+        if !is_user && !failed_without_output {
             let view_copy = view.clone();
             secondary_left = secondary_left.child(
                 Button::new(("msg-copy", ix))
@@ -856,7 +908,7 @@ fn render_message_row(
             );
         }
 
-        if is_assistant {
+        if is_assistant && !failed_without_output {
             let view_copy_plain = view.clone();
             secondary_left = secondary_left.child(
                 Button::new(("msg-copy-plain", ix))
@@ -887,7 +939,9 @@ fn render_message_row(
                         });
                     }),
             );
+        }
 
+        if is_assistant {
             let view_regen = view.clone();
             secondary_left = secondary_left.child(
                 Button::new(("msg-regen", ix))
@@ -912,24 +966,26 @@ fn render_message_row(
                     }),
             );
 
-            let view_fork = view.clone();
-            secondary_left = secondary_left.child(
-                Button::new(("msg-fork", ix))
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::ExternalLink)
-                    .label("Fork")
-                    .tooltip("Fork new conversation from here")
-                    .on_click(move |_, _, cx| {
-                        view_fork.update(cx, |this, _cx| {
-                            this.emit_command(AppCommand::ForkConversation {
-                                conversation_id: conv_id,
-                                pivot_message_id: msg_id,
-                                new_title: None,
+            if !failed_without_output {
+                let view_fork = view.clone();
+                secondary_left = secondary_left.child(
+                    Button::new(("msg-fork", ix))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ExternalLink)
+                        .label("Fork")
+                        .tooltip("Fork new conversation from here")
+                        .on_click(move |_, _, cx| {
+                            view_fork.update(cx, |this, _cx| {
+                                this.emit_command(AppCommand::ForkConversation {
+                                    conversation_id: conv_id,
+                                    pivot_message_id: msg_id,
+                                    new_title: None,
+                                });
                             });
-                        });
-                    }),
-            );
+                        }),
+                );
+            }
 
             if is_cancelled {
                 let view_continue = view.clone();

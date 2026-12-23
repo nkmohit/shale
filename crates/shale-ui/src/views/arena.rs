@@ -27,13 +27,14 @@ use crate::motion::{
     ARENA_COLUMN_SLIDE_PX, arena_column_total_duration, render_streaming_caret, staggered_ease_out,
 };
 use crate::state::{
-    AppMode, MIN_ARENA_COLUMNS, ModelPickerTarget, SettingsTab, compute_arena_badges,
+    AppMode, MIN_ARENA_COLUMNS, ModelPickerTarget, compute_arena_badges, is_missing_key_error,
     short_model_label,
 };
 use crate::theme::{
     ShalePalette, format_number, format_usd, platform_shortcut, provider_dot, tabular_mono_features,
 };
 use crate::views::ShaleRootView;
+use crate::views::provider_setup::ProviderSetupTarget;
 use crate::views::rich_blocks::uuid_element_key;
 use crate::views::thread::{
     build_blockquote_style, build_markdown_style_with_typography, code_block_copy_actions,
@@ -678,6 +679,8 @@ impl ShaleRootView {
                                         } else {
                                             SharedString::from(err.to_owned())
                                         };
+                                        let missing_key = is_missing_key_error(err);
+                                        let error_provider = col.provider_kind;
                                         let error_card = v_flex()
                                             .id(SharedString::from(format!(
                                                 "arena-col-error-{idx}"
@@ -721,24 +724,55 @@ impl ShaleRootView {
                                                     .child(display_err),
                                             )
                                             .child(
-                                                h_flex().pt(px(2.)).child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "arena-col-configure-provider-{idx}"
-                                                    )))
-                                                    .outline()
-                                                    .xsmall()
-                                                    .icon(IconName::Settings)
-                                                    .label("Configure provider")
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.state.settings_tab =
-                                                            SettingsTab::Providers;
-                                                        this.set_mode(
-                                                            AppMode::Settings,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    })),
-                                                ),
+                                                h_flex()
+                                                    .pt(px(2.))
+                                                    .gap(px(6.))
+                                                    .child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "arena-col-configure-provider-{idx}"
+                                                        )))
+                                                        .outline()
+                                                        .xsmall()
+                                                        .icon(IconName::Settings)
+                                                        .label(if missing_key {
+                                                            "Add API key"
+                                                        } else {
+                                                            "Configure provider"
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.open_provider_settings(
+                                                                    None,
+                                                                    error_provider,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                    .when(missing_key, |this| {
+                                                        this.child(
+                                                            Button::new(SharedString::from(
+                                                                format!(
+                                                                    "arena-col-switch-model-{idx}"
+                                                                ),
+                                                            ))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Switch model")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.open_model_picker(
+                                                                    ModelPickerTarget::ArenaSlot(
+                                                                        idx,
+                                                                    ),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                                },
+                                                            )),
+                                                        )
+                                                    }),
                                             );
 
                                         if col.content.trim().is_empty() {
@@ -1261,6 +1295,42 @@ impl ShaleRootView {
             .border_color(p.input_border)
             .overflow_hidden();
 
+        let unready_targets = self.state.unready_arena_targets();
+        let run_blocked = !unready_targets.is_empty();
+        // Slot models are locked while a session streams, so hold the guidance until it ends.
+        if let Some(first) = unready_targets.first()
+            && !is_arena_streaming
+        {
+            let mut labels: Vec<String> = Vec::new();
+            for target in &unready_targets {
+                let label = self
+                    .state
+                    .provider_label(target.provider_id, target.provider_kind);
+                if !labels.contains(&label) {
+                    labels.push(label);
+                }
+            }
+            let slot_idx = self
+                .state
+                .resolved_arena_targets()
+                .iter()
+                .position(|t| t == first)
+                .unwrap_or(0);
+            arena_composer_card = arena_composer_card.child(self.render_provider_setup_notice(
+                "arena",
+                format!(
+                    "Not ready: {}. Set up every slot's provider or switch its model to run.",
+                    labels.join(", ")
+                ),
+                ProviderSetupTarget {
+                    provider_id: first.provider_id,
+                    provider: first.provider_kind,
+                    picker: ModelPickerTarget::ArenaSlot(slot_idx),
+                },
+                cx,
+            ));
+        }
+
         if self.state.pending_arena_over_budget_confirm {
             let spend = self.state.monthly_cost_summary().total_cost_usd;
             let limit = self.state.monthly_budget_usd;
@@ -1354,6 +1424,10 @@ impl ShaleRootView {
                             .small()
                             .icon(IconName::Play)
                             .label(run_label)
+                            .disabled(run_blocked)
+                            .when(run_blocked, |this| {
+                                this.tooltip("Every slot needs a ready provider")
+                            })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.submit_arena(window, cx);
                             })),

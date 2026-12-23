@@ -12,7 +12,6 @@ use gpui_kit::{
 };
 
 use crate::motion::render_streaming_caret;
-use crate::state::{AppMode, SettingsTab};
 use crate::theme::{
     ShalePalette, kbd_chip, platform_shortcut, provider_dot, shale_strata_mark,
     tabular_mono_features,
@@ -192,8 +191,12 @@ impl ShaleRootView {
                                     .xsmall()
                                     .label("Open Settings")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.state.settings_tab = SettingsTab::Providers;
-                                        this.set_mode(AppMode::Settings, window, cx);
+                                        this.open_provider_settings(
+                                            this.state.quick_ask.provider_id,
+                                            this.state.quick_ask.provider,
+                                            window,
+                                            cx,
+                                        );
                                     })),
                             )
                         }),

@@ -1624,6 +1624,16 @@ pub struct ShaleUiState {
     pub active_provider_id: Option<ProviderId>,
     pub active_provider: ProviderKind,
     pub active_model_id: String,
+    /// The saved chat selection an automatic fallback is standing in for, if any.
+    ///
+    /// Kept separate from the `active_*` fields so a fallback is never persisted as the user's
+    /// own choice, and so that choice returns once its provider becomes ready.
+    displaced_model_selection: Option<ModelSelection>,
+    /// `true` once the engine has reported which providers have keys. Until then every hosted
+    /// provider looks unconfigured, so neither fallback nor setup guidance may act on it.
+    provider_readiness_known: bool,
+    /// `true` once a local runtime probe has finished at least once.
+    local_runtimes_probed: bool,
     pub model_params: ModelParams,
     pub models: Vec<ModelInfo>,
     pub models_by_provider_id: HashMap<ProviderId, Vec<ModelInfo>>,
@@ -1696,6 +1706,33 @@ pub struct ShaleUiState {
     message_text_cache: RefCell<MessageTextCache>,
     sidebar_cache: RefCell<SidebarCache>,
     branch_map_cache: RefCell<BranchMapCache>,
+}
+
+/// Text every provider client puts in its error when a request needs a key that is not stored.
+const MISSING_KEY_ERROR: &str = "API key is not configured";
+
+/// Returns `true` when `error` reports a missing API key rather than a rejected one.
+#[must_use]
+pub fn is_missing_key_error(error: &str) -> bool {
+    error.contains(MISSING_KEY_ERROR)
+}
+
+/// A chat model together with the provider instance that serves it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ModelSelection {
+    provider_id: Option<ProviderId>,
+    provider: ProviderKind,
+    model_id: String,
+}
+
+impl ModelSelection {
+    /// Returns `true` for the selection a fresh profile starts with. Picking the same model by
+    /// hand records its provider ID, so the two stay distinguishable.
+    fn is_factory_default(&self) -> bool {
+        self.provider_id.is_none()
+            && self.provider == ProviderKind::Anthropic
+            && self.model_id == DEFAULT_MODEL_ID
+    }
 }
 
 impl Default for ShaleUiState {
@@ -1781,6 +1818,9 @@ impl Default for ShaleUiState {
             active_provider_id: None,
             active_provider: ProviderKind::Anthropic,
             active_model_id: DEFAULT_MODEL_ID.into(),
+            displaced_model_selection: None,
+            provider_readiness_known: false,
+            local_runtimes_probed: false,
             model_params: ModelParams::default(),
             models: builtin_model_catalog(),
             models_by_provider_id: HashMap::new(),
@@ -2519,6 +2559,7 @@ impl ShaleUiState {
         let next = &self.models[(idx + 1) % self.models.len()];
         self.active_provider = next.provider_kind;
         self.active_model_id = next.id.clone();
+        self.displaced_model_selection = None;
         self.sync_quick_ask_model();
     }
 
@@ -2542,6 +2583,7 @@ impl ShaleUiState {
         self.active_provider_id = provider_id;
         self.active_provider = provider;
         self.active_model_id = model_id.into();
+        self.displaced_model_selection = None;
         self.sync_quick_ask_model();
     }
 
@@ -2564,6 +2606,9 @@ impl ShaleUiState {
         }
         if let Some(model) = &preset.default_model {
             self.active_model_id = model.clone();
+        }
+        if preset.default_provider.is_some() || preset.default_model.is_some() {
+            self.displaced_model_selection = None;
         }
         self.model_params = preset.default_params.clone();
         if self.model_params.system_prompt.is_none() && !preset.system_prompt.is_empty() {
@@ -3067,7 +3112,7 @@ impl ShaleUiState {
                     self.models.retain(|m| m.provider_kind != provider);
                     self.models.extend(models);
                 }
-                self.sync_quick_ask_model();
+                self.sync_active_model();
                 self.resolve_refresh_models_toast_on_update(provider_id, provider, model_count);
                 self.sync_default_arena_slots();
             }
@@ -3079,7 +3124,8 @@ impl ShaleUiState {
                 self.providers = providers;
                 self.configured_keys = configured_keys;
                 self.configured_provider_ids = configured_provider_ids;
-                self.sync_quick_ask_model();
+                self.provider_readiness_known = true;
+                self.sync_active_model();
                 self.sync_default_arena_slots();
                 effect.sync_provider_urls = true;
             }
@@ -3128,11 +3174,24 @@ impl ShaleUiState {
                     .into_iter()
                     .filter(|k| parse_scoped_tool_key(k).is_some())
                     .collect();
-                self.active_provider_id = preferences.active_provider_id;
-                self.active_provider = preferences.active_provider;
-                self.active_model_id = preferences.active_model_id;
+                let saved = ModelSelection {
+                    provider_id: preferences.active_provider_id,
+                    provider: preferences.active_provider,
+                    model_id: preferences.active_model_id,
+                };
+                // Every preference save is echoed back here. An echo of the current selection, or
+                // of the one a fallback is covering, carries no news: re-applying it would undo the
+                // fallback, or move the user off an unready model they just picked on purpose.
+                let is_echo = saved == self.active_model_selection()
+                    || self.displaced_model_selection.as_ref() == Some(&saved);
                 self.model_params = preferences.model_params;
-                self.sync_quick_ask_model();
+                if is_echo {
+                    self.sync_quick_ask_model();
+                } else {
+                    self.set_active_model_selection(saved);
+                    self.displaced_model_selection = None;
+                    self.sync_active_model();
+                }
                 self.sync_default_arena_slots();
                 effect.apply_preferences_theme = Some((
                     self.active_theme_name.clone(),
@@ -3267,7 +3326,8 @@ impl ShaleUiState {
                     .iter()
                     .any(|r| r.online && r.kind == ProviderKind::Ollama);
                 self.discovered_runtimes = runtimes;
-                self.sync_quick_ask_model();
+                self.local_runtimes_probed = true;
+                self.sync_active_model();
                 self.sync_default_arena_slots();
             }
             CoreEvent::ExternalConfigImported {
@@ -4136,6 +4196,11 @@ impl ShaleUiState {
             .cloned()
             .collect();
         always_allow.sort();
+        // Persist the user's own choice, not the model an automatic fallback put in its place.
+        let selection = self
+            .displaced_model_selection
+            .clone()
+            .unwrap_or_else(|| self.active_model_selection());
 
         let mut prefs = AppPreferences {
             send_mode: self.send_mode,
@@ -4160,9 +4225,9 @@ impl ShaleUiState {
             keep_in_tray: self.keep_in_tray,
             knowledge_embeddings: self.knowledge_embeddings.clone(),
             always_allow_tools: always_allow,
-            active_provider_id: self.active_provider_id,
-            active_provider: self.active_provider,
-            active_model_id: self.active_model_id.clone(),
+            active_provider_id: selection.provider_id,
+            active_provider: selection.provider,
+            active_model_id: selection.model_id,
             model_params: self.model_params.clone(),
         };
         prefs.sanitize();
@@ -4318,7 +4383,7 @@ impl ShaleUiState {
                 .quick_ask
                 .error
                 .as_deref()
-                .is_some_and(|e| e.contains("API key is not configured"))
+                .is_some_and(is_missing_key_error)
         {
             self.quick_ask.error = None;
         }
@@ -4374,19 +4439,23 @@ impl ShaleUiState {
             if !self.is_provider_ready(Some(cfg.id), cfg.kind) {
                 continue;
             }
+            // A probed runtime lists exactly what is installed. The built-in catalog does not, so
+            // a runtime with nothing installed has no usable model to offer.
+            if cfg.kind.is_local()
+                && let Some(runtime) = self
+                    .discovered_runtimes
+                    .iter()
+                    .find(|r| r.online && r.kind == cfg.kind)
+            {
+                match runtime.models.first() {
+                    Some(model) => return Some((Some(cfg.id), cfg.kind, model.id.clone())),
+                    None => continue,
+                }
+            }
             if let Some(model) = self
                 .models_by_provider_id
                 .get(&cfg.id)
                 .and_then(|list| list.first())
-            {
-                return Some((Some(cfg.id), cfg.kind, model.id.clone()));
-            }
-            if cfg.kind.is_local()
-                && let Some(model) = self
-                    .discovered_runtimes
-                    .iter()
-                    .find(|r| r.online && r.kind == cfg.kind)
-                    .and_then(|r| r.models.first())
             {
                 return Some((Some(cfg.id), cfg.kind, model.id.clone()));
             }
@@ -4403,6 +4472,155 @@ impl ShaleUiState {
             }
         }
         None
+    }
+
+    /// Returns the current chat selection as one value.
+    fn active_model_selection(&self) -> ModelSelection {
+        ModelSelection {
+            provider_id: self.active_provider_id,
+            provider: self.active_provider,
+            model_id: self.active_model_id.clone(),
+        }
+    }
+
+    /// Replaces the current chat selection without touching the displaced one.
+    fn set_active_model_selection(&mut self, selection: ModelSelection) {
+        self.active_provider_id = selection.provider_id;
+        self.active_provider = selection.provider;
+        self.active_model_id = selection.model_id;
+    }
+
+    /// Returns `true` when the selected chat model's provider can take requests.
+    #[must_use]
+    pub fn is_active_provider_ready(&self) -> bool {
+        self.is_provider_ready(self.matching_active_provider_id(), self.active_provider)
+    }
+
+    /// Moves chat off a model whose provider is not ready and onto the first configured one,
+    /// then re-resolves Quick Ask's default.
+    ///
+    /// Call this whenever provider keys, model catalogs or local runtimes change. The user's own
+    /// selection is remembered and comes back once its provider is ready. A selected local model
+    /// is left alone while its runtime is offline: silently redirecting those prompts to a hosted
+    /// provider would send data off the machine that the user chose to keep on it.
+    pub fn sync_active_model(&mut self) {
+        if self.provider_readiness_known {
+            self.apply_active_model_fallback();
+        }
+        self.sync_quick_ask_model();
+    }
+
+    fn apply_active_model_fallback(&mut self) {
+        if let Some(preferred) = self.displaced_model_selection.clone()
+            // The factory default was never chosen, so gaining a key for it is no reason to pull
+            // a running session off the fallback model.
+            && !preferred.is_factory_default()
+            && self.is_provider_ready(preferred.provider_id, preferred.provider)
+        {
+            self.set_active_model_selection(preferred);
+            self.displaced_model_selection = None;
+            return;
+        }
+        if self.is_active_provider_ready() {
+            return;
+        }
+        let preferred = match self.displaced_model_selection.take() {
+            Some(preferred) => preferred,
+            None if self.active_provider.is_local() => return,
+            None => self.active_model_selection(),
+        };
+        if let Some((provider_id, provider, model_id)) = self.first_configured_model_selection() {
+            self.set_active_model_selection(ModelSelection {
+                provider_id,
+                provider,
+                model_id,
+            });
+            self.displaced_model_selection = Some(preferred);
+        } else {
+            self.set_active_model_selection(preferred);
+        }
+    }
+
+    /// Returns the provider's configured name, or its kind's name when it has no config.
+    #[must_use]
+    pub fn provider_label(
+        &self,
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+    ) -> String {
+        provider_id
+            .and_then(|pid| self.providers.iter().find(|c| c.id == pid))
+            .map_or_else(
+                || provider.display_name().to_owned(),
+                |c| c.display_name.clone(),
+            )
+    }
+
+    /// Returns `true` when requests to this provider are known to fail.
+    ///
+    /// This is stricter than "not ready". Runtime discovery only probes the standard local ports,
+    /// so a local provider pointed anywhere else (another machine, a custom port) is never seen
+    /// online even while it works, and must not be blocked for that.
+    #[must_use]
+    pub fn is_provider_unusable(
+        &self,
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+    ) -> bool {
+        if self.is_provider_ready(provider_id, provider) {
+            return false;
+        }
+        let config = self
+            .providers
+            .iter()
+            .find(|c| c.kind == provider && provider_id.is_none_or(|id| c.id == id));
+        let outside_discovery = provider.is_local()
+            && config.is_some_and(|c| {
+                normalize_endpoint_url(&c.base_url)
+                    != normalize_endpoint_url(provider.default_base_url())
+            });
+        !outside_discovery
+    }
+
+    /// Explains why chat cannot send with the selected model, or `None` when it can (or when
+    /// provider readiness is not known yet, so startup never flashes a false warning).
+    #[must_use]
+    pub fn active_provider_setup_notice(&self) -> Option<String> {
+        let provider_id = self.matching_active_provider_id();
+        if !self.is_provider_unusable(provider_id, self.active_provider) {
+            return None;
+        }
+        let label = self.provider_label(provider_id, self.active_provider);
+        if self.active_provider.is_local() {
+            return (self.local_runtimes_probed && !self.local_discovery_in_progress)
+                .then(|| format!("{label} is not running. Start it and rescan, or switch model."));
+        }
+        if !self.provider_readiness_known {
+            return None;
+        }
+        Some(if self.first_configured_model_selection().is_some() {
+            format!("{label} has no API key. Add one, or switch model.")
+        } else {
+            "No model is ready yet. Choose a model or add an API key to start.".to_owned()
+        })
+    }
+
+    /// Returns the Arena slots whose provider cannot take requests.
+    #[must_use]
+    pub fn unready_arena_targets(&self) -> Vec<ArenaTarget> {
+        self.resolved_arena_targets()
+            .into_iter()
+            .filter(|t| self.is_provider_unusable(t.provider_id, t.provider_kind))
+            .collect()
+    }
+
+    /// Resolves the provider a missing-key error names, for errors that carry only text.
+    #[must_use]
+    pub fn provider_named_in_missing_key_error(&self, error: &str) -> Option<ProviderKind> {
+        self.providers
+            .iter()
+            .map(|c| c.kind)
+            .find(|kind| error.contains(&format!("{}: {MISSING_KEY_ERROR}", kind.display_name())))
     }
 
     /// Resolves the default `(provider_id, provider, model_id)` for Quick Ask:
@@ -9769,5 +9987,140 @@ mod tests {
         assert_eq!(off_branch_effect.remeasure_row, Some(second_oldest_row));
         assert!(off_branch_effect.extra_remeasure_rows.is_empty());
         assert_eq!(off_branch_effect.remeasure_rows(), vec![second_oldest_row]);
+    }
+
+    fn state_with_ready_providers(kinds: &[ProviderKind]) -> ShaleUiState {
+        let mut state = ShaleUiState::default();
+        set_ready_providers(&mut state, kinds);
+        state
+    }
+
+    fn set_ready_providers(state: &mut ShaleUiState, kinds: &[ProviderKind]) {
+        let _ = state.apply_core_event(CoreEvent::ProvidersUpdated {
+            providers: state.providers.clone(),
+            configured_keys: kinds.to_vec(),
+            configured_provider_ids: state
+                .providers
+                .iter()
+                .filter(|c| kinds.contains(&c.kind))
+                .map(|c| c.id)
+                .collect(),
+        });
+    }
+
+    fn ollama_discovered(online: bool, model_ids: &[&str]) -> CoreEvent {
+        let models = model_ids
+            .iter()
+            .map(|id| ModelInfo {
+                id: (*id).into(),
+                display_name: (*id).into(),
+                provider_kind: ProviderKind::Ollama,
+                context_window: 32_768,
+                max_output_tokens: 4_096,
+                supports_vision: false,
+                supports_tools: true,
+                supports_reasoning: false,
+                pricing: None,
+            })
+            .collect();
+        CoreEvent::LocalRuntimesDiscovered {
+            runtimes: vec![DiscoveredRuntimeSummary {
+                preset_id: "ollama".into(),
+                display_name: "Ollama".into(),
+                kind: ProviderKind::Ollama,
+                base_url: "http://127.0.0.1:11434".into(),
+                online,
+                models,
+                detected_server: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn unready_default_falls_back_without_being_persisted_as_the_users_choice() {
+        let mut state = state_with_ready_providers(&[ProviderKind::OpenAi]);
+        assert_eq!(state.active_provider, ProviderKind::OpenAi);
+        let fallback_model = state.active_model_id.clone();
+
+        let saved = state.to_preferences();
+        assert_eq!(saved.active_provider, ProviderKind::Anthropic);
+        assert_eq!(saved.active_model_id, DEFAULT_MODEL_ID);
+
+        // The engine echoes every save, and the echo must not undo the fallback.
+        let _ = state.apply_core_event(CoreEvent::PreferencesLoaded { preferences: saved });
+        assert_eq!(state.active_model_id, fallback_model);
+
+        // Gaining a key for the never-chosen default does not disturb a working session.
+        set_ready_providers(&mut state, &[ProviderKind::Anthropic, ProviderKind::OpenAi]);
+        assert_eq!(state.active_model_id, fallback_model);
+
+        // Losing the fallback's own key moves on to whatever is ready now.
+        set_ready_providers(&mut state, &[ProviderKind::Anthropic]);
+        assert_eq!(state.active_provider, ProviderKind::Anthropic);
+    }
+
+    #[test]
+    fn chosen_model_returns_once_its_provider_is_ready() {
+        let mut state =
+            state_with_ready_providers(&[ProviderKind::OpenAi, ProviderKind::Anthropic]);
+        state.select_model(ProviderKind::Anthropic, "claude-sonnet-4-20250514");
+
+        set_ready_providers(&mut state, &[ProviderKind::OpenAi]);
+        assert_eq!(state.active_provider, ProviderKind::OpenAi);
+        assert_eq!(
+            state.to_preferences().active_model_id,
+            "claude-sonnet-4-20250514"
+        );
+
+        set_ready_providers(&mut state, &[ProviderKind::OpenAi, ProviderKind::Anthropic]);
+        assert_eq!(state.active_model_id, "claude-sonnet-4-20250514");
+
+        // Picking an unready model on purpose survives the echo of its own save.
+        state.select_model(ProviderKind::Google, "gemini-2.5-pro");
+        let preferences = state.to_preferences();
+        let _ = state.apply_core_event(CoreEvent::PreferencesLoaded { preferences });
+        assert_eq!(state.active_model_id, "gemini-2.5-pro");
+        assert!(state.active_provider_setup_notice().is_some());
+    }
+
+    #[test]
+    fn fallback_waits_until_provider_keys_are_known() {
+        let mut state = ShaleUiState::default();
+        let _ = state.apply_core_event(ollama_discovered(true, &["qwen3:8b"]));
+        assert_eq!(state.active_provider, ProviderKind::Anthropic);
+        assert_eq!(state.active_provider_setup_notice(), None);
+
+        // Only installed models are offered, never the built-in catalog's guesses.
+        set_ready_providers(&mut state, &[]);
+        assert_eq!(state.active_provider, ProviderKind::Ollama);
+        assert_eq!(state.active_model_id, "qwen3:8b");
+
+        let _ = state.apply_core_event(ollama_discovered(true, &[]));
+        assert_eq!(state.first_configured_model_selection(), None);
+    }
+
+    #[test]
+    fn offline_local_choice_is_never_redirected_to_a_hosted_provider() {
+        let mut state = state_with_ready_providers(&[ProviderKind::OpenAi]);
+        state.select_model(ProviderKind::Ollama, "qwen3:8b");
+
+        let _ = state.apply_core_event(ollama_discovered(false, &[]));
+        assert_eq!(state.active_provider, ProviderKind::Ollama);
+        assert_eq!(state.active_model_id, "qwen3:8b");
+        assert!(
+            state
+                .active_provider_setup_notice()
+                .is_some_and(|notice| notice.contains("is not running"))
+        );
+        assert!(state.is_provider_unusable(None, ProviderKind::Ollama));
+
+        // Discovery never probes a custom endpoint, so its silence proves nothing about one.
+        for cfg in &mut state.providers {
+            if cfg.kind == ProviderKind::Ollama {
+                cfg.base_url = "http://gpu-box.example:11434".into();
+            }
+        }
+        assert_eq!(state.active_provider_setup_notice(), None);
+        assert!(!state.is_provider_unusable(None, ProviderKind::Ollama));
     }
 }

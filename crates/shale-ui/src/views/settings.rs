@@ -1,6 +1,7 @@
 //! Settings workspace view with left sub-nav, General preferences, Providers + presets, MCP, 6-theme Appearance, and Usage & Cost.
 
 use gpui_kit::TestSupportExt as _;
+use gpui_kit::base::ScrollBounce;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -12,7 +13,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Window, div, prelude::*, px, relative,
+    Styled as _, Window, canvas, div, prelude::*, px, relative,
 };
 use shale_core::{
     AppCommand, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat, GlobalHotkeyState,
@@ -172,16 +173,23 @@ impl ShaleRootView {
                     .min_w_0()
                     .min_h_0()
                     .h_full()
+                    .relative()
                     .overflow_hidden()
-                    .child(
-                        v_flex()
+                    // Built by hand rather than with `overflow_y_scrollbar`, which owns its scroll
+                    // handle: the provider deep link needs one it can move.
+                    .child(ScrollBounce::new(
+                        "settings-content-bounce",
+                        &self.settings_scroll_handle,
+                        div()
                             .id("settings-content-scroll")
                             .size_full()
-                            .overflow_y_scrollbar()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.settings_scroll_handle)
                             .px(px(if compact_nav { 20. } else { 32. }))
                             .py(px(24.))
                             .child(div().w_full().max_w(px(880.)).child(body)),
-                    ),
+                    ))
+                    .vertical_scrollbar(&self.settings_scroll_handle),
             )
     }
 
@@ -478,6 +486,8 @@ impl ShaleRootView {
                     kind.display_name().to_owned()
                 };
                 let can_delete_provider = kind == ProviderKind::OpenAiCompatible;
+                let reveal_pending = self.pending_provider_reveal == Some(provider_id);
+                let reveal_view = cx.weak_entity();
 
                 let card = v_flex()
                     .id(SharedString::from(format!("provider-card-{id_slug}")))
@@ -491,6 +501,24 @@ impl ShaleRootView {
                     .bg(p.surface)
                     .border_1()
                     .border_color(p.border)
+                    .when(reveal_pending, |this| {
+                        // The card's position is only known during layout, so measure it there and
+                        // scroll once the frame, and with it the scroll area's size, is settled.
+                        this.relative().child(
+                            canvas(
+                                move |bounds, window, cx| {
+                                    window.defer(cx, move |_, cx| {
+                                        let _ = reveal_view.update(cx, |this, cx| {
+                                            this.finish_provider_reveal(bounds, cx);
+                                        });
+                                    });
+                                },
+                                |_, (), _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                    })
                     .child(
                         h_flex()
                             .items_center()
@@ -676,7 +704,7 @@ impl ShaleRootView {
                                                         .configured_keys
                                                         .retain(|k| *k != kind);
                                                 }
-                                                this.state.sync_quick_ask_model();
+                                                this.state.sync_active_model();
                                                 this.state.sync_default_arena_slots();
                                                 this.emit_command(AppCommand::DeleteApiKey {
                                                     provider_id: Some(provider_id),
@@ -765,7 +793,7 @@ impl ShaleRootView {
                                                 config: updated,
                                             });
                                         }
-                                        this.state.sync_quick_ask_model();
+                                        this.state.sync_active_model();
                                         this.state.sync_default_arena_slots();
                                         this.state.push_notification(
                                             NotificationLevel::Success,
