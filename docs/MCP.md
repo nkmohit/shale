@@ -2,7 +2,14 @@
 
 Shale includes a native Rust MCP client (`shale-mcp`) supporting both **stdio** subprocess servers and **Streamable HTTP** endpoints. Every tool call is protected by a **deny-by-default approval gate** and strict **subprocess environment isolation**.
 
-**Supported protocol revisions:** Targets `2025-03-26` during `initialize` and accepts `2024-11-05`, `2025-03-26`, `2025-06-18`, and `2025-11-25`.
+**Supported protocol revisions:** Shale speaks both protocol eras and detects which one a server implements.
+
+| Era | stdio | Streamable HTTP |
+| --- | --- | --- |
+| Modern (stateless, no handshake) | `2026-07-28` | `2026-07-28` |
+| Legacy (`initialize` handshake) | requests `2025-11-25`; accepts `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25` | requests `2025-06-18`; accepts `2024-11-05`, `2025-03-26`, `2025-06-18` |
+
+`2025-11-25` is not offered over HTTP because it requires clients to honor the SSE `retry` field and poll for the rest of a response, which Shale does not do yet.
 
 ---
 
@@ -61,18 +68,30 @@ Connects to a remote or local MCP server over a single HTTP/HTTPS endpoint.
 | --- | --- |
 | Request format | One JSON-RPC 2.0 message per `POST` with `Content-Type: application/json` and `Accept: application/json, text/event-stream` |
 | Response handling | Parses both `application/json` bodies and `text/event-stream` SSE streams (including interleaved notifications or `ping` requests); response size capped at `4 MiB` |
-| Sessions | Tracks `Mcp-Session-Id` and `MCP-Protocol-Version` headers after `initialize`; handles `202 Accepted` for notifications; re-initializes once on `404` expired session; sends `DELETE` on disconnect |
+| Sessions (legacy) | Tracks `Mcp-Session-Id` and `MCP-Protocol-Version` headers after `initialize`; handles `202 Accepted` for notifications; re-initializes once on `404` expired session; sends `DELETE` on disconnect |
+| Modern requests | Stateless: no session, `DELETE` or `notifications/cancelled` (closing the response cancels the request). Sends `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name` and, for tool parameters annotated with `x-mcp-header`, `Mcp-Param-*`; tools with an invalid annotation are hidden. These header names cannot be configured by hand |
 | Transport hygiene | Enforces `http://` or `https://` schemes, disables redirects (`redirect::Policy::none()`), and marks configured headers sensitive |
 
 ### Handshake & Tool Discovery
 
-Shale enforces the strict MCP initialization sequence:
+Shale first sends `server/discover` with its preferred modern version in `_meta`:
 
-1. Client sends `initialize` (`protocolVersion: "2025-03-26"`, empty client capabilities—no unsolicited roots/sampling/elicitation).
+- **Modern server** (it returns its supported versions, or a recognized modern error): Shale picks the newest shared version and adds the version, client info and empty client capabilities to `_meta` on every request. There is no handshake.
+- **Legacy server** (any other error, or no answer within 3 seconds): Shale falls back to the `initialize` handshake below. A stdio server that exits on the unknown request is restarted once and sent `initialize` first. A modern server that was only slow to start is recognized when it refuses `initialize`.
+- **No shared version**: the connection fails with `server only supports protocol X`.
+
+The result is remembered while the app runs, so a legacy server is probed only on its first connection. It is checked again if the server starts refusing `initialize` or the negotiated version.
+
+The legacy handshake is:
+
+1. Client sends `initialize` with the newest legacy version from the table above and empty client capabilities (no unsolicited roots/sampling/elicitation).
 2. Server responds with negotiated version and capabilities.
 3. Client sends `notifications/initialized`.
-4. If the server advertises `capabilities.tools`, Shale paginates `tools/list` (`cursor` / `nextCursor`) and automatically refreshes whenever the server emits `notifications/tools/list_changed`.
-5. Server-to-client `ping` requests receive an immediate empty result; unsupported server requests receive JSON-RPC error `-32601` (`Method not found`) so servers never hang waiting for a reply.
+4. Server-to-client `ping` requests receive an immediate empty result; unsupported server requests receive JSON-RPC error `-32601` (`Method not found`) so servers never hang waiting for a reply.
+
+In both eras, if the server advertises `capabilities.tools`, Shale paginates `tools/list` (`cursor` / `nextCursor`) and refreshes whenever the server emits `notifications/tools/list_changed`. Modern servers send that notification only to clients that open `subscriptions/listen`, which Shale does not do yet, so their tool list is read when connecting.
+
+A modern server may answer `tools/call` with `input_required`. Shale resends the approved call, up to 3 times, if the server only wants its own `requestState` back. Requests for user input are not supported and are reported as a tool error.
 
 ---
 

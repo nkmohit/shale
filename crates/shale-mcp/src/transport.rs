@@ -10,6 +10,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 use tokio::sync::{mpsc, watch};
 
 use crate::error::McpResult;
+use crate::mirror::ToolHeaderBindings;
 
 /// Maximum size of one JSON-RPC line/event/body accepted from a server.
 pub const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -316,6 +317,16 @@ impl TransportEventReceiver {
     }
 }
 
+/// Protocol rules that differ between the standard transports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportBinding {
+    /// One shared channel: requests are cancelled with a notification.
+    Stdio,
+    /// One POST per request: modern requests are cancelled by closing the
+    /// response, and parts of the body are mirrored into headers.
+    StreamableHttp,
+}
+
 /// A bidirectional JSON-RPC channel to one MCP server.
 #[async_trait]
 pub trait Transport: Send + Sync + 'static {
@@ -327,8 +338,18 @@ pub trait Transport: Send + Sync + 'static {
     /// Sends a notification.
     async fn notify(&self, method: &str, params: Option<Value>) -> McpResult<()>;
 
-    /// Records the negotiated protocol version (sent as a header over HTTP).
+    /// Which transport rules apply to this channel.
+    fn binding(&self) -> TransportBinding {
+        TransportBinding::Stdio
+    }
+
+    /// Records the negotiated protocol version. HTTP sends it as a header on
+    /// legacy requests, and both transports stop answering server-initiated
+    /// requests once it is modern.
     fn set_protocol_version(&self, _version: &str) {}
+
+    /// Replaces the tool parameters to mirror into headers (HTTP only).
+    fn set_tool_header_bindings(&self, _bindings: ToolHeaderBindings) {}
 
     /// Gracefully terminates the connection. Idempotent.
     async fn shutdown(&self);

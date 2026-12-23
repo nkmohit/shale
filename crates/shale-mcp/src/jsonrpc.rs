@@ -264,7 +264,8 @@ pub fn notification(method: &str, params: Option<Value>) -> Value {
 ///
 /// The client declares no optional capabilities, so only `ping` succeeds;
 /// every other method is answered with `-32601 Method not found` (silence
-/// would leave the server waiting forever).
+/// would leave the server waiting forever). Only legacy servers may send
+/// requests; modern clients must not write responses at all.
 #[must_use]
 pub fn reply_to_server_request(id: &RequestId, method: &str) -> Value {
     if method == "ping" {

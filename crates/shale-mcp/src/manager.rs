@@ -112,6 +112,9 @@ struct ServerEntry {
     connecting: bool,
     last_error: Option<String>,
     consecutive_failures: u32,
+    /// The last connection used the legacy protocol, so the next one can skip
+    /// the era probe. Cleared when the configuration changes.
+    known_legacy: bool,
 }
 
 impl ServerEntry {
@@ -263,6 +266,7 @@ impl McpManager {
                 entry.config = config;
                 entry.last_error = None;
                 entry.consecutive_failures = 0;
+                entry.known_legacy = false;
             } else {
                 servers.push(ServerEntry {
                     config,
@@ -270,6 +274,7 @@ impl McpManager {
                     connecting: false,
                     last_error: None,
                     consecutive_failures: 0,
+                    known_legacy: false,
                 });
             }
         }
@@ -304,7 +309,7 @@ impl McpManager {
 
     /// Connects an enabled server: handshake plus tool discovery.
     pub async fn connect(&self, server_id: &str) -> McpResult<()> {
-        let (config, previous) = {
+        let (config, previous, known_legacy) = {
             let mut servers = self.inner.servers();
             let entry = servers
                 .iter_mut()
@@ -322,13 +327,17 @@ impl McpManager {
             }
             entry.connecting = true;
             entry.last_error = None;
-            (entry.config.clone(), entry.client.take())
+            (
+                entry.config.clone(),
+                entry.client.take(),
+                entry.known_legacy,
+            )
         };
         self.inner.bump();
         if let Some(previous) = previous {
             previous.close().await;
         }
-        let result = McpClient::connect(&config, self.inner.options).await;
+        let result = McpClient::connect_with_hint(&config, self.inner.options, known_legacy).await;
         let outcome = {
             let mut servers = self.inner.servers();
             match servers.iter_mut().find(|s| s.config.id == server_id) {
@@ -339,6 +348,7 @@ impl McpManager {
                         Ok(client) if entry.config.enabled && entry.config == config => {
                             entry.client = Some(Arc::clone(&client));
                             entry.consecutive_failures = 0;
+                            entry.known_legacy = client.is_legacy();
                             Ok(Some((client, true)))
                         }
                         Ok(client) => Ok(Some((client, false))),

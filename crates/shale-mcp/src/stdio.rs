@@ -13,6 +13,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -24,6 +25,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::error::{McpError, McpResult};
 use crate::jsonrpc::{self, Incoming};
+use crate::protocol::is_modern_version;
 use crate::transport::{
     LineRead, MAX_MESSAGE_BYTES, Transport, TransportEventSender, read_line_capped,
 };
@@ -670,6 +672,8 @@ struct Shared {
     stderr: Mutex<StderrRing>,
     redactions: Vec<String>,
     child: tokio::sync::Mutex<Option<ManagedChild>>,
+    /// Set once a modern revision is negotiated; see [`dispatch`].
+    modern: AtomicBool,
 }
 
 impl Shared {
@@ -879,6 +883,7 @@ impl StdioTransport {
             stderr: Mutex::new(StderrRing::default()),
             redactions: collect_secret_redactions(config_env),
             child: tokio::sync::Mutex::new(Some(managed)),
+            modern: AtomicBool::new(false),
         });
         let (writer_tx, writer_rx) = mpsc::channel::<String>(WRITER_QUEUE_CAP);
         let (reply_tx, reply_rx) = mpsc::channel::<String>(SERVER_REPLY_QUEUE_CAP);
@@ -1278,14 +1283,15 @@ fn dispatch(
             let sender = lock(&shared.pending).map.remove(&client_id);
             match sender {
                 Some(tx) => {
-                    let result = outcome.map_err(|e| McpError::Rpc {
-                        code: e.code,
-                        message: e.message,
-                    });
-                    let _ = tx.send(result);
+                    let _ = tx.send(outcome.map_err(McpError::from));
                 }
                 None => tracing::debug!(id = client_id, "response for unknown or abandoned id"),
             }
+        }
+        // Modern servers must not send requests, and modern clients must not
+        // write responses.
+        Incoming::Request { method, .. } if shared.modern.load(Ordering::Relaxed) => {
+            tracing::debug!(method = %method, "ignoring request from modern mcp server");
         }
         Incoming::Request { id, method, .. } => {
             let reply = jsonrpc::reply_to_server_request(&id, &method);
@@ -1328,6 +1334,12 @@ impl Transport for StdioTransport {
     async fn notify(&self, method: &str, params: Option<Value>) -> McpResult<()> {
         let line = serde_json::to_string(&jsonrpc::notification(method, params))?;
         self.send_line(line).await
+    }
+
+    fn set_protocol_version(&self, version: &str) {
+        self.shared
+            .modern
+            .store(is_modern_version(version), Ordering::Relaxed);
     }
 
     async fn shutdown(&self) {
@@ -1573,6 +1585,7 @@ mod tests {
             stderr: Mutex::new(StderrRing::default()),
             redactions: Vec::new(),
             child: tokio::sync::Mutex::new(None),
+            modern: AtomicBool::new(false),
         };
         let (tx1, mut rx1) = oneshot::channel();
         let (tx2, mut rx2) = oneshot::channel();

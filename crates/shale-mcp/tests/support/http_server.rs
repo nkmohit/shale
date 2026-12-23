@@ -268,6 +268,10 @@ async fn handle_request(
     match method {
         "initialize" => {
             state.init_count.fetch_add(1, Ordering::SeqCst);
+            state.record(format!(
+                "requested version {}",
+                params["protocolVersion"].as_str().unwrap_or("-")
+            ));
             let n = state.session_counter.fetch_add(1, Ordering::SeqCst) + 1;
             let session = format!("sess-{n}");
             state

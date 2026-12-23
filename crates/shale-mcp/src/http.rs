@@ -1,4 +1,9 @@
-//! Streamable HTTP transport (MCP `2025-03-26`).
+//! Streamable HTTP transport (MCP `2025-03-26` through `2026-07-28`).
+//!
+//! A request that declares a protocol version in `_meta` is sent under the
+//! modern (`2026-07-28`) rules: no session, and headers that mirror the body.
+//! Every other message follows the session-based legacy rules. The standalone
+//! `GET` stream and SSE resumption of the legacy revisions are not implemented.
 //!
 //! Every client message is a separate `POST` to a single endpoint. Responses
 //! are either a single JSON body or a `text/event-stream` carrying zero or
@@ -19,8 +24,10 @@ use serde_json::Value;
 
 use crate::error::{McpError, McpResult};
 use crate::jsonrpc::{self, Incoming, RequestId};
+use crate::mirror::{self, ToolHeaderBindings};
+use crate::protocol::{declared_version, is_modern_version};
 use crate::proxy_dns::{DnsProxyGuard, PreflightError, ProxyCheck, SystemProxySnapshot};
-use crate::transport::{MAX_MESSAGE_BYTES, Transport, TransportEventSender};
+use crate::transport::{MAX_MESSAGE_BYTES, Transport, TransportBinding, TransportEventSender};
 
 const SESSION_HEADER: &str = "mcp-session-id";
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
@@ -29,6 +36,8 @@ const DELETE_TIMEOUT: Duration = Duration::from_secs(2);
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
 const SERVER_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 const ERROR_BODY_SNIPPET: usize = 512;
+/// Maximum size of an error body read in search of a JSON-RPC error.
+const MAX_ERROR_BODY: usize = 64 * 1024;
 
 /// Maximum number of server-initiated JSON-RPC requests answered per HTTP
 /// response stream or batch to prevent reply amplification.
@@ -169,7 +178,7 @@ fn is_reserved_header(name: &HeaderName) -> bool {
             | "accept"
             | SESSION_HEADER
             | PROTOCOL_HEADER
-    )
+    ) || mirror::is_mirrored_header(name.as_str())
 }
 
 /// Default system DNS resolver backed by `tokio::net::lookup_host`.
@@ -362,7 +371,18 @@ pub struct HttpTransport {
     url: Url,
     base_headers: HeaderMap,
     state: Mutex<SessionState>,
+    tool_headers: Mutex<ToolHeaderBindings>,
     events: TransportEventSender,
+}
+
+/// Which protocol rules a single POST follows.
+enum PostEra {
+    /// `initialize`: starts a session, so it carries none.
+    LegacyHandshake,
+    /// Carries the session id and negotiated version, if any.
+    Legacy,
+    /// Stateless; carries these headers derived from the body.
+    Modern(HeaderMap),
 }
 
 impl fmt::Debug for HttpTransport {
@@ -524,6 +544,7 @@ impl HttpTransport {
             url,
             base_headers,
             state: Mutex::new(SessionState::default()),
+            tool_headers: Mutex::new(ToolHeaderBindings::new()),
             events,
         })
     }
@@ -564,9 +585,12 @@ impl HttpTransport {
         out
     }
 
-    fn decorate(&self, builder: RequestBuilder, with_session: bool) -> RequestBuilder {
+    fn decorate(&self, builder: RequestBuilder, era: &PostEra) -> RequestBuilder {
         let mut headers = self.base_headers.clone();
-        if with_session {
+        if let PostEra::Modern(mirrored) = era {
+            headers.extend(mirrored.clone());
+        }
+        if matches!(era, PostEra::Legacy) {
             let state = lock(&self.state);
             if let Some(id) = &state.session_id
                 && let Ok(mut value) = HeaderValue::from_str(id)
@@ -586,14 +610,14 @@ impl HttpTransport {
     fn post_builder(
         &self,
         body: String,
-        with_session: bool,
+        era: &PostEra,
         timeout: Option<Duration>,
     ) -> RequestBuilder {
         let mut builder = self.client.post(self.url.clone());
         if let Some(timeout) = timeout {
             builder = builder.timeout(timeout);
         }
-        self.decorate(builder, with_session)
+        self.decorate(builder, era)
             .header(CONTENT_TYPE, "application/json")
             .header(ACCEPT, "application/json, text/event-stream")
             .body(body)
@@ -603,14 +627,14 @@ impl HttpTransport {
     async fn post(
         &self,
         body: String,
-        with_session: bool,
+        era: PostEra,
         timeout: Option<Duration>,
     ) -> McpResult<Response> {
         self.ensure_target_resolved(timeout.unwrap_or(CONNECT_TIMEOUT))
             .await?;
-        let had_session = with_session && lock(&self.state).session_id.is_some();
+        let had_session = matches!(era, PostEra::Legacy) && lock(&self.state).session_id.is_some();
         let response = self
-            .post_builder(body, with_session, timeout)
+            .post_builder(body, &era, timeout)
             .send()
             .await
             .map_err(|err| {
@@ -630,13 +654,38 @@ impl HttpTransport {
             StatusCode::NOT_FOUND if had_session => Err(McpError::SessionExpired),
             StatusCode::UNAUTHORIZED => Err(McpError::Unauthorized),
             _ => {
-                let snippet = self.scrub_secrets(&read_snippet(response).await);
+                let body = read_error_body(response).await;
+                if status.is_client_error()
+                    && let Some(err) = self.rpc_error_from_body(&body, &era)
+                {
+                    return Err(err);
+                }
+                let snippet = &body[..body.len().min(ERROR_BODY_SNIPPET)];
                 Err(McpError::HttpStatus {
                     status: status.as_u16(),
-                    body: snippet,
+                    body: self.scrub_secrets(String::from_utf8_lossy(snippet).trim()),
                 })
             }
         }
+    }
+
+    /// Extracts the JSON-RPC error a modern server puts in a `4xx` body.
+    ///
+    /// Legacy requests keep the plain HTTP status unless the server names the
+    /// versions it supports, which means that it no longer speaks the
+    /// negotiated one.
+    fn rpc_error_from_body(&self, body: &[u8], era: &PostEra) -> Option<McpError> {
+        let Incoming::Response {
+            outcome: Err(mut error),
+            ..
+        } = jsonrpc::parse_payload(body).ok()?.pop()?
+        else {
+            return None;
+        };
+        error.message = self.scrub_secrets(&error.message);
+        let error = McpError::from(error);
+        (matches!(era, PostEra::Modern(_)) || matches!(error, McpError::VersionRejected { .. }))
+            .then_some(error)
     }
 
     /// Answers a server-initiated JSON-RPC request with a bounded timeout.
@@ -648,7 +697,7 @@ impl HttpTransport {
         };
         match tokio::time::timeout(
             SERVER_REPLY_TIMEOUT,
-            self.post(body, true, Some(SERVER_REPLY_TIMEOUT)),
+            self.post(body, PostEra::Legacy, Some(SERVER_REPLY_TIMEOUT)),
         )
         .await
         {
@@ -681,10 +730,7 @@ impl HttpTransport {
                 outcome,
             } => {
                 if resp_id.as_ref().and_then(RequestId::as_client_id) == Some(id) {
-                    Some(outcome.map_err(|e| McpError::Rpc {
-                        code: e.code,
-                        message: e.message,
-                    }))
+                    Some(outcome.map_err(McpError::from))
                 } else {
                     tracing::debug!("ignoring http response with unmatched id");
                     None
@@ -695,6 +741,16 @@ impl HttpTransport {
                 method,
                 ..
             } => {
+                let modern = lock(&self.state)
+                    .protocol_version
+                    .as_deref()
+                    .is_some_and(is_modern_version);
+                if modern {
+                    // Modern servers must not send requests, and modern
+                    // clients must not post responses.
+                    tracing::debug!(method = %method, "ignoring request from modern mcp server");
+                    return None;
+                }
                 if budget.aborted || budget.sent >= MAX_SERVER_REQUESTS_PER_RESPONSE {
                     if !budget.aborted {
                         tracing::warn!(
@@ -789,17 +845,17 @@ impl HttpTransport {
     }
 }
 
-async fn read_snippet(response: Response) -> String {
+async fn read_error_body(response: Response) -> Vec<u8> {
     let mut body = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(Ok(chunk)) = stream.next().await {
         body.extend_from_slice(&chunk);
-        if body.len() >= ERROR_BODY_SNIPPET {
+        if body.len() >= MAX_ERROR_BODY {
             break;
         }
     }
-    body.truncate(ERROR_BODY_SNIPPET);
-    String::from_utf8_lossy(&body).trim().to_owned()
+    body.truncate(MAX_ERROR_BODY);
+    body
 }
 
 #[async_trait]
@@ -810,8 +866,20 @@ impl Transport for HttpTransport {
             // A fresh handshake always starts a fresh session.
             *lock(&self.state) = SessionState::default();
         }
+        let era = if is_initialize {
+            PostEra::LegacyHandshake
+        } else if let Some(version) = declared_version(params.as_ref()) {
+            let mut headers =
+                mirror::mirrored_headers(method, params.as_ref(), &lock(&self.tool_headers));
+            if let Ok(version) = HeaderValue::from_str(version) {
+                headers.insert(HeaderName::from_static(PROTOCOL_HEADER), version);
+            }
+            PostEra::Modern(headers)
+        } else {
+            PostEra::Legacy
+        };
         let body = serde_json::to_string(&jsonrpc::request(id, method, params))?;
-        let response = self.post(body, !is_initialize, None).await?;
+        let response = self.post(body, era, None).await?;
         if is_initialize
             && let Some(session) = response
                 .headers()
@@ -845,14 +913,30 @@ impl Transport for HttpTransport {
 
     async fn notify(&self, method: &str, params: Option<Value>) -> McpResult<()> {
         let body = serde_json::to_string(&jsonrpc::notification(method, params))?;
-        tokio::time::timeout(NOTIFY_TIMEOUT, self.post(body, true, Some(NOTIFY_TIMEOUT)))
-            .await
-            .map_err(|_| McpError::Timeout(NOTIFY_TIMEOUT))?
-            .map(|_| ())
+        tokio::time::timeout(
+            NOTIFY_TIMEOUT,
+            self.post(body, PostEra::Legacy, Some(NOTIFY_TIMEOUT)),
+        )
+        .await
+        .map_err(|_| McpError::Timeout(NOTIFY_TIMEOUT))?
+        .map(|_| ())
+    }
+
+    fn binding(&self) -> TransportBinding {
+        TransportBinding::StreamableHttp
     }
 
     fn set_protocol_version(&self, version: &str) {
-        lock(&self.state).protocol_version = Some(version.to_owned());
+        let mut state = lock(&self.state);
+        if is_modern_version(version) {
+            // Modern revisions have no sessions to resume or delete.
+            state.session_id = None;
+        }
+        state.protocol_version = Some(version.to_owned());
+    }
+
+    fn set_tool_header_bindings(&self, bindings: ToolHeaderBindings) {
+        *lock(&self.tool_headers) = bindings;
     }
 
     async fn shutdown(&self) {

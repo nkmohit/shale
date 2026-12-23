@@ -4,7 +4,13 @@
 //! records what it receives into an optional log file.
 //!
 //! Usage: `shale-mcp-reference-server [--root DIR] [--log FILE]
-//! [--page-size N] [--string-ids]`
+//! [--page-size N] [--string-ids] [--era legacy|modern|dual]
+//! [--versions A,B] [--on-probe error|silent|exit] [--startup-delay-ms N]
+//! [--omit-result-type]`
+//!
+//! `--era` selects which protocol eras the server implements, and `--versions`
+//! the list a modern or dual-era server advertises. `--on-probe` selects how a
+//! legacy server reacts to a request that arrives before `initialize`.
 
 #[path = "tools.rs"]
 mod tools;
@@ -18,7 +24,22 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Era {
+    Legacy,
+    Modern,
+    Dual,
+}
+
+const PROTOCOL_VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+const CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
+
 struct Config {
+    era: Era,
+    versions: Vec<String>,
+    on_probe: String,
+    startup_delay: Duration,
+    omit_result_type: bool,
     root: PathBuf,
     log: Option<PathBuf>,
     page_size: usize,
@@ -30,6 +51,7 @@ struct Server {
     out: Mutex<std::io::Stdout>,
     cancelled: Mutex<HashSet<String>>,
     extra_tool: AtomicBool,
+    initialized: AtomicBool,
 }
 
 impl Server {
@@ -58,7 +80,13 @@ impl Server {
         }
     }
 
-    fn respond(&self, id: &Value, result: Value) {
+    fn respond(&self, id: &Value, mut result: Value) {
+        if self.config.era != Era::Legacy
+            && !self.config.omit_result_type
+            && result.get("resultType").is_none()
+        {
+            result["resultType"] = json!("complete");
+        }
         self.send(&json!({"jsonrpc": "2.0", "id": self.id_out(id), "result": result}));
     }
 
@@ -74,6 +102,15 @@ impl Server {
         let mut specs = tools::tool_specs();
         if self.extra_tool.load(Ordering::SeqCst) {
             specs.push(tools::extra_tool_spec());
+        }
+        if self.config.era != Era::Legacy {
+            for name in ["needs_state", "needs_input", "loops_forever"] {
+                specs.push(json!({
+                    "name": name,
+                    "description": "Answers with an `input_required` result.",
+                    "inputSchema": {"type": "object", "properties": {}}
+                }));
+            }
         }
         specs
     }
@@ -123,6 +160,21 @@ impl Server {
                     server.respond(&id, tools::text_result("slept"));
                 });
             }
+            "needs_state" if params.get("requestState") == Some(&json!("opaque")) => {
+                self.respond(id, tools::text_result("state echoed"));
+            }
+            "needs_state" | "loops_forever" => self.respond(
+                id,
+                json!({"resultType": "input_required", "requestState": "opaque"}),
+            ),
+            "needs_input" => self.respond(
+                id,
+                json!({
+                    "resultType": "input_required",
+                    "inputRequests": {"who": {"method": "elicitation/create", "params": {}}},
+                    "requestState": "opaque"
+                }),
+            ),
             "add_tool" => {
                 self.extra_tool.store(true, Ordering::SeqCst);
                 self.respond(id, tools::text_result("added extra_tool"));
@@ -139,14 +191,80 @@ impl Server {
         }
     }
 
+    /// Applies the era rules to a request. Returns `false` once the request has
+    /// been answered or deliberately ignored.
+    fn admit(&self, method: &str, id: &Value, params: &Value) -> bool {
+        let meta = params.get("_meta");
+        let declared = meta
+            .and_then(|m| m.get(PROTOCOL_VERSION_KEY))
+            .and_then(Value::as_str);
+        if self.config.era == Era::Legacy {
+            if method == "initialize" || self.initialized.load(Ordering::SeqCst) {
+                return true;
+            }
+            self.log(&format!("request before initialize: {method}"));
+            match self.config.on_probe.as_str() {
+                "silent" => {}
+                "exit" => std::process::exit(1),
+                _ => self.fail(id, -32602, "Received request before initialization"),
+            }
+            return false;
+        }
+        let Some(version) = declared else {
+            if self.config.era == Era::Dual {
+                return true;
+            }
+            self.log(&format!("rejected legacy {method}"));
+            self.fail(id, -32601, "Method not found");
+            return false;
+        };
+        self.log(&format!("modern {method} {version}"));
+        if !self.config.versions.iter().any(|v| v == version) {
+            self.send(&json!({
+                "jsonrpc": "2.0",
+                "id": self.id_out(id),
+                "error": {
+                    "code": -32022,
+                    "message": "Unsupported protocol version",
+                    "data": {"supported": self.config.versions, "requested": version}
+                }
+            }));
+            return false;
+        }
+        if !meta.is_some_and(|m| m.get(CAPABILITIES_KEY).is_some_and(Value::is_object)) {
+            self.fail(id, -32602, "missing client capabilities");
+            return false;
+        }
+        true
+    }
+
     fn handle(self: &Arc<Self>, message: &Value) {
         let method = message.get("method").and_then(Value::as_str);
         let id = message.get("id");
         let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
         match (method, id) {
+            (Some(method), Some(id)) if !self.admit(method, id, &params) => {}
             (Some(method), Some(id)) => match method {
+                "server/discover" if self.config.era != Era::Legacy => self.respond(
+                    id,
+                    json!({
+                        "supportedVersions": self.config.versions,
+                        "capabilities": {"tools": {}},
+                        "_meta": {
+                            "io.modelcontextprotocol/serverInfo":
+                                {"name": "shale-reference-modern", "version": "0.1.0"}
+                        },
+                        "ttlMs": 0,
+                        "cacheScope": "private"
+                    }),
+                ),
                 "initialize" => {
+                    self.initialized.store(true, Ordering::SeqCst);
                     self.log("initialize");
+                    self.log(&format!(
+                        "requested version {}",
+                        params["protocolVersion"].as_str().unwrap_or("-")
+                    ));
                     self.respond(
                         id,
                         json!({
@@ -204,6 +322,11 @@ impl Server {
 
 fn parse_args() -> Config {
     let mut config = Config {
+        era: Era::Legacy,
+        versions: vec!["2026-07-28".to_owned()],
+        on_probe: "error".to_owned(),
+        startup_delay: Duration::ZERO,
+        omit_result_type: false,
         root: std::env::temp_dir(),
         log: None,
         page_size: 100,
@@ -218,6 +341,27 @@ fn parse_args() -> Config {
                 config.page_size = args.next().and_then(|v| v.parse().ok()).unwrap_or(100);
             }
             "--string-ids" => config.string_ids = true,
+            "--era" => {
+                config.era = match args.next().as_deref() {
+                    Some("modern") => Era::Modern,
+                    Some("dual") => Era::Dual,
+                    _ => Era::Legacy,
+                };
+            }
+            "--versions" => {
+                config.versions = args
+                    .next()
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(str::to_owned)
+                    .collect();
+            }
+            "--on-probe" => config.on_probe = args.next().unwrap_or_default(),
+            "--startup-delay-ms" => {
+                let ms = args.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                config.startup_delay = Duration::from_millis(ms);
+            }
+            "--omit-result-type" => config.omit_result_type = true,
             _ => {}
         }
     }
@@ -230,7 +374,9 @@ fn main() {
         out: Mutex::new(std::io::stdout()),
         cancelled: Mutex::new(HashSet::new()),
         extra_tool: AtomicBool::new(false),
+        initialized: AtomicBool::new(false),
     });
+    std::thread::sleep(server.config.startup_delay);
     // Noisy startup output that is deliberately not JSON-RPC.
     println!("*** shale reference mcp server v0.1.0 starting ***");
     eprintln!("reference-server: ready on stdio");
