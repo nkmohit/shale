@@ -144,7 +144,7 @@ Claude Desktop's biggest workflow investment is usually its `claude_desktop_conf
 ### Security Upgrades You Gain Automatically
 
 - **OS Keychain secret stripping**: Unlike `claude_desktop_config.json` (which stores tokens like `GITHUB_PERSONAL_ACCESS_TOKEN` in plaintext JSON), Shale strips every value in `env` and `headers` before writing to SQLite and stores them in your OS Keychain under `mcp:<id>:env:<KEY>` / `mcp:<id>:header:<KEY>`.
-- **Zero LLM key leakage**: Shale runs `.env_clear()` on every stdio child process so `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` in your shell can never be read by third-party MCP servers.
+- **No inherited LLM keys**: Shale runs `.env_clear()` on every stdio child process so third-party MCP servers do not inherit `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` from your shell. This is not a sandbox: see [Install Only Servers That You Trust](MCP.md#install-only-servers-that-you-trust).
 - **Strict deny-by-default approval**: Every `tools/call` pauses in `ToolApprovalState::Pending` with full pretty-printed JSON arguments until you explicitly click **Approve**—ignoring untrusted server `readOnlyHint` annotations.
 
 ---

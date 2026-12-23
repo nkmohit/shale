@@ -155,6 +155,92 @@ pub(crate) fn emits_inline_think(id: &str) -> bool {
     INLINE_THINK_NEEDLES.iter().any(|k| bare.contains(k)) || bare.starts_with("r1-")
 }
 
+/// Returns `true` when the start of a response from `id` should be held back
+/// because it may be reasoning that ends in `</think>` with the opening tag left
+/// in the server's chat template (e.g. Qwen3 Thinking-2507, DeepSeek-R1-0528).
+///
+/// An answer without reasoning does not stream while it is held back, so the
+/// name alone decides only for models that always reason. Models whose reasoning
+/// can be switched off on the server (GLM-4.7, Kimi-K2.5, DeepSeek-V3.1,
+/// Nemotron-3-Nano, hybrid Qwen3) and unrecognized ids such as custom served
+/// aliases need `reasoning_requested`. Families that never use this format are
+/// exempt even then, because the reasoning level stays set when the user
+/// switches models.
+pub(crate) fn uses_implicit_open_think(id: &str, reasoning_requested: bool) -> bool {
+    let bare = bare_model(id);
+    if always_reasons_inline(&bare) {
+        return true;
+    }
+    reasoning_requested && !never_omits_open_think(&bare)
+}
+
+/// Think-tag models that reason in every response. `bare` is a [`bare_model`] id.
+fn always_reasons_inline(bare: &str) -> bool {
+    if reports_reasoning_separately(bare) || has_reasoning_disabled(bare) {
+        return false;
+    }
+    [
+        "think",
+        "deepcoder",
+        "deepseek-r1",
+        "deepseek-reasoner",
+        "qwq",
+        "minimax-m2",
+    ]
+    .iter()
+    .any(|k| bare.contains(k))
+        || bare
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|segment| segment == "r1")
+}
+
+/// Hosted families that never put reasoning into the text, also under gateway
+/// aliases such as `gpt-5-thinking`. `bare` is a [`bare_model`] id.
+fn reports_reasoning_separately(bare: &str) -> bool {
+    ["gpt-", "chatgpt-", "claude-", "gemini-", "grok-"]
+        .iter()
+        .any(|prefix| bare.starts_with(prefix))
+        || is_openai_reasoning_model(bare)
+}
+
+/// Returns `true` for served names such as `qwen3-8b-nothink`.
+fn has_reasoning_disabled(bare: &str) -> bool {
+    ["no-think", "nothink", "no_think", "non-think", "nonthink"]
+        .iter()
+        .any(|k| bare.contains(k))
+}
+
+/// Model families that never stream a lone `</think>`: they do not reason, or
+/// they report reasoning in another format. `bare` is a [`bare_model`] id.
+fn never_omits_open_think(bare: &str) -> bool {
+    const PLAIN_PREFIXES: &[&str] = &[
+        "llama",
+        "meta-llama",
+        "codellama",
+        "mistral",
+        "mixtral",
+        "ministral",
+        "codestral",
+        "devstral",
+        "magistral",
+        "pixtral",
+        "gemma",
+        "phi",
+        "qwen2",
+        "command-",
+        "deepseek-chat",
+    ];
+    // The 2507 update split Qwen3 into Thinking and Instruct models, and some
+    // hosts drop `Instruct` from the id (`qwen3-235b-a22b-2507`).
+    let is_qwen3_instruct = bare.starts_with("qwen3") && bare.contains("2507");
+    reports_reasoning_separately(bare)
+        || is_qwen3_instruct
+        || has_reasoning_disabled(bare)
+        || bare.contains("instruct")
+        || bare.contains("coder")
+        || (PLAIN_PREFIXES.iter().any(|p| bare.starts_with(p)) && !bare.contains("nemotron"))
+}
+
 /// Infers metadata for OpenAI-compatible models (Together, Groq, DeepSeek,
 /// Mistral, vLLM, etc.), including non-OpenAI reasoning and vision families.
 pub(crate) fn compat_meta(id: &str) -> ModelMeta {
@@ -348,12 +434,15 @@ pub fn anthropic_supports_thinking(id: &str) -> bool {
 
 /// Anthropic context window by family.
 ///
-/// Claude 4.6+, 5.x, and Fable support 1M context; Claude 2.0/Instant are 100K;
+/// Claude 4.6+, 5.x, Fable, and Mythos support 1M context; Claude 2.0/Instant are 100K;
 /// other earlier families stay at 200K.
 #[must_use]
 pub fn anthropic_context_window(id: &str) -> u32 {
     let id = bare_model(id);
-    if is_claude_5_family(&id) || claude_4_minor_version(&id).is_some_and(|minor| minor >= 6) {
+    if is_claude_5_family(&id)
+        || id.starts_with("claude-mythos-5")
+        || claude_4_minor_version(&id).is_some_and(|minor| minor >= 6)
+    {
         1_000_000
     } else if id.starts_with("claude-2.0") || id.starts_with("claude-instant") {
         100_000
@@ -375,7 +464,7 @@ const DEFAULT_UNKNOWN_ANTHROPIC_MAX_OUTPUT: u32 = 64_000;
 
 /// Anthropic maximum output tokens by family.
 ///
-/// - Claude 5.x, Fable, Opus 4.6+ (including 4.6, 4.7, 4.8), and Sonnet 4.6+: 128,000.
+/// - Claude 5.x, Fable, Mythos, Opus 4.6+ (including 4.6, 4.7, 4.8), and Sonnet 4.6+: 128,000.
 /// - Claude Opus 4.5, Sonnet 4.0 to 4.5, Haiku 4.x, and Claude 3.7: 64,000.
 /// - Claude Opus 4.0 and 4.1: 32,000.
 /// - Legacy Claude 3.5: 8,192.
@@ -384,7 +473,7 @@ const DEFAULT_UNKNOWN_ANTHROPIC_MAX_OUTPUT: u32 = 64_000;
 #[must_use]
 pub fn anthropic_max_output(id: &str) -> u32 {
     let id = bare_model(id);
-    if is_claude_5_family(&id) {
+    if is_claude_5_family(&id) || id.starts_with("claude-mythos-5") {
         128_000
     } else if id.starts_with("claude-opus-4") {
         match claude_4_minor_version(&id) {
@@ -540,10 +629,10 @@ mod tests {
     use shale_core::DEFAULT_MODEL_ID;
 
     use super::{
-        AnthropicThinkingMode, anthropic_capabilities, anthropic_fallback_catalog,
-        anthropic_max_output, anthropic_supports_thinking, compat_meta, emits_inline_think,
-        gemini_fallback_catalog, gemini_supports_thinking, is_gemini_3_or_newer,
-        is_openai_chat_model,
+        AnthropicThinkingMode, anthropic_capabilities, anthropic_context_window,
+        anthropic_fallback_catalog, anthropic_max_output, anthropic_supports_thinking, compat_meta,
+        emits_inline_think, gemini_fallback_catalog, gemini_supports_thinking,
+        is_gemini_3_or_newer, is_openai_chat_model,
     };
 
     #[test]
@@ -562,6 +651,8 @@ mod tests {
         }
         assert_eq!(anthropic_max_output("claude-opus-5-5"), 128_000);
         assert_eq!(anthropic_max_output("claude-fable-5.2"), 128_000);
+        assert_eq!(anthropic_max_output("claude-mythos-5-2"), 128_000);
+        assert_eq!(anthropic_context_window("claude-mythos-5-2"), 1_000_000);
         assert_eq!(anthropic_max_output("claude-opus-4-8"), 128_000);
         assert_eq!(anthropic_max_output("claude-opus-4-20250514"), 32_000);
         assert_eq!(anthropic_max_output("claude-opus-4-5-20251101"), 64_000);
