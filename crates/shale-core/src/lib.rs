@@ -94,9 +94,10 @@ pub use prompts::{
 };
 pub use provider::{
     DEFAULT_GOOGLE_MODEL_ID, DEFAULT_LOCAL_MODEL_ID, DEFAULT_MODEL_ID, DEFAULT_OPENAI_MODEL_ID,
-    DEFAULT_QUICK_ASK_MODEL_ID, ModelInfo, ModelParams, ModelPricing, ProviderConfig, ProviderKind,
-    ReasoningEffort, ResponseLatency, SecretKey, SecretStore, TokenUsage, builtin_model_catalog,
-    default_model_pricing, estimate_cost_for_model,
+    DEFAULT_QUICK_ASK_MODEL_ID, LongContextPricing, ModelInfo, ModelParams, ModelPricing,
+    ProviderConfig, ProviderKind, ReasoningEffort, ResponseLatency, SecretKey, SecretStore,
+    TokenUsage, builtin_model_catalog, default_model_pricing, estimate_cost_for_model,
+    pricing_for_model,
 };
 pub use theme::{
     LayoutTokens, RgbaColor, ShaleThemeTokens, SyntaxColors, ThemeAppearance, TypographyTokens,
@@ -109,7 +110,7 @@ pub use tokens::{
 };
 pub use tree::{
     Attachment, AttachmentKind, Conversation, ConversationTree, Folder, InChatMatch, Message,
-    MessageStatus, Role, SubtreeNode,
+    MessageStatus, Role, SubtreeNode, turn_request_count,
 };
 
 #[cfg(test)]

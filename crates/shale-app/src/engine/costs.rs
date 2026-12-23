@@ -7,6 +7,7 @@ use shale_core::{
     CoreEvent, CostPeriod, CostSummary, Message, NotificationLevel, ProviderKind, SpendGuardrail,
     SpendScope, SpendStatus, TokenUsage, estimate_cost_for_model,
 };
+use shale_store::repo::DeletedUsageEntry;
 
 use super::scheduler::{
     BackgroundTaskCancel, BackgroundTaskGuard, BackgroundTaskKey, TrackedBackgroundTask,
@@ -373,18 +374,22 @@ impl EngineState {
             message.provider_id,
             message.model_id.as_deref(),
         ) {
-            self.record_incremental_cost(provider_kind, model_id, usage, None)
-                .await;
+            // Price the whole message: a tool loop's usage covers several requests,
+            // which a cost estimated from `usage` alone would treat as one long prompt.
+            self.record_incremental_cost(
+                provider_kind,
+                model_id,
+                usage,
+                message.estimated_cost_usd(),
+            )
+            .await;
         }
     }
 
     /// Incrementally subtracts usage entries belonging to a deleted
     /// conversation from the in-memory [`CostSummaryCache`] without rescanning
     /// the `messages` table. No-ops when the deleted conversation had no usage.
-    pub(super) async fn remove_incremental_cost(
-        self: &Arc<Self>,
-        removed: &[(DateTime<Utc>, ProviderKind, String, TokenUsage)],
-    ) {
+    pub(super) async fn remove_incremental_cost(self: &Arc<Self>, removed: &[DeletedUsageEntry]) {
         if removed.is_empty() {
             return;
         }
@@ -404,10 +409,9 @@ impl EngineState {
             let as_of = cache.as_of;
             for (&period, summary) in &mut cache.summaries {
                 let cutoff = period.since(as_of);
-                for (created_at, kind, model, usage) in removed {
+                for (created_at, kind, model, usage, cost) in removed {
                     if cutoff.is_none_or(|c| *created_at >= c) {
-                        let cost = estimate_cost_for_model(*kind, model, usage);
-                        summary.remove_entry(*kind, model, *usage, cost);
+                        summary.remove_entry(*kind, model, *usage, *cost);
                     }
                 }
             }

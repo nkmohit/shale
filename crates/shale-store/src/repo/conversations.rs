@@ -10,10 +10,11 @@ use shale_core::{
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 
+use super::analytics::{MESSAGE_USAGE_COLUMNS, MessagePricer};
 use super::messages::{MESSAGE_COLUMNS, MessageRow, insert_message_tx};
 use super::{
-    enum_from_string, expect_one, from_micros, parse_id, parse_opt_id, to_micros,
-    validate_message_in_conversation, validate_parent_in_conversation,
+    expect_one, from_micros, parse_id, parse_opt_id, to_micros, validate_message_in_conversation,
+    validate_parent_in_conversation,
 };
 
 const CONVERSATION_COLUMNS: &str =
@@ -88,7 +89,10 @@ pub(crate) fn insert_conversation_tx(conn: &Connection, c: &Conversation) -> Sto
 }
 
 /// Token usage record returned by [`Store::delete_conversation_returning_usage`].
-pub type DeletedUsageEntry = (DateTime<Utc>, ProviderKind, String, TokenUsage);
+///
+/// The last field is the message's cost as counted by [`Store::compute_cost_summary`],
+/// or `None` if its model has no known price.
+pub type DeletedUsageEntry = (DateTime<Utc>, ProviderKind, String, TokenUsage, Option<f64>);
 
 type RawConversationSummaryRow = (
     String,
@@ -351,41 +355,23 @@ impl Store {
         id: ConversationId,
     ) -> StoreResult<(bool, Vec<DeletedUsageEntry>)> {
         self.with_tx(|tx| {
-            let mut stmt = tx.prepare_cached(
-                "SELECT created_at, provider_id, model_id,
-                        usage_input_tokens, usage_output_tokens,
-                        usage_reasoning_tokens, usage_cached_tokens,
-                        usage_cache_creation_tokens
+            let mut stmt = tx.prepare_cached(&format!(
+                "SELECT {MESSAGE_USAGE_COLUMNS}, created_at
                  FROM messages
                  WHERE conversation_id = ?1
                    AND usage_input_tokens IS NOT NULL
                    AND provider_id IS NOT NULL
-                   AND model_id IS NOT NULL",
-            )?;
+                   AND model_id IS NOT NULL"
+            ))?;
             let mut rows = stmt.query(params![id.to_string()])?;
+            let mut pricer = MessagePricer::default();
             let mut removed = Vec::new();
             while let Some(row) = rows.next()? {
-                let created_micros: i64 = row.get(0)?;
-                let provider: String = row.get(1)?;
-                let model: String = row.get(2)?;
-                let Ok(kind) = enum_from_string::<ProviderKind>("message provider", &provider)
-                else {
+                let Some((kind, model, usage, cost)) = pricer.price_row(tx, row)? else {
                     continue;
                 };
-                let created_at = from_micros("message created_at", created_micros)?;
-                let usage = TokenUsage {
-                    input_tokens: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
-                    output_tokens: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
-                    reasoning_tokens: u64::try_from(row.get::<_, Option<i64>>(5)?.unwrap_or(0))
-                        .unwrap_or(0),
-                    cached_tokens: u64::try_from(row.get::<_, Option<i64>>(6)?.unwrap_or(0))
-                        .unwrap_or(0),
-                    cache_creation_tokens: u64::try_from(
-                        row.get::<_, Option<i64>>(7)?.unwrap_or(0),
-                    )
-                    .unwrap_or(0),
-                };
-                removed.push((created_at, kind, model, usage));
+                let created_at = from_micros("message created_at", row.get("created_at")?)?;
+                removed.push((created_at, kind, model, usage, cost));
             }
             drop(rows);
             drop(stmt);

@@ -302,6 +302,21 @@ impl AddAssign for TokenUsage {
     }
 }
 
+/// Per-million-token rates that replace a model's base rates for the whole request,
+/// output included, once its prompt is longer than a threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LongContextPricing {
+    /// The tier applies to prompts with strictly more input tokens than this,
+    /// counting cache reads and writes.
+    pub above_prompt_tokens: u64,
+    pub input_per_million_usd: f64,
+    pub output_per_million_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_per_million_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_input_per_million_usd: Option<f64>,
+}
+
 /// Per-million-token pricing for a model in USD.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ModelPricing {
@@ -311,6 +326,9 @@ pub struct ModelPricing {
     pub cached_input_per_million_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_input_per_million_usd: Option<f64>,
+    /// Higher rates for long prompts, for models priced by prompt length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_context: Option<LongContextPricing>,
 }
 
 impl ModelPricing {
@@ -322,6 +340,7 @@ impl ModelPricing {
             output_per_million_usd,
             cached_input_per_million_usd: None,
             cache_write_input_per_million_usd: None,
+            long_context: None,
         }
     }
 
@@ -337,6 +356,7 @@ impl ModelPricing {
             output_per_million_usd,
             cached_input_per_million_usd: Some(cached_input_per_million_usd),
             cache_write_input_per_million_usd: None,
+            long_context: None,
         }
     }
 
@@ -353,6 +373,7 @@ impl ModelPricing {
             output_per_million_usd,
             cached_input_per_million_usd: Some(cached_input_per_million_usd),
             cache_write_input_per_million_usd: Some(cache_write_input_per_million_usd),
+            long_context: None,
         }
     }
 
@@ -362,7 +383,7 @@ impl ModelPricing {
         Self::new(0.0, 0.0)
     }
 
-    /// Estimates the USD cost of the given [`TokenUsage`].
+    /// Estimates the USD cost of one request with the given [`TokenUsage`].
     ///
     /// `input_tokens` represents total input tokens inclusive of cached reads
     /// (`cached_tokens`) and cache writes (`cache_creation_tokens`). When
@@ -373,10 +394,27 @@ impl ModelPricing {
     /// Any remaining input tokens are billed at `input_per_million_usd`.
     /// `output_tokens` represent total billed output tokens (including reasoning
     /// tokens where billed as output).
+    ///
+    /// When `input_tokens` exceeds the [`Self::long_context`] threshold, that
+    /// tier's rates apply to every token instead. The tier depends on a single
+    /// request's prompt, so do not pass usage summed over several requests; use
+    /// [`Self::estimate_turn_cost_usd`] for that.
     #[must_use]
     pub fn estimate_cost_usd(&self, usage: &TokenUsage) -> f64 {
+        self.estimate_turn_cost_usd(usage, 1)
+    }
+
+    /// Estimates the USD cost of a turn whose `usage` is the sum over
+    /// `request_count` requests, such as the rounds of a tool loop.
+    ///
+    /// Only the sum is known, so the [`Self::long_context`] tier is chosen from
+    /// the average prompt. Comparing the sum itself would bill many short
+    /// prompts at long-prompt rates.
+    #[must_use]
+    pub fn estimate_turn_cost_usd(&self, usage: &TokenUsage, request_count: u64) -> f64 {
+        let rates = self.rates_for_prompt(usage.input_tokens.div_ceil(request_count.max(1)));
         let mut remaining = usage.input_tokens;
-        let cached_cost = match self.cached_input_per_million_usd {
+        let cached_cost = match rates.cached_input_per_million_usd {
             Some(cached_rate) if usage.cached_tokens > 0 => {
                 let cached = usage.cached_tokens.min(remaining);
                 remaining = remaining.saturating_sub(cached);
@@ -384,7 +422,7 @@ impl ModelPricing {
             }
             _ => 0.0,
         };
-        let cache_write_cost = match self.cache_write_input_per_million_usd {
+        let cache_write_cost = match rates.cache_write_input_per_million_usd {
             Some(write_rate) if usage.cache_creation_tokens > 0 => {
                 let written = usage.cache_creation_tokens.min(remaining);
                 remaining = remaining.saturating_sub(written);
@@ -392,10 +430,43 @@ impl ModelPricing {
             }
             _ => 0.0,
         };
-        let uncached_cost = remaining as f64 * self.input_per_million_usd;
+        let uncached_cost = remaining as f64 * rates.input_per_million_usd;
         let input_cost = (uncached_cost + cached_cost + cache_write_cost) / 1_000_000.0;
-        let output_cost = (usage.output_tokens as f64 * self.output_per_million_usd) / 1_000_000.0;
+        let output_cost = (usage.output_tokens as f64 * rates.output_per_million_usd) / 1_000_000.0;
         input_cost + output_cost
+    }
+
+    /// Returns the flat rates that bill a request with `prompt_tokens` of input.
+    fn rates_for_prompt(&self, prompt_tokens: u64) -> Self {
+        match self.long_context {
+            Some(long) if prompt_tokens > long.above_prompt_tokens => Self {
+                input_per_million_usd: long.input_per_million_usd,
+                output_per_million_usd: long.output_per_million_usd,
+                cached_input_per_million_usd: long.cached_input_per_million_usd,
+                cache_write_input_per_million_usd: long.cache_write_input_per_million_usd,
+                long_context: None,
+            },
+            _ => Self {
+                long_context: None,
+                ..*self
+            },
+        }
+    }
+
+    /// Adds a long-context tier whose rates are multiples of the base rates.
+    fn with_long_context_multipliers(mut self, tier: LongContextMultipliers) -> Self {
+        self.long_context = Some(LongContextPricing {
+            above_prompt_tokens: tier.above_prompt_tokens,
+            input_per_million_usd: self.input_per_million_usd * tier.input,
+            output_per_million_usd: self.output_per_million_usd * tier.output,
+            cached_input_per_million_usd: self
+                .cached_input_per_million_usd
+                .map(|rate| rate * tier.input),
+            cache_write_input_per_million_usd: self
+                .cache_write_input_per_million_usd
+                .map(|rate| rate * tier.input),
+        });
+        self
     }
 }
 
@@ -527,8 +598,8 @@ pub fn default_model_pricing(model_id: &str) -> Option<ModelPricing> {
         // Anthropic (specific minor versions before family prefixes).
         // December 2026 Claude API ids are dateless; OpenRouter uses dots (`claude-opus-5.5`).
         // Cache-hit rates are the published standard rates; 5-minute ephemeral cache writes
-        // are billed at 1.25x base input. Haiku 5.5 uses the <=100k-prompt rate; longer
-        // prompts are higher on Anthropic's price page.
+        // are billed at 1.25x base input. Haiku 5.5 uses the <=100k-prompt rate; the
+        // rates for longer prompts come from `long_context_multipliers`.
         (
             "claude-fable-5-2",
             ModelPricing::with_cache_rates(8.00, 40.00, 0.20, 10.00),
@@ -760,6 +831,13 @@ pub fn default_model_pricing(model_id: &str) -> Option<ModelPricing> {
             "gemini-1.5-flash",
             ModelPricing::with_cached(0.075, 0.30, 0.01875),
         ),
+        // xAI Grok 4.x rates for prompts under 200k tokens, checked 2026-12-23 against
+        // https://docs.grok.com/docs/models.
+        ("grok-4.7", ModelPricing::with_cached(2.00, 6.00, 0.50)),
+        ("grok-4.6", ModelPricing::with_cached(2.00, 6.00, 0.50)),
+        ("grok-4.5", ModelPricing::with_cached(2.00, 6.00, 0.30)),
+        ("grok-4.3", ModelPricing::with_cached(1.25, 2.50, 0.20)),
+        ("grok-4.20", ModelPricing::with_cached(1.25, 2.50, 0.20)),
         // DeepSeek
         ("deepseek-r1", ModelPricing::with_cached(0.55, 2.19, 0.14)),
         (
@@ -779,11 +857,87 @@ pub fn default_model_pricing(model_id: &str) -> Option<ModelPricing> {
 
     for &(prefix, pricing) in TABLE {
         if matches_model_prefix(normalized, prefix) {
-            return Some(pricing);
+            return Some(match long_context_multipliers(normalized) {
+                Some(tier) => pricing.with_long_context_multipliers(tier),
+                None => pricing,
+            });
         }
     }
 
     None
+}
+
+/// A long-context tier expressed relative to a model's base rates.
+#[derive(Debug, Clone, Copy)]
+struct LongContextMultipliers {
+    above_prompt_tokens: u64,
+    /// Applies to uncached input, cache reads, and cache writes.
+    input: f64,
+    output: f64,
+}
+
+/// Returns the long-context tier for a lowercase model id without a vendor prefix.
+///
+/// Every provider with such a tier publishes rates that are a fixed multiple of its
+/// base rates, so the tiers live apart from the price table. Checked 2026-12-23:
+/// - <https://developers.openai.com/api/docs/pricing>
+/// - <https://platform.claude.com/docs/en/about-claude/pricing#long-context-pricing>
+/// - <https://aistudio.google.com/docs/pricing>
+/// - <https://docs.grok.com/docs/models>
+fn long_context_multipliers(normalized: &str) -> Option<LongContextMultipliers> {
+    const OPENAI: Option<LongContextMultipliers> = Some(LongContextMultipliers {
+        above_prompt_tokens: 272_000,
+        input: 2.0,
+        output: 1.5,
+    });
+    const HAIKU_5_5: Option<LongContextMultipliers> = Some(LongContextMultipliers {
+        above_prompt_tokens: 100_000,
+        input: 5.0,
+        output: 5.0,
+    });
+    const GEMINI_3_1_PRO: Option<LongContextMultipliers> = Some(LongContextMultipliers {
+        above_prompt_tokens: 200_000,
+        input: 2.0,
+        output: 1.5,
+    });
+    // xAI's tier starts at 200,000 tokens, where the others start just above theirs.
+    const GROK_4: Option<LongContextMultipliers> = Some(LongContextMultipliers {
+        above_prompt_tokens: 199_999,
+        input: 2.0,
+        output: 2.0,
+    });
+
+    // Order more-specific prefixes before general prefixes.
+    const TIERS: &[(&str, Option<LongContextMultipliers>)] = &[
+        ("gpt-6.3-astra", OPENAI),
+        ("gpt-6.2-astra", OPENAI),
+        ("gpt-6-astra", OPENAI),
+        ("gpt-6.2-sol", OPENAI),
+        ("gpt-6.1-sol", OPENAI),
+        ("gpt-6-sol", OPENAI),
+        ("gpt-6.1-terra", OPENAI),
+        ("gpt-6-luna", OPENAI),
+        ("gpt-5.6-sol", OPENAI),
+        ("gpt-5.6-terra", OPENAI),
+        ("gpt-5.6-luna", OPENAI),
+        ("gpt-5.5", OPENAI),
+        // OpenAI lists no long rates for the small GPT-5.4 models.
+        ("gpt-5.4-mini", None),
+        ("gpt-5.4-nano", None),
+        ("gpt-5.4", OPENAI),
+        ("claude-haiku-5", HAIKU_5_5),
+        ("gemini-3.1-pro", GEMINI_3_1_PRO),
+        ("grok-4.7", GROK_4),
+        ("grok-4.6", GROK_4),
+        ("grok-4.5", GROK_4),
+        ("grok-4.3", GROK_4),
+        ("grok-4.20", GROK_4),
+    ];
+
+    TIERS
+        .iter()
+        .find(|(prefix, _)| matches_model_prefix(normalized, prefix))
+        .and_then(|&(_, tier)| tier)
 }
 
 fn matches_model_prefix(normalized: &str, prefix: &str) -> bool {
@@ -795,18 +949,25 @@ fn matches_model_prefix(normalized: &str, prefix: &str) -> bool {
         .is_none_or(|b| matches!(b, b'-' | b'.' | b':' | b'_'))
 }
 
-/// Estimates USD cost for a specific provider and model, returning `Some(0.0)`
-/// for local providers.
+/// Returns the built-in pricing for a model on a specific provider: free for local
+/// providers, otherwise [`default_model_pricing`].
+#[must_use]
+pub fn pricing_for_model(provider: ProviderKind, model_id: &str) -> Option<ModelPricing> {
+    if provider.is_local() {
+        return Some(ModelPricing::free());
+    }
+    default_model_pricing(model_id)
+}
+
+/// Estimates the USD cost of one request for a specific provider and model,
+/// returning `Some(0.0)` for local providers.
 #[must_use]
 pub fn estimate_cost_for_model(
     provider: ProviderKind,
     model_id: &str,
     usage: &TokenUsage,
 ) -> Option<f64> {
-    if provider.is_local() {
-        return Some(0.0);
-    }
-    default_model_pricing(model_id).map(|p| p.estimate_cost_usd(usage))
+    pricing_for_model(provider, model_id).map(|p| p.estimate_cost_usd(usage))
 }
 
 /// Fresh-install model. Anthropic's models overview (December 2026) recommends

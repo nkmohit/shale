@@ -47,6 +47,7 @@ Shale connects directly from your machine to cloud APIs and local inference runt
 
 - **Configuration**: Open **Settings → Providers → OpenRouter** and add your key, or set `OPENROUTER_API_KEY`.
 - **Model & Pricing Sync**: Fetches the full catalog from `GET https://openrouter.ai/api/v1/models` off the UI thread, converting OpenRouter's per-token USD strings into Shale's per-million `ModelPricing` (and honoring `usage.cost` when returned in the stream).
+- **Prompt-length tiers**: `pricing.overrides` entries conditioned only on `min_prompt_tokens` become `ModelPricing::long_context`. For other providers the built-in table supplies the tier (GPT-6 and GPT-5.4 to 5.6 above 272K prompt tokens, Claude Haiku 5.5 above 100K, Gemini 3.1 Pro above 200K, Grok 4.x from 200K).
 - **Keep-Alives & Attribution**: Gracefully ignores `: OPENROUTER PROCESSING` SSE comments and sends `HTTP-Referer: https://github.com/nkmohit/shale` and `X-Title: Shale`.
 
 ---

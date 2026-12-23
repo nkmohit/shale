@@ -385,7 +385,8 @@ impl Message {
     }
 
     /// Estimates the USD cost for this message using its own recorded
-    /// `provider_id`, `model_id`, and `usage`.
+    /// `provider_id`, `model_id`, and `usage`, which sums every request of a
+    /// tool-calling turn.
     ///
     /// Returns `None` when token usage, provider/model metadata, or model
     /// pricing is unavailable.
@@ -394,7 +395,28 @@ impl Message {
         let usage = self.usage.as_ref()?;
         let provider = self.provider_id?;
         let model_id = self.model_id.as_deref()?;
-        crate::provider::estimate_cost_for_model(provider, model_id, usage)
+        let last_tool_round = self
+            .tool_calls
+            .iter()
+            .map(|call| call.round_index.unwrap_or(0))
+            .max();
+        let requests = turn_request_count(last_tool_round, self.status == MessageStatus::Complete);
+        crate::provider::pricing_for_model(provider, model_id)
+            .map(|pricing| pricing.estimate_turn_cost_usd(usage, requests))
+    }
+}
+
+/// Number of model requests whose usage is summed on an assistant message.
+///
+/// `last_tool_round` is the highest zero-based tool round on the message, if it called
+/// tools. A completed turn made one more request, for the answer after the last tool
+/// results. A turn that stopped early did not, or stopped before that request
+/// reported its usage.
+#[must_use]
+pub fn turn_request_count(last_tool_round: Option<u32>, completed: bool) -> u64 {
+    match last_tool_round {
+        Some(round) => u64::from(round) + 1 + u64::from(completed),
+        None => 1,
     }
 }
 
