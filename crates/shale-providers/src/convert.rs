@@ -53,23 +53,45 @@ pub use shale_core::MAX_IMAGE_BYTES;
 pub const MAX_IMAGE_BASE64_BYTES: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4;
 
 /// What a provider accepts for one inline image.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ImageLimits {
     /// Maximum size in decoded bytes. Providers that document a base64-encoded
     /// limit are converted here (`encoded / 4 * 3`).
     pub max_bytes: usize,
     /// Maximum width and height in pixels, when the provider documents one.
     pub max_dimension: Option<u32>,
+    /// Maximum number of 32x32 px patches, when the provider documents one. Partly
+    /// covered patches count in full.
+    pub max_patches: Option<u32>,
     /// Image types the provider reads. Other types have to be converted first.
     pub mime_types: &'static [&'static str],
 }
+
+impl ImageLimits {
+    /// Whether an image of `width` x `height` pixels is within the pixel limits.
+    #[must_use]
+    pub fn allows_dimensions(&self, width: u32, height: u32) -> bool {
+        const PATCH_SIDE: u32 = 32;
+        let patches =
+            u64::from(width.div_ceil(PATCH_SIDE)) * u64::from(height.div_ceil(PATCH_SIDE));
+        self.max_dimension
+            .is_none_or(|max| width.max(height) <= max)
+            && self.max_patches.is_none_or(|max| patches <= u64::from(max))
+    }
+}
+
+/// OpenAI rejects a larger image instead of resizing it when a request sets no
+/// `detail`, at least for `gpt-6-astra` and the `gpt-5.6` models:
+/// <https://developers.openai.com/api/docs/guides/images-vision#image-input-requirements>
+const OPENAI_MAX_PATCHES: u32 = 30_000;
 
 /// The types every supported provider reads. GIF is not among them: Gemini, LM Studio
 /// and several OpenAI-compatible hosts do not list it, and OpenAI takes only GIFs that
 /// are not animated.
 const STILL_IMAGE_MIMES: &[&str] = &["image/png", "image/jpeg", "image/webp"];
 
-/// Limits every supported provider accepts.
+/// The strictest documented limits, which fit every supported provider. Local and
+/// compatible servers can still set lower limits of their own.
 ///
 /// A conversation can switch provider on any turn and replays its images each time,
 /// so new attachments are fitted to these limits before they are stored.
@@ -84,16 +106,19 @@ pub const fn image_limits(kind: ProviderKind) -> ImageLimits {
         ProviderKind::Anthropic => ImageLimits {
             max_bytes: 10_000_000 / 4 * 3,
             max_dimension: Some(8_000),
+            max_patches: None,
             // Of an animated GIF, only the first frame is used.
             mime_types: ALLOWED_IMAGE_MIMES,
         },
         // OpenRouter picks the upstream itself and documents no limit of its own. The
         // strictest known upstream is Claude on Amazon Bedrock: 5 MB base64-encoded.
+        // It also routes to OpenAI, so the patch limit applies too.
         // It lists GIF, but upstreams such as Gemini do not take it:
         // https://openrouter.ai/docs/guides/overview/multimodal/image-understanding
         ProviderKind::OpenRouter => ImageLimits {
             max_bytes: 5_000_000 / 4 * 3,
             max_dimension: Some(8_000),
+            max_patches: Some(OPENAI_MAX_PATCHES),
             mime_types: STILL_IMAGE_MIMES,
         },
         // Gemini documents no per-image limit, but caps a request with inline data at
@@ -103,18 +128,24 @@ pub const fn image_limits(kind: ProviderKind) -> ImageLimits {
         ProviderKind::Google => ImageLimits {
             max_bytes: 14_000_000,
             max_dimension: None,
+            max_patches: None,
             mime_types: STILL_IMAGE_MIMES,
         },
-        // OpenAI allows 512 MB per request, and local or compatible servers set their
-        // own limits, so only Shale's cap applies. Image types are documented at
+        // OpenAI allows 512 MB per request, so Shale's own byte cap applies, and limits
+        // the patches per image. Compatible hosts can serve OpenAI models too. Local
+        // servers document no limits. Image types are documented at
         // https://developers.openai.com/api/docs/guides/images-vision and
         // https://lmstudio.ai/docs/typescript/llm-prediction/image-input
-        ProviderKind::OpenAi
-        | ProviderKind::OpenAiCompatible
-        | ProviderKind::Ollama
-        | ProviderKind::LmStudio => ImageLimits {
+        ProviderKind::OpenAi | ProviderKind::OpenAiCompatible => ImageLimits {
             max_bytes: MAX_IMAGE_BYTES,
             max_dimension: None,
+            max_patches: Some(OPENAI_MAX_PATCHES),
+            mime_types: STILL_IMAGE_MIMES,
+        },
+        ProviderKind::Ollama | ProviderKind::LmStudio => ImageLimits {
+            max_bytes: MAX_IMAGE_BYTES,
+            max_dimension: None,
+            max_patches: None,
             mime_types: STILL_IMAGE_MIMES,
         },
     }

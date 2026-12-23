@@ -3,22 +3,48 @@
 //!
 //! Everything here is CPU bound: call it from `tokio::task::spawn_blocking`.
 
-use std::collections::VecDeque;
-use std::hash::{DefaultHasher, Hash as _, Hasher as _};
-use std::io::Cursor;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::io::{Cursor, Write};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::PngEncoder;
 use image::imageops::FilterType;
-use image::{DynamicImage, ImageDecoder as _, ImageFormat, ImageReader};
+use image::{
+    DynamicImage, GenericImageView as _, ImageDecoder as _, ImageError, ImageFormat, ImageReader,
+    ImageResult,
+};
+use sha2::{Digest as _, Sha256};
 use shale_core::{Attachment, AttachmentKind, Message, sniff_image_mime};
 use shale_providers::ImageLimits;
 use tokio_util::sync::CancellationToken;
 
-/// Largest decoded pixel buffer accepted, so a small file cannot expand without bound.
-const MAX_DECODED_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
+const MIB: u64 = 1024 * 1024;
+
+/// Largest image that is decoded. A small file can announce any size, so this is checked
+/// against the header. Phone photos of 108 megapixels fit.
+const MAX_IMAGE_PIXELS: u64 = 120_000_000;
+
+/// Largest decoded pixel buffer.
+const MAX_DECODED_IMAGE_BYTES: u64 = 512 * MIB;
+
+/// Most memory that the pixel buffers of one image may need at the same time, including
+/// the ones that decoding, converting, resizing and encoding use in between. The file
+/// itself is not counted; it is at most [`shale_core::MAX_IMAGE_BYTES`].
+const MAX_WORKING_BYTES: u64 = 1280 * MIB;
+
+/// Most memory the PNG decoder may reserve for one row and for metadata.
+const MAX_PNG_ROW_BYTES: u64 = 32 * MIB;
+
+/// Most memory the GIF decoder may use for a frame that does not cover the image.
+const MAX_GIF_FRAME_BYTES: u64 = 512 * MIB;
+
+/// Longest side of a re-encoded image. JPEG cannot store more.
+const MAX_ENCODED_SIDE: u32 = 65_535;
 
 /// JPEG qualities tried at each size before the image is scaled down further.
 const JPEG_QUALITIES: [u8; 2] = [90, 80];
@@ -27,10 +53,15 @@ const JPEG_QUALITIES: [u8; 2] = [90, 80];
 const SHRINK_STEP: f64 = 0.75;
 
 /// Bounds of [`FitCache`]. Most entries are a verdict without image data.
-const MAX_CACHED_FITS: usize = 512;
-const MAX_CACHED_FIT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CACHED_FITS: usize = 4096;
+const MAX_CACHED_FIT_BYTES: usize = 64 * 1024 * 1024;
 
-const DAMAGED: &str = "it is damaged or incomplete";
+/// How long a cached entry is safe from being replaced after its last use.
+const CACHE_ENTRY_IN_USE: Duration = Duration::from_secs(5 * 60);
+
+const UNREADABLE: &str =
+    "Shale could not read it (damaged or incomplete, or an unsupported variant of its format)";
+const TOO_MANY_PIXELS: &str = "it has too many pixels";
 const STOPPED: &str = "the turn was stopped";
 
 /// A re-encoded image and its MIME type.
@@ -59,46 +90,81 @@ type FitResult = Result<FittedImage, String>;
 
 /// Identifies image data and the limits it was fitted to. It uses the content and not
 /// the attachment id, so that the answer stays right if data changes under one id.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct FitKey {
-    data_hash: u64,
-    data_len: usize,
+    data_sha256: [u8; 32],
     limits: ImageLimits,
 }
 
 /// Remembers recent outcomes, because every turn replays all images of a conversation
-/// and decoding them each time is slow. The oldest entries are dropped first.
+/// and decoding them each time is slow.
+///
+/// Images are looked up in the same order on every turn. If a full cache dropped its
+/// oldest entry for each new one, a conversation just above the bounds would lose every
+/// entry right before its next use. So entries in recent use stay, and what does not fit
+/// next to them is not cached.
 struct FitCache {
-    entries: VecDeque<(FitKey, FitResult)>,
+    entries: HashMap<FitKey, CachedFit>,
     bytes: usize,
 }
 
-static FIT_CACHE: Mutex<FitCache> = Mutex::new(FitCache {
-    entries: VecDeque::new(),
-    bytes: 0,
-});
+struct CachedFit {
+    result: FitResult,
+    last_used: Instant,
+}
+
+static FIT_CACHE: LazyLock<Mutex<FitCache>> = LazyLock::new(|| Mutex::new(FitCache::new()));
 
 impl FitCache {
-    fn get(&self, key: FitKey) -> Option<FitResult> {
-        self.entries
-            .iter()
-            .find(|(entry_key, _)| *entry_key == key)
-            .map(|(_, result)| result.clone())
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            bytes: 0,
+        }
     }
 
-    fn insert(&mut self, key: FitKey, result: FitResult) {
+    fn get(&mut self, key: &FitKey, now: Instant) -> Option<FitResult> {
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = now;
+        Some(entry.result.clone())
+    }
+
+    fn insert(&mut self, key: FitKey, result: FitResult, now: Instant) {
+        let new_bytes = cached_bytes(&result);
         // Two turns can fit the same image at the same time.
-        if self.get(key).is_some() {
+        if self.entries.contains_key(&key) || new_bytes > MAX_CACHED_FIT_BYTES {
             return;
         }
-        self.bytes += cached_bytes(&result);
-        self.entries.push_back((key, result));
-        while self.entries.len() > MAX_CACHED_FITS || self.bytes > MAX_CACHED_FIT_BYTES {
-            let Some((_, dropped)) = self.entries.pop_front() else {
+        loop {
+            let lacks_bytes = self.bytes + new_bytes > MAX_CACHED_FIT_BYTES;
+            if !lacks_bytes && self.entries.len() < MAX_CACHED_FITS {
                 break;
+            }
+            // Dropping a verdict without image data would not free any bytes.
+            let oldest = self
+                .entries
+                .iter()
+                .filter(|(_, entry)| !lacks_bytes || cached_bytes(&entry.result) > 0)
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, entry)| (*key, entry.last_used));
+            let Some((oldest_key, last_used)) = oldest else {
+                return;
             };
-            self.bytes -= cached_bytes(&dropped);
+            if now.saturating_duration_since(last_used) < CACHE_ENTRY_IN_USE {
+                return;
+            }
+            if let Some(dropped) = self.entries.remove(&oldest_key) {
+                self.bytes -= cached_bytes(&dropped.result);
+            }
         }
+        self.bytes += new_bytes;
+        self.entries.insert(
+            key,
+            CachedFit {
+                result,
+                last_used: now,
+            },
+        );
     }
 }
 
@@ -141,8 +207,189 @@ fn has_proper_end(bytes: &[u8], format: ImageFormat) -> bool {
     match format {
         ImageFormat::Png => bytes.windows(4).rev().any(|chunk| chunk == b"IEND"),
         ImageFormat::Gif => bytes.last() == Some(&0x3B),
+        ImageFormat::Jpeg => jpeg_has_end_marker(bytes),
         _ => true,
     }
+}
+
+/// Returns the bytes to decode: `bytes`, without metadata that the decoders handle badly.
+fn decoder_input(bytes: &[u8], format: ImageFormat) -> Cow<'_, [u8]> {
+    /// Starts each "extended XMP" segment of a JPEG.
+    const EXTENDED_XMP: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
+    /// Flags in the header of an extended WebP, and the chunks that they announce.
+    const WEBP_METADATA: [(u8, &[u8]); 2] = [(0x08, b"EXIF"), (0x04, b"XMP ")];
+
+    let mut input = Cow::Borrowed(bytes);
+    match format {
+        // The decoder goes through all extended XMP segments again after every later
+        // segment, so a crafted file could keep it busy for very long. The metadata is not
+        // needed: with another name, the decoder skips it.
+        ImageFormat::Jpeg => {
+            let mut position = 0;
+            while let Some(found) = bytes[position..]
+                .windows(EXTENDED_XMP.len())
+                .position(|window| window == EXTENDED_XMP)
+            {
+                input.to_mut()[position + found] = b'-';
+                position += found + EXTENDED_XMP.len();
+            }
+        }
+        // The decoder refuses a file that lacks announced metadata. Other readers do not.
+        ImageFormat::WebP if bytes.get(12..16) == Some(b"VP8X") && bytes.len() > 20 => {
+            for (flag, chunk) in WEBP_METADATA {
+                if bytes[20] & flag != 0 && !bytes.windows(4).any(|window| window == chunk) {
+                    input.to_mut()[20] &= !flag;
+                }
+            }
+        }
+        _ => {}
+    }
+    input
+}
+
+/// Decodes a JPEG that lacks its end marker with extra data at its end, and returns a
+/// digest of the pixels.
+///
+/// The decoder fills missing picture data instead of failing. The extra data changes the
+/// picture only if some of it was missing, so an equal digest without the extra data
+/// means that the picture is complete. A digest avoids two decoded copies in memory.
+fn digest_with_extra_jpeg_data(bytes: &[u8]) -> Option<[u8; 32]> {
+    let mut end = bytes.len();
+    // Half of a cut-off end marker.
+    while end > 0 && bytes[end - 1] == 0xFF {
+        end -= 1;
+    }
+    let extended = [&bytes[..end], &[0x55; 1024], &[0xFF, 0xD9]].concat();
+    let image = image::load_from_memory_with_format(&extended, ImageFormat::Jpeg).ok()?;
+    Some(Sha256::digest(image.as_bytes()).into())
+}
+
+/// Upper bound for the memory that the pixel buffers of an image need at one time while
+/// it is decoded and converted. Resizing and encoding check [`MAX_WORKING_BYTES`] on
+/// their own, because they have alternatives that need less.
+fn required_memory(format: ImageFormat, width: u32, height: u32, decoded_bytes: u64) -> u64 {
+    let pixels = u64::from(width) * u64::from(height);
+    let decoder_buffers = match format {
+        // Up to six rows, in a buffer that doubles when it grows, and metadata.
+        ImageFormat::Png => 16 * MAX_PNG_ROW_BYTES,
+        ImageFormat::Gif => MAX_GIF_FRAME_BYTES,
+        // A progressive JPEG keeps 2 bytes for each pixel of up to 4 components, and
+        // rounds both sides up to whole blocks.
+        ImageFormat::Jpeg => (u64::from(width) + 64) * (u64::from(height) + 64) * 8,
+        // Planes, the frame and the canvas of an animated WebP.
+        _ => pixels * 10,
+    };
+    let decode = decoded_bytes + decoder_buffers;
+    let rotate = decoded_bytes * 2;
+    let convert = decoded_bytes + pixels * 4;
+    decode.max(rotate).max(convert)
+}
+
+/// Checks the size of an image, as read from its header, before it is decoded.
+fn check_decoded_size(
+    format: ImageFormat,
+    width: u32,
+    height: u32,
+    decoded_bytes: u64,
+) -> Result<(), String> {
+    if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS
+        || decoded_bytes > MAX_DECODED_IMAGE_BYTES
+        || required_memory(format, width, height, decoded_bytes) > MAX_WORKING_BYTES
+    {
+        return Err(TOO_MANY_PIXELS.into());
+    }
+    Ok(())
+}
+
+/// Scales `width` x `height` down so that the longest side becomes `side`.
+fn scaled_dimensions(width: u32, height: u32, side: u32) -> (u32, u32) {
+    let longest = width.max(height);
+    if side >= longest {
+        return (width, height);
+    }
+    let scale = f64::from(side) / f64::from(longest);
+    let scaled = |length: u32| ((f64::from(length) * scale).round() as u32).max(1);
+    (scaled(width), scaled(height))
+}
+
+/// The longest side at which an image fits the pixel limits.
+fn largest_allowed_side(width: u32, height: u32, limits: ImageLimits) -> u32 {
+    let mut side = width.max(height).min(MAX_ENCODED_SIDE);
+    loop {
+        let (scaled_width, scaled_height) = scaled_dimensions(width, height, side);
+        if side == 0 || limits.allows_dimensions(scaled_width, scaled_height) {
+            return side;
+        }
+        side = match limits.max_dimension {
+            Some(max) if side > max => max,
+            _ => side - (side / 256).max(1),
+        };
+    }
+}
+
+/// Whether the smooth resize filter stays within [`MAX_WORKING_BYTES`]. It first builds an
+/// image of the old width and the new height with 16 bytes per pixel.
+fn can_use_smooth_filter(width: u32, height: u32, new_width: u32, new_height: u32) -> bool {
+    let source = u64::from(width) * u64::from(height) * 4;
+    let intermediate = u64::from(width) * u64::from(new_height) * 16;
+    let result = u64::from(new_width) * u64::from(new_height) * 4;
+    source + intermediate + result <= MAX_WORKING_BYTES
+}
+
+fn resize(image: &DynamicImage, new_width: u32, new_height: u32) -> DynamicImage {
+    if can_use_smooth_filter(image.width(), image.height(), new_width, new_height) {
+        image.resize_exact(new_width, new_height, FilterType::Triangle)
+    } else {
+        // Averages blocks of pixels and needs no memory besides the result.
+        image.thumbnail_exact(new_width, new_height)
+    }
+}
+
+/// Whether encoding as PNG stays within [`MAX_WORKING_BYTES`]. The encoder keeps up to two
+/// compressed copies, each up to the size of the image, in buffers that double when
+/// they grow.
+fn can_encode_png(image: &DynamicImage) -> bool {
+    image.as_bytes().len() as u64 * 7 <= MAX_WORKING_BYTES
+}
+
+/// Collects encoded data, and stops the encoder once there is more than `max_bytes`.
+struct BoundedBuffer {
+    bytes: Vec<u8>,
+    max_bytes: usize,
+    is_exceeded: bool,
+}
+
+impl Write for BoundedBuffer {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.bytes.len() + data.len() > self.max_bytes {
+            self.is_exceeded = true;
+            return Err(std::io::Error::other("the encoded image is too large"));
+        }
+        self.bytes.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Runs `encode`. Returns `None` when the result is larger than `max_bytes`.
+fn encode_within(
+    max_bytes: usize,
+    encode: impl FnOnce(&mut BoundedBuffer) -> ImageResult<()>,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut buffer = BoundedBuffer {
+        bytes: Vec::new(),
+        max_bytes,
+        is_exceeded: false,
+    };
+    let result = encode(&mut buffer);
+    if buffer.is_exceeded {
+        return Ok(None);
+    }
+    result.map_err(|err| format!("it could not be converted: {err}"))?;
+    Ok(Some(buffer.bytes))
 }
 
 /// Returns `None` when `bytes` are a readable image that already fits `limits`, or a
@@ -153,7 +400,7 @@ fn has_proper_end(bytes: &[u8], format: ImageFormat) -> bool {
 /// animation survives.
 ///
 /// Content that is damaged or not a supported image format is an error at any size,
-/// because providers reject it.
+/// because providers reject it. So is an image that needs too much memory to decode.
 fn fit_to_limits(
     bytes: &[u8],
     limits: ImageLimits,
@@ -161,10 +408,13 @@ fn fit_to_limits(
 ) -> Result<Option<ReencodedImage>, String> {
     let mime_type =
         sniff_image_mime(bytes).ok_or("its content is not a PNG, JPEG, WebP, or GIF image")?;
-    let format = ImageFormat::from_mime_type(mime_type).ok_or(DAMAGED)?;
-    let damaged = |err: image::ImageError| {
+    let format = ImageFormat::from_mime_type(mime_type).ok_or(UNREADABLE)?;
+    let not_decoded = |err: ImageError| {
         tracing::debug!(error = %err, "image attachment cannot be decoded");
-        DAMAGED.to_owned()
+        match err {
+            ImageError::Limits(_) => TOO_MANY_PIXELS.to_owned(),
+            _ => UNREADABLE.to_owned(),
+        }
     };
     let stop_requested = || {
         if cancel.is_cancelled() {
@@ -175,61 +425,66 @@ fn fit_to_limits(
     };
 
     stop_requested()?;
-    let mut decoder = ImageReader::with_format(Cursor::new(bytes), format)
-        .into_decoder()
-        .map_err(damaged)?;
-    if decoder.total_bytes() > MAX_DECODED_IMAGE_BYTES {
-        return Err("it has too many pixels".into());
-    }
-    if format == ImageFormat::Jpeg && !jpeg_has_end_marker(bytes) {
-        return Err(DAMAGED.into());
-    }
+    let input = decoder_input(bytes, format);
+    let mut reader = ImageReader::with_format(Cursor::new(input.as_ref()), format);
+    let mut decoder_limits = image::Limits::no_limits();
+    decoder_limits.max_alloc = Some(match format {
+        ImageFormat::Png => MAX_PNG_ROW_BYTES,
+        _ => MAX_GIF_FRAME_BYTES,
+    });
+    reader.limits(decoder_limits);
+    // This reads only the header.
+    let mut decoder = reader.into_decoder().map_err(not_decoded)?;
     let (width, height) = decoder.dimensions();
+    check_decoded_size(format, width, height, decoder.total_bytes())?;
     // Re-encoding drops EXIF metadata, so bake the camera rotation into the pixels.
-    let orientation = decoder.orientation().map_err(damaged)?;
+    let orientation = decoder.orientation().map_err(not_decoded)?;
     #[cfg(test)]
     tests::DECODE_COUNT.with(|count| count.set(count.get() + 1));
-    let mut image = DynamicImage::from_decoder(decoder).map_err(damaged)?;
+    let has_end = has_proper_end(bytes, format);
+    let expected_digest = if format == ImageFormat::Jpeg && !has_end {
+        Some(digest_with_extra_jpeg_data(&input).ok_or(UNREADABLE)?)
+    } else {
+        None
+    };
+    stop_requested()?;
+    let mut image = DynamicImage::from_decoder(decoder).map_err(not_decoded)?;
+    if expected_digest.is_some_and(|digest| digest != *Sha256::digest(image.as_bytes())) {
+        return Err(UNREADABLE.into());
+    }
 
-    let is_within_size = bytes.len() <= limits.max_bytes
-        && limits
-            .max_dimension
-            .is_none_or(|max| width.max(height) <= max);
-    if is_within_size && limits.mime_types.contains(&mime_type) && has_proper_end(bytes, format) {
+    let is_within_size = bytes.len() <= limits.max_bytes && limits.allows_dimensions(width, height);
+    if is_within_size && limits.mime_types.contains(&mime_type) && has_end {
         return Ok(None);
     }
 
     image.apply_orientation(orientation);
     let has_transparency =
-        image.color().has_alpha() && image.to_rgba8().pixels().any(|pixel| pixel.0[3] != u8::MAX);
-    let image = if has_transparency {
+        image.color().has_alpha() && image.pixels().any(|(_, _, pixel)| pixel.0[3] != u8::MAX);
+    let mut image = if has_transparency {
         DynamicImage::ImageRgba8(image.into_rgba8())
     } else {
         DynamicImage::ImageRgb8(image.into_rgb8())
     };
 
-    let not_converted = |err: image::ImageError| format!("it could not be converted: {err}");
-    let longest_side = image.width().max(image.height());
-    let mut target_side = longest_side.min(limits.max_dimension.unwrap_or(u32::MAX));
-    // Without a size problem, a lossless copy is likely to fit.
-    let mut try_png = has_transparency || is_within_size;
+    let mut target_side = largest_allowed_side(image.width(), image.height(), limits);
+    // Without a size problem, a lossless copy is likely to fit. A JPEG is not lossless
+    // to begin with, and would only grow.
+    let mut try_png = has_transparency || (is_within_size && format != ImageFormat::Jpeg);
     while target_side > 0 {
         stop_requested()?;
-        let resized;
-        let candidate = if target_side < longest_side {
-            resized = image.resize(target_side, target_side, FilterType::Triangle);
-            &resized
-        } else {
-            &image
-        };
-        if try_png {
-            let mut png = Vec::new();
-            candidate
-                .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
-                .map_err(not_converted)?;
-            if png.len() <= limits.max_bytes {
+        let (new_width, new_height) = scaled_dimensions(image.width(), image.height(), target_side);
+        if (new_width, new_height) != image.dimensions() {
+            // Replaces the larger image, so that its memory is free for the encoder.
+            image = resize(&image, new_width, new_height);
+        }
+        if try_png && can_encode_png(&image) {
+            let png = encode_within(limits.max_bytes, |buffer| {
+                image.write_with_encoder(PngEncoder::new(buffer))
+            })?;
+            if let Some(bytes) = png {
                 return Ok(Some(ReencodedImage {
-                    bytes: png,
+                    bytes,
                     mime_type: "image/png",
                 }));
             }
@@ -238,13 +493,12 @@ fn fit_to_limits(
             try_png = false;
             for quality in JPEG_QUALITIES {
                 stop_requested()?;
-                let mut jpeg = Vec::new();
-                candidate
-                    .write_with_encoder(JpegEncoder::new_with_quality(&mut jpeg, quality))
-                    .map_err(not_converted)?;
-                if jpeg.len() <= limits.max_bytes {
+                let jpeg = encode_within(limits.max_bytes, |buffer| {
+                    image.write_with_encoder(JpegEncoder::new_with_quality(buffer, quality))
+                })?;
+                if let Some(bytes) = jpeg {
                     return Ok(Some(ReencodedImage {
-                        bytes: jpeg,
+                        bytes,
                         mime_type: "image/jpeg",
                     }));
                 }
@@ -257,21 +511,18 @@ fn fit_to_limits(
 
 /// Decodes and fits base64 image data, or returns the remembered outcome.
 fn fit_image_data(data: &str, limits: ImageLimits, cancel: &CancellationToken) -> FitResult {
-    let mut hasher = DefaultHasher::new();
-    data.hash(&mut hasher);
     let key = FitKey {
-        data_hash: hasher.finish(),
-        data_len: data.len(),
+        data_sha256: Sha256::digest(data).into(),
         limits,
     };
     let cache = || FIT_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(result) = cache().get(key) {
+    if let Some(result) = cache().get(&key, Instant::now()) {
         return result;
     }
 
     let result = STANDARD
         .decode(data)
-        .map_err(|_| DAMAGED.to_owned())
+        .map_err(|_| UNREADABLE.to_owned())
         .and_then(|bytes| {
             Ok(match fit_to_limits(&bytes, limits, cancel)? {
                 Some(converted) => FittedImage::Replaced {
@@ -281,13 +532,13 @@ fn fit_image_data(data: &str, limits: ImageLimits, cancel: &CancellationToken) -
                 },
                 None => FittedImage::Unchanged {
                     size_bytes: bytes.len() as u64,
-                    mime_type: sniff_image_mime(&bytes).ok_or(DAMAGED)?,
+                    mime_type: sniff_image_mime(&bytes).ok_or(UNREADABLE)?,
                 },
             })
         });
     // A stopped attempt says nothing about the image.
     if !cancel.is_cancelled() {
-        cache().insert(key, result.clone());
+        cache().insert(key, result.clone(), Instant::now());
     }
     result
 }
@@ -416,6 +667,7 @@ mod tests {
     const LIMITS: ImageLimits = ImageLimits {
         max_bytes: 40_000,
         max_dimension: Some(400),
+        max_patches: None,
         mime_types: shale_providers::ALLOWED_IMAGE_MIMES,
     };
 
@@ -711,37 +963,233 @@ mod tests {
         assert!(history[0].attachments[0].size_bytes <= LIMITS.max_bytes as u64);
     }
 
-    #[test]
-    fn cache_stays_within_its_bounds() {
-        let mut cache = FitCache {
-            entries: VecDeque::new(),
-            bytes: 0,
-        };
-        let key = |data_hash| FitKey {
-            data_hash,
-            data_len: 1,
+    fn cache_key(id: u16) -> FitKey {
+        let mut data_sha256 = [0; 32];
+        data_sha256[..2].copy_from_slice(&id.to_be_bytes());
+        FitKey {
+            data_sha256,
             limits: LIMITS,
-        };
-        for hash in 0..=MAX_CACHED_FITS as u64 {
-            cache.insert(key(hash), Err(DAMAGED.into()));
         }
-        assert_eq!(cache.entries.len(), MAX_CACHED_FITS);
-        assert!(cache.get(key(0)).is_none());
+    }
 
-        let large: Arc<str> = "A".repeat(MAX_CACHED_FIT_BYTES / 2 + 1).into();
-        for hash in [1_000, 1_001] {
-            cache.insert(
-                key(hash),
-                Ok(FittedImage::Replaced {
-                    size_bytes: 1,
-                    mime_type: "image/png",
-                    data_base64: Arc::clone(&large),
-                }),
-            );
+    #[test]
+    fn cache_keeps_entries_in_use_and_replaces_old_ones() {
+        let mut cache = FitCache::new();
+        let start = Instant::now();
+        let count = MAX_CACHED_FITS as u16;
+        for id in 0..=count {
+            cache.insert(cache_key(id), Err(UNREADABLE.into()), start);
         }
-        assert!(cache.bytes <= MAX_CACHED_FIT_BYTES);
-        assert!(cache.get(key(1_000)).is_none());
-        assert!(cache.get(key(1_001)).is_some());
+        // One image too many costs only that image its entry, not all of them.
+        assert_eq!(cache.entries.len(), MAX_CACHED_FITS);
+        assert!((0..count).all(|id| cache.get(&cache_key(id), start).is_some()));
+        assert!(cache.get(&cache_key(count), start).is_none());
+
+        let later = start + CACHE_ENTRY_IN_USE;
+        assert!(cache.get(&cache_key(0), later).is_some());
+        cache.insert(cache_key(count), Err(UNREADABLE.into()), later);
+        assert_eq!(cache.entries.len(), MAX_CACHED_FITS);
+        assert!(cache.get(&cache_key(count), later).is_some());
+        assert!(cache.get(&cache_key(0), later).is_some());
+    }
+
+    #[test]
+    fn cached_image_data_is_bounded_and_does_not_push_out_verdicts() {
+        let mut cache = FitCache::new();
+        let start = Instant::now();
+        let later = start + CACHE_ENTRY_IN_USE;
+        let large: Arc<str> = "A".repeat(MAX_CACHED_FIT_BYTES / 2 + 1).into();
+        let converted = || {
+            Ok(FittedImage::Replaced {
+                size_bytes: 1,
+                mime_type: "image/png",
+                data_base64: Arc::clone(&large),
+            })
+        };
+        cache.insert(cache_key(0), Err(UNREADABLE.into()), start);
+        cache.insert(cache_key(1), converted(), start);
+        cache.insert(cache_key(2), converted(), start);
+        assert!(cache.entries.contains_key(&cache_key(1)));
+        assert!(!cache.entries.contains_key(&cache_key(2)));
+
+        cache.insert(cache_key(2), converted(), later);
+        assert!(!cache.entries.contains_key(&cache_key(1)));
+        assert!(cache.entries.contains_key(&cache_key(2)));
+        assert!(cache.entries.contains_key(&cache_key(0)));
+        assert_eq!(cache.bytes, large.len());
+    }
+
+    /// A PNG with a valid header and almost no picture data.
+    fn png_header_only(width: u32, height: u32, bit_depth: u8, color_type: u8) -> Vec<u8> {
+        fn chunk(png: &mut Vec<u8>, name: &[u8; 4], data: &[u8]) {
+            let checked = [name.as_slice(), data].concat();
+            let mut crc = u32::MAX;
+            for byte in &checked {
+                crc ^= u32::from(*byte);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xEDB8_8320 * (crc & 1));
+                }
+            }
+            png.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            png.extend_from_slice(&checked);
+            png.extend_from_slice(&(!crc).to_be_bytes());
+        }
+        let mut header = [width.to_be_bytes(), height.to_be_bytes()].concat();
+        header.extend_from_slice(&[bit_depth, color_type, 0, 0, 0]);
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        chunk(&mut png, b"IHDR", &header);
+        chunk(&mut png, b"IDAT", &[0x78, 0x9C]);
+        chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    /// A tiny file can announce a picture that needs gigabytes.
+    #[test]
+    fn images_with_huge_dimensions_are_left_out_before_decoding() {
+        const GRAY: u8 = 0;
+        const RGBA: u8 = 6;
+        let cancel = CancellationToken::new();
+        for (width, height, bit_depth, color_type) in [
+            (536_870_912, 1, 1, GRAY),
+            (1, 536_870_912, 1, GRAY),
+            (23_170, 23_170, 1, GRAY),
+            (i32::MAX as u32, i32::MAX as u32, 1, GRAY),
+            // Under the pixel limit, but over the limit for the decoded size.
+            (10_000, 9_000, 16, RGBA),
+        ] {
+            let png = png_header_only(width, height, bit_depth, color_type);
+            assert!(png.len() < 100);
+            for limits in [
+                shale_providers::PORTABLE_IMAGE_LIMITS,
+                shale_providers::image_limits(shale_core::ProviderKind::Ollama),
+            ] {
+                let err = fit_to_limits(&png, limits, &cancel).expect_err("too large");
+                assert_eq!(err, TOO_MANY_PIXELS, "{width}x{height}");
+            }
+        }
+        assert_eq!(DECODE_COUNT.with(Cell::get), 0);
+
+        // The same file with a normal size gets as far as the decoder.
+        let small = png_header_only(100, 100, 1, GRAY);
+        let err = fit_to_limits(&small, LIMITS, &cancel).expect_err("no picture data");
+        assert_eq!(err, UNREADABLE);
+        assert_eq!(DECODE_COUNT.with(Cell::get), 1);
+    }
+
+    /// Only calculates sizes. Nothing here allocates an image.
+    #[test]
+    fn working_memory_is_limited_at_every_step() {
+        let rgb = |width: u32, height: u32| u64::from(width) * u64::from(height) * 3;
+        for (width, height) in [(12_000, 9_000), (8_064, 6_048), (7_680, 4_320)] {
+            check_decoded_size(ImageFormat::Jpeg, width, height, rgb(width, height))
+                .expect("a real photo or screenshot");
+        }
+        assert!(check_decoded_size(ImageFormat::Png, 120_000_001, 1, 1).is_err());
+        assert!(check_decoded_size(ImageFormat::Png, 1, 1, MAX_DECODED_IMAGE_BYTES + 1).is_err());
+        // Below the pixel limit, but the decoder needs too much on top of the result.
+        assert!(
+            check_decoded_size(ImageFormat::WebP, 11_000, 10_000, rgb(11_000, 10_000)).is_err()
+        );
+
+        // 24 MP photos use the smooth filter.
+        assert!(can_use_smooth_filter(6_000, 4_000, 5_000, 3_333));
+        // The intermediate image alone would need 1.8 GB.
+        assert!(!can_use_smooth_filter(120_000_000, 1, 8_000, 1));
+        assert!(!can_use_smooth_filter(12_000, 10_000, 9_000, 7_500));
+    }
+
+    #[test]
+    fn patch_limit_shrinks_images_that_are_small_in_bytes() {
+        use shale_core::ProviderKind;
+
+        for kind in [
+            ProviderKind::OpenAi,
+            ProviderKind::OpenAiCompatible,
+            ProviderKind::OpenRouter,
+        ] {
+            let limits = shale_providers::image_limits(kind);
+            assert!(limits.allows_dimensions(6_400, 4_800), "exactly 30,000");
+            assert!(!limits.allows_dimensions(6_401, 4_800));
+            for (width, height) in [
+                (7_680, 4_320),
+                (8_000, 5_000),
+                (8_064, 6_048),
+                (100_000, 900),
+            ] {
+                assert!(!limits.allows_dimensions(width, height));
+                let side = largest_allowed_side(width, height, limits);
+                let (new_width, new_height) = scaled_dimensions(width, height, side);
+                assert!(limits.allows_dimensions(new_width, new_height), "{kind:?}");
+                assert!(side > width / 2, "{kind:?} {width}x{height} {side}");
+            }
+        }
+
+        let limits = ImageLimits {
+            max_patches: Some(100),
+            max_dimension: None,
+            ..LIMITS
+        };
+        let png = encoded(&DynamicImage::new_rgb8(480, 320), ImageFormat::Png);
+        assert!(png.len() < limits.max_bytes);
+        let mut att = attachment("screenshot.png", "image/png", &png);
+        fit(&mut att, limits).expect("fits");
+        let image = image::load_from_memory(&decoded(&att)).expect("decodable");
+        assert!(limits.allows_dimensions(image.width(), image.height()));
+        assert!(image.width() > 350, "shrunk no more than needed");
+    }
+
+    /// The decoder repeats its work on these segments for each later segment.
+    #[test]
+    fn extended_xmp_segments_of_a_jpeg_are_not_given_to_the_decoder() {
+        let name = b"http://ns.adobe.com/xmp/extension/\0";
+        let mut segment = vec![0xFF, 0xE1];
+        segment.extend_from_slice(&(2 + name.len() as u16 + 40).to_be_bytes());
+        segment.extend_from_slice(name);
+        segment.extend_from_slice(&[0; 40]);
+        let mut metadata = segment.repeat(2_000);
+        metadata.extend_from_slice(&[0xFF, 0xFE, 0, 2].repeat(100_000));
+        let mut jpeg = encoded(&gradient(), ImageFormat::Jpeg);
+        jpeg.splice(2..2, metadata);
+
+        let input = decoder_input(&jpeg, ImageFormat::Jpeg);
+        assert_eq!(input.len(), jpeg.len());
+        assert!(!input.windows(name.len()).any(|window| window == name));
+        let limits = ImageLimits {
+            max_bytes: jpeg.len(),
+            ..LIMITS
+        };
+        let fitted = fit_to_limits(&jpeg, limits, &CancellationToken::new());
+        assert!(fitted.expect("readable").is_none(), "sent as it is");
+    }
+
+    #[test]
+    fn jpeg_that_lacks_only_its_end_marker_is_kept() {
+        let whole = encoded(&gradient(), ImageFormat::Jpeg);
+        for missing in [1, 2] {
+            let mut att = attachment("photo.jpg", "image/jpeg", &whole[..whole.len() - missing]);
+            fit(&mut att, LIMITS).expect("the picture is complete");
+            let bytes = decoded(&att);
+            assert_eq!(att.mime_type, "image/jpeg");
+            assert!(jpeg_has_end_marker(&bytes));
+            let image = image::load_from_memory(&bytes).expect("decodable");
+            assert_eq!(image.dimensions(), (64, 64));
+        }
+    }
+
+    #[test]
+    fn webp_that_announces_missing_metadata_is_kept() {
+        let simple = encoded(&gradient(), ImageFormat::WebP);
+        let mut webp = b"RIFF\0\0\0\0WEBPVP8X\x0A\0\0\0".to_vec();
+        // EXIF and XMP flags, then width and height minus one.
+        webp.extend_from_slice(&[0x0C, 0, 0, 0, 63, 0, 0, 63, 0, 0]);
+        webp.extend_from_slice(&simple[12..]);
+        let riff_size = webp.len() as u32 - 8;
+        webp[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        assert!(image::load_from_memory(&webp).is_err(), "decoder is strict");
+
+        let mut att = attachment("photo.webp", "image/webp", &webp);
+        fit(&mut att, LIMITS).expect("readable");
+        assert_eq!(decoded(&att), webp);
     }
 
     #[test]

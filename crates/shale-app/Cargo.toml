@@ -29,6 +29,7 @@ futures.workspace = true
 gpui-kit.workspace = true
 image = { workspace = true, features = ["gif", "jpeg", "webp"] }
 serde_json.workspace = true
+sha2.workspace = true
 shale-core.workspace = true
 shale-mcp.workspace = true
 shale-providers.workspace = true
