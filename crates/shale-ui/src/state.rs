@@ -779,6 +779,15 @@ pub struct ToastMessage {
     pub paused: bool,
 }
 
+/// Unsent composer contents set aside while Edit & Branch borrows the shared composer.
+#[derive(Debug, Clone, Default)]
+struct ComposerDraft {
+    text: String,
+    attachments: Vec<Attachment>,
+    /// `@url` pages still loading for this draft; see [`ShaleUiState::pending_url_fetches`].
+    pending_url_fetches: Vec<String>,
+}
+
 /// Side effects requested by [`ShaleUiState::apply_core_event`] for the view layer.
 #[derive(Debug, Default)]
 pub struct CoreEventEffect {
@@ -803,6 +812,9 @@ pub struct CoreEventEffect {
     pub auto_approve_tool_call: Option<(ConversationId, MessageId, ToolCallId)>,
     pub flush_pending_send: Option<ConversationId>,
     pub open_quick_ask: bool,
+    /// Text the composer must show because the event ended Edit & Branch mode. The matching
+    /// attachments are already back in [`ShaleUiState::composer_attachments`].
+    pub restore_composer_text: Option<String>,
 }
 
 impl CoreEventEffect {
@@ -906,6 +918,12 @@ struct ActivePathCache {
     active_usage: TokenUsage,
     active_cost_usd: f64,
     history_tokens: usize,
+    /// Message last known to be generating anywhere in the tree, on or off the active path.
+    /// Readers must re-check its status, which changes in place without a rebuild.
+    generating_message_id: Option<MessageId>,
+    /// Row whose sibling group contains the generating branch, when that branch is not the
+    /// one being viewed.
+    generating_branch_row: Option<usize>,
     streaming_tokens: Option<StreamingTokenEstimate>,
     streaming_token_scans: u64,
     rebuild_count: u64,
@@ -946,6 +964,35 @@ impl StreamingTokenEstimate {
 }
 
 impl ActivePathCache {
+    /// Records `message_id` as generating and, if it is off the active path, finds the row
+    /// where its branch leaves the path by walking up its ancestors in `O(depth)` time.
+    fn track_generating_message(&mut self, tree: &ConversationTree, message_id: MessageId) {
+        self.generating_message_id = Some(message_id);
+        self.generating_branch_row = None;
+        if self.row_index_by_id.contains_key(&message_id) {
+            return;
+        }
+        let mut cursor = message_id;
+        for _ in 0..tree.len() {
+            let Some(msg) = tree.get(cursor) else {
+                return;
+            };
+            let sibling_row = match msg.parent_id {
+                // A different root: the branches split at the first row.
+                None => Some(0),
+                Some(parent_id) => self.row_index_by_id.get(&parent_id).map(|row| row + 1),
+            };
+            if let Some(row) = sibling_row {
+                self.generating_branch_row = (row < self.nodes.len()).then_some(row);
+                return;
+            }
+            let Some(parent_id) = msg.parent_id else {
+                return;
+            };
+            cursor = parent_id;
+        }
+    }
+
     /// Appends a stream delta to `msg`, an active-path message already counted in
     /// `history_tokens`, and applies the resulting token change.
     ///
@@ -1010,6 +1057,8 @@ impl ActivePathCache {
         self.active_usage = TokenUsage::default();
         self.active_cost_usd = 0.0;
         self.history_tokens = 0;
+        self.generating_message_id = None;
+        self.generating_branch_row = None;
         self.streaming_tokens = None;
 
         match tree {
@@ -1061,6 +1110,16 @@ impl ActivePathCache {
                         next_sibling_id,
                     });
                     self.row_index_by_id.insert(msg.id, ix);
+                }
+
+                // The engine runs at most one stream per conversation, so the newest
+                // in-progress message is the live one.
+                if let Some(generating) = t
+                    .all_messages()
+                    .filter(|msg| msg.status.is_in_progress())
+                    .max_by_key(|msg| msg.created_at)
+                {
+                    self.track_generating_message(t, generating.id);
                 }
             }
         }
@@ -1841,6 +1900,8 @@ pub struct ShaleUiState {
     pub copied_plain_message_id: Option<MessageId>,
     pub editing_message_id: Option<MessageId>,
     pub composer_attachments: Vec<Attachment>,
+    /// Draft replaced by [`Self::begin_message_edit`], restored by [`Self::end_message_edit`].
+    stashed_composer_draft: Option<ComposerDraft>,
     pub arena_session: Option<ArenaSession>,
     pub arena_slots: Vec<ArenaTarget>,
     pub arena_slots_customized: bool,
@@ -2005,6 +2066,7 @@ impl Default for ShaleUiState {
             copied_plain_message_id: None,
             editing_message_id: None,
             composer_attachments: Vec::new(),
+            stashed_composer_draft: None,
             arena_session: None,
             arena_slots: Vec::new(),
             arena_slots_customized: false,
@@ -2586,25 +2648,16 @@ impl ShaleUiState {
             .map_or("New chat", |tree| tree.conversation().title.as_str())
     }
 
-    /// Returns `true` if any message on the active path is currently pending or streaming.
+    /// Returns `true` if a reply is pending or streaming on any branch of the active conversation.
     #[must_use]
     pub fn is_streaming(&self) -> bool {
-        let Some(tree) = self.active_tree.as_ref() else {
-            return false;
-        };
-        self.ensure_active_path_cache();
-        let cache = self.active_path_cache.borrow();
-        cache.nodes.iter().rev().any(|node| {
-            tree.get(node.message_id).is_some_and(|msg| {
-                matches!(
-                    msg.status,
-                    MessageStatus::Pending | MessageStatus::Streaming
-                )
-            })
-        })
+        self.streaming_message_id().is_some()
     }
 
     /// Returns the currently streaming message ID, if any.
+    ///
+    /// Prefers a message on the active path, then falls back to a reply still generating on
+    /// another branch so Stop keeps working after the user navigates away from it.
     #[must_use]
     pub fn streaming_message_id(&self) -> Option<MessageId> {
         let tree = self.active_tree.as_ref()?;
@@ -2623,6 +2676,24 @@ impl ShaleUiState {
                 })
             })
             .map(|node| node.message_id)
+            .or_else(|| {
+                cache.generating_message_id.filter(|&message_id| {
+                    tree.get(message_id)
+                        .is_some_and(|msg| msg.status.is_in_progress())
+                })
+            })
+    }
+
+    /// Returns the reply generating on a branch other than the viewed one, with the active-path
+    /// row whose `< 2/3 >` sibling group leads to it.
+    #[must_use]
+    pub fn generating_branch(&self) -> Option<(usize, &Message)> {
+        let tree = self.active_tree.as_ref()?;
+        self.ensure_active_path_cache();
+        let cache = self.active_path_cache.borrow();
+        let row = cache.generating_branch_row?;
+        let msg = tree.get(cache.generating_message_id?)?;
+        msg.status.is_in_progress().then_some((row, msg))
     }
 
     /// Returns `(conversation_id, message_id, tool_call_id)` for the first pending
@@ -2788,6 +2859,62 @@ impl ShaleUiState {
         self.sync_quick_ask_model();
     }
 
+    /// Enters Edit & Branch mode for `target_id`, staging its attachments and setting the
+    /// unsent draft (`current_text` plus the staged attachments) aside.
+    ///
+    /// Returns the text to load into the composer, or `None` when the active conversation has
+    /// no such message. Switching targets while already editing keeps the original draft
+    /// stashed, because the composer then holds edit text rather than a draft.
+    #[must_use]
+    pub fn begin_message_edit(
+        &mut self,
+        target_id: MessageId,
+        current_text: &str,
+    ) -> Option<String> {
+        let target = self.active_tree.as_ref()?.get(target_id)?;
+        let content = target.content.clone();
+        let target_attachments = target.attachments.clone();
+        let previous_attachments =
+            std::mem::replace(&mut self.composer_attachments, target_attachments);
+        let previous_url_fetches = std::mem::take(&mut self.pending_url_fetches);
+        if self.editing_message_id.replace(target_id).is_none() {
+            self.stashed_composer_draft = Some(ComposerDraft {
+                text: current_text.to_owned(),
+                attachments: previous_attachments,
+                pending_url_fetches: previous_url_fetches,
+            });
+        }
+        self.reset_composer_transients();
+        Some(content)
+    }
+
+    /// Leaves Edit & Branch mode and puts the stashed attachments back in the composer.
+    ///
+    /// Pages still loading for the edit are forgotten, so they cannot land in the draft later.
+    ///
+    /// Returns the stashed text to load into the composer, or `None` when no edit was active.
+    #[must_use]
+    pub fn end_message_edit(&mut self) -> Option<String> {
+        self.editing_message_id.take()?;
+        let draft = self.stashed_composer_draft.take().unwrap_or_default();
+        self.composer_attachments = draft.attachments;
+        self.pending_url_fetches = draft.pending_url_fetches;
+        self.reset_composer_transients();
+        Some(draft.text)
+    }
+
+    /// Closes composer menus, previews, and confirmations that refer to replaced contents.
+    fn reset_composer_transients(&mut self) {
+        self.slash_menu_open = false;
+        self.slash_menu_selected = 0;
+        self.mention_menu_open = false;
+        self.mention_trigger = None;
+        self.mention_selected = 0;
+        self.knowledge_preview_hits.clear();
+        self.preview_attachment_id = None;
+        self.pending_over_budget_confirm = false;
+    }
+
     /// Applies an incoming [`CoreEvent`] from the background engine.
     pub fn apply_core_event(&mut self, event: CoreEvent) -> CoreEventEffect {
         let mut effect = CoreEventEffect::default();
@@ -2840,7 +2967,17 @@ impl ShaleUiState {
                 let target_row = self.pending_scroll_message_id.take().and_then(|target_id| {
                     self.active_row_index(target_id).map(|ix| (target_id, ix))
                 });
-                self.editing_message_id = None;
+                // Reloads of the same conversation (branch switch, finished turn) keep the edit
+                // alive. Otherwise the edit text must leave the composer together with edit
+                // mode, or the next send would post it as a new turn in the loaded chat.
+                let edit_target_exists = self.editing_message_id.is_some_and(|id| {
+                    self.active_tree
+                        .as_ref()
+                        .is_some_and(|tree| tree.get(id).is_some())
+                });
+                if switched_conversation || !edit_target_exists {
+                    effect.restore_composer_text = self.end_message_edit();
+                }
                 if let Some((target_id, row_ix)) = target_row {
                     self.highlighted_message_id = Some(target_id);
                     effect.scroll_to_row = Some(row_ix);
@@ -2918,6 +3055,7 @@ impl ShaleUiState {
                     .is_some_and(|t| t.conversation().id == conversation_id)
                 {
                     self.active_tree = None;
+                    effect.restore_composer_text = self.end_message_edit();
                     self.invalidate_message_text_cache();
                     self.invalidate_active_path_cache();
                     self.artifact_pane.reset_for_conversation_change();
@@ -2980,10 +3118,19 @@ impl ShaleUiState {
                             append_delta_text(msg, &text_delta, reasoning_delta.as_deref());
                         }
                     }
+                    // Also for replies on another branch, whose cached text would otherwise be
+                    // stale when the user navigates back.
+                    if !text_delta.is_empty() {
+                        self.mark_message_text_dirty(message_id);
+                    }
+                    let cache = self.active_path_cache.get_mut();
+                    if cache.generating_message_id != Some(message_id)
+                        && let Some(tree) = self.active_tree.as_ref()
+                        && tree.get(message_id).is_some()
+                    {
+                        cache.track_generating_message(tree, message_id);
+                    }
                     if let Some(ix) = row_ix {
-                        if !text_delta.is_empty() {
-                            self.mark_message_text_dirty(message_id);
-                        }
                         effect.remeasure_row = Some(ix);
                     }
                 }
@@ -3452,14 +3599,31 @@ impl ShaleUiState {
                 attachment,
                 source_url,
             } => {
-                if let Some(url) = source_url {
-                    self.pending_url_fetches.retain(|u| u != &url);
+                // A page belongs to the composer contents that asked for it, which Edit & Branch
+                // may have set aside or discarded while the page was loading.
+                match source_url {
+                    Some(url) => {
+                        if let Some(draft) = self
+                            .stashed_composer_draft
+                            .as_mut()
+                            .filter(|draft| draft.pending_url_fetches.contains(&url))
+                        {
+                            draft.pending_url_fetches.retain(|u| u != &url);
+                            draft.attachments.push(attachment);
+                        } else if self.pending_url_fetches.contains(&url) {
+                            self.pending_url_fetches.retain(|u| u != &url);
+                            self.composer_attachments.push(attachment);
+                        }
+                    }
+                    None => self.composer_attachments.push(attachment),
                 }
-                self.composer_attachments.push(attachment);
             }
             CoreEvent::ContextAttachmentFailed { source_url, .. } => {
                 if let Some(url) = source_url {
                     self.pending_url_fetches.retain(|u| u != &url);
+                    if let Some(draft) = self.stashed_composer_draft.as_mut() {
+                        draft.pending_url_fetches.retain(|u| u != &url);
+                    }
                 }
             }
             CoreEvent::DictationUpdated { session_id, status } => {
@@ -8458,6 +8622,75 @@ mod tests {
     }
 
     #[test]
+    fn generating_branch_points_at_row_where_branches_split() {
+        let conv = Conversation::new("Split");
+        let conv_id = conv.id;
+        let mut tree = ConversationTree::new(conv);
+        let assistant = |parent, text: &str| {
+            Message::assistant(
+                conv_id,
+                Some(parent),
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                text,
+                MessageStatus::Complete,
+            )
+        };
+        let mut insert = |msg| tree.insert_message(msg).expect("insert");
+        let prompt_id = insert(Message::user(conv_id, None, "Prompt"));
+        let viewed_id = insert(assistant(prompt_id, "Viewed"));
+        let other_id = insert(assistant(prompt_id, "Other"));
+        let follow_up_id = insert(Message::user(conv_id, Some(other_id), "Follow-up"));
+        let live_id = insert(assistant(follow_up_id, ""));
+        let other_root_id = insert(Message::user(conv_id, None, "Edited prompt"));
+        tree.switch_to_branch(viewed_id).expect("view first reply");
+
+        let mut state = ShaleUiState::default();
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+        assert!(state.generating_branch().is_none());
+        assert!(!state.is_streaming());
+        let rebuilds = state.active_path_cache_rebuilds();
+
+        // The first delta of an off-path reply is tracked without rebuilding the cache.
+        state.apply_core_event(CoreEvent::StreamDelta {
+            conversation_id: conv_id,
+            message_id: live_id,
+            text_delta: "Hi".into(),
+            reasoning_delta: None,
+        });
+        let generating = |state: &ShaleUiState| state.generating_branch().map(|(r, m)| (r, m.id));
+        assert_eq!(generating(&state), Some((1, live_id)));
+        assert_eq!(state.streaming_message_id(), Some(live_id));
+        assert_eq!(state.active_path_cache_rebuilds(), rebuilds);
+
+        // From another root, the branches split at the first row.
+        let view = |state: &mut ShaleUiState, id| {
+            let tree = state.active_tree.as_mut().expect("tree");
+            tree.switch_to_branch(id).expect("switch");
+        };
+        view(&mut state, other_root_id);
+        assert_eq!(generating(&state), Some((0, live_id)));
+
+        // Viewing the streaming branch itself leaves nothing to point at.
+        view(&mut state, live_id);
+        assert_eq!(generating(&state), None);
+        assert!(state.is_streaming());
+
+        view(&mut state, viewed_id);
+        state.apply_core_event(CoreEvent::StreamFinished {
+            conversation_id: conv_id,
+            message_id: live_id,
+            usage: None,
+            latency: None,
+            status: MessageStatus::Complete,
+        });
+        assert_eq!(generating(&state), None);
+        assert!(!state.is_streaming());
+    }
+
+    #[test]
     fn active_path_cache_precomputes_siblings_and_invalidates_on_updates() {
         let mut state = ShaleUiState::default();
         let conv = Conversation::new("Branching cache test");
@@ -9651,6 +9884,102 @@ mod tests {
         });
         assert!(!state.compaction_in_progress);
         assert_eq!(state.compacting_conversation_id, None);
+    }
+
+    #[test]
+    fn message_edit_ends_when_a_reload_drops_the_target_message() {
+        let conv = Conversation::new("Edit target");
+        let bare_tree = ConversationTree::new(conv.clone());
+        let msg = Message::user(conv.id, None, "original prompt");
+        let msg_id = msg.id;
+        let mut tree = ConversationTree::new(conv);
+        tree.insert_message(msg).unwrap();
+        let mut state = ShaleUiState {
+            active_tree: Some(tree.clone()),
+            ..ShaleUiState::default()
+        };
+
+        assert_eq!(state.begin_message_edit(MessageId::new(), "draft"), None);
+        assert_eq!(state.editing_message_id, None);
+        assert_eq!(
+            state.begin_message_edit(msg_id, "draft").as_deref(),
+            Some("original prompt")
+        );
+
+        let kept = state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+        assert_eq!(kept.restore_composer_text, None);
+        assert_eq!(state.editing_message_id, Some(msg_id));
+
+        let ended = state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(bare_tree),
+        });
+        assert_eq!(ended.restore_composer_text.as_deref(), Some("draft"));
+        assert_eq!(state.editing_message_id, None);
+        assert_eq!(state.end_message_edit(), None);
+    }
+
+    #[test]
+    fn url_pages_arriving_around_a_message_edit_stay_with_the_text_that_requested_them() {
+        let page_ready = |url: &str| CoreEvent::ContextAttachmentReady {
+            attachment: Attachment {
+                id: AttachmentId::new(),
+                name: url.into(),
+                mime_type: "text/plain".into(),
+                kind: AttachmentKind::TextSnippet,
+                size_bytes: 4,
+                path: Some(url.into()),
+                data_base64: Some("cGFnZQ==".into()),
+            },
+            source_url: Some(url.into()),
+        };
+        let page_failed = |url: &str| CoreEvent::ContextAttachmentFailed {
+            label: url.into(),
+            error: "timed out".into(),
+            source_url: Some(url.into()),
+        };
+        let staged = |state: &ShaleUiState| -> Vec<String> {
+            state
+                .composer_attachments
+                .iter()
+                .map(|a| a.name.clone())
+                .collect()
+        };
+        let conv = Conversation::new("Slow pages");
+        let msg = Message::user(conv.id, None, "original prompt");
+        let msg_id = msg.id;
+        let mut tree = ConversationTree::new(conv);
+        tree.insert_message(msg).unwrap();
+        let mut state = ShaleUiState {
+            active_tree: Some(tree),
+            pending_url_fetches: vec!["draft".into(), "broken".into(), "slow".into()],
+            ..ShaleUiState::default()
+        };
+
+        assert!(state.begin_message_edit(msg_id, "draft text").is_some());
+        assert!(state.pending_url_fetches.is_empty());
+        state.pending_url_fetches = vec!["edit".into(), "late edit".into()];
+        for event in [
+            page_ready("draft"),
+            page_failed("broken"),
+            page_ready("edit"),
+        ] {
+            let _ = state.apply_core_event(event);
+        }
+        assert_eq!(staged(&state), ["edit"]);
+        assert_eq!(state.pending_url_fetches, ["late edit"]);
+
+        // The draft gets its own page back and still waits for the slow one; the edit's
+        // unfinished page is dropped with the edit.
+        assert_eq!(state.end_message_edit().as_deref(), Some("draft text"));
+        assert_eq!(staged(&state), ["draft"]);
+        assert_eq!(state.pending_url_fetches, ["slow"]);
+        for event in [page_ready("late edit"), page_ready("slow")] {
+            let _ = state.apply_core_event(event);
+        }
+        assert_eq!(staged(&state), ["draft", "slow"]);
+        assert!(state.pending_url_fetches.is_empty());
     }
 
     #[test]

@@ -21,6 +21,7 @@ pub mod local_detect;
 pub mod openai;
 pub mod presets;
 mod proxy_dns;
+mod release_signature;
 pub mod sse;
 pub mod tool_names;
 pub mod traits;
@@ -72,11 +73,12 @@ pub use presets::{
     find_provider_preset_by_url, presets_by_category, read_api_key_from_env, read_api_key_with,
     validate_loopback_probe_url,
 };
+pub use release_signature::release_trusted_comment;
 pub use sse::{
     MAX_EVENT_BYTES, MAX_LINE_BYTES, SseEvent, SseParser, ThinkSegment, ThinkTagSplitter,
 };
 pub use tool_names::{ToolNameMap, ToolRef, is_valid_wire_name, sanitize_tool_name};
-pub use traits::{ChatRequest, FinishReason, LlmProvider, PartStream, StreamPart};
+pub use traits::{ChatRequest, FinishReason, LlmProvider, PartStream, PromptReuse, StreamPart};
 pub use updater::{
     DEFAULT_GITHUB_RELEASE_URL, MAX_UPDATE_RESPONSE_BYTES, ReleaseUpdateInfo, SemVer, Sha256,
     TARGET_LINUX_X86_64, TARGET_MACOS_ARM64, TARGET_WINDOWS_X86_64, UPDATE_CHECK_TIMEOUT,

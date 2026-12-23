@@ -1123,6 +1123,58 @@ fn streaming_caret_appears_during_active_streaming_and_clears_on_complete(cx: &m
 }
 
 #[gpui_kit::test]
+fn composer_followup_during_compaction_defers_parent_resolution_to_engine(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    let conv = shale_core::Conversation::new("Compacting Thread");
+    let conv_id = conv.id;
+    let u1 = shale_core::Message::user(conv_id, None, "Long earlier prompt");
+    let a1 = shale_core::Message::assistant(
+        conv_id,
+        Some(u1.id),
+        shale_core::ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "Long earlier reply",
+        shale_core::MessageStatus::Complete,
+    );
+    let tree = shale_core::ConversationTree::from_messages(conv, vec![u1, a1.clone()])
+        .expect("build conversation tree");
+    state.active_tree = Some(tree);
+    state.rebuild_active_path_cache();
+    state.begin_compaction(conv_id);
+
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| {
+            s.set_value("Follow-up sent while compacting", window, cx);
+        });
+        window.render_frame(cx);
+        commands.lock().unwrap().clear();
+
+        window.click("composer-send-btn", cx);
+        let emitted: Vec<AppCommand> = commands.lock().unwrap().drain(..).collect();
+        assert_eq!(emitted.len(), 1);
+        assert!(
+            matches!(
+                &emitted[0],
+                AppCommand::SendMessage {
+                    conversation_id,
+                    parent_id: None,
+                    content,
+                    ..
+                } if *conversation_id == conv_id && content == "Follow-up sent while compacting"
+            ),
+            "ordinary composer follow-ups must defer parent_id (None) to the engine instead of snapshotting pre-compaction leaf {:?}, got {:?}",
+            a1.id,
+            emitted[0]
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn active_citation_eviction_remeasures_both_evicted_and_incoming_scroller_rows(
     cx: &mut TestAppContext,
 ) {
@@ -1455,4 +1507,106 @@ fn message_header_timestamps_render_in_local_timezone_and_preserve_utc(cx: &mut 
         assert!(window.try_find("msg-timestamp-2").is_none());
     })
     .unwrap();
+}
+
+/// Builds a prompt with a finished reply (viewed) and a regenerated sibling still streaming.
+fn viewing_old_reply_while_sibling_streams() -> (
+    shale_ui::ShaleUiState,
+    shale_core::ConversationId,
+    shale_core::MessageId,
+    shale_core::MessageId,
+) {
+    let conv = Conversation::new("Compare replies");
+    let conv_id = conv.id;
+    let mut tree = ConversationTree::new(conv);
+    let prompt_id = tree
+        .insert_message(Message::user(conv_id, None, "Explain ownership"))
+        .expect("insert prompt");
+    let mut insert_reply = |text: &str, status| {
+        tree.insert_message(Message::assistant(
+            conv_id,
+            Some(prompt_id),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            text,
+            status,
+        ))
+        .expect("insert reply")
+    };
+    let old_id = insert_reply("Old answer", MessageStatus::Complete);
+    let live_id = insert_reply("New ans", MessageStatus::Streaming);
+    tree.switch_to_branch(old_id).expect("view old reply");
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(tree);
+    (state, conv_id, old_id, live_id)
+}
+
+#[gpui_kit::test]
+fn sibling_counter_marks_reply_generating_on_another_branch(cx: &mut TestAppContext) {
+    let (state, conv_id, _, live_id) = viewing_old_reply_while_sibling_streams();
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("branch-counter").label(), Some("1/2"));
+        assert_eq!(
+            window.find("branch-generating").label(),
+            Some("generating…")
+        );
+        assert_eq!(
+            window.find("composer-stop-btn").label(),
+            Some("Stop generation"),
+            "Stop must stay reachable while another branch generates"
+        );
+
+        // On the streaming branch the message itself shows progress, so the marker goes away.
+        window.click("branch-next", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("branch-counter").label(), Some("2/2"));
+        assert!(window.try_find("branch-generating").is_none());
+
+        window.click("branch-prev", cx);
+        window.render_frame(cx);
+        view.update(cx, |root, cx| {
+            root.apply_core_event(
+                CoreEvent::ToolApprovalRequested {
+                    conversation_id: conv_id,
+                    message_id: live_id,
+                    tool_call: ToolCallRecord::pending("fs", "read", serde_json::json!({})),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("branch-generating").label(),
+            Some("approval needed")
+        );
+
+        window.click("composer-stop-btn", cx);
+        view.update(cx, |root, cx| {
+            root.apply_core_event(
+                CoreEvent::StreamFinished {
+                    conversation_id: conv_id,
+                    message_id: live_id,
+                    usage: None,
+                    latency: None,
+                    status: MessageStatus::Cancelled,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("branch-generating").is_none());
+        assert!(window.try_find("composer-stop-btn").is_none());
+    })
+    .unwrap();
+
+    assert!(commands.lock().unwrap().iter().any(|cmd| matches!(
+        cmd,
+        AppCommand::StopGeneration { conversation_id, message_id }
+            if *conversation_id == conv_id && *message_id == Some(live_id)
+    )));
 }

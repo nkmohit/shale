@@ -1200,7 +1200,7 @@ fn render_sidebar_row(
                         .xsmall()
                         .icon(IconName::Delete)
                         .label("Delete")
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |_, window, cx| {
                             view_delete.update(cx, |this, cx| {
                                 this.state.conversations.retain(|c| c.id != conv_id);
                                 this.state.bump_sidebar_generation();
@@ -1213,6 +1213,7 @@ fn render_sidebar_row(
                                     this.discard_dictation_when_leaving_chat(None);
                                     this.state.active_tree = None;
                                     this.state.invalidate_active_path_cache();
+                                    this.cancel_edit_and_branch(window, cx);
                                     this.scroller.update(cx, |s, cx| s.reset(0, cx));
                                 }
                                 this.state.active_thread_menu_id = None;

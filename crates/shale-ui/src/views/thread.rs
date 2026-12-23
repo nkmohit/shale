@@ -32,7 +32,7 @@ use crate::state::{
 };
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut,
-    popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features,
+    popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features, text_tooltip,
 };
 use crate::views::artifact_pane::compute_artifact_pane_effective_width;
 use crate::views::rich_blocks::uuid_element_key;
@@ -527,20 +527,7 @@ fn render_message_row(
                             .tooltip("Edit & branch")
                             .on_click(move |_, window, cx| {
                                 view_edit.update(cx, |this, cx| {
-                                    if let Some(content_for_edit) = this
-                                        .state
-                                        .active_tree
-                                        .as_ref()
-                                        .and_then(|t| t.get(msg_id))
-                                        .map(|m| m.content.clone())
-                                    {
-                                        this.state.editing_message_id = Some(msg_id);
-                                        this.composer_input.update(cx, |s, cx| {
-                                            s.set_value(content_for_edit, window, cx);
-                                            s.focus(window, cx);
-                                        });
-                                        cx.notify();
-                                    }
+                                    this.start_edit_and_branch(msg_id, window, cx);
                                 });
                             }),
                     ),
@@ -785,6 +772,30 @@ fn render_message_row(
         // for older messages while remaining immediately visible on the latest or stopped assistant message.
         let always_show_secondary = is_assistant && (is_last || is_cancelled);
 
+        // Set when a sibling of this row leads to a reply that is still generating. The approval
+        // card lives on that branch, so say when the reply is waiting for one.
+        let generating_sibling = root
+            .state
+            .generating_branch()
+            .filter(|(row, _)| *row == ix)
+            .map(|(_, reply)| {
+                if reply
+                    .tool_calls
+                    .iter()
+                    .any(|tc| tc.approval == ToolApprovalState::Pending)
+                {
+                    (
+                        "approval needed",
+                        "A reply on another branch is waiting for tool approval",
+                    )
+                } else {
+                    (
+                        "generating…",
+                        "A reply is still generating on another branch",
+                    )
+                }
+            });
+
         let branch_switcher = (sib_total > 1).then(|| {
             let view_prev = view.clone();
             let view_next = view.clone();
@@ -853,6 +864,21 @@ fn render_message_row(
                             });
                         }),
                 )
+                .when_some(generating_sibling, |this, (label, tooltip)| {
+                    this.child(
+                        div()
+                            .id("branch-generating")
+                            .test_support()
+                            .aria_label(label)
+                            .px(px(4.))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.primary)
+                            .whitespace_nowrap()
+                            .tooltip(text_tooltip(tooltip))
+                            .child(label),
+                    )
+                })
         });
 
         let mut secondary_left = h_flex().items_center().gap(px(4.)).flex_wrap();
@@ -2348,6 +2374,13 @@ pub fn build_markdown_style_with_typography(
     table.overflow.x = Some(Overflow::Scroll);
 
     let table_head = StyleRefinement::default().bg(p.muted);
+    // Explicit pixel horizontal cell padding overrides `gpui-kit`'s default `.px_3()`
+    // (`0.75rem` per side) so `table_cell_padding_x` matches the actual rendered padding
+    // at every `rem_size` / UI font scale (85%–140% and 12px–20px prose). Without this,
+    // `gpui-kit` budgets a fixed `24px` (`CELL_PAD_PX`) while `.px_3()` expands with
+    // `rem_size` (e.g. `29.4px` at 140%), shrinking available cell text width and causing
+    // short words and numbers (`Budget`, `#9999`, `10,000`) to wrap mid-word / mid-digit.
+    let table_cell = StyleRefinement::default().px(px(12.)).py(px(7.));
 
     TextViewStyle::default()
         .paragraph_gap(gpui_kit::rems(gap_rem))
@@ -2361,6 +2394,7 @@ pub fn build_markdown_style_with_typography(
         .code_block(code_block)
         .table(table)
         .table_head(table_head)
+        .table_cell(table_cell)
 }
 
 /// Builds Shale's hanging blockquote container refinement (`border_l_2` primary accent + `14px` indent).
@@ -2956,5 +2990,40 @@ mod in_chat_find_highlight_tests {
         assert_eq!(format_tokens_per_sec(f64::INFINITY), None);
         assert_eq!(format_tokens_per_sec(42.4), Some("42 tok/s".to_string()));
         assert_eq!(format_tokens_per_sec(185.7), Some("186 tok/s".to_string()));
+    }
+
+    #[test]
+    fn build_markdown_style_uses_explicit_pixel_table_cell_padding_and_scroll() {
+        use gpui_kit::{AbsoluteLength, DefiniteLength};
+
+        let p = test_palette();
+        let expected_px = Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(12.))));
+        let expected_py = Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(7.))));
+
+        for style in [
+            build_markdown_style(p),
+            build_markdown_style_with_typography(p, 14.0, 1.55),
+            build_markdown_style_with_typography(p, 20.0, 1.90),
+        ] {
+            assert_eq!(
+                style.table.overflow.x,
+                Some(Overflow::Scroll),
+                "tables must scroll horizontally on genuine overflow"
+            );
+            assert_eq!(
+                style.table_cell.padding.left, expected_px,
+                "table_cell left padding must be explicit pixels so it stays in sync with gpui-kit measurement across rem scales"
+            );
+            assert_eq!(
+                style.table_cell.padding.right, expected_px,
+                "table_cell right padding must be explicit pixels so it stays in sync with gpui-kit measurement across rem scales"
+            );
+            assert_eq!(style.table_cell.padding.top, expected_py);
+            assert_eq!(style.table_cell.padding.bottom, expected_py);
+            assert_eq!(
+                style.table_cell.text.white_space, None,
+                "table cells should still allow long prose columns to wrap"
+            );
+        }
     }
 }
