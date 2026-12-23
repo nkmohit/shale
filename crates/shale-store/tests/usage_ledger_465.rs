@@ -219,7 +219,7 @@ fn reimporting_a_promoted_quick_ask_does_not_count_it_again() {
         })
         .unwrap();
     let tree = chat_tree();
-    store.save_tree_with_counted_usage(&tree).unwrap();
+    store.save_tree_with_counted_usage(&tree, None).unwrap();
     let exported = export_conversation_json(&tree).unwrap();
 
     for _ in 0..2 {
@@ -276,7 +276,7 @@ fn promoted_quick_ask_shows_usage_without_counting_it_twice() {
     assert_spend(&store, 1, 2.5);
 
     let tree = chat_tree();
-    store.save_tree_with_counted_usage(&tree).unwrap();
+    store.save_tree_with_counted_usage(&tree, None).unwrap();
     let reloaded = store.load_tree(tree.conversation().id).unwrap();
     let reply = reloaded.all_messages().find(|m| m.usage.is_some()).unwrap();
     assert_eq!(reply.usage, Some(USAGE));

@@ -32,6 +32,7 @@ pub(super) async fn handle_select_conversation(
             selection_seq,
             pre_load_terminal_seq,
         );
+        emit_composer_draft(state, conversation_id).await;
         return;
     }
 
@@ -49,6 +50,7 @@ pub(super) async fn handle_select_conversation(
                 selection_seq,
                 pre_load_terminal_seq,
             );
+            emit_composer_draft(state, conversation_id).await;
         }
         Ok(Err(shale_store::StoreError::NotFound { .. }))
             if state.is_conversation_deleted(conversation_id) => {}
@@ -62,6 +64,38 @@ pub(super) async fn handle_select_conversation(
             }
         }
         Err(err) => tracing::error!(error = %err, "load_tree panicked"),
+    }
+}
+
+/// Offers the draft stored with a conversation to the window that just selected it. The window
+/// answers with `ClearComposerDraft` once its composer holds the text.
+async fn emit_composer_draft(state: &Arc<EngineState>, conversation_id: ConversationId) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || store.composer_draft(conversation_id)).await {
+        Ok(Ok(Some(text))) => state.emit(CoreEvent::ComposerDraftLoaded {
+            conversation_id,
+            text,
+        }),
+        Ok(Ok(None)) => {}
+        Ok(Err(err)) => state.notify(
+            NotificationLevel::Error,
+            "Draft Not Loaded",
+            format!("Could not load the unsent draft: {err}"),
+        ),
+        Err(err) => tracing::error!(error = %err, "composer_draft panicked"),
+    }
+}
+
+pub(super) async fn handle_clear_composer_draft(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || store.clear_composer_draft(conversation_id)).await {
+        // The text is in the composer. At worst it is offered again next time.
+        Ok(Err(err)) => tracing::warn!(error = %err, "could not clear a stored composer draft"),
+        Err(err) => tracing::error!(error = %err, "clear_composer_draft panicked"),
+        Ok(Ok(_)) => {}
     }
 }
 
