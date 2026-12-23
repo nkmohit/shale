@@ -1202,7 +1202,7 @@ pub enum CoreEvent {
         #[serde(default)]
         period: CostPeriod,
         summary: CostSummary,
-        /// Rolling 30-day ("This month") spend summary used by the sidebar
+        /// Calendar-month ("This month") spend summary used by the sidebar
         /// meter so it stays independent of the Settings period chip.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         monthly_summary: Option<CostSummary>,

@@ -309,7 +309,7 @@ fn file_backed_sqlite_wal_store_persists_imported_history_across_reopen() {
 }
 
 #[test]
-fn reimporting_shale_json_does_not_double_count_usage_or_cost() {
+fn importing_shale_json_never_adds_usage_or_cost() {
     let source_store = mem_store();
     let conv = Conversation::new("Exported Cost Chat");
     let conv_id = conv.id;
@@ -339,19 +339,24 @@ fn reimporting_shale_json_does_not_double_count_usage_or_cost() {
 
     let exported = export_conversation_json(&tree).unwrap();
 
-    // 1. First import into a fresh destination store preserves usage and latency.
+    // 1. First import into a fresh destination store preserves usage and latency
+    //    on the message, but adds no spend because this store did not spend it.
     let dest_store = mem_store();
     let first = dest_store
         .import_auto(exported.as_bytes(), ImportOptions::default())
         .unwrap();
     assert_eq!(first.conversations_imported, 1);
+    let imported = dest_store.load_tree(conv_id).unwrap();
+    let reply = imported.all_messages().find(|m| m.usage.is_some()).unwrap();
+    assert_eq!(reply.usage.unwrap().input_tokens, 1_000_000);
+    assert!(reply.latency.is_some());
     let summary_first = dest_store.compute_cost_summary().unwrap();
-    assert_eq!(summary_first.total_requests, 1);
-    assert_eq!(summary_first.total_usage.input_tokens, 1_000_000);
-    assert!((summary_first.total_cost_usd - 2.5).abs() < 1e-9);
+    assert_eq!(summary_first.total_requests, 0);
+    assert_eq!(summary_first.total_usage, TokenUsage::default());
+    assert_eq!(summary_first.total_cost_usd, 0.0);
 
     // 2. Re-importing the same export with skip_existing=false remaps IDs and clears
-    //    usage/latency so cost analytics never double-count.
+    //    usage/latency, and still adds no spend.
     for expected_convs in [2usize, 3usize] {
         let dup = dest_store
             .import_auto(
@@ -369,13 +374,13 @@ fn reimporting_shale_json_does_not_double_count_usage_or_cost() {
         );
 
         let summary_after = dest_store.compute_cost_summary().unwrap();
-        assert_eq!(summary_after.total_requests, 1);
-        assert_eq!(summary_after.total_usage.input_tokens, 1_000_000);
-        assert!((summary_after.total_cost_usd - 2.5).abs() < 1e-9);
+        assert_eq!(summary_after.total_requests, 0);
+        assert_eq!(summary_after.total_usage, TokenUsage::default());
+        assert_eq!(summary_after.total_cost_usd, 0.0);
     }
 
     // 3. Bulk array containing duplicate copies of the same conversation in a single
-    //    transaction with skip_existing=false counts usage only once.
+    //    transaction with skip_existing=false adds no spend either.
     let bulk_store = mem_store();
     let val: serde_json::Value = serde_json::from_str(&exported).unwrap();
     let bulk_json = serde_json::to_string(&json!([val.clone(), val])).unwrap();
@@ -390,12 +395,12 @@ fn reimporting_shale_json_does_not_double_count_usage_or_cost() {
         .unwrap();
     assert_eq!(bulk_report.conversations_imported, 2);
     let bulk_summary = bulk_store.compute_cost_summary().unwrap();
-    assert_eq!(bulk_summary.total_requests, 1);
-    assert_eq!(bulk_summary.total_usage.input_tokens, 1_000_000);
-    assert!((bulk_summary.total_cost_usd - 2.5).abs() < 1e-9);
+    assert_eq!(bulk_summary.total_requests, 0);
+    assert_eq!(bulk_summary.total_usage, TokenUsage::default());
+    assert_eq!(bulk_summary.total_cost_usd, 0.0);
 
     // 4. Message-ID collision under a different conversation ID also remaps and clears
-    //    usage/latency rather than double-counting.
+    //    usage/latency, and adds no spend.
     let mut colliding_val: serde_json::Value = serde_json::from_str(&exported).unwrap();
     let new_conv_id = shale_core::ConversationId::new().to_string();
     colliding_val["conversation"]["id"] = json!(new_conv_id);
@@ -416,7 +421,7 @@ fn reimporting_shale_json_does_not_double_count_usage_or_cost() {
         .unwrap();
     assert_eq!(collide_report.conversations_imported, 1);
     let after_collide = dest_store.compute_cost_summary().unwrap();
-    assert_eq!(after_collide.total_requests, 1);
-    assert_eq!(after_collide.total_usage.input_tokens, 1_000_000);
-    assert!((after_collide.total_cost_usd - 2.5).abs() < 1e-9);
+    assert_eq!(after_collide.total_requests, 0);
+    assert_eq!(after_collide.total_usage, TokenUsage::default());
+    assert_eq!(after_collide.total_cost_usd, 0.0);
 }

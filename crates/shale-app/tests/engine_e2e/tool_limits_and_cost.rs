@@ -780,10 +780,17 @@ async fn engine_cost_summary_filters_real_periods_and_preserves_monthly_summary(
     assert_eq!(s7.total_requests, 1);
     assert_eq!(s7.total_usage.input_tokens, 1_000_000);
     assert!((s7.total_cost_usd - unit_cost_1m).abs() < 1e-9);
+    // The sidebar meter covers the calendar month, so which messages it includes
+    // depends on today's date.
+    let month_start = CostPeriod::ThisMonth.since(now).expect("month start");
+    let month_millions: u64 = [(2_i64, 1_u64), (15, 2), (60, 4)]
+        .into_iter()
+        .filter(|(days_ago, _)| now - chrono::Duration::days(*days_ago) >= month_start)
+        .map(|(_, millions)| millions)
+        .sum();
     let m7 = m7.expect("monthly_summary populated for sidebar meter");
-    assert_eq!(m7.total_requests, 2);
-    assert_eq!(m7.total_usage.input_tokens, 3_000_000);
-    assert!((m7.total_cost_usd - 3.0 * unit_cost_1m).abs() < 1e-9);
+    assert_eq!(m7.total_usage.input_tokens, month_millions * 1_000_000);
+    assert!((m7.total_cost_usd - month_millions as f64 * unit_cost_1m).abs() < 1e-9);
 
     // 30d: 2d + 15d messages (3M input tokens)
     handle
@@ -803,9 +810,9 @@ async fn engine_cost_summary_filters_real_periods_and_preserves_monthly_summary(
     assert_eq!(s30.total_requests, 2);
     assert_eq!(s30.total_usage.input_tokens, 3_000_000);
     assert!((s30.total_cost_usd - 3.0 * unit_cost_1m).abs() < 1e-9);
-    assert_eq!(m30.expect("monthly_summary"), s30);
+    assert_eq!(m30.expect("monthly_summary"), m7);
 
-    // All: 2d + 15d + 60d messages (7M input tokens), while monthly stays 3M
+    // All: 2d + 15d + 60d messages (7M input tokens), while monthly is unchanged
     handle
         .send(AppCommand::RequestCostSummary {
             period: CostPeriod::AllTime,
@@ -823,7 +830,7 @@ async fn engine_cost_summary_filters_real_periods_and_preserves_monthly_summary(
     assert_eq!(s_all.total_requests, 3);
     assert_eq!(s_all.total_usage.input_tokens, 7_000_000);
     assert!((s_all.total_cost_usd - 7.0 * unit_cost_1m).abs() < 1e-9);
-    assert_eq!(m_all.expect("monthly_summary"), s30);
+    assert_eq!(m_all.expect("monthly_summary"), m7);
 
     drop(handle);
 }
