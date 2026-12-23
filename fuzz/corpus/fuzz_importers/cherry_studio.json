@@ -1,0 +1,1 @@
+{"indexedDB": {"topics": [{"id": "topic-1", "name": "Cherry Topic", "messages": [{"id": "m1", "role": "user", "content": "Hello Cherry"}, {"id": "m2", "role": "assistant", "content": "Hi from Cherry"}]}]}}

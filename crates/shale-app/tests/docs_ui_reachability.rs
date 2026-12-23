@@ -1,6 +1,7 @@
 //! Regression check ensuring documented user workflows in README.md,
 //! docs/MIGRATION.md, and docs/KNOWLEDGE.md correspond to real UI entry points
-//! in `crates/shale-ui` and command handlers in `crates/shale-app`.
+//! in `crates/shale-ui` and command handlers in `crates/shale-app`, and that
+//! every `crates/**` path cited by the project's Markdown docs exists.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -104,7 +105,7 @@ fn documented_importers_and_knowledge_have_ui_and_engine_wiring() {
     );
 
     // Verify shale-app engine handles all corresponding AppCommand variants.
-    let engine_rs = read_text(&root.join("crates/shale-app/src/engine.rs"));
+    let engine_dispatch_rs = read_text(&root.join("crates/shale-app/src/engine/dispatch.rs"));
     for cmd in [
         "AppCommand::ImportAuto",
         "AppCommand::ImportExternalConfig",
@@ -114,8 +115,101 @@ fn documented_importers_and_knowledge_have_ui_and_engine_wiring() {
         "AppCommand::ReindexKnowledgeFolder",
     ] {
         assert!(
-            engine_rs.contains(cmd),
-            "expected engine handler for `{cmd}` in crates/shale-app/src/engine.rs"
+            engine_dispatch_rs.contains(cmd),
+            "expected engine handler for `{cmd}` in crates/shale-app/src/engine/dispatch.rs"
         );
     }
+}
+
+/// Returns every workspace path starting with `crates/` that `text` mentions.
+///
+/// Relative links such as `../crates/shale-app` count. Longer names or URLs that
+/// merely contain `crates/`, such as `https://crates.io/crates/serde`, do not.
+/// Line suffixes (`mod.rs:12-48`) are dropped, and a glob or placeholder
+/// (`crates/shale-ui/src/*.rs`) is reduced to its parent directory.
+fn referenced_crate_paths(text: &str) -> Vec<&str> {
+    const PREFIX: &str = "crates/";
+
+    text.match_indices(PREFIX)
+        .filter_map(|(start, _)| {
+            let before = text[..start].trim_end_matches("../");
+            let continues_longer_path = before
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'));
+            if continues_longer_path {
+                return None;
+            }
+
+            let rest = &text[start..];
+            let len = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.')))
+                .unwrap_or(rest.len());
+            let path = &rest[..len];
+            if rest[len..].starts_with(['*', '{', '<']) {
+                let parent_end = path.rfind('/').map_or(len, |slash| slash + 1);
+                return Some(&path[..parent_end]);
+            }
+            // A trailing dot is sentence punctuation, not part of the path.
+            Some(path.trim_end_matches('.'))
+        })
+        .collect()
+}
+
+#[test]
+fn crate_path_extraction_handles_links_suffixes_and_globs() {
+    let text = "See [`crates/a/src/lib.rs`](../crates/a/src/lib.rs), crates/b/src/. \
+                [1] crates/c/src/mod.rs:12-48 and crates/d/src/*.rs or crates/e/{x,y}.rs, \
+                not https://crates.io/crates/serde or my-crates/f.";
+    assert_eq!(
+        referenced_crate_paths(text),
+        [
+            "crates/a/src/lib.rs",
+            "crates/a/src/lib.rs",
+            "crates/b/src/",
+            "crates/c/src/mod.rs",
+            "crates/d/src/",
+            "crates/e/",
+        ]
+    );
+}
+
+#[test]
+fn documented_crate_paths_exist() {
+    let root = workspace_root();
+
+    // Root and `docs/` Markdown is discovered so that new guides are covered.
+    let mut docs = vec![root.join("fuzz/README.md")];
+    for dir in [root.clone(), root.join("docs")] {
+        let entries = fs::read_dir(&dir)
+            .unwrap_or_else(|err| panic!("failed to list {}: {err}", dir.display()));
+        for entry in entries {
+            let path = entry.expect("readable directory entry").path();
+            if path.extension().is_some_and(|ext| ext == "md") {
+                docs.push(path);
+            }
+        }
+    }
+    docs.sort();
+
+    let mut checked = 0usize;
+    let mut missing = Vec::new();
+    for doc in &docs {
+        for (index, line) in read_text(doc).lines().enumerate() {
+            for path in referenced_crate_paths(line) {
+                checked += 1;
+                if !root.join(path).exists() {
+                    let doc = doc.strip_prefix(&root).unwrap_or(doc);
+                    missing.push(format!("{}:{}: {path}", doc.display(), index + 1));
+                }
+            }
+        }
+    }
+
+    assert!(checked > 0, "expected the docs to reference crates/ paths");
+    assert!(
+        missing.is_empty(),
+        "docs reference crates/ paths that do not exist:\n{}",
+        missing.join("\n")
+    );
 }

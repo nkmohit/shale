@@ -850,3 +850,263 @@ fn titlebar_and_composer_model_pickers_open_filterable_grouped_popover(cx: &mut 
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn command_palette_search_conversations_enter_focuses_global_search_without_creating_chat(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.search_query.clear();
+    let initial_conv_count = state.conversations.len();
+    let initial_active_conv_id = state.active_conversation_id();
+    assert!(
+        initial_active_conv_id.is_some(),
+        "expected populated active conversation"
+    );
+
+    let (handle, view, commands) = mount_window(cx, state);
+
+    // Seed an existing composer draft and render initial frame.
+    cx.update_window(handle.into(), |_, window, cx| {
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| s.set_value("existing draft", window, cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // 1) Open Command Palette via Cmd/Ctrl-K (separate update_window flushes effects like OS input).
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.press(&mod_shortcut("k"), cx);
+        assert!(view.read(cx).state().command_palette_open);
+        assert!(
+            view.read(cx)
+                .palette_input()
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+    })
+    .unwrap();
+
+    // 2) Type "Search conversations" via keyboard and verify it is the selected row.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.input("Search conversations", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("palette-row-0").label(),
+            Some("Search conversations")
+        );
+    })
+    .unwrap();
+
+    // 3) Press Return ONCE and exit update_window so GPUI flushes all queued InputEvent effects.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.press("enter", cx);
+    })
+    .unwrap();
+
+    // 4) Verify Global Search is open & focused (NOT composer), no new chat was created,
+    //    active conversation & draft survived, and immediate typing goes into Global Search.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let root = view.read(cx);
+        assert!(!root.state().command_palette_open);
+        assert!(root.state().global_search_open);
+        assert!(window.try_find("shale-global-search").is_some());
+        assert!(
+            root.state().pending_create_request_id.is_none(),
+            "running Search conversations must not start a new conversation"
+        );
+        assert_eq!(
+            root.state().active_conversation_id(),
+            initial_active_conv_id,
+            "active conversation must remain intact"
+        );
+        assert_eq!(root.state().conversations.len(), initial_conv_count);
+        assert!(
+            root.global_search_input()
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window),
+            "Global Search input must own keyboard focus"
+        );
+        assert!(
+            !root
+                .composer_input()
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window),
+            "Composer must NOT steal focus when opening Global Search"
+        );
+
+        let create_count = commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| matches!(c, AppCommand::CreateConversation { .. }))
+            .count();
+        assert_eq!(
+            create_count, 0,
+            "expected zero CreateConversation commands after running Search conversations"
+        );
+
+        // Immediately type "xyz" without clicking anywhere.
+        window.input("xyz", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // 5) After effects flush from typing "xyz", verify query landed in Global Search and
+    //    composer draft remained untouched.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let root = view.read(cx);
+        assert_eq!(root.global_search_input().read(cx).value().as_ref(), "xyz");
+        assert_eq!(root.state().search_query, "xyz");
+        assert_eq!(
+            root.composer_input().read(cx).value().as_ref(),
+            "existing draft",
+            "previous composer draft must remain unchanged"
+        );
+        assert_eq!(
+            root.state().active_conversation_id(),
+            initial_active_conv_id
+        );
+        assert_eq!(root.state().conversations.len(), initial_conv_count);
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    let create_count = cmds
+        .iter()
+        .filter(|c| matches!(c, AppCommand::CreateConversation { .. }))
+        .count();
+    assert_eq!(create_count, 0);
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, AppCommand::SearchConversations { query, .. } if query == "xyz")),
+        "expected SearchConversations command for typed query 'xyz'"
+    );
+}
+
+#[gpui_kit::test]
+fn command_palette_enter_executes_selected_action_exactly_once_after_effect_flush(
+    cx: &mut TestAppContext,
+) {
+    let state = demo_showcase_state();
+    let initial_active_conv_id = state.active_conversation_id();
+    let (handle, view, commands) = mount_window(cx, state);
+
+    // 1) Running "Open 4-Model Arena" via Return must stay in Arena mode and not create a chat.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press(&mod_shortcut("k"), cx);
+    })
+    .unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.input("Open 4-Model Arena", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("palette-row-0").label(),
+            Some("Open 4-Model Arena")
+        );
+    })
+    .unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let root = view.read(cx);
+        assert!(!root.state().command_palette_open);
+        assert_eq!(root.state().mode, AppMode::Arena);
+        assert_eq!(
+            root.state().active_conversation_id(),
+            initial_active_conv_id
+        );
+    })
+    .unwrap();
+    assert_eq!(
+        commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| matches!(c, AppCommand::CreateConversation { .. }))
+            .count(),
+        0
+    );
+
+    // 2) Running "New chat" via Return must emit CreateConversation exactly once (never twice).
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.press(&mod_shortcut("k"), cx);
+    })
+    .unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.input("New chat", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("palette-row-0").label(), Some("New chat"));
+    })
+    .unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().command_palette_open);
+    })
+    .unwrap();
+    assert_eq!(
+        commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| matches!(c, AppCommand::CreateConversation { .. }))
+            .count(),
+        1,
+        "running New chat once from Cmd-K must emit exactly one CreateConversation command"
+    );
+}
+
+#[gpui_kit::test]
+fn global_search_enter_jumps_to_hit_exactly_once_after_effect_flush(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        view.update(cx, |v, cx| v.open_global_search(window, cx));
+        window.render_frame(cx);
+        assert!(view.read(cx).state().global_search_open);
+        assert!(
+            view.read(cx)
+                .global_search_input()
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+    })
+    .unwrap();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.press("enter", cx);
+    })
+    .unwrap();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().global_search_open);
+    })
+    .unwrap();
+
+    let select_count = commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| matches!(c, AppCommand::SelectConversation { .. }))
+        .count();
+    assert_eq!(
+        select_count, 1,
+        "pressing Return in Global Search must emit SelectConversation exactly once"
+    );
+}
