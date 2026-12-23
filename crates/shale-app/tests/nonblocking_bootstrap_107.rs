@@ -185,6 +185,8 @@ async fn commands_process_immediately_while_bootstrap_keychain_probe_blocks() {
 
     handle
         .send(AppCommand::SearchConversations {
+            window_id: shale_core::WindowId::new(),
+            request_seq: 1,
             query: "searchable_bootstrap_needle_107".to_owned(),
             limit: 10,
         })
