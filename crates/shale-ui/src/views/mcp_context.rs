@@ -15,7 +15,7 @@ use shale_core::{
 };
 
 use super::ShaleRootView;
-use crate::state::PendingMcpRequest;
+use crate::state::{PendingMcpRequest, text_below_draft};
 
 /// Pause in typing before suggestions are requested.
 const COMPLETION_DEBOUNCE: Duration = Duration::from_millis(150);
@@ -422,14 +422,23 @@ impl ShaleRootView {
             CoreEvent::McpContextReady {
                 request_id,
                 composer_text,
-                attachments,
+                mut attachments,
                 warnings,
             } => {
-                let label = self.state.take_mcp_request(request_id)?;
-                self.state.composer_attachments.extend(attachments);
-                if let Some(text) = composer_text {
-                    self.append_to_composer(&text, window, cx);
-                }
+                let label = if let Some(label) = self.state.take_mcp_request(request_id) {
+                    self.state.composer_attachments.extend(attachments);
+                    if let Some(text) = composer_text {
+                        self.append_to_composer(&text, window, cx);
+                    }
+                    label
+                } else {
+                    // Edit & Branch may hold the composer that asked for this reply.
+                    self.state.add_mcp_reply_to_stashed_draft(
+                        request_id,
+                        composer_text.as_deref(),
+                        &mut attachments,
+                    )?
+                };
                 if !warnings.is_empty() {
                     self.state.push_notification(
                         NotificationLevel::Warning,
@@ -439,7 +448,10 @@ impl ShaleRootView {
                 }
             }
             CoreEvent::McpContextFailed { request_id, error } => {
-                let label = self.state.take_mcp_request(request_id)?;
+                let label = self.state.take_mcp_request(request_id).or_else(|| {
+                    self.state
+                        .add_mcp_reply_to_stashed_draft(request_id, None, &mut Vec::new())
+                })?;
                 self.state
                     .push_notification(NotificationLevel::Warning, label, error);
             }
@@ -473,16 +485,9 @@ impl ShaleRootView {
     fn append_to_composer(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.composer_input.update(cx, |input, cx| {
             let current = input.value();
-            let separator = if current.is_empty() || current.ends_with("\n\n") {
-                ""
-            } else if current.ends_with('\n') {
-                "\n"
-            } else {
-                "\n\n"
-            };
             let selections = input.selections();
             input.set_selected_range(current.len()..current.len(), cx);
-            input.insert(format!("{separator}{text}"), window, cx);
+            input.insert(text_below_draft(&current, text), window, cx);
             input.set_selections(selections, cx);
         });
     }

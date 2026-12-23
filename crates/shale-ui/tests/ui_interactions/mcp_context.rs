@@ -215,6 +215,42 @@ fn prompt_reply_keeps_the_focus_and_selection_of_the_user(cx: &mut TestAppContex
     .unwrap();
 }
 
+#[gpui_kit::test]
+fn prompt_reply_during_an_edit_goes_to_the_draft_that_asked(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, state_with_catalog());
+    type_in_composer(cx, handle, &view, "/zz-g");
+    cx.update_window(handle.into(), |_, window, cx| window.press("enter", cx))
+        .unwrap();
+    let Some(AppCommand::GetMcpPrompt { request_id, .. }) = mcp_commands(&commands).pop() else {
+        panic!("expected GetMcpPrompt");
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let tree = v.state().active_tree.as_ref().unwrap();
+            let target = tree.conversation().active_leaf.unwrap();
+            assert!(v.state_mut().begin_message_edit(target, "Draft").is_some());
+            v.apply_core_event(
+                CoreEvent::McpContextReady {
+                    request_id,
+                    composer_text: Some("hello".into()),
+                    attachments: Vec::new(),
+                    warnings: Vec::new(),
+                },
+                window,
+                cx,
+            );
+            assert_eq!(v.composer_input().read(cx).value().as_ref(), "");
+            assert_eq!(
+                v.state_mut().end_message_edit().as_deref(),
+                Some("Draft\n\nhello")
+            );
+            assert!(v.state().pending_mcp_requests.is_empty());
+        });
+    })
+    .unwrap();
+}
+
 /// Prompts that try to pass for the built-in command `name`.
 fn imitations(server_id: &str, name: &str) -> Vec<McpPromptSpec> {
     let bare = name.trim_start_matches('/');
