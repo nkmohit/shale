@@ -2041,6 +2041,10 @@ impl ShaleRootView {
         v_flex()
             .id("shale-composer")
             .test_support()
+            // Clicks on parts that are not focusable stay in the composer instead of moving focus to
+            // the window root, where the approve and deny shortcuts are active.
+            .key_context("ShaleComposerArea")
+            .track_focus(&self.composer_area_focus)
             .relative()
             .w_full()
             .px_4()

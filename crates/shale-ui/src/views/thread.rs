@@ -1440,13 +1440,15 @@ fn render_tool_call_card(
     let mono = cx.theme().mono_font_family.clone();
     let tc_id = tc.id;
     let is_pending = tc.approval == ToolApprovalState::Pending;
-    // While a draft has focus the shortcut keys edit or send it, so do not advertise them. The
-    // chips keep their space: a click on a button moves focus, and the button must not shift
-    // between mouse down and mouse up.
-    let hide_shortcut_chips = view.read(cx).is_editing_composer_draft(window, cx);
-    let shortcut_chip = move |label: &'static str, cx: &App| {
+    // Only advertise the shortcut keys while they really answer this call. The chips keep their
+    // space: a click on a button moves focus, and the button must not shift between mouse down
+    // and mouse up.
+    let show_shortcut_chips = view.read(cx).approval_hints_visible;
+    let shortcut_chip = move |id: &'static str, label: &'static str, cx: &App| {
         div()
-            .when(hide_shortcut_chips, |this| this.invisible())
+            .id(id)
+            .test_support()
+            .when(!show_shortcut_chips, |this| this.invisible())
             .child(kbd_chip(label, cx))
     };
 
@@ -1795,7 +1797,11 @@ fn render_tool_call_card(
                                     }),
                             )
                             .when(is_primary_pending, |this| {
-                                this.child(shortcut_chip(platform_shortcut("⌘⌫", "Ctrl+Bksp"), cx))
+                                this.child(shortcut_chip(
+                                    "mcp-deny-shortcut",
+                                    platform_shortcut("⌘⌫", "Ctrl+Bksp"),
+                                    cx,
+                                ))
                             })
                             .child(
                                 Button::new(approve_id)
@@ -1810,7 +1816,11 @@ fn render_tool_call_card(
                                     }),
                             )
                             .when(is_primary_pending, |this| {
-                                this.child(shortcut_chip(platform_shortcut("⌘↵", "Ctrl+↵"), cx))
+                                this.child(shortcut_chip(
+                                    "mcp-approve-shortcut",
+                                    platform_shortcut("⌘↵", "Ctrl+↵"),
+                                    cx,
+                                ))
                             }),
                     ),
             )
