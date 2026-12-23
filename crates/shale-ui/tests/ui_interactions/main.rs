@@ -45,5 +45,6 @@ mod settings;
 mod settings_mcp;
 mod settings_prompts;
 mod sidebar;
+mod startup_error;
 mod themes_and_accessibility;
 mod toasts;

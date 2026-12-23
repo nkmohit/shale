@@ -41,5 +41,6 @@ tracing-subscriber.workspace = true
 x11rb = "0.13.2"
 
 [dev-dependencies]
+rusqlite.workspace = true
 shale-bench = { path = "../shale-bench" }
 tempfile.workspace = true

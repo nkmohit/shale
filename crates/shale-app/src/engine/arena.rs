@@ -27,14 +27,65 @@ pub(super) struct ArenaRun {
 pub(super) struct ArenaColumnGuard {
     state: Arc<EngineState>,
     session_id: ArenaSessionId,
+    column_index: usize,
     finished: bool,
+}
+
+impl ArenaColumnGuard {
+    pub(super) fn new(
+        state: Arc<EngineState>,
+        session_id: ArenaSessionId,
+        column_index: usize,
+    ) -> Self {
+        Self {
+            state,
+            session_id,
+            column_index,
+            finished: false,
+        }
+    }
+}
+
+/// Registers `session` as a running Arena without starting its columns.
+#[cfg(test)]
+pub(super) fn register_test_run(state: &EngineState, session: ArenaSession) {
+    let run = ArenaRun {
+        remaining_columns: session.columns.len(),
+        cancel: CancellationToken::new(),
+        persist_lock: Arc::new(AsyncMutex::new(())),
+        session,
+    };
+    if let Ok(mut arenas) = state.active_arenas.lock() {
+        arenas.insert(run.session.id, run);
+    }
 }
 
 impl Drop for ArenaColumnGuard {
     fn drop(&mut self) {
-        if !self.finished {
-            self.state.decrement_arena_column(self.session_id);
+        if self.finished {
+            return;
         }
+        if std::thread::panicking()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            // The panicking column can no longer report its own result, so finish
+            // it from a fresh task. That task's guard takes over the bookkeeping.
+            let mut guard = Self::new(Arc::clone(&self.state), self.session_id, self.column_index);
+            runtime.spawn(async move {
+                let state = Arc::clone(&guard.state);
+                let completion = ArenaColumnCompletion {
+                    session_id: guard.session_id,
+                    column_index: guard.column_index,
+                    usage: None,
+                    latency: None,
+                    cost_usd: None,
+                    status: MessageStatus::Error(STREAM_PANIC_ERROR.to_owned()),
+                };
+                finish_arena_column(&state, completion, &mut guard).await;
+            });
+            return;
+        }
+        self.state.decrement_arena_column(self.session_id);
     }
 }
 
@@ -127,11 +178,7 @@ pub(super) async fn run_arena_column(
     target: ArenaTarget,
     cancel: CancellationToken,
 ) {
-    let mut guard = ArenaColumnGuard {
-        state: Arc::clone(&state),
-        session_id,
-        finished: false,
-    };
+    let mut guard = ArenaColumnGuard::new(Arc::clone(&state), session_id, column_index);
 
     if cancel.is_cancelled() {
         finish_arena_column(

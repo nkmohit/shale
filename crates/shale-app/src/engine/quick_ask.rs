@@ -36,6 +36,12 @@ impl Drop for QuickAskGuard {
         {
             *slot = None;
         }
+        if std::thread::panicking() {
+            self.state.emit(CoreEvent::QuickAskError {
+                request_id: self.request_id,
+                error: STREAM_PANIC_ERROR.to_owned(),
+            });
+        }
     }
 }
 

@@ -39,6 +39,18 @@ The `shale` desktop binary includes a zero-dependency command-line parser (`shal
 | Usage help | `-h`, `--help` | Prints CLI usage text and exits cleanly (`CliAction::PrintHelp`). |
 | Version info | `-V`, `--version` | Prints `shale <CARGO_PKG_VERSION>` and exits (`CliAction::PrintVersion`). |
 
+### Diagnostics and Fatal Startup Errors (`shale-app/src/diagnostics/`, `shale-app/src/startup.rs`)
+
+Launches from Finder, the Start menu, or a `.desktop` file have no visible stderr, so Shale also writes to `<data_dir>/shale/logs/`. If that folder is not writable it uses `<cache_dir>/shale/logs/`, and `SHALE_LOG_DIR` overrides both.
+
+- `shale.log` receives `INFO` and above from Shale's own crates and rotates at 2 MiB (two older files are kept). `RUST_LOG` affects stderr only.
+- `crash-<UTC time>-<pid>-<n>.log` is written for each panic (at most 5 per process and 10 in total) with the thread, source location, and backtrace.
+- Text fields are withheld unless `diagnostics/log_file.rs` lists them, errors are reduced to their leading description, and panic messages formatted at runtime are dropped, because any of these can quote conversation text or a credential.
+
+All build profiles use `panic = "unwind"`. A panic in an engine task ends only that task: the engine shows a notification naming the crash report, an interrupted response keeps its text and ends with `CoreEvent::StreamError`, and `Store` rolls back an open transaction. A panic on the UI thread still ends the app, after the crash report is written.
+
+When the database, demo data, or Tokio runtime cannot be set up, `prepare_startup` writes the error to stderr and `shale.log` and passes it to a `StartupErrorPresenter`, which opens a small window with an **Open data folder** button. The process then exits with status 1.
+
 ---
 
 ## System Data Flow

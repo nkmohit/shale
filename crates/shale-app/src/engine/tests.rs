@@ -501,3 +501,134 @@ async fn prompt_template_handlers_persist_and_emit_events() {
         other => panic!("expected PromptTemplatesUpdated, got {other:?}"),
     }
 }
+
+/// Waits for the first event accepted by `matches`.
+async fn next_event(
+    events: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    matches: impl Fn(&CoreEvent) -> bool,
+) -> CoreEvent {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = events.recv().await.expect("event channel open");
+            if matches(&event) {
+                return event;
+            }
+        }
+    })
+    .await
+    .expect("expected event before timeout")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn panicking_stream_task_keeps_received_text_and_reports_stream_error() {
+    let (state, mut event_rx) = test_engine_state();
+    let conv = Conversation::new("Stream panic");
+    let conv_id = conv.id;
+    state.store.create_conversation(&conv).expect("create conv");
+    let asst = Message::assistant(
+        conv_id,
+        None,
+        ProviderKind::OpenAiCompatible,
+        "mock-model",
+        "",
+        MessageStatus::Streaming,
+    );
+    let asst_id = asst.id;
+    state.store.insert_message(&asst).expect("insert assistant");
+
+    let suppress_events = Arc::new(AtomicBool::new(false));
+    let persist_lock = Arc::new(AsyncMutex::new(()));
+    let (done_tx, mut done_rx) = watch::channel(false);
+    state.register_conversation_stream(
+        conv_id,
+        asst_id,
+        CancellationToken::new(),
+        done_tx.clone(),
+        Arc::clone(&suppress_events),
+        Arc::clone(&persist_lock),
+    );
+
+    let task_state = Arc::clone(&state);
+    let joined = tokio::spawn(async move {
+        let _guard = super::streaming::ActiveStreamGuard {
+            state: Arc::clone(&task_state),
+            conversation_id: conv_id,
+            message_id: asst_id,
+            done_tx,
+            initial_message: asst,
+            suppress_events,
+            persist_lock,
+        };
+        task_state.record_stream_delta_and_emit(conv_id, asst_id, "partial answer".into(), None);
+        std::panic::resume_unwind(Box::new("parser bug"));
+    })
+    .await;
+    assert!(joined.is_err_and(|err| err.is_panic()));
+
+    let event = next_event(&mut event_rx, |e| {
+        matches!(e, CoreEvent::StreamError { .. })
+    })
+    .await;
+    assert!(matches!(
+        event,
+        CoreEvent::StreamError { message_id, .. } if message_id == asst_id
+    ));
+    done_rx
+        .wait_for(|done| *done)
+        .await
+        .expect("waiting commands are released");
+    assert!(
+        !state
+            .streams
+            .lock()
+            .expect("lock streams")
+            .active
+            .contains_key(&conv_id)
+    );
+
+    let tree = state.store.load_tree(conv_id).expect("load tree");
+    let saved = tree.get(asst_id).expect("assistant message saved");
+    assert_eq!(saved.content, "partial answer");
+    assert_eq!(
+        saved.status,
+        MessageStatus::Error(STREAM_PANIC_ERROR.to_owned())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn panicking_arena_column_finishes_with_an_error() {
+    let (state, mut event_rx) = test_engine_state();
+    let session = shale_core::ArenaSession::new(
+        "Compare",
+        vec![shale_core::ArenaColumn::new(
+            ProviderKind::OpenAiCompatible,
+            "mock-model",
+            ModelParams::default(),
+        )],
+    )
+    .expect("arena session");
+    let session_id = session.id;
+    super::arena::register_test_run(&state, session);
+
+    let task_state = Arc::clone(&state);
+    let joined = tokio::spawn(async move {
+        let _guard = super::arena::ArenaColumnGuard::new(task_state, session_id, 0);
+        std::panic::resume_unwind(Box::new("parser bug"));
+    })
+    .await;
+    assert!(joined.is_err_and(|err| err.is_panic()));
+
+    let event = next_event(&mut event_rx, |e| {
+        matches!(e, CoreEvent::ArenaColumnFinished { .. })
+    })
+    .await;
+    assert!(matches!(
+        event,
+        CoreEvent::ArenaColumnFinished {
+            column_index: 0,
+            status: MessageStatus::Error(_),
+            ..
+        }
+    ));
+    assert!(state.active_arenas.lock().expect("lock arenas").is_empty());
+}

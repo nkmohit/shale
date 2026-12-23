@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 
 mod packaging_and_manifests;
+mod panic_strategy;
 mod signing_and_workflow;
 
 const RELEASE_WORKFLOW: &str = include_str!("../../../../.github/workflows/release.yml");

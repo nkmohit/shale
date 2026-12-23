@@ -1,12 +1,19 @@
 //! Desktop runtime, CLI, process RSS telemetry, demo seeder, and async
 //! background engine for Shale.
 
+// The engine reports failures from panicking tasks and keeps running, which only
+// works when panics unwind. `panic = "abort"` would silently disable all of it.
+#[cfg(not(panic = "unwind"))]
+compile_error!("shale-app requires `panic = \"unwind\"` in every build profile");
+
 pub mod cli;
 pub mod demo;
+pub mod diagnostics;
 pub mod engine;
 pub mod hotkey;
 pub mod portal_dbus;
 pub mod rss;
+pub mod startup;
 
 pub use cli::{
     APP_VERSION, BENCH_READY_FILE_ENV, CliAction, CliConfig, bench_ready_file_from_env,

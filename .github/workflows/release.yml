@@ -106,7 +106,6 @@ jobs:
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
           RUST_TARGET: ${{ matrix.target }}
-          RUSTFLAGS: "-C force-unwind-tables=no"
         run: cargo build --release -p shale-app --locked --target "${RUST_TARGET}"
 
       - name: Download THIRD_PARTY_LICENSES
@@ -323,7 +322,7 @@ jobs:
 
       - name: Build release binary
         env:
-          RUSTFLAGS: "-C link-arg=-fuse-ld=mold -C force-unwind-tables=no"
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
         run: cargo build --release -p shale-app --locked --target x86_64-unknown-linux-gnu
 
       - name: Download THIRD_PARTY_LICENSES
@@ -417,7 +416,6 @@ jobs:
 
       - name: Build release binary
         shell: bash
-        # x86_64-pc-windows-msvc requires SEH unwind tables; do not pass -C force-unwind-tables=no.
         run: cargo build --release -p shale-app --locked --target x86_64-pc-windows-msvc
 
       - name: Generate Windows application icon
@@ -660,7 +658,7 @@ jobs:
 
       - name: Build stripped release binary
         env:
-          RUSTFLAGS: "-C link-arg=-fuse-ld=mold -C force-unwind-tables=no"
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
         run: cargo build --release -p shale-app --locked
 
       - name: Enforce release download size budget (< 30 MB compressed, < 60 MB raw)

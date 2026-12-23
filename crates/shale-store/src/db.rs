@@ -3,7 +3,7 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use shale_core::SecretStore;
@@ -448,13 +448,36 @@ impl ReadPool {
             match self.conns[idx].try_lock() {
                 Ok(guard) => return Ok(guard),
                 Err(TryLockError::WouldBlock) => continue,
-                Err(TryLockError::Poisoned(_)) => return Err(StoreError::LockPoisoned),
+                Err(TryLockError::Poisoned(poisoned)) => {
+                    return recover_connection(&self.conns[idx], poisoned);
+                }
             }
         }
-        self.conns[start]
-            .lock()
-            .map_err(|_| StoreError::LockPoisoned)
+        lock_connection(&self.conns[start])
     }
+}
+
+fn lock_connection(connection: &Mutex<Connection>) -> StoreResult<MutexGuard<'_, Connection>> {
+    connection
+        .lock()
+        .or_else(|poisoned| recover_connection(connection, poisoned))
+}
+
+/// Makes a connection usable again after a panic while it was locked.
+///
+/// SQLite itself is unaffected by the unwinding; the only state that can be left
+/// behind is an open transaction, which is rolled back. Without this, one panic
+/// would make every later database call fail until restart.
+fn recover_connection<'a>(
+    connection: &'a Mutex<Connection>,
+    poisoned: PoisonError<MutexGuard<'a, Connection>>,
+) -> StoreResult<MutexGuard<'a, Connection>> {
+    let guard = poisoned.into_inner();
+    if !guard.is_autocommit() && guard.execute_batch("ROLLBACK").is_err() {
+        return Err(StoreError::LockPoisoned);
+    }
+    connection.clear_poison();
+    Ok(guard)
 }
 
 /// Setting flag recording that built-in presets were seeded once.
@@ -600,7 +623,7 @@ impl Store {
     }
 
     fn lock(&self) -> StoreResult<MutexGuard<'_, Connection>> {
-        self.conn.lock().map_err(|_| StoreError::LockPoisoned)
+        lock_connection(&self.conn)
     }
 
     /// Runs `f` with exclusive access to the primary (writer) connection.
@@ -716,8 +739,46 @@ mod tests {
     use shale_core::{Conversation, Message, MessageStatus, ProviderKind, TokenUsage};
     use tempfile::tempdir;
 
-    use super::Store;
+    use super::{Store, StoreResult};
     use crate::MemorySecretStore;
+
+    #[test]
+    fn a_panic_while_using_a_connection_does_not_disable_the_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(
+            dir.path().join("panic.db"),
+            Arc::new(MemorySecretStore::new()),
+        )
+        .expect("open store");
+        store.set_setting("kept", "1").expect("write before panic");
+
+        let write_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.with_conn(|conn| -> StoreResult<()> {
+                conn.execute_batch("BEGIN IMMEDIATE; DELETE FROM app_settings;")?;
+                std::panic::resume_unwind(Box::new("importer bug"));
+            })
+        }));
+        assert!(write_panic.is_err());
+        let read_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.with_read_conn(|_| -> StoreResult<()> {
+                std::panic::resume_unwind(Box::new("reader bug"));
+            })
+        }));
+        assert!(read_panic.is_err());
+
+        assert_eq!(
+            store
+                .get_setting("kept")
+                .expect("read after panic")
+                .as_deref(),
+            Some("1"),
+            "the interrupted transaction must be rolled back"
+        );
+        store.set_setting("later", "2").expect("write after panic");
+        for _ in 0..8 {
+            store.schema_version().expect("every pooled reader works");
+        }
+    }
 
     #[test]
     fn reads_proceed_while_store_write_mutex_and_tx_are_held() {

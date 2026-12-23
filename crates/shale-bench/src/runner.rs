@@ -199,8 +199,27 @@ impl CiSuiteReport {
     }
 }
 
+/// Fails unless a panicking blocking task surfaces as a `JoinError`.
+///
+/// `cargo test` always unwinds, so this runs in the benchmark binary instead: CI
+/// builds it with the same release profile as the desktop app. With
+/// `panic = "abort"` this ends the whole process.
+async fn ensure_task_panics_are_recoverable() -> Result<()> {
+    // `resume_unwind` skips the panic hook, which keeps CI logs free of a scary message.
+    let outcome = tokio::task::spawn_blocking(|| {
+        std::panic::resume_unwind(Box::new("panic recovery probe"));
+    })
+    .await;
+    anyhow::ensure!(
+        outcome.is_err_and(|err| err.is_panic()),
+        "a panicking task was not reported as a recoverable JoinError"
+    );
+    Ok(())
+}
+
 /// Executes all deterministic CI performance gates and returns a [`CiSuiteReport`].
 pub async fn run_ci_suite(config: &CiRunConfig) -> Result<CiSuiteReport> {
+    ensure_task_panics_are_recoverable().await?;
     let hardware = HardwareInfo::detect();
     let mut gates = Vec::with_capacity(13);
 

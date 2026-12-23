@@ -49,6 +49,7 @@ use tokio::runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle, Runtime
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
+use crate::diagnostics::PanicNotice;
 use crate::rss::sample_process_rss_bytes;
 
 use self::arena::ArenaRun;
@@ -105,6 +106,10 @@ const TRUNCATED_TOOL_CALL_REASON: &str = "The model output was cut off by the to
 /// Shown when tool arguments are not a JSON object and the call is not run.
 const INVALID_TOOL_ARGUMENTS_REASON: &str =
     "Tool call arguments were incomplete or not a JSON object. The tool was not executed.";
+
+/// Shown on a response whose streaming task panicked.
+const STREAM_PANIC_ERROR: &str =
+    "An internal error interrupted this response. The text received so far was kept.";
 
 /// Shown when a content filter aborted the turn before tool calls can be trusted.
 const FILTERED_TOOL_CALL_REASON: &str =
@@ -503,6 +508,13 @@ impl ShaleEngine {
             }
         });
 
+        // Tell the user about panics in any background task. The `JoinError` branches
+        // throughout the engine log the failed operation, but many tasks are detached.
+        rt.spawn(report_panics_to_user(
+            Arc::clone(&state),
+            crate::diagnostics::subscribe_panic_notices(),
+        ));
+
         // Dedicated single-flight latest-wins search worker (caps concurrent searches to 1).
         let search_state = Arc::clone(&state);
         rt.spawn(async move {
@@ -526,6 +538,37 @@ impl ShaleEngine {
             runtime: None,
         };
         (handle, event_rx)
+    }
+}
+
+async fn report_panics_to_user(
+    state: Arc<EngineState>,
+    mut notices: broadcast::Receiver<PanicNotice>,
+) {
+    loop {
+        let notice = tokio::select! {
+            biased;
+            _ = state.shutdown.cancelled() => break,
+            received = notices.recv() => match received {
+                Ok(notice) => notice,
+                // Missed notices are duplicates as far as the user is concerned.
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
+        };
+        let details = notice.crash_report.map_or_else(String::new, |path| {
+            format!(
+                " A crash report without message text was saved to {}.",
+                path.display()
+            )
+        });
+        state.notify(
+            NotificationLevel::Error,
+            "Background Task Failed",
+            format!(
+                "An internal error stopped a background task, so its last operation may be incomplete.{details} Restart Shale if something stops responding."
+            ),
+        );
     }
 }
 

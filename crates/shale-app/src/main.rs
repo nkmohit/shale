@@ -3,26 +3,29 @@
 extern crate gpui_kit as gpui;
 
 mod app_lifecycle;
+mod startup_error_window;
 mod window_bridge;
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use shale_app::cli::open_store_with_recovery;
+use shale_app::diagnostics::{self, Diagnostics};
+use shale_app::startup::{StartupResources, prepare_startup};
 use shale_app::{
     CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig, ShaleEngine, help_text, parse_args,
-    seed_demo_data, version_text,
+    version_text,
 };
 use shale_core::{AppCommand, ConversationId, SecretStore};
 use shale_store::secrets::DeferredSecretStore;
 use shale_ui::{CommandCallback, NewWindowCallback, apply_shale_dark, register_keybindings};
-use tokio::runtime::Builder as RuntimeBuilder;
 use tokio::sync::mpsc;
 
 use crate::app_lifecycle::{
     SHALE_BENCH_READY_FILE_ENV, ShutdownCoordinator, bench_ready_file_path,
 };
+use crate::startup_error_window::WindowStartupErrorPresenter;
 use crate::window_bridge::{
     PrimaryWindowBridgeConfig, SecondaryWindowBridgeConfig, spawn_primary_window_bridge,
     spawn_secondary_window_loop,
@@ -49,44 +52,27 @@ fn main() -> ExitCode {
         CliAction::Run(cfg) => cfg,
     };
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-
-    if let Err(err) = run_app(config) {
-        eprintln!("shale failed to start: {err}");
-        return ExitCode::FAILURE;
-    }
-
-    ExitCode::SUCCESS
+    let diagnostics = diagnostics::init();
+    run_app(config, &diagnostics)
 }
 
-fn run_app(config: CliConfig) -> anyhow::Result<()> {
+fn run_app(config: CliConfig, diagnostics: &Diagnostics) -> ExitCode {
     // Launch OS keychain availability probe off the UI/startup thread so a
     // locked keychain prompt or slow Secret Service daemon never stalls startup.
     let deferred_secrets = DeferredSecretStore::spawn_probe();
     let secrets: Arc<dyn SecretStore> = Arc::clone(&deferred_secrets) as Arc<dyn SecretStore>;
 
     let db_path = config.resolved_db_path();
-    let opened = open_store_with_recovery(&db_path, Arc::clone(&secrets))?;
+    let Ok(StartupResources { opened, runtime }) = prepare_startup(
+        &config,
+        Arc::clone(&secrets),
+        diagnostics,
+        &WindowStartupErrorPresenter,
+    ) else {
+        return ExitCode::FAILURE;
+    };
     let store = opened.store;
     let recovery_notice = opened.recovery_notice;
-
-    if config.demo_seed {
-        let seeded = seed_demo_data(&store)?;
-        if seeded > 0 {
-            tracing::info!(seeded, "seeded demo conversations into local database");
-        }
-    }
-
-    let runtime = RuntimeBuilder::new_multi_thread()
-        .worker_threads(4)
-        .thread_name("shale-engine")
-        .enable_all()
-        .build()?;
 
     let engine_cfg = EngineConfig {
         rss_poll_interval: Duration::from_secs(1),
@@ -138,71 +124,81 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
     let shutdown = ShutdownCoordinator::new(engine_handle, deferred_hotkey, runtime, store);
     let app_shutdown = Arc::clone(&shutdown);
 
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            register_keybindings(cx);
-            apply_shale_dark(cx);
+    // A panic on the UI thread cannot be recovered, but where it unwinds this far
+    // (Linux) the engine still gets to flush active streams and checkpoint SQLite.
+    // Platform callbacks on macOS and Windows abort instead, after the panic hook
+    // has written the crash report.
+    let run_ui = AssertUnwindSafe(move || {
+        gpui_kit::application()
+            .with_assets(gpui_kit::assets::Assets)
+            .run(move |cx| {
+                gpui_kit::init(cx);
+                register_keybindings(cx);
+                apply_shale_dark(cx);
 
-            // Trigger clean engine shutdown and app exit immediately when the
-            // last window closes (even when idle with no incoming CoreEvents).
-            let close_shutdown = Arc::clone(&app_shutdown);
-            cx.on_window_closed(move |cx, _window_id| {
-                if cx.windows().is_empty() {
-                    close_shutdown.begin_shutdown();
-                    cx.quit();
-                }
-            })
-            .detach();
-
-            // Trigger and await clean engine drain + WAL checkpoint on app quit.
-            let quit_shutdown = Arc::clone(&app_shutdown);
-            cx.on_app_quit(move |cx| {
-                quit_shutdown.begin_shutdown();
-                let waiter = Arc::clone(&quit_shutdown);
-                cx.background_executor().spawn(async move {
-                    waiter.wait_finished();
+                // Trigger clean engine shutdown and app exit immediately when the
+                // last window closes (even when idle with no incoming CoreEvents).
+                let close_shutdown = Arc::clone(&app_shutdown);
+                cx.on_window_closed(move |cx, _window_id| {
+                    if cx.windows().is_empty() {
+                        close_shutdown.begin_shutdown();
+                        cx.quit();
+                    }
                 })
-            })
-            .detach();
+                .detach();
 
-            spawn_secondary_window_loop(
-                cx,
-                SecondaryWindowBridgeConfig {
-                    event_broadcaster,
-                    new_window_rx,
-                    on_command: Arc::clone(&on_command),
-                    on_new_window: Arc::clone(&on_new_window),
-                    rss_atomic: Arc::clone(&rss_atomic),
-                    deferred_secrets: Arc::clone(&deferred_secrets),
-                    ui_stop: app_shutdown.ui_stop_token(),
-                },
-            );
+                // Trigger and await clean engine drain + WAL checkpoint on app quit.
+                let quit_shutdown = Arc::clone(&app_shutdown);
+                cx.on_app_quit(move |cx| {
+                    quit_shutdown.begin_shutdown();
+                    let waiter = Arc::clone(&quit_shutdown);
+                    cx.background_executor().spawn(async move {
+                        waiter.wait_finished();
+                    })
+                })
+                .detach();
 
-            spawn_primary_window_bridge(
-                cx,
-                PrimaryWindowBridgeConfig {
-                    quick_ask,
-                    recovery_notice,
-                    bench_ready_file,
-                    on_command,
-                    on_new_window,
-                    event_rx: primary_event_rx,
-                    hotkey_rx,
-                    deferred_hotkey_inline,
-                    deferred_secrets,
-                    rss_atomic,
-                    integrity_store,
-                    integrity_db_path,
-                    shutdown: app_shutdown,
-                },
-            );
-        });
+                spawn_secondary_window_loop(
+                    cx,
+                    SecondaryWindowBridgeConfig {
+                        event_broadcaster,
+                        new_window_rx,
+                        on_command: Arc::clone(&on_command),
+                        on_new_window: Arc::clone(&on_new_window),
+                        rss_atomic: Arc::clone(&rss_atomic),
+                        deferred_secrets: Arc::clone(&deferred_secrets),
+                        ui_stop: app_shutdown.ui_stop_token(),
+                    },
+                );
+
+                spawn_primary_window_bridge(
+                    cx,
+                    PrimaryWindowBridgeConfig {
+                        quick_ask,
+                        recovery_notice,
+                        bench_ready_file,
+                        on_command,
+                        on_new_window,
+                        event_rx: primary_event_rx,
+                        hotkey_rx,
+                        deferred_hotkey_inline,
+                        deferred_secrets,
+                        rss_atomic,
+                        integrity_store,
+                        integrity_db_path,
+                        shutdown: app_shutdown,
+                    },
+                );
+            });
+    });
+    let ui_result = catch_unwind(run_ui);
 
     // Guarantee engine drain and SQLite WAL checkpoint complete cleanly before
     // process exit even if GPUI's short on_app_quit grace timeout elapsed first.
     shutdown.shutdown_and_wait();
 
-    Ok(())
+    if ui_result.is_err() {
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }
