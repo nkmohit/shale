@@ -689,9 +689,8 @@ impl ShaleRootView {
             |this, state, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     let query = state.read(cx).value().to_string();
-                    this.state.search_query = query.clone();
-                    this.state.global_search_selected = 0;
-                    this.emit_command(AppCommand::SearchConversations { query, limit: 50 });
+                    let cmd = this.state.begin_global_search(query, 50);
+                    this.emit_command(cmd);
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
@@ -702,8 +701,8 @@ impl ShaleRootView {
                         this.open_selected_global_search_hit(window, cx);
                     } else {
                         let query = state.read(cx).value().to_string();
-                        this.state.search_query = query.clone();
-                        this.emit_command(AppCommand::SearchConversations { query, limit: 50 });
+                        let cmd = this.state.begin_global_search(query, 50);
+                        this.emit_command(cmd);
                         cx.notify();
                     }
                 }
@@ -1901,6 +1900,16 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// Clears the sidebar filter and returns focus to its input so the user can type again.
+    pub(crate) fn clear_sidebar_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // `sync_live_input_values` copies the cleared value into the state on the next render.
+        self.sidebar_search_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
     /// Commits an inline rename for either a sidebar folder or conversation.
     pub(crate) fn submit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let new_title = self.rename_input.read(cx).value().trim().to_owned();
@@ -2944,7 +2953,6 @@ impl ShaleRootView {
             }
         };
 
-        let is_edit = self.editing_mcp_server_id.is_some();
         let mut target_changed_with_kept_secrets = false;
         let (id, enabled) = if let Some(edit_id) = self.editing_mcp_server_id.take() {
             let existing = self
@@ -3002,22 +3010,13 @@ impl ShaleRootView {
         if target_changed_with_kept_secrets {
             self.state.push_notification(
                 NotificationLevel::Warning,
-                "MCP server updated (target changed)",
+                "MCP server target changed",
                 format!(
-                    "Saved \"{name}\". Existing secrets were kept for the new target — remove or rotate them if they should not be shared."
+                    "Existing secrets of \"{name}\" are kept for the new target. Remove or rotate them if they should not be shared."
                 ),
             );
-        } else {
-            self.state.push_notification(
-                NotificationLevel::Success,
-                if is_edit {
-                    "MCP server updated"
-                } else {
-                    "MCP server added"
-                },
-                format!("Saved MCP server \"{name}\"."),
-            );
         }
+        // The engine reports success once the keychain has accepted the secrets.
         cx.notify();
     }
 
