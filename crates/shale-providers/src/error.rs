@@ -80,7 +80,8 @@ pub(crate) const fn is_transient_status(status: u16) -> bool {
 
 impl ProviderError {
     /// Builds the error for an upstream status that is not an auth failure,
-    /// keeping the provider's requested wait where the status is transient.
+    /// keeping the provider's requested wait where the status is transient. A
+    /// wait of zero tells the user nothing, so it is dropped.
     pub(crate) fn from_upstream_status(
         status: u16,
         retry_after_secs: Option<u64>,
@@ -91,7 +92,7 @@ impl ProviderError {
                 retry_after_secs,
                 message,
             },
-            (_, Some(retry_after_secs)) if is_transient_status(status) => Self::Overloaded {
+            (_, Some(retry_after_secs @ 1..)) if is_transient_status(status) => Self::Overloaded {
                 status,
                 retry_after_secs,
                 message,
@@ -418,6 +419,10 @@ mod tests {
         assert!(matches!(
             status_error("OpenAI", 500, "", None, None),
             ProviderError::Http { status: 500, .. }
+        ));
+        assert!(matches!(
+            status_error("OpenAI", 503, "", Some(0), None),
+            ProviderError::Http { status: 503, .. }
         ));
     }
 }
