@@ -2,7 +2,9 @@ use super::conversations::{
     handle_create_conversation, handle_fork_conversation, handle_select_conversation,
     handle_switch_branch,
 };
+use super::costs::handle_update_monthly_budget;
 use super::import_export::resolve_export_path;
+use super::mcp::{handle_delete_mcp_server, handle_set_tool_always_allow};
 use super::providers::{ProviderCacheKey, resolve_preset_for_config, select_provider_config};
 use super::settings::{
     handle_delete_prompt_template, handle_record_prompt_template_use, handle_save_prompt_template,
@@ -384,6 +386,7 @@ async fn create_and_fork_conversation_respect_tree_cache_epoch_guards() {
         icon: "sparkles".into(),
         system_prompt: "You are helpful.".into(),
         default_provider: None,
+        default_instance: None,
         default_model: None,
         default_params: ModelParams::default(),
         enabled_mcp_servers: Vec::new(),
@@ -1025,6 +1028,97 @@ fn rejected_tree_insert_drops_outdated_cache_entry() {
     state.append_cached_message_content(conversation_id, MessageId::new(), "x", None);
     state.cache_loaded_tree_if_fresh(tree, stamp);
     assert!(state.cached_tree_clone(conversation_id).is_none());
+}
+
+/// Engine state after a start with one saved `srv::danger_tool` grant.
+fn engine_state_with_saved_grant() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>) {
+    let (state, rx) = test_engine_state();
+    let preferences = AppPreferences {
+        always_allow_tools: vec!["srv::danger_tool".into()],
+        ..AppPreferences::default()
+    };
+    state
+        .store
+        .set_setting_json(PREFERENCES_SETTING_KEY, &preferences)
+        .expect("save preferences");
+    state.set_cached_preferences(&preferences);
+    *state.saved_always_allow.lock().unwrap() = preferences.always_allow_tools;
+    state.mcp.gate().allow_tool_always(
+        "srv",
+        "danger_tool",
+        Some(serde_json::json!({"type": "object"})),
+    );
+    assert_eq!(
+        state.mcp.always_allowed_canonical_keys(),
+        ["srv::danger_tool"]
+    );
+    (state, rx)
+}
+
+/// Asserts that nothing grants a tool: not the stored row, not the approval gate and
+/// not the last preferences sent to the UI, which are returned.
+fn assert_no_always_allow_grant(
+    state: &EngineState,
+    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+) -> AppPreferences {
+    let stored: AppPreferences = state
+        .store
+        .get_setting_json(PREFERENCES_SETTING_KEY)
+        .expect("read preferences")
+        .expect("preferences exist");
+    assert!(stored.always_allow_tools.is_empty());
+    assert!(state.mcp.always_allowed_canonical_keys().is_empty());
+
+    let mut shown = None;
+    while let Ok(event) = rx.try_recv() {
+        if let CoreEvent::PreferencesLoaded { preferences } = event {
+            shown = Some(preferences);
+        }
+    }
+    let shown = shown.expect("PreferencesLoaded event");
+    assert!(shown.always_allow_tools.is_empty());
+    shown
+}
+
+#[tokio::test]
+async fn budget_change_does_not_restore_a_revoked_always_allow_grant() {
+    let (state, mut rx) = engine_state_with_saved_grant();
+    handle_set_tool_always_allow(&state, "srv".into(), "danger_tool".into(), false).await;
+    assert_no_always_allow_grant(&state, &mut rx);
+
+    handle_update_monthly_budget(&state, 42.0, Some(70.0), Some(true)).await;
+    let shown = assert_no_always_allow_grant(&state, &mut rx);
+    assert_eq!(shown.monthly_budget_usd, 42.0);
+    assert_eq!(shown.budget_warning_pct, 70.0);
+    assert!(shown.confirm_over_budget_send);
+}
+
+#[tokio::test]
+async fn budget_change_does_not_restore_grants_of_a_removed_server() {
+    let (state, mut rx) = engine_state_with_saved_grant();
+    handle_delete_mcp_server(&state, "srv".into()).await;
+    assert_no_always_allow_grant(&state, &mut rx);
+
+    handle_update_monthly_budget(&state, 42.0, None, None).await;
+    assert_no_always_allow_grant(&state, &mut rx);
+}
+
+#[test]
+fn select_provider_config_rejects_an_instance_of_another_kind() {
+    let hosted = ProviderConfig::for_kind(ProviderKind::Anthropic);
+    let local = ProviderConfig::for_kind(ProviderKind::Ollama);
+    let configs = [hosted.clone(), local.clone()];
+
+    let err = select_provider_config(&configs, Some(hosted.id), ProviderKind::Ollama)
+        .expect_err("a hosted instance must not serve a request for a local model");
+    assert!(err.to_string().contains("nothing was sent"), "{err}");
+    let err = select_provider_config(&configs, Some(ProviderId::UNRESOLVED), ProviderKind::Ollama)
+        .expect_err("an undecided instance must not be routed by kind");
+    assert!(err.to_string().contains("nothing was sent"), "{err}");
+
+    let (_, chosen) = select_provider_config(&configs, Some(local.id), ProviderKind::Ollama)
+        .expect("matching instance");
+    assert_eq!(chosen.id, local.id);
 }
 
 /// Every user-facing stream must take its response-header deadline from

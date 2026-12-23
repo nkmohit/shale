@@ -25,13 +25,30 @@ pub(super) fn upsert_tool_call_record(list: &mut Vec<ToolCallRecord>, record: To
     }
 }
 
+/// Withdraws the saved grants of `server_id` and resolves once that is done.
+///
+/// MCP server changes run on [`LaneKey::Mcp`]. The preferences row has to be changed on
+/// [`LaneKey::Preferences`], or a save running at the same time could write the grants
+/// back.
+async fn prune_always_allow_on_preferences_lane(state: &Arc<EngineState>, server_id: &str) {
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let lane_state = Arc::clone(state);
+    let server_id = server_id.to_owned();
+    state.enqueue_lane(LaneKey::Preferences, async move {
+        prune_saved_always_allow_for_server(&lane_state, &server_id).await;
+        let _ = done_tx.send(());
+    });
+    // An error means that the engine is shutting down and dropped the task.
+    let _ = done_rx.await;
+}
+
 pub(super) async fn handle_delete_mcp_server(state: &Arc<EngineState>, server_id: String) {
     let store = Arc::clone(&state.store);
     let sid = server_id.clone();
     match tokio::task::spawn_blocking(move || store.delete_mcp_server(&sid)).await {
         Ok(Ok(_)) => {
             state.mcp.remove_server(&server_id).await;
-            prune_saved_always_allow_for_server(state, &server_id).await;
+            prune_always_allow_on_preferences_lane(state, &server_id).await;
             state.emit_mcp_snapshot();
         }
         Ok(Err(err)) => {
@@ -612,7 +629,7 @@ pub(super) async fn handle_save_mcp_server(state: &Arc<EngineState>, config: Mcp
         Ok(Ok(rehydrated)) => {
             let should_connect = rehydrated.enabled;
             state.mcp.upsert_server(rehydrated).await;
-            prune_saved_always_allow_for_server(state, &server_id).await;
+            prune_always_allow_on_preferences_lane(state, &server_id).await;
             state.emit_mcp_snapshot();
             state.notify(
                 NotificationLevel::Success,

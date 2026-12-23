@@ -90,6 +90,16 @@ define_id!(
     /// Unique identifier for a configured model provider.
     ProviderId
 );
+
+impl ProviderId {
+    /// Marks a selection whose provider instance could not be determined.
+    ///
+    /// Never matches a configured provider, so requests that carry it are refused. A
+    /// missing ID would instead let the engine pick any instance of the same kind,
+    /// which may be a hosted service standing in for a local one.
+    pub const UNRESOLVED: Self = Self::from_uuid(Uuid::nil());
+}
+
 define_id!(
     /// Unique identifier for an MCP tool invocation record.
     ToolCallId

@@ -86,7 +86,7 @@ pub use mermaid::{
     MAX_MERMAID_EDGES, MAX_MERMAID_INPUT_BYTES, MAX_MERMAID_LABEL_CHARS, MAX_MERMAID_NESTING,
     MAX_MERMAID_NODES, MermaidError, NodeShape, parse_and_layout_mermaid,
 };
-pub use preset::{AssistantPreset, builtin_presets};
+pub use preset::{AssistantPreset, PresetInstance, builtin_presets};
 pub use prompts::{
     BUILTIN_PROMPT_VARIABLES, PROMPT_LIBRARY_SCHEMA_VERSION, PromptBuiltinContext, PromptCategory,
     PromptError, PromptImportMode, PromptImportReport, PromptLibrary, PromptLibraryExport,

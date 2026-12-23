@@ -34,6 +34,7 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
 mod mcp_security;
+mod preference_and_provider_safety;
 mod preferences_and_import_export;
 mod providers_and_rag;
 

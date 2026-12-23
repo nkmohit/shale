@@ -1816,6 +1816,9 @@ pub struct ShaleUiState {
     pub providers: Vec<ProviderConfig>,
     pub configured_keys: Vec<ProviderKind>,
     pub configured_provider_ids: Vec<ProviderId>,
+    /// `false` until the engine has sent the stored providers. `providers` holds the
+    /// built-in defaults before that.
+    pub providers_loaded: bool,
     pub discovered_runtimes: Vec<DiscoveredRuntimeSummary>,
     pub local_discovery_in_progress: bool,
     pub last_import_summary: Option<ImportSummary>,
@@ -1980,6 +1983,7 @@ impl Default for ShaleUiState {
             providers: ProviderConfig::default_configs(),
             configured_keys: Vec::new(),
             configured_provider_ids: Vec::new(),
+            providers_loaded: false,
             discovered_runtimes: Vec::new(),
             local_discovery_in_progress: false,
             last_import_summary: None,
@@ -2743,8 +2747,10 @@ impl ShaleUiState {
             .position(|m| m.id == self.active_model_id && m.provider_kind == self.active_provider)
             .unwrap_or(0);
         let next = &self.models[(idx + 1) % self.models.len()];
-        self.active_provider = next.provider_kind;
-        self.active_model_id = next.id.clone();
+        let (provider, model_id) = (next.provider_kind, next.id.clone());
+        self.active_provider_id = Some(self.instance_for_kind(provider));
+        self.active_provider = provider;
+        self.active_model_id = model_id;
         self.sync_quick_ask_model();
     }
 
@@ -2786,6 +2792,7 @@ impl ShaleUiState {
     pub fn apply_preset(&mut self, preset: &AssistantPreset) {
         self.active_preset_id = Some(preset.id);
         if let Some(provider) = preset.default_provider {
+            self.active_provider_id = Some(self.instance_for_preset(preset, provider));
             self.active_provider = provider;
         }
         if let Some(model) = &preset.default_model {
@@ -3318,6 +3325,8 @@ impl ShaleUiState {
                 self.providers = providers;
                 self.configured_keys = configured_keys;
                 self.configured_provider_ids = configured_provider_ids;
+                self.providers_loaded = true;
+                self.repair_active_provider_id();
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
                 effect.sync_provider_urls = true;
@@ -3328,6 +3337,8 @@ impl ShaleUiState {
             } => {
                 self.presets = presets;
                 self.active_preset_id = active_preset_id;
+                self.repair_active_provider_id();
+                self.sync_quick_ask_model();
                 effect.sync_model_params = true;
             }
             CoreEvent::PromptTemplatesUpdated { templates } => {
@@ -3372,6 +3383,7 @@ impl ShaleUiState {
                 self.active_provider = preferences.active_provider;
                 self.active_model_id = preferences.active_model_id;
                 self.model_params = preferences.model_params;
+                self.repair_active_provider_id();
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
                 effect.apply_preferences_theme = Some((
@@ -4670,6 +4682,14 @@ impl ShaleUiState {
     #[must_use]
     pub fn resolve_quick_ask_default_model(&self) -> (Option<ProviderId>, ProviderKind, String) {
         let active_pid = self.matching_active_provider_id();
+        if active_pid == Some(ProviderId::UNRESOLVED) {
+            // Another provider must not stand in while the user has to choose one.
+            return (
+                active_pid,
+                self.active_provider,
+                self.active_model_id.clone(),
+            );
+        }
         if !self.active_model_id.trim().is_empty()
             && self.is_provider_ready(active_pid, self.active_provider)
         {
@@ -7790,6 +7810,7 @@ mod tests {
                 icon: "bot".into(),
                 system_prompt: format!("System prompt for slot {slot}"),
                 default_provider: Some(ProviderKind::OpenAi),
+                default_instance: None,
                 default_model: Some(format!("gpt-slot-{slot}")),
                 default_params: ModelParams::default(),
                 enabled_mcp_servers: Vec::new(),

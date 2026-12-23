@@ -63,11 +63,24 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// Picks the provider configuration that serves a request.
+///
+/// Fails when `provider_id` names an instance of another kind. The caller then shows
+/// one provider while pointing at a different one, and sending anyway could hand a
+/// prompt meant for a local model to a hosted service.
 pub(super) fn select_provider_config(
     configs: &[ProviderConfig],
     provider_id: Option<ProviderId>,
     provider_kind: ProviderKind,
 ) -> Result<(ProviderCacheKey, ProviderConfig), shale_store::StoreError> {
+    if provider_id == Some(ProviderId::UNRESOLVED) {
+        return Err(shale_core::CoreError::InvalidProviderConfig(format!(
+            "it is not decided which {} provider to use, so nothing was sent; choose the \
+             model again",
+            provider_kind.display_name()
+        ))
+        .into());
+    }
     if let Some(pid) = provider_id {
         let cfg = configs
             .iter()
@@ -77,6 +90,15 @@ pub(super) fn select_provider_config(
                 entity: "provider",
                 id: pid.to_string(),
             })?;
+        if cfg.kind != provider_kind {
+            return Err(shale_core::CoreError::InvalidProviderConfig(format!(
+                "the selected provider \"{}\" is not a {} provider, so nothing was sent; \
+                 choose the model again",
+                cfg.display_name,
+                provider_kind.display_name()
+            ))
+            .into());
+        }
         Ok((ProviderCacheKey::ById(cfg.id), cfg))
     } else {
         let matching: Vec<&ProviderConfig> =

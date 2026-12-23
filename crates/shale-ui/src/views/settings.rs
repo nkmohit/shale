@@ -16,9 +16,9 @@ use gpui_kit::{
 };
 use shale_core::{
     AppCommand, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat, GlobalHotkeyState,
-    McpServerStatus, McpTransport, NotificationLevel, PromptCategory, PromptImportMode,
-    ProviderKind, ReasoningEffort, SecretKey, ShaleThemeTokens, ThemeAppearance, UpdateCheckStatus,
-    builtin_presets, discover_template_variables,
+    McpServerStatus, McpTransport, NotificationLevel, PresetInstance, PromptCategory,
+    PromptImportMode, ProviderConfig, ProviderKind, ReasoningEffort, SecretKey, ShaleThemeTokens,
+    ThemeAppearance, UpdateCheckStatus, builtin_presets, discover_template_variables,
 };
 
 use crate::state::{
@@ -3033,10 +3033,21 @@ impl ShaleRootView {
                     .label("Auto")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.preset_editor_provider = None;
+                        this.preset_editor_instance = None;
                         cx.notify();
                     })),
             );
+        let custom_endpoints: Vec<&ProviderConfig> = self
+            .state
+            .providers
+            .iter()
+            .filter(|c| c.kind == ProviderKind::OpenAiCompatible && !c.base_url.trim().is_empty())
+            .collect();
         for &prov in ProviderKind::ALL {
+            // Custom endpoints share one kind, so each gets its own pill below.
+            if prov == ProviderKind::OpenAiCompatible && !custom_endpoints.is_empty() {
+                continue;
+            }
             let is_sel = self.preset_editor_provider == Some(prov);
             provider_row = provider_row.child(
                 Button::new(SharedString::from(format!(
@@ -3049,6 +3060,30 @@ impl ShaleRootView {
                 .label(prov.display_name())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.preset_editor_provider = Some(prov);
+                    this.preset_editor_instance = None;
+                    cx.notify();
+                })),
+            );
+        }
+        for config in custom_endpoints {
+            let instance = PresetInstance::of(config);
+            let is_selected = self
+                .preset_editor_instance
+                .as_ref()
+                .is_some_and(|chosen| chosen.matches(config));
+            provider_row = provider_row.child(
+                Button::new(SharedString::from(format!(
+                    "settings-preset-instance-{}",
+                    config.id
+                )))
+                .outline()
+                .xsmall()
+                .selected(is_selected)
+                .label(config.display_name.clone())
+                .tooltip(config.base_url.clone())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.preset_editor_provider = Some(ProviderKind::OpenAiCompatible);
+                    this.preset_editor_instance = Some(instance.clone());
                     cx.notify();
                 })),
             );

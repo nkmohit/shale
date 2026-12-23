@@ -35,7 +35,7 @@ use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
     ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, Folder, FolderId, MAX_ARENA_COLUMNS,
     MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpTransport,
-    MentionCategory, Message, MessageId, ModelParams, NotificationLevel, PresetId,
+    MentionCategory, Message, MessageId, ModelParams, NotificationLevel, PresetId, PresetInstance,
     PromptBuiltinContext, PromptCategory, PromptImportMode, PromptTemplate, PromptVariable,
     ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ShaleThemeTokens, ThemeAppearance,
     ToolApprovalState, ToolCallId, builtin_presets, decode_base64_utf8, encode_base64,
@@ -179,6 +179,7 @@ pub struct ShaleRootView {
     pub(crate) new_preset_prompt_input: Entity<TextareaState>,
     pub(crate) preset_editor_hotkey_slot: Option<u8>,
     pub(crate) preset_editor_provider: Option<ProviderKind>,
+    pub(crate) preset_editor_instance: Option<PresetInstance>,
     pub(crate) preset_editor_reasoning_effort: Option<ReasoningEffort>,
     pub(crate) preset_editor_mcp_servers: Vec<String>,
     pub(crate) editing_prompt_id: Option<String>,
@@ -988,6 +989,7 @@ impl ShaleRootView {
             new_preset_prompt_input,
             preset_editor_hotkey_slot: None,
             preset_editor_provider: None,
+            preset_editor_instance: None,
             preset_editor_reasoning_effort: None,
             preset_editor_mcp_servers: Vec::new(),
             editing_prompt_id: None,
@@ -1753,6 +1755,20 @@ impl ShaleRootView {
         self.state.apply_preset(preset);
         self.sync_model_param_widgets(window, cx);
         self.persist_preferences();
+        self.refuse_undecided_provider(cx);
+    }
+
+    /// Tells the user what to set up when no provider could be chosen for the selected
+    /// model. Returns `true` in that case, and the caller must not send anything.
+    pub(crate) fn refuse_undecided_provider(&mut self, cx: &mut Context<Self>) -> bool {
+        let provider_id = self.state.active_provider_id;
+        let Some(message) = self.state.undecided_provider_message(provider_id) else {
+            return false;
+        };
+        self.state
+            .push_notification(NotificationLevel::Warning, "Choose a provider", message);
+        cx.notify();
+        true
     }
 
     /// Synchronizes `temp_slider`, `top_p_slider`, and `max_tokens_input` with `state.model_params`.
@@ -2066,6 +2082,7 @@ impl ShaleRootView {
         self.editing_preset_id = None;
         self.preset_editor_hotkey_slot = None;
         self.preset_editor_provider = None;
+        self.preset_editor_instance = None;
         self.preset_editor_reasoning_effort = None;
         self.preset_editor_mcp_servers.clear();
         self.new_preset_name_input
@@ -2097,6 +2114,7 @@ impl ShaleRootView {
         self.editing_preset_id = Some(preset.id);
         self.preset_editor_hotkey_slot = preset.hotkey_slot;
         self.preset_editor_provider = preset.default_provider;
+        self.preset_editor_instance = preset.default_instance.clone();
         self.preset_editor_reasoning_effort = preset.default_params.reasoning_effort;
         self.preset_editor_mcp_servers = preset.enabled_mcp_servers.clone();
         self.new_preset_name_input
@@ -2335,6 +2353,7 @@ impl ShaleRootView {
             icon: if icon.is_empty() { "bot".into() } else { icon },
             system_prompt: prompt,
             default_provider: self.preset_editor_provider,
+            default_instance: self.preset_editor_instance.clone(),
             default_model: (!model_raw.is_empty()).then_some(model_raw),
             default_params,
             enabled_mcp_servers: self.preset_editor_mcp_servers.clone(),
@@ -2439,6 +2458,7 @@ impl ShaleRootView {
             icon: "sparkles".into(),
             system_prompt: prompt,
             default_provider: Some(self.state.active_provider),
+            default_instance: self.state.active_instance(),
             default_model: Some(self.state.active_model_id.clone()),
             default_params: self.state.model_params.clone(),
             enabled_mcp_servers: Vec::new(),
@@ -3800,6 +3820,13 @@ impl ShaleRootView {
 
         self.state.quick_ask.model_picker_open = false;
 
+        let provider_id = self.resolved_quick_ask_provider_id();
+        if let Some(message) = self.state.undecided_provider_message(provider_id) {
+            self.state.quick_ask.prompt = prompt;
+            self.state.quick_ask.error = Some(message);
+            cx.notify();
+            return;
+        }
         if self.state.is_quick_ask_provider_missing_key() {
             let provider_label = self.state.quick_ask_provider_label();
             self.state.quick_ask.prompt = prompt;
@@ -3813,7 +3840,6 @@ impl ShaleRootView {
         let request_id = self.state.quick_ask.next_request_id.max(1);
         self.state.quick_ask.next_request_id = request_id.saturating_add(1);
         let provider = self.state.quick_ask.provider;
-        let provider_id = self.resolved_quick_ask_provider_id();
         let model_id = self.state.quick_ask.model_id.clone();
         let params = self.state.model_params.clone();
 
@@ -3860,6 +3886,15 @@ impl ShaleRootView {
         // Only promote the in-place answer when it cleanly completed for this exact prompt.
         // Mid-stream, cancelled, errored, or edited prompts stream fresh in the new conversation.
         let can_promote_answer = self.state.quick_ask.has_promotable_answer_for(&prompt);
+        let provider_id = self.resolved_quick_ask_provider_id();
+        if !can_promote_answer
+            && let Some(message) = self.state.undecided_provider_message(provider_id)
+        {
+            self.state.quick_ask.prompt = prompt;
+            self.state.quick_ask.error = Some(message);
+            cx.notify();
+            return;
+        }
         if !can_promote_answer && self.state.is_quick_ask_provider_missing_key() {
             let provider_label = self.state.quick_ask_provider_label();
             self.state.quick_ask.prompt = prompt;
@@ -3886,7 +3921,6 @@ impl ShaleRootView {
         } else {
             None
         };
-        let provider_id = self.resolved_quick_ask_provider_id();
         let provider = self.state.quick_ask.provider;
         let model_id = self.state.quick_ask.model_id.clone();
 
@@ -5139,6 +5173,10 @@ impl ShaleRootView {
         if content.is_empty() && self.state.composer_attachments.is_empty() {
             return;
         }
+        // Before anything is cleared, so that the text stays in the composer.
+        if self.refuse_undecided_provider(cx) {
+            return;
+        }
         if !bypass_budget_confirm
             && self.state.confirm_over_budget_send
             && !self.state.active_provider.is_local()
@@ -5261,6 +5299,9 @@ impl ShaleRootView {
             return;
         };
         let conversation_id = tree.conversation().id;
+        if self.refuse_undecided_provider(cx) {
+            return;
+        }
         self.state.begin_compaction(conversation_id);
         self.state.context_budget_popover_open = false;
         self.emit_command(AppCommand::CompactBranch {
@@ -5285,6 +5326,9 @@ impl ShaleRootView {
             return;
         };
         let conversation_id = tree.conversation().id;
+        if self.refuse_undecided_provider(cx) {
+            return;
+        }
         self.emit_command(AppCommand::RegenerateTitle {
             conversation_id,
             provider_id: self.state.active_provider_id,
@@ -5515,6 +5559,7 @@ impl ShaleRootView {
             self.sync_model_param_widgets(window, cx);
             self.emit_command(AppCommand::SelectPreset { preset_id });
             self.persist_preferences();
+            self.refuse_undecided_provider(cx);
             cx.notify();
         }
     }

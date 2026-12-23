@@ -4,8 +4,8 @@ use std::sync::atomic::Ordering;
 
 use chrono::{DateTime, Datelike, Utc};
 use shale_core::{
-    CoreEvent, CostPeriod, CostSummary, Message, NotificationLevel, ProviderKind, SpendGuardrail,
-    SpendScope, SpendStatus, TokenUsage, estimate_cost_for_model,
+    AppPreferences, CoreEvent, CostPeriod, CostSummary, Message, NotificationLevel, ProviderKind,
+    SpendGuardrail, SpendScope, SpendStatus, TokenUsage, estimate_cost_for_model,
 };
 
 use super::scheduler::{
@@ -38,13 +38,34 @@ pub(super) struct CostSummaryCache {
     pub(super) summaries: HashMap<CostPeriod, CostSummary>,
 }
 
+/// Changes only the budget fields of the stored preferences.
+///
+/// Starts from the stored row, not from the cached copy: "Always allow" changes write
+/// the row without refreshing the cache, so saving the cached copy would grant a
+/// revoked tool again. Runs on [`LaneKey::Preferences`], which keeps other writers out
+/// between the read and the write.
 pub(super) async fn handle_update_monthly_budget(
     state: &Arc<EngineState>,
     monthly_budget_usd: f64,
     warning_pct: Option<f64>,
     confirm_over_budget: Option<bool>,
 ) {
-    let mut prefs = state.current_preferences();
+    let store = Arc::clone(&state.store);
+    let stored = tokio::task::spawn_blocking(move || {
+        store.get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
+    })
+    .await;
+    let mut prefs = match stored {
+        Ok(Ok(stored)) => stored.unwrap_or_default(),
+        Ok(Err(err)) => {
+            state.report_persistence_error("Failed to read preferences", err);
+            return;
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "reading preferences panicked");
+            return;
+        }
+    };
     prefs.monthly_budget_usd = monthly_budget_usd;
     if let Some(pct) = warning_pct {
         prefs.budget_warning_pct = pct;
