@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
 use shale_core::{Attachment, CoreEvent, WindowId};
+use tokio_util::sync::CancellationToken;
 
 use super::image_metadata::strip_image_metadata;
+use super::images::fit_image_attachment;
 use super::knowledge::propose_knowledge_folder;
 use super::*;
 
@@ -102,12 +104,13 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
 
-    // 1. Supported raster images (bounded by provider MAX_IMAGE_BYTES = 20 MiB)
-    if let Some(image_mime) = image_mime_for_extension(&ext) {
-        let max_bytes = shale_providers::MAX_IMAGE_BYTES as u64;
+    // 1. Supported raster images. The extension only selects this branch; the MIME type
+    //    comes from the bytes because providers reject a type that does not match them.
+    if is_image_extension(&ext) {
+        let max_bytes = shale_core::MAX_IMAGE_BYTES as u64;
         if meta.len() > max_bytes {
             return Err(format!(
-                "image exceeds the {} MiB vision limit",
+                "image exceeds the {} MiB limit",
                 max_bytes / (1024 * 1024)
             ));
         }
@@ -120,7 +123,7 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
             .map_err(|err| format!("unable to read image: {err}"))?;
         if bytes.len() as u64 > max_bytes {
             return Err(format!(
-                "image exceeds the {} MiB vision limit",
+                "image exceeds the {} MiB limit",
                 max_bytes / (1024 * 1024)
             ));
         }
@@ -128,14 +131,12 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
             return Err("image file is empty".into());
         }
         // Phone photos carry GPS position, camera serial and capture time.
-        let stripped = strip_image_metadata(&bytes)?;
-        let (bytes, image_mime) = (
-            stripped.bytes,
-            stripped.reencoded_mime.unwrap_or(image_mime),
-        );
+        let bytes = strip_image_metadata(&bytes)?.bytes;
+        let image_mime = shale_core::sniff_image_mime(&bytes)
+            .ok_or("file content is not a PNG, JPEG, WebP, or GIF image")?;
         let size_bytes = bytes.len() as u64;
         let data_base64 = shale_core::encode_base64(&bytes);
-        return Ok(Attachment {
+        let mut attachment = Attachment {
             id: shale_core::AttachmentId::new(),
             name,
             mime_type: image_mime.to_owned(),
@@ -143,7 +144,14 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
             size_bytes,
             path: None,
             data_base64: Some(data_base64),
-        });
+        };
+        fit_image_attachment(
+            &mut attachment,
+            shale_providers::PORTABLE_IMAGE_LIMITS,
+            &CancellationToken::new(),
+        )
+        .map_err(|reason| format!("image cannot be sent: {reason}"))?;
+        return Ok(attachment);
     }
 
     // 2. PDF documents via shale-store's pure-Rust text extractor
@@ -246,14 +254,8 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
     })
 }
 
-pub(super) fn image_mime_for_extension(ext: &str) -> Option<&'static str> {
-    match ext {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "webp" => Some("image/webp"),
-        "gif" => Some("image/gif"),
-        _ => None,
-    }
+fn is_image_extension(ext: &str) -> bool {
+    matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif")
 }
 
 pub(super) fn infer_text_mime_for_extension(ext: &str) -> &'static str {

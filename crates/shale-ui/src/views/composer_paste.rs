@@ -10,8 +10,8 @@ use std::path::PathBuf;
 
 use gpui_kit::{ClipboardEntry, ClipboardItem, Image, ImageFormat};
 
-/// Largest image that providers accept (matches `shale_providers::MAX_IMAGE_BYTES`).
-pub(super) const MAX_IMAGE_PASTE_BYTES: usize = 20 * 1024 * 1024;
+/// Largest image that is accepted from the clipboard.
+pub(super) const MAX_IMAGE_PASTE_BYTES: usize = shale_core::MAX_IMAGE_BYTES;
 
 /// Largest BMP/TIFF source worth converting. These are usually uncompressed (a 4K screenshot is
 /// about 32 MiB), so the provider limit applies to the resulting PNG and not to the source.

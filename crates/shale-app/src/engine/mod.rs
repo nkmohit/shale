@@ -15,6 +15,7 @@ mod costs;
 mod diagnostics;
 mod dispatch;
 mod image_metadata;
+mod images;
 mod import_export;
 mod knowledge;
 mod mcp;
