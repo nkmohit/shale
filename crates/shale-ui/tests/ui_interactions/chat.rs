@@ -794,3 +794,209 @@ fn streaming_caret_appears_during_active_streaming_and_clears_on_complete(cx: &m
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn active_citation_eviction_remeasures_both_evicted_and_incoming_scroller_rows(
+    cx: &mut TestAppContext,
+) {
+    let total_turns = shale_ui::MAX_CACHED_MESSAGE_CITATIONS + 1;
+    let conv = Conversation::new("Long RAG Thread");
+    let conv_id = conv.id;
+    let mut messages = Vec::with_capacity(total_turns * 2);
+    let mut assistant_ids = Vec::with_capacity(total_turns);
+    let mut parent = None;
+    for turn in 0..total_turns {
+        let user = Message::user(conv_id, parent, format!("Question {turn}"));
+        let user_id = user.id;
+        let assistant = Message::assistant(
+            conv_id,
+            Some(user_id),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            format!("Grounded answer {turn} [1]."),
+            MessageStatus::Complete,
+        );
+        let assistant_id = assistant.id;
+        parent = Some(assistant_id);
+        messages.push(user);
+        messages.push(assistant);
+        assistant_ids.push(assistant_id);
+    }
+    let tree = ConversationTree::from_messages(conv, messages).expect("rag tree");
+
+    let mut state = shale_ui::ShaleUiState::default();
+    state.apply_core_event(CoreEvent::ConversationLoaded {
+        tree: Box::new(tree),
+    });
+
+    // Populate citations for the first MAX_CACHED_MESSAGE_CITATIONS (256) assistant rows and
+    // expand the Sources drawer on the oldest cited row (row 1) with enough entries to make
+    // its expanded height substantially taller than its un-cited height.
+    for (ix, &msg_id) in assistant_ids[..shale_ui::MAX_CACHED_MESSAGE_CITATIONS]
+        .iter()
+        .enumerate()
+    {
+        let citation_count = if ix == 0 { 8 } else { 1 };
+        let citations = (1..=citation_count)
+            .map(|c_ix| shale_core::KnowledgeCitation {
+                citation_index: c_ix,
+                folder_id: "docs".into(),
+                relative_path: format!("notes/source-{ix}-{c_ix}.md"),
+                start_line: 10 * c_ix,
+                end_line: 10 * c_ix + 12,
+                excerpt: format!(
+                    "Detailed retrieved excerpt #{c_ix} for turn {ix} covering virtual list row invalidation."
+                ),
+                score: 0.94,
+            })
+            .collect();
+        state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+            conversation_id: conv_id,
+            message_id: msg_id,
+            citations,
+        });
+    }
+    let oldest_id = assistant_ids[0];
+    let incoming_id = *assistant_ids.last().expect("257th assistant");
+    let oldest_row = state.active_row_index(oldest_id).expect("oldest row");
+    let incoming_row = state.active_row_index(incoming_id).expect("incoming row");
+    assert_eq!(oldest_row, 1);
+    assert_eq!(incoming_row, total_turns * 2 - 1);
+    state.expanded_sources.insert(oldest_id);
+
+    let (handle, view, _) = mount_window(cx, state);
+
+    let (row1_height_before, incoming_height_before, thread_center) = cx
+        .update_window(handle.into(), |_, window, cx| {
+            let scroller = view.read(cx).scroller().clone();
+
+            // 1. Measure row 1 at the top with its expanded Sources drawer open.
+            scroller.update(cx, |s, cx| {
+                assert!(s.scroll_to_item(0, cx));
+            });
+            window.render_frame(cx);
+            assert!(
+                window.try_find("sources-drawer-panel").is_some(),
+                "oldest cited row should render its expanded Sources drawer before eviction"
+            );
+            let row1_height_before: f32 = window
+                .find(("msg-row", oldest_row))
+                .bounds()
+                .size
+                .height
+                .into();
+            let thread_center = window.find("shale-thread-pane").bounds().center();
+
+            // 2. Scroll to the 257th assistant row and measure it before citations arrive.
+            scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find(("sources-drawer-toggle", incoming_row))
+                    .is_none(),
+                "257th row should not show Sources before citations arrive"
+            );
+            let incoming_height_before: f32 = window
+                .find(("msg-row", incoming_row))
+                .bounds()
+                .size
+                .height
+                .into();
+
+            // 3. Position the viewport at row 2 so row 1 sits above the viewport in leading
+            // overdraw with its tall expanded height cached in the scroller's SumTree.
+            scroller.update(cx, |s, cx| {
+                assert!(s.scroll_to_item(oldest_row + 1, cx));
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                scroller.read(cx).logical_scroll_top().item_ix,
+                oldest_row + 1
+            );
+
+            // 4. Deliver the 257th citation via ShaleRootView::apply_core_event, evicting row 1.
+            // Both row 513 (incoming) and row 1 (evicted) must be invalidated in the scroller.
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::KnowledgeCitationsLoaded {
+                        conversation_id: conv_id,
+                        message_id: incoming_id,
+                        citations: vec![shale_core::KnowledgeCitation {
+                            citation_index: 1,
+                            folder_id: "docs".into(),
+                            relative_path: "notes/incoming-257.md".into(),
+                            start_line: 1,
+                            end_line: 20,
+                            excerpt:
+                                "Incoming 257th citation that evicts the oldest active citation."
+                                    .into(),
+                            score: 0.96,
+                        }],
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+
+            (row1_height_before, incoming_height_before, thread_center)
+        })
+        .unwrap();
+
+    // 5. Wheel-scroll up from row 2 by ~60% of row 1's old expanded height.
+    // Because row 1 was invalidated in the scroller and remeasured in leading overdraw at its
+    // much shorter un-cited height, this scroll crosses all of row 1 and lands on row 0; if
+    // row 1's stale expanded height remained cached, scrolling up would stay stuck inside row 1.
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
+    vcx.simulate_event(gpui::ScrollEvent {
+        position: thread_center,
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(row1_height_before * 0.6))),
+        ..Default::default()
+    });
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let scroller = view.read(cx).scroller().clone();
+        window.render_frame(cx);
+
+        let after_scroll_up = scroller.read(cx).logical_scroll_top();
+        assert_eq!(
+            after_scroll_up.item_ix, 0,
+            "scrolling up from row 2 must clear collapsed row 1 (stale cached height would stay on row 1; got {after_scroll_up:?}, row1_height_before={row1_height_before})"
+        );
+        assert!(
+            window.try_find("sources-drawer-panel").is_none(),
+            "evicted oldest row must no longer render its expanded Sources drawer"
+        );
+        assert!(
+            window.try_find("sources-drawer-toggle").is_none(),
+            "evicted oldest row must no longer render its Sources toggle"
+        );
+        let row1_height_after: f32 =
+            window.find(("msg-row", oldest_row)).bounds().size.height.into();
+        assert!(
+            row1_height_after < row1_height_before * 0.5,
+            "evicted row 1 must shrink substantially after scroller remeasurement (before={row1_height_before}, after={row1_height_after})"
+        );
+
+        // 6. Scroll to the bottom and verify the incoming 257th row change also reached the scroller.
+        scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(("sources-drawer-toggle", incoming_row))
+                .is_some(),
+            "257th row should render Sources toggle after KnowledgeCitationsLoaded"
+        );
+        let incoming_height_after: f32 = window
+            .find(("msg-row", incoming_row))
+            .bounds()
+            .size
+            .height
+            .into();
+        assert!(
+            incoming_height_after > incoming_height_before,
+            "incoming 257th row must grow after scroller remeasurement (before={incoming_height_before}, after={incoming_height_after})"
+        );
+    })
+    .unwrap();
+}

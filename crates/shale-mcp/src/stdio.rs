@@ -1128,7 +1128,8 @@ impl<'a> PrefixScanner<'a> {
 ///   server-initiated requests) return `None`;
 /// * objects with a non-`"2.0"` `"jsonrpc"` version return `None`;
 /// * nested `"id"` fields inside `"result"` / `"params"` / `"error"` are ignored.
-fn extract_oversized_response_id(prefix: &[u8]) -> Option<u64> {
+#[must_use]
+pub fn extract_oversized_response_id(prefix: &[u8]) -> Option<u64> {
     let mut scanner = PrefixScanner {
         bytes: prefix,
         pos: 0,

@@ -1,0 +1,8 @@
+: keep-alive
+data: {"choices":[{"delta":{"content":"Hello 🦀"}}]}
+
+data: line1
+data: line2
+
+data: [DONE]
+

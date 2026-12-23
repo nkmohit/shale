@@ -156,8 +156,8 @@ For paraphrased queries that share no surface tokens with target passages (such 
 1. **Stage 1a — Conjunctive FTS5 BM25**: Runs a sanitized, quoted FTS5 query (`sanitize_fts_query`) against `knowledge_chunks_fts` (matching both `content` and `relative_path` with `tokenize='porter unicode61'`), ordered by SQLite BM25 `rank ASC` (limit `(top_k * 8).clamp(40, 200)`).
 2. **Stage 1b/1c — Disjunctive FTS5 & CJK Fallback**: If conjunctive hits do not fill the candidate budget, runs a stop-word-filtered `OR` query (up to `MAX_OR_TERMS = 12` terms) and CJK substring matching when CJK terms are present.
 3. **Stage 2 — Vector Scan**:
-   - **Semantic mode (`KnowledgeRetrievalMode::SemanticHybrid`)**: Scans enabled chunk `semantic_vector_blob`s matching `semantic_model` (up to `MAX_VECTOR_FALLBACK_SCAN = 12,000` rows; pure-semantic hits require cosine similarity `>= 0.20`), ensuring paraphrased queries with zero FTS5 overlap retrieve matching passages.
-   - **Lexical fallback mode (`KnowledgeRetrievalMode::LexicalHybrid`)**: Scans enabled 256-byte lexical `vector_blob`s when the total enabled chunk count is `<= 4,000` (`VECTOR_FULL_SCAN_THRESHOLD`) or when FTS5 returns fewer than `max(top_k * 3, 15)` hits (pure lexical-vector hits require cosine similarity `>= 0.16`).
+   - **Semantic mode (`KnowledgeRetrievalMode::SemanticHybrid`)**: Scans enabled chunk `semantic_vector_blob`s matching `semantic_model` (up to `MAX_VECTOR_FALLBACK_SCAN = 12,000` rows; pure-semantic hits require cosine similarity `>= 0.25`), ensuring paraphrased queries with zero FTS5 overlap retrieve matching passages.
+   - **Lexical fallback mode (`KnowledgeRetrievalMode::LexicalHybrid`)**: Scans enabled 256-byte lexical `vector_blob`s when the total enabled chunk count is `<= 4,000` (`VECTOR_FULL_SCAN_THRESHOLD`) or when FTS5 returns fewer than `max(top_k * 3, 15)` hits. Pure lexical-vector hits (chunks not matched by FTS5 or CJK substring search) require both cosine similarity `>= 0.20` and direct lexical token evidence (exact identifier sub-token, CJK bigram/unigram, `>= 5`-char prefix with `>= 50%` coverage, or diagonal-banded Damerau-Levenshtein typo match for tokens `<= 128` chars sharing the leading character), rejecting unrelated character-trigram hash collisions on out-of-domain queries.
 4. **Stage 3 — Weighted Reciprocal Rank Fusion**: Computes `rrf_fts = 1 / (60 + fts_rank)` and `rrf_vec = 1 / (60 + vec_rank)` (when `cosine_sim > 0.05`) and fuses them as:
    ```text
    Semantic mode: score = 0.45 * rrf_fts + 0.55 * rrf_vec + 0.05 * max(cosine_sim, 0.0)
@@ -220,7 +220,7 @@ Measured baseline (debug build, 18 labeled queries):
 
 | Retrieval Mode | Recall@5 | MRR | nDCG@10 | Paraphrased Recall@5 | Negative Rejection | p95 Latency |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Offline Lexical Hybrid RRF** *(default BM25 + 256-dim `i8` feature-hash)* | **0.933** | **0.900** | **0.909** | 0.667 | 0.000* | 1.34 ms |
-| **Semantic Hybrid RRF** *(BM25 + concept-cluster embedder)* | **1.000** | 0.778 | 0.833 | **1.000** | 0.000* | 1.50 ms |
+| **Offline Lexical Hybrid RRF** *(default BM25 + 256-dim `i8` feature-hash)* | **0.933** | **0.900** | **0.909** | 0.667 | **1.000** | 5.32 ms |
+| **Semantic Hybrid RRF** *(BM25 + concept-cluster embedder)* | **1.000** | **0.922** | **0.942** | **1.000** | **1.000** | 5.31 ms |
 
-> \* **Honest scope note:** On short corpora, 256-dim character-trigram vectors can still produce low-score candidates above `MIN_VECTOR_SIMILARITY = 0.16` for out-of-domain negative queries (`NegReject = 0.000`), and lexical hashing misses low-overlap paraphrases (`0.667` vs `1.000` with semantic embeddings). Every returned passage is verified for valid `relative_path`, `1 <= start_line <= end_line`, and non-empty excerpt.
+> **Honest scope note:** Pure lexical-vector hits now require both `cosine >= 0.20` and direct lexical token evidence (rejecting out-of-domain character-trigram hash collisions for `NegReject = 1.000` without regressing in-domain Recall@5, MRR, or nDCG@10), while pure semantic hits require `cosine >= 0.25`. Default offline lexical hashing still misses zero-overlap paraphrases (`0.667` vs `1.000` with semantic embeddings). Every returned passage is verified for valid `relative_path`, `1 <= start_line <= end_line`, and non-empty excerpt.

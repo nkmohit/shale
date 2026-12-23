@@ -1,0 +1,12 @@
+sequenceDiagram
+  actor User
+  participant App as Shale App
+  User->>App: Send prompt
+  loop Stream tokens
+    App->>App: Render frame
+  end
+  alt Success
+    App-->>User: Done
+  else Error
+    App--xUser: Retry
+  end
