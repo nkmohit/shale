@@ -486,8 +486,8 @@ impl ShaleRootView {
                                         .tooltip(
                                             "Summarize & compact active branch non-destructively",
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.compact_active_branch(cx);
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.compact_active_branch(window, cx);
                                         })),
                                 )
                             }),

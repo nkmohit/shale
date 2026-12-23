@@ -40,6 +40,7 @@ mod delete_confirm;
 mod helpers;
 mod layout_and_chrome;
 mod menus;
+mod over_budget;
 mod overlays;
 mod quick_ask;
 mod quick_ask_models;

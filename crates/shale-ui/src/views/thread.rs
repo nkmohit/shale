@@ -29,7 +29,7 @@ use crate::motion::{
     INSPECTOR_EXPANDED_WIDTH, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH,
     render_streaming_caret,
 };
-use crate::state::{AppMode, InChatFindField, KnowledgeCitation, strip_markdown_plain};
+use crate::state::{AppMode, InChatFindField, KnowledgeCitation, PaidAction, strip_markdown_plain};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut,
     popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features, text_tooltip,
@@ -961,11 +961,11 @@ fn render_message_row(
                     .xsmall()
                     .icon(IconName::RefreshCw)
                     .tooltip("Regenerate response")
-                    .on_click(move |_, _, cx| {
-                        view_regen.update(cx, |this, _cx| {
+                    .on_click(move |_, window, cx| {
+                        view_regen.update(cx, |this, cx| {
                             let use_knowledge = this.state.knowledge_rag_enabled
                                 && this.state.knowledge_folders.iter().any(|f| f.enabled);
-                            this.emit_command(AppCommand::Regenerate {
+                            let command = AppCommand::Regenerate {
                                 conversation_id: conv_id,
                                 assistant_message_id: msg_id,
                                 provider_id: this.state.active_provider_id,
@@ -973,7 +973,14 @@ fn render_message_row(
                                 model_id: this.state.active_model_id.clone(),
                                 params: this.state.model_params.clone(),
                                 use_knowledge,
-                            });
+                            };
+                            this.request_paid_command(
+                                PaidAction::Regenerate,
+                                conv_id,
+                                command,
+                                window,
+                                cx,
+                            );
                         });
                     }),
             );
@@ -1005,11 +1012,11 @@ fn render_message_row(
                         .xsmall()
                         .label("Continue")
                         .tooltip("Continue generating from where it stopped")
-                        .on_click(move |_, _, cx| {
-                            view_continue.update(cx, |this, _cx| {
+                        .on_click(move |_, window, cx| {
+                            view_continue.update(cx, |this, cx| {
                                 let use_knowledge = this.state.knowledge_rag_enabled
                                     && this.state.knowledge_folders.iter().any(|f| f.enabled);
-                                this.emit_command(AppCommand::SendMessage {
+                                let command = AppCommand::SendMessage {
                                     conversation_id: conv_id,
                                     parent_id: Some(msg_id),
                                     content: "Continue".into(),
@@ -1019,7 +1026,14 @@ fn render_message_row(
                                     model_id: this.state.active_model_id.clone(),
                                     params: this.state.model_params.clone(),
                                     use_knowledge,
-                                });
+                                };
+                                this.request_paid_command(
+                                    PaidAction::Continue,
+                                    conv_id,
+                                    command,
+                                    window,
+                                    cx,
+                                );
                             });
                         }),
                 );

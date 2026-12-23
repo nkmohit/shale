@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 
 use crate::motion::render_streaming_caret;
-use crate::state::{AppMode, SettingsTab};
+use crate::state::{AppMode, QuickAskPaidAction, SettingsTab};
 use crate::theme::{
     ShalePalette, kbd_chip, platform_shortcut, provider_dot, shale_strata_mark,
     tabular_mono_features,
@@ -198,6 +198,32 @@ impl ShaleRootView {
                             )
                         }),
                 )
+            })
+            .when_some(qa.pending_over_budget_confirm, |this, action| {
+                let confirm_label = match action {
+                    QuickAskPaidAction::Ask => "Ask anyway",
+                    QuickAskPaidAction::OpenInChat => "Open in chat anyway",
+                };
+                this.child(self.render_over_budget_banner(
+                    "quick-ask",
+                    confirm_label,
+                    None,
+                    Self::confirm_over_budget_quick_ask,
+                    p,
+                    cx,
+                ))
+            })
+            // A compact or retitle shortcut pressed over the card asks here, because the
+            // composer behind it is covered. It uses the chat's model, not the card's.
+            .when_some(self.state.active_pending_paid_command(), |this, held| {
+                this.child(self.render_over_budget_banner(
+                    "quick-ask-command",
+                    held.action.confirm_label(),
+                    held.billed_model_id.as_deref(),
+                    Self::confirm_paid_command,
+                    p,
+                    cx,
+                ))
             })
             .when(model_picker_open, |this| {
                 let mut list = v_flex()
