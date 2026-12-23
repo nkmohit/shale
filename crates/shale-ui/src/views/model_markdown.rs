@@ -974,7 +974,7 @@ mod tests {
                     format!("bank.{}/login", ending.replace(letter, look_alike)),
                 ] {
                     // `.ooo` becomes `.000`, which is a number.
-                    if word != "bank.000" {
+                    if !word.starts_with("bank.000") {
                         assert!(!is_plain_word(&word), "{word}");
                     }
                 }
