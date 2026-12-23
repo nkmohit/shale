@@ -38,7 +38,7 @@ shale-mcp.workspace = true
 shale-providers.workspace = true
 shale-store.workspace = true
 shale-ui.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal"] }
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

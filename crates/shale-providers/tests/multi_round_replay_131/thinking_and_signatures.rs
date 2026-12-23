@@ -12,7 +12,7 @@ async fn anthropic_prefix_mismatch_400_retries_with_prior_thinking_stripped() {
     let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let app = Router::new()
         .route(
-            "/messages",
+            "/v1/messages",
             post(
                 |State(cap): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>| async move {
                     cap.lock().await.push(body.clone());
@@ -232,7 +232,7 @@ async fn anthropic_model_and_provider_switch_skips_foreign_thinking_blocks() {
     let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let app = Router::new()
         .route(
-            "/messages",
+            "/v1/messages",
             post(
                 |State(cap): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>| async move {
                     cap.lock().await.push(body);
@@ -378,7 +378,7 @@ async fn gemini_model_and_provider_switch_skips_foreign_thought_signatures() {
     let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let app = Router::new()
         .route(
-            "/models/{model_action}",
+            "/v1beta/models/{model_action}",
             post(
                 |State(cap): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>| async move {
                     cap.lock().await.push(body);
