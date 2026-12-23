@@ -269,7 +269,8 @@ fn readable_messages_between_two_damaged_areas_are_kept() {
             readable += messages.len() as u64;
         }
     }
-    assert!((50..80).contains(&readable), "{readable}");
+    // More than the 50 around the damaged areas, so some of the 30 in between.
+    assert!((51..=80).contains(&readable), "{readable}");
 
     let (_store, report) = library.salvage();
     assert_eq!(report.messages, readable);

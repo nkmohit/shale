@@ -18,7 +18,6 @@ use std::time::SystemTime;
 
 use chrono::Utc;
 use serde_json::{Value, json};
-use shale_core::SecretStore;
 use shale_store::{
     MemorySecretStore, SalvageReport, Store, StoreError, StoreResult, checkpoint_store_wal,
     salvage_database,
