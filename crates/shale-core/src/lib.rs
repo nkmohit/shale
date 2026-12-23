@@ -52,10 +52,11 @@ pub use diff::{
 pub use error::{CoreError, CoreResult};
 pub use events::{
     AppCommand, AppPreferences, ArenaTarget, AutoTitleMode, ConversationSummary, CoreEvent,
-    DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DiscoveredRuntimeSummary, ExportFormat, GlobalHotkeyState,
-    GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgeCitation,
-    KnowledgeEmbeddingConfig, KnowledgeFolderSummary, KnowledgePreviewHit, NotificationLevel,
-    SendMode, UpdateCheckStatus,
+    DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
+    DiscoveredRuntimeSummary, ExportFormat, GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary,
+    IndexedFileEntry, KnowledgeCitation, KnowledgeEmbeddingConfig, KnowledgeFolderSummary,
+    KnowledgePreviewHit, MAX_RESPONSE_HEADER_TIMEOUT_SECS, MIN_RESPONSE_HEADER_TIMEOUT_SECS,
+    NotificationLevel, SendMode, UpdateCheckStatus,
 };
 pub use ids::{
     ArenaSessionId, AttachmentId, ConversationId, FolderId, MessageId, PresetId, ProviderId,
@@ -95,8 +96,8 @@ pub use prompts::{
 pub use provider::{
     DEFAULT_GOOGLE_MODEL_ID, DEFAULT_LOCAL_MODEL_ID, DEFAULT_MODEL_ID, DEFAULT_OPENAI_MODEL_ID,
     DEFAULT_QUICK_ASK_MODEL_ID, ModelInfo, ModelParams, ModelPricing, ProviderConfig, ProviderKind,
-    ReasoningEffort, ResponseLatency, SecretKey, SecretStore, TokenUsage, builtin_model_catalog,
-    default_model_pricing, estimate_cost_for_model,
+    ReasoningEffort, ResponseLatency, SecretKey, SecretStore, SecretTransaction, TokenUsage,
+    builtin_model_catalog, default_model_pricing, estimate_cost_for_model,
 };
 pub use theme::{
     LayoutTokens, RgbaColor, ShaleThemeTokens, SyntaxColors, ThemeAppearance, TypographyTokens,
@@ -1157,6 +1158,29 @@ mod tests {
             ratio > 5.0 && ratio < 5.5,
             "50% white on black expected ~5.32:1, got {ratio:.2}:1"
         );
+    }
+
+    #[test]
+    fn response_header_timeout_defaults_for_old_preferences_and_clamps() {
+        // Preferences saved before the field existed must load the default.
+        let old: AppPreferences = serde_json::from_str("{}").expect("deserialize");
+        assert_eq!(
+            old.response_header_timeout_secs,
+            DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS
+        );
+
+        for (raw, expected) in [
+            (0, MIN_RESPONSE_HEADER_TIMEOUT_SECS),
+            (600, 600),
+            (u32::MAX, MAX_RESPONSE_HEADER_TIMEOUT_SECS),
+        ] {
+            let mut prefs = AppPreferences {
+                response_header_timeout_secs: raw,
+                ..AppPreferences::default()
+            };
+            prefs.sanitize();
+            assert_eq!(prefs.response_header_timeout_secs, expected);
+        }
     }
 
     #[test]
