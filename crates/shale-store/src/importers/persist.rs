@@ -6,7 +6,9 @@ use rusqlite::OptionalExtension;
 use shale_core::{ConversationId, ConversationTree, Message, MessageId};
 
 use crate::error::StoreResult;
-use crate::repo::{conversation_exists_tx, insert_conversation_tx, insert_message_tx};
+use crate::repo::{
+    conversation_exists_tx, insert_branch_choices_tx, insert_conversation_tx, insert_message_tx,
+};
 
 use super::common::{derive_uuid, format_namespace};
 use super::types::{ImportReport, ImportSourceFormat};
@@ -75,6 +77,7 @@ pub(super) fn persist_tree_tx(
     for msg in &messages {
         insert_message_tx(tx, msg)?;
     }
+    insert_branch_choices_tx(tx, &tree)?;
 
     report.conversations_imported += 1;
     report.messages_imported += messages.len() as u64;

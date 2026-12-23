@@ -392,6 +392,38 @@ CREATE TABLE prompt_templates (
 CREATE INDEX idx_prompt_templates_usage ON prompt_templates(use_count DESC, slug ASC);
 "#;
 
+/// Schema version 9: the child last viewed at each fork, so branch choices off
+/// the active path survive a reload.
+///
+/// There is deliberately no foreign key on the message ids: loading ignores
+/// stale pairs, and the conversation cascade removes the rows. Existing
+/// databases only know their active path, so that is recorded here before the
+/// next branch switch moves `active_leaf` away from it.
+const V9_BRANCH_CHOICES: &str = r#"
+CREATE TABLE branch_choices (
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    parent_id       TEXT NOT NULL,
+    child_id        TEXT NOT NULL,
+    PRIMARY KEY (conversation_id, parent_id)
+) WITHOUT ROWID;
+
+WITH RECURSIVE ancestry(conversation_id, child_id, parent_id) AS (
+    SELECT c.id, m.id, m.parent_id
+    FROM conversations c
+    JOIN messages m ON m.id = c.active_leaf AND m.conversation_id = c.id
+    UNION
+    SELECT a.conversation_id, m.id, m.parent_id
+    FROM ancestry a
+    JOIN messages m ON m.id = a.parent_id
+)
+INSERT OR IGNORE INTO branch_choices (conversation_id, parent_id, child_id)
+SELECT a.conversation_id, a.parent_id, a.child_id
+FROM ancestry a
+WHERE EXISTS (
+    SELECT 1 FROM messages s WHERE s.parent_id = a.parent_id AND s.id <> a.child_id
+);
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -433,6 +465,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 8,
         name: "prompt_templates",
         sql: V8_PROMPT_TEMPLATES,
+    },
+    Migration {
+        version: 9,
+        name: "branch_choices",
+        sql: V9_BRANCH_CHOICES,
     },
 ];
 

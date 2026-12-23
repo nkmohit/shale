@@ -586,6 +586,38 @@ impl ConversationTree {
         Ok(tree)
     }
 
+    /// Iterates over the remembered `(parent, child)` choice at every fork the user
+    /// has visited, in unspecified order.
+    ///
+    /// [`Self::from_messages`] can only infer the choices on the active path, so
+    /// persistence layers save these and hand them back to
+    /// [`Self::restore_branch_choices`] after a rebuild.
+    pub fn branch_choices(&self) -> impl Iterator<Item = (MessageId, MessageId)> + '_ {
+        self.preferred_child
+            .iter()
+            .map(|(&parent, &child)| (parent, child))
+    }
+
+    /// Restores choices saved from [`Self::branch_choices`] in `O(choices)` time.
+    ///
+    /// Choices already known to this tree win, so the active path is never
+    /// contradicted. Pairs that do not name a parent and its direct child are ignored:
+    /// a stale navigation hint must not make a conversation unloadable.
+    pub fn restore_branch_choices(
+        &mut self,
+        choices: impl IntoIterator<Item = (MessageId, MessageId)>,
+    ) {
+        for (parent, child) in choices {
+            if self
+                .messages
+                .get(&child)
+                .is_some_and(|m| m.parent_id == Some(parent))
+            {
+                self.preferred_child.entry(parent).or_insert(child);
+            }
+        }
+    }
+
     /// Returns the conversation metadata header.
     #[must_use]
     pub const fn conversation(&self) -> &Conversation {

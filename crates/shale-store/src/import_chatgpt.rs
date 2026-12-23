@@ -42,7 +42,9 @@ use uuid::Uuid;
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
-use crate::repo::{conversation_exists_tx, insert_conversation_tx, insert_message_tx};
+use crate::repo::{
+    conversation_exists_tx, insert_branch_choices_tx, insert_conversation_tx, insert_message_tx,
+};
 
 /// Outcome counters for an import run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -711,6 +713,7 @@ fn import_one(store: &Store, raw: &RawConversation) -> StoreResult<Outcome> {
         for m in &messages {
             insert_message_tx(tx, m)?;
         }
+        insert_branch_choices_tx(tx, &tree)?;
         Ok(Some(Ok(messages.len() as u64)))
     });
 
@@ -852,6 +855,7 @@ pub(crate) fn import_chatgpt_in_tx(
         for m in &messages {
             insert_message_tx(tx, m)?;
         }
+        insert_branch_choices_tx(tx, &tree)?;
         report.imported_conversations += 1;
         report.imported_messages += messages.len() as u64;
         Ok(())

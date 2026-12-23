@@ -87,6 +87,79 @@ pub(crate) fn insert_conversation_tx(conn: &Connection, c: &Conversation) -> Sto
     Ok(())
 }
 
+/// Saves every branch choice remembered by a freshly inserted `tree`.
+pub(crate) fn insert_branch_choices_tx(
+    conn: &Connection,
+    tree: &ConversationTree,
+) -> StoreResult<()> {
+    let conversation_id = tree.conversation().id.to_string();
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO branch_choices (conversation_id, parent_id, child_id) VALUES (?1, ?2, ?3)",
+    )?;
+    for (parent, child) in tree.branch_choices() {
+        stmt.execute(params![
+            conversation_id,
+            parent.to_string(),
+            child.to_string()
+        ])?;
+    }
+    Ok(())
+}
+
+/// Records the path from `leaf` up to the root as the chosen child at every fork
+/// it passes through. Choices on other branches are left alone, and a parent
+/// with one child needs no row because there is nothing to choose.
+///
+/// Must run before `active_leaf` is updated: the path to the previous leaf was
+/// recorded when that leaf became active, so the walk stops there. Appending a
+/// turn is therefore `O(1)` however long the conversation is.
+fn record_branch_choices_tx(
+    conn: &Connection,
+    id: ConversationId,
+    leaf: MessageId,
+) -> StoreResult<()> {
+    conn.prepare_cached(
+        "WITH RECURSIVE ancestry(child_id, parent_id) AS (
+             SELECT id, parent_id FROM messages WHERE id = ?2
+             UNION
+             SELECT m.id, m.parent_id
+             FROM ancestry a
+             JOIN messages m ON m.id = a.parent_id
+             WHERE a.child_id IS NOT (SELECT active_leaf FROM conversations WHERE id = ?1)
+         )
+         INSERT INTO branch_choices (conversation_id, parent_id, child_id)
+         SELECT ?1, a.parent_id, a.child_id
+         FROM ancestry a
+         WHERE EXISTS (
+             SELECT 1 FROM messages s
+             WHERE s.parent_id = a.parent_id AND s.id <> a.child_id
+         )
+         ON CONFLICT (conversation_id, parent_id) DO UPDATE
+             SET child_id = excluded.child_id
+             WHERE child_id <> excluded.child_id",
+    )?
+    .execute(params![id.to_string(), leaf.to_string()])?;
+    Ok(())
+}
+
+fn load_branch_choices(
+    conn: &Connection,
+    id: ConversationId,
+) -> StoreResult<Vec<(MessageId, MessageId)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT parent_id, child_id FROM branch_choices WHERE conversation_id = ?1",
+    )?;
+    let mut rows = stmt.query(params![id.to_string()])?;
+    let mut choices = Vec::new();
+    while let Some(row) = rows.next()? {
+        choices.push((
+            parse_id("branch choice parent", &row.get::<_, String>(0)?)?,
+            parse_id("branch choice child", &row.get::<_, String>(1)?)?,
+        ));
+    }
+    Ok(choices)
+}
+
 /// Token usage record returned by [`Store::delete_conversation_returning_usage`].
 pub type DeletedUsageEntry = (DateTime<Utc>, ProviderKind, String, TokenUsage);
 
@@ -156,10 +229,11 @@ impl Store {
         self.with_read_conn(|conn| load_conversation(conn, id))
     }
 
-    /// Loads the whole conversation (every branch) in one indexed query.
+    /// Loads the whole conversation (every branch) and the branch choices
+    /// remembered at its forks, using two indexed queries over one snapshot.
     pub fn load_tree(&self, id: ConversationId) -> StoreResult<ConversationTree> {
         self.record_load_tree_call();
-        let (conversation, raw_rows) = self.with_read_snapshot(|conn| {
+        let (conversation, raw_rows, branch_choices) = self.with_read_snapshot(|conn| {
             let conversation = load_conversation(conn, id)?;
             let sql = format!(
                 "SELECT {MESSAGE_COLUMNS} FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC"
@@ -170,16 +244,19 @@ impl Store {
             for row in rows {
                 raw_rows.push(row?);
             }
-            Ok((conversation, raw_rows))
+            Ok((conversation, raw_rows, load_branch_choices(conn, id)?))
         })?;
         let mut messages = Vec::with_capacity(raw_rows.len());
         for row in raw_rows {
             messages.push(row.into_message()?);
         }
-        Ok(ConversationTree::from_messages(conversation, messages)?)
+        let mut tree = ConversationTree::from_messages(conversation, messages)?;
+        tree.restore_branch_choices(branch_choices);
+        Ok(tree)
     }
 
-    /// Persists a complete tree (header and every message) atomically.
+    /// Persists a complete tree (header, every message, and branch choices)
+    /// atomically.
     ///
     /// Useful for forks produced by [`ConversationTree::fork_from`].
     pub fn save_tree(&self, tree: &ConversationTree) -> StoreResult<()> {
@@ -199,7 +276,7 @@ impl Store {
             if let Some(leaf_id) = conv.active_leaf {
                 validate_message_in_conversation(tx, conv.id, leaf_id)?;
             }
-            Ok(())
+            insert_branch_choices_tx(tx, tree)
         })
     }
 
@@ -315,7 +392,9 @@ impl Store {
         })
     }
 
-    /// Updates which leaf message is the active branch tip.
+    /// Updates which leaf message is the active branch tip and remembers the
+    /// path to it, so returning to this branch later restores the same leaf
+    /// even after the tree is reloaded.
     pub fn set_active_leaf(&self, id: ConversationId, leaf: Option<MessageId>) -> StoreResult<()> {
         self.with_tx(|tx| {
             if let Some(leaf_id) = leaf {
@@ -323,6 +402,7 @@ impl Store {
                     return Err(StoreError::not_found("conversation", id));
                 }
                 validate_message_in_conversation(tx, id, leaf_id)?;
+                record_branch_choices_tx(tx, id, leaf_id)?;
             }
             let n = tx.execute(
                 "UPDATE conversations SET active_leaf = ?2 WHERE id = ?1",
