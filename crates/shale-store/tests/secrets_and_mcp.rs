@@ -332,6 +332,94 @@ fn write_private_file_atomic_sets_private_mode_and_rejects_symlinks() {
     }
 }
 
+fn sorted_file_names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn write_private_file_unique_numbers_taken_names_and_keeps_existing_files() {
+    let dir = tempdir().unwrap();
+    let target = dir.path().join("main.py");
+    std::fs::write(&target, "original").unwrap();
+    // A folder that holds a numbered name is skipped too.
+    std::fs::create_dir(dir.path().join("main (2).py")).unwrap();
+
+    let written = shale_store::write_private_file_unique(&target, b"generated").unwrap();
+    assert_eq!(written, dir.path().join("main (3).py"));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+    assert_eq!(std::fs::read_to_string(&written).unwrap(), "generated");
+
+    let no_extension = dir.path().join("LICENSE");
+    for expected in ["LICENSE", "LICENSE (2)"] {
+        let written = shale_store::write_private_file_unique(&no_extension, b"text").unwrap();
+        assert_eq!(written, dir.path().join(expected));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&written).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "numbered exports must stay private");
+    }
+    assert_eq!(
+        sorted_file_names(dir.path()),
+        [
+            "LICENSE",
+            "LICENSE (2)",
+            "main (2).py",
+            "main (3).py",
+            "main.py"
+        ],
+        "no temporary files may remain"
+    );
+}
+
+#[test]
+fn write_private_file_unique_shortens_the_stem_of_overlong_numbered_names() {
+    let dir = tempdir().unwrap();
+    // 255 bytes: the longest name that fits, so a number only fits on a shorter stem.
+    let target = dir.path().join(format!("{}.md", "é".repeat(126)));
+    let first = shale_store::write_private_file_unique(&target, b"1").unwrap();
+    let second = shale_store::write_private_file_unique(&target, b"2").unwrap();
+    assert_eq!(first, target);
+    let name = second.file_name().unwrap().to_str().unwrap();
+    assert!(name.len() <= 255 && name.ends_with("é (2).md"), "{name}");
+    assert_eq!(std::fs::read_to_string(&first).unwrap(), "1");
+}
+
+#[test]
+fn write_private_file_unique_gives_parallel_writers_different_files() {
+    const WRITERS: usize = 16;
+    let dir = tempdir().unwrap();
+    let target = dir.path().join("new-chat.md");
+    let barrier = std::sync::Barrier::new(WRITERS);
+
+    std::thread::scope(|scope| {
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|writer| {
+                let (target, barrier) = (&target, &barrier);
+                scope.spawn(move || {
+                    let body = format!("export {writer}");
+                    barrier.wait();
+                    let path =
+                        shale_store::write_private_file_unique(target, body.as_bytes()).unwrap();
+                    (path, body)
+                })
+            })
+            .collect();
+        let results: Vec<_> = writers.into_iter().map(|w| w.join().unwrap()).collect();
+        for (path, body) in results {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), body);
+        }
+    });
+    assert_eq!(sorted_file_names(dir.path()).len(), WRITERS);
+}
+
 #[test]
 fn mcp_server_tool_timeout_round_trips_and_migrates_from_v2() {
     let dir = tempfile::tempdir().unwrap();
