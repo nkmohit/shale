@@ -10,7 +10,6 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::text::TextView;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, h_flex,
     v_flex,
@@ -34,6 +33,7 @@ use crate::theme::{
     ShalePalette, format_number, format_usd, platform_shortcut, provider_dot, tabular_mono_features,
 };
 use crate::views::ShaleRootView;
+use crate::views::model_markdown::model_markdown;
 use crate::views::rich_blocks::uuid_element_key;
 use crate::views::thread::{
     build_blockquote_style, build_markdown_style_with_typography, code_block_copy_actions,
@@ -753,7 +753,7 @@ impl ShaleRootView {
                                                 .w_full()
                                                 .gap(px(12.))
                                                 .child(
-                                                    TextView::markdown(md_id, partial_content)
+                                                    model_markdown(md_id, partial_content)
                                                         .style(md_style.clone())
                                                         .blockquote_style(bq_style.clone())
                                                         .selectable(true)
@@ -809,7 +809,7 @@ impl ShaleRootView {
                                                         ),
                                                 )
                                                 .child(
-                                                    TextView::markdown(md_id, col_content_shared())
+                                                    model_markdown(md_id, col_content_shared())
                                                         .style(md_style.clone())
                                                         .blockquote_style(bq_style.clone())
                                                         .selectable(true)
@@ -845,7 +845,7 @@ impl ShaleRootView {
                                             .into_any_element()
                                         }
                                     } else {
-                                        let md = TextView::markdown(md_id, col_content_shared())
+                                        let md = model_markdown(md_id, col_content_shared())
                                             .style(md_style.clone())
                                             .blockquote_style(bq_style.clone())
                                             .selectable(true)

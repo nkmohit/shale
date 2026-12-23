@@ -13,7 +13,6 @@ use std::sync::Arc;
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, ClipboardItem, ElementId, FontWeight, Hsla, IntoElement, ParentElement as _,
@@ -32,6 +31,7 @@ use shale_core::mermaid::{
 
 use crate::theme::{ShalePalette, tabular_mono_features};
 use crate::views::ShaleRootView;
+use crate::views::model_markdown::model_markdown;
 use crate::views::thread::{
     build_blockquote_style, build_markdown_style_with_typography, code_block_actions_with_pane,
     code_block_copy_actions,
@@ -118,7 +118,7 @@ fn render_plain_markdown(
     workspace: Option<WeakEntity<ShaleRootView>>,
 ) -> AnyElement {
     let md_id: ElementId = ("msg-md", uuid_element_key(msg_id.as_uuid(), 0)).into();
-    let tv = TextView::markdown(md_id, content)
+    let tv = model_markdown(md_id, content)
         .style(md_style)
         .blockquote_style(bq_style)
         .selectable(true)
@@ -592,7 +592,7 @@ pub(crate) fn render_rich_message_body(
         )
             .into();
         *chunk_idx += 1;
-        let tv = TextView::markdown(id, chunk)
+        let tv = model_markdown(id, chunk)
             .style(md_style.clone())
             .blockquote_style(bq_style.clone())
             .selectable(true)

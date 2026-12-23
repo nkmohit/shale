@@ -8,7 +8,7 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::message_scroller::MessageScroller;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::text::{TextView, TextViewStyle};
+use gpui_kit::component::text::TextViewStyle;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
 };
@@ -29,6 +29,7 @@ use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut,
     popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features,
 };
+use crate::views::model_markdown::model_markdown;
 use crate::views::rich_blocks::uuid_element_key;
 use crate::views::{ShaleRootView, approval_args, keyed_focus_handle, tool_output_preview};
 
@@ -2518,7 +2519,7 @@ fn render_highlighted_message_body(
                     )
                         .into();
                     children.push(
-                        TextView::markdown(id, raw.to_owned())
+                        model_markdown(id, raw.to_owned())
                             .style(md_style.clone())
                             .blockquote_style(bq_style.clone())
                             .selectable(true)

@@ -26,6 +26,117 @@ pub const MIN_SUBSTANTIAL_CODE_LINES: usize = 12;
 /// or Markdown fence to be auto-extracted into the branch artifact list.
 pub const MIN_STRUCTURED_BLOCK_LINES: usize = 6;
 
+/// Extensions a saved artifact may keep, in lowercase: text that desktop systems open in an
+/// editor or viewer, not run. Any other extension gets `.txt` appended, because the list of
+/// extensions that some system runs or resolves (`.bat`, `.hta`, `.url`, `.desktop`,
+/// `.command`, and many more) is open-ended.
+const PASSIVE_EXTENSIONS: &[&str] = &[
+    "adoc",
+    "astro",
+    "bib",
+    "c",
+    "cc",
+    "cfg",
+    "clj",
+    "cmake",
+    "conf",
+    "cpp",
+    "cs",
+    "css",
+    "csv",
+    "cxx",
+    "dart",
+    "diff",
+    "ex",
+    "exs",
+    "example",
+    "fs",
+    "glsl",
+    "go",
+    "gql",
+    "gradle",
+    "graphql",
+    "h",
+    "hcl",
+    "hh",
+    "hpp",
+    "hrl",
+    "hs",
+    "hxx",
+    "ini",
+    "ipynb",
+    "java",
+    "json",
+    "json5",
+    "jsonc",
+    "jsonl",
+    "jsx",
+    "kt",
+    "kts",
+    "less",
+    "lock",
+    "log",
+    "m",
+    "markdown",
+    "md",
+    "mdx",
+    "mermaid",
+    "metal",
+    "ml",
+    "mli",
+    "mm",
+    "mmd",
+    "nim",
+    "nix",
+    "patch",
+    "properties",
+    "proto",
+    "r",
+    "rs",
+    "rst",
+    "sass",
+    "scala",
+    "scss",
+    "sol",
+    "sql",
+    "sv",
+    "svelte",
+    "swift",
+    "tex",
+    "tf",
+    "tfvars",
+    "toml",
+    "ts",
+    "tsv",
+    "tsx",
+    "txt",
+    "typ",
+    "v",
+    "vert",
+    "vhd",
+    "vue",
+    "wgsl",
+    "xml",
+    "yaml",
+    "yml",
+    "zig",
+];
+
+/// Extensions of common source and web formats that some systems do run or render on a
+/// double-click (`.js` and `.py` on Windows, for example). Saving such code is ordinary use, so
+/// they are kept, except behind a document extension: see [`DISGUISE_EXTENSIONS`].
+const ACTIVE_SOURCE_EXTENSIONS: &[&str] = &[
+    "bash", "cjs", "fish", "htm", "html", "js", "lua", "mjs", "php", "pl", "py", "rb", "sh", "svg",
+    "zsh",
+];
+
+/// Extensions that make `Invoice.pdf.js` look like a document where the system hides the last
+/// extension, as Windows does by default.
+const DISGUISE_EXTENSIONS: &[&str] = &[
+    "7z", "avi", "bmp", "csv", "doc", "docx", "gif", "jpeg", "jpg", "mov", "mp3", "mp4", "odt",
+    "pdf", "png", "ppt", "pptx", "rar", "rtf", "txt", "webp", "xls", "xlsx", "zip",
+];
+
 /// Default number of unchanged context lines around each collapsed diff hunk.
 pub const DEFAULT_DIFF_CONTEXT_LINES: usize = 3;
 
@@ -395,6 +506,10 @@ pub fn format_line_quote(
 }
 
 /// Derives a safe, path-traversal-free filename for saving an artifact to disk.
+///
+/// The model chooses `raw`, so the result never has an extension that a desktop system runs
+/// or resolves on a double-click, and never names a Windows device. Applying this function to
+/// its own result changes nothing.
 #[must_use]
 pub fn sanitize_artifact_filename(raw: &str, language: Option<&str>, kind: ArtifactKind) -> String {
     // Take only the basename after any '/' or '\' separator.
@@ -411,7 +526,7 @@ pub fn sanitize_artifact_filename(raw: &str, language: Option<&str>, kind: Artif
 
     let trimmed = clean.trim_matches(|c| c == '.' || c == '-');
     if !trimmed.is_empty() && trimmed.contains('.') {
-        return trimmed.to_owned();
+        return rename_windows_device(&neutralize_extension(trimmed));
     }
 
     let stem = if trimmed.is_empty() {
@@ -420,7 +535,39 @@ pub fn sanitize_artifact_filename(raw: &str, language: Option<&str>, kind: Artif
         trimmed
     };
     let ext = default_extension(language, kind);
-    format!("{stem}.{ext}")
+    rename_windows_device(&format!("{stem}.{ext}"))
+}
+
+/// Appends `.txt` to `name` unless its last extension is safe to keep.
+fn neutralize_extension(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    let mut parts = lower.rsplit('.');
+    let extension = parts.next().unwrap_or_default();
+    let is_disguised = parts.any(|part| DISGUISE_EXTENSIONS.contains(&part));
+    if PASSIVE_EXTENSIONS.contains(&extension)
+        || (ACTIVE_SOURCE_EXTENSIONS.contains(&extension) && !is_disguised)
+    {
+        name.to_owned()
+    } else {
+        format!("{name}.txt")
+    }
+}
+
+/// Renames `con.py` to `con_.py`: Windows reserves device names whatever extension follows.
+fn rename_windows_device(name: &str) -> String {
+    let (stem, rest) = name.split_at(name.find('.').unwrap_or(name.len()));
+    let lower = stem.to_ascii_lowercase();
+    let is_device = matches!(lower.as_str(), "con" | "prn" | "aux" | "nul")
+        || ["com", "lpt"].iter().any(|port| {
+            lower
+                .strip_prefix(port)
+                .is_some_and(|number| matches!(number.as_bytes(), [b'0'..=b'9']))
+        });
+    if is_device {
+        format!("{stem}_{rest}")
+    } else {
+        name.to_owned()
+    }
 }
 
 fn default_extension(language: Option<&str>, kind: ArtifactKind) -> &'static str {
@@ -815,5 +962,77 @@ mod tests {
         let quoted = format_line_quote("src/main.rs", Some("rust"), "a\nb\nc\nd", 2, 3);
         assert!(quoted.contains("Regarding `src/main.rs` (L2-L3):"));
         assert!(quoted.contains("```rust\nb\nc\n```"));
+    }
+
+    #[test]
+    fn saved_names_never_get_an_extension_that_the_system_runs() {
+        for (raw, expected) in [
+            ("Invoice.pdf.bat", "Invoice.pdf.bat.txt"),
+            ("Q3 report.pdf.HTA", "Q3-report.pdf.HTA.txt"),
+            ("setup.ps1", "setup.ps1.txt"),
+            ("run.CMD", "run.CMD.txt"),
+            ("a.vbs", "a.vbs.txt"),
+            ("App.desktop", "App.desktop.txt"),
+            ("Docs.url", "Docs.url.txt"),
+            ("x.library-ms", "x.library-ms.txt"),
+            ("go.command", "go.command.txt"),
+            ("Site.webloc", "Site.webloc.txt"),
+            ("tool.exe", "tool.exe.txt"),
+            // Windows drops trailing dots and spaces, which would expose the inner extension.
+            ("Invoice.bat. . ", "Invoice.bat.txt"),
+            ("Invoice.bat::$DATA", "Invoice.batDATA.txt"),
+            // Source files keep their extension unless they pose as a document.
+            ("Invoice.pdf.js", "Invoice.pdf.js.txt"),
+            ("photo.JPG.html", "photo.JPG.html.txt"),
+            ("app.js", "app.js"),
+            ("app.test.js", "app.test.js"),
+            ("scripts/deploy.sh", "deploy.sh"),
+            ("Main.RS", "Main.RS"),
+            ("index.html", "index.html"),
+        ] {
+            let name = sanitize_artifact_filename(raw, Some("python"), ArtifactKind::Code);
+            assert_eq!(name, expected);
+            // The engine cleans the name again, without the language, before it writes.
+            assert_eq!(
+                sanitize_artifact_filename(&name, None, ArtifactKind::Code),
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn saved_names_never_name_a_windows_device() {
+        for (raw, expected) in [
+            ("con", "con_.py"),
+            ("NUL.txt", "NUL_.txt"),
+            ("aux.tar.json", "aux_.tar.json"),
+            ("com1.rs", "com1_.rs"),
+            ("LPT9.md", "LPT9_.md"),
+            ("console.rs", "console.rs"),
+            ("com10.rs", "com10.rs"),
+        ] {
+            let name = sanitize_artifact_filename(raw, Some("python"), ArtifactKind::Code);
+            assert_eq!(name, expected);
+        }
+    }
+
+    #[test]
+    fn default_extensions_are_kept_when_a_name_is_cleaned_again() {
+        for language in [
+            "rust", "ts", "tsx", "js", "jsx", "python", "go", "json", "toml", "yaml", "markdown",
+            "sql", "bash", "css", "c", "cpp", "java", "ruby", "xml", "other",
+        ] {
+            let name = sanitize_artifact_filename("name", Some(language), ArtifactKind::Code);
+            assert_eq!(neutralize_extension(&name), name);
+        }
+        for kind in [
+            ArtifactKind::Html,
+            ArtifactKind::Svg,
+            ArtifactKind::Mermaid,
+            ArtifactKind::Diff,
+        ] {
+            let name = sanitize_artifact_filename("name", None, kind);
+            assert_eq!(neutralize_extension(&name), name);
+        }
     }
 }

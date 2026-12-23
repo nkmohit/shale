@@ -265,7 +265,51 @@ pub fn write_private_file(path: impl AsRef<Path>, contents: &[u8]) -> StoreResul
 /// Guarantees that concurrent readers or crashes never observe a truncated file
 /// and that the file is never world-readable at any point during creation.
 pub fn write_private_file_atomic(path: impl AsRef<Path>, contents: &[u8]) -> StoreResult<()> {
-    let path = path.as_ref();
+    write_atomic(path.as_ref(), contents, false)
+}
+
+/// Like [`write_private_file_atomic`], but marks the file as downloaded content, so that
+/// Windows and macOS warn before they run it. Use it for content that a model wrote.
+///
+/// Linux desktops have no such mark. A file system that cannot store the mark, such as exFAT
+/// on Windows, does not fail the write.
+pub fn write_untrusted_file_atomic(path: impl AsRef<Path>, contents: &[u8]) -> StoreResult<()> {
+    write_atomic(path.as_ref(), contents, true)
+}
+
+/// Sets `com.apple.quarantine` on the open file, as browsers do for downloads.
+#[cfg(target_os = "macos")]
+fn mark_as_downloaded(file: &std::fs::File, _path: &Path) -> std::io::Result<()> {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    // Format: flags; time in hex; application; event id, which may be empty. The flags mean
+    // "downloaded, and not yet approved by the user".
+    let value = format!("0081;{seconds:08x};Shale;");
+    rustix::fs::fsetxattr(
+        file,
+        "com.apple.quarantine",
+        value.as_bytes(),
+        rustix::fs::XattrFlags::empty(),
+    )?;
+    Ok(())
+}
+
+/// Writes the `Zone.Identifier` stream ("Mark of the Web") that browsers add to downloads.
+#[cfg(windows)]
+fn mark_as_downloaded(_file: &std::fs::File, path: &Path) -> std::io::Result<()> {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    // Zone 3 is the Internet.
+    std::fs::write(stream, b"[ZoneTransfer]\r\nZoneId=3\r\n")
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn mark_as_downloaded(_file: &std::fs::File, _path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn write_atomic(path: &Path, contents: &[u8], is_untrusted: bool) -> StoreResult<()> {
     let file_name = path.file_name().ok_or_else(|| {
         StoreError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -345,6 +389,10 @@ pub fn write_private_file_atomic(path: impl AsRef<Path>, contents: &[u8]) -> Sto
     {
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    // Mark the temporary file, so that the final name never exists without the mark.
+    if is_untrusted && let Err(error) = mark_as_downloaded(&file, &tmp_path) {
+        tracing::warn!(%error, "could not mark the saved file as downloaded content");
     }
     file.write_all(contents)?;
     file.sync_all()?;

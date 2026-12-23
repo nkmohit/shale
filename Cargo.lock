@@ -7383,6 +7383,7 @@ dependencies = [
  "keyring",
  "proptest",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "shale-core",
@@ -7399,9 +7400,11 @@ dependencies = [
  "chrono",
  "gpui-kit",
  "image",
+ "markdown",
  "serde_json",
  "shale-core",
  "tracing",
+ "url",
  "uuid",
 ]
 

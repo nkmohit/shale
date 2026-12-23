@@ -1,0 +1,7 @@
+# Views of model output must use `model_markdown` in shale-ui, which checks links before the
+# operating system sees them. The default click handler opens any URL scheme.
+disallowed-methods = [
+    { path = "gpui_component::text::TextView::markdown", reason = "use `model_markdown`, which guards link clicks" },
+    { path = "gpui_component::text::TextView::html", reason = "links in it would open without a check" },
+    { path = "gpui_component::text::TextView::new", reason = "links in it would open without a check" },
+]

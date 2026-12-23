@@ -10,7 +10,7 @@ use shale_providers::{MAX_CONFIG_IMPORT_BYTES, detect_and_import_external_config
 use shale_store::import_chatgpt::import_chatgpt_export_with_progress_cancellable;
 use shale_store::{
     ImportOptions, export_conversation_json, export_conversation_markdown,
-    write_private_file_atomic,
+    write_private_file_atomic, write_untrusted_file_atomic,
 };
 
 use super::scheduler::BackgroundTaskCancel;
@@ -471,7 +471,7 @@ pub(super) fn dispatch_export_artifact(
         let res = tokio::task::spawn_blocking(move || {
             let base = default_export_dir(export_dir_override.as_deref());
             let target = base.join(&safe_name);
-            write_private_file_atomic(&target, content.as_bytes())?;
+            write_untrusted_file_atomic(&target, content.as_bytes())?;
             Ok::<_, shale_store::StoreError>(target)
         })
         .await;

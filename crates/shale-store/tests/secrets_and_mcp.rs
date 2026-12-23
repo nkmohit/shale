@@ -341,6 +341,36 @@ fn write_private_file_atomic_sets_private_mode_and_rejects_symlinks() {
 }
 
 #[test]
+fn write_untrusted_file_atomic_marks_the_file_as_downloaded() {
+    let dir = tempdir().unwrap();
+    let target = dir.path().join("artifact.js");
+    shale_store::write_private_file_atomic(&target, b"old").unwrap();
+    shale_store::write_untrusted_file_atomic(&target, b"alert(1)").unwrap();
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "alert(1)");
+
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("/usr/bin/xattr")
+            .args(["-p", "com.apple.quarantine"])
+            .arg(&target)
+            .output()
+            .unwrap();
+        let value = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            value.starts_with("0081;") && value.contains(";Shale;"),
+            "{value:?}"
+        );
+    }
+    #[cfg(windows)]
+    {
+        let mut stream = target.into_os_string();
+        stream.push(":Zone.Identifier");
+        let mark = std::fs::read_to_string(stream).unwrap();
+        assert!(mark.contains("ZoneId=3"), "{mark:?}");
+    }
+}
+
+#[test]
 fn mcp_server_tool_timeout_round_trips_and_migrates_from_v2() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("legacy_v2.db");
