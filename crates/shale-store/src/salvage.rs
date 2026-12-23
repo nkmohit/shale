@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, Row, Statement, Transaction, params, params_from_iter};
+use rusqlite::{Connection, ErrorCode, Row, Statement, Transaction, params, params_from_iter};
 
 use crate::db::{
     SEED_PRESETS_FLAG, SEED_PROMPT_TEMPLATES_FLAG, SEED_PROVIDERS_FLAG, SQLITE_SIDECAR_SUFFIXES,
@@ -80,16 +80,19 @@ pub struct SalvagedDatabase {
 ///
 /// # Errors
 ///
-/// Fails when the damaged files cannot be copied or the new database cannot be
-/// written, for example on a full disk.
+/// Fails when the damaged files cannot be copied, when reading the copy fails for
+/// a reason other than damage, or when the new database cannot be written, for
+/// example on a full disk. This needs free space for about three times the size of
+/// the database: the copy, the new database, and its WAL.
 pub fn salvage_database(damaged: &Path, work_dir: &Path) -> StoreResult<SalvagedDatabase> {
     let source_path = work_dir.join("damaged.db");
     copy_database_files(damaged, &source_path)?;
+    restore_signature(&source_path)?;
     let source = Connection::open(&source_path)?;
     // Load whatever part of the schema is intact instead of rejecting all of it,
     // and detect malformed cells before their contents are used. SQLite reports
     // damage in the first page here; the table reads below then fail as well.
-    let _ = source.execute_batch("PRAGMA writable_schema = ON; PRAGMA cell_size_check = ON;");
+    readable(source.execute_batch("PRAGMA writable_schema = ON; PRAGMA cell_size_check = ON;"))?;
 
     let path = work_dir.join("salvaged.db");
     let store = Store::open(&path, Arc::new(MemorySecretStore::new()))?;
@@ -129,6 +132,48 @@ fn copy_database_files(from: &Path, to: &Path) -> StoreResult<()> {
     Ok(())
 }
 
+/// Writes the fixed first 16 bytes of every SQLite file back into the copy, since
+/// SQLite reads nothing from a file without them. This changes no healthy file.
+fn restore_signature(copy: &Path) -> StoreResult<()> {
+    use std::io::Write as _;
+
+    const DATABASE_HEADER_LEN: u64 = 100;
+    let mut file = std::fs::OpenOptions::new().write(true).open(copy)?;
+    if file.metadata()?.len() >= DATABASE_HEADER_LEN {
+        file.write_all(b"SQLite format 3\0")?;
+    }
+    Ok(())
+}
+
+/// Turns errors that come from damaged contents into `None` and returns all
+/// others. A failing disk or a lack of memory says nothing about the contents, so
+/// rows must not be left out because of it.
+fn readable<T>(result: rusqlite::Result<T>) -> StoreResult<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if is_damage(&err) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn is_damage(err: &rusqlite::Error) -> bool {
+    // The queries are fixed, so SQLite rejects one only if the schema is damaged.
+    if matches!(err, rusqlite::Error::SqlInputError { .. }) {
+        return true;
+    }
+    matches!(
+        err.sqlite_error_code(),
+        Some(
+            ErrorCode::DatabaseCorrupt
+                | ErrorCode::NotADatabase
+                // A damaged cell can claim an impossible size.
+                | ErrorCode::TooBig
+                // `SQLITE_ERROR`: damage in the file header or in the schema.
+                | ErrorCode::Unknown
+        )
+    )
+}
+
 fn copy_private_file(from: &Path, to: &Path) -> StoreResult<()> {
     reject_symlink_or_non_file(from)?;
     std::fs::copy(from, to)?;
@@ -142,14 +187,16 @@ fn copy_private_file(from: &Path, to: &Path) -> StoreResult<()> {
 
 fn copy_and_repair(source: &Connection, dest: &Transaction<'_>) -> StoreResult<SalvageReport> {
     let mut report = SalvageReport::default();
-    let schema_intact = source
-        .prepare("SELECT name, sql FROM sqlite_master")
-        .and_then(|mut stmt| {
-            let mut rows = stmt.query([])?;
-            while rows.next()?.is_some() {}
-            Ok(())
-        })
-        .is_ok();
+    let schema_intact = readable(
+        source
+            .prepare("SELECT name, sql FROM sqlite_master")
+            .and_then(|mut stmt| {
+                let mut rows = stmt.query([])?;
+                while rows.next()?.is_some() {}
+                Ok(())
+            }),
+    )?
+    .is_some();
 
     for (table, _) in SEEDED_TABLES {
         dest.execute(&format!("DELETE FROM {table}"), [])?;
@@ -159,7 +206,7 @@ fn copy_and_repair(source: &Connection, dest: &Transaction<'_>) -> StoreResult<S
     let mut messages_predate_v6 = false;
     for check in ROW_CHECKS {
         let table = check.table;
-        let source_columns = table_columns(source, table).unwrap_or_default();
+        let source_columns = readable(table_columns(source, table))?.unwrap_or_default();
         // A table that a later migration adds is legitimately absent from an
         // older database, but only an intact schema can prove that.
         let predates_table = schema_intact && source_columns.is_empty() && !is_initial_table(table);
@@ -264,9 +311,10 @@ fn copy_table(
     ))?;
 
     // `NOT INDEXED` keeps damaged indexes out of the query plan.
-    let Ok(mut select) = source.prepare(&format!(
+    let Some(mut select) = readable(source.prepare(&format!(
         "SELECT rowid, {column_list} FROM {table} NOT INDEXED WHERE rowid >= ?1 ORDER BY rowid"
-    )) else {
+    )))?
+    else {
         return Ok(false);
     };
     let mut all_inserted = true;
@@ -284,7 +332,7 @@ fn copy_table(
 ///
 /// `select` must take the first rowid as its parameter and return rows in rowid
 /// order with the rowid in column 0. Returns `false` when anything was skipped.
-/// Read errors count as damage; errors from `on_row` are returned.
+/// Errors that are not caused by damage, and errors from `on_row`, are returned.
 fn for_each_readable_row(
     select: &mut Statement<'_>,
     mut on_row: impl FnMut(&Row<'_>) -> StoreResult<()>,
@@ -296,7 +344,9 @@ fn for_each_readable_row(
         {
             let mut rows = select.query([from])?;
             loop {
-                let Ok(next) = rows.next() else { break };
+                let Some(next) = readable(rows.next())? else {
+                    break;
+                };
                 let Some(row) = next else {
                     return Ok(complete);
                 };
@@ -318,45 +368,59 @@ fn for_each_readable_row(
             Some(rowid) => rowid + 1,
             None => from.max(0),
         };
-        match first_readable_after(select, unreadable) {
+        match first_readable_after(select, unreadable)? {
             Some(rowid) => from = rowid,
             None => return Ok(false),
         }
     }
 }
 
+/// Number of rowids after a damaged one that are tried one by one.
+const ROWIDS_TRIED_IN_TURN: i64 = 4096;
+
 /// Finds the end of the damaged region that starts at rowid `unreadable`.
 ///
-/// Probes at doubling distances and then narrows the last gap down, so a region
-/// of any size needs at most about 130 lookups. Returns `None` when nothing after
-/// `unreadable` is readable.
-fn first_readable_after(select: &mut Statement<'_>, unreadable: i64) -> Option<i64> {
-    let mut readable = |rowid: i64| match select.query([rowid]) {
-        Ok(mut rows) => rows.next().is_ok(),
-        Err(_) => false,
+/// Tries the next [`ROWIDS_TRIED_IN_TURN`] rowids in turn, so that readable rows
+/// between two damaged pages are found. Only in a larger region does it probe at
+/// doubling distances and then narrow the last gap down, which can miss some.
+/// Returns `None` when nothing after `unreadable` is readable.
+fn first_readable_after(select: &mut Statement<'_>, unreadable: i64) -> StoreResult<Option<i64>> {
+    let mut is_readable = |rowid: i64| -> StoreResult<bool> {
+        let mut rows = select.query([rowid])?;
+        Ok(readable(rows.next().map(drop))?.is_some())
     };
     let mut damaged = unreadable;
+    for _ in 0..ROWIDS_TRIED_IN_TURN {
+        let Some(next) = damaged.checked_add(1) else {
+            return Ok(None);
+        };
+        if is_readable(next)? {
+            return Ok(Some(next));
+        }
+        damaged = next;
+    }
+    let start = damaged;
     let mut distance = 1_i64;
     let mut found = loop {
-        let probe = unreadable.saturating_add(distance);
-        if readable(probe) {
+        let probe = start.saturating_add(distance);
+        if is_readable(probe)? {
             break probe;
         }
         if probe == i64::MAX {
-            return None;
+            return Ok(None);
         }
         damaged = probe;
         distance = distance.saturating_mul(2);
     };
     while found - damaged > 1 {
         let middle = damaged + (found - damaged) / 2;
-        if readable(middle) {
+        if is_readable(middle)? {
             found = middle;
         } else {
             damaged = middle;
         }
     }
-    (found > unreadable).then_some(found)
+    Ok(Some(found))
 }
 
 /// Deletes rows whose contents were damaged without SQLite noticing.
@@ -485,4 +549,71 @@ fn repair_knowledge(dest: &Transaction<'_>, report: &mut SalvageReport) -> Store
         report.mark_incomplete("knowledge_chunks");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::ffi;
+
+    use super::*;
+
+    #[test]
+    fn only_damage_counts_as_unreadable() {
+        let failure = |code| {
+            readable::<()>(Err(rusqlite::Error::SqliteFailure(
+                ffi::Error::new(code),
+                None,
+            )))
+        };
+        for damage in [
+            ffi::SQLITE_CORRUPT,
+            ffi::SQLITE_CORRUPT_INDEX,
+            ffi::SQLITE_NOTADB,
+            ffi::SQLITE_TOOBIG,
+        ] {
+            assert!(matches!(failure(damage), Ok(None)), "{damage}");
+        }
+        for other in [
+            ffi::SQLITE_IOERR,
+            ffi::SQLITE_IOERR_READ,
+            ffi::SQLITE_NOMEM,
+            ffi::SQLITE_FULL,
+            ffi::SQLITE_BUSY,
+            ffi::SQLITE_CANTOPEN,
+        ] {
+            assert!(failure(other).is_err(), "{other}");
+        }
+    }
+
+    #[test]
+    fn every_table_is_copied_or_known_to_be_derived() {
+        // Written by SQLite and the migrations, or rebuilt from copied rows.
+        const DERIVED: [&str; 4] = [
+            "sqlite_",
+            "schema_migrations",
+            "messages_fts",
+            "knowledge_chunks_fts",
+        ];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(
+            dir.path().join("shale.db"),
+            Arc::new(MemorySecretStore::new()),
+        )
+        .expect("open");
+        let tables: Vec<String> = store
+            .with_conn(|conn| {
+                Ok(conn
+                    .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?)
+            })
+            .expect("tables");
+        for table in tables {
+            assert!(
+                DERIVED.iter().any(|derived| table.starts_with(derived))
+                    || ROW_CHECKS.iter().any(|check| check.table == table),
+                "`{table}` is lost in a recovery: add it to `ROW_CHECKS`"
+            );
+        }
+    }
 }

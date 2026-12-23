@@ -17,6 +17,7 @@ use shale_store::secrets::DeferredSecretStore;
 use shale_ui::{DamagedDatabaseAction, DamagedDatabaseView};
 
 use crate::app_lifecycle::ShutdownCoordinator;
+use crate::window_bridge::with_app_id;
 use crate::{PreparedApp, init_ui};
 
 /// Everything needed to start the application after the user agreed.
@@ -60,6 +61,14 @@ pub(crate) fn run(
     Ok(())
 }
 
+pub(crate) fn window_options(cx: &App) -> WindowOptions {
+    with_app_id(WindowOptions {
+        window_bounds: Some(WindowBounds::centered(None, size(px(560.), px(320.)), cx)),
+        window_min_size: Some(size(px(420.), px(240.))),
+        ..Default::default()
+    })
+}
+
 fn open_question_window(message: String, pending: Rc<PendingStart>, cx: &mut App) {
     let app_started = Rc::clone(&pending.shutdown);
     cx.on_window_closed(move |cx, _window_id| {
@@ -69,12 +78,7 @@ fn open_question_window(message: String, pending: Rc<PendingStart>, cx: &mut App
     })
     .detach();
 
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::centered(None, size(px(560.), px(320.)), cx)),
-        window_min_size: Some(size(px(420.), px(240.))),
-        ..Default::default()
-    };
-    let window = gpui_kit::open_window(options, cx, move |window, cx| {
+    let window = gpui_kit::open_window(window_options(cx), cx, move |window, cx| {
         window.set_window_title("Shale");
         let this_window = window.window_handle();
         let view_slot: Rc<RefCell<Option<Entity<DamagedDatabaseView>>>> = Rc::default();

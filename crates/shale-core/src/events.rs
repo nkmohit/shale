@@ -709,6 +709,9 @@ pub enum AppCommand {
     CheckForUpdates,
     /// Persists user workspace preferences under `ui.preferences.v1`.
     SavePreferences { preferences: AppPreferences },
+    /// Records that the user dismissed the startup notice `id`, so that it is not
+    /// shown again.
+    AcknowledgeStartupNotice { id: String },
     /// Activates an assistant preset for the current workspace context.
     SelectPreset { preset_id: PresetId },
     /// Creates or updates a custom assistant preset.

@@ -22,9 +22,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use shale_app::cli::{
-    DamagedDatabaseError, OpenedStore, StartupNotice, open_store_with_recovery,
-};
+use shale_app::cli::{DamagedDatabaseError, OpenedStore, StartupNotice, open_store_with_recovery};
 use shale_app::{
     APP_ID, APP_NAME, CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig, HotkeyEvent,
     HotkeyRequest, HotkeyRequestSender, ShaleEngine, help_text, parse_args,

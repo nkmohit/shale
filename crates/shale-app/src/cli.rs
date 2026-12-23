@@ -2,17 +2,22 @@
 //! database path validation / recovery helpers for the `shale` binary.
 
 use std::ffi::OsString;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use shale_core::{CoreEvent, NotificationLevel, SecretStore};
 use shale_store::secrets::{
     IntegrityCheckOutcome, SecretBackendStatus, is_corrupt_store_error, is_locked_store_error,
 };
-use shale_store::{Store, StoreError};
+use shale_store::{Store, StoreError, StoreResult};
 
-pub use crate::recovery::{DamagedDatabaseError, DbRecoveryNotice, quarantine_corrupt_db};
-use crate::recovery::{HistoryLoss, recover_damaged_database};
+pub use crate::recovery::{DamagedDatabaseError, DbRecoveryNotice, StartupNotice};
+use crate::recovery::{
+    HistoryLoss, StartupLock, StartupLockError, finish_interrupted_recovery,
+    pending_recovery_notices, recover_damaged_database, refuse_to_hide_kept_original,
+};
 
 /// Application version string reported by `--version`.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -55,6 +60,25 @@ pub enum CliAction {
 pub fn default_db_path() -> Option<PathBuf> {
     shale_store::db::default_db_path()
         .or_else(|| dirs::data_local_dir().map(|dir| dir.join("shale").join("shale.db")))
+}
+
+/// Prefix of the settings that record dismissed startup notices.
+const ACKNOWLEDGED_NOTICE_SETTING_PREFIX: &str = "startup.acknowledged_notice.";
+
+/// Records that the user dismissed the startup notice `id`.
+///
+/// # Errors
+///
+/// Fails when the setting cannot be written.
+pub fn acknowledge_startup_notice(store: &Store, id: &str) -> StoreResult<()> {
+    store.set_setting(&format!("{ACKNOWLEDGED_NOTICE_SETTING_PREFIX}{id}"), "1")
+}
+
+/// Whether the user dismissed the startup notice `id`. Errors count as no.
+pub(crate) fn startup_notice_is_acknowledged(store: &Store, id: &str) -> bool {
+    store
+        .get_setting(&format!("{ACKNOWLEDGED_NOTICE_SETTING_PREFIX}{id}"))
+        .is_ok_and(|acknowledged| acknowledged.is_some())
 }
 
 /// Formatted CLI usage help text.
@@ -199,8 +223,25 @@ where
 /// and recovery of damaged databases.
 pub struct OpenedStore {
     pub store: Arc<Store>,
+    /// Set when this start recovered the database.
     pub recovery_notice: Option<DbRecoveryNotice>,
+    /// What the user has to be told, from this start or an earlier one.
+    pub notices: Vec<StartupNotice>,
 }
+
+impl OpenedStore {
+    fn new(store: Store, recovery_notice: Option<DbRecoveryNotice>) -> Self {
+        Self {
+            notices: pending_recovery_notices(&store),
+            store: Arc::new(store),
+            recovery_notice,
+        }
+    }
+}
+
+/// How long a start waits for another one that is opening or recovering the same
+/// database. No window is visible yet, so a longer wait would look like a hang.
+const STARTUP_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut os = OsString::from(path.as_os_str());
@@ -218,7 +259,11 @@ pub(crate) fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
 ///   `SQLITE_NOTADB`), copies every readable row into a new database, moves the
 ///   damaged files aside, and reports both in a [`DbRecoveryNotice`].
 /// - Fails with [`DamagedDatabaseError`], changing nothing, when no history could
-///   be read. Ask the user before calling [`open_store_accepting_history_loss`].
+///   be read, or when the database is missing but a damaged original from an
+///   earlier recovery is next to it. Ask the user before calling
+///   [`open_store_accepting_history_loss`].
+/// - Does all of this under a lock, and first repairs a recovery that a crash
+///   interrupted. Stops with a message when another process keeps the lock.
 /// - Surfaces clear recovery instructions for locked, newer-schema,
 ///   permission-denied, or non-corruption errors without destroying user data or
 ///   panicking.
@@ -226,7 +271,12 @@ pub fn open_store_with_recovery(
     db_path: &Path,
     secrets: Arc<dyn SecretStore>,
 ) -> anyhow::Result<OpenedStore> {
-    open_store(db_path, secrets, HistoryLoss::AskFirst)
+    open_store_within(
+        db_path,
+        secrets,
+        HistoryLoss::AskFirst,
+        STARTUP_LOCK_TIMEOUT,
+    )
 }
 
 /// Like [`open_store_with_recovery`], but starts without the old history when it
@@ -237,17 +287,68 @@ pub fn open_store_accepting_history_loss(
     db_path: &Path,
     secrets: Arc<dyn SecretStore>,
 ) -> anyhow::Result<OpenedStore> {
-    open_store(db_path, secrets, HistoryLoss::Accepted)
+    open_store_within(
+        db_path,
+        secrets,
+        HistoryLoss::Accepted,
+        STARTUP_LOCK_TIMEOUT,
+    )
 }
 
-fn open_store(
+pub(crate) fn open_store_within(
     db_path: &Path,
     secrets: Arc<dyn SecretStore>,
     history_loss: HistoryLoss,
+    lock_timeout: Duration,
 ) -> anyhow::Result<OpenedStore> {
     validate_db_path(db_path).map_err(|msg| anyhow::anyhow!("{msg}"))?;
 
+    if db_path.as_os_str() == ":memory:" {
+        let no_lock = Err(io::ErrorKind::Unsupported.into());
+        return open_database_files(db_path, secrets, history_loss, &no_lock);
+    }
+
+    // Held until the database is open. Without it, a second start could create an
+    // empty database while the first one is exchanging the files, or replace the
+    // database that the first one has just recovered.
+    let lock = match StartupLock::acquire(db_path, lock_timeout) {
+        Ok(lock) => Ok(lock),
+        Err(StartupLockError::Busy) => anyhow::bail!(
+            "Another Shale is opening or recovering the database at `{}`. Recovering a large database can take minutes. Wait until its window appears, then try again, or launch with `--db <other-path>`",
+            db_path.display()
+        ),
+        // A healthy database still opens, but no file is moved without the lock.
+        Err(StartupLockError::Unavailable(err)) => {
+            tracing::debug!(error = %err, "cannot lock the database for startup");
+            Err(err)
+        }
+    };
+    finish_interrupted_recovery(db_path, &lock)?;
+    if history_loss == HistoryLoss::AskFirst {
+        refuse_to_hide_kept_original(db_path)?;
+    }
+    open_database_files(db_path, secrets, history_loss, &lock)
+}
+
+/// Opens the database, and recovers it first if it is damaged.
+fn open_database_files(
+    db_path: &Path,
+    secrets: Arc<dyn SecretStore>,
+    history_loss: HistoryLoss,
+    lock: &Result<StartupLock, io::Error>,
+) -> anyhow::Result<OpenedStore> {
     let is_memory = db_path.as_os_str() == ":memory:";
+    let recover = |reason: &str, secrets| {
+        let notice = recover_damaged_database(db_path, reason, history_loss, lock)?;
+        let store = Store::open(db_path, secrets).map_err(|err| {
+            anyhow::anyhow!(
+                "quarantined corrupt database to `{}` but failed to open the recovered database at `{}`: {err}",
+                notice.quarantine_path.display(),
+                db_path.display()
+            )
+        })?;
+        Ok(OpenedStore::new(store, Some(notice)))
+    };
 
     // Check the 16-byte SQLite file header on regular files before opening SQLite
     // so that an obviously non-SQLite file and its `-wal`/`-shm` sidecars are
@@ -258,16 +359,13 @@ fn open_store(
             .map(|m| m.file_type().is_file())
             .unwrap_or(false);
     if is_regular_file && let Some(reason) = invalid_header_reason(db_path) {
-        return recover_damaged_database(db_path, secrets, reason, history_loss);
+        return recover(reason, secrets);
     }
 
     match Store::open(db_path, Arc::clone(&secrets)) {
-        Ok(store) => Ok(OpenedStore {
-            store: Arc::new(store),
-            recovery_notice: None,
-        }),
+        Ok(store) => Ok(OpenedStore::new(store, None)),
         Err(err) if is_regular_file && is_corrupt_store_error(&err) => {
-            recover_damaged_database(db_path, secrets, &err.to_string(), history_loss)
+            recover(&err.to_string(), secrets)
         }
         Err(err) if is_locked_store_error(&err) => Err(anyhow::anyhow!(
             "database at `{}` is currently locked by another process ({err}). Close other Shale instances or launch with `--db <other-path>`",

@@ -8,7 +8,7 @@ use std::time::Duration;
 use gpui_kit::component::TitleBar;
 use gpui_kit::{AppContext as _, WindowBounds, WindowOptions, px, size};
 use shale_app::cli::{
-    DbRecoveryNotice, adjust_event_for_secret_status, integrity_check_notification,
+    StartupNotice, adjust_event_for_secret_status, integrity_check_notification,
     secret_store_status_event,
 };
 use shale_app::{APP_ID, DeferredHotkeyDaemon, HotkeyEvent, HotkeyRequest};
@@ -50,7 +50,7 @@ pub(crate) struct SecondaryWindowBridgeConfig {
 
 pub(crate) struct PrimaryWindowBridgeConfig {
     pub(crate) quick_ask: bool,
-    pub(crate) recovery_notice: Option<DbRecoveryNotice>,
+    pub(crate) startup_notices: Vec<StartupNotice>,
     pub(crate) bench_ready_file: Option<PathBuf>,
     pub(crate) on_command: CommandCallback,
     pub(crate) on_new_window: NewWindowCallback,
@@ -80,7 +80,7 @@ fn rss_bytes_to_mb(bytes: u64) -> f32 {
 /// Without an id, GPUI leaves the Wayland app id and X11 `WM_CLASS` unset, so shells
 /// cannot match the window to its desktop entry, and `Window::activate_window` does
 /// nothing on Wayland. Every window Shale opens must therefore go through this.
-fn with_app_id(options: WindowOptions) -> WindowOptions {
+pub(crate) fn with_app_id(options: WindowOptions) -> WindowOptions {
     WindowOptions {
         app_id: Some(APP_ID.to_owned()),
         ..options
@@ -358,7 +358,7 @@ pub(crate) fn spawn_hotkey_request_loop(
 pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindowBridgeConfig) {
     let PrimaryWindowBridgeConfig {
         quick_ask,
-        recovery_notice,
+        startup_notices,
         bench_ready_file,
         on_command,
         on_new_window,
@@ -379,11 +379,12 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
     initial_state.accept_initial_conversation = !quick_ask;
     initial_state.perf.rss_mb = rss_bytes_to_mb(rss_atomic.load(Ordering::Relaxed));
 
-    if let Some(notice) = recovery_notice {
-        initial_state.push_notification(
+    for notice in startup_notices {
+        initial_state.push_startup_notice(
+            Some(&notice.acknowledge_id),
             NotificationLevel::Warning,
             "Database Recovered",
-            notice.notification_message(),
+            notice.message,
         );
     }
 
@@ -688,6 +689,10 @@ mod tests {
                 ("primary", primary_window_options(false, cx)),
                 ("Quick Ask", primary_window_options(true, cx)),
                 ("secondary", secondary_window_options(cx)),
+                (
+                    "damaged database",
+                    crate::damaged_database_window::window_options(cx),
+                ),
             ] {
                 assert_eq!(
                     options.app_id.as_deref(),

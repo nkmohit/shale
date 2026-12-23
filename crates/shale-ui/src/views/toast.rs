@@ -182,7 +182,10 @@ impl ShaleRootView {
                                 .icon(IconName::Close)
                                 .accessibility_label(format!("Dismiss notification {idx}"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.state.dismiss_notification(toast_id);
+                                    if let Some(command) = this.state.dismiss_notification(toast_id)
+                                    {
+                                        this.emit_command(command);
+                                    }
                                     this.ensure_toast_timer(cx);
                                     cx.notify();
                                 })),

@@ -124,6 +124,31 @@ impl Library {
         self.overwrite_page(page + 1);
     }
 
+    /// Numbers of the messages on each leaf page of `messages`, counted over all
+    /// conversations.
+    fn messages_by_page(&self) -> Vec<(usize, Vec<usize>)> {
+        const TABLE_LEAF: u8 = 0x0D;
+        let raw = fs::read(&self.path).expect("read database");
+        let is_message_page = |page: &[u8]| {
+            // The FTS copy of the text has no status next to it.
+            page[0] == TABLE_LEAF && page.windows(8).any(|w| w == b"\"status\"")
+        };
+        raw.chunks(PAGE_SIZE)
+            .enumerate()
+            .filter(|(_, page)| is_message_page(page))
+            .map(|(index, page)| {
+                let text = String::from_utf8_lossy(page);
+                let numbers = text.split("needle").skip(1).filter_map(|rest| {
+                    let (number, _) = rest.split_once('y')?;
+                    let (c, m) = number.split_once('x')?;
+                    let c: usize = c.parse().ok()?;
+                    Some(c * MESSAGES_PER_CONVERSATION + m.parse::<usize>().ok()?)
+                });
+                (index + 1, numbers.collect())
+            })
+            .collect()
+    }
+
     fn salvage(&self) -> (Store, SalvageReport) {
         let before = self.files();
         let work_dir = self.dir.path().join("work");
@@ -215,6 +240,36 @@ fn damaged_message_pages_cost_only_their_own_rows() {
             "messages before and after a gap stay on one branch"
         );
     }
+}
+
+#[test]
+fn readable_messages_between_two_damaged_areas_are_kept() {
+    let library = Library::create();
+    let is_damaged = |message: &usize| (20..110).contains(message) || (140..370).contains(message);
+    let mut readable = 0;
+    for (page, messages) in library.messages_by_page() {
+        if messages.iter().any(is_damaged) {
+            library.overwrite_page(page);
+        } else {
+            readable += messages.len() as u64;
+        }
+    }
+    assert!((50..80).contains(&readable), "{readable}");
+
+    let (_store, report) = library.salvage();
+    assert_eq!(report.messages, readable);
+}
+
+#[test]
+fn a_damaged_signature_loses_nothing() {
+    let library = Library::create();
+    let mut raw = fs::read(&library.path).expect("read database");
+    raw[..16].fill(0xFF);
+    fs::write(&library.path, raw).expect("write database");
+
+    let (store, report) = library.salvage();
+    assert_eq!(report.incomplete_tables, Vec::<&str>::new());
+    library.assert_history_complete(&store);
 }
 
 #[test]
