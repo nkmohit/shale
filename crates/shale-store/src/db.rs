@@ -286,9 +286,9 @@ const MAX_FILE_NAME_BYTES: usize = 255;
 /// If `path` is taken, tries `name (2).ext`, `name (3).ext` and so on. Returns the path
 /// that was written. A symbolic link or non-regular file at `path` itself is an error.
 ///
-/// The file gets its final name only when it is complete. The exception is a file system
-/// that offers neither a no-replace rename nor hard links: there, an empty file briefly
-/// holds the name.
+/// The file gets its final name only when it is complete. The exception is where the system
+/// refuses both the no-replace rename and its replacement, if any: there, an empty file
+/// briefly holds the name. `persist_over_placeholder` lists these cases.
 pub fn write_private_file_unique(path: impl AsRef<Path>, contents: &[u8]) -> StoreResult<PathBuf> {
     let path = path.as_ref();
     let mut tmp = write_private_temp_sibling(path, contents)?;
@@ -299,16 +299,17 @@ pub fn write_private_file_unique(path: impl AsRef<Path>, contents: &[u8]) -> Sto
         } else {
             numbered_path(path, number)
         };
-        let result = match tmp.persist_new(&candidate) {
-            // The systems report "not supported" with different errors, so every other
-            // error leads to the second method. It fails too if the problem is real.
-            Err(e) if !is_name_taken(&e, &candidate) => tmp.persist_over_placeholder(&candidate),
-            result => result,
-        };
-        match result {
+        match tmp.persist_new(&candidate) {
             Ok(()) => return Ok(candidate),
             Err(e) if is_name_taken(&e, &candidate) => {}
-            Err(e) => return Err(StoreError::Io(e)),
+            // The systems report "not supported" with different errors, so every other
+            // error leads to the second method. It fails too if the problem is real, and
+            // that ends the export: only a taken name may lead to the next number.
+            Err(_) => {
+                if tmp.persist_over_placeholder(&candidate)? {
+                    return Ok(candidate);
+                }
+            }
         }
     }
     Err(StoreError::Io(std::io::Error::new(
@@ -359,7 +360,8 @@ impl TempFileGuard {
 
     /// Moves the file to `destination` in one step that fails if the name is taken.
     ///
-    /// Uses a no-replace rename, or on Unix a hard link where that is not supported.
+    /// Uses a no-replace rename. On Linux, `tempfile` tries a hard link where that is not
+    /// supported. On macOS it does not, because macOS reports that with another error.
     fn persist_new(&mut self, destination: &Path) -> std::io::Result<()> {
         let mut tmp = tempfile::TempPath::try_from_path(&self.path)?;
         // This guard deletes the file. It must survive a taken name for the next attempt.
@@ -369,13 +371,18 @@ impl TempFileGuard {
         Ok(())
     }
 
-    /// Like [`Self::persist_new`], for file systems without a no-replace rename or hard
-    /// links, for example exFAT on some systems.
+    /// Like [`Self::persist_new`], for the cases where that does not work: on macOS a file
+    /// system without a no-replace rename (exFAT, NFS), on Linux one that has no hard links
+    /// either, and on Windows a temporary or final path that is too long for `tempfile`.
+    ///
+    /// Returns `false` if the name is taken. An error never means that: a folder can allow
+    /// creating files but not renaming or deleting them, and then the placeholder itself
+    /// stays and would look like a taken name.
     ///
     /// Claims the name with an exclusive create, so parallel exports cannot pick the same
     /// one, and then replaces that empty placeholder. Between these two steps a crash leaves
     /// the empty file behind, and a file that another program puts there is replaced.
-    fn persist_over_placeholder(&mut self, destination: &Path) -> std::io::Result<()> {
+    fn persist_over_placeholder(&mut self, destination: &Path) -> std::io::Result<bool> {
         let mut reserve = std::fs::OpenOptions::new();
         reserve.write(true).create_new(true);
         #[cfg(unix)]
@@ -383,7 +390,11 @@ impl TempFileGuard {
             use std::os::unix::fs::OpenOptionsExt;
             reserve.mode(0o600);
         }
-        drop(reserve.open(destination)?);
+        match reserve.open(destination) {
+            Ok(file) => drop(file),
+            Err(e) if is_name_taken(&e, destination) => return Ok(false),
+            Err(e) => return Err(e),
+        }
         let mut placeholder = TempFileGuard {
             path: destination.to_path_buf(),
             armed: true,
@@ -391,7 +402,7 @@ impl TempFileGuard {
         std::fs::rename(&self.path, destination)?;
         placeholder.armed = false;
         self.armed = false;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -878,17 +889,21 @@ mod tests {
             let tmp_path = tmp.path.clone();
             let mut persist = |destination: &std::path::Path| {
                 if use_placeholder {
-                    tmp.persist_over_placeholder(destination)
-                } else {
-                    tmp.persist_new(destination)
+                    return tmp.persist_over_placeholder(destination).unwrap();
+                }
+                match tmp.persist_new(destination) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        assert!(is_name_taken(&err, destination), "{err:?}");
+                        false
+                    }
                 }
             };
             for taken in [&file, &folder] {
-                let err = persist(taken).unwrap_err();
-                assert!(is_name_taken(&err, taken), "{err:?}");
+                assert!(!persist(taken));
                 assert!(tmp_path.exists());
             }
-            persist(&free).unwrap();
+            assert!(persist(&free));
             drop(tmp);
 
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
@@ -896,6 +911,39 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&free).unwrap(), "export");
             assert!(!tmp_path.exists());
         }
+    }
+
+    /// In a folder that allows creating files but not deleting them, the placeholder cannot
+    /// be removed. It must not count as a taken name, or every number leaves an empty file.
+    /// Only macOS can set up such a folder without root, with an access control list.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn export_stops_in_a_folder_that_forbids_deleting_491() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.md"), "original").unwrap();
+        let chmod = |args: &[&str]| {
+            let status = std::process::Command::new("/bin/chmod")
+                .args(args)
+                .arg(dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+
+        chmod(&["+a", "everyone deny delete_child"]);
+        let result = super::write_private_file_unique(dir.path().join("notes.md"), b"export");
+        // Lets the temporary folder be deleted, also if an assertion below fails.
+        chmod(&["-N"]);
+
+        let Err(crate::StoreError::Io(err)) = result else {
+            panic!("expected an I/O error, got {result:?}");
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        let original = std::fs::read_to_string(dir.path().join("notes.md")).unwrap();
+        assert_eq!(original, "original");
+        assert!(dir.path().join("notes (2).md").exists());
+        // The original, one placeholder and the temporary file.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 
     #[test]
