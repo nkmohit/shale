@@ -44,7 +44,11 @@ enum LinkDecision {
 }
 
 /// Creates a view of untrusted Markdown whose links are safe to click.
-#[allow(clippy::disallowed_methods)] // The one place that adds the link guard.
+// `expect` and not `allow`: clippy then also reports it if the rule in `clippy.toml` stops matching.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "this is where the link guard is added"
+)]
 pub(crate) fn model_markdown(
     id: impl Into<ElementId>,
     content: impl Into<SharedString>,
