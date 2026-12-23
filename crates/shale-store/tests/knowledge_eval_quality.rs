@@ -12,7 +12,10 @@ use std::fs;
 use std::sync::Arc;
 use std::time::Instant;
 
-use shale_store::{KnowledgeEmbedder, KnowledgeRetrievalMode, MemorySecretStore, Store};
+use shale_store::{
+    KnowledgeEmbedder, KnowledgeRetrievalMode, KnowledgeSearchResult, MemorySecretStore, Store,
+    format_cited_context,
+};
 use tempfile::TempDir;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -654,21 +657,22 @@ fn exact_identifier_queries_outrank_semantically_close_distractors() {
     }
 }
 
-/// Embeds each document with a chosen cosine to the query, so that a test can
-/// give unrelated chunks the non-zero similarity real models give them.
-struct ChosenCosineEmbedder(Vec<(String, f32)>);
+/// Embeds each document, found by a text it contains, as a chosen vector, so that
+/// a test can give unrelated chunks the non-zero similarity real models give them.
+struct ChosenVectorEmbedder(Vec<(String, Vec<f32>)>);
 
-impl KnowledgeEmbedder for ChosenCosineEmbedder {
+const CHOSEN_VECTOR_MODEL: &str = "eval-chosen-vectors";
+
+impl KnowledgeEmbedder for ChosenVectorEmbedder {
     fn model_id(&self) -> &str {
-        "eval-chosen-cosine-2d"
+        CHOSEN_VECTOR_MODEL
     }
 
     fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
         let embed = |text: &&str| {
             let document = self.0.iter().find(|(content, _)| text.contains(content));
             // Anything that is not a document is the query itself.
-            let cosine = document.map_or(1.0, |&(_, cosine)| cosine);
-            vec![cosine, (1.0 - cosine * cosine).sqrt()]
+            document.map_or_else(|| vec![1.0, 0.0], |(_, vector)| vector.clone())
         };
         Ok(texts.iter().map(embed).collect())
     }
@@ -676,20 +680,25 @@ impl KnowledgeEmbedder for ChosenCosineEmbedder {
 
 /// `top_k` of the app's own knowledge queries.
 const APP_TOP_K: usize = 6;
+/// Characters the app allows for the passages in a prompt.
+const APP_CONTEXT_CHARS: usize = 8_000;
 
-/// Paths of the app's results in semantic mode, best first, for `query` over
-/// `documents` given as `(path, content, cosine to the query)`.
-fn ranked_paths(query: &str, documents: &[(String, String, f32)]) -> Vec<String> {
+/// The app's results in semantic mode for `query` over `documents` given as
+/// `(path, content, cosine to the query)`.
+fn semantic_search(query: &str, documents: &[(String, String, f32)]) -> KnowledgeSearchResult {
     let dir = TempDir::new().expect("tempdir");
     let files: Vec<(&str, &str)> = documents
         .iter()
         .map(|(path, content, _)| (path.as_str(), content.as_str()))
         .collect();
     write_corpus(dir.path(), &files);
-    let embedder = ChosenCosineEmbedder(
+    let embedder = ChosenVectorEmbedder(
         documents
             .iter()
-            .map(|(_, content, cosine)| (content.clone(), *cosine))
+            .map(|(_, content, cosine)| {
+                let vector = vec![*cosine, (1.0 - cosine * cosine).sqrt()];
+                (content.clone(), vector)
+            })
             .collect(),
     );
 
@@ -704,7 +713,12 @@ fn ranked_paths(query: &str, documents: &[(String, String, f32)]) -> Vec<String>
         .query_knowledge_with_embedder(None, query, APP_TOP_K, Some(&embedder))
         .expect("semantic search");
     assert_ne!(result.retrieval_mode, KnowledgeRetrievalMode::LexicalHybrid);
-    let paths: Vec<String> = result
+    result
+}
+
+/// Paths of [`semantic_search`], best first.
+fn ranked_paths(query: &str, documents: &[(String, String, f32)]) -> Vec<String> {
+    let paths: Vec<String> = semantic_search(query, documents)
         .passages
         .into_iter()
         .map(|passage| passage.relative_path)
@@ -826,4 +840,209 @@ fn widespread_code_name_ranks_first_and_leaves_room_for_best_match_by_meaning() 
     let paths = ranked_paths("ThreadView keeps eating RAM", &documents);
     assert_eq!(paths.len(), APP_TOP_K);
     assert_eq!(paths[APP_TOP_K - 1], "answer.md", "{paths:?}");
+}
+
+/// Review cases for #458: a name or number that more than one in 50 chunks
+/// contain still ranks those chunks above every chunk without it.
+#[test]
+fn words_shared_by_several_chunks_outrank_chunks_without_them() {
+    // (query, text of the exact chunks, their number, text shared by 40 pages, total)
+    let zephyr = "Zephyr listens on a local socket";
+    let code = "Code 4096: the disk is full";
+    let app = "Choose how the app looks on this page";
+    let cases = [
+        ("Zephyr", zephyr, 3, app, 100),
+        ("what is Zephyr", zephyr, 3, app, 100),
+        ("Zephyr", zephyr, 15, app, 100),
+        ("4096", code, 3, app, 100),
+        ("reindex", "Call reindex to rebuild", 4, app, 52),
+        ("how do I connect the app to Zephyr", zephyr, 3, app, 100),
+        ("why does the app fail with error 4096", code, 3, app, 100),
+        (
+            "wie verbinde ich die App mit Zephyr",
+            "Zephyr lauscht auf einem lokalen Socket",
+            3,
+            "Hier legst du fest wie die App aussieht",
+            100,
+        ),
+        (
+            "泄漏",
+            "已知的泄漏出现在旧版驱动中",
+            3,
+            "在此页面选择应用外观",
+            100,
+        ),
+        (
+            "应用 泄漏",
+            "已知的泄漏出现在旧版驱动中",
+            3,
+            "在此页面选择应用外观",
+            100,
+        ),
+    ];
+    for (query, exact_text, exact_count, shared_text, total) in cases {
+        let mut documents = vec![document("meaning.md", "Paraphrase: qqq", 0.70)];
+        for index in 0..exact_count {
+            documents.push((
+                format!("exact/{index:02}.md"),
+                format!("{exact_text} (x{index:02})"),
+                0.48 + 0.001 * index as f32,
+            ));
+        }
+        // Closer in meaning than the exact chunks, but without the word.
+        for index in 0..7_u8 {
+            let cosine = 0.51 + 0.01 * f32::from(index);
+            documents.push((format!("near/{index}.md"), format!("Near n{index}"), cosine));
+        }
+        for index in documents.len()..total {
+            let text = if index % 5 < 2 {
+                shared_text
+            } else {
+                "Unrelated"
+            };
+            documents.push((
+                format!("rest/{index}.md"),
+                format!("{text} (r{index:03})"),
+                0.30,
+            ));
+        }
+
+        let paths = ranked_paths(query, &documents);
+        // The closest match by meaning comes right after them, or takes the last place.
+        let expected_exact = exact_count.min(APP_TOP_K - 1);
+        assert!(
+            paths[..expected_exact]
+                .iter()
+                .all(|path| path.starts_with("exact/")),
+            "{query}: {paths:?}"
+        );
+        assert_eq!(paths[expected_exact], "meaning.md", "{query}: {paths:?}");
+    }
+}
+
+/// Review cases for #458: everyday questions with a word that happens to be rare
+/// in the user's files, over chunks of normal size. Being in the result list is
+/// not enough, the answer must be in the text that the model receives.
+#[test]
+fn best_match_by_meaning_reaches_the_prompt_for_everyday_questions() {
+    // Each question with one of its words, which 5 of the 250 pages contain.
+    let questions = [
+        ("can I move my chats to a new laptop", "my"),
+        ("why is it so slow when I open a long thread", "slow"),
+        ("where do the old messages go after I delete them", "old"),
+        ("how much does one answer cost me", "much"),
+        ("what happens if the internet drops", "happens"),
+    ];
+    const ANSWERS: usize = 9;
+    const TOTAL: usize = 250;
+    const PAGE_CHARS: usize = 1_500;
+    // Axis 0 is shared by all pages, axes 1 to 9 belong to one answer each, one
+    // axis is used only by pages and one only by queries.
+    const PAGE_AXIS: usize = ANSWERS + 1;
+    const QUERY_AXIS: usize = ANSWERS + 2;
+    const SHARED: f32 = 0.6;
+    let unit_vector = |shared: f32, axis: usize| {
+        let mut vector = vec![0.0_f32; ANSWERS + 3];
+        vector[0] = shared;
+        vector[axis] = (1.0 - shared * shared).sqrt();
+        vector
+    };
+
+    let mut pages = Vec::new();
+    let mut vectors = Vec::new();
+    for index in 0..TOTAL {
+        let (path, topic, vector) = if index < ANSWERS {
+            let path = format!("goal/{index}.md");
+            (path, "Archive export", unit_vector(0.5, index + 1))
+        } else {
+            let topic = questions
+                .get((index - ANSWERS) / 5)
+                .map_or("Unrelated", |(_, word)| word);
+            // Cosines of 0.30 to 0.54 to every query.
+            let shared = 0.5 + 0.4 * (index % 97) as f32 / 97.0;
+            (
+                format!("p/{index}.md"),
+                topic,
+                unit_vector(shared, PAGE_AXIS),
+            )
+        };
+        let marker = format!("{topic} (m{index:03})");
+        let mut content = format!("{marker} {}", "lorem ipsum dolor ".repeat(PAGE_CHARS / 18));
+        content.truncate(content.trim_end().len());
+        pages.push((path, content));
+        vectors.push((marker, vector));
+    }
+
+    let dir = TempDir::new().expect("tempdir");
+    let files: Vec<(&str, &str)> = pages
+        .iter()
+        .map(|(path, content)| (path.as_str(), content.as_str()))
+        .collect();
+    write_corpus(dir.path(), &files);
+    let store = Store::open_in_memory(Arc::new(MemorySecretStore::new())).expect("in-memory store");
+    let folder = store
+        .add_knowledge_folder("Everyday Corpus", dir.path())
+        .expect("add folder");
+    store
+        .index_knowledge_folder_with_embedder(&folder.id, Some(&ChosenVectorEmbedder(vectors)))
+        .expect("index with embedder");
+
+    let mut slowest_ms = 0;
+    for (question, _) in questions {
+        for answer in 0..ANSWERS {
+            for cosine in [0.60_f32, 0.70, 0.80] {
+                let mut query = vec![0.0_f32; ANSWERS + 3];
+                query[0] = SHARED;
+                query[answer + 1] = (cosine - SHARED * 0.5) / 0.75_f32.sqrt();
+                let used: f32 = query.iter().map(|value| value * value).sum();
+                query[QUERY_AXIS] = (1.0 - used).sqrt();
+                let search = || {
+                    store
+                        .query_knowledge_with_semantic_vector(
+                            None,
+                            question,
+                            APP_TOP_K,
+                            Some((CHOSEN_VECTOR_MODEL, &query)),
+                        )
+                        .expect("semantic search")
+                };
+                let result = search();
+                slowest_ms = slowest_ms.max(result.elapsed_ms);
+                assert_eq!(result.passages, search().passages, "order must be stable");
+
+                let cited = format_cited_context(&result.passages, APP_CONTEXT_CHARS);
+                let (path, content) = &pages[answer];
+                let sent: Vec<&str> = cited
+                    .passages
+                    .iter()
+                    .map(|passage| passage.relative_path.as_str())
+                    .collect();
+                assert!(
+                    cited.text.contains(content.as_str()),
+                    "{question}: {path} at cosine {cosine} is not whole in the prompt: {sent:?}"
+                );
+                assert!(sent[0].starts_with("p/"), "{question}: {sent:?}");
+            }
+        }
+    }
+    println!("RAG_EVAL everyday questions: slowest {slowest_ms} ms");
+}
+
+/// Long exact matches full of markup grow when escaped, but still leave room in
+/// the prompt for the best match by meaning.
+#[test]
+fn long_markup_passages_leave_room_for_best_match_by_meaning() {
+    let markup = "<b>&</b>".repeat(480);
+    let mut documents: Vec<(String, String, f32)> = (0..6)
+        .map(|index| {
+            let path = format!("exact/{index}.md");
+            (path, format!("Zephyr {index} {markup}"), 0.40)
+        })
+        .collect();
+    documents.push(document("answer.md", "Paraphrase: qqq", 0.70));
+    let result = semantic_search("Zephyr", &documents);
+    let cited = format_cited_context(&result.passages, APP_CONTEXT_CHARS);
+    assert!(cited.passages[0].relative_path.starts_with("exact/"));
+    assert_eq!(cited.passages[1].relative_path, "answer.md");
+    assert!(cited.text.contains("Paraphrase: qqq"));
 }

@@ -7,6 +7,7 @@ use crate::db::Store;
 use crate::error::StoreResult;
 use crate::search::sanitize_fts_query;
 
+use super::citations::{cited_block_chars, prefix_with_escaped_len};
 use super::embeddings::{
     cosine_similarity_f32_le, cosine_similarity_quantized, embed_text, normalize_f32_vector,
 };
@@ -19,10 +20,10 @@ use super::retrieval::{
 };
 use super::{
     CitedPassage, HASHED_WEIGHT, KnowledgeEmbedder, KnowledgeRetrievalMode, KnowledgeSearchResult,
-    LEXICAL_MODE_FTS_WEIGHT, MAX_EXCERPT_CHARS, MAX_VECTOR_FALLBACK_SCAN, MIN_RANKED_SIMILARITY,
-    MIN_SEMANTIC_SIMILARITY, MIN_VECTOR_SIMILARITY, RRF_K, SEMANTIC_MODE_FTS_WEIGHT,
-    SEMANTIC_WEIGHT, VECTOR_FULL_SCAN_THRESHOLD, elapsed_ms, last_covered_line, truncate_chars,
-    truncate_with_ellipsis,
+    LEXICAL_MODE_FTS_WEIGHT, MAX_ESCAPED_EXCERPT_CHARS, MAX_EXCERPT_CHARS,
+    MAX_VECTOR_FALLBACK_SCAN, MIN_RANKED_SIMILARITY, MIN_SEMANTIC_SIMILARITY,
+    MIN_VECTOR_SIMILARITY, PROMPT_PASSAGE_CHARS, RRF_K, SEMANTIC_MODE_FTS_WEIGHT, SEMANTIC_WEIGHT,
+    VECTOR_FULL_SCAN_THRESHOLD, elapsed_ms, last_covered_line, truncate_chars,
 };
 
 impl Store {
@@ -396,12 +397,15 @@ impl Store {
                 .enumerate()
                 .map(|(idx, (score, cand))| {
                     // Stored chunks may be longer than an excerpt, so narrow the range to
-                    // the lines that survive (one character goes to the ellipsis).
-                    let end_line = if cand.content.chars().count() > MAX_EXCERPT_CHARS {
-                        let kept = truncate_chars(&cand.content, MAX_EXCERPT_CHARS - 1);
-                        last_covered_line(cand.start_line, cand.end_line, kept)
+                    // the lines that survive.
+                    let kept = excerpt_prefix(&cand.content);
+                    let (end_line, excerpt) = if kept.len() < cand.content.len() {
+                        (
+                            last_covered_line(cand.start_line, cand.end_line, kept),
+                            format!("{kept}…"),
+                        )
                     } else {
-                        cand.end_line
+                        (cand.end_line, kept.to_owned())
                     };
                     CitedPassage {
                         citation_index: idx + 1,
@@ -409,7 +413,7 @@ impl Store {
                         relative_path: cand.relative_path,
                         start_line: cand.start_line,
                         end_line,
-                        excerpt: truncate_with_ellipsis(&cand.content, MAX_EXCERPT_CHARS),
+                        excerpt,
                         score,
                     }
                 })
@@ -519,11 +523,23 @@ pub(super) fn fuse_candidates(
     scored
 }
 
-/// Cuts `scored` to `top_k`, giving the last place to the closest neural match
-/// if it would be cut.
+/// The part of a stored chunk that a passage shows: all of `content`, or a
+/// prefix that leaves one character for the ellipsis.
+fn excerpt_prefix(content: &str) -> &str {
+    let kept = if content.chars().count() > MAX_EXCERPT_CHARS {
+        truncate_chars(content, MAX_EXCERPT_CHARS - 1)
+    } else {
+        content
+    };
+    prefix_with_escaped_len(kept, MAX_ESCAPED_EXCERPT_CHARS)
+}
+
+/// Cuts `scored` to `top_k`, moving the closest neural match up if it would be
+/// cut here or by the character budget of the prompt.
 ///
 /// Many chunks can contain a name or rare word from the query and rightly rank
-/// first, but together they must not hide the best answer by meaning.
+/// first, but together they must not hide the best answer by meaning. It keeps
+/// the lowest place, second at the highest, where it fits in the prompt whole.
 fn truncate_keeping_best_semantic_match(scored: &mut Vec<(f32, CandidateChunk)>, top_k: usize) {
     let best_match = scored
         .iter()
@@ -536,9 +552,21 @@ fn truncate_keeping_best_semantic_match(scored: &mut Vec<(f32, CandidateChunk)>,
         .map(|(index, _)| index);
     if let Some(index) = best_match
         && top_k >= 2
-        && index >= top_k
+        && index >= 2
     {
-        scored.swap(top_k - 1, index);
+        let prompt_chars = |(_, cand): &(f32, CandidateChunk)| {
+            cited_block_chars(&cand.relative_path, excerpt_prefix(&cand.content))
+        };
+        let mut used_chars = prompt_chars(&scored[index]) + prompt_chars(&scored[0]);
+        let mut place = 1;
+        while place < index.min(top_k - 1) {
+            used_chars += prompt_chars(&scored[place]);
+            if used_chars > PROMPT_PASSAGE_CHARS {
+                break;
+            }
+            place += 1;
+        }
+        scored[place..=index].rotate_right(1);
     }
     scored.truncate(top_k);
 }

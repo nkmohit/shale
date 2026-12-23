@@ -91,6 +91,13 @@ const CHUNK_OVERLAP_LINES: usize = 8;
 const MAX_CHUNK_CHARS: usize = 8_000;
 /// Maximum character length returned in a single passage excerpt.
 const MAX_EXCERPT_CHARS: usize = 4_000;
+/// Maximum characters of one excerpt once XML-escaped for the prompt. Markup can
+/// grow several times over, and one passage must not fill the prompt alone.
+const MAX_ESCAPED_EXCERPT_CHARS: usize = 5_500;
+/// Prompt characters the passages can count on: the app's budget of 8,000 less
+/// the preamble of [`format_cited_context`]. The closest neural match is placed
+/// so that it fits in here.
+const PROMPT_PASSAGE_CHARS: usize = 7_500;
 
 /// RRF smoothing constant (`1 / (RRF_K + rank)`).
 const RRF_K: f32 = 60.0;
@@ -106,10 +113,10 @@ const HASHED_WEIGHT: f32 = 0.40;
 /// Cosine similarity a candidate must exceed to appear in a similarity list.
 const MIN_RANKED_SIMILARITY: f32 = 0.05;
 /// In semantic mode a query word is rare, and so counts as strong evidence, when
-/// at most one in this many enabled chunks contains it.
-const RARE_MATCH_DIVISOR: i64 = 50;
+/// at most one in this many searched chunks contains it.
+const RARE_MATCH_DIVISOR: i64 = 10;
 /// Chunks that may share a rare word in a small knowledge base.
-const MIN_RARE_MATCHES: i64 = 2;
+const MIN_RARE_MATCHES: i64 = 3;
 /// Chunks that may share a rare word in a large knowledge base.
 const MAX_RARE_MATCHES: i64 = 100;
 /// Minimum cosine similarity required for a pure lexical-vector (non-FTS5) hit.
@@ -488,23 +495,6 @@ fn truncate_chars(s: &str, max_chars: usize) -> &str {
     s.char_indices()
         .nth(max_chars)
         .map_or(s, |(byte_idx, _)| &s[..byte_idx])
-}
-
-fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    if s.chars().count() <= max_chars {
-        return s.to_owned();
-    }
-    if max_chars == 1 {
-        return "…".to_owned();
-    }
-    let prefix = truncate_chars(s, max_chars - 1);
-    let mut out = String::with_capacity(prefix.len() + 3);
-    out.push_str(prefix);
-    out.push('…');
-    out
 }
 
 /// Last source line reached by `kept`, a leading part of the text of
