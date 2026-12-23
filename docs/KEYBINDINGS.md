@@ -127,9 +127,11 @@ Change the send mode in **Settings → General** or with **Toggle Send-Key Mode*
 
 Other text inputs in Chat, such as the find bar and the sidebar filter, treat the two keys differently. `⌘⌫` / `Ctrl+Backspace` only deletes text there and does not deny the call. `⌘↵` / `Ctrl+Enter` goes to the field, where it jumps to the next match in the find bar, for example, and also approves the pending call. When no call is pending, it sends the composer's prompt instead. While an overlay is open, the keys do not act on the approval card, but `⌘↵` / `Ctrl+Enter` can still decide the call:
 
-- With the Command Palette, Global Search, the model picker, or the cheat sheet open over Chat, it sends the composer's prompt if there is one. Sending a new message ends the waiting turn, which denies the call.
-- In the Command Palette, it also runs the selected entry, like `Enter`. If you moved to **Approve Tool Call**, **Deny Tool Call**, or **Stop Generation**, that entry decides the call.
+- With the Command Palette, Global Search, the model picker, or the cheat sheet open over Chat, it sends the composer's prompt if there is one. Sending a new message ends the waiting turn, which denies or cancels the call, whatever is selected in the overlay.
+- In the Command Palette without a prompt in the composer, it runs the selected entry, like `Enter`. If you moved to **Approve Tool Call**, **Deny Tool Call**, or **Stop Generation**, that entry decides the call. With a prompt in the composer, use `Enter` to run the entry, because it does not send the prompt.
 - In Quick Ask, it opens the exchange in a full chat and leaves the call waiting.
+
+**Approve Tool Call** and **Deny Tool Call** in the Command Palette name the tool and its server. They act only on the call that was waiting when you opened the palette. If another call has taken its place, they disappear until you open the palette again.
 
 Press `⌘.` / `Ctrl+.` (`StopGeneration`) to cancel the turn.
 

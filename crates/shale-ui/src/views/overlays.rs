@@ -9,7 +9,7 @@ use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    SharedString, Styled as _, Window, div, prelude::*, px,
+    Pixels, SharedString, Styled as _, Window, div, prelude::*, px,
 };
 use shale_core::{
     AppCommand, ProviderId, ProviderKind, Role, SearchHit, ShaleThemeTokens, ThemeAppearance,
@@ -32,7 +32,7 @@ use crate::state::{
 use crate::theme::{
     ShalePalette, builtin_all_themes, kbd_chip, popover_shadow, provider_dot, tabular_mono_features,
 };
-use crate::views::ShaleRootView;
+use crate::views::{ShaleRootView, approval_args};
 
 #[derive(Clone)]
 pub(crate) struct PaletteEntry {
@@ -95,23 +95,21 @@ impl PaletteAction {
         }
     }
 
-    /// Whether this entry approves or denies the first pending tool call.
-    fn decides_tool_call(&self) -> bool {
+    /// What this entry does to the first pending tool call, or `None` if it does not decide one.
+    fn tool_call_verb(&self) -> Option<&'static str> {
         let Self::Dispatch(build) = self else {
-            return false;
+            return None;
         };
         let action = build();
         let action = action.as_any();
-        action.is::<ApprovePendingTool>() || action.is::<DenyPendingTool>()
+        if action.is::<ApprovePendingTool>() {
+            Some("Approve")
+        } else if action.is::<DenyPendingTool>() {
+            Some("Deny")
+        } else {
+            None
+        }
     }
-}
-
-/// The palette entry that the user moved to with the arrow keys.
-pub(crate) struct PaletteChoice {
-    action: PaletteAction,
-    /// The call that was waiting when the user moved to "Approve Tool Call" or "Deny Tool Call".
-    /// The choice is only valid for that call. `None` for every other entry.
-    tool_call: Option<shale_core::ToolCallId>,
 }
 
 /// A fixed Command Palette entry.
@@ -643,7 +641,42 @@ fn rank_and_group_palette_matches(
     matched.into_iter().map(|(_, entry)| entry).collect()
 }
 
+/// Height of the palette's result list when the window has room for it.
+const PALETTE_LIST_MAX_HEIGHT: f32 = 430.;
+/// Distance between the top of the window and the palette card.
+const PALETTE_TOP_OFFSET: f32 = 96.;
+const PALETTE_SEARCH_HEIGHT: f32 = 48.;
+const PALETTE_FOOTER_HEIGHT: f32 = 32.;
+/// Space kept below the card, including the card's own borders.
+const PALETTE_BOTTOM_GAP: f32 = 16.;
+
+/// Height limit of the result list that keeps the whole card inside the window. Rows below the
+/// window's edge could be selected but not seen.
+fn palette_list_max_height(viewport_height: Pixels) -> Pixels {
+    let around_the_list =
+        PALETTE_TOP_OFFSET + PALETTE_SEARCH_HEIGHT + PALETTE_FOOTER_HEIGHT + PALETTE_BOTTOM_GAP;
+    (viewport_height - px(around_the_list)).clamp(px(0.), px(PALETTE_LIST_MAX_HEIGHT))
+}
+
 impl ShaleRootView {
+    /// The pending tool call that the palette's approve and deny entries stand for.
+    ///
+    /// They only stand for the call that was waiting when the palette opened. `None` when there was
+    /// none, or when it is no longer the first one waiting: the user has not read its successor.
+    fn palette_tool_call(&self) -> Option<&shale_core::ToolCallRecord> {
+        let (_, message_id, tool_call_id) = self.state.first_pending_tool_call()?;
+        if self.palette_opened_for_tool_call != Some(tool_call_id) {
+            return None;
+        }
+        self.state
+            .active_tree
+            .as_ref()?
+            .get(message_id)?
+            .tool_calls
+            .iter()
+            .find(|tool_call| tool_call.id == tool_call_id)
+    }
+
     /// Hides entries whose handler would do nothing in the current state.
     fn palette_command_available(&self, command: &PaletteCommand) -> bool {
         let Some(build) = command.gpui_action else {
@@ -655,7 +688,7 @@ impl ShaleRootView {
         let in_chat = self.state.mode == AppMode::Chat && !self.state.quick_ask_open;
         if action.is::<ApprovePendingTool>() || action.is::<DenyPendingTool>() {
             // `has_active_pending_approval` is always false while the palette covers the card.
-            in_chat && self.state.first_pending_tool_call().is_some()
+            in_chat && self.palette_tool_call().is_some()
         } else if action.is::<CycleArtifactViewMode>()
             || action.is::<PrevArtifactVersion>()
             || action.is::<NextArtifactVersion>()
@@ -714,7 +747,9 @@ impl ShaleRootView {
                         group: command.group,
                         icon: command.icon.clone(),
                         label: command.label.into(),
-                        subtitle: command.subtitle.map(str::to_owned),
+                        subtitle: self
+                            .tool_call_subtitle(&command.action)
+                            .or_else(|| command.subtitle.map(str::to_owned)),
                         shortcut: command
                             .gpui_action
                             .and_then(|build| shortcut_label(build().as_ref())),
@@ -936,20 +971,15 @@ impl ShaleRootView {
     ///
     /// The list can change while the palette is open, for example when a tool call starts waiting
     /// for approval. An entry the user moved to therefore stays selected wherever it ends up, and
-    /// nothing takes its place if it goes away. A choice to approve or deny ends with the call it was
-    /// made for: the entry looks the same for the next call, which the user has not decided on.
-    /// Before the user moves, the best match is selected, skipping entries that need an explicit
+    /// nothing takes its place if it goes away, as the approve and deny entries do when their call
+    /// ends. Before the user moves, the best match is selected, skipping entries that need an explicit
     /// choice.
     fn selected_palette_index(&self, entries: &[PaletteEntry]) -> Option<usize> {
-        let Some(choice) = &self.palette_choice else {
+        let Some(chosen) = &self.palette_choice else {
             return entries
                 .iter()
                 .position(|entry| !entry.needs_explicit_choice);
         };
-        if choice.tool_call != self.tool_call_decided_by(&choice.action) {
-            return None;
-        }
-        let chosen = &choice.action;
         // Check the last known index first, because two rows can share a target.
         let last = self.state.command_palette_selected;
         if entries
@@ -963,14 +993,16 @@ impl ShaleRootView {
             .position(|entry| entry.action.same_target(chosen))
     }
 
-    /// The pending tool call that running `action` would approve or deny now.
-    fn tool_call_decided_by(&self, action: &PaletteAction) -> Option<shale_core::ToolCallId> {
-        if !action.decides_tool_call() {
-            return None;
-        }
-        self.state
-            .first_pending_tool_call()
-            .map(|(_, _, tool_call_id)| tool_call_id)
+    /// Names the tool call that `action` would approve or deny. The tool comes first, because a long
+    /// subtitle is cut off at the end.
+    fn tool_call_subtitle(&self, action: &PaletteAction) -> Option<String> {
+        let verb = action.tool_call_verb()?;
+        let tool_call = self.palette_tool_call()?;
+        Some(format!(
+            "{verb} {} from {}",
+            approval_args::visible_label(&tool_call.tool_name),
+            approval_args::visible_label(&tool_call.server_id),
+        ))
     }
 
     pub(crate) fn move_palette_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -986,10 +1018,8 @@ impl ShaleRootView {
             None => 0,
         };
         self.state.command_palette_selected = next;
-        self.palette_choice = entries.get(next).map(|entry| PaletteChoice {
-            tool_call: self.tool_call_decided_by(&entry.action),
-            action: entry.action.clone(),
-        });
+        self.palette_choice = entries.get(next).map(|entry| entry.action.clone());
+        self.palette_scrolled_to = None;
         cx.notify();
     }
 
@@ -997,6 +1027,19 @@ impl ShaleRootView {
     pub(crate) fn reset_palette_selection(&mut self) {
         self.state.command_palette_selected = 0;
         self.palette_choice = None;
+        self.palette_scrolled_to = None;
+    }
+
+    /// Scrolls the result list so that the selected row is visible, or to the top when nothing is
+    /// selected. Only acts when the selection or the height of the list has changed since the last
+    /// frame, so that the user can still scroll away from the selection.
+    fn reveal_palette_selection(&mut self, selected_child: Option<usize>, list_height: Pixels) {
+        let target = (selected_child, list_height);
+        if self.palette_scrolled_to != Some(target) {
+            self.palette_scrolled_to = Some(target);
+            self.palette_scroll_handle
+                .scroll_to_item(selected_child.unwrap_or(0));
+        }
     }
 
     pub(crate) fn execute_selected_palette_entry(
@@ -1019,6 +1062,7 @@ impl ShaleRootView {
             .selected_palette_index(&entries)
             .and_then(|idx| entries.get(idx))
         {
+            self.palette_enter_held = true;
             self.run_palette_action(entry.action.clone(), window, cx);
         }
     }
@@ -1087,15 +1131,27 @@ impl ShaleRootView {
     }
 
     pub(crate) fn render_command_palette(
-        &self,
-        _window: &mut Window,
+        &mut self,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
         let filtered = self.filtered_palette_entries(cx);
         let selected_idx = self.selected_palette_index(&filtered);
+        let list_max_height = palette_list_max_height(window.viewport_size().height);
 
-        let mut list = v_flex().w_full().py(px(6.));
+        // The rows are direct children of the scrolled element, because `ScrollHandle` can only
+        // scroll to those. A plain block keeps their height where a flex column would shrink them.
+        let mut list = div()
+            .id("palette-results-scroll")
+            .test_support()
+            .w_full()
+            .max_h(list_max_height)
+            .py(px(6.))
+            .overflow_y_scroll()
+            .track_scroll(&self.palette_scroll_handle);
+        let mut child_count = 0usize;
+        let mut selected_child = None;
         let mut last_group: Option<&'static str> = None;
 
         if filtered.is_empty() {
@@ -1184,8 +1240,15 @@ impl ShaleRootView {
                             .whitespace_nowrap()
                             .child(entry.group),
                     );
+                    child_count += 1;
                 }
                 let is_selected = selected_idx == Some(idx);
+                if is_selected {
+                    // The first row brings the group header above it into view as well.
+                    selected_child = Some(if idx == 0 { 0 } else { child_count });
+                }
+                child_count += 1;
+                let decides_tool_call = entry.action.tool_call_verb().is_some();
                 let action = entry.action.clone();
                 let row_label = entry.label.clone();
                 list = list.child(
@@ -1193,6 +1256,10 @@ impl ShaleRootView {
                         .id(SharedString::from(format!("palette-row-{idx}")))
                         .test_support()
                         .aria_label(row_label)
+                        .when_some(
+                            entry.subtitle.clone().filter(|_| decides_tool_call),
+                            |this, subtitle| this.aria_description(subtitle),
+                        )
                         .relative()
                         .cursor_pointer()
                         .h(px(36.))
@@ -1241,6 +1308,8 @@ impl ShaleRootView {
                                         })
                                         .text_color(p.foreground)
                                         .truncate()
+                                        // A long tool name must not squeeze out "Approve".
+                                        .when(decides_tool_call, |this| this.flex_shrink_0())
                                         .child(entry.label),
                                 )
                                 .when_some(entry.subtitle, |this, sub| {
@@ -1257,6 +1326,7 @@ impl ShaleRootView {
                 );
             }
         }
+        self.reveal_palette_selection(selected_child, list_max_height);
 
         div()
             .id("shale-command-palette")
@@ -1268,7 +1338,7 @@ impl ShaleRootView {
             .flex()
             .justify_center()
             .items_start()
-            .pt(px(96.))
+            .pt(px(PALETTE_TOP_OFFSET))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -1294,7 +1364,7 @@ impl ShaleRootView {
                     })
                     .child(
                         h_flex()
-                            .h(px(48.))
+                            .h(px(PALETTE_SEARCH_HEIGHT))
                             .px(px(14.))
                             .gap(px(10.))
                             .border_b_1()
@@ -1316,17 +1386,16 @@ impl ShaleRootView {
                             .child(kbd_chip("Esc", cx)),
                     )
                     .child(
-                        div().max_h(px(430.)).w_full().overflow_hidden().child(
-                            v_flex()
-                                .id("palette-results-scroll")
-                                .max_h(px(430.))
-                                .overflow_y_scrollbar()
-                                .child(list),
-                        ),
+                        div()
+                            .relative()
+                            .w_full()
+                            .overflow_hidden()
+                            .child(list)
+                            .vertical_scrollbar(&self.palette_scroll_handle),
                     )
                     .child(
                         h_flex()
-                            .h(px(32.))
+                            .h(px(PALETTE_FOOTER_HEIGHT))
                             .px(px(14.))
                             .bg(p.surface)
                             .border_t_1()
@@ -2341,6 +2410,11 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The row can be older than the latest event, so the call it names may have been decided.
+        if action.tool_call_verb().is_some() && self.palette_tool_call().is_none() {
+            cx.notify();
+            return;
+        }
         self.close_command_palette(window, cx);
         match action {
             PaletteAction::Dispatch(build) => {

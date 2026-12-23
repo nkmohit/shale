@@ -28,8 +28,9 @@ use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
-    ListAlignment, ListOffset, ListState, ParentElement as _, Pixels, Render, ScrollHandle,
-    Styled as _, Subscription, Task, Window, div, point, prelude::*, px,
+    KeyUpEvent, ListAlignment, ListOffset, ListState, ModifiersChangedEvent, ParentElement as _,
+    Pixels, Render, ScrollHandle, Styled as _, Subscription, Task, Window, div, point, prelude::*,
+    px,
 };
 use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
@@ -135,7 +136,16 @@ pub struct ShaleRootView {
     /// Focus held when the Command Palette opened, for entries that act relative to it.
     palette_previous_focus: Option<FocusHandle>,
     /// Palette entry the user moved to with the arrow keys, or `None` while the default applies.
-    palette_choice: Option<overlays::PaletteChoice>,
+    palette_choice: Option<overlays::PaletteAction>,
+    /// The tool call that was waiting for approval when the Command Palette opened. Its approve and
+    /// deny entries act on this call only.
+    palette_opened_for_tool_call: Option<ToolCallId>,
+    palette_scroll_handle: ScrollHandle,
+    /// Selected child and height of the palette list when it last scrolled to the selection.
+    palette_scrolled_to: Option<(Option<usize>, Pixels)>,
+    /// Whether the Enter press that ran a palette entry may still be held down. Its key repeats
+    /// must not send the message that the entry put into the composer.
+    palette_enter_held: bool,
     pub(crate) sidebar_list_focus: FocusHandle,
     pub(crate) thread_focus: FocusHandle,
     pub(crate) inspector_focus: FocusHandle,
@@ -555,6 +565,9 @@ impl ShaleRootView {
                     cx.notify();
                 }
                 InputEvent::PressEnter { secondary, shift } => {
+                    if this.palette_enter_held {
+                        return;
+                    }
                     if *secondary && this.state.has_active_pending_approval() {
                         this.approve_first_pending_tool_call(cx);
                         return;
@@ -936,6 +949,11 @@ impl ShaleRootView {
             cx.notify();
         }));
 
+        // An inactive window does not hear that Enter was released.
+        subscriptions.push(cx.observe_window_activation(window, |this, _, _| {
+            this.palette_enter_held = false;
+        }));
+
         focus_handle.focus(window, cx);
 
         let sidebar_list_state = ListState::new(0, ListAlignment::Top, px(240.));
@@ -947,6 +965,10 @@ impl ShaleRootView {
             quick_ask_previous_focus: None,
             palette_previous_focus: None,
             palette_choice: None,
+            palette_opened_for_tool_call: None,
+            palette_scroll_handle: ScrollHandle::new(),
+            palette_scrolled_to: None,
+            palette_enter_held: false,
             sidebar_list_focus,
             thread_focus,
             inspector_focus,
@@ -4041,6 +4063,7 @@ impl ShaleRootView {
         self.state.global_search_open = false;
         self.state.keyboard_cheatsheet_open = false;
         self.state.command_palette_open = true;
+        self.palette_opened_for_tool_call = self.state.first_pending_tool_call_id();
         self.state.command_palette_query.clear();
         self.reset_palette_selection();
         self.state.command_palette_no_match_feedback = false;
@@ -4585,6 +4608,10 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
+        if ks.key != "enter" {
+            // Pressing another key ends the key repeat of Enter.
+            self.palette_enter_held = false;
+        }
         let plain = !ks.modifiers.control
             && !ks.modifiers.platform
             && !ks.modifiers.alt
@@ -5689,6 +5716,17 @@ impl Render for ShaleRootView {
             .text_color(p.foreground)
             .font_family(sans)
             .capture_key_down(cx.listener(Self::handle_capture_key_down))
+            .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
+                if event.keystroke.key == "enter" {
+                    this.palette_enter_held = false;
+                }
+            }))
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, _| {
+                // macOS does not report the release of a key while Cmd is held.
+                if !event.modifiers.modified() {
+                    this.palette_enter_held = false;
+                }
+            }))
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
                 if this.state.command_palette_open {
                     this.close_command_palette(window, cx);
@@ -5711,6 +5749,9 @@ impl Render for ShaleRootView {
                 this.deny_first_pending_tool_call(cx);
             }))
             .on_action(cx.listener(|this, _: &SendPrompt, window, cx| {
+                if this.palette_enter_held {
+                    return;
+                }
                 if this.state.quick_ask_open {
                     this.promote_quick_ask(window, cx);
                 } else if this.state.mode == AppMode::Arena {

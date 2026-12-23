@@ -1519,7 +1519,7 @@ fn command_palette_approval_choice_ends_with_its_tool_call(cx: &mut TestAppConte
         .and_then(|tree| tree.get_mut(message_id))
         .unwrap();
     let second_call =
-        shale_core::ToolCallRecord::pending("shell", "run_command", json!({ "cmd": "rm" }));
+        shale_core::ToolCallRecord::pending("disk", "remove_files", json!({ "path": "/" }));
     let second_call_id = second_call.id;
     let mut finished_call = message.tool_calls[0].clone();
     finished_call.approval = shale_core::ToolApprovalState::Approved;
@@ -1530,6 +1530,10 @@ fn command_palette_approval_choice_ends_with_its_tool_call(cx: &mut TestAppConte
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         search_palette(&view, "Approve Tool Call", window, cx);
+        assert_eq!(
+            window.find("palette-row-0").description(),
+            Some("Approve run_command from shell")
+        );
         window.press("down", cx);
         // Another window approves the first call, so the entry now stands for the second one.
         view.update(cx, |root, cx| {
@@ -1547,14 +1551,23 @@ fn command_palette_approval_choice_ends_with_its_tool_call(cx: &mut TestAppConte
         assert_eq!(pending.map(|(_, _, id)| id), Some(second_call_id));
         window.render_frame(cx);
         window.press("enter", cx);
+        // The palette opened before the second call was the one waiting, so it does not offer it.
+        window.press("down", cx);
+        window.press("enter", cx);
+        assert!(window.try_find("palette-row-0").is_none());
         assert!(view.read(cx).state().command_palette_open);
     })
     .unwrap();
     cx.run_until_parked();
     assert!(!decided_a_tool_call(&commands));
 
-    // Moving to the entry again chooses the second call.
+    // Opening the palette again offers the second call and names it.
     cx.update_window(handle.into(), |_, window, cx| {
+        search_palette(&view, "Approve Tool Call", window, cx);
+        assert_eq!(
+            window.find("palette-row-0").description(),
+            Some("Approve remove_files from disk")
+        );
         window.press("down", cx);
         window.press("enter", cx);
     })
@@ -1604,71 +1617,237 @@ fn command_palette_typing_clears_a_choice_to_approve(cx: &mut TestAppContext) {
     assert!(!decided_a_tool_call(&commands));
 }
 
+/// The row of the open palette that shows the entry named `label`.
+fn palette_row_of(label: &str, window: &mut gpui_kit::Window) -> Option<usize> {
+    (0..20).find(|row| {
+        window
+            .try_find(gpui_kit::SharedString::from(format!("palette-row-{row}")))
+            .is_some_and(|row| row.label() == Some(label))
+    })
+}
+
 #[gpui_kit::test]
-fn command_palette_selection_survives_an_approval_request(cx: &mut TestAppContext) {
-    // The user moves to `target` (or keeps the default when it is `None`), a tool call starts
-    // waiting for approval, and only then does the user press Return.
-    for (query, target) in [("tool", None), ("oo", Some("Zoom Out"))] {
-        let mut state = pending_approval_state(json!({ "cmd": "ls" }));
-        let chat = conversation_summary("Tool comparison");
-        state.conversations.push(chat.clone());
-        let (conversation_id, message_id, _) = state.first_pending_tool_call().unwrap();
-        let message = state
-            .active_tree
-            .as_mut()
-            .and_then(|tree| tree.get_mut(message_id))
+fn command_palette_does_not_offer_a_call_that_arrives_while_it_is_open(cx: &mut TestAppContext) {
+    let mut state = pending_approval_state(json!({ "cmd": "ls" }));
+    let chat = conversation_summary("Tool comparison");
+    state.conversations.push(chat.clone());
+    let (conversation_id, message_id, _) = state.first_pending_tool_call().unwrap();
+    let message = state
+        .active_tree
+        .as_mut()
+        .and_then(|tree| tree.get_mut(message_id))
+        .unwrap();
+    let tool_call = message.tool_calls.remove(0);
+    state.invalidate_active_path_cache();
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        search_palette(&view, "tool", window, cx);
+        view.update(cx, |root, cx| {
+            root.apply_core_event(
+                CoreEvent::ToolApprovalRequested {
+                    conversation_id,
+                    message_id,
+                    tool_call,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(view.read(cx).state().first_pending_tool_call_id().is_some());
+        assert_eq!(palette_row_of("Approve Tool Call", window), None);
+        assert_eq!(palette_row_of("Deny Tool Call", window), None);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!decided_a_tool_call(&commands));
+    assert!(opened_conversation(&commands, chat.id));
+}
+
+#[gpui_kit::test]
+fn command_palette_selection_survives_a_decided_tool_call(cx: &mut TestAppContext) {
+    let state = pending_approval_state(json!({ "cmd": "ls" }));
+    let (conversation_id, message_id, _) = state.first_pending_tool_call().unwrap();
+    let mut tool_call = state
+        .active_tree
+        .as_ref()
+        .and_then(|tree| tree.get(message_id))
+        .unwrap()
+        .tool_calls[0]
+        .clone();
+    tool_call.approval = shale_core::ToolApprovalState::Approved;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        search_palette(&view, "oo", window, cx);
+        assert!(palette_row_of("Approve Tool Call", window).is_some());
+        let row_before = palette_row_of("Zoom Out", window).unwrap();
+        for _ in 0..20 {
+            window.press("down", cx);
+            if view.read(cx).state().command_palette_selected == row_before {
+                break;
+            }
+        }
+        assert_eq!(
+            view.read(cx).state().command_palette_selected,
+            row_before,
+            "the arrow keys must reach Zoom Out"
+        );
+
+        // Another window decides the call, which removes the rows above the selected one.
+        view.update(cx, |root, cx| {
+            root.apply_core_event(
+                CoreEvent::ToolCallUpdated {
+                    conversation_id,
+                    message_id,
+                    tool_call,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(palette_row_of("Approve Tool Call", window), None);
+        assert_ne!(
+            palette_row_of("Zoom Out", window),
+            Some(row_before),
+            "the list must have shifted"
+        );
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!decided_a_tool_call(&commands));
+    let scale = cx.update(|cx| view.read(cx).state().ui_font_scale);
+    assert!((scale - 0.95).abs() < 0.001, "Zoom Out must still run");
+}
+
+#[gpui_kit::test]
+fn command_palette_keeps_the_selected_row_in_view(cx: &mut TestAppContext) {
+    // The smallest size that the app allows for a workspace window.
+    let (handle, view, _) = mount_window_with_size(
+        cx,
+        pending_approval_state(json!({ "cmd": "ls" })),
+        size(px(900.), px(600.)),
+    );
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        search_palette(&view, "a", window, cx);
+        let row_count = (0..)
+            .take_while(|row| {
+                window
+                    .try_find(gpui_kit::SharedString::from(format!("palette-row-{row}")))
+                    .is_some()
+            })
+            .count();
+        let rounding = px(0.5);
+        let assert_selection_visible = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+            let selected = view.read(cx).state().command_palette_selected;
+            let row = window
+                .find(gpui_kit::SharedString::from(format!(
+                    "palette-row-{selected}"
+                )))
+                .bounds();
+            let list = window.find("palette-results-scroll").bounds();
+            assert!(list.bottom() <= window.viewport_size().height);
+            assert!(
+                row.top() >= list.top() - rounding && row.bottom() <= list.bottom() + rounding,
+                "row {selected} at {row:?} is outside the list at {list:?}"
+            );
+            selected
+        };
+
+        // Up from the first row wraps to the last one.
+        window.press("up", cx);
+        assert_eq!(assert_selection_visible(window, cx), row_count - 1);
+        let list = window.find("palette-results-scroll").bounds();
+        let first = window.find("palette-row-0").bounds();
+        assert!(first.bottom() < list.top(), "the list must overflow");
+
+        // Going up passes "Approve Tool Call", and every row on the way must be visible.
+        let approve_row = palette_row_of("Approve Tool Call", window).unwrap();
+        let mut visited = Vec::new();
+        for _ in 0..row_count {
+            window.press("up", cx);
+            visited.push(assert_selection_visible(window, cx));
+        }
+        assert!(visited.contains(&approve_row));
+        // Down wraps from the last row to the first one.
+        window.press("down", cx);
+        assert_eq!(assert_selection_visible(window, cx), 0);
+
+        // A new search starts at the top again.
+        window.press("up", cx);
+        search_palette(&view, "a", window, cx);
+        assert_eq!(assert_selection_visible(window, cx), 0);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn holding_enter_on_edit_and_branch_does_not_send_the_old_message(cx: &mut TestAppContext) {
+    use gpui_kit::{InputEvent as _, KeyDownEvent, KeyUpEvent, Keystroke, ModifiersChangedEvent};
+
+    for key in ["enter".to_owned(), mod_shortcut("enter")] {
+        let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+        let keystroke = Keystroke::parse(&key).unwrap();
+        // Each key event gets its own window update, so that its effects run before the next one.
+        let key_down = |is_held: bool, cx: &mut TestAppContext| {
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let event = KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held,
+                    prefer_character_input: false,
+                };
+                window.dispatch_event(event.to_platform_input(), cx);
+            })
             .unwrap();
-        let tool_call = message.tool_calls.remove(0);
-        state.invalidate_active_path_cache();
-        let (handle, view, commands) = mount_window(cx, state);
+            cx.run_until_parked();
+        };
+        let sent = || {
+            commands.lock().unwrap().iter().any(|command| {
+                matches!(
+                    command,
+                    AppCommand::EditAndBranch { .. } | AppCommand::SendMessage { .. }
+                )
+            })
+        };
 
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            search_palette(&view, query, window, cx);
-            let row_of = |label: &str, window: &mut gpui_kit::Window| {
-                (0..20).find(|row| {
-                    window
-                        .try_find(gpui_kit::SharedString::from(format!("palette-row-{row}")))
-                        .is_some_and(|row| row.label() == Some(label))
-                })
-            };
-            assert_eq!(row_of("Approve Tool Call", window), None);
-            let row_before = target.map(|label| row_of(label, window).unwrap());
-            for _ in 0..row_before.unwrap_or(0) {
-                window.press("down", cx);
-            }
-
-            view.update(cx, |root, cx| {
-                root.apply_core_event(
-                    CoreEvent::ToolApprovalRequested {
-                        conversation_id,
-                        message_id,
-                        tool_call,
-                    },
-                    window,
-                    cx,
-                );
-            });
-            window.render_frame(cx);
-            assert!(row_of("Approve Tool Call", window).is_some());
-            if let Some(label) = target {
-                assert_ne!(
-                    row_of(label, window),
-                    row_before,
-                    "the list must have shifted"
-                );
-            }
-            window.press("enter", cx);
+            search_palette(&view, "Edit & Branch", window, cx);
+            assert_eq!(window.find("palette-row-0").label(), Some("Edit & Branch"));
         })
         .unwrap();
-        cx.run_until_parked();
-        assert!(!decided_a_tool_call(&commands), "{query}");
-        if target.is_some() {
-            let scale = cx.update(|cx| view.read(cx).state().ui_font_scale);
-            assert!((scale - 0.95).abs() < 0.001, "Zoom Out must still run");
-        } else {
-            assert!(opened_conversation(&commands, chat.id));
+        key_down(false, cx);
+        // X11 does not mark key repeats as such.
+        for is_held in [true, true, false] {
+            key_down(is_held, cx);
+            let editing = cx.update(|cx| view.read(cx).state().editing_message_id);
+            assert!(editing.is_some(), "{key}");
+            assert!(!sent(), "{key} was sent by a key repeat");
         }
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            // macOS only reports the release of Cmd for a shortcut with it.
+            let release = if key == "enter" {
+                KeyUpEvent {
+                    keystroke: keystroke.clone(),
+                }
+                .to_platform_input()
+            } else {
+                ModifiersChangedEvent::default().to_platform_input()
+            };
+            window.dispatch_event(release, cx);
+        })
+        .unwrap();
+        key_down(false, cx);
+        assert!(sent(), "a new press of {key} must send the edit");
     }
 }
 
