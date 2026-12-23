@@ -651,6 +651,13 @@ impl QuickAskState {
         self.response_status = None;
     }
 
+    /// Returns `true` when `prompt` is the question that the current answer state belongs to,
+    /// however far that answer got.
+    #[must_use]
+    pub fn was_asked(&self, prompt: &str) -> bool {
+        self.answered_prompt.as_deref().map(str::trim) == Some(prompt.trim())
+    }
+
     /// Returns `true` only when the current response is a cleanly completed answer
     /// belonging to `prompt` (never streaming, cancelled, errored, or stale).
     #[must_use]
@@ -661,7 +668,7 @@ impl QuickAskState {
             && self.error.is_none()
             && self.response_status == Some(MessageStatus::Complete)
             && !self.response.trim().is_empty()
-            && self.answered_prompt.as_deref().map(str::trim) == Some(trimmed)
+            && self.was_asked(trimmed)
     }
 }
 

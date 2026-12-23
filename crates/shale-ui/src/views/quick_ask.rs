@@ -22,6 +22,15 @@ use crate::views::thread::{
     build_blockquote_style, build_markdown_style_with_typography, code_block_copy_actions,
 };
 
+/// Smallest size (width, height) of the standalone Quick Ask window. It fits the header, the
+/// missing-key banner, two rows of the model picker and the footer at every UI zoom.
+pub const STANDALONE_QUICK_ASK_MIN_SIZE: (f32, f32) = (520., 300.);
+
+/// Missing-key banner with its text on two lines, which is the most it can take.
+const MISSING_KEY_BANNER_H: f32 = 57.;
+/// Two model rows with the picker's own padding.
+const MODEL_PICKER_MIN_H: f32 = 80.;
+
 impl ShaleRootView {
     pub(crate) fn render_quick_ask_card(
         &self,
@@ -69,12 +78,23 @@ impl ShaleRootView {
         } else {
             (viewport_h - 134.0).max(94.0)
         };
-        let static_chrome_h = 56.0 + 36.0 + 2.0 + if missing_key { 48.0 } else { 0.0 };
+        let static_chrome_h = 56.0
+            + 36.0
+            + 2.0
+            + if missing_key {
+                MISSING_KEY_BANNER_H
+            } else {
+                0.0
+            };
         let remaining_for_body = (available_card_h - static_chrome_h).max(0.0);
+        // The picker draws a 1px border above its list.
+        let picker_space = (remaining_for_body - 1.0).max(0.0);
         let picker_max_h = if show_answer_pane {
-            (remaining_for_body * 0.5).min(200.0)
+            (picker_space * 0.5)
+                .clamp(MODEL_PICKER_MIN_H, 200.0)
+                .min(picker_space)
         } else {
-            remaining_for_body.min(240.0)
+            picker_space.min(240.0)
         };
         let overlay_answer_max_h = (remaining_for_body
             - if model_picker_open { picker_max_h } else { 0.0 })
@@ -206,6 +226,7 @@ impl ShaleRootView {
                                         .flex_1()
                                         .min_w_0()
                                         .text_size(px(12.))
+                                        .line_clamp(2)
                                         .text_color(p.warning)
                                         .child(format!(
                                             "{provider_label} has no API key configured. Switch models or add a key in Settings."

@@ -551,6 +551,9 @@ pub enum AppCommand {
         conversation_id: Option<ConversationId>,
         prompt: String,
         response: String,
+        /// Final status of `response`, stored with it. `None` with an empty
+        /// `response` means the prompt was never answered, so the engine asks it.
+        response_status: Option<MessageStatus>,
         provider: ProviderKind,
         model_id: String,
         usage: Option<TokenUsage>,

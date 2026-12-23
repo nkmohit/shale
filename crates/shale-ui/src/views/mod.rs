@@ -7,7 +7,7 @@ mod composer;
 mod empty_state;
 mod inspector;
 pub mod overlays;
-mod quick_ask;
+pub(crate) mod quick_ask;
 pub mod rich_blocks;
 mod settings;
 mod sidebar;
@@ -125,6 +125,14 @@ pub(crate) struct ActivePromptVarFill {
     pub(crate) inputs: Vec<Entity<InputState>>,
 }
 
+/// A Quick Ask or Arena reply to store with its prompt in a new conversation.
+struct PromotedAnswer {
+    text: String,
+    status: shale_core::MessageStatus,
+    usage: Option<shale_core::TokenUsage>,
+    latency: Option<shale_core::ResponseLatency>,
+}
+
 /// Root GPUI workspace view.
 pub struct ShaleRootView {
     pub state: ShaleUiState,
@@ -132,6 +140,8 @@ pub struct ShaleRootView {
     on_new_window: Option<NewWindowCallback>,
     focus_handle: FocusHandle,
     quick_ask_previous_focus: Option<FocusHandle>,
+    /// Conversation that the standalone Quick Ask window is saving before it closes.
+    standalone_save: Option<ConversationId>,
     pub(crate) sidebar_list_focus: FocusHandle,
     pub(crate) thread_focus: FocusHandle,
     pub(crate) inspector_focus: FocusHandle,
@@ -941,6 +951,7 @@ impl ShaleRootView {
             on_new_window: None,
             focus_handle,
             quick_ask_previous_focus: None,
+            standalone_save: None,
             sidebar_list_focus,
             thread_focus,
             inspector_focus,
@@ -1052,6 +1063,27 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(saving) = self.standalone_save {
+            match &event {
+                // Emitted after the write, so closing the only window (which quits the app)
+                // can no longer cut the save off.
+                CoreEvent::ConversationLoaded { tree } if tree.conversation().id == saving => {
+                    window.remove_window();
+                    return;
+                }
+                // This window draws no toasts. Show the failure next to the answer instead.
+                CoreEvent::Notification {
+                    level: shale_core::NotificationLevel::Error,
+                    message,
+                    ..
+                } => {
+                    self.standalone_save = None;
+                    self.state.quick_ask.error = Some(message.clone());
+                    cx.notify();
+                }
+                _ => {}
+            }
+        }
         if matches!(event, CoreEvent::ArenaStarted { .. }) {
             self.bump_arena_entrance_generation();
         }
@@ -3856,11 +3888,22 @@ impl ShaleRootView {
         if prompt.trim().is_empty() {
             return;
         }
+        if self.standalone_save.is_some() {
+            return;
+        }
         self.state.quick_ask.model_picker_open = false;
+        let standalone = self.state.standalone_quick_ask;
         // Only promote the in-place answer when it cleanly completed for this exact prompt.
         // Mid-stream, cancelled, errored, or edited prompts stream fresh in the new conversation.
         let can_promote_answer = self.state.quick_ask.has_promotable_answer_for(&prompt);
-        if !can_promote_answer && self.state.is_quick_ask_provider_missing_key() {
+        // Saving text that already arrived needs no key, whatever state it ended in.
+        let can_save_partial = standalone
+            && self.state.quick_ask.was_asked(&prompt)
+            && !self.state.quick_ask.response.trim().is_empty();
+        if !can_promote_answer
+            && !can_save_partial
+            && self.state.is_quick_ask_provider_missing_key()
+        {
             let provider_label = self.state.quick_ask_provider_label();
             self.state.quick_ask.prompt = prompt;
             self.state.quick_ask.error = Some(format!(
@@ -3871,6 +3914,10 @@ impl ShaleRootView {
         }
         self.cancel_quick_ask(cx);
         self.state.quick_ask.prompt = prompt.clone();
+        if standalone {
+            self.save_standalone_quick_ask(prompt, cx);
+            return;
+        }
         let response = if can_promote_answer {
             self.state.quick_ask.response.clone()
         } else {
@@ -3914,12 +3961,28 @@ impl ShaleRootView {
             self.emit_promote_to_chat(prompt, response, provider, model_id, usage, latency);
         }
 
-        if self.state.standalone_quick_ask {
-            window.remove_window();
-        } else {
-            self.set_mode(AppMode::Chat, window, cx);
-            self.focus_handle.focus(window, cx);
-        }
+        self.set_mode(AppMode::Chat, window, cx);
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Saves the standalone window's exchange as a conversation. The window has no thread to
+    /// stream a fresh reply into, so an unfinished answer is kept with its status. It closes
+    /// once the engine confirms the save, and until then the answer stays on screen.
+    fn save_standalone_quick_ask(&mut self, prompt: String, cx: &mut Context<Self>) {
+        let quick_ask = &self.state.quick_ask;
+        let answer = quick_ask.was_asked(&prompt).then(|| PromotedAnswer {
+            text: quick_ask.response.clone(),
+            status: quick_ask
+                .response_status
+                .clone()
+                .unwrap_or(shale_core::MessageStatus::Cancelled),
+            usage: quick_ask.usage,
+            latency: quick_ask.latency,
+        });
+        let provider = quick_ask.provider;
+        let model_id = quick_ask.model_id.clone();
+        self.standalone_save = Some(self.emit_promotion(prompt, provider, model_id, answer));
         cx.notify();
     }
 
@@ -3936,16 +3999,43 @@ impl ShaleRootView {
         usage: Option<shale_core::TokenUsage>,
         latency: Option<shale_core::ResponseLatency>,
     ) -> ConversationId {
+        let answer = PromotedAnswer {
+            text: response,
+            status: shale_core::MessageStatus::Complete,
+            usage,
+            latency,
+        };
+        self.emit_promotion(prompt, provider, model_id, Some(answer))
+    }
+
+    /// Emits the promotion itself. Without an `answer` the engine asks the prompt.
+    fn emit_promotion(
+        &mut self,
+        prompt: String,
+        provider: ProviderKind,
+        model_id: String,
+        answer: Option<PromotedAnswer>,
+    ) -> ConversationId {
         let conversation_id = ConversationId::new();
         if !self.state.standalone_quick_ask {
             self.state.pending_conversation_id = Some(conversation_id);
             self.state.highlighted_message_id = None;
             self.active_prompt_vars = None;
         }
+        let (response, response_status, usage, latency) = match answer {
+            Some(answer) => (
+                answer.text,
+                Some(answer.status),
+                answer.usage,
+                answer.latency,
+            ),
+            None => (String::new(), None, None, None),
+        };
         self.emit_command(AppCommand::PromoteQuickAsk {
             conversation_id: Some(conversation_id),
             prompt,
             response,
+            response_status,
             provider,
             model_id,
             usage,

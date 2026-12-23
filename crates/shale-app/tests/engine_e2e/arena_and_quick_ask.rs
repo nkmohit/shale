@@ -147,6 +147,7 @@ async fn promote_quick_ask_and_import_zed_theme_work_end_to_end() {
             conversation_id: None,
             prompt: "What is the complexity of Vec::push?".into(),
             response: "Amortized O(1) time.".into(),
+            response_status: None,
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4.1".into(),
             usage: None,
@@ -519,6 +520,7 @@ async fn quick_ask_streams_in_place_cancels_cleanly_and_promotes_without_re_stre
             conversation_id: None,
             prompt: "Explain Rust Pin in one sentence.".into(),
             response: streamed.clone(),
+            response_status: None,
             provider: ProviderKind::OpenAiCompatible,
             model_id: model,
             usage: Some(expected_usage),
@@ -830,6 +832,7 @@ async fn promote_quick_ask_and_arena_continue_switch_initiating_window_and_persi
             prompt: "Compare lock-free queues and mutex queues".into(),
             response: "Lock-free queues avoid blocking but require careful memory reclamation."
                 .into(),
+            response_status: None,
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4.1".into(),
             usage: None,
@@ -897,6 +900,7 @@ async fn promote_quick_ask_and_arena_continue_switch_initiating_window_and_persi
             conversation_id: Some(qa_conv_id),
             prompt: "How does SQLite FTS5 tokenize text?".into(),
             response: "FTS5 defaults to the unicode61 tokenizer with prefix indexing.".into(),
+            response_status: None,
             provider: ProviderKind::Anthropic,
             model_id: "claude-sonnet-4-20250514".into(),
             usage: None,
@@ -1014,4 +1018,57 @@ async fn promote_quick_ask_and_arena_continue_switch_initiating_window_and_persi
     );
 
     reopened_handle.shutdown_and_wait().await;
+}
+
+/// A reply that was stopped or failed is saved as it is. It is neither marked complete nor
+/// asked again, even when no text had arrived.
+#[tokio::test]
+async fn promote_quick_ask_keeps_the_status_of_an_unfinished_reply() {
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    for (response, status) in [
+        ("Half an answer", MessageStatus::Cancelled),
+        (
+            "Half an answer",
+            MessageStatus::Error("upstream 502".into()),
+        ),
+        ("", MessageStatus::Cancelled),
+    ] {
+        let conversation_id = shale_core::ConversationId::new();
+        handle
+            .send(AppCommand::PromoteQuickAsk {
+                conversation_id: Some(conversation_id),
+                prompt: "Explain WAL".into(),
+                response: response.into(),
+                response_status: Some(status.clone()),
+                provider: ProviderKind::OpenAi,
+                model_id: "gpt-4.1".into(),
+                usage: None,
+                latency: None,
+            })
+            .unwrap();
+        recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+            CoreEvent::ConversationLoaded { tree } if tree.conversation().id == conversation_id => {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+
+        // The standalone window closes on this event, so the row must already be stored.
+        let stored = store.load_tree(conversation_id).unwrap();
+        let path = stored.current_active_path();
+        assert_eq!(path.len(), 2);
+        assert_eq!(path[1].content, response);
+        assert_eq!(path[1].status, status);
+    }
+    handle.shutdown();
 }

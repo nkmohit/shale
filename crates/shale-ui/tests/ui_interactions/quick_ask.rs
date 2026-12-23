@@ -1539,3 +1539,268 @@ fn quick_ask_open_in_full_chat_switches_initiating_window_and_preserves_second_w
     })
     .unwrap();
 }
+
+/// Asks `prompt` in a standalone window and streams `text` without finishing the reply.
+fn stream_partial_standalone_answer(
+    cx: &mut TestAppContext,
+    win: gpui_kit::AnyWindowHandle,
+    view: &Entity<ShaleRootView>,
+    prompt: &str,
+    text: &str,
+) -> u64 {
+    cx.update_window(win, |_, window, cx| {
+        window.render_frame(cx);
+        let qa_input = view.read(cx).quick_ask_input().clone();
+        qa_input.update(cx, |s, cx| {
+            s.set_value(prompt, window, cx);
+            s.focus(window, cx);
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        let quick_ask = &view.read(cx).state().quick_ask;
+        let request_id = quick_ask.active_request_id.expect("active request");
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::QuickAskDelta {
+                    request_id,
+                    text_delta: text.into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        request_id
+    })
+    .unwrap()
+}
+
+/// The saved conversation id, response and status of the only promotion in `commands`.
+fn only_promotion(
+    commands: &Arc<Mutex<Vec<AppCommand>>>,
+) -> (shale_core::ConversationId, String, Option<MessageStatus>) {
+    let commands = commands.lock().unwrap();
+    assert!(
+        !commands
+            .iter()
+            .any(|c| matches!(c, AppCommand::CreateConversation { .. })),
+        "the standalone window closes, so it must not queue a send for itself"
+    );
+    let promotions: Vec<_> = commands
+        .iter()
+        .filter_map(|c| match c {
+            AppCommand::PromoteQuickAsk {
+                conversation_id: Some(id),
+                response,
+                response_status,
+                ..
+            } => Some((*id, response.clone(), response_status.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(promotions.len(), 1);
+    promotions[0].clone()
+}
+
+#[gpui_kit::test]
+fn standalone_open_in_full_chat_keeps_unfinished_answers_with_their_status(
+    cx: &mut TestAppContext,
+) {
+    const PARTIAL: &str = "WAL appends frames";
+    // How the reply stood when "Open in full chat" was used, and the status to save.
+    let error = MessageStatus::Error("upstream 502".into());
+    let cases = [
+        ("stopped", PARTIAL, MessageStatus::Cancelled),
+        ("mid-stream", PARTIAL, MessageStatus::Cancelled),
+        ("thinking", "", MessageStatus::Cancelled),
+        ("failed", PARTIAL, error.clone()),
+    ];
+    for (label, text, expected) in cases {
+        let (handle, view, commands) =
+            mount_standalone_quick_ask(cx, 520.0, 300.0, demo_showcase_state());
+        let win: gpui_kit::AnyWindowHandle = handle.into();
+        let request_id = stream_partial_standalone_answer(cx, win, &view, "Explain WAL", text);
+        cx.update_window(win, |_, window, cx| {
+            match label {
+                "stopped" => window.click("quick-ask-stop", cx),
+                "failed" => view.update(cx, |v, cx| {
+                    v.apply_core_event(
+                        CoreEvent::QuickAskError {
+                            request_id,
+                            error: "upstream 502".into(),
+                        },
+                        window,
+                        cx,
+                    );
+                }),
+                _ => {}
+            }
+            window.render_frame(cx);
+            if label == "stopped" {
+                window.click("quick-ask-promote", cx);
+            } else {
+                window.press(&mod_shortcut("enter"), cx);
+            }
+            // A second press while the save is running must not store the answer twice.
+            window.press(&mod_shortcut("enter"), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let (saved_id, response, status) = only_promotion(&commands);
+        assert_eq!(response, text, "{label}");
+        assert_eq!(status, Some(expected), "{label}");
+
+        // The answer stays on screen until the engine has stored it, then the window closes.
+        cx.update_window(win, |_, window, cx| {
+            assert_eq!(view.read(cx).state().quick_ask.response, text, "{label}");
+            let mut conversation = Conversation::new("Explain WAL");
+            conversation.id = saved_id;
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::ConversationLoaded {
+                        tree: Box::new(ConversationTree::new(conversation)),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(
+            cx.update_window(win, |_, _, _| {}).is_err(),
+            "{label}: the window must close once the exchange is stored"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn standalone_open_in_full_chat_survives_a_failed_save_and_hands_over_unasked_prompts(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view, commands) =
+        mount_standalone_quick_ask(cx, 520.0, 300.0, demo_showcase_state());
+    let win: gpui_kit::AnyWindowHandle = handle.into();
+    stream_partial_standalone_answer(cx, win, &view, "Explain WAL", "WAL appends");
+    cx.update_window(win, |_, window, cx| {
+        window.press(&mod_shortcut("enter"), cx);
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::Notification {
+                    level: NotificationLevel::Error,
+                    title: "Promote Failed".into(),
+                    message: "disk full".into(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("quick-ask-error").is_some());
+        assert_eq!(view.read(cx).state().quick_ask.response, "WAL appends");
+
+        // Trying again saves the same answer with the same status.
+        commands.lock().unwrap().clear();
+        window.press(&mod_shortcut("enter"), cx);
+    })
+    .unwrap();
+    let (_, response, status) = only_promotion(&commands);
+    assert_eq!(response, "WAL appends");
+    assert_eq!(status, Some(MessageStatus::Cancelled));
+
+    // Before anything was asked, the engine gets the question itself.
+    let (handle, view, commands) =
+        mount_standalone_quick_ask(cx, 520.0, 300.0, demo_showcase_state());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let qa_input = view.read(cx).quick_ask_input().clone();
+        qa_input.update(cx, |s, cx| {
+            s.set_value("Not asked yet", window, cx);
+            s.focus(window, cx);
+        });
+        window.render_frame(cx);
+        window.press(&mod_shortcut("enter"), cx);
+    })
+    .unwrap();
+    let (_, response, status) = only_promotion(&commands);
+    assert!(response.is_empty());
+    assert_eq!(status, None);
+}
+
+#[gpui_kit::test]
+fn standalone_quick_ask_smallest_window_fits_key_banner_and_model_picker(cx: &mut TestAppContext) {
+    let (vw, vh) = shale_ui::STANDALONE_QUICK_ASK_MIN_SIZE;
+    for scale in [1.0_f32, 1.4] {
+        for with_answer in [false, true] {
+            let label = format!("{vw}x{vh} at {scale}, answer: {with_answer}");
+            // The default state has no API key, so the banner is shown.
+            let (handle, view, _) =
+                mount_standalone_quick_ask(cx, vw, vh, shale_ui::ShaleUiState::default());
+            let win: gpui_kit::AnyWindowHandle = handle.into();
+            cx.update_window(win, |_, window, cx| {
+                view.update(cx, |v, cx| {
+                    v.set_ui_font_scale(scale, cx);
+                    if with_answer {
+                        v.state_mut().quick_ask.response = long_quick_ask_markdown_reply();
+                        v.state_mut().quick_ask.response_status = Some(MessageStatus::Cancelled);
+                    }
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                window.click("quick-ask-model-chip", cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(win, |_, window, cx| {
+                window.render_frame(cx);
+                let edges = |id: &'static str| {
+                    let bounds = window.find(id).bounds();
+                    (f32::from(bounds.top()), f32::from(bounds.bottom()))
+                };
+                let card = edges("shale-quick-ask-card");
+                assert!(card.0 >= 0.0 && card.1 <= vh, "{label}: card {card:?}");
+
+                // Every part is below the one before it and inside the card.
+                let mut parts = vec![
+                    "quick-ask-header",
+                    "quick-ask-missing-key-warning",
+                    "quick-ask-model-picker",
+                ];
+                if with_answer {
+                    parts.push("quick-ask-answer-pane");
+                }
+                parts.push("quick-ask-footer");
+                let mut previous_bottom = card.0;
+                for id in parts {
+                    let (top, bottom) = edges(id);
+                    assert!(
+                        top >= previous_bottom - 0.5 && bottom <= card.1 + 0.5,
+                        "{label}: {id} [{top}..{bottom}] after {previous_bottom} in card {card:?}"
+                    );
+                    previous_bottom = bottom;
+                }
+                let footer = edges("quick-ask-footer");
+                assert!(footer.1 - footer.0 >= 35.5, "{label}: footer {footer:?}");
+                let promote = edges("quick-ask-promote");
+                assert!(
+                    promote.0 >= footer.0 && promote.1 <= footer.1,
+                    "{label}: footer button {promote:?} in {footer:?}"
+                );
+
+                // Two whole model rows are readable without scrolling, and can be picked.
+                let picker = edges("quick-ask-model-picker");
+                let second_row = edges("quick-ask-model-option-1");
+                assert!(
+                    second_row.1 <= picker.1 && second_row.1 - second_row.0 >= 33.5,
+                    "{label}: second row {second_row:?} in picker {picker:?}"
+                );
+                window.click("quick-ask-model-option-1", cx);
+                assert!(!view.read(cx).state().quick_ask.model_picker_open);
+            })
+            .unwrap();
+        }
+    }
+}

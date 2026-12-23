@@ -302,6 +302,7 @@ pub(super) struct PromoteQuickAskRequest {
     pub(super) conversation_id: ConversationId,
     pub(super) prompt: String,
     pub(super) response: String,
+    pub(super) response_status: Option<MessageStatus>,
     pub(super) provider: ProviderKind,
     pub(super) model_id: String,
     pub(super) usage: Option<TokenUsage>,
@@ -316,13 +317,17 @@ pub(super) async fn handle_promote_quick_ask(
         conversation_id,
         prompt,
         response,
+        response_status,
         provider,
         model_id,
         usage,
         latency,
     } = req;
     let store = Arc::clone(&state.store);
-    let should_stream = response.trim().is_empty();
+    // A stopped or failed reply can be empty and still be final, so a known status is
+    // kept as it is. Only a prompt without any reply is asked here.
+    let answer_status = response_status
+        .or_else(|| (!response.trim().is_empty()).then_some(MessageStatus::Complete));
     let model_clone = model_id.clone();
 
     let res = tokio::task::spawn_blocking(move || {
@@ -334,7 +339,14 @@ pub(super) async fn handle_promote_quick_ask(
         let user_msg = Message::user(conv_id, None, prompt);
         let u_id = tree.insert_message(user_msg.clone())?;
 
-        let stream_payload = if should_stream {
+        let stream_payload = if let Some(status) = answer_status {
+            let mut assistant_msg =
+                Message::assistant(conv_id, Some(u_id), provider, model_clone, response, status);
+            assistant_msg.usage = usage;
+            assistant_msg.latency = latency;
+            tree.insert_message(assistant_msg)?;
+            None
+        } else {
             let params = resolve_active_preset_params(&store)?.unwrap_or_default();
             let assistant_msg = Message::assistant(
                 conv_id,
@@ -346,19 +358,6 @@ pub(super) async fn handle_promote_quick_ask(
             );
             tree.insert_message(assistant_msg.clone())?;
             Some((conv_id, assistant_msg, vec![user_msg], params))
-        } else {
-            let mut assistant_msg = Message::assistant(
-                conv_id,
-                Some(u_id),
-                provider,
-                model_clone,
-                response,
-                MessageStatus::Complete,
-            );
-            assistant_msg.usage = usage;
-            assistant_msg.latency = latency;
-            tree.insert_message(assistant_msg)?;
-            None
         };
 
         store.save_tree(&tree)?;

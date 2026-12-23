@@ -95,7 +95,7 @@ Quick Ask is designed for sub-second single-turn queries without leaving your wo
 | Action | macOS | Windows / Linux | Behavior |
 | --- | --- | --- | --- |
 | Open / toggle Quick Ask | `⌘⇧Space` | `Ctrl+Shift+Space` | Opens the 680 px floating overlay (or launch directly with `shale --quick-ask`) |
-| Submit & promote to full chat | `↵` | `Enter` | Persists the Quick Ask exchange into SQLite and opens it in the main thread (`AppCommand::PromoteQuickAsk`) |
+| Submit & promote to full chat | `↵` | `Enter` | Persists the Quick Ask exchange into SQLite and opens it in the main thread (`AppCommand::PromoteQuickAsk`). The standalone `--quick-ask` window saves the exchange and closes; an answer that was stopped, failed or cut short is saved with that status |
 | Switch to Arena | `⌘⇧A` | `Ctrl+Shift+A` | Opens the prompt in the 4-model Arena workspace (overlay only; not available in the standalone `--quick-ask` window) |
 | Dismiss | `Esc` | `Esc` | Closes Quick Ask without persisting an unsubmitted scratch turn |
 
