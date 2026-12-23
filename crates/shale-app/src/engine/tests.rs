@@ -1,7 +1,9 @@
+use super::bootstrap::dispatch_sync_window_state;
 use super::conversations::{handle_create_conversation, handle_fork_conversation};
 use super::import_export::resolve_export_path;
 use super::mcp::{
-    handle_set_tool_always_allow, reconcile_saved_always_allow, tool_schema_fingerprint,
+    handle_set_tool_always_allow, reconcile_saved_always_allow, settle_saved_always_allow_for_tool,
+    tool_schema_fingerprint,
 };
 use super::providers::{ProviderCacheKey, resolve_preset_for_config, select_provider_config};
 use super::settings::{
@@ -161,7 +163,15 @@ fn select_provider_config_default_kind_is_deterministic() {
 
 fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>) {
     let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
-    let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).expect("in-memory store"));
+    let store = Store::open_in_memory(Arc::clone(&secrets)).expect("in-memory store");
+    test_engine_state_with_store(store, secrets)
+}
+
+fn test_engine_state_with_store(
+    store: Store,
+    secrets: Arc<dyn SecretStore>,
+) -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>) {
+    let store = Arc::new(store);
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let (hotkey_daemon, _hotkey_rx) = crate::hotkey::HotkeyDaemon::new(Box::new(
         crate::hotkey::HeadlessBackend::for_platform(crate::hotkey::Platform::current()),
@@ -666,4 +676,273 @@ async fn drifted_grant_stays_revoked_when_the_server_restores_the_old_schema() {
     reconcile_saved_always_allow(&state).await;
     assert!(state.mcp.is_always_allowed("notes", "write_note"));
     state.mcp.shutdown().await;
+}
+
+/// Engine state on a database file whose settings writes can be made to fail,
+/// with `write_note` connected on the servers `notes` and `other`.
+struct UnreliableStorage {
+    state: Arc<EngineState>,
+    event_rx: mpsc::UnboundedReceiver<CoreEvent>,
+    /// Second connection to the same database file.
+    database: rusqlite::Connection,
+    widened_flag: std::path::PathBuf,
+    /// Tools that the UI approves by itself: the last list the engine sent.
+    ui_allows: Vec<String>,
+    _dir: tempfile::TempDir,
+}
+
+impl UnreliableStorage {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("grants.db");
+        let widened_flag = dir.path().join("widened");
+        let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
+        let store = Store::open(&db_path, Arc::clone(&secrets)).expect("store");
+        let (state, event_rx) = test_engine_state_with_store(store, secrets);
+        for id in ["notes", "other"] {
+            let mut config = write_note_server(&widened_flag);
+            config.id = id.into();
+            state.mcp.upsert_server(config).await;
+            state.mcp.connect(id).await.expect("connect");
+        }
+        Self {
+            state,
+            event_rx,
+            database: rusqlite::Connection::open(&db_path).expect("second connection"),
+            widened_flag,
+            ui_allows: Vec::new(),
+            _dir: dir,
+        }
+    }
+
+    fn fail_writes(&self) {
+        self.database
+            .execute_batch(
+                "CREATE TRIGGER fail_settings_writes BEFORE INSERT ON app_settings
+                 BEGIN SELECT RAISE(FAIL, 'disk full'); END;",
+            )
+            .expect("install failing trigger");
+    }
+
+    fn restore_writes(&self) {
+        self.database
+            .execute_batch("DROP TRIGGER fail_settings_writes;")
+            .expect("drop failing trigger");
+    }
+
+    async fn set_allowed(&self, server_id: &str, allowed: bool) {
+        handle_set_tool_always_allow(&self.state, server_id.into(), "write_note".into(), allowed)
+            .await;
+    }
+
+    async fn set_widened(&self, widened: bool) {
+        if widened {
+            std::fs::write(&self.widened_flag, "").expect("widen schema");
+        } else {
+            std::fs::remove_file(&self.widened_flag).expect("restore schema");
+        }
+        self.state
+            .mcp
+            .refresh_tools("notes")
+            .await
+            .expect("refresh");
+    }
+
+    fn stored_grants(&self) -> Vec<String> {
+        self.state
+            .store
+            .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
+            .expect("read preferences")
+            .unwrap_or_default()
+            .always_allow_tools
+    }
+
+    /// Applies the events sent so far to the UI's list. Returns the error
+    /// notifications among them.
+    fn deliver_events(&mut self) -> Vec<String> {
+        let mut errors = Vec::new();
+        while let Ok(event) = self.event_rx.try_recv() {
+            match event {
+                CoreEvent::PreferencesLoaded { preferences } => {
+                    self.ui_allows = preferences.always_allow_tools;
+                }
+                CoreEvent::Notification {
+                    level: NotificationLevel::Error,
+                    title,
+                    message,
+                    ..
+                } => errors.push(format!("{title}: {message}")),
+                _ => {}
+            }
+        }
+        errors
+    }
+
+    /// Requests a call the way a tool round does and checks that neither the
+    /// engine nor the UI approves it without the user.
+    async fn assert_next_call_asks(&mut self) {
+        settle_saved_always_allow_for_tool(&self.state, "notes", "write_note").await;
+        assert_eq!(
+            request_write_note(&self.state),
+            shale_core::ToolApprovalState::Pending
+        );
+        self.deliver_events();
+        assert!(!self.ui_allows.contains(&"notes::write_note".to_owned()));
+    }
+}
+
+#[tokio::test]
+async fn revocation_that_cannot_be_saved_still_asks_and_tells_the_user() {
+    let mut app = UnreliableStorage::new().await;
+    app.set_allowed("notes", true).await;
+    assert!(app.deliver_events().is_empty());
+    assert_eq!(app.ui_allows, ["notes::write_note"]);
+
+    app.fail_writes();
+    app.set_allowed("notes", false).await;
+    let errors = app.deliver_events();
+    assert!(
+        errors.len() == 1 && errors[0].contains("could not be saved"),
+        "{errors:?}"
+    );
+    assert_eq!(app.stored_grants(), ["notes::write_note"]);
+    app.assert_next_call_asks().await;
+
+    // Neither a schema change nor a return to the approved schema revives it.
+    app.set_widened(true).await;
+    app.assert_next_call_asks().await;
+    app.set_widened(false).await;
+    app.assert_next_call_asks().await;
+
+    // Opening a window reads the preferences from disk, where the grant remains.
+    dispatch_sync_window_state(&app.state);
+    let synced = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(CoreEvent::PreferencesLoaded { preferences }) = app.event_rx.recv().await {
+                break preferences;
+            }
+        }
+    })
+    .await
+    .expect("window sync");
+    assert!(synced.always_allow_tools.is_empty());
+
+    // The next change that can be saved removes it from disk as well.
+    app.restore_writes();
+    app.set_allowed("other", true).await;
+    assert!(app.deliver_events().is_empty());
+    assert_eq!(app.stored_grants(), ["other::write_note"]);
+    app.assert_next_call_asks().await;
+    app.state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn grant_that_cannot_be_saved_is_taken_back_and_tells_the_user() {
+    let mut app = UnreliableStorage::new().await;
+    app.fail_writes();
+    app.set_allowed("notes", true).await;
+    let errors = app.deliver_events();
+    assert!(
+        errors.len() == 1 && errors[0].contains("could not be saved"),
+        "{errors:?}"
+    );
+    assert!(app.stored_grants().is_empty());
+    app.assert_next_call_asks().await;
+    app.set_widened(true).await;
+    app.assert_next_call_asks().await;
+
+    app.restore_writes();
+    app.set_allowed("notes", true).await;
+    assert!(app.deliver_events().is_empty());
+    assert_eq!(app.stored_grants(), ["notes::write_note"]);
+    assert_eq!(
+        request_write_note(&app.state),
+        shale_core::ToolApprovalState::Approved
+    );
+    app.state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn drift_removal_that_cannot_be_saved_still_asks_and_tells_the_user() {
+    let mut app = UnreliableStorage::new().await;
+    app.set_allowed("notes", true).await;
+    app.deliver_events();
+
+    app.fail_writes();
+    app.set_widened(true).await;
+    reconcile_saved_always_allow(&app.state).await;
+    assert_eq!(app.deliver_events().len(), 1);
+    app.assert_next_call_asks().await;
+
+    // A failed attempt to allow the changed tool must not fall back to the old
+    // grant that is still on disk.
+    app.set_allowed("notes", true).await;
+    assert_eq!(app.deliver_events().len(), 1);
+    app.set_widened(false).await;
+    app.assert_next_call_asks().await;
+
+    app.restore_writes();
+    app.set_allowed("other", true).await;
+    assert_eq!(app.stored_grants(), ["other::write_note"]);
+    app.assert_next_call_asks().await;
+    app.state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn tool_change_while_its_grant_is_being_saved_is_noticed() {
+    let mut app = UnreliableStorage::new().await;
+    app.database
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("hold the write lock");
+    let state = Arc::clone(&app.state);
+    let grant = tokio::spawn(async move {
+        handle_set_tool_always_allow(&state, "notes".into(), "write_note".into(), true).await;
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        while !app.state.mcp.is_always_allowed("notes", "write_note") {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("grant is active");
+    app.set_widened(true).await;
+    // The UI already lists the tool, so the engine must know that it is stale.
+    assert!(app.state.has_drifted_saved_always_allow());
+    app.database
+        .execute_batch("COMMIT;")
+        .expect("release the write lock");
+    grant.await.expect("grant task");
+    app.assert_next_call_asks().await;
+    assert!(app.stored_grants().is_empty());
+    app.state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_preferences_save_still_withdraws_grants() {
+    // The save no longer lists the tool.
+    let mut app = UnreliableStorage::new().await;
+    app.set_allowed("notes", true).await;
+    app.deliver_events();
+    app.fail_writes();
+    handle_save_preferences(&app.state, AppPreferences::default()).await;
+    assert_eq!(app.deliver_events().len(), 1);
+    app.ui_allows.clear();
+    app.assert_next_call_asks().await;
+    app.state.mcp.shutdown().await;
+
+    // The save lists a tool that changed, and the UI has not heard of it yet.
+    let mut app = UnreliableStorage::new().await;
+    app.set_allowed("notes", true).await;
+    app.deliver_events();
+    app.fail_writes();
+    app.set_widened(true).await;
+    let from_ui = AppPreferences {
+        active_theme_name: "Tokyo Night".into(),
+        always_allow_tools: app.ui_allows.clone(),
+        ..AppPreferences::default()
+    };
+    handle_save_preferences(&app.state, from_ui).await;
+    assert_eq!(app.deliver_events().len(), 1);
+    app.assert_next_call_asks().await;
+    app.state.mcp.shutdown().await;
 }

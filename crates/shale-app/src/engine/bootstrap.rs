@@ -513,6 +513,9 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
             if s.shutdown.is_cancelled() {
                 return;
             }
+            // The disk may still list a grant whose removal could not be saved, and
+            // every window would then approve that tool by itself.
+            preferences.always_allow_tools = s.saved_always_allow().into_keys();
             preferences.sanitize();
             s.emit(CoreEvent::ConversationsLoaded {
                 conversations,

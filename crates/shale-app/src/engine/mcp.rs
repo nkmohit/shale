@@ -494,6 +494,10 @@ pub(super) struct SavedAlwaysAllow {
     /// Missing for keys saved before fingerprints existed. Such a key can never
     /// be matched to a live tool, so it does not grant anything.
     schema_fingerprints: BTreeMap<String, String>,
+    /// Keys withdrawn here whose removal has not reached the disk yet. A failed
+    /// write leaves the old entry there, so later writes must drop it instead of
+    /// reading the grant back in.
+    unsaved_withdrawals: HashSet<String>,
 }
 
 impl SavedAlwaysAllow {
@@ -501,7 +505,27 @@ impl SavedAlwaysAllow {
         Self {
             keys: preferences.always_allow_tools.clone(),
             schema_fingerprints: preferences.always_allow_schema_fingerprints.clone(),
+            unsaved_withdrawals: HashSet::new(),
         }
+    }
+
+    pub(super) fn into_keys(self) -> Vec<String> {
+        self.keys
+    }
+
+    fn record_grant(&mut self, key: &str, schema_fingerprint: String) {
+        self.unsaved_withdrawals.remove(key);
+        if !self.keys.iter().any(|saved| saved == key) {
+            self.keys.push(key.to_owned());
+        }
+        self.schema_fingerprints
+            .insert(key.to_owned(), schema_fingerprint);
+    }
+
+    fn withdraw(&mut self, key: &str) {
+        self.keys.retain(|saved| saved != key);
+        self.schema_fingerprints.remove(key);
+        self.unsaved_withdrawals.insert(key.to_owned());
     }
 }
 
@@ -531,55 +555,85 @@ pub(super) fn tool_schema_fingerprint(schema: &Value) -> String {
     sha256_hex(with_sorted_keys(schema).to_string().as_bytes())
 }
 
-/// Drops the entries selected by `is_removed` from the saved `Always allow` list
-/// in memory and on disk, then tells the UI. Does nothing when none match.
-async fn prune_saved_always_allow(state: &Arc<EngineState>, is_removed: impl Fn(&str) -> bool) {
-    let removed: HashSet<String> = state
-        .saved_always_allow
-        .lock()
-        .map(|mut saved| {
-            let removed: HashSet<String> = saved
-                .keys
-                .iter()
-                .filter(|key| is_removed(key))
-                .cloned()
-                .collect();
-            saved.keys.retain(|key| !removed.contains(key));
-            saved
-                .schema_fingerprints
-                .retain(|key, _| !removed.contains(key));
-            removed
-        })
-        .unwrap_or_default();
-    if removed.is_empty() {
-        return;
-    }
-
+/// Writes the pending withdrawals, plus `granted` as a key with its schema
+/// fingerprint, to the saved preferences. Returns the preferences on disk, less
+/// any grants withdrawn during the write.
+///
+/// On failure nothing on disk changed and the withdrawals stay pending for the
+/// next write. The caller decides what that means for a new grant.
+async fn write_always_allow_change(
+    state: &Arc<EngineState>,
+    granted: Option<(String, String)>,
+) -> Result<AppPreferences, String> {
+    let withdrawals = state.saved_always_allow().unsaved_withdrawals;
     let store = Arc::clone(&state.store);
-    let result = tokio::task::spawn_blocking(move || {
+    let removed = withdrawals.clone();
+    let mut preferences = tokio::task::spawn_blocking(move || {
         let mut prefs = store
             .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)?
             .unwrap_or_default();
         prefs
             .always_allow_tools
             .retain(|key| !removed.contains(key));
-        prefs
-            .always_allow_schema_fingerprints
-            .retain(|key, _| !removed.contains(key));
+        if let Some((key, fingerprint)) = granted {
+            prefs.always_allow_tools.push(key.clone());
+            prefs
+                .always_allow_schema_fingerprints
+                .insert(key, fingerprint);
+        }
+        // Removes duplicate keys, and fingerprints of keys no longer listed.
+        prefs.sanitize();
         store.set_setting_json(PREFERENCES_SETTING_KEY, &prefs)?;
         Ok::<_, shale_store::StoreError>(prefs)
     })
-    .await;
-    let preferences = match result {
-        Ok(Ok(prefs)) => prefs,
-        // The UI must stop treating the tool as allowed even when the write
-        // failed. The entry left on disk is checked again on the next start.
-        Ok(Err(err)) => {
-            state.report_persistence_error("Failed to persist always-allow removal", err);
-            state.preferences_with_saved_always_allow()
+    .await
+    .map_err(|err| err.to_string())?
+    .map_err(|err| err.to_string())?;
+
+    if let Ok(mut saved) = state.saved_always_allow.lock() {
+        // Server edits withdraw grants outside the preferences lane, so more
+        // withdrawals may have arrived during the write.
+        let arrived_during_write: Vec<String> = saved
+            .unsaved_withdrawals
+            .difference(&withdrawals)
+            .cloned()
+            .collect();
+        *saved = SavedAlwaysAllow::from_preferences(&preferences);
+        for key in arrived_during_write {
+            saved.withdraw(&key);
         }
+        preferences.always_allow_tools.clone_from(&saved.keys);
+        preferences.sanitize();
+    }
+    Ok(preferences)
+}
+
+/// Drops the entries selected by `is_removed` from the saved `Always allow` list
+/// in memory and on disk, then tells the UI. Does nothing when none match.
+async fn prune_saved_always_allow(state: &Arc<EngineState>, is_removed: impl Fn(&str) -> bool) {
+    let removed_any = state.saved_always_allow.lock().is_ok_and(|mut saved| {
+        let removed: Vec<String> = saved
+            .keys
+            .iter()
+            .filter(|key| is_removed(key))
+            .cloned()
+            .collect();
+        for key in &removed {
+            saved.withdraw(key);
+        }
+        !removed.is_empty()
+    });
+    if !removed_any {
+        return;
+    }
+
+    // The UI must stop treating the tool as allowed even when the write failed.
+    // The entry left on disk is removed by the next successful write, or checked
+    // again on the next start.
+    let preferences = match write_always_allow_change(state, None).await {
+        Ok(preferences) => preferences,
         Err(err) => {
-            tracing::error!(error = %err, "prune always-allow panicked");
+            state.report_persistence_error("Failed to persist always-allow removal", err);
             state.preferences_with_saved_always_allow()
         }
     };
@@ -617,7 +671,7 @@ pub(super) async fn reconcile_saved_always_allow(state: &Arc<EngineState>) {
 /// tool as always allowed. A saved key without an active grant therefore has to
 /// be restored or withdrawn from the UI before the request is emitted. Costs two
 /// map lookups when there is nothing to settle.
-async fn settle_saved_always_allow_for_tool(
+pub(super) async fn settle_saved_always_allow_for_tool(
     state: &Arc<EngineState>,
     server_id: &str,
     tool_name: &str,
@@ -648,9 +702,18 @@ pub(super) async fn handle_set_tool_always_allow(
         return;
     }
 
-    let approved_fingerprint = if allowed {
+    // Memory changes before the write. A request that arrives meanwhile then sees
+    // the user's latest decision, and a tool that changes meanwhile is noticed as
+    // a drifted grant.
+    let granted = if allowed {
         match state.mcp.grant_always_allow(&server_id, &tool_name) {
-            Ok(schema) => Some(tool_schema_fingerprint(&schema)),
+            Ok(schema) => {
+                let fingerprint = tool_schema_fingerprint(&schema);
+                if let Ok(mut saved) = state.saved_always_allow.lock() {
+                    saved.record_grant(&canonical, fingerprint.clone());
+                }
+                Some((canonical.clone(), fingerprint))
+            }
             Err(err) => {
                 state.notify(
                     NotificationLevel::Warning,
@@ -666,44 +729,32 @@ pub(super) async fn handle_set_tool_always_allow(
             }
         }
     } else {
-        state.mcp.revoke_always_allow(&server_id, &tool_name);
+        state.withdraw_always_allow(&canonical);
         None
     };
 
-    let store = Arc::clone(&state.store);
-    let key_clone = canonical.clone();
-    match tokio::task::spawn_blocking(move || {
-        let mut prefs = store
-            .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)?
-            .unwrap_or_default();
-        prefs.sanitize();
-        if let Some(fingerprint) = approved_fingerprint {
-            if !prefs.always_allow_tools.contains(&key_clone) {
-                prefs.always_allow_tools.push(key_clone.clone());
-            }
-            prefs
-                .always_allow_schema_fingerprints
-                .insert(key_clone, fingerprint);
-        } else {
-            prefs.always_allow_tools.retain(|k| k != &key_clone);
-            prefs.always_allow_schema_fingerprints.remove(&key_clone);
+    let preferences = match write_always_allow_change(state, granted).await {
+        Ok(preferences) => preferences,
+        Err(err) => {
+            // Without a saved decision the tool has to ask, so a grant that could
+            // not be saved is taken back. A revocation is already in effect.
+            state.withdraw_always_allow(&canonical);
+            tracing::error!(error = %err, allowed, "failed to persist always-allow change");
+            let outcome = if allowed {
+                "was not turned on because it could not be saved. Shale will keep asking"
+            } else {
+                "is off for now, but the change could not be saved. The tool may be \
+                 allowed again after a restart"
+            };
+            state.notify(
+                NotificationLevel::Error,
+                "Always-Allow Change Not Saved",
+                format!("\"Always allow\" for `{server_id}/{tool_name}` {outcome}: {err}"),
+            );
+            state.preferences_with_saved_always_allow()
         }
-        store.set_setting_json(PREFERENCES_SETTING_KEY, &prefs)?;
-        Ok::<_, shale_store::StoreError>(prefs)
-    })
-    .await
-    {
-        Ok(Ok(prefs)) => {
-            if let Ok(mut saved) = state.saved_always_allow.lock() {
-                *saved = SavedAlwaysAllow::from_preferences(&prefs);
-            }
-            state.emit(CoreEvent::PreferencesLoaded { preferences: prefs });
-        }
-        Ok(Err(err)) => {
-            state.report_persistence_error("Failed to persist always-allow preference", err);
-        }
-        Err(err) => tracing::error!(error = %err, "set_tool_always_allow panicked"),
-    }
+    };
+    state.emit(CoreEvent::PreferencesLoaded { preferences });
 }
 
 pub(super) async fn handle_save_mcp_server(state: &Arc<EngineState>, config: McpServerConfig) {
@@ -801,6 +852,29 @@ impl EngineState {
             .lock()
             .map(|saved| saved.clone())
             .unwrap_or_default()
+    }
+
+    /// Makes the tool behind a canonical key ask again, whether or not the change
+    /// can be saved.
+    fn withdraw_always_allow(&self, key: &str) {
+        if let Some((server_id, tool_name)) = parse_scoped_tool_key(key) {
+            self.mcp.revoke_always_allow(server_id, tool_name);
+        }
+        if let Ok(mut saved) = self.saved_always_allow.lock() {
+            saved.withdraw(key);
+        }
+    }
+
+    /// Withdraws the grants that `preferences` no longer list, for preferences
+    /// that could not be saved.
+    pub(super) fn withdraw_unlisted_always_allow(&self, preferences: &AppPreferences) {
+        let mut held = self.saved_always_allow().keys;
+        held.extend(self.mcp.always_allowed_canonical_keys());
+        for key in held {
+            if !preferences.always_allow_tools.contains(&key) {
+                self.withdraw_always_allow(&key);
+            }
+        }
     }
 
     /// Cached preferences with the current saved grants, which change more often

@@ -7278,6 +7278,7 @@ dependencies = [
  "dirs 7.0.0",
  "futures",
  "gpui-kit",
+ "rusqlite",
  "serde_json",
  "shale-bench",
  "shale-core",
