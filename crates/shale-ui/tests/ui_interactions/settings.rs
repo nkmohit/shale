@@ -1862,3 +1862,72 @@ fn clearing_a_key_shows_it_until_the_engine_confirms_the_removal(cx: &mut TestAp
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn knowledge_folder_row_shows_limit_and_opens_skipped_files(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Data;
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("settings-knowledge-skipped-0").is_none());
+        assert!(window.try_find("settings-knowledge-limit-0").is_none());
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::KnowledgeFoldersUpdated {
+                    folders: vec![shale_core::KnowledgeFolderSummary {
+                        id: "docs".into(),
+                        name: "docs".into(),
+                        root_path: "/tmp/docs".into(),
+                        enabled: true,
+                        doc_count: 10_000,
+                        chunk_count: 20_000,
+                        semantic_chunk_count: None,
+                        last_indexed_at: None,
+                        index_report: Some(shale_core::KnowledgeIndexReport {
+                            skipped_files: vec![shale_core::KnowledgeSkippedFile {
+                                relative_path: "big.md".into(),
+                                reason: shale_core::KnowledgeSkipReason::TooLarge,
+                                earlier_passages_kept: false,
+                            }],
+                            failed_count: 1,
+                            online_only_count: 2,
+                            truncated: true,
+                            eligible_files: 12_000,
+                            scan_incomplete: false,
+                        }),
+                    }],
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        let folder = &view.read(cx).state().knowledge_folders[0];
+        assert_eq!(
+            folder.skipped_files_summary().as_deref(),
+            Some("1 file could not be indexed · 2 online-only files skipped")
+        );
+        assert!(
+            folder
+                .index_limit_notice()
+                .unwrap()
+                .starts_with("Indexed 10,000 of 12,000 files (limit reached).")
+        );
+        assert!(window.try_find("settings-knowledge-limit-0").is_some());
+
+        let list = "settings-knowledge-skipped-list-0";
+        assert!(window.try_find(list).is_none());
+        window.click("settings-knowledge-skipped-0", cx);
+        window.render_frame(cx);
+        assert!(window.try_find(list).is_some());
+        window.click("settings-knowledge-skipped-0", cx);
+        window.render_frame(cx);
+        assert!(window.try_find(list).is_none());
+    })
+    .unwrap();
+}

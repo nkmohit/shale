@@ -21,15 +21,15 @@ use shale_core::{
     ConversationSummary, ConversationTree, CoreEvent, CostPeriod, CostSummary,
     DEFAULT_DIFF_CONTEXT_LINES, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID,
     DEFAULT_OPENAI_MODEL_ID, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId,
-    GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgePreviewHit,
-    MAX_ARENA_COLUMNS, McpCatalog, McpPromptSpec, McpRequestId, McpResourceSpec,
-    McpResourceTemplateSpec, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
-    MentionCategory, MentionTrigger, Message, MessageId, MessageStatus, ModelCostBreakdown,
-    ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary, PromptTemplate,
-    ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit,
-    SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator,
-    TokenUsage, ToolCallId, ToolCallRecord, ToolRefusal, UpdateCheckStatus, WindowId,
-    builtin_model_catalog, builtin_presets, calculate_context_budget_from_history_tokens,
+    GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgeIndexReport,
+    KnowledgePreviewHit, MAX_ARENA_COLUMNS, McpCatalog, McpPromptSpec, McpRequestId,
+    McpResourceSpec, McpResourceTemplateSpec, McpServerConfig, McpServerStatus, McpToolSpec,
+    McpTransport, MentionCategory, MentionTrigger, Message, MessageId, MessageStatus,
+    ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary,
+    PromptTemplate, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency,
+    Role, SearchHit, SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus,
+    TokenEstimator, TokenUsage, ToolCallId, ToolCallRecord, ToolRefusal, UpdateCheckStatus,
+    WindowId, builtin_model_catalog, builtin_presets, calculate_context_budget_from_history_tokens,
     estimate_attachment_tokens, estimate_cost_for_model, estimate_message_tokens, estimate_tokens,
     estimate_turn_cost_usd, extract_tree_artifacts, fold_for_match, is_builtin_theme_name,
     move_text_to_reasoning, normalize_lowercase_char,
@@ -38,6 +38,8 @@ use shale_core::{
 use crate::distinct_names::distinct_names;
 
 pub use shale_core::SendMode;
+
+use crate::theme::format_number;
 
 /// Item that a [`PendingDelete`] removes once the user confirms it.
 #[derive(Debug, Clone, PartialEq)]
@@ -395,6 +397,48 @@ pub struct KnowledgeFolder {
     /// `None` when semantic embeddings are not configured.
     pub semantic_chunk_count: Option<usize>,
     pub enabled: bool,
+    /// What the last index run left out, if the folder has been indexed.
+    pub index_report: Option<KnowledgeIndexReport>,
+}
+
+impl KnowledgeFolder {
+    /// One line counting the files the last index run could not use, or `None`
+    /// when there were none.
+    #[must_use]
+    pub fn skipped_files_summary(&self) -> Option<String> {
+        let report = self.index_report.as_ref()?;
+        let files = |count: usize| {
+            let noun = if count == 1 { "file" } else { "files" };
+            (format_number(count as u64), noun)
+        };
+        let mut parts = Vec::new();
+        if report.failed_count > 0 {
+            let (count, noun) = files(report.failed_count);
+            parts.push(format!("{count} {noun} could not be indexed"));
+        }
+        if report.online_only_count > 0 {
+            let (count, noun) = files(report.online_only_count);
+            parts.push(format!("{count} online-only {noun} skipped"));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
+    /// Warning for a folder over the index size limit, or `None` when the whole
+    /// folder was covered.
+    #[must_use]
+    pub fn index_limit_notice(&self) -> Option<String> {
+        let report = self.index_report.as_ref().filter(|r| r.truncated)?;
+        let at_least = if report.scan_incomplete {
+            "at least "
+        } else {
+            ""
+        };
+        Some(format!(
+            "Indexed {} of {at_least}{} files (limit reached). To index the rest, exclude files with a .shaleignore file or add smaller subfolders instead.",
+            format_number(self.indexed_files as u64),
+            format_number(report.eligible_files as u64),
+        ))
+    }
 }
 
 impl KnowledgeFolder {
@@ -2204,6 +2248,8 @@ pub struct ShaleUiState {
     pub knowledge_folders: Vec<KnowledgeFolder>,
     /// Dropped folders waiting for the user to confirm them, oldest first.
     pub pending_folder_proposals: Vec<shale_core::KnowledgeFolderProposal>,
+    /// Knowledge folder ids whose list of skipped files is open in Settings.
+    pub expanded_knowledge_reports: HashSet<String>,
     pub message_citations: HashMap<MessageId, Vec<KnowledgeCitation>>,
     /// Owning conversation for each cached citation entry so `ConversationDeleted` can prune
     /// inactive conversations' citations without loading their message trees.
@@ -2398,6 +2444,7 @@ impl Default for ShaleUiState {
             session_only_web_search_keys: Vec::new(),
             knowledge_folders: Vec::new(),
             pending_folder_proposals: Vec::new(),
+            expanded_knowledge_reports: HashSet::new(),
             message_citations: HashMap::new(),
             message_citation_conversations: HashMap::new(),
             message_citation_order: VecDeque::new(),
@@ -4485,6 +4532,7 @@ impl ShaleUiState {
                             .semantic_chunk_count
                             .map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
                         enabled: f.enabled,
+                        index_report: f.index_report,
                     })
                     .collect();
                 // Confirmed in another window or added from Settings meanwhile.
@@ -8614,6 +8662,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         chunk_count: 148,
         semantic_chunk_count: None,
         enabled: true,
+        index_report: None,
     }];
 
     let search_hits = vec![
@@ -8939,6 +8988,7 @@ mod tests {
             chunk_count: 4,
             semantic_chunk_count: None,
             enabled: true,
+            index_report: None,
         }];
 
         assert_eq!(mention_names(&mut state, "@file résumé"), ["Résumé.md"]);
@@ -11332,6 +11382,7 @@ mod tests {
             chunk_count: 3,
             semantic_chunk_count,
             last_indexed_at: None,
+            index_report: None,
         };
         let indexed = |embedded, failed| CoreEvent::KnowledgeFolderIndexed {
             folder_id: "kb".into(),

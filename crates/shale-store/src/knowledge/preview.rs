@@ -34,15 +34,24 @@ pub fn preview_knowledge_folder(root_path: &Path) -> StoreResult<KnowledgeFolder
             "knowledge folder root path is not a directory",
         )));
     }
-    let file_count = walk_indexable_files(&canonical)?.len();
+    let walk = walk_indexable_files(&canonical)?;
+    if walk.files.is_empty()
+        && let Some(file) = walk.skipped.first()
+    {
+        return Err(StoreError::Io(std::io::Error::other(format!(
+            "{}: {}",
+            file.relative_path,
+            file.status_text()
+        ))));
+    }
     Ok(KnowledgeFolderPreview {
         name: canonical
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Knowledge Folder".into()),
         root_path: canonical.to_string_lossy().into_owned(),
-        file_count,
-        file_limit_reached: file_count >= MAX_INDEXABLE_FILES,
+        file_count: walk.files.len().min(MAX_INDEXABLE_FILES),
+        file_limit_reached: walk.truncated || walk.files.len() > MAX_INDEXABLE_FILES,
     })
 }
 
