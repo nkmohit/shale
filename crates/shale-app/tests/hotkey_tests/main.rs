@@ -21,5 +21,10 @@ mod parsing_and_formatting;
 mod platform_backends;
 mod wayland_portal;
 
-#[cfg(target_os = "windows")]
-static WINDOWS_HOTKEY_TEST_LOCK: Mutex<()> = Mutex::new(());
+/// Held by every test that starts the shortcut backend of the operating system.
+///
+/// The test harness runs tests on several threads at once. Windows refuses a second registration of
+/// the same shortcut, and the first use of Carbon on macOS is not thread-safe: two tests that start
+/// it together corrupt the heap and abort the whole test program.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+static NATIVE_HOTKEY_TEST_LOCK: Mutex<()> = Mutex::new(());

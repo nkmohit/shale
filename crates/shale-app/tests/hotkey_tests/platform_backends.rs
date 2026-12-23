@@ -61,15 +61,22 @@ fn x11_macos_and_windows_key_encoders_and_adapters_work_deterministically() {
     let (mac_sink, _mac_rx) = shale_app::hotkey::HotkeyEventSink::channel();
     #[cfg(target_os = "macos")]
     {
+        let _guard = NATIVE_HOTKEY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         assert_eq!(granted_mac.availability(), BackendAvailability::Available);
         if granted_mac.start(mac_sink).is_ok() {
-            let mac_reg = granted_mac
-                .register(&ShortcutBinding::default_quick_ask())
-                .expect("mac register");
-            assert_eq!(
-                mac_reg.effective,
-                GlobalShortcut::new(Modifiers::SUPER | Modifiers::SHIFT, KeyCode::Space)
-            );
+            // This registers a real system-wide shortcut. Only CI does that, so that running the
+            // tests never takes the shortcut away from a developer who is using it.
+            if std::env::var_os("CI").is_some() {
+                let mac_reg = granted_mac
+                    .register(&ShortcutBinding::default_quick_ask())
+                    .expect("mac register");
+                assert_eq!(
+                    mac_reg.effective,
+                    GlobalShortcut::new(Modifiers::SUPER | Modifiers::SHIFT, KeyCode::Space)
+                );
+            }
             granted_mac.stop().expect("mac stop");
         }
     }
@@ -107,7 +114,7 @@ fn x11_macos_and_windows_key_encoders_and_adapters_work_deterministically() {
     let (win_sink, mut win_rx) = shale_app::hotkey::HotkeyEventSink::channel();
     #[cfg(target_os = "windows")]
     {
-        let _guard = WINDOWS_HOTKEY_TEST_LOCK
+        let _guard = NATIVE_HOTKEY_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         assert_eq!(win_backend.availability(), BackendAvailability::Available);
@@ -177,7 +184,7 @@ fn x11_backend_reports_unavailable_when_display_missing() {
 fn windows_backend_rejects_duplicate_registration_and_degrades_when_station_missing() {
     #[cfg(target_os = "windows")]
     {
-        let _guard = WINDOWS_HOTKEY_TEST_LOCK
+        let _guard = NATIVE_HOTKEY_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut win_backend = WindowsBackend::with_availability(true);
@@ -289,6 +296,10 @@ fn error_and_metadata_display_strings_are_clear_and_non_empty() {
 
 #[test]
 fn default_daemon_starts_non_fatally_on_host_environment() {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let _guard = NATIVE_HOTKEY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let (mut daemon, _rx) = HotkeyDaemon::with_default_backend();
     let outcome = daemon.start();
     match outcome {
