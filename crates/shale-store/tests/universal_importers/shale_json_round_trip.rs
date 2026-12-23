@@ -238,6 +238,67 @@ fn merging_keeps_local_replies_and_does_not_leave_a_newer_local_branch() {
 }
 
 #[test]
+fn merged_messages_below_the_last_visible_one_become_visible() {
+    let (mut remote, reply) = two_turn_tree();
+    let id = remote.conversation().id;
+    let prompt = remote.get(reply).unwrap().parent_id;
+    let store = mem_store();
+    import(&store, &export_conversation_json(&remote).unwrap());
+
+    // The reply was regenerated here, and then the first version was selected again.
+    let mut second_version = remote.get(reply).unwrap().clone();
+    second_version.id = MessageId::new();
+    second_version.parent_id = prompt;
+    second_version.created_at += Duration::seconds(60);
+    store.insert_message(&second_version).unwrap();
+    store.set_active_leaf(id, Some(reply)).unwrap();
+
+    let question = add_message(&mut remote, Some(reply), "second question", 3);
+    add_message(&mut remote, Some(question), "second answer", 4);
+    let local = store.get_conversation(id).unwrap();
+    assert!(local.updated_at > remote.conversation().updated_at);
+
+    let report = import(&store, &export_conversation_json(&remote).unwrap());
+    assert_eq!(report.messages_merged, 2);
+    assert_eq!(
+        active_texts(&store, id),
+        [
+            "first question",
+            "first answer",
+            "second question",
+            "second answer"
+        ]
+    );
+    assert_eq!(
+        store.get_conversation(id).unwrap().updated_at,
+        local.updated_at
+    );
+}
+
+#[test]
+fn refused_entry_of_an_array_is_named() {
+    let (good, _) = two_turn_tree();
+    let (mut bad, _) = two_turn_tree();
+    bad.conversation_mut().title = "Damaged chat".into();
+    let good = export_conversation_json(&good).unwrap();
+    let bad = export_conversation_json(&bad).unwrap();
+    let unsupported = bad.replacen("\"version\": 1", "\"version\": 99", 1);
+    assert_ne!(unsupported, bad);
+
+    let report = import(&mem_store(), &format!("[{good},{unsupported}]"));
+    assert_eq!(report.conversations_imported, 1);
+    assert_eq!(report.skipped, 1);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("skipped entry 2 of the file (\"Damaged chat\"): ")),
+        "{:?}",
+        report.warnings
+    );
+}
+
+#[test]
 fn conversation_stored_under_remapped_message_ids_is_not_merged() {
     let (mut tree, reply) = two_turn_tree();
     let store = mem_store();

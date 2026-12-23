@@ -3,14 +3,13 @@
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::OptionalExtension;
-use shale_core::{
-    Conversation, ConversationId, ConversationTree, Message, MessageId, MessageStatus,
-};
+use shale_core::{ConversationId, ConversationTree, Message, MessageId, MessageStatus};
 
 use crate::error::StoreResult;
 use crate::export::redact_attachment_sources;
 use crate::repo::{
-    advance_conversation_tx, conversation_exists_tx, insert_conversation_tx, insert_message_tx,
+    advance_conversation_tx, conversation_exists_tx, extend_active_branch_tx,
+    insert_conversation_tx, insert_message_tx,
 };
 
 use super::common::{derive_uuid, format_namespace};
@@ -54,10 +53,10 @@ impl PersistNotes {
 }
 
 /// Conversation title for a warning, shortened because a file can hold any length.
-fn quoted_title(conv: &Conversation) -> String {
+pub(super) fn quoted_title(full_title: &str) -> String {
     const MAX_TITLE_CHARS: usize = 60;
-    let mut title: String = conv.title.chars().take(MAX_TITLE_CHARS).collect();
-    if conv.title.chars().nth(MAX_TITLE_CHARS).is_some() {
+    let mut title: String = full_title.chars().take(MAX_TITLE_CHARS).collect();
+    if full_title.chars().nth(MAX_TITLE_CHARS).is_some() {
         title.push('…');
     }
     format!("\"{title}\"")
@@ -114,7 +113,7 @@ pub(super) fn persist_tree_tx(
             conv.folder_id = None;
             report.push_warning(format!(
                 "chat {} was imported without a folder: its folder_id does not exist here",
-                quoted_title(&conv)
+                quoted_title(&conv.title)
             ));
         }
     }
@@ -202,7 +201,7 @@ fn merge_new_messages_tx(
         report.push_warning(format!(
             "skipped chat {}: it is already in Shale, but under different message ids, so its \
              history would be duplicated",
-            quoted_title(conv)
+            quoted_title(&conv.title)
         ));
         return Ok(());
     }
@@ -222,7 +221,7 @@ fn merge_new_messages_tx(
             report.skipped += 1;
             report.push_warning(format!(
                 "skipped chat {}: its message ids are used by another chat",
-                quoted_title(conv)
+                quoted_title(&conv.title)
             ));
             return Ok(());
         }
@@ -234,6 +233,7 @@ fn merge_new_messages_tx(
         insert_message_tx(tx, &redact_attachment_sources(msg))?;
     }
     advance_conversation_tx(tx, conv)?;
+    extend_active_branch_tx(tx, conv.id, &new_messages)?;
 
     report.messages_merged += new_messages.len() as u64;
     notes.differing += differing;

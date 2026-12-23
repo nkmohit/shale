@@ -1,5 +1,7 @@
 //! Conversation CRUD, tree persistence, and sidebar summaries.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use shale_core::{
@@ -102,6 +104,39 @@ pub(crate) fn advance_conversation_tx(conn: &Connection, newer: &Conversation) -
         newer.active_leaf.map(|m| m.to_string()),
         to_micros(newer.updated_at),
     ])?;
+    Ok(())
+}
+
+/// Moves the active leaf down if `new_messages`, sorted by time, continue the branch that
+/// ends there. Otherwise they would be stored below the last visible message.
+pub(crate) fn extend_active_branch_tx(
+    conn: &Connection,
+    id: ConversationId,
+    new_messages: &[&Message],
+) -> StoreResult<()> {
+    let stored_leaf: Option<String> = conn.query_row(
+        "SELECT active_leaf FROM conversations WHERE id = ?1",
+        params![id.to_string()],
+        |r| r.get(0),
+    )?;
+    let Some(stored_leaf) = parse_opt_id("conversation active_leaf", stored_leaf)? else {
+        return Ok(());
+    };
+    // Of several replies to the same message, the newest wins.
+    let next: HashMap<MessageId, MessageId> = new_messages
+        .iter()
+        .filter_map(|m| Some((m.parent_id?, m.id)))
+        .collect();
+    let mut leaf = stored_leaf;
+    while let Some(&child) = next.get(&leaf) {
+        leaf = child;
+    }
+    if leaf != stored_leaf {
+        conn.execute(
+            "UPDATE conversations SET active_leaf = ?2 WHERE id = ?1",
+            params![id.to_string(), leaf.to_string()],
+        )?;
+    }
     Ok(())
 }
 
