@@ -153,6 +153,9 @@ async fn cmd_ci(args: &[String]) -> Result<()> {
                 cfg.app_startup_timeout_ms =
                     parse_next_u64(args, &mut i, "--app-startup-timeout-ms")?.max(1_000);
             }
+            "--app-log-dir" => {
+                cfg.app_log_dir = Some(PathBuf::from(next_arg(args, &mut i, "--app-log-dir")?));
+            }
             "--seed" => {
                 cfg.seed = parse_u64_radix(next_arg(args, &mut i, "--seed")?)?;
             }
@@ -208,7 +211,7 @@ async fn cmd_ci(args: &[String]) -> Result<()> {
             "  [{:<7}] {:<34} {:<46} (budget: {})",
             g.status, g.title, summary_str, g.budget_label
         );
-        println!("            {}", g.notes);
+        println!("            {}", g.notes.replace('\n', "\n            "));
     }
     println!();
 
@@ -998,6 +1001,7 @@ OPTIONS:
     --app-settle-ms <MS>       Gate 9 settle wait before sampling idle RSS/CPU [default: 5000]
     --app-idle-cpu-ms <MS>     Gate 9 background idle CPU sample window [default: 2000]
     --app-startup-timeout-ms <MS> Gate 9 max wait for SHALE_BENCH_READY_FILE [default: 15000]
+    --app-log-dir <DIR>        Keep the Gate 9 app output of each launch as DIR/run_<N>.log
     --seed <U64>               Deterministic 64-bit PRNG seed
     --out-md <PATH>            Write Markdown report (e.g. BENCHMARKS.md)
     --out-csv <PATH>           Write raw CSV gate metrics (e.g. bench_results.csv)

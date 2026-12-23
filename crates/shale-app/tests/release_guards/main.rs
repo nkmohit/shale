@@ -1,8 +1,8 @@
-//! Regression coverage for release tag gates (issue 138).
+//! Regression coverage for release tag gates (issues 138 and 417).
 //!
 //! A `v*` push must fail when Apple or Windows signing secrets are missing,
 //! must reject a tag that does not match the cargo metadata workspace version,
-//! and must not publish until tests and the performance gate succeed.
+//! and must not publish until the tests, performance gate and render check succeed.
 //! `workflow_dispatch` keeps the unsigned dry-run path and never publishes.
 
 use std::fs;
@@ -13,6 +13,9 @@ use std::process::{Command, Output};
 
 mod packaging_and_manifests;
 mod signing_and_workflow;
+mod windows_executable;
+#[path = "../../build_support/windows_resource.rs"]
+mod windows_resource;
 
 const RELEASE_WORKFLOW: &str = include_str!("../../../../.github/workflows/release.yml");
 
@@ -208,6 +211,23 @@ fn job_block(workflow: &str, job: &str) -> String {
     }
     assert!(found, "release workflow missing job {job}");
     block.join("\n")
+}
+
+/// Returns every cargo command in `block`, in order, with backslash continuation
+/// lines joined and whitespace collapsed. Comments and step names are skipped.
+fn cargo_commands(block: &str) -> Vec<String> {
+    block
+        .replace("\\\n", " ")
+        .lines()
+        .map(|line| {
+            let line = line.trim();
+            let line = line.strip_prefix("- ").unwrap_or(line);
+            line.strip_prefix("run: ").unwrap_or(line)
+        })
+        .filter(|line| !line.starts_with('#') && !line.starts_with("name:"))
+        .filter(|line| line.split_whitespace().any(|word| word == "cargo"))
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
 }
 
 fn needs(block: &str) -> Vec<String> {
