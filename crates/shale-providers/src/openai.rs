@@ -639,6 +639,8 @@ struct WireUsage {
     #[serde(default)]
     completion_tokens: Option<u64>,
     #[serde(default)]
+    total_tokens: Option<u64>,
+    #[serde(default)]
     prompt_cache_hit_tokens: Option<u64>,
     #[serde(default)]
     cache_creation_input_tokens: Option<u64>,
@@ -975,13 +977,22 @@ impl SseDecoder for OpenAiSseDecoder {
                 .or(usage.cache_creation_input_tokens.filter(|&n| n > 0))
                 .or(usage.cache_write_tokens.filter(|&n| n > 0))
                 .unwrap_or(0);
+            let reasoning_tokens = usage
+                .completion_tokens_details
+                .and_then(|d| d.reasoning_tokens)
+                .unwrap_or(0);
+            let input_tokens = usage.prompt_tokens.unwrap_or(0);
+            let mut output_tokens = usage.completion_tokens.unwrap_or(0);
+            // xAI reports reasoning tokens next to `completion_tokens`, while OpenAI and
+            // OpenRouter include them. Only the total shows which of the two a server does.
+            let with_reasoning = output_tokens.saturating_add(reasoning_tokens);
+            if usage.total_tokens == Some(input_tokens.saturating_add(with_reasoning)) {
+                output_tokens = with_reasoning;
+            }
             self.last_usage = Some(TokenUsage {
-                input_tokens: usage.prompt_tokens.unwrap_or(0),
-                output_tokens: usage.completion_tokens.unwrap_or(0),
-                reasoning_tokens: usage
-                    .completion_tokens_details
-                    .and_then(|d| d.reasoning_tokens)
-                    .unwrap_or(0),
+                input_tokens,
+                output_tokens,
+                reasoning_tokens,
                 cached_tokens,
                 cache_creation_tokens,
             });

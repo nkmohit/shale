@@ -929,11 +929,11 @@ pub fn default_model_pricing_at(model_id: &str, at: DateTime<Utc>) -> Option<Mod
         // Announced price changes are in `SCHEDULED_PRICE_CHANGES`.
         (
             "gemini-4-carbon",
-            ModelPricing::with_cached(4.00, 20.00, 0.20),
+            ModelPricing::with_cached(2.00, 10.00, 0.10),
         ),
         (
             "gemini-4-argon",
-            ModelPricing::with_cached(4.00, 20.00, 0.20),
+            ModelPricing::with_cached(2.00, 10.00, 0.10),
         ),
         (
             "gemini-4-neon",
@@ -949,6 +949,10 @@ pub fn default_model_pricing_at(model_id: &str, at: DateTime<Utc>) -> Option<Mod
         ),
         (
             "gemini-3.8-flash",
+            ModelPricing::with_cached(0.75, 3.75, 0.075),
+        ),
+        (
+            "gemini-3.7-flash",
             ModelPricing::with_cached(0.75, 3.75, 0.075),
         ),
         (
@@ -1060,7 +1064,24 @@ const JANUARY_1_2027_UNIX_SECS: i64 = 1_798_761_600;
 /// Google has served `gemini-2.5-pro` with Gemini 3.8 Flash, at that model's rates, since
 /// 2026-12-01 (checked 2026-12-24 against https://aistudio.google.com/docs/deprecations).
 /// Ids such as `gemini-2.5-pro-preview-tts` are not routed, so those entries are exact.
+///
+/// Gemini Carbon and Gemini 4 Argon had introductory rates through 2026-11-30, and
+/// Gemini 3.7 Flash has them through 2026-12-31 (checked 2026-12-24 against
+/// https://aistudio.google.com/docs/changelog and
+/// https://cloud.google.com/vertex-ai/generative-ai/pricing).
 const SCHEDULED_PRICE_CHANGES: &[ScheduledPriceChange] = &[
+    ScheduledPriceChange {
+        model_prefix: "gemini-4-carbon",
+        exact_id: false,
+        effective_from_unix_secs: DECEMBER_1_2026_UNIX_SECS,
+        pricing: ModelPricing::with_cached(4.00, 20.00, 0.20),
+    },
+    ScheduledPriceChange {
+        model_prefix: "gemini-4-argon",
+        exact_id: false,
+        effective_from_unix_secs: DECEMBER_1_2026_UNIX_SECS,
+        pricing: ModelPricing::with_cached(4.00, 20.00, 0.20),
+    },
     ScheduledPriceChange {
         model_prefix: "gemini-2.5-pro",
         exact_id: true,
@@ -1076,6 +1097,12 @@ const SCHEDULED_PRICE_CHANGES: &[ScheduledPriceChange] = &[
     ScheduledPriceChange {
         model_prefix: "gemini-3.8-flash",
         exact_id: false,
+        effective_from_unix_secs: JANUARY_1_2027_UNIX_SECS,
+        pricing: ModelPricing::with_cached(1.50, 7.50, 0.15),
+    },
+    ScheduledPriceChange {
+        model_prefix: "gemini-3.7-flash",
+        exact_id: true,
         effective_from_unix_secs: JANUARY_1_2027_UNIX_SECS,
         pricing: ModelPricing::with_cached(1.50, 7.50, 0.15),
     },
@@ -1134,9 +1161,16 @@ const SINGLE_VERSION_ROWS: &[&str] = &[
     "claude-sonnet-5",
 ];
 
-/// Rows for an alias of another model. Longer ids (`gpt-5.6-cyber`) are other models with
-/// their own prices and must stay unpriced instead of inheriting the alias's rates.
-const EXACT_ID_ROWS: &[&str] = &["gpt-5.6"];
+/// Rows whose rates are published for this id only. Longer ids are other models and must
+/// stay unpriced instead of inheriting them: `gpt-5.6-cyber` is not the model that the
+/// alias `gpt-5.6` names, and Google excludes the Cyber variants of Carbon and Argon from
+/// the introductory rates.
+const EXACT_ID_ROWS: &[&str] = &[
+    "gpt-5.6",
+    "gemini-4-carbon",
+    "gemini-4-argon",
+    "gemini-3.7-flash",
+];
 
 /// Returns `true` for `id` itself, with or without a `:` tag such as `:online`.
 fn is_exact_id(normalized: &str, id: &str) -> bool {
@@ -1964,6 +1998,8 @@ mod catalog_tests {
 
         for id in [
             "gemini-3.6-flash",
+            "gemini-3.7-flash",
+            "google/gemini-3.7-flash",
             "gemini-3.8-flash",
             "google/gemini-3.8-flash",
         ] {
@@ -1989,6 +2025,7 @@ mod catalog_tests {
         // OpenRouter `:free` variants must not pick up the scheduled paid rates.
         for id in [
             "google/gemini-3.6-flash:free",
+            "google/gemini-3.7-flash:free",
             "google/gemini-3.8-flash:free",
         ] {
             for at in [last_promotional_second, change] {
@@ -2012,5 +2049,44 @@ mod catalog_tests {
             Some(ModelPricing::free())
         );
         assert_eq!(scheduled_model_pricing_at("gemini-3.5-flash", change), None);
+        // No page lists a price for variants of 3.7 Flash.
+        for at in [last_promotional_second, change] {
+            assert_eq!(default_model_pricing_at("gemini-3.7-flash-tts", at), None);
+        }
+    }
+
+    #[test]
+    fn gemini_carbon_and_argon_introductory_rates_end_on_december_1() {
+        let introductory = ModelPricing::with_cached(2.00, 10.00, 0.10);
+        let regular = ModelPricing::with_cached(4.00, 20.00, 0.20);
+        let change = utc(2026, 12, 1);
+        let last_introductory_second = change - chrono::Duration::seconds(1);
+
+        for id in [
+            "gemini-4-carbon",
+            "google/gemini-4-carbon",
+            "gemini-4-argon",
+            "google/gemini-4-argon",
+        ] {
+            for (at, expected) in [
+                (last_introductory_second, introductory),
+                (change, regular),
+                (utc(2027, 1, 1), regular),
+            ] {
+                assert_eq!(
+                    default_model_pricing_at(id, at),
+                    Some(expected),
+                    "{id} at {at}"
+                );
+            }
+        }
+
+        // The Cyber variants never had the introductory rates.
+        let cyber = "gemini-4-carbon-cyber-permissive";
+        assert_eq!(
+            default_model_pricing_at(cyber, last_introductory_second),
+            None
+        );
+        assert_eq!(default_model_pricing_at(cyber, change), Some(regular));
     }
 }
