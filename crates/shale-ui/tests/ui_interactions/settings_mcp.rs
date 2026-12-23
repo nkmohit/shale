@@ -788,11 +788,25 @@ fn settings_keybindings_global_hotkey_recorder_and_portal_diagnostics(cx: &mut T
         );
         assert!(window.try_find("global-hotkey-diagnostics-panel").is_some());
 
-        // 3. Preset button Alt+Space rebinds shortcut and persists preferences.
+        // 3. Preset button Alt+Space requests a rebind. The engine saves the shortcut only
+        // once the system accepts it, so nothing is persisted or shown as current yet.
+        let previous_shortcut = view.read(cx).state().global_quick_ask_shortcut.clone();
+        assert_ne!(previous_shortcut, "Alt+Space");
         commands.lock().unwrap().clear();
         window.click("global-hotkey-preset-alt-space", cx);
         window.render_frame(cx);
-        assert_eq!(view.read(cx).state().global_quick_ask_shortcut, "Alt+Space");
+        assert_eq!(
+            view.read(cx).state().global_quick_ask_shortcut,
+            previous_shortcut
+        );
+        assert!(
+            !commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::SavePreferences { .. })),
+            "a shortcut the system may still reject must not be persisted"
+        );
         assert!(
             commands.lock().unwrap().iter().any(|c| matches!(
                 c,
@@ -800,6 +814,19 @@ fn settings_keybindings_global_hotkey_recorder_and_portal_diagnostics(cx: &mut T
             )),
             "Alt+Space preset must emit RebindGlobalShortcut"
         );
+        // The engine confirms an accepted rebind with the saved preferences.
+        let mut accepted = view.read(cx).state().to_preferences();
+        accepted.global_quick_ask_shortcut = "Alt+Space".into();
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::PreferencesLoaded {
+                    preferences: accepted,
+                },
+                window,
+                cx,
+            );
+        });
+        assert_eq!(view.read(cx).state().global_quick_ask_shortcut, "Alt+Space");
 
         // 4. Interactive shortcut recorder detects conflicts with built-in shortcuts (Ctrl+K / Cmd+K).
         commands.lock().unwrap().clear();
@@ -834,10 +861,6 @@ fn settings_keybindings_global_hotkey_recorder_and_portal_diagnostics(cx: &mut T
         window.press("alt-shift-q", cx);
         window.render_frame(cx);
         assert!(view.read(cx).state().global_shortcut_conflict.is_none());
-        assert_eq!(
-            view.read(cx).state().global_quick_ask_shortcut,
-            "Alt+Shift+Q"
-        );
         assert!(window.try_find("global-hotkey-conflict-banner").is_none());
         assert!(
             commands.lock().unwrap().iter().any(|c| matches!(
