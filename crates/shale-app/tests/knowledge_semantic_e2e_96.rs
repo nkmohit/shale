@@ -787,3 +787,115 @@ async fn resolve_knowledge_embedder_attaches_keychain_secret_for_full_embeddings
     server.abort();
     handle.shutdown();
 }
+
+#[tokio::test]
+async fn test_embeddings_command_reports_dimensions_or_the_error_without_saving() {
+    use shale_core::NotificationLevel;
+
+    let (embed_url, _hits, server) = spawn_mock_embedding_http_server().await;
+    let server_root = embed_url.trim_end_matches("/v1").to_owned();
+
+    let dir = TempDir::new().expect("tempdir");
+    let docs_dir = dir.path().join("docs");
+    fs::create_dir_all(&docs_dir).expect("mkdir");
+    fs::write(docs_dir.join("doc.md"), "Indexed without vectors.\n").expect("write");
+    let secrets: Arc<dyn shale_core::SecretStore> = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(
+        Store::open(dir.path().join("shale.db"), Arc::clone(&secrets)).expect("open store"),
+    );
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        Arc::clone(&store),
+        secrets,
+        EngineConfig {
+            auto_detect_local: false,
+            rss_poll_interval: Duration::from_secs(60),
+            ..EngineConfig::default()
+        },
+    );
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PreferencesLoaded { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    let config = |endpoint_url: &str| KnowledgeEmbeddingConfig {
+        enabled: true,
+        endpoint_url: endpoint_url.to_owned(),
+        model: "mock-embed-v1".into(),
+    };
+    for (endpoint, level, expected) in [
+        // The server root is enough: `/v1/embeddings` is filled in.
+        (
+            server_root.clone(),
+            NotificationLevel::Success,
+            format!("3-dimensional vectors from {server_root}/v1/embeddings"),
+        ),
+        (
+            format!("{server_root}/api"),
+            NotificationLevel::Error,
+            "`/v1`".to_owned(),
+        ),
+    ] {
+        handle
+            .send(AppCommand::TestKnowledgeEmbeddings {
+                config: config(&endpoint),
+            })
+            .expect("send TestKnowledgeEmbeddings");
+        let (got_level, message) = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::Notification {
+                level,
+                title,
+                message,
+                ..
+            } if title.starts_with("Embeddings Test") => Some((level, message)),
+            _ => None,
+        })
+        .await;
+        assert_eq!(got_level, level, "{endpoint}: {message}");
+        assert!(message.contains(&expected), "{endpoint}: {message}");
+    }
+    let saved = store
+        .get_setting_json::<AppPreferences>("ui.preferences.v1")
+        .expect("read preferences")
+        .unwrap_or_default();
+    assert!(saved.knowledge_embeddings.endpoint_url.is_empty());
+
+    // Indexing with a rejected endpoint says so instead of silently producing
+    // no vectors, and still indexes lexically.
+    let native_api = format!("{server_root}/api");
+    handle
+        .send(AppCommand::SavePreferences {
+            preferences: AppPreferences {
+                knowledge_embeddings: config(&native_api),
+                ..AppPreferences::default()
+            },
+        })
+        .expect("save prefs");
+    wait_for_preferences_endpoint(&store, &native_api).await;
+    handle
+        .send(AppCommand::AddKnowledgeFolder {
+            path: docs_dir.to_string_lossy().into_owned(),
+        })
+        .expect("add folder");
+    let warning = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::Notification { title, message, .. }
+            if title == "Semantic Embeddings Unavailable" =>
+        {
+            Some(message)
+        }
+        _ => None,
+    })
+    .await;
+    assert!(warning.contains("/v1"), "{warning}");
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::KnowledgeFolderIndexed {
+            files_indexed: 1, ..
+        } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    server.abort();
+    handle.shutdown();
+}

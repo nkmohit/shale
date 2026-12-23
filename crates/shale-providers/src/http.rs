@@ -322,7 +322,7 @@ pub(crate) fn is_blocked_host(url: &Url) -> bool {
     }
 }
 
-fn classify_host(url: &Url) -> HostClass {
+pub(crate) fn classify_host(url: &Url) -> HostClass {
     match url.host() {
         Some(url::Host::Ipv4(ip)) => classify_ip(IpAddr::V4(ip)),
         Some(url::Host::Ipv6(ip)) => classify_ip(IpAddr::V6(ip)),
@@ -1535,9 +1535,74 @@ pub(crate) fn join_url(base: &str, path: &str) -> String {
     )
 }
 
+/// Whether a URL path segment names an API version (`v1`, `v1beta`, `v0`, ...).
+pub(crate) fn is_api_version_segment(segment: &str) -> bool {
+    let Some(rest) = segment.strip_prefix('v') else {
+        return false;
+    };
+    rest.starts_with(|c: char| c.is_ascii_digit())
+        && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
+}
+
+/// Appends `version` to a validated `base` whose path does not already end in
+/// an API version segment, so `https://host` and `https://host/anthropic` work
+/// like `https://host/v1` and `https://host/anthropic/v1`.
+///
+/// Only the last segment counts: gateways may carry their own version earlier
+/// in the path (`https://gateway.example/v1/<account>/anthropic`).
+pub(crate) fn with_api_version(base: &str, version: &str) -> String {
+    let base = base.trim_end_matches('/');
+    let is_versioned = Url::parse(base).is_ok_and(|url| {
+        url.path_segments()
+            .and_then(|mut segments| segments.next_back())
+            .is_some_and(is_api_version_segment)
+    });
+    if is_versioned {
+        base.to_owned()
+    } else {
+        join_url(base, version)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_version_is_appended_only_when_the_last_segment_lacks_one() {
+        for (base, expected) in [
+            ("https://api.anthropic.com", "https://api.anthropic.com/v1"),
+            ("https://api.anthropic.com/", "https://api.anthropic.com/v1"),
+            (
+                "https://api.anthropic.com/v1",
+                "https://api.anthropic.com/v1",
+            ),
+            (
+                "https://api.anthropic.com/v1/",
+                "https://api.anthropic.com/v1",
+            ),
+            (
+                "https://gw.example.com/anthropic",
+                "https://gw.example.com/anthropic/v1",
+            ),
+            (
+                "https://gw.example.com/v1/account/anthropic",
+                "https://gw.example.com/v1/account/anthropic/v1",
+            ),
+            // A host or path that merely resembles a version is not one.
+            ("https://v1", "https://v1/v1"),
+            (
+                "https://gw.example.com/vertex",
+                "https://gw.example.com/vertex/v1",
+            ),
+            (
+                "https://gw.example.com/v1beta",
+                "https://gw.example.com/v1beta",
+            ),
+        ] {
+            assert_eq!(with_api_version(base, "v1"), expected, "base {base}");
+        }
+    }
 
     #[test]
     fn base_url_validation() {

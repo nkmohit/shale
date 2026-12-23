@@ -28,7 +28,7 @@ use crate::error::{ProviderError, redact};
 use crate::http::{
     BaseUrl, DEFAULT_IDLE_TIMEOUT, HardenedClient, HttpClientPool, ReqCtx, SseDecoder,
     build_provider_clients, byte_stream, drive_sse, get_json, join_url, send_request,
-    sensitive_header, validate_base_url,
+    sensitive_header, validate_base_url, with_api_version,
 };
 use crate::sse::SseEvent;
 use crate::traits::{
@@ -114,7 +114,10 @@ impl AnthropicProvider {
             )));
         }
         let api_key = api_key.filter(|k| !k.is_empty());
-        let base_url = validate_base_url(config.kind, &config.base_url, api_key.is_some())?;
+        let mut base_url = validate_base_url(config.kind, &config.base_url, api_key.is_some())?;
+        // `ANTHROPIC_BASE_URL`, Zed's `api_url`, and most gateways document the
+        // base without `/v1`; every endpoint below lives under it.
+        base_url.url = with_api_version(&base_url.url, "v1");
         let bypass_proxy = base_url.bypass_proxy();
         let dns_policy = base_url.dns_policy(config.kind);
         let (stream_client, meta_client) = match (pool, resolver) {
@@ -1389,6 +1392,23 @@ impl SseDecoder for AnthropicSseDecoder {
 mod tests {
     use super::*;
     use shale_core::{ConversationId, ModelParams, ProviderConfig};
+
+    #[test]
+    fn versionless_base_urls_resolve_to_v1() {
+        for base in [
+            "https://api.anthropic.com",
+            "https://api.anthropic.com/",
+            "https://api.anthropic.com/v1",
+        ] {
+            let mut cfg = ProviderConfig::for_kind(ProviderKind::Anthropic);
+            cfg.base_url = base.into();
+            let provider = AnthropicProvider::new(&cfg, None).expect("build anthropic provider");
+            assert_eq!(
+                provider.base_url.url, "https://api.anthropic.com/v1",
+                "base {base}"
+            );
+        }
+    }
 
     #[test]
     fn compacted_system_summary_is_preserved_in_anthropic_request() {

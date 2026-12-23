@@ -4887,6 +4887,14 @@ impl ShaleRootView {
                             ),
                         )
                         .child(
+                            Button::new("settings-knowledge-embed-test-btn")
+                                .small()
+                                .label("Test embeddings")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.test_knowledge_embedding_settings(cx);
+                                })),
+                        )
+                        .child(
                             Button::new("settings-knowledge-embed-save-btn")
                                 .small()
                                 .label("Save")

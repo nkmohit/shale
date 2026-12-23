@@ -29,8 +29,8 @@ use crate::convert::{
 use crate::error::{ProviderError, redact};
 use crate::http::{
     BaseUrl, DEFAULT_IDLE_TIMEOUT, HardenedClient, HttpClientPool, ReqCtx, SseDecoder,
-    build_provider_clients, byte_stream, drive_sse, get_json, join_url, send_request,
-    sensitive_header, validate_base_url,
+    build_provider_clients, byte_stream, drive_sse, get_json, is_api_version_segment, join_url,
+    send_request, sensitive_header, validate_base_url, with_api_version,
 };
 use crate::sse::SseEvent;
 use crate::traits::{
@@ -66,6 +66,28 @@ impl fmt::Debug for GeminiProvider {
             .field("has_api_key", &self.api_key.is_some())
             .field("idle_timeout", &self.idle_timeout)
             .finish()
+    }
+}
+
+/// Appends `/v1beta` to a Gemini base URL that has no version segment.
+///
+/// Vertex AI publisher bases (`.../v1/publishers/google`) carry their version
+/// earlier in the path and take `/models/...` directly, so they stay unchanged.
+fn gemini_api_base(base: &str) -> String {
+    let is_vertex_publisher = url::Url::parse(base).is_ok_and(|url| {
+        let segments: Vec<&str> = url
+            .path_segments()
+            .map(Iterator::collect)
+            .unwrap_or_default();
+        matches!(
+            segments.as_slice(),
+            [version, .., "publishers", _] if is_api_version_segment(version)
+        )
+    });
+    if is_vertex_publisher {
+        base.to_owned()
+    } else {
+        with_api_version(base, "v1beta")
     }
 }
 
@@ -122,7 +144,8 @@ impl GeminiProvider {
             )));
         }
         let api_key = api_key.filter(|k| !k.is_empty());
-        let base_url = validate_base_url(config.kind, &config.base_url, api_key.is_some())?;
+        let mut base_url = validate_base_url(config.kind, &config.base_url, api_key.is_some())?;
+        base_url.url = gemini_api_base(&base_url.url);
         let bypass_proxy = base_url.bypass_proxy();
         let dns_policy = base_url.dns_policy(config.kind);
         let (stream_client, meta_client) = match (pool, resolver) {
@@ -1437,6 +1460,31 @@ impl SseDecoder for GeminiSseDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_url_adds_v1beta_only_when_the_base_has_no_version() {
+        const HOST: &str = "https://generativelanguage.googleapis.com";
+        const VERTEX: &str = "https://aiplatform.googleapis.com/v1/publishers/google";
+        const VERTEX_PROJECT: &str =
+            "https://aiplatform.googleapis.com/v1/projects/p/locations/global/publishers/google";
+        for (base, expected_base) in [
+            (HOST.to_owned(), format!("{HOST}/v1beta")),
+            (format!("{HOST}/"), format!("{HOST}/v1beta")),
+            (format!("{HOST}/v1beta"), format!("{HOST}/v1beta")),
+            (format!("{HOST}/v1"), format!("{HOST}/v1")),
+            (VERTEX.to_owned(), VERTEX.to_owned()),
+            (VERTEX_PROJECT.to_owned(), VERTEX_PROJECT.to_owned()),
+        ] {
+            let mut cfg = ProviderConfig::for_kind(ProviderKind::Google);
+            cfg.base_url = base.clone();
+            let provider = GeminiProvider::new(&cfg, None).expect("build gemini provider");
+            assert_eq!(
+                provider.stream_url("gemini-2.5-pro").expect("stream url"),
+                format!("{expected_base}/models/gemini-2.5-pro:streamGenerateContent?alt=sse"),
+                "base {base}"
+            );
+        }
+    }
 
     #[test]
     fn sanitizes_openapi_schema() {
