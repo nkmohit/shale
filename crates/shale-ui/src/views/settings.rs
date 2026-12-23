@@ -5055,6 +5055,107 @@ impl ShaleRootView {
                                 ),
                         ),
                 );
+
+                if let Some(notice) = folder.index_limit_notice() {
+                    folder_list = folder_list.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "settings-knowledge-limit-{idx}"
+                            )))
+                            .test_support()
+                            .aria_label(notice.clone())
+                            .px(px(12.))
+                            .pb(px(8.))
+                            .text_size(px(11.))
+                            .text_color(p.warning)
+                            .child(notice),
+                    );
+                }
+
+                if let Some(summary) = folder.skipped_files_summary()
+                    && let Some(report) = &folder.index_report
+                {
+                    let expanded = self.state.expanded_knowledge_reports.contains(&folder.id);
+                    let fid_report = folder.id.clone();
+                    let mut details = v_flex()
+                        .w_full()
+                        .px(px(12.))
+                        .pb(px(8.))
+                        .gap(px(4.))
+                        .items_start()
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "settings-knowledge-skipped-{idx}"
+                            )))
+                            .ghost()
+                            .xsmall()
+                            .icon(if expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .label(summary)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    let open = &mut this.state.expanded_knowledge_reports;
+                                    if !open.remove(&fid_report) {
+                                        open.insert(fid_report.clone());
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        );
+                    if expanded {
+                        let unlisted = (report.failed_count + report.online_only_count)
+                            .saturating_sub(report.skipped_files.len());
+                        details = details.child(
+                            v_flex()
+                                .id(SharedString::from(format!(
+                                    "settings-knowledge-skipped-list-{idx}"
+                                )))
+                                .test_support()
+                                .aria_label(format!("Files skipped in {}", folder.name))
+                                .w_full()
+                                .max_h(px(200.))
+                                .overflow_y_scrollbar()
+                                .gap(px(4.))
+                                .children(report.skipped_files.iter().map(|file| {
+                                    h_flex()
+                                        .w_full()
+                                        .gap(px(10.))
+                                        .justify_between()
+                                        .text_size(px(11.))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(mono.clone())
+                                                .text_color(p.foreground)
+                                                .child(file.relative_path.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_color(p.muted_foreground)
+                                                .child(file.reason.label()),
+                                        )
+                                }))
+                                .when(unlisted > 0, |this| {
+                                    this.child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(p.muted_foreground)
+                                            .child(format!(
+                                                "and {} more",
+                                                format_number(unlisted as u64)
+                                            )),
+                                    )
+                                }),
+                        );
+                    }
+                    folder_list = folder_list.child(details);
+                }
             }
             knowledge_card = knowledge_card.child(folder_list);
         }

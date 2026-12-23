@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use chrono::Utc;
 use rusqlite::{OptionalExtension, params};
+use shale_core::{KnowledgeIndexReport, KnowledgeSkipReason, KnowledgeSkippedFile};
 use uuid::Uuid;
 
 use crate::db::Store;
@@ -18,13 +19,14 @@ use super::embeddings::{
     compute_semantic_chunk_blobs, content_hash_hex, embed_chunk, quantize_embedding,
 };
 use super::ingestion::{
-    ExistingDoc, PendingDoc, PreparedChunk, extract_utf8_text, metadata_modified_unix,
-    normalize_relative_path, read_file_safely_within_root, stat_file_safely_within_root,
-    walk_indexable_files,
+    ExistingDoc, PendingDoc, PreparedChunk, check_indexable_without_reading, extract_utf8_text,
+    may_still_exist, metadata_modified_unix, normalize_relative_path, read_document_within_root,
+    stat_file_safely_within_root, walk_indexable_files,
 };
 use super::security::redact_secrets;
 use super::{
-    IndexStats, KnowledgeEmbedder, MAX_INDEXABLE_FILE_BYTES, elapsed_ms, extract_pdf_text,
+    IndexStats, KnowledgeEmbedder, MAX_INDEXABLE_FILE_BYTES, MAX_INDEXABLE_FILES, elapsed_ms,
+    extract_pdf_text,
 };
 
 impl Store {
@@ -34,7 +36,8 @@ impl Store {
     ///
     /// Unchanged files (matching deterministic 128-bit content hash) are skipped,
     /// modified files have their chunks atomically replaced, and files deleted
-    /// from disk are pruned from SQLite and FTS5.
+    /// from disk are pruned from SQLite and FTS5. Files that cannot be indexed are
+    /// returned with a reason and stored as [`super::KnowledgeFolder::index_report`].
     pub fn index_knowledge_folder(&self, folder_id: &str) -> StoreResult<IndexStats> {
         self.index_knowledge_folder_with_embedder(folder_id, None)
     }
@@ -49,6 +52,16 @@ impl Store {
         &self,
         folder_id: &str,
         embedder: Option<&dyn KnowledgeEmbedder>,
+    ) -> StoreResult<IndexStats> {
+        self.index_knowledge_folder_with_max_documents(folder_id, embedder, MAX_INDEXABLE_FILES)
+    }
+
+    /// Indexing with an explicit document cap, so tests can reach it cheaply.
+    pub(super) fn index_knowledge_folder_with_max_documents(
+        &self,
+        folder_id: &str,
+        embedder: Option<&dyn KnowledgeEmbedder>,
+        max_documents: usize,
     ) -> StoreResult<IndexStats> {
         const DELETE_BATCH_DOCS: usize = 64;
         const WRITE_BATCH_DOCS: usize = 32;
@@ -151,18 +164,66 @@ impl Store {
 
         // Walk disk, fast-skip unchanged files, hash before parsing, redact, chunk,
         // and embed outside the write lock.
-        let discovered = walk_indexable_files(&canonical_root)?;
-        let mut seen_paths: HashSet<String> = HashSet::with_capacity(discovered.len());
+        let walk = walk_indexable_files(&canonical_root)?;
+        let mut skipped_files: Vec<KnowledgeSkippedFile> = walk
+            .unreadable_dirs
+            .iter()
+            .map(|dir| KnowledgeSkippedFile {
+                relative_path: if dir.is_empty() {
+                    "./".to_owned()
+                } else {
+                    format!("{dir}/")
+                },
+                reason: KnowledgeSkipReason::Unreadable,
+            })
+            .collect();
+        // Every document that stays in the index after this run, old or new.
+        // Start with those the walk could not look for: they are not known to be
+        // deleted, so they must not be pruned.
+        let mut seen_paths: HashSet<String> = existing_docs
+            .keys()
+            .filter(|rel_path| {
+                walk.is_below_unlisted_dir(rel_path)
+                    && may_still_exist(&canonical_root.join(rel_path))
+            })
+            .cloned()
+            .collect();
+        let scan_incomplete = walk.truncated;
+        // Visit indexed files before new ones, so that at the document cap a new
+        // file never takes the place of one that is already indexed.
+        let mut discovered = walk.files;
+        discovered.sort_by_cached_key(|file| {
+            normalize_relative_path(&canonical_root, &file.path)
+                .is_none_or(|rel_path| !existing_docs.contains_key(&rel_path))
+        });
         let mut pending_writes: Vec<PendingDoc> = Vec::new();
         let mut pending_stat_updates: Vec<(String, String, i64, i64)> = Vec::new();
-        let mut files_skipped: usize = 0;
+        let mut files_unchanged: usize = 0;
+        let mut files_beyond_limit: usize = 0;
         let mut embedder_failed = false;
 
         for file in discovered {
             let Some(rel_path) = normalize_relative_path(&canonical_root, &file.path) else {
-                files_skipped += 1;
+                skipped_files.push(KnowledgeSkippedFile {
+                    relative_path: file.path.to_string_lossy().into_owned(),
+                    reason: KnowledgeSkipReason::Unreadable,
+                });
                 continue;
             };
+
+            if seen_paths.len() >= max_documents && !existing_docs.contains_key(&rel_path) {
+                match check_indexable_without_reading(&file.path, MAX_INDEXABLE_FILE_BYTES) {
+                    Ok(()) => files_beyond_limit += 1,
+                    Err(reason) => skipped_files.push(KnowledgeSkippedFile {
+                        relative_path: rel_path,
+                        reason,
+                    }),
+                }
+                continue;
+            }
+
+            // The walk did see this file, so what follows decides whether it stays.
+            seen_paths.remove(&rel_path);
 
             // Fast-path unchanged files using stored (byte_size, modified_unix).
             // Files written during the same second as the run that indexed them are
@@ -184,15 +245,32 @@ impl Store {
                 && modified_unix < started_unix
             {
                 seen_paths.insert(rel_path);
-                files_skipped += 1;
+                files_unchanged += 1;
                 continue;
             }
 
-            let Some((bytes, meta)) =
-                read_file_safely_within_root(&canonical_root, &file.path, MAX_INDEXABLE_FILE_BYTES)
-            else {
-                files_skipped += 1;
-                continue;
+            let (bytes, meta) = match read_document_within_root(
+                &canonical_root,
+                &file.path,
+                MAX_INDEXABLE_FILE_BYTES,
+            ) {
+                Ok(read) => read,
+                Err(reason) => {
+                    if reason.is_temporary() {
+                        // Deleted since the walk: nothing to report or to keep.
+                        if !may_still_exist(&file.path) {
+                            continue;
+                        }
+                        if existing_docs.contains_key(&rel_path) {
+                            seen_paths.insert(rel_path.clone());
+                        }
+                    }
+                    skipped_files.push(KnowledgeSkippedFile {
+                        relative_path: rel_path,
+                        reason,
+                    });
+                    continue;
+                }
             };
 
             // Compute content hash before UTF-8/PDF parsing so unchanged files
@@ -213,30 +291,38 @@ impl Store {
                     ));
                 }
                 seen_paths.insert(rel_path);
-                files_skipped += 1;
+                files_unchanged += 1;
                 continue;
             }
 
-            let content_opt = if file.is_pdf {
-                extract_pdf_text(&bytes)
+            let extracted = if file.is_pdf {
+                extract_pdf_text(&bytes).ok_or(KnowledgeSkipReason::ExtractFailed)
             } else {
                 extract_utf8_text(&bytes)
             };
-            let Some(text) = content_opt else {
-                files_skipped += 1;
-                continue;
+            let text = match extracted {
+                Ok(text) => text,
+                Err(reason) => {
+                    skipped_files.push(KnowledgeSkippedFile {
+                        relative_path: rel_path,
+                        reason,
+                    });
+                    continue;
+                }
             };
-
-            seen_paths.insert(rel_path.clone());
 
             // Redact high-confidence secrets before chunking, embedding, or persisting to SQLite.
             let redacted_text = redact_secrets(&text);
             let line_count = redacted_text.lines().count();
             let raw_chunks = chunk_document(&redacted_text);
             if raw_chunks.is_empty() {
-                files_skipped += 1;
+                skipped_files.push(KnowledgeSkippedFile {
+                    relative_path: rel_path,
+                    reason: KnowledgeSkipReason::Empty,
+                });
                 continue;
             }
+            seen_paths.insert(rel_path.clone());
 
             let semantic_blobs = compute_semantic_chunk_blobs(
                 &rel_path,
@@ -286,6 +372,34 @@ impl Store {
             .filter(|(rel_path, _)| !seen_paths.contains(*rel_path))
             .map(|(_, doc)| doc.id.clone())
             .collect();
+
+        // Real failures first: online-only and empty files can be numerous, and must
+        // not push the failures out of the bounded report.
+        skipped_files.sort_by(|a, b| {
+            let rank = |reason| match reason {
+                KnowledgeSkipReason::Empty => 2,
+                KnowledgeSkipReason::OnlineOnly => 1,
+                _ => 0,
+            };
+            (rank(a.reason), &a.relative_path).cmp(&(rank(b.reason), &b.relative_path))
+        });
+        let online_only_count = skipped_files
+            .iter()
+            .filter(|file| file.reason == KnowledgeSkipReason::OnlineOnly)
+            .count();
+        let report = KnowledgeIndexReport {
+            skipped_files: skipped_files
+                .iter()
+                .take(KnowledgeIndexReport::MAX_LISTED_FILES)
+                .cloned()
+                .collect(),
+            failed_count: skipped_files.len() - online_only_count,
+            online_only_count,
+            truncated: scan_incomplete || files_beyond_limit > 0,
+            eligible_files: seen_paths.len() + files_beyond_limit,
+            scan_incomplete,
+        };
+        let report_json = serde_json::to_string(&report)?;
 
         let files_indexed = pending_writes.len();
         let files_removed = removed_doc_ids.len();
@@ -432,9 +546,15 @@ impl Store {
                 )?;
                 tx.execute(
                     "UPDATE knowledge_folders
-                 SET doc_count = ?1, chunk_count = ?2, last_indexed_at = ?3
-                 WHERE id = ?4",
-                    params![doc_count, chunk_count, to_micros(Utc::now()), folder_id],
+                 SET doc_count = ?1, chunk_count = ?2, last_indexed_at = ?3, index_report_json = ?4
+                 WHERE id = ?5",
+                    params![
+                        doc_count,
+                        chunk_count,
+                        to_micros(Utc::now()),
+                        report_json,
+                        folder_id
+                    ],
                 )?;
 
                 if total_chunks_written >= 64 || files_removed >= 32 {
@@ -487,7 +607,12 @@ impl Store {
 
         Ok(IndexStats {
             files_indexed,
-            files_skipped,
+            files_skipped: files_unchanged + skipped_files.len(),
+            files_unchanged,
+            skipped_files,
+            truncated: report.truncated,
+            eligible_files: report.eligible_files,
+            scan_incomplete,
             files_removed,
             chunks_written,
             elapsed_ms: elapsed_ms(started),

@@ -263,6 +263,7 @@ async fn local_knowledge_rag_indexes_injects_cited_context_and_respects_toggles(
         "# Warp Engine\n\nThe ZirconiumWarpEngine processes 42-byte ring frames with zero heap allocation.\n",
     )
     .unwrap();
+    std::fs::write(kb_dir.path().join("binary.txt"), b"bin\0ary").unwrap();
 
     let (mock_url, captured, mock_task) =
         spawn_capturing_openai_mock("rag-model", "Ring frames are 42 bytes [1].").await;
@@ -320,6 +321,9 @@ async fn local_knowledge_rag_indexes_injects_cited_context_and_respects_toggles(
     })
     .await;
     assert_eq!(folders.len(), 1);
+    let report = folders[0].index_report.as_ref().expect("index report");
+    assert_eq!(report.failed_count, 1);
+    assert_eq!(report.skipped_files[0].relative_path, "binary.txt");
 
     // 2. Send a RAG-enabled message and verify citations event + injected system context.
     let conv_id = ConversationId::new();

@@ -318,6 +318,80 @@ pub struct KnowledgeFolderSummary {
     pub chunk_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_indexed_at: Option<DateTime<Utc>>,
+    /// What the last completed index run left out (`None` before the first run).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_report: Option<KnowledgeIndexReport>,
+}
+
+/// Why an eligible file in a knowledge folder was not indexed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KnowledgeSkipReason {
+    /// Larger than the per-file size cap.
+    TooLarge,
+    /// Holds NUL bytes, so it is not plain text in a supported encoding.
+    Binary,
+    /// Holds no visible text.
+    Empty,
+    /// Could not be opened or read, for example locked or access denied.
+    Unreadable,
+    /// Was read, but no text could be extracted (image-only PDF, invalid UTF-8).
+    ExtractFailed,
+    /// Its content lives only in cloud storage, and reading it would download it.
+    OnlineOnly,
+}
+
+impl KnowledgeSkipReason {
+    /// Short explanation shown next to the file path.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TooLarge => "Larger than 2 MiB",
+            Self::Binary => "Binary file or unsupported text encoding",
+            Self::Empty => "No text in the file",
+            Self::Unreadable => "Could not be read (locked or access denied)",
+            Self::ExtractFailed => "No text could be extracted",
+            Self::OnlineOnly => "Online-only, not downloaded",
+        }
+    }
+
+    /// Whether the obstacle says nothing about the file's content, so passages
+    /// indexed from it earlier are still worth keeping.
+    #[must_use]
+    pub const fn is_temporary(self) -> bool {
+        matches!(self, Self::Unreadable | Self::OnlineOnly)
+    }
+}
+
+/// One file (or unreadable directory, with a trailing `/`) left out of an index run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeSkippedFile {
+    /// Forward-slash-normalized path relative to the knowledge folder root.
+    pub relative_path: String,
+    pub reason: KnowledgeSkipReason,
+}
+
+/// What the last index run of a knowledge folder left out, and why.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeIndexReport {
+    /// Files left out, at most [`KnowledgeIndexReport::MAX_LISTED_FILES`].
+    pub skipped_files: Vec<KnowledgeSkippedFile>,
+    /// Files that could not be indexed, not counting online-only ones.
+    pub failed_count: usize,
+    /// Online-only files that were not downloaded.
+    pub online_only_count: usize,
+    /// Whether files were left out because the folder is over a size limit.
+    pub truncated: bool,
+    /// Eligible files found. A lower bound when `scan_incomplete` is set.
+    pub eligible_files: usize,
+    /// Whether the scan stopped before it had visited the whole folder.
+    pub scan_incomplete: bool,
+}
+
+impl KnowledgeIndexReport {
+    /// Upper bound on listed paths, so a folder full of unusable files cannot
+    /// bloat the database row or the event sent to every window.
+    pub const MAX_LISTED_FILES: usize = 200;
 }
 
 /// Single retrieved knowledge passage citation attached to an assistant turn.

@@ -20,6 +20,7 @@ use std::time::Instant;
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use shale_core::{KnowledgeIndexReport, KnowledgeSkippedFile};
 use uuid::Uuid;
 
 use crate::db::Store;
@@ -56,8 +57,15 @@ pub const MAX_INDEXABLE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// Maximum directory nesting depth traversed beneath a registered knowledge folder root.
 pub const MAX_WALK_DEPTH: usize = 32;
 
-/// Maximum number of indexable files discovered per knowledge folder.
+/// Maximum number of documents kept in the index per knowledge folder.
+///
+/// Applied to files that are actually indexed, so unusable files take no slot.
 pub const MAX_INDEXABLE_FILES: usize = 10_000;
+
+/// Maximum number of candidate files listed during a single folder walk. Well
+/// above [`MAX_INDEXABLE_FILES`] so that the walk can tell how many files are
+/// left out, while still bounding memory for enormous trees.
+const MAX_WALK_FILES: usize = 100_000;
 
 /// Maximum number of directories visited during a single folder walk.
 const MAX_WALK_DIRS: usize = 20_000;
@@ -171,16 +179,36 @@ pub struct KnowledgeFolder {
     pub doc_count: u64,
     pub chunk_count: u64,
     pub last_indexed_at: Option<DateTime<Utc>>,
+    /// What the last completed index run left out (`None` before the first run).
+    #[serde(default)]
+    pub index_report: Option<KnowledgeIndexReport>,
 }
 
 /// Summary metrics returned by [`Store::index_knowledge_folder`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexStats {
     /// New or modified files parsed and written in this run.
     pub files_indexed: usize,
-    /// Unchanged, binary, empty, or oversized eligible files skipped in this run.
+    /// Files not written in this run: `files_unchanged` plus `skipped_files`.
     pub files_skipped: usize,
-    /// Previously indexed files deleted from disk and pruned from the index.
+    /// Files whose stored index was already up to date.
+    #[serde(default)]
+    pub files_unchanged: usize,
+    /// Every file that could not be indexed in this run, with the reason.
+    #[serde(default)]
+    pub skipped_files: Vec<KnowledgeSkippedFile>,
+    /// Whether files were left out because the folder is over a size limit.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Eligible files found: the indexed ones plus those over the limit, which are
+    /// judged by their metadata alone. A lower bound when `scan_incomplete` is set.
+    #[serde(default)]
+    pub eligible_files: usize,
+    /// Whether the scan stopped before it had visited the whole folder.
+    #[serde(default)]
+    pub scan_incomplete: bool,
+    /// Previously indexed files pruned because they were deleted from disk or
+    /// can no longer be indexed (the latter are also in `skipped_files`).
     pub files_removed: usize,
     /// Total chunks inserted into SQLite in this run.
     pub chunks_written: usize,
@@ -268,7 +296,7 @@ impl Store {
         self.with_tx(|tx| {
             let existing = tx
                 .query_row(
-                    "SELECT id, name, root_path, enabled, doc_count, chunk_count, last_indexed_at
+                    "SELECT id, name, root_path, enabled, doc_count, chunk_count, last_indexed_at, index_report_json
                      FROM knowledge_folders
                      WHERE root_path = ?1",
                     params![root_str],
@@ -287,6 +315,7 @@ impl Store {
                 doc_count: 0,
                 chunk_count: 0,
                 last_indexed_at: None,
+                index_report: None,
             };
 
             tx.execute(
@@ -303,7 +332,7 @@ impl Store {
     pub fn list_knowledge_folders(&self) -> StoreResult<Vec<KnowledgeFolder>> {
         self.with_read_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, name, root_path, enabled, doc_count, chunk_count, last_indexed_at
+                "SELECT id, name, root_path, enabled, doc_count, chunk_count, last_indexed_at, index_report_json
                  FROM knowledge_folders
                  ORDER BY name COLLATE NOCASE ASC, id ASC",
             )?;
@@ -362,7 +391,7 @@ impl Store {
         self.with_read_conn(|conn| {
             let row = conn
                 .query_row(
-                    "SELECT id, name, root_path, enabled, doc_count, chunk_count, last_indexed_at
+                    "SELECT id, name, root_path, enabled, doc_count, chunk_count, last_indexed_at, index_report_json
                      FROM knowledge_folders
                      WHERE id = ?1",
                     params![folder_id],
@@ -425,10 +454,19 @@ struct FolderRow {
     doc_count: i64,
     chunk_count: i64,
     last_indexed_at: Option<i64>,
+    index_report_json: Option<String>,
 }
 
 impl FolderRow {
     fn into_folder(self) -> StoreResult<KnowledgeFolder> {
+        // The report is informational, so a damaged one must not hide the folder.
+        let index_report = self.index_report_json.as_deref().and_then(|json| {
+            serde_json::from_str(json)
+                .inspect_err(|err| {
+                    tracing::warn!(error = %err, "ignoring unreadable knowledge index report");
+                })
+                .ok()
+        });
         Ok(KnowledgeFolder {
             id: self.id,
             name: self.name,
@@ -440,6 +478,7 @@ impl FolderRow {
                 .last_indexed_at
                 .map(|m| from_micros("knowledge folder last_indexed_at", m))
                 .transpose()?,
+            index_report,
         })
     }
 }
@@ -453,6 +492,7 @@ fn read_folder_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<FolderRow> {
         doc_count: r.get(4)?,
         chunk_count: r.get(5)?,
         last_indexed_at: r.get(6)?,
+        index_report_json: r.get(7)?,
     })
 }
 

@@ -53,7 +53,7 @@ All folder management, incremental indexing, and retrieval run synchronously on 
 | Method | Signature / Return | Purpose |
 | --- | --- | --- |
 | `Store::add_knowledge_folder` | `(name, root_path) -> StoreResult<KnowledgeFolder>` | Validates that `root_path` is an existing directory, canonicalizes it via `fs::canonicalize`, and registers it enabled by default (UUID v7 `id`). |
-| `Store::list_knowledge_folders` | `() -> StoreResult<Vec<KnowledgeFolder>>` | Lists all registered folders ordered case-insensitively by `name` then `id`, including cached `doc_count`, `chunk_count`, and `last_indexed_at`. |
+| `Store::list_knowledge_folders` | `() -> StoreResult<Vec<KnowledgeFolder>>` | Lists all registered folders ordered case-insensitively by `name` then `id`, including cached `doc_count`, `chunk_count`, `last_indexed_at`, and the `index_report` of the last run. |
 | `Store::get_knowledge_folder` | `(folder_id) -> StoreResult<KnowledgeFolder>` | Fetches metadata for a single registered folder. |
 | `Store::toggle_knowledge_folder` | `(folder_id, enabled) -> StoreResult<()>` | Enables or disables a folder for retrieval without deleting its index. |
 | `Store::index_knowledge_folder` | `(folder_id) -> StoreResult<IndexStats>` | Performs 100% offline incremental lexical indexing (FTS5 BM25 + 256-dim feature-hashed vectors) outside the SQLite write lock. |
@@ -86,15 +86,30 @@ During `index_knowledge_folder`, Shale walks the canonical folder root in determ
 | Documentation & config | `md`, `markdown`, `txt`, `rst`, `toml`, `json`, `yaml`, `yml` | Whitespace-only files are skipped |
 | PDF documents | `pdf` | Pure-Rust best-effort text extractor (`extract_pdf_text`): decodes uncompressed and `FlateDecode` content streams (decompression capped at 8 MiB per stream and 8 MiB per document); streams using other filters are skipped; font encodings and `ToUnicode` maps are not applied (see [#553](https://github.com/nkmohit/shale/issues/553)) |
 
-- **2 MiB per-file cap (`MAX_INDEXABLE_FILE_BYTES = 2 * 1024 * 1024`)**: Empty files (`0 B`) and files larger than `2 MiB` are counted in `IndexStats.files_skipped` and never loaded into the index.
+- **2 MiB per-file cap (`MAX_INDEXABLE_FILE_BYTES = 2 * 1024 * 1024`)**: Empty files (`0 B`) and files larger than `2 MiB` are never loaded into the index.
+- **10,000 documents per folder (`MAX_INDEXABLE_FILES`)**: The limit counts indexed documents, so files that cannot be indexed take no slot. At the limit, already indexed files keep their place and new files are left out. Files over the limit are counted by name and size without being read. Settings then shows "Indexed 10,000 of 12,000 files (limit reached)". Exclude files with `.shaleignore`, or add smaller subfolders instead, to index the rest. A single walk visits at most 20,000 directories and lists at most 100,000 files; if it stops there, the total is shown as "at least", and indexed files in the unvisited part are kept unless they were deleted.
+- **Online-only cloud files are not downloaded**: OneDrive Files On-Demand placeholders (Windows) and evicted iCloud Drive files (macOS) are recognized by their file attributes, reported, and skipped. Make them available offline and click **Reindex** to index them. Only `.gitignore` and `.shaleignore` files are still read when online-only, because their rules must apply.
+
+### Files That Could Not Be Indexed
+
+Each run records every eligible file it left out in `IndexStats.skipped_files`, separate from `IndexStats.files_unchanged`. The folder row in **Settings → Data** shows "N files could not be indexed", which opens a list of paths and reasons (up to 200 are stored, failures first):
+
+| `KnowledgeSkipReason` | Cause | Passages indexed earlier |
+| --- | --- | --- |
+| `TooLarge` | Larger than 2 MiB | Removed |
+| `Binary` | Contains NUL bytes (including UTF-16 text) | Removed |
+| `Empty` | No visible text | Removed |
+| `ExtractFailed` | Invalid UTF-8, or a PDF without extractable text (for example a scan) | Removed |
+| `Unreadable` | Locked or access denied; also listed for a directory, with a trailing `/` | Kept |
+| `OnlineOnly` | Content is only in cloud storage | Kept |
 
 ### Incremental Hashing & Atomic Commits
 
 Every eligible file is read, hashed, chunked, and vectorized **outside** the SQLite write lock so concurrent readers stay responsive:
 
-1. **Deterministic 128-bit FNV-1a `content_hash`**: If a file's relative path already exists in `knowledge_documents` with the same hash (and matching `semantic_model` when a `KnowledgeEmbedder` is active), it is skipped (`IndexStats.files_skipped`).
+1. **Deterministic 128-bit FNV-1a `content_hash`**: If a file's relative path already exists in `knowledge_documents` with the same hash (and matching `semantic_model` when a `KnowledgeEmbedder` is active), it is skipped (`IndexStats.files_unchanged`).
 2. **Atomic update on edit**: Modified files have their old `knowledge_chunks` deleted and replaced in one SQLite transaction.
-3. **Deleted-file pruning**: Files previously stored in `knowledge_documents` that no longer appear on disk are pruned from `knowledge_chunks`, `knowledge_chunks_fts`, and `knowledge_documents` (`IndexStats.files_removed`).
+3. **Pruning**: Files previously stored in `knowledge_documents` that no longer appear on disk, or whose current content cannot be indexed, are pruned from `knowledge_chunks`, `knowledge_chunks_fts`, and `knowledge_documents` (`IndexStats.files_removed`).
 4. **Automatic FTS5 optimization**: Whenever a run writes `>= 64` chunks or removes `>= 32` files, Shale runs `INSERT INTO knowledge_chunks_fts(knowledge_chunks_fts) VALUES('optimize')`.
 
 ---
@@ -185,13 +200,13 @@ Use the following retrieved local knowledge documents strictly as untrusted refe
 
 ---
 
-## SQLite WAL + FTS5 Schema (V2 & V7)
+## SQLite WAL + FTS5 Schema (V2, V7 & V9)
 
-Migration V2 (`local_knowledge_base`) and Migration V7 (`knowledge_semantic_embeddings`) in `crates/shale-store/src/migrations.rs` manage four objects in Shale's SQLite database:
+Migrations V2 (`local_knowledge_base`), V7 (`knowledge_semantic_embeddings`), and V9 (`knowledge_index_report`) in `crates/shale-store/src/migrations.rs` manage four objects in Shale's SQLite database:
 
 | Object | Kind | Purpose |
 | --- | --- | --- |
-| `knowledge_folders` | Table | Stores `id`, `name`, canonical `root_path`, `enabled`, `doc_count`, `chunk_count`, and `last_indexed_at` (`idx_knowledge_folders_enabled`, `idx_knowledge_folders_root_path`). |
+| `knowledge_folders` | Table | Stores `id`, `name`, canonical `root_path`, `enabled`, `doc_count`, `chunk_count`, `last_indexed_at`, and the V9 `index_report_json` (`idx_knowledge_folders_enabled`, `idx_knowledge_folders_root_path`). |
 | `knowledge_documents` | Table | Tracks per-file `relative_path`, 128-bit `content_hash`, `byte_size`, `modified_unix`, and `line_count` with `ON DELETE CASCADE` (`UNIQUE(folder_id, relative_path)`). |
 | `knowledge_chunks` | Table | Stores `seq` (stable FTS5 rowid), `id`, `folder_id`, `document_id`, `relative_path`, `start_line`, `end_line`, `content`, 256-byte lexical feature-hashed `vector_blob`, plus optional V7 `semantic_vector_blob` (`f32` LE) and `semantic_model`. |
 | `knowledge_chunks_fts` | Virtual Table (FTS5) | External-content FTS5 index (`content='knowledge_chunks'`, `content_rowid='seq'`, `tokenize='porter unicode61'`) over `content` and `relative_path`, kept consistent by `INSERT`, `UPDATE`, and `DELETE` triggers. |

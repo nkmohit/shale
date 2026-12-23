@@ -392,6 +392,12 @@ CREATE TABLE prompt_templates (
 CREATE INDEX idx_prompt_templates_usage ON prompt_templates(use_count DESC, slug ASC);
 "#;
 
+/// Schema version 9: JSON report of the files the last index run of a knowledge
+/// folder left out (`NULL` until the folder is indexed by a build that writes it).
+const V9_KNOWLEDGE_INDEX_REPORT: &str = r#"
+ALTER TABLE knowledge_folders ADD COLUMN index_report_json TEXT;
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -433,6 +439,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 8,
         name: "prompt_templates",
         sql: V8_PROMPT_TEMPLATES,
+    },
+    Migration {
+        version: 9,
+        name: "knowledge_index_report",
+        sql: V9_KNOWLEDGE_INDEX_REPORT,
     },
 ];
 

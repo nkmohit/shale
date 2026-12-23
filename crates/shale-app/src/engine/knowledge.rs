@@ -24,6 +24,7 @@ pub(super) fn knowledge_folder_to_summary(
         doc_count: f.doc_count,
         chunk_count: f.chunk_count,
         last_indexed_at: f.last_indexed_at,
+        index_report: f.index_report,
     }
 }
 
