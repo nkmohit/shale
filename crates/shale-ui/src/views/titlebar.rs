@@ -19,10 +19,73 @@ use crate::views::{ShaleRootView, keyed_focus_handle};
 const COMPACT_TITLEBAR_WIDTH: f32 = 1100.0;
 /// Viewport width below which secondary title bar items (perf chip, shortcuts icon) hide.
 const ULTRA_COMPACT_TITLEBAR_WIDTH: f32 = 980.0;
+/// Default macOS leading padding applied by `gpui-kit`'s `TitleBar` (`TITLE_BAR_LEFT_PADDING`).
+const GPUI_KIT_MACOS_TITLEBAR_LEFT_PADDING: f32 = 80.0;
+/// Default non-macOS leading padding applied by `gpui-kit`'s `TitleBar` (`TITLE_BAR_LEFT_PADDING`).
+const GPUI_KIT_NON_MACOS_TITLEBAR_LEFT_PADDING: f32 = 12.0;
+/// Leading inset (in logical pixels) reserved on macOS so both the native
+/// traffic lights (`x ≈ 9..67px`) and the purple single-window sharing
+/// indicator (`~66px` wide, reaching `x ≈ 72..79px` plus visual halo) stay
+/// cleanly clear of the sidebar toggle and the Shale wordmark in windowed and
+/// fullscreen modes.
+pub const MACOS_TRAFFIC_LIGHTS_INSET: f32 = 96.0;
+/// Trailing horizontal padding for the custom title bar across all platforms.
+/// Matches `gpui-kit`'s non-macOS leading padding (`12px`) so Linux and Windows
+/// title bars remain horizontally balanced.
+const TITLEBAR_RIGHT_PADDING: f32 = 12.0;
+
+/// Computes the optional explicit left padding override passed to `gpui-kit`'s [`TitleBar`].
+///
+/// - On **macOS**, returns `Some(inset)` reserving at least [`MACOS_TRAFFIC_LIGHTS_INSET`]
+///   (or `gpui-kit`'s `80px + 0.75rem` fullscreen inset when scaled typography makes that larger)
+///   so native traffic lights and the purple window-sharing indicator never obscure the sidebar
+///   toggle or Shale wordmark across windowed and fullscreen transitions.
+/// - On **Linux and Windows**, returns `None` so `gpui-kit`'s built-in `TITLE_BAR_LEFT_PADDING`
+///   (`12px`) and fullscreen inset (`+0.75rem`) are preserved intact instead of being overwritten.
+pub fn titlebar_left_inset_override(
+    is_macos: bool,
+    is_fullscreen: bool,
+    rem_size_px: f32,
+) -> Option<f32> {
+    if !is_macos {
+        return None;
+    }
+    let fullscreen_inset = if is_fullscreen {
+        0.75 * rem_size_px
+    } else {
+        0.0
+    };
+    Some(MACOS_TRAFFIC_LIGHTS_INSET.max(GPUI_KIT_MACOS_TITLEBAR_LEFT_PADDING + fullscreen_inset))
+}
+
+/// Returns the effective leading inset (in logical pixels) before the first
+/// title-bar control (`toggle-sidebar`) for the given platform, fullscreen
+/// state, and root rem size.
+pub fn effective_titlebar_left_inset(is_macos: bool, is_fullscreen: bool, rem_size_px: f32) -> f32 {
+    if let Some(override_px) = titlebar_left_inset_override(is_macos, is_fullscreen, rem_size_px) {
+        override_px
+    } else {
+        let fullscreen_inset = if is_fullscreen {
+            0.75 * rem_size_px
+        } else {
+            0.0
+        };
+        GPUI_KIT_NON_MACOS_TITLEBAR_LEFT_PADDING + fullscreen_inset
+    }
+}
 
 impl ShaleRootView {
     pub(crate) fn render_titlebar(
         &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        self.render_titlebar_for_platform(cfg!(target_os = "macos"), window, cx)
+    }
+
+    pub(crate) fn render_titlebar_for_platform(
+        &self,
+        is_macos: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -273,11 +336,16 @@ impl ShaleRootView {
                     })),
             );
 
+        let rem_size_px: f32 = window.rem_size().into();
+        let left_inset_override =
+            titlebar_left_inset_override(is_macos, window.is_fullscreen(), rem_size_px);
+
         TitleBar::new()
             .window_controls(false)
             .bg(p.surface)
             .border_color(p.border)
-            .px(px(10.))
+            .when_some(left_inset_override, |this, inset| this.pl(px(inset)))
+            .pr(px(TITLEBAR_RIGHT_PADDING))
             .child(
                 h_flex()
                     .w_full()
@@ -289,5 +357,201 @@ impl ShaleRootView {
                     .child(center_switcher)
                     .child(right_cluster),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use gpui_kit::base::Root;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{Entity, Render, TestAppContext, size};
+
+    use super::*;
+    use crate::state::demo_showcase_state;
+
+    #[test]
+    fn macos_inset_clears_traffic_lights_and_window_sharing_indicator() {
+        let traffic_light_x: f32 = TitleBar::title_bar_options()
+            .traffic_light_position
+            .expect("TitleBar sets macOS traffic_light_position")
+            .x
+            .into();
+        // macOS 26 traffic lights (~58px) and the native purple single-window
+        // sharing indicator (~66px, anchored up to ~13px from the left edge)
+        // extend to roughly 79px. Reserve comfortable breathing room past both.
+        let sharing_indicator_right_edge = traffic_light_x.max(13.0) + 66.0;
+
+        let windowed = titlebar_left_inset_override(true, false, 16.0)
+            .expect("macOS must reserve explicit leading clearance");
+        assert_eq!(windowed, MACOS_TRAFFIC_LIGHTS_INSET);
+        assert!(
+            windowed > GPUI_KIT_MACOS_TITLEBAR_LEFT_PADDING,
+            "macOS inset ({windowed}px) must exceed gpui-kit's bare 80px default to clear the sharing indicator"
+        );
+        assert!(
+            windowed >= sharing_indicator_right_edge + 12.0,
+            "macOS inset ({windowed}px) must leave breathing room past sharing indicator right edge ({sharing_indicator_right_edge}px)"
+        );
+
+        // Fullscreen at default 16px rem keeps the same clearance with no horizontal jump.
+        let fullscreen_default_rem = titlebar_left_inset_override(true, true, 16.0)
+            .expect("macOS fullscreen must keep leading clearance");
+        assert_eq!(fullscreen_default_rem, MACOS_TRAFFIC_LIGHTS_INSET);
+
+        // Scaled typography (24px rem -> 18px fullscreen inset) honors gpui-kit's larger inset.
+        let fullscreen_large_rem = titlebar_left_inset_override(true, true, 24.0)
+            .expect("macOS fullscreen with scaled rem");
+        assert_eq!(fullscreen_large_rem, 98.0);
+    }
+
+    #[test]
+    fn non_macos_preserves_gpui_kit_default_and_fullscreen_insets() {
+        assert_eq!(titlebar_left_inset_override(false, false, 16.0), None);
+        assert_eq!(titlebar_left_inset_override(false, true, 16.0), None);
+        assert_eq!(effective_titlebar_left_inset(false, false, 16.0), 12.0);
+        assert_eq!(effective_titlebar_left_inset(false, true, 16.0), 24.0);
+    }
+
+    struct PlatformTitlebarHarness {
+        root: Entity<ShaleRootView>,
+        is_macos: bool,
+    }
+
+    impl Render for PlatformTitlebarHarness {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.root.update(cx, |root, cx| {
+                root.render_titlebar_for_platform(self.is_macos, window, cx)
+                    .into_any_element()
+            })
+        }
+    }
+
+    #[gpui_kit::test]
+    fn rendered_macos_titlebar_clears_traffic_lights_at_standard_and_compact_widths(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+
+        for (vw, vh) in [(1440.0_f32, 900.0_f32), (1024.0, 700.0), (900.0, 600.0)] {
+            let mut root_entity = None;
+            let handle = cx.open_window(size(px(vw), px(vh)), |window, cx| {
+                let root = cx.new(|cx| {
+                    ShaleRootView::with_state(demo_showcase_state(), Arc::new(|_| {}), window, cx)
+                });
+                root_entity = Some(root.clone());
+                let harness = cx.new(|_| PlatformTitlebarHarness {
+                    root,
+                    is_macos: true,
+                });
+                Root::new(harness, window, cx)
+            });
+            let root = root_entity.expect("root entity mounted");
+
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+
+                let toggle = window.find("toggle-sidebar");
+                let brand = window.find("titlebar-brand");
+                let switcher = window.find("mode-switcher");
+                let settings = window.find("titlebar-settings");
+
+                let toggle_left: f32 = toggle.bounds().left().into();
+                let toggle_right: f32 = toggle.bounds().right().into();
+                let brand_left: f32 = brand.bounds().left().into();
+                let brand_right: f32 = brand.bounds().right().into();
+                let switcher_left: f32 = switcher.bounds().left().into();
+                let settings_right: f32 = settings.bounds().right().into();
+
+                assert!(
+                    (toggle_left - MACOS_TRAFFIC_LIGHTS_INSET).abs() < 0.5,
+                    "viewport {vw}x{vh}: macOS toggle-sidebar left ({toggle_left}) must match MACOS_TRAFFIC_LIGHTS_INSET ({MACOS_TRAFFIC_LIGHTS_INSET})"
+                );
+                assert!(
+                    brand_left >= toggle_right - 0.5,
+                    "viewport {vw}x{vh}: Shale brand ({brand_left}) must sit clear of toggle-sidebar ({toggle_right})"
+                );
+                assert!(
+                    brand_right - brand_left > 40.0,
+                    "viewport {vw}x{vh}: Shale brand wordmark must remain fully rendered (width {})",
+                    brand_right - brand_left
+                );
+                assert!(
+                    brand_right <= switcher_left + 0.5,
+                    "viewport {vw}x{vh}: Shale brand ({brand_right}) must not collide with mode switcher ({switcher_left})"
+                );
+                assert!(
+                    settings_right <= vw - TITLEBAR_RIGHT_PADDING + 0.5,
+                    "viewport {vw}x{vh}: right cluster ({settings_right}) must stay inside titlebar right padding"
+                );
+
+                // Sidebar toggle must remain interactive at its cleared macOS position.
+                assert!(!root.read(cx).state().sidebar_collapsed);
+                window.click("toggle-sidebar", cx);
+                window.render_frame(cx);
+                assert!(root.read(cx).state().sidebar_collapsed);
+
+                // Fullscreen transition must maintain at least MACOS_TRAFFIC_LIGHTS_INSET clearance.
+                window.toggle_fullscreen();
+                window.refresh();
+                window.render_frame(cx);
+                let fs_toggle_left: f32 = window.find("toggle-sidebar").bounds().left().into();
+                assert!(
+                    fs_toggle_left >= MACOS_TRAFFIC_LIGHTS_INSET - 0.5,
+                    "viewport {vw}x{vh}: macOS fullscreen toggle-sidebar left ({fs_toggle_left}) must stay >= {MACOS_TRAFFIC_LIGHTS_INSET}"
+                );
+                window.click("toggle-sidebar", cx);
+                window.render_frame(cx);
+                assert!(!root.read(cx).state().sidebar_collapsed);
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn rendered_non_macos_titlebar_keeps_compact_leading_padding(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+
+        let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+            let root = cx.new(|cx| {
+                ShaleRootView::with_state(demo_showcase_state(), Arc::new(|_| {}), window, cx)
+            });
+            let harness = cx.new(|_| PlatformTitlebarHarness {
+                root,
+                is_macos: false,
+            });
+            Root::new(harness, window, cx)
+        });
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+
+            let rem_px: f32 = window.rem_size().into();
+            let toggle_left: f32 = window.find("toggle-sidebar").bounds().left().into();
+            let brand_left: f32 = window.find("titlebar-brand").bounds().left().into();
+            let brand_right: f32 = window.find("titlebar-brand").bounds().right().into();
+            let switcher_left: f32 = window.find("mode-switcher").bounds().left().into();
+
+            #[cfg(not(target_os = "macos"))]
+            assert!(
+                (toggle_left - GPUI_KIT_NON_MACOS_TITLEBAR_LEFT_PADDING).abs() < 0.5,
+                "non-macOS toggle-sidebar left ({toggle_left}) should keep gpui-kit's 12px default"
+            );
+            assert!(brand_left > toggle_left);
+            assert!(brand_right <= switcher_left + 0.5);
+
+            // Fullscreen adds gpui-kit's 0.75rem inset instead of being clobbered.
+            window.toggle_fullscreen();
+            window.refresh();
+            window.render_frame(cx);
+            let fs_toggle_left: f32 = window.find("toggle-sidebar").bounds().left().into();
+            assert!(
+                (fs_toggle_left - (toggle_left + 0.75 * rem_px)).abs() < 0.5,
+                "non-macOS fullscreen toggle-sidebar left ({fs_toggle_left}) should add 0.75rem ({}) over windowed ({toggle_left})",
+                0.75 * rem_px
+            );
+        })
+        .unwrap();
     }
 }

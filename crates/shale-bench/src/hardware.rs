@@ -16,6 +16,14 @@ use std::time::Duration;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
+/// Prints `ProcessId ParentProcessId WorkingSetSizeBytes` for every process.
+#[cfg(target_os = "windows")]
+const WINDOWS_PROCESS_TABLE_SCRIPT: &str = "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $($_.WorkingSetSize)\" }";
+
+/// Prints `pid ppid rss_kb` for every process.
+#[cfg(not(target_os = "windows"))]
+const PS_PROCESS_TABLE_ARGS: [&str; 2] = ["-eo", "pid=,ppid=,rss="];
+
 /// Disclosed hardware, operating system, graphics environment, and toolchain metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HardwareInfo {
@@ -340,23 +348,64 @@ pub fn sample_process_tree_memory(root_pid: u32) -> ProcessTreeMemory {
     }
 }
 
-/// Collects live PIDs in the process tree rooted at `root_pid` without reading per-process
-/// memory maps (`status`/`smaps_rollup`), suitable for low-overhead window-mapping checks.
-#[must_use]
-pub fn collect_process_tree_pids(root_pid: u32) -> Vec<u32> {
+/// Collects live PIDs in the process tree rooted at `root_pid` from `/proc`, without spawning a
+/// subprocess or reading per-process memory maps (`status`/`smaps_rollup`).
+///
+/// Returns `None` on hosts without `/proc`; callers then run [`process_table_queries`].
+pub(crate) fn collect_proc_fs_tree_pids(root_pid: u32) -> Option<Vec<u32>> {
     #[cfg(target_os = "windows")]
     {
-        sample_windows_cim_tree(root_pid).map_or_else(|| vec![root_pid], |snap| snap.pids)
+        let _ = root_pid;
+        None
     }
     #[cfg(not(target_os = "windows"))]
     {
-        if Path::new("/proc").is_dir()
-            && let Some(pids) = collect_linux_proc_tree_pids(root_pid)
-        {
-            return pids;
+        if !Path::new("/proc").is_dir() {
+            return None;
         }
-        sample_ps_fallback_tree(root_pid).map_or_else(|| vec![root_pid], |snap| snap.pids)
+        collect_linux_proc_tree_pids(root_pid)
     }
+}
+
+/// Commands that print the host process table, in order of preference. They are returned
+/// unspawned so that latency-sensitive callers can bound them with their own deadline.
+pub(crate) fn process_table_queries() -> Vec<Command> {
+    #[cfg(target_os = "windows")]
+    {
+        ["powershell", "pwsh"]
+            .into_iter()
+            .map(|shell| {
+                let mut cmd = Command::new(shell);
+                cmd.args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    WINDOWS_PROCESS_TABLE_SCRIPT,
+                ]);
+                cmd
+            })
+            .collect()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut cmd = Command::new("ps");
+        cmd.args(PS_PROCESS_TABLE_ARGS);
+        vec![cmd]
+    }
+}
+
+/// Extracts the process tree rooted at `root_pid` from [`process_table_queries`] output.
+///
+/// Only the leading `pid ppid` columns matter here, so the `ps` parser also accepts the Windows
+/// table, whose third column is in bytes rather than KiB.
+pub(crate) fn parse_process_tree_pids(root_pid: u32, table: &str) -> Vec<u32> {
+    let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut live_pids: HashSet<u32> = HashSet::new();
+    for (pid, ppid, _) in parse_ps_table(table) {
+        live_pids.insert(pid);
+        children_map.entry(ppid).or_default().push(pid);
+    }
+    collect_descendant_pids(root_pid, &children_map, &live_pids)
 }
 
 /// Parses `(pid, ppid)` from Linux `/proc/<pid>/stat` contents.
@@ -719,8 +768,7 @@ fn sample_windows_self_rss_kb(pid: u32) -> Option<u64> {
 
 #[cfg(target_os = "windows")]
 fn sample_windows_cim_tree(root_pid: u32) -> Option<ProcessTreeMemory> {
-    let script = "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $($_.WorkingSetSize)\" }";
-    let output = run_windows_powershell(script)?;
+    let output = run_windows_powershell(WINDOWS_PROCESS_TABLE_SCRIPT)?;
     let rows = parse_windows_process_table(&output);
 
     let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -867,7 +915,7 @@ fn sample_linux_proc_tree(root_pid: u32) -> Option<ProcessTreeMemory> {
 
 #[cfg(not(target_os = "windows"))]
 fn sample_ps_fallback_tree(root_pid: u32) -> Option<ProcessTreeMemory> {
-    let output = run_command_trimmed("ps", &["-eo", "pid=,ppid=,rss="])?;
+    let output = run_command_trimmed("ps", &PS_PROCESS_TABLE_ARGS)?;
     let rows = parse_ps_table(&output);
     let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut rss_by_pid: HashMap<u32, u64> = HashMap::new();
@@ -1081,6 +1129,15 @@ fn run_command_trimmed(program: &str, args: &[&str]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_tree_pids_come_from_unix_and_windows_process_tables() {
+        // Third column: KiB from `ps`, bytes (beyond `u32`) from CIM.
+        let table =
+            "  10     1  5120\r\n  12    11  9000000000\r\n  11    10  0\r\n  20     1  64\r\n";
+        assert_eq!(parse_process_tree_pids(10, table), vec![10, 11, 12]);
+        assert!(parse_process_tree_pids(99, table).is_empty());
+    }
 
     #[test]
     fn parses_proc_stat_with_spaces_and_nested_parens_in_comm() {
