@@ -810,3 +810,85 @@ fn quick_ask_open_in_full_chat_switches_initiating_window_and_preserves_second_w
     })
     .unwrap();
 }
+
+/// Counts the `(RunQuickAsk, CreateConversation, PromoteQuickAsk)` commands emitted by one press
+/// of `key`, after every deferred input event has been delivered.
+fn commands_from_one_quick_ask_key_press(
+    cx: &mut TestAppContext,
+    standalone: bool,
+    key: &str,
+) -> (usize, usize, usize) {
+    let mut state = demo_showcase_state();
+    state.quick_ask.prompt.clear();
+    state.quick_ask.clear_answer();
+
+    let commands: Arc<Mutex<Vec<AppCommand>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = commands.clone();
+    let on_command: CommandCallback = Arc::new(move |command| sink.lock().unwrap().push(command));
+    let mut content = None;
+    let handle = cx.open_window(size(px(1440.), px(900.)), |window, cx| {
+        let view = cx.new(|cx| {
+            if standalone {
+                ShaleRootView::quick_ask_window(state, on_command, window, cx)
+            } else {
+                ShaleRootView::with_state(state, on_command, window, cx)
+            }
+        });
+        content = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = content.expect("root view constructed");
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        if !standalone {
+            window.click("titlebar-quick-ask", cx);
+        }
+        let input = view.read(cx).quick_ask_input().clone();
+        input.update(cx, |input, cx| {
+            input.set_value("Explain Rust Send and Sync", window, cx);
+            input.focus(window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    commands.lock().unwrap().clear();
+
+    // The input reports Enter through an event that is only delivered once this update ends, so
+    // counting inside it would miss a second submission.
+    cx.update_window(handle.into(), |_, window, cx| window.press(key, cx))
+        .unwrap();
+    cx.run_until_parked();
+
+    let commands = commands.lock().unwrap();
+    let count = |matches: fn(&AppCommand) -> bool| commands.iter().filter(|c| matches(c)).count();
+    (
+        count(|c| matches!(c, AppCommand::RunQuickAsk { .. })),
+        count(|c| matches!(c, AppCommand::CreateConversation { .. })),
+        count(|c| matches!(c, AppCommand::PromoteQuickAsk { .. })),
+    )
+}
+
+#[gpui_kit::test]
+fn one_quick_ask_key_press_sends_exactly_one_command(cx: &mut TestAppContext) {
+    // Register key bindings once: registering them per window would repeat every input event.
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings(cx);
+    });
+    let mod_enter = mod_shortcut("enter");
+    for standalone in [false, true] {
+        for (key, expected) in [
+            ("enter", (1, 0, 0)),
+            ("shift-enter", (1, 0, 0)),
+            (mod_enter.as_str(), (0, 1, 0)),
+        ] {
+            assert_eq!(
+                commands_from_one_quick_ask_key_press(cx, standalone, key),
+                expected,
+                "{key} with standalone = {standalone}"
+            );
+        }
+    }
+}

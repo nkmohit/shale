@@ -630,7 +630,7 @@ impl ShaleRootView {
                     }
                     cx.notify();
                 }
-                InputEvent::PressEnter { secondary, .. } => {
+                InputEvent::PressEnter { secondary, shift } => {
                     // Cmd/Ctrl+Enter also dispatches `SendPrompt`, which has already promoted and
                     // closed Quick Ask by now. Promoting again would create a second chat.
                     if !this.state.quick_ask_open && !this.state.standalone_quick_ask {
@@ -638,7 +638,9 @@ impl ShaleRootView {
                     }
                     if *secondary {
                         this.promote_quick_ask(window, cx);
-                    } else {
+                    } else if *shift {
+                        // `handle_capture_key_down` has already submitted for plain Enter.
+                        // Submitting again here would send the prompt twice.
                         this.submit_quick_ask(window, cx);
                     }
                 }
@@ -5144,7 +5146,9 @@ impl ShaleRootView {
             && self.composer_input.read(cx).value().trim().is_empty()
     }
 
-    /// Moves a failed first message into the composer, which the caller has checked is empty.
+    /// Moves a failed first message into the composer, which the caller has checked is empty,
+    /// and selects the model it was written for. A Quick Ask prompt may use another model than
+    /// the chat, and must not go to that chat's provider when it is sent again.
     fn move_failed_send_to_composer(
         &mut self,
         request_id: u64,
@@ -5154,6 +5158,8 @@ impl ShaleRootView {
         let Some(failed) = self.state.take_failed_send(request_id) else {
             return;
         };
+        self.state
+            .select_model_with_provider(failed.provider_id, failed.provider, failed.model_id);
         self.state.composer_attachments = failed.attachments;
         self.composer_input
             .update(cx, |s, cx| s.set_value(failed.content, window, cx));

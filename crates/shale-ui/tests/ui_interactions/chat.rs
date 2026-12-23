@@ -1749,6 +1749,74 @@ fn failed_create_does_not_merge_into_text_typed_on_the_blank_chat(cx: &mut TestA
 }
 
 #[gpui_kit::test]
+fn restoring_a_failed_quick_ask_prompt_also_restores_its_model(cx: &mut TestAppContext) {
+    // From a blank chat the draft returns by itself; from an open chat it needs Restore.
+    for from_open_chat in [false, true] {
+        let (handle, view, commands) = mount_blank_scoped_window(cx);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            if from_open_chat {
+                open_existing_chat(&view, window, cx);
+            }
+            let local = shale_core::ProviderConfig::for_kind(ProviderKind::Ollama);
+            let local_id = local.id;
+            assert_ne!(view.read(cx).state().active_provider, ProviderKind::Ollama);
+
+            window.click("titlebar-quick-ask", cx);
+            let input = view.read(cx).quick_ask_input().clone();
+            input.update(cx, |s, cx| s.set_value("PRIVATE PROMPT", window, cx));
+            view.update(cx, |v, _| {
+                v.state_mut().providers.push(local);
+                v.state_mut().select_quick_ask_model(
+                    Some(local_id),
+                    ProviderKind::Ollama,
+                    "local-model",
+                );
+            });
+            window.render_frame(cx);
+            window.click("quick-ask-promote", cx);
+            window.render_frame(cx);
+            apply_event(
+                &view,
+                create_failed(last_create_request_id(&commands)),
+                window,
+                cx,
+            );
+            if from_open_chat {
+                window.click("failed-send-restore-0", cx);
+                window.render_frame(cx);
+            }
+            assert_eq!(composer_text(&view, cx), "PRIVATE PROMPT");
+
+            window.click("composer-send-btn", cx);
+            window.render_frame(cx);
+            let (_, created) = create_succeeded(last_create_request_id(&commands));
+            apply_event(&view, created, window, cx);
+            let commands = commands.lock().unwrap();
+            let sent = commands
+                .iter()
+                .find_map(|c| match c {
+                    AppCommand::SendMessage {
+                        provider_id,
+                        provider,
+                        model_id,
+                        ..
+                    } => Some((*provider_id, *provider, model_id.as_str())),
+                    _ => None,
+                })
+                .expect("the restored prompt is sent");
+            assert_eq!(
+                sent,
+                (Some(local_id), ProviderKind::Ollama, "local-model"),
+                "from_open_chat = {from_open_chat}"
+            );
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn second_submit_before_first_create_resolves_keeps_both_messages(cx: &mut TestAppContext) {
     for first_create_fails in [true, false] {
         let (handle, view, commands) = mount_blank_scoped_window(cx);
