@@ -1,5 +1,6 @@
 use super::conversations::{
     handle_create_conversation, handle_fork_conversation, handle_select_conversation,
+    handle_switch_branch,
 };
 use super::import_export::resolve_export_path;
 use super::providers::{ProviderCacheKey, resolve_preset_for_config, select_provider_config};
@@ -507,6 +508,88 @@ async fn prompt_template_handlers_persist_and_emit_events() {
     }
 }
 
+/// With no cached tree, a branch switch reads SQLite while a stream may be checkpointing. The
+/// read must wait for that checkpoint, and must cache only persisted text so that the next
+/// checkpoint appends to the right place.
+#[tokio::test]
+async fn switch_branch_on_cache_miss_waits_for_stream_checkpoint_and_caches_persisted_text() {
+    let (state, mut event_rx) = test_engine_state();
+    let conv = Conversation::new("Cache miss switch");
+    let conv_id = conv.id;
+    state.store.create_conversation(&conv).expect("create conv");
+    let user = Message::user(conv_id, None, "Hello");
+    state.store.insert_message(&user).expect("insert user");
+    let reply = |status| {
+        Message::assistant(
+            conv_id,
+            Some(user.id),
+            ProviderKind::OpenAiCompatible,
+            "gpt-4.1",
+            "",
+            status,
+        )
+    };
+    let old = reply(MessageStatus::Complete);
+    let live = reply(MessageStatus::Streaming);
+    state.store.insert_message(&old).expect("insert old");
+    state.store.insert_message(&live).expect("insert live");
+    state
+        .store
+        .set_active_leaf(conv_id, Some(live.id))
+        .expect("set leaf");
+
+    let persist_lock = Arc::new(AsyncMutex::new(()));
+    let cancel = CancellationToken::new();
+    let (done_tx, _done_rx) = watch::channel(false);
+    state.register_conversation_stream(
+        conv_id,
+        live.id,
+        cancel.clone(),
+        done_tx,
+        Arc::new(AtomicBool::new(false)),
+        Arc::clone(&persist_lock),
+    );
+    state.record_stream_delta_and_emit(conv_id, live.id, "saved".into(), None);
+
+    // Start the switch in the middle of a checkpoint that has not reached SQLite yet.
+    let checkpoint = persist_lock.lock().await;
+    let switching_state = Arc::clone(&state);
+    let switch = tokio::spawn(async move {
+        handle_switch_branch(&switching_state, conv_id, live.id, -1).await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !switch.is_finished(),
+        "the switch must wait for the checkpoint"
+    );
+    state
+        .store
+        .append_message_content(live.id, "saved", None)
+        .expect("checkpoint");
+    state.mark_stream_persisted(conv_id, live.id, "saved".len(), 0);
+    state.append_cached_message_content(conv_id, live.id, "saved", None);
+    state.record_stream_delta_and_emit(conv_id, live.id, " buffered".into(), None);
+    drop(checkpoint);
+    switch.await.expect("switch task");
+
+    assert!(!cancel.is_cancelled());
+    let cached = state.cached_tree_clone(conv_id).expect("tree is cached");
+    assert_eq!(cached.conversation().active_leaf, Some(old.id));
+    assert_eq!(cached.get(live.id).expect("live").content, "saved");
+
+    let emitted = std::iter::from_fn(|| event_rx.try_recv().ok())
+        .find_map(|event| match event {
+            CoreEvent::ConversationLoaded { tree } => Some(tree),
+            _ => None,
+        })
+        .expect("ConversationLoaded emitted");
+    assert_eq!(emitted.conversation().active_leaf, Some(old.id));
+    assert_eq!(
+        emitted.get(live.id).expect("live").content,
+        "saved buffered"
+    );
+}
+
 #[test]
 fn search_coordinator_isolates_windows_and_coalesces_per_window() {
     let (state, mut event_rx) = test_engine_state();
@@ -982,4 +1065,105 @@ fn rejected_tree_insert_drops_outdated_cache_entry() {
     state.append_cached_message_content(conversation_id, MessageId::new(), "x", None);
     state.cache_loaded_tree_if_fresh(tree, stamp);
     assert!(state.cached_tree_clone(conversation_id).is_none());
+}
+
+/// Every user-facing stream must take its response-header deadline from
+/// preferences, so a server that accepts and never answers ends each one.
+#[tokio::test]
+async fn silent_server_ends_chat_arena_and_quick_ask_at_the_preferred_header_deadline() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback listener");
+    let addr = listener.local_addr().expect("local_addr");
+    let server = tokio::spawn(async move {
+        // Hold every socket open without ever writing to it.
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = listener.accept().await {
+            held.push(sock);
+        }
+    });
+
+    let (state, mut rx) = test_engine_state();
+    let mut cfg = ProviderConfig::for_kind(ProviderKind::LmStudio);
+    cfg.base_url = format!("http://{addr}/v1");
+    cfg.enabled = true;
+    state
+        .store
+        .upsert_provider_config(&cfg)
+        .expect("save provider");
+    // Below the range `sanitize` accepts, so that the test stays fast.
+    state.set_cached_preferences(&AppPreferences {
+        response_header_timeout_secs: 1,
+        ..AppPreferences::default()
+    });
+
+    let conversation = Conversation::new("Silent server");
+    let conversation_id = conversation.id;
+    state
+        .store
+        .create_conversation(&conversation)
+        .expect("create conversation");
+    super::turns::handle_send_message(
+        &state,
+        super::turns::SendMessageParams {
+            conversation_id,
+            parent_id: None,
+            content: "ping".into(),
+            attachments: Vec::new(),
+            provider_id: Some(cfg.id),
+            provider: cfg.kind,
+            model_id: "local".into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        },
+    )
+    .await;
+    super::arena::handle_run_arena(
+        &state,
+        "ping".into(),
+        vec![shale_core::ArenaTarget {
+            provider_id: Some(cfg.id),
+            provider_kind: cfg.kind,
+            model_id: "local".into(),
+            params: ModelParams::default(),
+        }],
+    )
+    .await;
+    super::quick_ask::dispatch_run_quick_ask(
+        &state,
+        7,
+        "ping".into(),
+        Some(cfg.id),
+        cfg.kind,
+        "local".into(),
+        ModelParams::default(),
+    );
+
+    let (mut chat, mut arena, mut quick_ask) = (None, None, None);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while chat.is_none() || arena.is_none() || quick_ask.is_none() {
+            match rx.recv().await.expect("event channel open") {
+                CoreEvent::StreamError { error, .. } => chat = Some(error),
+                CoreEvent::ArenaColumnFinished { status, .. } => {
+                    arena = Some(format!("{status:?}"))
+                }
+                CoreEvent::QuickAskError { error, .. } => quick_ask = Some(error),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("a stream ignored the preferred header deadline");
+    for error in [chat, arena, quick_ask].into_iter().flatten() {
+        assert!(
+            error.contains("no response headers within 1s"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.contains("Wait for a model server to respond")
+                && error.contains("Settings → General"),
+            "the error must say where to raise the limit: {error}"
+        );
+    }
+    server.abort();
 }
