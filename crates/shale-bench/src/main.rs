@@ -16,13 +16,14 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use shale_bench::{
     AppTargetSpec, CacheDropPolicy, CiRunConfig, CompareConfig, CompareDataset, CompareRunMode,
-    DEFAULT_SEED, DesktopBudgets, MockFaultInjection, MockServerConfig, NativeLatencyHarnessConfig,
-    SeedConfig, SeedPreset, SoakConfig, compare::apply_target_overrides, export_chatgpt_json,
-    export_portable_json, format_ci_csv, format_ci_markdown, format_compare_csv,
-    format_compare_markdown, format_native_latency_json, format_native_latency_markdown,
-    format_soak_json, format_soak_markdown, load_and_evaluate_capture_file, run_ci_suite,
-    run_comparison, run_native_latency_benchmark, run_soak_benchmark, run_standalone_mock_server,
-    run_working_set_probe, seed_sqlite_database,
+    DEFAULT_SEED, DesktopBudgets, MIN_CONTINUOUS_SCROLL_FRAMES, MIN_KEYSTROKE_SAMPLES,
+    MIN_THREAD_MESSAGES, MockFaultInjection, MockServerConfig, NativeLatencyHarnessConfig,
+    SCROLL_P50_LIMIT_EXPLANATION, SeedConfig, SeedPreset, SoakConfig,
+    compare::apply_target_overrides, export_chatgpt_json, export_portable_json, format_ci_csv,
+    format_ci_markdown, format_compare_csv, format_compare_markdown, format_native_latency_json,
+    format_native_latency_markdown, format_soak_json, format_soak_markdown,
+    load_and_evaluate_capture_file, run_ci_suite, run_comparison, run_native_latency_benchmark,
+    run_soak_benchmark, run_standalone_mock_server, run_working_set_probe, seed_sqlite_database,
 };
 
 #[tokio::main]
@@ -1081,10 +1082,12 @@ fn print_native_latency_help() {
 
 OPTIONS:
     --binary <PATH>             Explicit path to the `shale` binary (defaults to release build)
-    --db <PATH>                 Existing SQLite database to stage (default: seed fresh 10k thread)
+    --db <PATH>                 Existing SQLite database to measure (default: seed fresh 10k thread).
+                                Works on a copy with all saved MCP servers turned off
     --messages <N>              Total messages to seed when --db is omitted [default: 10000]
     --per-chat <M>              Messages per conversation when seeding [default: matches --messages]
-    --min-messages <N>          Minimum active thread messages before probe starts [default: 10000]
+    --min-messages <N>          Active thread messages to wait for before measuring
+                                [default: the seeded thread size, or 1 with --db]
     --seed <U64>                Deterministic PRNG seed for generated SQLite thread
     --keystrokes <N>            Single-character ordinary keystrokes to measure [default: 20]
     --keystroke-warmup <N>      Discarded warmup keystrokes before measuring [default: 4]
@@ -1096,9 +1099,17 @@ OPTIONS:
                                 (0 = on the display tick, never a PASS) [default: 13]
     --stall-threshold-ms <MS>   Active continuous-scroll stall threshold in ms [default: 12.0]
     --timeout-ms <MS>           Max wall-clock wait for capture completion [default: 60000]
-    --from-capture <PATH>       Evaluate an existing `SHALE_BENCH_LATENCY_OUT` JSON file offline
+    --from-capture <PATH>       Evaluate an existing `SHALE_BENCH_LATENCY_OUT` JSON file offline.
+                                The report describes the capture, not this computer
     --out, --out-json <PATH>    Write full native-latency JSON report
     --out-md <PATH>             Write publication-grade Markdown latency & stall report
-    --fail-on-budget            Exit non-zero unless the verdict is PASS (FAIL and INCOMPLETE both fail)"
+    --fail-on-budget            Exit non-zero unless the verdict is PASS (FAIL and INCOMPLETE both fail)
+
+VERDICT:
+    INCOMPLETE below {MIN_THREAD_MESSAGES} messages, {MIN_KEYSTROKE_SAMPLES} keystrokes or {MIN_CONTINUOUS_SCROLL_FRAMES} scroll frames, when the display
+    refresh rate is unknown or too slow, and when the system held back frames (window in the
+    background, Low Power Mode, heat).
+    The scroll median may be up to 8.5 ms for the 8.3 ms target:
+    {SCROLL_P50_LIMIT_EXPLANATION}"
     );
 }

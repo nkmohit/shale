@@ -1201,14 +1201,17 @@ fn app_runtime_gates_partial_crash_mock_handles_non_ascii_directory() {
 
 fn build_fixture_native_capture(passing: bool) -> shale_ui::NativeLatencyCapture {
     let keystroke_present: Vec<f64> = if passing {
-        vec![6.4, 7.2, 7.9, 8.3, 8.8, 9.1]
+        [6.4, 7.2, 7.9, 8.3, 9.1].repeat(4)
     } else {
-        vec![21.5, 22.1, 23.8, 26.3, 22.4, 24.0]
+        [21.5, 22.1, 23.8, 26.3, 24.0].repeat(4)
     };
     let continuous_intervals: Vec<f64> = if passing {
-        vec![1_000.0 / 120.0; 8]
+        vec![1_000.0 / 120.0; 120]
     } else {
-        vec![8.3, 8.3, 18.9, 8.3, 25.1, 8.3, 8.4, 8.3]
+        let mut intervals = vec![8.3; 120];
+        intervals[2] = 18.9;
+        intervals[4] = 25.1;
+        intervals
     };
 
     let keystroke_samples: Vec<shale_ui::NativeLatencySample> = keystroke_present
@@ -1254,6 +1257,7 @@ fn build_fixture_native_capture(passing: bool) -> shale_ui::NativeLatencyCapture
 
     shale_ui::NativeLatencyCapture {
         schema_version: shale_ui::NATIVE_LATENCY_SCHEMA_VERSION,
+        captured_at_utc: "2026-01-02T03:04:05Z".to_owned(),
         clock_domain: "std::time::Instant".to_owned(),
         present_boundary_method: shale_ui::PRESENT_BOUNDARY_METHOD.to_owned(),
         platform: std::env::consts::OS.to_owned(),
@@ -1264,6 +1268,7 @@ fn build_fixture_native_capture(passing: bool) -> shale_ui::NativeLatencyCapture
         viewport_height_px: 900.0,
         display_refresh_interval_ms: Some(8.333),
         display_refresh_hz: Some(120.0),
+        system_frame_limits: Vec::new(),
         keystroke_dispatch_mode: "window_dispatch_keystroke".to_owned(),
         scroll_dispatch_mode: "window_scroll_event".to_owned(),
         config: shale_ui::NativeLatencyBenchConfig::default(),
@@ -1275,12 +1280,12 @@ fn build_fixture_native_capture(passing: bool) -> shale_ui::NativeLatencyCapture
         continuous_scroll: shale_ui::ContinuousScrollCapture {
             frames_driven: continuous_intervals.len(),
             frame_intervals_ms: continuous_intervals,
-            frame_cpu_ms: vec![1.1; 8],
+            frame_cpu_ms: vec![1.1; 120],
             stall_threshold_ms: 12.0,
             dropped_frame_threshold_ms: 12.5,
             stalls_over_threshold: stalls_over,
             estimated_dropped_frames: stalls_over,
-            scroll_position_changes: 8,
+            scroll_position_changes: 120,
             active_stalls,
         },
     }
@@ -1342,7 +1347,7 @@ fn native_latency_harness_seeds_isolated_db_passes_env_vars_and_evaluates_captur
     assert!(report.evaluation.passed);
     assert!(report.cold_start_first_frame_ms.is_some());
     assert_eq!(report.capture.message_count, 10_000);
-    assert_eq!(report.metrics.keystroke_correlated, 6);
+    assert_eq!(report.metrics.keystroke_correlated, 20);
     assert_eq!(report.metrics.discrete_scroll_correlated, 4);
 
     let json = format_native_latency_json(&report).expect("json report");
@@ -1351,7 +1356,7 @@ fn native_latency_harness_seeds_isolated_db_passes_env_vars_and_evaluates_captur
 
     let md = format_native_latency_markdown(&report);
     assert!(md.contains("Keystroke -> Frame Presented"));
-    assert!(md.contains("Continuous 10k Scroll Frame Interval (Active Only)"));
+    assert!(md.contains("Continuous Scroll Frame Interval, 10000 Messages (Active Only)"));
     assert!(md.contains("CPU-Only Timing Breakdown (Strictly Separate from Presentation)"));
 }
 
@@ -1363,7 +1368,8 @@ fn native_latency_harness_errors_honestly_when_capture_is_missing() {
     let mock_bin = {
         use std::os::unix::fs::PermissionsExt;
         let script = dir.path().join("mock_shale_no_output.sh");
-        fs::write(&script, "#!/bin/sh\nexit 0\n").expect("write mock script");
+        fs::write(&script, "#!/bin/sh\necho 'capture write failed'\nexit 0\n")
+            .expect("write mock script");
         let mut perms = fs::metadata(&script).expect("meta").permissions();
         perms.set_mode(0o755);
         fs::set_permissions(&script, perms).expect("chmod +x");
@@ -1373,7 +1379,11 @@ fn native_latency_harness_errors_honestly_when_capture_is_missing() {
     #[cfg(target_os = "windows")]
     let mock_bin = {
         let script = dir.path().join("mock_shale_no_output.cmd");
-        fs::write(&script, "@echo off\r\nexit /b 0\r\n").expect("write mock cmd");
+        fs::write(
+            &script,
+            "@echo off\r\necho capture write failed\r\nexit /b 0\r\n",
+        )
+        .expect("write mock cmd");
         script
     };
 
@@ -1392,6 +1402,11 @@ fn native_latency_harness_errors_honestly_when_capture_is_missing() {
         .expect_err("missing capture file must return explicit error");
     assert!(
         err.to_string().contains("was not written"),
+        "unexpected error: {err}"
+    );
+    // The app logs to stdout, so the reason must survive from there.
+    assert!(
+        err.to_string().contains("capture write failed"),
         "unexpected error: {err}"
     );
 }

@@ -39,15 +39,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    App, Bounds, Keystroke, ListOffset, Modifiers, Pixels, PlatformInput, ScrollDelta, ScrollEvent,
-    ScrollSource, TouchPhase, WeakEntity, Window, point, px,
+    App, Bounds, Keystroke, ListOffset, Modifiers, Pixels, PlatformInput, PowerMode, ScrollDelta,
+    ScrollEvent, ScrollSource, ThermalState, TouchPhase, WeakEntity, Window, point, px,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::views::ShaleRootView;
 
 /// Schema version for serialized [`NativeLatencyCapture`] JSON payloads.
-pub const NATIVE_LATENCY_SCHEMA_VERSION: u32 = 2;
+pub const NATIVE_LATENCY_SCHEMA_VERSION: u32 = 3;
 
 /// Default number of single-character keystroke samples (matches #362).
 pub const DEFAULT_KEYSTROKE_SAMPLES: usize = 20;
@@ -344,10 +344,43 @@ pub struct ContinuousScrollCapture {
     pub active_stalls: Vec<ActiveScrollStall>,
 }
 
+/// Condition under which GPUI itself holds back frames, whatever the app does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemFrameLimit {
+    /// The window was in the background.
+    WindowInactive,
+    /// The operating system was in Low Power Mode.
+    LowPowerMode,
+    /// The operating system reported serious or critical thermal pressure.
+    ThermalPressure,
+}
+
+/// The limits that GPUI applies to a window in the given state.
+fn system_frame_limits(
+    window_active: bool,
+    power_mode: PowerMode,
+    thermal_state: ThermalState,
+) -> impl Iterator<Item = SystemFrameLimit> {
+    let hot = matches!(
+        thermal_state,
+        ThermalState::Serious | ThermalState::Critical
+    );
+    [
+        (!window_active).then_some(SystemFrameLimit::WindowInactive),
+        (power_mode == PowerMode::LowPower).then_some(SystemFrameLimit::LowPowerMode),
+        hot.then_some(SystemFrameLimit::ThermalPressure),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 /// Complete native-window latency and frame-presentation capture emitted by [`ShaleRootView`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NativeLatencyCapture {
     pub schema_version: u32,
+    /// When the measurement finished, as an RFC 3339 UTC timestamp.
+    pub captured_at_utc: String,
     pub clock_domain: String,
     pub present_boundary_method: String,
     pub platform: String,
@@ -358,6 +391,8 @@ pub struct NativeLatencyCapture {
     pub viewport_height_px: f32,
     pub display_refresh_interval_ms: Option<f64>,
     pub display_refresh_hz: Option<f64>,
+    /// Every limit seen on at least one measured frame.
+    pub system_frame_limits: Vec<SystemFrameLimit>,
     pub keystroke_dispatch_mode: String,
     pub scroll_dispatch_mode: String,
     pub config: NativeLatencyBenchConfig,
@@ -417,6 +452,18 @@ enum ProbeStage {
     Completed,
 }
 
+impl ProbeStage {
+    /// Warmup is left out: the window may still be waiting for its activation there.
+    const fn is_measured(self) -> bool {
+        matches!(
+            self,
+            Self::KeystrokeMeasured { .. }
+                | Self::DiscreteScrollMeasured { .. }
+                | Self::ContinuousScroll { .. }
+        )
+    }
+}
+
 /// Pure in-window state shared between [`ShaleRootView`] and its opt-in paint probe canvas.
 struct ProbeShared {
     config: NativeLatencyBenchConfig,
@@ -449,6 +496,7 @@ struct ProbeShared {
     // Captured environment metadata
     display_refresh_interval_ms: Option<f64>,
     display_refresh_hz: Option<f64>,
+    system_frame_limits: Vec<SystemFrameLimit>,
     viewport_width_px: f32,
     viewport_height_px: f32,
     message_count: usize,
@@ -501,6 +549,7 @@ impl NativeLatencyProbe {
                 continuous_active_stalls: Vec::new(),
                 display_refresh_interval_ms: None,
                 display_refresh_hz: None,
+                system_frame_limits: Vec::new(),
                 viewport_width_px: 0.0,
                 viewport_height_px: 0.0,
                 message_count: 0,
@@ -676,6 +725,17 @@ impl NativeLatencyProbe {
             s.scheduled_frame = false;
             if s.stage == ProbeStage::Completed {
                 return;
+            }
+            if s.stage.is_measured() {
+                for limit in system_frame_limits(
+                    window.is_window_active(),
+                    cx.power_mode(),
+                    cx.thermal_state(),
+                ) {
+                    if !s.system_frame_limits.contains(&limit) {
+                        s.system_frame_limits.push(limit);
+                    }
+                }
             }
             // GPUI runs these callbacks at the start of a display tick, before it draws.
             if let Some(pending) = s.pending.as_mut() {
@@ -1362,6 +1422,8 @@ impl NativeLatencyProbe {
 
             let capture = NativeLatencyCapture {
                 schema_version: NATIVE_LATENCY_SCHEMA_VERSION,
+                captured_at_utc: chrono::Utc::now()
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 clock_domain: "std::time::Instant".to_owned(),
                 present_boundary_method: PRESENT_BOUNDARY_METHOD.to_owned(),
                 platform: std::env::consts::OS.to_owned(),
@@ -1376,6 +1438,7 @@ impl NativeLatencyProbe {
                 viewport_height_px: s.viewport_height_px,
                 display_refresh_interval_ms: s.display_refresh_interval_ms,
                 display_refresh_hz: s.display_refresh_hz,
+                system_frame_limits: s.system_frame_limits.clone(),
                 keystroke_dispatch_mode: if s.keystroke_used_fallback {
                     "composer_state_fallback".to_owned()
                 } else {
@@ -1632,9 +1695,29 @@ mod tests {
     }
 
     #[test]
+    fn system_frame_limits_match_the_states_that_gpui_throttles() {
+        let limits = |active, power, thermal| -> Vec<SystemFrameLimit> {
+            system_frame_limits(active, power, thermal).collect()
+        };
+        assert!(limits(true, PowerMode::Unknown, ThermalState::Fair).is_empty());
+        assert_eq!(
+            limits(true, PowerMode::LowPower, ThermalState::Nominal),
+            [SystemFrameLimit::LowPowerMode]
+        );
+        assert_eq!(
+            limits(false, PowerMode::Balanced, ThermalState::Serious),
+            [
+                SystemFrameLimit::WindowInactive,
+                SystemFrameLimit::ThermalPressure
+            ]
+        );
+    }
+
+    #[test]
     fn capture_round_trips_through_serde_json() {
         let capture = NativeLatencyCapture {
             schema_version: NATIVE_LATENCY_SCHEMA_VERSION,
+            captured_at_utc: "2026-01-02T03:04:05Z".to_owned(),
             clock_domain: "std::time::Instant".to_owned(),
             present_boundary_method: PRESENT_BOUNDARY_METHOD.to_owned(),
             platform: "macos".to_owned(),
@@ -1645,6 +1728,7 @@ mod tests {
             viewport_height_px: 900.0,
             display_refresh_interval_ms: Some(8.333),
             display_refresh_hz: Some(120.0),
+            system_frame_limits: vec![SystemFrameLimit::LowPowerMode],
             keystroke_dispatch_mode: "window_dispatch_keystroke".to_owned(),
             scroll_dispatch_mode: "window_scroll_event".to_owned(),
             config: NativeLatencyBenchConfig::default(),
@@ -1764,6 +1848,11 @@ mod tests {
             max_wait_frames_per_input: 16,
         };
 
+        // The other probe test leaves its window in the background.
+        cx.update_window(handle.into(), |_, window, _| window.activate_window())
+            .expect("activate window");
+        cx.run_until_parked();
+
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             view.update(cx, |v, cx| {
@@ -1806,6 +1895,8 @@ mod tests {
 
         assert_eq!(report.schema_version, NATIVE_LATENCY_SCHEMA_VERSION);
         assert_eq!(report.clock_domain, "std::time::Instant");
+        assert!(report.captured_at_utc.ends_with('Z'));
+        assert!(report.system_frame_limits.is_empty(), "{report:?}");
         assert_eq!(report.message_count, 10_000);
         assert_eq!(report.keystroke_dispatch_mode, "window_dispatch_keystroke");
         assert_eq!(report.scroll_dispatch_mode, "window_scroll_event");
@@ -1946,6 +2037,10 @@ mod tests {
             .clone()
             .expect("capture emitted after async ConversationLoaded");
         assert_eq!(report.message_count, expected_msgs);
+        assert_eq!(
+            report.system_frame_limits,
+            [SystemFrameLimit::WindowInactive]
+        );
         assert_eq!(report.keystroke_samples.len(), 3);
         assert!(report.characters_in_order);
         assert_eq!(report.discrete_scroll_samples.len(), 2);

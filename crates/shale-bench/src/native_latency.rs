@@ -18,11 +18,14 @@
 //!    and emits structured JSON and Markdown reports.
 //!
 //! The verdict is `PASS`, `FAIL` or `INCOMPLETE` ([`NativeLatencyVerdict`]). A run is
-//! `INCOMPLETE` when it cannot prove either: input bypassed GPUI dispatch, the thread did not
-//! scroll, or the display refreshes too slowly (or at an unknown rate) to show the target.
+//! `INCOMPLETE` when it cannot prove either: the thread or the number of samples was smaller than
+//! the targets describe ([`MIN_THREAD_MESSAGES`], [`MIN_KEYSTROKE_SAMPLES`],
+//! [`MIN_CONTINUOUS_SCROLL_FRAMES`]), input bypassed GPUI dispatch, the thread did not scroll, the
+//! system held back frames (background window, Low Power Mode, heat), or the display refreshes too
+//! slowly, or at an unknown rate, to show the target.
 
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -32,7 +35,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use shale_ui::{
     KEYSTROKE_DISPATCH_NATIVE, NativeLatencyBenchConfig, NativeLatencyCapture, NativeLatencySample,
-    SCROLL_DISPATCH_NATIVE, dropped_frame_threshold_ms,
+    SCROLL_DISPATCH_NATIVE, SystemFrameLimit, dropped_frame_threshold_ms,
 };
 use tempfile::TempDir;
 
@@ -44,6 +47,7 @@ use crate::hardware::{
 use crate::runner::resolve_release_binary_path;
 use crate::seed::{DEFAULT_SEED, SeedConfig, seed_sqlite_database};
 use crate::stats::SummaryStats;
+use crate::ui_gates::read_log_tail;
 
 /// Environment variable consumed by `shale` to write the native latency capture JSON.
 pub const SHALE_BENCH_LATENCY_OUT_ENV: &str = "SHALE_BENCH_LATENCY_OUT";
@@ -57,8 +61,20 @@ pub const SHALE_BENCH_READY_FILE_ENV: &str = "SHALE_BENCH_READY_FILE";
 /// Default timeout in ms waiting for a native latency benchmark run to complete.
 pub const DEFAULT_NATIVE_LATENCY_TIMEOUT_MS: u64 = 60_000;
 
+/// Smallest thread that the hardware targets describe (#362). A shorter one is `INCOMPLETE`.
+pub const MIN_THREAD_MESSAGES: usize = 10_000;
+
+/// Fewest keystrokes that can prove or miss the target (the #362 workload).
+pub const MIN_KEYSTROKE_SAMPLES: usize = 20;
+
+/// Fewest continuous-scroll frames that can prove or miss the target.
+pub const MIN_CONTINUOUS_SCROLL_FRAMES: usize = 120;
+
 /// Relative timer tolerance on the continuous-scroll median, see [`scroll_p50_limit_ms`].
 const SCROLL_P50_TOLERANCE: f64 = 0.02;
+
+/// Why [`scroll_p50_limit_ms`] is above the documented budget, for the report and `--help`.
+pub const SCROLL_P50_LIMIT_EXPLANATION: &str = "a perfect 120 Hz display shows a frame every 8.333 ms, and 2% is added for timer jitter. A dropped frame takes about 16.7 ms, so this cannot hide one.";
 
 /// Highest median frame interval accepted as meeting `budget_ms`.
 ///
@@ -243,10 +259,15 @@ pub struct NativeLatencyBudgetEvaluation {
 /// Full native-window latency & 10k-scroll presentation report produced by `shale-bench native-latency`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NativeLatencyReport {
-    pub hardware: HardwareInfo,
-    pub software_rasterizer: bool,
-    pub binary_path: String,
-    pub seed: u64,
+    /// Host that ran the measurement. `None` for a capture evaluated offline, which records only
+    /// its platform and architecture.
+    pub hardware: Option<HardwareInfo>,
+    /// `None` when the measuring host is unknown.
+    pub software_rasterizer: Option<bool>,
+    /// Measured binary, or `None` for a capture evaluated offline.
+    pub binary_path: Option<String>,
+    /// Seed of the generated thread. `None` for an existing database or an offline capture.
+    pub seed: Option<u64>,
     pub cold_start_first_frame_ms: Option<f64>,
     pub metrics: NativeLatencyMetrics,
     pub evaluation: NativeLatencyBudgetEvaluation,
@@ -277,16 +298,21 @@ fn correlated_metric_stats(
 
 /// Evaluates a raw [`NativeLatencyCapture`] against hardware desktop budgets and computes
 /// separated presentation vs CPU-only percentile summaries.
+///
+/// `hardware` must describe the host that produced the capture, so pass `None` if that is not
+/// certain.
 #[must_use]
 pub fn evaluate_native_latency_capture(
     capture: NativeLatencyCapture,
-    hardware: HardwareInfo,
-    binary_path: String,
-    seed: u64,
+    hardware: Option<HardwareInfo>,
+    binary_path: Option<String>,
+    seed: Option<u64>,
     cold_start_first_frame_ms: Option<f64>,
     desktop_budgets: DesktopBudgets,
 ) -> NativeLatencyReport {
-    let software_rasterizer = is_software_rasterizer_env(&hardware.gpu_and_display);
+    let software_rasterizer = hardware
+        .as_ref()
+        .map(|host| is_software_rasterizer_env(&host.gpu_and_display));
 
     let keystroke_total = capture.keystroke_samples.len();
     let keystroke_correlated = capture
@@ -378,9 +404,44 @@ pub fn evaluate_native_latency_capture(
         .display_refresh_interval_ms
         .filter(|ms| ms.is_finite() && *ms > 0.0);
 
-    // Keystrokes.
+    // Conditions that leave the timings of the whole run unproven, whether good or bad.
     let mut failure_reasons = Vec::new();
     let mut incomplete_reasons = Vec::new();
+    if capture.message_count < MIN_THREAD_MESSAGES {
+        incomplete_reasons.push(format!(
+            "the measured thread had only {} messages, the targets need at least {MIN_THREAD_MESSAGES}",
+            capture.message_count
+        ));
+    }
+    // X11 reports no rate and paces frames by a timer that may not match the window's display.
+    if refresh_interval_ms.is_none() {
+        incomplete_reasons.push("the display refresh rate is unknown".to_owned());
+    }
+    for limit in &capture.system_frame_limits {
+        incomplete_reasons.push(
+            match limit {
+                SystemFrameLimit::WindowInactive => {
+                    "the window was in the background, where frames are held back"
+                }
+                SystemFrameLimit::LowPowerMode => {
+                    "the system was in Low Power Mode, where frames are held back"
+                }
+                SystemFrameLimit::ThermalPressure => {
+                    "the system was too hot, so frames were held back"
+                }
+            }
+            .to_owned(),
+        );
+    }
+    let run_unproven = !incomplete_reasons.is_empty();
+
+    // Keystrokes.
+    let keystrokes_unproven = run_unproven || keystroke_total < MIN_KEYSTROKE_SAMPLES;
+    if keystroke_total < MIN_KEYSTROKE_SAMPLES {
+        incomplete_reasons.push(format!(
+            "only {keystroke_total} keystrokes were measured, the target needs at least {MIN_KEYSTROKE_SAMPLES}"
+        ));
+    }
     let keystroke_ordered = capture.characters_in_order;
     if !keystroke_ordered {
         failure_reasons.push(format!(
@@ -390,7 +451,7 @@ pub fn evaluate_native_latency_capture(
     }
 
     let keystroke_all_correlated = keystroke_total > 0 && keystroke_correlated == keystroke_total;
-    if !keystroke_all_correlated {
+    if keystroke_correlated < keystroke_total {
         failure_reasons.push(format!(
             "only {keystroke_correlated}/{keystroke_total} keystrokes correlated with presented frames"
         ));
@@ -413,34 +474,30 @@ pub fn evaluate_native_latency_capture(
     let keystroke_p95_budget_ms = desktop_budgets.keystroke_to_glyph_p95_ms;
     let keystroke_present_within_budget = keystroke_input_to_present_ms
         .is_some_and(|s| s.p95.is_finite() && s.p95 <= keystroke_p95_budget_ms);
-    if !keystroke_present_within_budget {
-        match (keystroke_input_to_present_ms, keystroke_app_latency_ms) {
-            (Some(present), Some(app)) => {
-                let miss = format!(
-                    "keystroke-to-present p95 {:.2} ms exceeded {keystroke_p95_budget_ms:.1} ms hardware target (p50 {:.2} ms, p95 without the display refresh wait {:.2} ms)",
-                    present.p95, present.p50, app.p95
-                );
-                match refresh_interval_ms {
-                    None => incomplete_reasons.push(format!(
-                        "{miss}; the display refresh interval is unknown, so its share cannot be separated"
-                    )),
-                    // Input arrives at any point of the refresh cycle, so the p95 wait alone
-                    // is 95% of an interval. Where that exceeds the target (60 Hz), no app
-                    // could meet it, and only the app's own share can be judged.
-                    Some(interval_ms)
-                        if interval_ms * 0.95 > keystroke_p95_budget_ms
-                            && app.p95 <= keystroke_p95_budget_ms =>
-                    {
-                        incomplete_reasons.push(format!(
-                            "{miss}; a {:.0} Hz display cannot show the target, measure on 120 Hz or faster",
-                            1_000.0 / interval_ms
-                        ));
-                    }
-                    Some(_) => failure_reasons.push(miss),
-                }
+    // Without any correlated sample, the count or the correlation above is already reported.
+    if !keystroke_present_within_budget
+        && let (Some(present), Some(app)) =
+            (keystroke_input_to_present_ms, keystroke_app_latency_ms)
+    {
+        let miss = format!(
+            "keystroke-to-present p95 {:.2} ms exceeded {keystroke_p95_budget_ms:.1} ms hardware target (p50 {:.2} ms, p95 without the display refresh wait {:.2} ms)",
+            present.p95, present.p50, app.p95
+        );
+        match refresh_interval_ms {
+            _ if keystrokes_unproven => incomplete_reasons.push(miss),
+            // Input arrives at any point of the refresh cycle, so the p95 wait alone
+            // is 95% of an interval. Where that exceeds the target (60 Hz), no app
+            // could meet it, and only the app's own share can be judged.
+            Some(interval_ms)
+                if interval_ms * 0.95 > keystroke_p95_budget_ms
+                    && app.p95 <= keystroke_p95_budget_ms =>
+            {
+                incomplete_reasons.push(format!(
+                    "{miss}; a {:.0} Hz display cannot show the target, measure on 120 Hz or faster",
+                    1_000.0 / interval_ms
+                ));
             }
-            _ => failure_reasons
-                .push("no correlated keystroke-to-present samples captured".to_owned()),
+            _ => failure_reasons.push(miss),
         }
     }
     let keystroke_verdict = NativeLatencyVerdict::from_findings(
@@ -459,6 +516,13 @@ pub fn evaluate_native_latency_capture(
     // Continuous scroll.
     let mut scroll_failures = Vec::new();
     let mut scroll_incomplete = Vec::new();
+    let frames_measured = capture.continuous_scroll.frame_intervals_ms.len();
+    let scroll_unproven = run_unproven || frames_measured < MIN_CONTINUOUS_SCROLL_FRAMES;
+    if frames_measured < MIN_CONTINUOUS_SCROLL_FRAMES {
+        scroll_incomplete.push(format!(
+            "only {frames_measured} continuous-scroll frames were measured, the target needs at least {MIN_CONTINUOUS_SCROLL_FRAMES}"
+        ));
+    }
     if capture.scroll_dispatch_mode != SCROLL_DISPATCH_NATIVE {
         scroll_incomplete.push(format!(
             "scrolling did not go through GPUI wheel events (mode `{}`)",
@@ -507,33 +571,27 @@ pub fn evaluate_native_latency_capture(
         }
         // A display slower than the target paces even a perfect app over it. That leaves the
         // target unproven as long as the app kept up with the display.
-        let display_explains_misses = match refresh_interval_ms {
-            None => true,
-            Some(interval_ms) => {
-                interval_ms > scroll_p50_limit_ms
-                    && s.p95 <= dropped_frame_threshold_ms(refresh_interval_ms)
-                    && continuous_scroll_zero_active_stalls
-            }
-        };
-        if display_explains_misses {
-            let display = refresh_interval_ms.map_or_else(
-                || "the display refresh interval is unknown".to_owned(),
-                |ms| format!("the display refreshes at only {:.0} Hz", 1_000.0 / ms),
-            );
+        let slow_display_ms = refresh_interval_ms.filter(|interval_ms| {
+            *interval_ms > scroll_p50_limit_ms
+                && s.p95 <= dropped_frame_threshold_ms(refresh_interval_ms)
+                && continuous_scroll_zero_active_stalls
+        });
+        if scroll_unproven {
+            scroll_incomplete.extend(scroll_misses);
+        } else if let Some(interval_ms) = slow_display_ms {
+            let refresh_hz = 1_000.0 / interval_ms;
             scroll_incomplete.extend(
-                scroll_misses
-                    .into_iter()
-                    .map(|miss| format!("{miss}; {display}")),
+                scroll_misses.into_iter().map(|miss| {
+                    format!("{miss}; the display refreshes at only {refresh_hz:.0} Hz")
+                }),
             );
         } else {
             scroll_failures.extend(scroll_misses);
         }
-    } else {
-        scroll_failures.push("no continuous scroll frame intervals captured".to_owned());
     }
     let continuous_scroll_verdict = NativeLatencyVerdict::from_findings(
         !scroll_failures.is_empty(),
-        !scroll_incomplete.is_empty(),
+        run_unproven || !scroll_incomplete.is_empty(),
     );
     failure_reasons.extend(scroll_failures);
     incomplete_reasons.extend(scroll_incomplete);
@@ -584,6 +642,19 @@ fn native_latency_seed_config(config: &NativeLatencyHarnessConfig) -> SeedConfig
     }
 }
 
+/// Turns off every MCP server saved in the staged copy. The app starts enabled servers at launch
+/// with their stored credentials, which a benchmark must not do.
+fn disable_mcp_servers(staged: &Path) -> Result<()> {
+    let disable = || -> rusqlite::Result<()> {
+        let db = rusqlite::Connection::open(staged)?;
+        if db.table_exists(None, "mcp_servers")? {
+            db.execute("UPDATE mcp_servers SET enabled = 0", [])?;
+        }
+        Ok(())
+    };
+    disable().context("failed disabling the MCP servers in the copied benchmark database")
+}
+
 /// Puts the benchmark database into the isolated profile: a copy of `--db`, or a fresh seed.
 fn stage_database(config: &NativeLatencyHarnessConfig, data_dir: &Path) -> Result<PathBuf> {
     if let Some(existing) = &config.db_path {
@@ -597,6 +668,7 @@ fn stage_database(config: &NativeLatencyHarnessConfig, data_dir: &Path) -> Resul
         let staged = data_dir.join("scroll.db");
         // Its WAL may hold recent messages that were never checkpointed into the main file.
         copy_sqlite_with_sidecars(existing, &staged)?;
+        disable_mcp_servers(&staged)?;
         Ok(staged)
     } else {
         let seeded_path = data_dir.join("scroll.db");
@@ -607,7 +679,8 @@ fn stage_database(config: &NativeLatencyHarnessConfig, data_dir: &Path) -> Resul
 }
 
 /// Loads a previously written [`NativeLatencyCapture`] JSON file and evaluates it into a full
-/// [`NativeLatencyReport`].
+/// [`NativeLatencyReport`]. The capture may come from another computer, so nothing about the
+/// current host goes into the report.
 pub fn load_and_evaluate_capture_file(
     capture_path: &Path,
     desktop_budgets: DesktopBudgets,
@@ -624,12 +697,11 @@ pub fn load_and_evaluate_capture_file(
             capture_path.display()
         )
     })?;
-    let hardware = HardwareInfo::detect();
     Ok(evaluate_native_latency_capture(
         capture,
-        hardware,
-        capture_path.display().to_string(),
-        DEFAULT_SEED,
+        None,
+        None,
+        None,
         None,
         desktop_budgets,
     ))
@@ -687,6 +759,14 @@ pub fn run_native_latency_with_binary(
     let probe_cfg_json = serde_json::to_string(&config.probe.clone().sanitized())
         .context("failed serializing NativeLatencyBenchConfig")?;
 
+    // The app logs to stdout and panics go to stderr, so both share one file.
+    let app_log_path = root.join("app.log");
+    let app_log = File::create(&app_log_path)
+        .with_context(|| format!("failed creating {}", app_log_path.display()))?;
+    let app_stderr = app_log
+        .try_clone()
+        .context("failed sharing the app log between stdout and stderr")?;
+
     let mut cmd = Command::new(binary_path);
     cmd.arg("--db").arg(&effective_db_path);
     cmd.args(&config.extra_args);
@@ -701,8 +781,8 @@ pub fn run_native_latency_with_binary(
         .env(SHALE_BENCH_LATENCY_OUT_ENV, &capture_file)
         .env(SHALE_BENCH_LATENCY_CONFIG_ENV, &probe_cfg_json)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .stdout(app_log)
+        .stderr(app_stderr);
 
     let launch_t0 = Instant::now();
     let mut child = cmd.spawn().with_context(|| {
@@ -744,19 +824,19 @@ pub fn run_native_latency_with_binary(
         terminate_process_tree(pid);
         let _ = child.kill();
     }
-    let output = child.wait_with_output().ok();
+    let _ = child.wait();
 
     if !capture_ready {
-        let stderr_tail = output
-            .as_ref()
-            .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "no stderr output".to_owned());
+        let output_tail = match read_log_tail(&app_log_path) {
+            Ok(tail) if tail.trim().is_empty() => "no app output".to_owned(),
+            Ok(tail) => format!("app output:\n{tail}"),
+            Err(err) => format!("app output could not be read: {err}"),
+        };
         bail!(
-            "native-latency capture file '{}' was not written within {} ms (stderr: {})",
+            "native-latency capture file '{}' was not written within {} ms; {}",
             capture_file.display(),
             config.timeout_ms,
-            stderr_tail
+            output_tail
         );
     }
 
@@ -775,9 +855,9 @@ pub fn run_native_latency_with_binary(
 
     Ok(evaluate_native_latency_capture(
         capture,
-        hardware,
-        binary_path.display().to_string(),
-        config.seed,
+        Some(hardware),
+        Some(binary_path.display().to_string()),
+        config.db_path.is_none().then_some(config.seed),
         cold_start_first_frame_ms,
         config.desktop_budgets,
     ))
@@ -795,14 +875,13 @@ pub fn format_native_latency_json(report: &NativeLatencyReport) -> Result<String
 /// keeping CPU-only measurements strictly separate from native frame-presentation timings.
 #[must_use]
 pub fn format_native_latency_markdown(report: &NativeLatencyReport) -> String {
-    let hw = &report.hardware;
     let cap = &report.capture;
     let m = &report.metrics;
     let ev = &report.evaluation;
 
     let mut md = String::with_capacity(4096);
-    md.push_str("# Shale Native Keystroke & 10k Scroll Presentation Latency Report\n\n");
-    if report.software_rasterizer {
+    md.push_str("# Shale Native Keystroke & Scroll Presentation Latency Report\n\n");
+    if report.software_rasterizer == Some(true) {
         md.push_str(
             "> **Environment Notice:** Captured under a **software rasterizer** (`Xvfb`/Lavapipe). Presentation timings reflect software rendering rather than hardware Metal/Vulkan/DirectX GPUs.\n\n",
         );
@@ -811,14 +890,24 @@ pub fn format_native_latency_markdown(report: &NativeLatencyReport) -> String {
     md.push_str("## Host, Display & Instrumentation Disclosure\n\n");
     md.push_str("| Property | Value |\n");
     md.push_str("| --- | --- |\n");
-    let _ = writeln!(md, "| Timestamp (UTC) | `{}` |", hw.timestamp_utc);
-    let _ = writeln!(md, "| Operating System | {} (`{}`) |", hw.os, hw.kernel);
-    let _ = writeln!(md, "| Architecture | `{}` |", hw.arch);
-    let _ = writeln!(md, "| CPU | {} |", hw.cpu_summary());
-    let _ = writeln!(md, "| System RAM | {} MiB |", hw.total_ram_mb);
-    let _ = writeln!(md, "| Graphics / Display | {} |", hw.gpu_and_display);
+    let _ = writeln!(md, "| Captured At (UTC) | `{}` |", cap.captured_at_utc);
+    if let Some(hw) = &report.hardware {
+        let _ = writeln!(md, "| Operating System | {} (`{}`) |", hw.os, hw.kernel);
+        let _ = writeln!(md, "| Architecture | `{}` |", cap.arch);
+        let _ = writeln!(md, "| CPU | {} |", hw.cpu_summary());
+        let _ = writeln!(md, "| System RAM | {} MiB |", hw.total_ram_mb);
+        let _ = writeln!(md, "| Graphics / Display | {} |", hw.gpu_and_display);
+    } else {
+        let _ = writeln!(md, "| Operating System | `{}` |", cap.platform);
+        let _ = writeln!(md, "| Architecture | `{}` |", cap.arch);
+        md.push_str(
+            "| CPU, RAM & Graphics | unknown (evaluated offline, the capture does not record them) |\n",
+        );
+    }
     let _ = writeln!(md, "| Build Profile | `{}` |", cap.build_profile);
-    let _ = writeln!(md, "| Target Binary | `{}` |", report.binary_path);
+    if let Some(binary_path) = &report.binary_path {
+        let _ = writeln!(md, "| Target Binary | `{binary_path}` |");
+    }
     let _ = writeln!(md, "| Active Thread Messages | {} |", cap.message_count);
     let _ = writeln!(
         md,
@@ -920,13 +1009,26 @@ pub fn format_native_latency_markdown(report: &NativeLatencyReport) -> String {
     );
     write_stats_row(
         &mut md,
-        "Continuous 10k Scroll Frame Interval (Active Only)",
+        &format!(
+            "Continuous Scroll Frame Interval, {} Messages (Active Only)",
+            cap.message_count
+        ),
         m.continuous_scroll_frame_interval_ms,
         &format!(
             "p50 <= {:.1} ms (limit {:.2} ms) & p95 <= {:.1} ms",
             ev.scroll_p50_budget_ms, ev.scroll_p50_limit_ms, ev.scroll_p95_budget_ms
         ),
         ev.continuous_scroll_verdict.label(),
+    );
+
+    let _ = writeln!(
+        md,
+        "\nThe scroll median is checked against {:.2} ms, not {:.1} ms: {}",
+        ev.scroll_p50_limit_ms, ev.scroll_p50_budget_ms, SCROLL_P50_LIMIT_EXPLANATION
+    );
+    let _ = writeln!(
+        md,
+        "\nA `PASS` or a missed target needs at least {MIN_THREAD_MESSAGES} messages, {MIN_KEYSTROKE_SAMPLES} keystrokes and {MIN_CONTINUOUS_SCROLL_FRAMES} scroll frames. Anything less is `INCOMPLETE`."
     );
 
     md.push_str("\n### Correlation & Verification Checks\n\n");
@@ -1138,6 +1240,7 @@ mod tests {
 
         NativeLatencyCapture {
             schema_version: NATIVE_LATENCY_SCHEMA_VERSION,
+            captured_at_utc: "2026-01-02T03:04:05Z".to_owned(),
             clock_domain: "std::time::Instant".to_owned(),
             present_boundary_method: shale_ui::PRESENT_BOUNDARY_METHOD.to_owned(),
             platform: "macos".to_owned(),
@@ -1148,6 +1251,7 @@ mod tests {
             viewport_height_px: 900.0,
             display_refresh_interval_ms: Some(8.333),
             display_refresh_hz: Some(120.0),
+            system_frame_limits: Vec::new(),
             keystroke_dispatch_mode: KEYSTROKE_DISPATCH_NATIVE.to_owned(),
             scroll_dispatch_mode: SCROLL_DISPATCH_NATIVE.to_owned(),
             config: NativeLatencyBenchConfig::default(),
@@ -1177,15 +1281,15 @@ mod tests {
     #[test]
     fn evaluate_capture_passes_when_all_hardware_budgets_met() {
         let capture = sample_capture(
-            &[6.5, 7.1, 7.8, 8.2, 8.9, 9.1, 9.4],
-            &[8.2, 8.3, 8.3, 8.4, 8.3, 8.3, 8.5, 8.3],
+            &[6.5, 7.1, 7.8, 8.2, 9.4].repeat(4),
+            &[8.2, 8.3, 8.3, 8.4, 8.3, 8.5].repeat(20),
             true,
         );
         let report = evaluate_native_latency_capture(
             capture,
-            HardwareInfo::detect(),
-            "target/release/shale".to_owned(),
-            DEFAULT_SEED,
+            Some(HardwareInfo::detect()),
+            Some("target/release/shale".to_owned()),
+            Some(DEFAULT_SEED),
             Some(95.0),
             DesktopBudgets::default(),
         );
@@ -1213,15 +1317,15 @@ mod tests {
     #[test]
     fn evaluate_capture_flags_keystroke_budget_and_active_scroll_stalls() {
         let capture = sample_capture(
-            &[21.0, 22.1, 23.0, 26.3, 22.0],
-            &[8.3, 8.3, 18.7, 8.3, 25.4, 8.3],
+            &[21.0, 22.1, 23.0, 26.3, 22.0].repeat(4),
+            &[[8.3; 118].as_slice(), &[18.7, 25.4]].concat(),
             true,
         );
         let report = evaluate_native_latency_capture(
             capture,
-            HardwareInfo::detect(),
-            "target/release/shale".to_owned(),
-            DEFAULT_SEED,
+            Some(HardwareInfo::detect()),
+            Some("target/release/shale".to_owned()),
+            Some(DEFAULT_SEED),
             None,
             DesktopBudgets::default(),
         );
@@ -1241,9 +1345,9 @@ mod tests {
     fn evaluate(capture: NativeLatencyCapture) -> NativeLatencyBudgetEvaluation {
         evaluate_native_latency_capture(
             capture,
-            HardwareInfo::detect(),
-            "target/release/shale".to_owned(),
-            DEFAULT_SEED,
+            Some(HardwareInfo::detect()),
+            Some("target/release/shale".to_owned()),
+            Some(DEFAULT_SEED),
             None,
             DesktopBudgets::default(),
         )
@@ -1336,6 +1440,157 @@ mod tests {
 
         let unknown = on_display(None, 18.0, 0.0, 16.667);
         assert_eq!(unknown.verdict, NativeLatencyVerdict::Incomplete);
+        assert!(unknown.failure_reasons.is_empty(), "{unknown:?}");
+
+        // Good numbers prove nothing either while the rate is unknown.
+        let unknown_but_fast = on_display(None, 7.0, 0.0, 8.333);
+        assert!(unknown_but_fast.keystroke_present_within_budget);
+        assert!(unknown_but_fast.continuous_scroll_p50_within_budget);
+        assert_eq!(unknown_but_fast.verdict, NativeLatencyVerdict::Incomplete);
+        assert_eq!(
+            unknown_but_fast.incomplete_reasons,
+            ["the display refresh rate is unknown"]
+        );
+    }
+
+    #[test]
+    fn too_small_a_workload_is_incomplete_whether_fast_or_slow() {
+        use NativeLatencyVerdict::{Fail, Incomplete, Pass};
+
+        let run =
+            |messages, keystrokes: usize, frames: usize, keystroke_ms: f64, interval_ms: f64| {
+                let mut capture = sample_capture(
+                    &vec![keystroke_ms; keystrokes],
+                    &vec![interval_ms; frames],
+                    true,
+                );
+                capture.message_count = messages;
+                let evaluation = evaluate(capture);
+                assert_eq!(evaluation.passed, evaluation.verdict == Pass);
+                (
+                    evaluation.keystroke_verdict,
+                    evaluation.continuous_scroll_verdict,
+                    evaluation.verdict,
+                )
+            };
+        let (fast, slow) = ((7.0, 8.333), (25.0, 20.0));
+
+        // Exactly the minimum is enough for a verdict.
+        assert_eq!(run(10_000, 20, 120, fast.0, fast.1), (Pass, Pass, Pass));
+        assert_eq!(run(10_000, 20, 120, slow.0, slow.1), (Fail, Fail, Fail));
+
+        for (keystroke_ms, interval_ms) in [fast, slow] {
+            let (_, _, few_messages) = run(9_999, 20, 120, keystroke_ms, interval_ms);
+            assert_eq!(few_messages, Incomplete);
+            let (few_keystrokes, _, _) = run(10_000, 19, 120, keystroke_ms, interval_ms);
+            assert_eq!(few_keystrokes, Incomplete);
+            let (_, few_frames, _) = run(10_000, 20, 119, keystroke_ms, interval_ms);
+            assert_eq!(few_frames, Incomplete);
+        }
+        assert_eq!(run(10_000, 19, 120, fast.0, fast.1).2, Incomplete);
+        assert_eq!(run(10_000, 20, 119, fast.0, fast.1).2, Incomplete);
+        assert_eq!(run(10_000, 0, 0, 0.0, 0.0).2, Incomplete);
+    }
+
+    #[test]
+    fn frames_held_back_by_the_system_do_not_blame_the_app() {
+        for limit in [
+            SystemFrameLimit::WindowInactive,
+            SystemFrameLimit::LowPowerMode,
+            SystemFrameLimit::ThermalPressure,
+        ] {
+            for (keystroke_ms, interval_ms) in [(40.0, 33.3), (7.0, 8.333)] {
+                let mut capture = sample_capture(&[keystroke_ms; 20], &[interval_ms; 120], true);
+                capture.system_frame_limits = vec![limit];
+                let evaluation = evaluate(capture);
+                assert_eq!(evaluation.verdict, NativeLatencyVerdict::Incomplete);
+                assert!(evaluation.failure_reasons.is_empty(), "{evaluation:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn report_names_the_real_message_count_and_explains_the_median_limit() {
+        let mut capture = sample_capture(&[7.0; 20], &[8.333; 120], true);
+        capture.message_count = 60;
+        let report = evaluate_native_latency_capture(
+            capture,
+            None,
+            None,
+            None,
+            None,
+            DesktopBudgets::default(),
+        );
+        let md = format_native_latency_markdown(&report);
+        assert!(
+            md.contains(
+                "| **Continuous Scroll Frame Interval, 60 Messages (Active Only)** | 120 |"
+            )
+        );
+        assert!(!md.contains("10k"), "{md}");
+        assert!(md.contains("| **INCOMPLETE** |"));
+        assert!(md.contains("checked against 8.50 ms, not 8.3 ms"));
+        assert!(md.contains(SCROLL_P50_LIMIT_EXPLANATION));
+    }
+
+    #[test]
+    fn offline_report_describes_the_capture_and_not_the_evaluating_host() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("capture.json");
+        let mut capture = sample_capture(&[7.0; 20], &[8.333; 120], true);
+        // Values that no evaluating host can have.
+        capture.platform = "other-os".to_owned();
+        capture.arch = "other-arch".to_owned();
+        fs::write(&path, serde_json::to_vec(&capture).expect("serialize")).expect("write");
+
+        let report = load_and_evaluate_capture_file(&path, DesktopBudgets::default())
+            .expect("evaluate capture");
+        assert!(report.evaluation.passed);
+        assert_eq!(report.hardware, None);
+        assert_eq!(report.software_rasterizer, None);
+        assert_eq!(report.seed, None);
+
+        let md = format_native_latency_markdown(&report);
+        assert!(md.contains("| Captured At (UTC) | `2026-01-02T03:04:05Z` |"));
+        assert!(md.contains("| Operating System | `other-os` |"));
+        assert!(md.contains("| Architecture | `other-arch` |"));
+        assert!(md.contains("| CPU, RAM & Graphics | unknown"));
+        assert!(!md.contains(&HardwareInfo::detect().cpu_model));
+    }
+
+    #[test]
+    fn staged_database_has_no_enabled_mcp_server() {
+        let dir = TempDir::new().expect("tempdir");
+        let source = dir.path().join("chats.db");
+        seed_sqlite_database(SeedConfig::custom(1, 2, 2), &source).expect("seed source");
+        let enabled = |path: &Path| -> Vec<bool> {
+            let db = rusqlite::Connection::open(path).expect("open");
+            let mut rows = db
+                .prepare("SELECT enabled FROM mcp_servers")
+                .expect("prepare");
+            rows.query_map([], |row| row.get(0))
+                .expect("query")
+                .collect::<rusqlite::Result<_>>()
+                .expect("rows")
+        };
+        rusqlite::Connection::open(&source)
+            .and_then(|db| {
+                db.execute(
+                    "INSERT INTO mcp_servers (id, name, transport_json) VALUES ('a', 'a', '{}')",
+                    [],
+                )
+            })
+            .expect("insert server");
+
+        let profile = dir.path().join("profile");
+        fs::create_dir_all(&profile).expect("profile dir");
+        let config = NativeLatencyHarnessConfig {
+            db_path: Some(source.clone()),
+            ..NativeLatencyHarnessConfig::default()
+        };
+        let staged = stage_database(&config, &profile).expect("stage database");
+        assert_eq!(enabled(&staged), [false]);
+        assert_eq!(enabled(&source), [true], "the original must stay as it is");
     }
 
     #[test]
@@ -1392,9 +1647,9 @@ mod tests {
         let capture = sample_capture(&[5.0, 6.0, 7.0], &[8.2, 8.2, 8.2], false);
         let report = evaluate_native_latency_capture(
             capture,
-            HardwareInfo::detect(),
-            "target/release/shale".to_owned(),
-            DEFAULT_SEED,
+            Some(HardwareInfo::detect()),
+            Some("target/release/shale".to_owned()),
+            Some(DEFAULT_SEED),
             None,
             DesktopBudgets::default(),
         );

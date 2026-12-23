@@ -730,6 +730,7 @@ mod tests {
         let out_path = dir.path().join("nested").join("native_capture.json");
         let capture = shale_ui::NativeLatencyCapture {
             schema_version: shale_ui::NATIVE_LATENCY_SCHEMA_VERSION,
+            captured_at_utc: "2026-01-02T03:04:05Z".to_owned(),
             clock_domain: "std::time::Instant".to_owned(),
             present_boundary_method: shale_ui::PRESENT_BOUNDARY_METHOD.to_owned(),
             platform: std::env::consts::OS.to_owned(),
@@ -740,6 +741,7 @@ mod tests {
             viewport_height_px: 900.0,
             display_refresh_interval_ms: Some(8.333),
             display_refresh_hz: Some(120.0),
+            system_frame_limits: Vec::new(),
             keystroke_dispatch_mode: "window_dispatch_keystroke".to_owned(),
             scroll_dispatch_mode: "window_scroll_event".to_owned(),
             config: shale_ui::NativeLatencyBenchConfig::default(),

@@ -41,8 +41,9 @@ pub use mock_server::{
     run_standalone_mock_server, spawn_mock_server,
 };
 pub use native_latency::{
-    DEFAULT_NATIVE_LATENCY_TIMEOUT_MS, NativeLatencyBudgetEvaluation, NativeLatencyHarnessConfig,
-    NativeLatencyMetrics, NativeLatencyReport, NativeLatencyVerdict,
+    DEFAULT_NATIVE_LATENCY_TIMEOUT_MS, MIN_CONTINUOUS_SCROLL_FRAMES, MIN_KEYSTROKE_SAMPLES,
+    MIN_THREAD_MESSAGES, NativeLatencyBudgetEvaluation, NativeLatencyHarnessConfig,
+    NativeLatencyMetrics, NativeLatencyReport, NativeLatencyVerdict, SCROLL_P50_LIMIT_EXPLANATION,
     SHALE_BENCH_LATENCY_CONFIG_ENV, SHALE_BENCH_LATENCY_OUT_ENV, SHALE_BENCH_READY_FILE_ENV,
     evaluate_native_latency_capture, format_native_latency_json, format_native_latency_markdown,
     load_and_evaluate_capture_file, run_native_latency_benchmark, run_native_latency_with_binary,

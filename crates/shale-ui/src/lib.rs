@@ -21,7 +21,7 @@ pub use bench_probe::{
     DEFAULT_MAX_WAIT_FRAMES_PER_INPUT, DEFAULT_SCROLL_WARMUP_STEPS, DEFAULT_STALL_THRESHOLD_MS,
     KEYSTROKE_DISPATCH_NATIVE, NATIVE_LATENCY_SCHEMA_VERSION, NativeLatencyBenchConfig,
     NativeLatencyCapture, NativeLatencyCompleteCallback, NativeLatencyProbe, NativeLatencySample,
-    PRESENT_BOUNDARY_METHOD, SCROLL_DISPATCH_NATIVE, active_stall_threshold_ms,
+    PRESENT_BOUNDARY_METHOD, SCROLL_DISPATCH_NATIVE, SystemFrameLimit, active_stall_threshold_ms,
     dropped_frame_threshold_ms, input_phase_offset,
 };
 pub use menus::register_app_menus;
