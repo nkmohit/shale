@@ -63,7 +63,7 @@ body:
     id: logs
     attributes:
       label: Logs or Crash Output
-      description: `shale.log` or the newest `crash-*.log` from the `logs` folder next to the default database, terminal output, or `RUST_LOG=shale=debug` logs (redact any personal paths or secrets).
+      description: Attach `shale.log` or the newest `crash-*.log` from the `logs` folder next to the default database, terminal output, or `RUST_LOG=shale=debug` logs (redact any personal paths or secrets).
       render: shell
     validations:
       required: false
