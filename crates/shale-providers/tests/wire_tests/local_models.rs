@@ -325,10 +325,8 @@ async fn gemini_minimized_reasoning_lowers_the_thinking_config() {
     .expect("build gemini");
     for model in ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-3-pro"] {
         let req = request(model).with_minimized_reasoning(true);
-        provider
-            .stream_chat(req, CancellationToken::new())
-            .await
-            .expect("stream");
+        let stream = provider.stream_chat(req, CancellationToken::new()).await;
+        assert!(stream.is_ok(), "{model}");
     }
     let bodies = bodies.lock().await;
     let configs: Vec<&Value> = bodies
