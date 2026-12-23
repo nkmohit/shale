@@ -144,7 +144,7 @@ Claude Desktop's biggest workflow investment is usually its `claude_desktop_conf
 ### Security Upgrades You Gain Automatically
 
 - **OS Keychain secret stripping**: Unlike `claude_desktop_config.json` (which stores tokens like `GITHUB_PERSONAL_ACCESS_TOKEN` in plaintext JSON), Shale strips every value in `env` and `headers` before writing to SQLite and stores them in your OS Keychain under `mcp:<id>:env:<KEY>` / `mcp:<id>:header:<KEY>`.
-- **Zero LLM key leakage**: Shale runs `.env_clear()` on every stdio child process so `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` in your shell can never be read by third-party MCP servers.
+- **No inherited LLM keys**: Shale runs `.env_clear()` on every stdio child process so third-party MCP servers do not inherit `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` from your shell. This is not a sandbox: see [Install Only Servers That You Trust](MCP.md#install-only-servers-that-you-trust).
 - **Strict deny-by-default approval**: Every `tools/call` pauses in `ToolApprovalState::Pending` with full pretty-printed JSON arguments until you explicitly click **Approve**—ignoring untrusted server `readOnlyHint` annotations.
 
 ---
@@ -235,5 +235,5 @@ After moving your keys, history, MCP servers, and folders into Shale, run throug
 2. **Test instant global search**: Open global search from the sidebar search button or the Command Palette (there is no shortcut) and query your imported chat archive across all threads via SQLite FTS5 (`< 50 ms` p50 even at 100k messages).
 3. **Verify branch preservation**: Open an imported thread that had edited prompts or regenerated replies and confirm the `< 2/3 >` branch controls and Inspector **Branch Map** (`⌘I` / `Ctrl+I`) display every fork.
 4. **Test an MCP approval card**: Enable one server in **Settings → MCP Servers**, ask a question that triggers a tool call, and verify the inline **Pending** approval card displays the full JSON arguments before execution.
-5. **Confirm portable backups**: Open **Settings → Data → Export Active Thread** to export any thread as clean **Markdown** (**Export Markdown**, active branch with branch labels; hidden `<!-- shale:… -->` comments mark where each message starts and ends, so keep them if you plan to import the file again) or lossless **JSON** (**Export JSON**, `shale.conversation` v1 preserving the entire branch tree), with an optional custom destination path.
+5. **Confirm portable backups**: Open **Settings → Data → Export Active Thread** to export any thread as clean **Markdown** (**Export Markdown**, active branch with branch labels; hidden `<!-- shale:… -->` comments mark where each message starts and ends, so keep them if you plan to import the file again) or lossless **JSON** (**Export JSON**, `shale.conversation` v1 preserving the entire branch tree; local attachment paths are left out and `@url` addresses are reduced to their host), with an optional custom destination path.
 6. **Optional isolated profiles**: Launch Shale against a separate database file at any time with `shale --db /path/to/work.db` (or `shale --db :memory:` for ephemeral testing).

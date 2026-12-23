@@ -1695,6 +1695,10 @@ impl ShaleRootView {
                             shale_core::BudgetStatus::Warning => p.warning,
                             shale_core::BudgetStatus::Critical => p.danger,
                         };
+                        let compact_chip_text = match next_budget.status {
+                            shale_core::BudgetStatus::Warning => p.warning_on_tint,
+                            _ => gauge_color,
+                        };
                         let gauge_pct_display = next_budget.utilization_pct.round() as u64;
                         let gauge_ratio =
                             (next_budget.utilization_pct / 100.0).clamp(0.0, 1.0) as f32;
@@ -1758,10 +1762,10 @@ impl ShaleRootView {
                                         .h(px(24.))
                                         .px(px(7.))
                                         .rounded_md()
-                                        .bg(gauge_color.opacity(0.14))
+                                        .bg(gauge_color.opacity(0.10))
                                         .border_1()
                                         .border_color(gauge_color.opacity(0.42))
-                                        .hover(|s| s.bg(gauge_color.opacity(0.22)))
+                                        .hover(|s| s.bg(gauge_color.opacity(0.14)))
                                         .focus_visible(|s| {
                                             s.border_color(p.primary).shadow(focus_ring_shadow(p))
                                         })
@@ -1783,7 +1787,7 @@ impl ShaleRootView {
                                             div()
                                                 .text_size(px(11.))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(gauge_color)
+                                                .text_color(compact_chip_text)
                                                 .whitespace_nowrap()
                                                 .child(if compacting {
                                                     "Compacting…"

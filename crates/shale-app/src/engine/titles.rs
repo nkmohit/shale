@@ -4,7 +4,7 @@ use std::time::Duration;
 use futures::StreamExt as _;
 use shale_core::{
     AutoTitleMode, ConversationId, CoreEvent, FALLBACK_CONVERSATION_TITLE, Message, ModelParams,
-    NotificationLevel, ProviderId, ProviderKind, Role,
+    NotificationLevel, ProviderId, ProviderKind, Role, truncate_conversation_title,
 };
 use shale_providers::{ChatRequest, PromptReuse};
 
@@ -43,17 +43,12 @@ pub(super) fn derive_conversation_title(content: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let mut chars = trimmed.chars();
-    let head: String = chars.by_ref().take(60).collect();
-    if chars.next().is_some() {
-        Some(format!("{}...", head.trim_end()))
-    } else {
-        Some(head)
-    }
+    Some(truncate_conversation_title(trimmed))
 }
 
 /// Sanitizes an LLM-returned conversation title: takes the first non-empty line,
-/// strips surrounding quotes/markdown formatting, and caps length at 60 chars.
+/// strips surrounding quotes/markdown formatting, and caps the length like every other
+/// derived title.
 pub(super) fn sanitize_llm_title(raw: &str) -> Option<String> {
     let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
     let stripped = line
@@ -64,16 +59,7 @@ pub(super) fn sanitize_llm_title(raw: &str) -> Option<String> {
     if stripped.is_empty() {
         return None;
     }
-    let mut out = String::new();
-    for ch in stripped.chars().take(60) {
-        out.push(ch);
-    }
-    let cleaned = out.trim().to_owned();
-    if cleaned.is_empty() {
-        None
-    } else {
-        Some(cleaned)
-    }
+    Some(truncate_conversation_title(stripped))
 }
 
 /// Runs a lightweight non-streaming text collection against a resolved provider client
@@ -363,5 +349,24 @@ pub(super) async fn handle_regenerate_title(
             );
         }
         Err(err) => tracing::error!(error = %err, "regenerate title persist panicked"),
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+
+    #[test]
+    fn derived_and_llm_titles_keep_whole_graphemes_and_share_one_shape() {
+        for cluster in ["👨\u{200d}👩\u{200d}👧\u{200d}👦", "🇯🇵", "e\u{301}"] {
+            let long = cluster.repeat(80);
+            let expected = Some(format!("{}…", cluster.repeat(51)));
+            assert_eq!(derive_conversation_title(&long), expected);
+            assert_eq!(sanitize_llm_title(&long), expected);
+        }
+        assert_eq!(
+            sanitize_llm_title("\"Short title\"").as_deref(),
+            Some("Short title")
+        );
     }
 }
