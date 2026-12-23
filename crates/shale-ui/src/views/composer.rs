@@ -14,8 +14,8 @@ use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, Styled as _, Window, div, prelude::*, px, relative,
+    ClickEvent, Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, Styled as _, Window, div, prelude::*, px, relative,
 };
 
 use shale_core::{
@@ -69,6 +69,27 @@ pub(crate) fn composer_preset_pill_max_width(center_w: f32) -> f32 {
     } else {
         COMPOSER_PRESET_PILL_MAX_WIDTH
     }
+}
+
+fn folder_proposal_message(
+    proposal: &shale_core::KnowledgeFolderProposal,
+    embedding_host: Option<&str>,
+) -> String {
+    let count = format_number(u64::try_from(proposal.file_count).unwrap_or(u64::MAX));
+    let scope = if proposal.file_limit_reached {
+        format!("This folder is very large. Only the first {count} files")
+    } else if proposal.file_count == 1 {
+        "1 file".to_owned()
+    } else {
+        format!("Up to {count} files")
+    };
+    let upload = embedding_host
+        .map(|host| format!(" and sent to {host} for embeddings"))
+        .unwrap_or_default();
+    format!(
+        "Add \"{}\" as a knowledge source for all chats? {scope} will be indexed{upload}.",
+        proposal.name
+    )
 }
 
 fn format_compact_tokens(tokens: usize) -> String {
@@ -244,6 +265,84 @@ pub(crate) fn cached_attachment_preview_body(
 }
 
 impl ShaleRootView {
+    /// Consent prompt for a dropped folder: what would be indexed, that every chat
+    /// can use it, and where its text would be sent.
+    fn render_folder_proposal(
+        &self,
+        proposal: &shale_core::KnowledgeFolderProposal,
+        p: ShalePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let message = folder_proposal_message(
+            proposal,
+            // Read when rendering: the endpoint can change while the prompt is open.
+            self.state.knowledge_embeddings.endpoint_host(),
+        );
+        let confirm_path = proposal.path.clone();
+        let cancel_path = proposal.path.clone();
+        h_flex()
+            .id("composer-folder-proposal")
+            .test_support()
+            .aria_label(message.clone())
+            .px(px(12.))
+            .py(px(6.))
+            .bg(p.primary.opacity(0.10))
+            .border_b_1()
+            .border_color(p.border_subtle)
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(
+                        // Wraps instead of truncating: the endpoint must stay visible.
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.foreground)
+                            .child(message),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.muted_foreground)
+                            .truncate()
+                            .child(proposal.path.clone()),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap(px(6.))
+                    .items_center()
+                    .flex_shrink_0()
+                    .child(
+                        Button::new("composer-folder-proposal-confirm")
+                            .outline()
+                            .xsmall()
+                            .label("Add and index")
+                            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                // The next folder's prompt takes this one's place, so the
+                                // second half of a double-click must not confirm it.
+                                if event.click_count() <= 1 {
+                                    this.resolve_folder_proposal(&confirm_path, true, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("composer-folder-proposal-cancel")
+                            .ghost()
+                            .xsmall()
+                            .label("Cancel")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.resolve_folder_proposal(&cancel_path, false, cx);
+                            })),
+                    ),
+            )
+    }
+
     pub(crate) fn render_composer(
         &self,
         window: &mut Window,
@@ -903,6 +1002,11 @@ impl ShaleRootView {
                             ),
                     ),
             );
+        }
+
+        // One folder at a time, so that every folder gets its own answer.
+        if let Some(proposal) = self.state.pending_folder_proposals.first() {
+            card = card.child(self.render_folder_proposal(proposal, p, cx));
         }
 
         // Context chips: local knowledge folder pills + pending URL pills + attached files
