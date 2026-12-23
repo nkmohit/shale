@@ -10,7 +10,7 @@ use crate::analytics::{CostPeriod, CostSummary, SearchHit};
 use crate::arena::ArenaSession;
 use crate::context_budget::SpendScope;
 use crate::ids::{
-    ArenaSessionId, ConversationId, FolderId, MessageId, PresetId, ProviderId, ToolCallId,
+    ArenaSessionId, ConversationId, FolderId, MessageId, PresetId, ProviderId, ToolCallId, WindowId,
 };
 use crate::mcp::{
     McpServerConfig, McpServerStatus, McpToolSpec, ToolCallRecord, parse_scoped_tool_key,
@@ -55,6 +55,16 @@ pub enum SendMode {
 
 /// Default portable accelerator for toggling the system-wide Quick Ask overlay.
 pub const DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT: &str = "CmdOrCtrl+Shift+Space";
+
+/// Default seconds to wait for a model server to send response headers.
+///
+/// Local servers can take minutes to load a model or process a long prompt
+/// before they answer, so this is far longer than a cloud provider needs.
+pub const DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS: u32 = 300;
+/// Smallest accepted [`AppPreferences::response_header_timeout_secs`].
+pub const MIN_RESPONSE_HEADER_TIMEOUT_SECS: u32 = 30;
+/// Largest accepted [`AppPreferences::response_header_timeout_secs`].
+pub const MAX_RESPONSE_HEADER_TIMEOUT_SECS: u32 = 3600;
 
 /// Lifecycle state of the native global hotkey daemon surfaced to Settings UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -133,7 +143,8 @@ pub struct KnowledgeEmbeddingConfig {
     /// Whether to use an external/local `/v1/embeddings` endpoint for semantic retrieval.
     pub enabled: bool,
     /// Base URL of an Ollama or OpenAI-compatible server (e.g.
-    /// `http://127.0.0.1:11434/v1` or `https://api.openai.com/v1`).
+    /// `http://127.0.0.1:11434/v1` or `https://api.openai.com/v1`). `/v1` is
+    /// added when only the server root is given.
     pub endpoint_url: String,
     /// Embedding model identifier (e.g. `nomic-embed-text`, `text-embedding-3-small`).
     pub model: String,
@@ -195,6 +206,9 @@ pub struct AppPreferences {
     pub global_quick_ask_shortcut: String,
     /// Whether closing the main window keeps Shale resident in the system tray / menu bar.
     pub keep_in_tray: bool,
+    /// Seconds a chat request may wait for response headers before it fails.
+    /// Separate from the idle timeout, which only starts once headers arrive.
+    pub response_header_timeout_secs: u32,
     #[serde(default)]
     pub knowledge_embeddings: KnowledgeEmbeddingConfig,
     /// Canonical server-scoped `"{server_id}::{tool_name}"` allowlist keys.
@@ -230,6 +244,7 @@ impl Default for AppPreferences {
             knowledge_rag_enabled: true,
             global_quick_ask_shortcut: DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
             keep_in_tray: false,
+            response_header_timeout_secs: DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
             knowledge_embeddings: KnowledgeEmbeddingConfig::default(),
             always_allow_tools: Vec::new(),
             active_provider_id: None,
@@ -292,6 +307,10 @@ impl AppPreferences {
         } else if trimmed_shortcut.len() != self.global_quick_ask_shortcut.len() {
             self.global_quick_ask_shortcut = trimmed_shortcut.to_owned();
         }
+        self.response_header_timeout_secs = self.response_header_timeout_secs.clamp(
+            MIN_RESPONSE_HEADER_TIMEOUT_SECS,
+            MAX_RESPONSE_HEADER_TIMEOUT_SECS,
+        );
         self.knowledge_embeddings.sanitize();
 
         let mut deduped = Vec::with_capacity(self.always_allow_tools.len());
@@ -327,6 +346,9 @@ pub struct KnowledgeCitation {
     pub citation_index: usize,
     /// Owning knowledge folder identifier.
     pub folder_id: String,
+    /// Display name of the owning knowledge folder.
+    #[serde(default)]
+    pub folder_name: String,
     /// Forward-slash-normalized path relative to the knowledge folder root.
     pub relative_path: String,
     /// 1-indexed inclusive starting line number.
@@ -466,6 +488,11 @@ pub enum AppCommand {
     /// Appends a user message and initiates streaming assistant generation.
     SendMessage {
         conversation_id: ConversationId,
+        /// Optional explicit parent message to branch or reply from.
+        ///
+        /// When `None`, the engine appends to the conversation's active leaf at execution
+        /// time so queued branch mutations (such as [`AppCommand::CompactBranch`] or
+        /// [`AppCommand::SwitchBranch`]) take effect first.
         parent_id: Option<MessageId>,
         content: String,
         attachments: Vec<Attachment>,
@@ -527,6 +554,10 @@ pub enum AppCommand {
     CancelQuickAsk { request_id: Option<u64> },
     /// Promotes a Quick Ask (or Arena) exchange into a full persisted conversation.
     PromoteQuickAsk {
+        /// Optional pre-allocated conversation ID so the initiating window can
+        /// correlate the resulting `ConversationLoaded` event without hijacking
+        /// other open windows.
+        conversation_id: Option<ConversationId>,
         prompt: String,
         response: String,
         provider: ProviderKind,
@@ -534,8 +565,14 @@ pub enum AppCommand {
         usage: Option<TokenUsage>,
         latency: Option<ResponseLatency>,
     },
-    /// Executes an FTS5 full-text search across stored conversations.
-    SearchConversations { query: String, limit: usize },
+    /// Executes an FTS5 full-text search across stored conversations, scoped
+    /// to the originating window and monotonic per-window request sequence.
+    SearchConversations {
+        window_id: WindowId,
+        request_seq: u64,
+        query: String,
+        limit: usize,
+    },
     /// Loads and selects a conversation tree for display.
     SelectConversation { conversation_id: ConversationId },
     /// Creates a new empty conversation.
@@ -651,6 +688,9 @@ pub enum AppCommand {
     ToggleKnowledgeFolder { folder_id: String, enabled: bool },
     /// Incrementally re-indexes an existing knowledge folder.
     ReindexKnowledgeFolder { folder_id: String },
+    /// Sends one test request to a semantic embeddings endpoint and reports the
+    /// vector dimensions or the error via [`CoreEvent::Notification`].
+    TestKnowledgeEmbeddings { config: KnowledgeEmbeddingConfig },
     /// Ingests local files (text, code, Markdown, PDF, images) or indexes dropped
     /// folders off-thread, emitting [`CoreEvent::ContextAttachmentReady`].
     AttachFiles { paths: Vec<String> },
@@ -833,8 +873,11 @@ pub enum CoreEvent {
         servers: Vec<(McpServerConfig, McpServerStatus)>,
         tools: Vec<McpToolSpec>,
     },
-    /// Full-text search hits returned along with server-side query latency.
+    /// Full-text search hits returned along with server-side query latency,
+    /// scoped to the originating window and request sequence.
     SearchResults {
+        window_id: WindowId,
+        request_seq: u64,
         query: String,
         hits: Vec<SearchHit>,
         elapsed_ms: u64,
