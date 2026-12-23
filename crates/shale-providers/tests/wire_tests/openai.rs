@@ -87,6 +87,7 @@ async fn openai_split_multibyte_utf8_empty_choices_usage_and_parallel_tools() {
     while let Some(item) = stream.next().await {
         match item.expect("stream part") {
             StreamPart::Text(t) => text.push_str(&t),
+            StreamPart::Refusal(r) => panic!("unexpected refusal: {r}"),
             StreamPart::ToolCall {
                 provider_call_id,
                 name,

@@ -152,6 +152,7 @@ async fn anthropic_full_sse_thinking_signature_tool_use_cache_accounting_and_rep
         match part.expect("ok") {
             StreamPart::Reasoning(r) => reasoning.push_str(&r),
             StreamPart::Text(t) => text.push_str(&t),
+            StreamPart::Refusal(r) => panic!("unexpected refusal: {r}"),
             StreamPart::ToolCall {
                 provider_call_id,
                 name,
@@ -383,6 +384,7 @@ async fn gemini_crlf_sse_thought_function_call_usage_and_no_key_in_uri() {
         match part.expect("ok") {
             StreamPart::Reasoning(r) => reasoning.push_str(&r),
             StreamPart::Text(t) => text.push_str(&t),
+            StreamPart::Refusal(r) => panic!("unexpected refusal: {r}"),
             StreamPart::ToolCall {
                 provider_call_id,
                 name,

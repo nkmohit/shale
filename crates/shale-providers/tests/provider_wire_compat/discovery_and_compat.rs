@@ -277,6 +277,7 @@ async fn openai_compat_422_retry_deepseek_cache_usage_and_structured_reasoning_p
         match part.expect("ok") {
             StreamPart::Reasoning(r) => reasoning.push_str(&r),
             StreamPart::Text(t) => text.push_str(&t),
+            StreamPart::Refusal(r) => panic!("unexpected refusal: {r}"),
             StreamPart::Usage(u) => usage = Some(u),
             StreamPart::Finish(f) => finish = Some(f),
             StreamPart::ToolCall { .. } => {}
