@@ -11,12 +11,12 @@ use std::time::Duration;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Entity, WindowBounds, WindowOptions, px, size,
 };
-use shale_app::CliConfig;
 use shale_app::cli::DamagedDatabaseError;
 use shale_app::diagnostics::Diagnostics;
 use shale_app::startup::{
     UnreadableHistory, prepare_startup_without_history, report_startup_error,
 };
+use shale_app::{CliConfig, StartupTracer};
 use shale_core::SecretStore;
 use shale_store::PreparedDatabase;
 use shale_store::secrets::DeferredSecretStore;
@@ -66,7 +66,7 @@ pub(crate) fn run(
         diagnostics: diagnostics.clone(),
         shutdown: Rc::clone(&shutdown),
     });
-    let ui_result = run_event_loop(move |cx| {
+    let ui_result = run_event_loop(StartupTracer::disabled(), move |cx| {
         open_question_window(&damaged, pending, cx);
         cx.activate(true);
     });
@@ -150,6 +150,8 @@ fn start_without_history(
                 &pending.config,
                 resources,
                 Arc::clone(&pending.deferred_secrets),
+                // The start waited for an answer, so its timing would say nothing.
+                StartupTracer::disabled(),
             )
         });
         let app = match started {

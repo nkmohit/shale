@@ -55,6 +55,21 @@ pub fn builtin_all_themes() -> Vec<ShaleThemeTokens> {
     themes
 }
 
+/// Resolves a built-in theme by exact display name without allocating all
+/// built-in theme palettes on the hot startup path.
+#[must_use]
+pub fn builtin_theme_by_name(theme_name: &str) -> Option<ShaleThemeTokens> {
+    match theme_name {
+        "Shale Dark" => Some(shale_dark_tokens()),
+        "Shale Light" => Some(shale_light_tokens()),
+        "Shale High-Contrast Dark" => Some(ShaleThemeTokens::shale_high_contrast_dark()),
+        "Shale High-Contrast Light" => Some(ShaleThemeTokens::shale_high_contrast_light()),
+        other => builtin_community_themes()
+            .into_iter()
+            .find(|t| t.name == other),
+    }
+}
+
 /// Returns `true` if `theme_name` refers to one of Shale's built-in WCAG AAA high-contrast palettes.
 #[must_use]
 pub fn is_high_contrast_theme_name(theme_name: &str) -> bool {
@@ -848,13 +863,22 @@ pub fn apply_ui_font_scale(scale: f32, cx: &mut App) {
     apply_typography_settings(14.0, 13.0, scale, cx);
 }
 
-/// Updates GPUI's global prose & mono font sizes live from explicit prose/code sizes and UI zoom scale.
-pub fn apply_typography_settings(
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AppliedShaleTheme {
+    name: String,
+    is_dark: bool,
+    ui_font_scale_bits: u32,
+    prose_size_bits: u32,
+    code_size_bits: u32,
+}
+
+impl gpui_kit::Global for AppliedShaleTheme {}
+
+fn normalize_typography_triple(
+    ui_font_scale: f32,
     prose_size_px: f32,
     code_size_px: f32,
-    ui_font_scale: f32,
-    cx: &mut App,
-) {
+) -> (f32, f32, f32) {
     let clamped_scale = if ui_font_scale.is_finite() {
         ui_font_scale.clamp(0.85, 1.40)
     } else {
@@ -870,18 +894,64 @@ pub fn apply_typography_settings(
     } else {
         13.0
     };
+    (clamped_scale, base_prose, base_code)
+}
+
+/// Returns `true` when GPUI's global [`Theme`] already has the exact named Shale
+/// theme, appearance mode, and typography parameters applied, allowing startup
+/// paths to skip redundant `Theme::change` + highlight-theme rebuilds.
+#[must_use]
+pub fn is_shale_theme_applied(
+    theme_name: &str,
+    is_dark: bool,
+    ui_font_scale: f32,
+    prose_size_px: f32,
+    code_size_px: f32,
+    cx: &App,
+) -> bool {
+    if !cx.has_global::<Theme>() || cx.theme().is_dark() != is_dark {
+        return false;
+    }
+    let Some(applied) = cx.try_global::<AppliedShaleTheme>() else {
+        return false;
+    };
+    let (scale, prose, code) =
+        normalize_typography_triple(ui_font_scale, prose_size_px, code_size_px);
+    applied.name == theme_name
+        && applied.is_dark == is_dark
+        && applied.ui_font_scale_bits == scale.to_bits()
+        && applied.prose_size_bits == prose.to_bits()
+        && applied.code_size_bits == code.to_bits()
+}
+
+/// Updates GPUI's global prose & mono font sizes live from explicit prose/code sizes and UI zoom scale.
+pub fn apply_typography_settings(
+    prose_size_px: f32,
+    code_size_px: f32,
+    ui_font_scale: f32,
+    cx: &mut App,
+) {
+    let (clamped_scale, base_prose, base_code) =
+        normalize_typography_triple(ui_font_scale, prose_size_px, code_size_px);
     let prose = (base_prose * clamped_scale).clamp(11.0, 28.0);
     let mono = (base_code * clamped_scale).clamp(10.0, 25.0);
     Theme::update(cx, |theme| {
         theme.font_size = px(prose);
         theme.mono_font_size = px(mono);
     });
+    if let Some(mut applied) = cx.try_global::<AppliedShaleTheme>().cloned() {
+        applied.ui_font_scale_bits = clamped_scale.to_bits();
+        applied.prose_size_bits = base_prose.to_bits();
+        applied.code_size_bits = base_code.to_bits();
+        cx.set_global(applied);
+    }
 }
 
 /// Applies any [`ShaleThemeTokens`] (built-in or Zed-imported) atomically to GPUI's global [`Theme`].
 ///
-/// Follows `gpui-kit`'s mutation contract: calls `Theme::change(mode, None, cx)` first,
-/// then applies all token overrides and syntax highlighting in a single `Theme::update`.
+/// Follows `gpui-kit`'s mutation contract: ensures `Theme::change(mode, None, cx)` has initialized
+/// `mode` whenever needed, then applies all token overrides and syntax highlighting in a single
+/// `Theme::update`.
 pub fn apply_shale_theme(tokens: &ShaleThemeTokens, cx: &mut App) {
     apply_shale_theme_with_scale(tokens, 1.0, cx);
 }
@@ -913,7 +983,9 @@ pub fn apply_shale_theme_with_typography(
     };
 
     let is_high_contrast = is_high_contrast_theme_name(&tokens.name);
-    Theme::change(mode, None, cx);
+    if !cx.has_global::<Theme>() || cx.theme().mode != mode {
+        Theme::change(mode, None, cx);
+    }
     set_high_contrast_theme_global(is_high_contrast, cx);
 
     let bg = core_rgba_to_hsla(tokens.background);
@@ -1114,25 +1186,12 @@ pub fn apply_shale_theme_with_typography(
     colors.group_box = muted_bg;
     colors.group_box_foreground = fg;
 
-    let highlight_theme = build_highlight_theme(tokens, mode);
+    let highlight_theme = cached_or_build_highlight_theme(tokens, mode);
     let sans_font = resolve_sans_font_family(&tokens.typography.sans_font, cx);
     let mono_font = resolve_mono_font_family(&tokens.typography.mono_font, cx);
     let resolved_mono_font = mono_font.clone();
-    let clamped_scale = if ui_font_scale.is_finite() {
-        ui_font_scale.clamp(0.85, 1.40)
-    } else {
-        1.0
-    };
-    let base_prose = if prose_size_px.is_finite() {
-        prose_size_px.clamp(12.0, 20.0)
-    } else {
-        14.0
-    };
-    let base_code = if code_size_px.is_finite() {
-        code_size_px.clamp(11.0, 18.0)
-    } else {
-        13.0
-    };
+    let (clamped_scale, base_prose, base_code) =
+        normalize_typography_triple(ui_font_scale, prose_size_px, code_size_px);
     let font_size = px((base_prose * clamped_scale).clamp(11.0, 28.0));
     let mono_size = px((base_code * clamped_scale).clamp(10.0, 25.0));
 
@@ -1148,6 +1207,13 @@ pub fn apply_shale_theme_with_typography(
         if let Some(hl) = highlight_theme {
             theme.highlight_theme = hl;
         }
+    });
+    cx.set_global(AppliedShaleTheme {
+        name: tokens.name.clone(),
+        is_dark,
+        ui_font_scale_bits: clamped_scale.to_bits(),
+        prose_size_bits: base_prose.to_bits(),
+        code_size_bits: base_code.to_bits(),
     });
 
     // `gpui-kit`'s `Theme::update` runs its own default-mono probe whenever
@@ -1171,6 +1237,31 @@ pub fn apply_zed_theme_json(json: &str, cx: &mut App) -> CoreResult<Vec<ShaleThe
         apply_shale_theme(first, cx);
     }
     Ok(imported)
+}
+
+static CACHED_SHALE_DARK_HIGHLIGHT: LazyLock<Option<Arc<HighlightTheme>>> =
+    LazyLock::new(|| build_highlight_theme(&shale_dark_tokens(), ThemeMode::Dark));
+
+static CACHED_SHALE_LIGHT_HIGHLIGHT: LazyLock<Option<Arc<HighlightTheme>>> =
+    LazyLock::new(|| build_highlight_theme(&shale_light_tokens(), ThemeMode::Light));
+
+fn cached_or_build_highlight_theme(
+    tokens: &ShaleThemeTokens,
+    mode: ThemeMode,
+) -> Option<Arc<HighlightTheme>> {
+    if tokens.name == "Shale Dark"
+        && mode == ThemeMode::Dark
+        && tokens.background == RgbaColor::rgb(0x0F, 0x10, 0x13)
+    {
+        return CACHED_SHALE_DARK_HIGHLIGHT.clone();
+    }
+    if tokens.name == "Shale Light"
+        && mode == ThemeMode::Light
+        && tokens.background == RgbaColor::rgb(0xFF, 0xFF, 0xFF)
+    {
+        return CACHED_SHALE_LIGHT_HIGHLIGHT.clone();
+    }
+    build_highlight_theme(tokens, mode)
 }
 
 fn build_highlight_theme(

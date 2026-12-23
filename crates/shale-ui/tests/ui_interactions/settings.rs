@@ -136,6 +136,15 @@ fn provider_url_sync_preset_sliders_ollama_detection_and_theme_bootstrap(cx: &mu
         // Default state starts with local_ollama_detected = false (#29)
         assert!(!view.read(cx).state().local_ollama_detected);
 
+        // Provider inputs exist only once the Providers tab has been opened.
+        window.click("sidebar-settings", cx);
+        window.click("settings-nav-Providers", cx);
+        assert!(
+            view.read(cx)
+                .provider_url_input(ProviderKind::Ollama)
+                .is_some()
+        );
+
         // ProvidersUpdated syncs custom Ollama base URL into provider_url_inputs (#29)
         let mut custom_providers = shale_core::ProviderConfig::default_configs();
         if let Some(ol) = custom_providers
@@ -164,6 +173,7 @@ fn provider_url_sync_preset_sliders_ollama_detection_and_theme_bootstrap(cx: &mu
             .value()
             .to_string();
         assert_eq!(url_val, "http://127.0.0.1:22434");
+        window.click("mode-chat", cx);
 
         // ModelsUpdated alone (e.g. startup fallback catalog) must NOT flip local_ollama_detected (#150)
         let ollama_model = shale_core::ModelInfo {

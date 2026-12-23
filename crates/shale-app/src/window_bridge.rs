@@ -16,7 +16,7 @@ use shale_app::cli::{
 };
 use shale_app::{
     APP_ID, DeferredHotkeyDaemon, HotkeyEvent, HotkeyRequest, RssDemandTracker, RssSnapshot,
-    RssTelemetryControl, rss_bytes_to_mib,
+    RssTelemetryControl, StartupTracer, rss_bytes_to_mib,
 };
 use shale_core::{AppCommand, ConversationId, CoreEvent, NotificationLevel, WindowId};
 use shale_store::Store;
@@ -229,6 +229,7 @@ pub(crate) struct PrimaryWindowBridgeConfig {
     pub(crate) bench_ready_file: Option<PathBuf>,
     /// Opt-in native-window latency probe output path & config (`None` in normal launches).
     pub(crate) bench_latency: Option<(PathBuf, NativeLatencyBenchConfig)>,
+    pub(crate) startup_trace: StartupTracer,
     pub(crate) on_command: CommandCallback,
     pub(crate) on_new_window: NewWindowCallback,
     pub(crate) event_rx: mpsc::UnboundedReceiver<CoreEvent>,
@@ -510,6 +511,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         folder_warning,
         bench_ready_file,
         bench_latency,
+        startup_trace,
         on_command,
         on_new_window,
         mut event_rx,
@@ -592,14 +594,21 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
             }
         });
         primary_hotkeys.register(&view, window, cx);
-        if let Some(ready_path) = bench_ready_file {
+        startup_trace.mark("primary_window_open");
+        if bench_ready_file.is_some() || startup_trace.is_enabled() {
             window.on_next_frame(move |_window, _cx| {
-                if let Err(err) = write_bench_ready_file(&ready_path) {
+                if let Some(ready_path) = bench_ready_file
+                    && let Err(err) = write_bench_ready_file(&ready_path)
+                {
                     tracing::warn!(
                         path = %ready_path.display(),
                         error = %err,
                         "failed to write SHALE_BENCH_READY_FILE sentinel"
                     );
+                }
+                if startup_trace.is_enabled() {
+                    startup_trace.mark("first_frame_ready");
+                    startup_trace.emit_stderr();
                 }
             });
         }

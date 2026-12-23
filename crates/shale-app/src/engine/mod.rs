@@ -572,9 +572,10 @@ impl ShaleEngine {
         let (event_broadcast_tx, _initial_broadcast_rx) =
             broadcast::channel(EVENT_BROADCAST_CAPACITY);
         let shutdown = CancellationToken::new();
-        let initial_rss_bytes = sample_process_rss_bytes().unwrap_or(0);
-        let rss_bytes = Arc::new(AtomicU64::new(initial_rss_bytes));
-        let (rss_control, rss_control_rx, rss_update_tx) = rss_telemetry_channel(initial_rss_bytes);
+        // Starts at 0: the RSS sampler takes the first sample off this cold-start thread, as
+        // soon as a visible window shows it.
+        let rss_bytes = Arc::new(AtomicU64::new(0));
+        let (rss_control, rss_control_rx, rss_update_tx) = rss_telemetry_channel(0);
         let rss_poll_interval = config.rss_poll_interval;
         let active_arena_count = Arc::new(AtomicUsize::new(0));
         let active_background_task_count = Arc::new(AtomicUsize::new(0));

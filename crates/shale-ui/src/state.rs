@@ -3976,10 +3976,12 @@ impl ShaleUiState {
     /// imported themes. Returns `None` while an imported theme is not loaded (or unreadable).
     #[must_use]
     pub fn active_theme(&self) -> Option<ShaleThemeTokens> {
-        crate::theme::builtin_all_themes()
-            .into_iter()
-            .chain(self.custom_themes.iter().cloned())
-            .find(|theme| theme.name == self.active_theme_name)
+        crate::theme::builtin_theme_by_name(&self.active_theme_name).or_else(|| {
+            self.custom_themes
+                .iter()
+                .find(|theme| theme.name == self.active_theme_name)
+                .cloned()
+        })
     }
 
     /// Returns [`Self::active_theme`], or Shale Dark or Shale Light when it is not available.

@@ -31,7 +31,7 @@ use shale_app::startup::{StartupFailed, StartupResources, prepare_startup, repor
 use shale_app::windows_console::attach_parent_console;
 use shale_app::{
     APP_ID, APP_NAME, CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig, HotkeyEvent,
-    HotkeyRequest, HotkeyRequestSender, RssSnapshot, ShaleEngine, backup_summary,
+    HotkeyRequest, HotkeyRequestSender, RssSnapshot, ShaleEngine, StartupTracer, backup_summary,
     execute_backup_db, execute_restore_db, help_text, parse_args, persisted_quick_ask_shortcut,
     restore_summary, version_text,
 };
@@ -58,6 +58,8 @@ use crate::window_bridge::{
 };
 
 fn main() -> ExitCode {
+    let startup_trace = StartupTracer::from_env();
+
     let cli_action = match parse_args(std::env::args().skip(1)) {
         Ok(action) => action,
         Err(err) => {
@@ -99,7 +101,8 @@ fn main() -> ExitCode {
     };
 
     let diagnostics = diagnostics::init();
-    run_app(config, &diagnostics)
+    startup_trace.mark("cli_and_tracing");
+    run_app(config, &diagnostics, startup_trace)
 }
 
 /// Prints the result of a command that runs without a window.
@@ -117,11 +120,12 @@ fn report_command(name: &str, result: anyhow::Result<String>) -> ExitCode {
     }
 }
 
-fn run_app(config: CliConfig, diagnostics: &Diagnostics) -> ExitCode {
+fn run_app(config: CliConfig, diagnostics: &Diagnostics, startup_trace: StartupTracer) -> ExitCode {
     // Launch OS keychain availability probe off the UI/startup thread so a
     // locked keychain prompt or slow Secret Service daemon never stalls startup.
     let deferred_secrets = DeferredSecretStore::spawn_probe();
     let secrets: Arc<dyn SecretStore> = Arc::clone(&deferred_secrets) as Arc<dyn SecretStore>;
+    startup_trace.mark("secret_probe_spawn");
 
     let resources =
         match prepare_startup(&config, secrets, diagnostics, &WindowStartupErrorPresenter) {
@@ -137,8 +141,9 @@ fn run_app(config: CliConfig, diagnostics: &Diagnostics) -> ExitCode {
                 );
             }
         };
+    startup_trace.mark("store_open_and_runtime");
     let db_path = resources.database.path.clone();
-    let app = match PreparedApp::new(&config, resources, deferred_secrets) {
+    let app = match PreparedApp::new(&config, resources, deferred_secrets, startup_trace.clone()) {
         Ok(app) => app,
         Err(err) => {
             report_startup_error(
@@ -151,7 +156,8 @@ fn run_app(config: CliConfig, diagnostics: &Diagnostics) -> ExitCode {
         }
     };
     let shutdown = Arc::clone(&app.shutdown);
-    let ui_result = run_event_loop(move |cx| app.open_windows(cx));
+    startup_trace.mark("engine_spawn");
+    let ui_result = run_event_loop(startup_trace, move |cx| app.open_windows(cx));
 
     // `run` returns only on Linux and after a normal Windows quit; macOS and a
     // Windows session end call `exit()` first, so the quit hook above does the
@@ -171,12 +177,17 @@ fn run_app(config: CliConfig, diagnostics: &Diagnostics) -> ExitCode {
 /// (Linux) the engine still gets to flush active streams and checkpoint SQLite.
 /// Platform callbacks on macOS and Windows abort instead, after the panic hook
 /// has written the crash report.
-fn run_event_loop(open_windows: impl FnOnce(&mut gpui::App) + 'static) -> std::thread::Result<()> {
+fn run_event_loop(
+    startup_trace: StartupTracer,
+    open_windows: impl FnOnce(&mut gpui::App) + 'static,
+) -> std::thread::Result<()> {
     catch_unwind(AssertUnwindSafe(move || {
         gpui_kit::application()
             .with_assets(gpui_kit::assets::Assets)
             .run(move |cx| {
+                startup_trace.mark("gpui_app_enter");
                 init_ui(cx);
+                startup_trace.mark("gpui_kit_and_theme");
                 open_windows(cx);
             });
     }))
@@ -203,6 +214,7 @@ struct PreparedApp {
     folder_warning: Option<String>,
     bench_ready_file: Option<PathBuf>,
     bench_latency: Option<(PathBuf, NativeLatencyBenchConfig)>,
+    startup_trace: StartupTracer,
     event_broadcaster: broadcast::Sender<CoreEvent>,
     primary_event_rx: mpsc::UnboundedReceiver<CoreEvent>,
     new_window_rx: mpsc::UnboundedReceiver<Option<ConversationId>>,
@@ -229,6 +241,7 @@ impl PreparedApp {
         config: &CliConfig,
         resources: StartupResources,
         deferred_secrets: Arc<DeferredSecretStore>,
+        startup_trace: StartupTracer,
     ) -> anyhow::Result<Self> {
         let secrets: Arc<dyn SecretStore> = Arc::clone(&deferred_secrets) as Arc<dyn SecretStore>;
         let StartupResources {
@@ -333,6 +346,7 @@ impl PreparedApp {
             folder_warning,
             bench_ready_file,
             bench_latency,
+            startup_trace,
             event_broadcaster,
             primary_event_rx,
             new_window_rx,
@@ -364,14 +378,42 @@ impl PreparedApp {
         #[cfg(unix)]
         quit_on_termination_signal(cx, &self.shutdown, self.termination_signal);
 
+        let hotkey_router = HotkeyWindowRouter::default();
+
+        // Open the primary window before queueing the other tasks, so that they never delay
+        // the first rendered frame.
+        spawn_primary_window_bridge(
+            cx,
+            PrimaryWindowBridgeConfig {
+                quick_ask: self.quick_ask,
+                startup_notices: self.startup_notices,
+                restore_notice: self.restore_notice,
+                location_notices: self.location_notices,
+                folder_warning: self.folder_warning,
+                bench_ready_file: self.bench_ready_file,
+                bench_latency: self.bench_latency,
+                startup_trace: self.startup_trace,
+                on_command: Arc::clone(&self.on_command),
+                on_new_window: Arc::clone(&self.on_new_window),
+                event_rx: self.primary_event_rx,
+                hotkey_rx: self.hotkey_rx,
+                hotkey_router: hotkey_router.clone(),
+                deferred_hotkey_inline: self.deferred_hotkey_inline,
+                deferred_secrets: Arc::clone(&self.deferred_secrets),
+                rss_atomic: Arc::clone(&self.rss_atomic),
+                rss_coordinator: Arc::clone(&self.rss_coordinator),
+                integrity_store: self.integrity_store,
+                integrity_db_path: self.integrity_db_path,
+                shutdown: Arc::clone(&self.shutdown),
+            },
+        );
+
         spawn_hotkey_request_loop(
             cx,
             self.hotkey_request_rx,
             self.request_hotkey,
             self.shutdown.ui_stop_token(),
         );
-
-        let hotkey_router = HotkeyWindowRouter::default();
 
         spawn_rss_fanout_task(
             cx,
@@ -385,38 +427,13 @@ impl PreparedApp {
             SecondaryWindowBridgeConfig {
                 event_broadcaster: self.event_broadcaster,
                 new_window_rx: self.new_window_rx,
-                on_command: Arc::clone(&self.on_command),
-                on_new_window: Arc::clone(&self.on_new_window),
-                rss_atomic: Arc::clone(&self.rss_atomic),
-                rss_coordinator: Arc::clone(&self.rss_coordinator),
-                deferred_secrets: Arc::clone(&self.deferred_secrets),
-                hotkey_router: hotkey_router.clone(),
-                ui_stop: self.shutdown.ui_stop_token(),
-            },
-        );
-
-        spawn_primary_window_bridge(
-            cx,
-            PrimaryWindowBridgeConfig {
-                quick_ask: self.quick_ask,
-                startup_notices: self.startup_notices,
-                restore_notice: self.restore_notice,
-                location_notices: self.location_notices,
-                folder_warning: self.folder_warning,
-                bench_ready_file: self.bench_ready_file,
-                bench_latency: self.bench_latency,
                 on_command: self.on_command,
                 on_new_window: self.on_new_window,
-                event_rx: self.primary_event_rx,
-                hotkey_rx: self.hotkey_rx,
-                hotkey_router,
-                deferred_hotkey_inline: self.deferred_hotkey_inline,
-                deferred_secrets: self.deferred_secrets,
                 rss_atomic: self.rss_atomic,
                 rss_coordinator: self.rss_coordinator,
-                integrity_store: self.integrity_store,
-                integrity_db_path: self.integrity_db_path,
-                shutdown: self.shutdown,
+                deferred_secrets: self.deferred_secrets,
+                hotkey_router,
+                ui_stop: self.shutdown.ui_stop_token(),
             },
         );
     }
