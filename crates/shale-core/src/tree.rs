@@ -241,15 +241,54 @@ impl fmt::Debug for Attachment {
 /// (`cannot serialize tagged newtype variant`). Unit variants stay
 /// `{"status":"<name>"}`, which is the shape already written for pending,
 /// streaming, complete, and cancelled rows, so those rows load without a
-/// migration. `Error` is `{"status":"error","message":"<text>"}`.
+/// migration. `Error` is `{"status":"error","message":"<text>"}` and
+/// `EndedEarly` is `{"status":"ended_early","message":{"reason":"<name>",...}}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", content = "message", rename_all = "snake_case")]
 pub enum MessageStatus {
     Pending,
     Streaming,
     Complete,
+    /// Stopped by the user, or interrupted by an app exit.
     Cancelled,
+    /// The provider ended the reply before the model was done. The text so far
+    /// is valid but incomplete, and may be empty.
+    EndedEarly(StopReason),
     Error(String),
+}
+
+/// Why a provider ended a reply before the model was done.
+///
+/// Tagged by name inside an object, so each reason can carry its own details
+/// without changing the stored form of the others.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum StopReason {
+    /// A safety filter blocked the reply, or the model refused to go on.
+    ContentFilter {
+        /// The provider's own wording, such as `SAFETY` or `refusal`.
+        provider_reason: String,
+    },
+    /// Any other reason that is not a natural end of the reply.
+    Other {
+        /// The provider's own wording, such as `LANGUAGE`.
+        provider_reason: String,
+    },
+}
+
+impl StopReason {
+    /// Short sentence shown under the reply and in exports.
+    #[must_use]
+    pub fn notice(&self) -> Cow<'static, str> {
+        match self {
+            Self::ContentFilter { provider_reason } => {
+                format!("Stopped by the provider's safety filter ({provider_reason})").into()
+            }
+            Self::Other { provider_reason } => {
+                format!("Stopped early by the provider ({provider_reason})").into()
+            }
+        }
+    }
 }
 
 impl MessageStatus {

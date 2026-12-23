@@ -14,7 +14,7 @@ use shale_providers::{
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
-use super::turns::resolve_partial_usage;
+use super::turns::{resolve_partial_usage, status_for_finish};
 use super::*;
 
 pub(super) struct ArenaRun {
@@ -319,6 +319,7 @@ pub(super) async fn run_arena_column(
     let mut final_usage = None;
     let mut final_latency = None;
     let mut final_cost = None;
+    let mut finish_reason = None;
     let mut first_token_ms = None;
 
     let status = loop {
@@ -328,7 +329,7 @@ pub(super) async fn run_arena_column(
             next_item = stream.next() => match next_item {
                 Some(item) => item,
                 None if cancel.is_cancelled() => break MessageStatus::Cancelled,
-                None => break MessageStatus::Complete,
+                None => break status_for_finish(finish_reason.as_ref()),
             },
         };
         match item {
@@ -359,6 +360,7 @@ pub(super) async fn run_arena_column(
                 }
                 final_latency = Some(summary.latency);
                 final_cost = summary.cost_usd;
+                finish_reason = Some(summary.finish_reason);
             }
             Ok(
                 CoalescedEvent::ToolCall { .. }
@@ -371,6 +373,12 @@ pub(super) async fn run_arena_column(
             Err(_) if cancel.is_cancelled() => break MessageStatus::Cancelled,
             Err(err) => break MessageStatus::Error(err.to_string()),
         }
+    };
+    let early_stop_notice = match &status {
+        MessageStatus::EndedEarly(reason) => {
+            Some(format!("{}: {}", target.model_id, reason.notice()))
+        }
+        _ => None,
     };
 
     // A lane that failed before its first token has no latency worth showing.
@@ -402,6 +410,14 @@ pub(super) async fn run_arena_column(
         &mut guard,
     )
     .await;
+
+    if let Some(notice) = early_stop_notice {
+        state.notify(
+            NotificationLevel::Warning,
+            "Arena Reply Stopped Early",
+            notice,
+        );
+    }
 }
 
 struct ArenaColumnCompletion {

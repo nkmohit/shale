@@ -119,7 +119,7 @@ pub use tokens::{
 };
 pub use tree::{
     Attachment, AttachmentKind, Conversation, ConversationTree, Folder, InChatMatch, Message,
-    MessageStatus, Role, SubtreeNode,
+    MessageStatus, Role, StopReason, SubtreeNode,
 };
 pub use web_search::{
     BUILTIN_WEB_SERVER_ID, WEB_FETCH_TOOL, WEB_SEARCH_TOOL, WebSearchBackend, WebSearchConfig,
