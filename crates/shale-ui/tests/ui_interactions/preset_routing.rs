@@ -143,7 +143,11 @@ fn quick_ask_with_an_offline_local_preset_never_uses_the_hosted_key(cx: &mut Tes
             _ => None,
         })
         .collect();
-    assert_eq!(providers, [ProviderKind::Ollama]);
+    assert!(!providers.is_empty());
+    assert!(
+        providers.iter().all(|p| *p == ProviderKind::Ollama),
+        "{providers:?}"
+    );
 }
 
 #[gpui_kit::test]

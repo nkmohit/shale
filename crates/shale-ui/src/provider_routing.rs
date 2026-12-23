@@ -305,10 +305,8 @@ mod tests {
     }
 
     fn state_with(providers: &[&ProviderConfig]) -> ShaleUiState {
-        let mut state = ShaleUiState {
-            presets_loaded: true,
-            ..ShaleUiState::default()
-        };
+        let mut state = ShaleUiState::default();
+        state.presets_loaded = true;
         load_providers(&mut state, providers);
         state
     }
