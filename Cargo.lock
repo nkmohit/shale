@@ -7346,6 +7346,7 @@ dependencies = [
  "chrono",
  "dirs 7.0.0",
  "embed-resource",
+ "flate2",
  "futures",
  "gpui-kit",
  "image",

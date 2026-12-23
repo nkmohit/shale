@@ -44,10 +44,8 @@ fn jpeg_segment(marker: u8, payload: &[&[u8]]) -> Vec<u8> {
 }
 
 fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
-    let checked = [kind.as_slice(), data].concat();
-    let mut chunk = (data.len() as u32).to_be_bytes().to_vec();
-    chunk.extend_from_slice(&checked);
-    chunk.extend_from_slice(&png_crc(&checked).to_be_bytes());
+    let mut chunk = Vec::new();
+    push_png_chunk(&mut chunk, kind, data);
     chunk
 }
 
@@ -209,47 +207,315 @@ fn rotated_png_fallback_is_still_a_valid_png() {
     );
 }
 
-#[test]
-fn color_profiles_are_kept() {
-    let mut profile = vec![0; 128];
-    profile[16..20].copy_from_slice(b"RGB ");
-    let mut upright = encoded(ImageFormat::Jpeg);
-    upright.splice(2..2, jpeg_segment(0xE2, &[ICC_HEADER, &[1, 1], &profile]));
-    let stripped = strip_image_metadata(&upright).expect("supported");
-    assert_eq!(stripped.bytes, upright);
+/// A display profile as macOS writes it: device details in the header, in the texts and in the
+/// private `mmod` tag. `mmod_len` sets how much data that tag has.
+fn display_profile(version: u8, mmod_len: usize) -> Vec<u8> {
+    let xyz = |x: u32| [b"XYZ \0\0\0\0".as_slice(), &x.to_be_bytes(), &[0; 8]].concat();
+    let mut mmod = [b"mmod\0\0\0\0", SECRET].concat();
+    mmod.resize(mmod_len.max(mmod.len()), 0);
+    // A curve with one value, followed by bytes that do not belong to it.
+    let curve = [b"curv\0\0\0\0\0\0\0\x01\x02\x33".as_slice(), SECRET].concat();
+    let data = [
+        (vec![*b"desc"], [b"desc\0\0\0\0", SECRET].concat()),
+        (vec![*b"cprt"], [b"text\0\0\0\0", SECRET].concat()),
+        (vec![*b"dscm"], [b"mluc\0\0\0\0", SECRET].concat()),
+        (vec![*b"mmod"], mmod),
+        (vec![*b"wtpt"], xyz(1)),
+        (vec![*b"rXYZ"], xyz(2)),
+        (vec![*b"gXYZ"], xyz(3)),
+        (vec![*b"bXYZ"], xyz(4)),
+        (vec![*b"rTRC", *b"gTRC", *b"bTRC"], curve),
+    ];
+    let tag_count: usize = data.iter().map(|(names, _)| names.len()).sum();
+    let mut table = (tag_count as u32).to_be_bytes().to_vec();
+    let mut body = Vec::new();
+    for (names, tag) in data {
+        for name in names {
+            table.extend_from_slice(&name);
+            table.extend_from_slice(&((132 + 12 * tag_count + body.len()) as u32).to_be_bytes());
+            table.extend_from_slice(&(tag.len() as u32).to_be_bytes());
+        }
+        body.extend(tag);
+        body.resize(body.len().next_multiple_of(4), 0);
+    }
+    let mut header = vec![0; 128];
+    header[..4].copy_from_slice(&((128 + table.len() + body.len()) as u32).to_be_bytes());
+    header[8] = version;
+    header[12..24].copy_from_slice(b"mntrRGB XYZ ");
+    header[36..40].copy_from_slice(b"acsp");
+    // Device maker, model and serial number, then the profile checksum.
+    header[48..64].copy_from_slice(&SECRET[..16]);
+    header[84..100].copy_from_slice(&SECRET[..16]);
+    [header, table, body].concat()
+}
 
-    let mut rotated = upright;
-    rotated.splice(2..2, jpeg_segment(0xE1, &[EXIF_HEADER, &private_exif(3)]));
-    let stripped = strip_image_metadata(&rotated).expect("supported");
-    assert_eq!(stripped.reencoded_mime, Some("image/jpeg"));
-    let mut decoder = JpegDecoder::new(Cursor::new(&stripped.bytes)).expect("jpeg");
-    assert_eq!(decoder.icc_profile().expect("icc"), Some(profile));
+fn icc_tag<'a>(profile: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
+    let number = |at: usize| u32::from_be_bytes(profile[at..at + 4].try_into().unwrap()) as usize;
+    (0..number(128))
+        .map(|index| 132 + 12 * index)
+        .find(|at| profile[*at..at + 4] == name[..])
+        .map(|at| &profile[number(at + 4)..number(at + 4) + number(at + 8)])
+}
+
+fn zlib(data: &[u8]) -> Vec<u8> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(data).expect("compress");
+    encoder.finish().expect("compress")
+}
+
+fn png_icc_chunk(profile: &[u8]) -> Vec<u8> {
+    png_chunk(b"iCCP", &[SECRET, &[0, 0], &zlib(profile)].concat())
+}
+
+fn icc_profile_of(bytes: &[u8]) -> Option<Vec<u8>> {
+    let input = Cursor::new(bytes);
+    match image::guess_format(bytes).expect("known format") {
+        ImageFormat::Jpeg => JpegDecoder::new(input).expect("jpeg").icc_profile(),
+        ImageFormat::Png => PngDecoder::new(input).expect("png").icc_profile(),
+        _ => WebPDecoder::new(input).expect("webp").icc_profile(),
+    }
+    .expect("readable profile")
+}
+
+#[test]
+fn color_profiles_keep_their_colors_but_not_the_device() {
+    for version in [2, 4] {
+        // Larger than one JPEG segment, so that the profile is split.
+        let profile = display_profile(version, 100_000);
+        let clean = clean_icc_profile(&profile).expect("valid profile");
+        assert!(!contains(&clean, &SECRET[..8]));
+        assert_eq!(clean[..4], (clean.len() as u32).to_be_bytes());
+        assert_eq!(
+            clean[12..24],
+            profile[12..24],
+            "device class and color spaces"
+        );
+        assert_eq!(icc_tag(&clean, b"mmod"), None);
+        for name in [b"wtpt", b"rXYZ", b"gXYZ", b"bXYZ"] {
+            assert_eq!(icc_tag(&clean, name), icc_tag(&profile, name));
+        }
+        for name in [b"rTRC", b"gTRC", b"bTRC"] {
+            let curve = icc_tag(&profile, name).expect("curve");
+            assert_eq!(icc_tag(&clean, name), Some(&curve[..14]));
+        }
+        assert_eq!(clean_icc_profile(&clean), Some(clean.clone()));
+
+        for orientation in [1, 3] {
+            let mut jpeg = jpeg_with_metadata(orientation);
+            let (first, second) = profile.split_at(60_000);
+            let parts = [
+                jpeg_segment(0xE2, &[ICC_HEADER, &[1, 2], first]),
+                jpeg_segment(0xE2, &[ICC_HEADER, &[2, 2], second]),
+            ];
+            jpeg.splice(2..2, parts.concat());
+            let png = png_with_chunks(&[
+                png_icc_chunk(&profile),
+                png_chunk(b"eXIf", &private_exif(orientation)),
+            ]);
+            let mut webp = webp_with_metadata(orientation);
+            webp[20] |= 0x20;
+            webp.splice(30..30, webp_chunk(b"ICCP", &profile));
+
+            for original in [jpeg, png, webp] {
+                let stripped = strip_image_metadata(&original).expect("supported");
+                assert_eq!(stripped.reencoded_mime.is_some(), orientation == 3);
+                assert!(!contains(&stripped.bytes, &SECRET[..8]));
+                assert_eq!(icc_profile_of(&stripped.bytes), Some(clean.clone()));
+                let again = strip_image_metadata(&stripped.bytes).expect("supported");
+                assert_eq!(again.bytes, stripped.bytes);
+            }
+        }
+    }
+}
+
+#[test]
+fn unusable_color_profiles_are_dropped() {
+    let profile = display_profile(2, 0);
+    // Tags that each claim most of the profile, starting at the same valid value.
+    let mut overlapping = profile.clone();
+    let white_point = 132 + 12 * 4;
+    for index in 0..4 {
+        let at = white_point + 12 * index;
+        overlapping.copy_within(white_point + 4..white_point + 8, at + 4);
+        overlapping[at + 8..at + 12].copy_from_slice(&(300 + index as u32).to_be_bytes());
+    }
+    // Compresses to a few kilobytes.
+    let oversized = display_profile(2, MAX_ICC_BYTES * 4);
+    for unusable in [&profile[..100], SECRET, &overlapping, &oversized] {
+        assert_eq!(clean_icc_profile(unusable), None);
+        let png = png_with_chunks(&[
+            png_icc_chunk(unusable),
+            png_chunk(b"eXIf", &private_exif(6)),
+        ]);
+        let stripped = strip_image_metadata(&png).expect("supported");
+        assert_eq!(icc_profile_of(&stripped.bytes), None);
+        assert_red_quadrant_top_right(&stripped.bytes);
+    }
+
+    let mut webp = webp_with_metadata(1);
+    webp[20] |= 0x20;
+    webp.splice(30..30, webp_chunk(b"ICCP", SECRET));
+    let stripped = strip_image_metadata(&webp).expect("supported");
+    assert_eq!(stripped.bytes[20] & 0x20, 0, "the profile flag is cleared");
+    assert!(!contains(&stripped.bytes, SECRET));
+
+    // The second half is missing.
+    let mut jpeg = encoded(ImageFormat::Jpeg);
+    jpeg.splice(2..2, jpeg_segment(0xE2, &[ICC_HEADER, &[1, 2], &profile]));
+    let stripped = strip_image_metadata(&jpeg).expect("supported");
+    assert_eq!(stripped.bytes, encoded(ImageFormat::Jpeg));
+}
+
+#[test]
+fn jpeg_thumbnails_and_surplus_bytes_are_removed() {
+    let clean = encoded(ImageFormat::Jpeg);
+    assert_eq!(
+        clean[2..4],
+        [0xFF, 0xE0],
+        "the encoder writes a JFIF segment"
+    );
+    let density = &clean[6..18];
+    let mut original = b"\xFF\xD8".to_vec();
+    // A thumbnail of 7x1 pixels, three bytes each.
+    original.extend(jpeg_segment(0xE0, &[density, &[7, 1], SECRET]));
+    original.extend(jpeg_segment(0xE0, &[b"JFXX\0\x10", SECRET]));
+    // Unassigned markers, which decoders skip.
+    original.extend(jpeg_segment(0xF0, &[SECRET]));
+    original.extend(jpeg_segment(0x02, &[SECRET]));
+    original.extend_from_slice(&clean[20..]);
+
+    let stripped = strip_image_metadata(&original).expect("supported");
+    assert_eq!(stripped.bytes, clean);
+}
+
+#[test]
+fn png_metadata_is_removed_wherever_it_hides() {
+    let clean = encoded(ImageFormat::Png);
+    let mut damaged_name = png_chunk(b"abCd", b"");
+    damaged_name[4] = 0;
+    let mut wrong_length = png_chunk(b"abCd", b"");
+    wrong_length[0] = 0x7F;
+    let mut bad_checksum = png_chunk(b"gAMA", &SECRET[..4]);
+    bad_checksum[12] ^= 1;
+    let secret_exif = png_chunk(b"eXIf", &private_exif(1));
+
+    // Next to the header, with intact chunks after it.
+    let hidden = [
+        damaged_name.clone(),
+        secret_exif.clone(),
+        bad_checksum,
+        png_chunk(b"zTXt", SECRET),
+        png_chunk(b"prVt", SECRET),
+        png_chunk(b"sPLT", SECRET),
+        // Longer than this chunk can be.
+        png_chunk(b"pHYs", SECRET),
+    ];
+    let stripped = strip_image_metadata(&png_with_chunks(&hidden)).expect("supported");
+    assert_eq!(stripped.bytes, clean);
+
+    // After the pixels, where nothing can be parsed any more.
+    let mut original = clean[..clean.len() - 12].to_vec();
+    original.extend(wrong_length.clone());
+    original.extend(secret_exif.clone());
+    original.extend_from_slice(&clean[clean.len() - 12..]);
+    original.extend_from_slice(SECRET);
+    let stripped = strip_image_metadata(&original).expect("supported");
+    assert_eq!(stripped.bytes, clean);
+
+    // Before the pixels: they cannot be found, so the image is refused.
+    let refused = strip_image_metadata(&png_with_chunks(&[wrong_length, secret_exif]));
+    assert_eq!(refused.expect_err("no pixels"), DAMAGED);
+}
+
+#[test]
+fn picture_chunks_that_cover_metadata_are_not_copied() {
+    // A wrong length makes the pixel data include the EXIF chunk behind it.
+    let mut png = encoded(ImageFormat::Png);
+    let end = png.len() - 12;
+    let secret_exif = png_chunk(b"eXIf", &private_exif(1));
+    png.splice(end..end, secret_exif.clone());
+    let pixels = png.windows(4).position(|w| w == b"IDAT").expect("IDAT") - 4;
+    let length = (end + secret_exif.len() - pixels - 12) as u32;
+    png[pixels..pixels + 4].copy_from_slice(&length.to_be_bytes());
+    assert_eq!(strip_image_metadata(&png).expect_err("checksum"), DAMAGED);
+
+    let mut webp = webp_with_metadata(1);
+    let pixels = webp.windows(4).position(|w| w == b"VP8L").expect("VP8L");
+    webp[pixels + 6] = 0xFF;
+    assert_eq!(strip_image_metadata(&webp).expect_err("too long"), DAMAGED);
+
+    let mut jpeg = b"\xFF\xD8\xFF\xDB\xFF\xFF".to_vec();
+    jpeg.extend(jpeg_segment(0xE1, &[EXIF_HEADER, &private_exif(1)]));
+    let stripped = strip_image_metadata(&jpeg).expect("supported");
+    assert!(!contains(&stripped.bytes, SECRET));
+}
+
+#[test]
+fn metadata_inside_webp_animation_frames_is_removed() {
+    let simple = encoded(ImageFormat::WebP);
+    let pixels = &simple[WEBP_HEADER_LEN..];
+    let animation = |frame_extra: &[u8], settings_extra: &[u8]| {
+        // Position, width and height minus one, duration and flags.
+        let position = [0, 0, 0, 0, 0, 0, 47, 0, 0, 31, 0, 0, 100, 0, 0, 0];
+        let frame = [&position, pixels, frame_extra].concat();
+        let mut webp = simple[..WEBP_HEADER_LEN].to_vec();
+        let size = [0x02, 0, 0, 0, 47, 0, 0, 31, 0, 0];
+        webp.extend(webp_chunk(b"VP8X", &[&size, settings_extra].concat()));
+        webp.extend(webp_chunk(b"ANIM", &[&[0; 6], settings_extra].concat()));
+        webp.extend(webp_chunk(b"ANMF", &frame));
+        let riff_size = webp.len() as u32 - 8;
+        webp[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        webp
+    };
+    let secret_chunk = webp_chunk(b"EXIF", &private_exif(1));
+    let stripped = strip_image_metadata(&animation(&secret_chunk, SECRET)).expect("supported");
+    let clean = animation(&[], &[]);
+    assert_eq!(stripped.bytes, clean);
+    let image = image::load_from_memory(&clean).expect("decodable");
+    assert_eq!(image.to_rgb8(), picture());
 }
 
 #[test]
 fn gif_comments_and_xmp_are_removed_but_looping_is_kept() {
-    let start = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xFF\xFF\xFF";
+    let start: &[u8] = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xFF\xFF\xFF";
     let looping = b"\x21\xFF\x0BNETSCAPE2.0\x03\x01\0\0\0";
     let frame = b"\x2C\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0";
     let secret_block = [&[SECRET.len() as u8], SECRET, &[0]].concat();
     let comment = [b"\x21\xFE".as_slice(), &secret_block].concat();
     let xmp = [b"\x21\xFF\x0BXMP DataXMP".as_slice(), &secret_block].concat();
 
+    let surplus = [&looping[..18], &[SECRET.len() as u8], SECRET, &[0]].concat();
+    let timing = b"\x21\xF9\x04\0\x0A\0\0\0";
+    let timing_surplus = [&timing[..7], &[SECRET.len() as u8], SECRET, &[0]].concat();
+    let icc = [b"\x21\xFF\x0BICCRGBG1012".as_slice(), &secret_block].concat();
+    let text = [b"\x21\x01".as_slice(), &secret_block].concat();
+
     let original = [
         start,
-        looping.as_slice(),
+        &surplus,
         &comment,
+        // A stray zero byte, which does not stop decoders.
+        &[0],
         &xmp,
+        &icc,
+        &text,
+        &timing_surplus,
         frame,
         b";",
         SECRET,
     ]
     .concat();
-    let clean = [start, looping.as_slice(), frame, b";"].concat();
-    assert_eq!(
-        strip_image_metadata(&original).expect("supported").bytes,
-        clean
-    );
+    let clean = [start, looping.as_slice(), timing, frame, b";"].concat();
+    let strip = |bytes: &[u8]| strip_image_metadata(bytes).map(|stripped| stripped.bytes);
+    assert_eq!(strip(&original), Ok(clean.clone()));
+    assert_eq!(strip(&clean), Ok(clean));
+
+    // Nothing after an unknown byte can be parsed.
+    let damaged = [start, frame.as_slice(), &[0x77], &comment, frame, b";"].concat();
+    let first_frame = [start, frame.as_slice(), b";"].concat();
+    assert_eq!(strip(&damaged), Ok(first_frame));
+    let no_frame = [start, [0x77].as_slice(), &comment, frame, b";"].concat();
+    assert_eq!(strip(&no_frame), Err(DAMAGED.to_owned()));
 }
 
 #[test]
@@ -303,7 +569,9 @@ fn history_images_are_cleaned_and_other_attachments_are_not_touched() {
     ];
     let mut history = [message];
 
-    strip_history_metadata(&mut history);
+    let omitted = clean_history_images(&mut history);
+    assert!(omitted.is_empty(), "{omitted:?}");
+    assert_eq!(history[0].content, "look");
 
     let [photo, untouched_file, untouched_image] = history[0].attachments.as_slice() else {
         panic!("attachments are not dropped");
@@ -316,4 +584,39 @@ fn history_images_are_cleaned_and_other_attachments_are_not_touched() {
     assert_eq!(photo.size_bytes, bytes.len() as u64);
     assert_eq!(*untouched_file, text_file);
     assert_eq!(*untouched_image, clean);
+}
+
+#[test]
+fn images_that_cannot_be_cleaned_are_replaced_by_a_note() {
+    let attachment = |name: &str, data_base64: String| Attachment {
+        id: AttachmentId::new(),
+        name: name.into(),
+        mime_type: "image/jpeg".into(),
+        kind: AttachmentKind::Image,
+        size_bytes: 1,
+        path: None,
+        data_base64: Some(data_base64),
+    };
+    let heic = shale_core::encode_base64(b"\0\0\0\x18ftypheic");
+    let clean = attachment(
+        "ok.png",
+        shale_core::encode_base64(&encoded(ImageFormat::Png)),
+    );
+    let mut attachments = vec![
+        attachment("photo.jpg", heic),
+        clean.clone(),
+        attachment("broken.jpg", "not base64!".into()),
+    ];
+    let mut content = "look".to_owned();
+
+    let omitted = clean_message_images(&mut content, &mut attachments);
+
+    assert_eq!(attachments, [clean]);
+    let first = "`photo.jpg` was not sent: its content is not a PNG, JPEG, WebP, or GIF image";
+    let second = format!("`broken.jpg` was not sent: {DAMAGED}");
+    assert_eq!(omitted, [first.to_owned(), second.clone()]);
+    assert_eq!(
+        content,
+        format!("look\n\n[Image {first}]\n\n[Image {second}]")
+    );
 }

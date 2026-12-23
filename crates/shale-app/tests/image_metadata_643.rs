@@ -13,7 +13,7 @@ use shale_store::{MemorySecretStore, Store};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 /// Accepts one HTTP request, answers with a minimal Anthropic stream, and returns the body.
-async fn capture_one_request(listener: tokio::net::TcpListener) -> serde_json::Value {
+async fn capture_one_request(listener: &tokio::net::TcpListener) -> serde_json::Value {
     let (mut socket, _) = listener.accept().await.expect("accept");
     let mut request = Vec::new();
     let mut chunk = vec![0_u8; 64 * 1024];
@@ -76,9 +76,56 @@ fn assert_clean_and_upright(data_base64: &str) {
     assert_eq!((image.width(), image.height()), (20, 40));
 }
 
+/// Waits for one turn to end. Returns the request that was sent and the warnings about images.
+async fn finish_turn(
+    listener: &tokio::net::TcpListener,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<CoreEvent>,
+) -> (serde_json::Value, Vec<String>) {
+    let wait_for_finish = async {
+        let mut warnings = Vec::new();
+        loop {
+            match events.recv().await.expect("engine event") {
+                CoreEvent::Notification { title, message, .. } if title == "Image Not Sent" => {
+                    warnings.push(message);
+                }
+                CoreEvent::StreamError { error, .. } => panic!("stream failed: {error}"),
+                CoreEvent::StreamFinished { .. } => break warnings,
+                _ => {}
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(capture_one_request(listener), wait_for_finish)
+    })
+    .await
+    .expect("turn completes")
+}
+
+/// The base64 data of every image in an Anthropic request.
+fn sent_images(body: &serde_json::Value) -> Vec<&str> {
+    body["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter_map(|block| block["source"]["data"].as_str())
+        .collect()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn photo_metadata_is_neither_sent_nor_stored() {
     let photo = phone_photo();
+    // A HEIC under a wrong name: its metadata cannot be located, so it must not be sent.
+    let renamed_heic = |name: &str| Attachment {
+        id: AttachmentId::new(),
+        name: name.into(),
+        mime_type: "image/jpeg".into(),
+        kind: AttachmentKind::Image,
+        size_bytes: 12,
+        path: None,
+        data_base64: Some(shale_core::encode_base64(b"\0\0\0\x18ftypheic")),
+    };
     let raw_attachment = || Attachment {
         id: AttachmentId::new(),
         name: "pasted.jpg".into(),
@@ -97,7 +144,7 @@ async fn photo_metadata_is_neither_sent_nor_stored() {
         .create_conversation(&conversation)
         .expect("conversation");
     let mut old_message = Message::user(conversation.id, None, "Where is this?");
-    old_message.attachments = vec![raw_attachment()];
+    old_message.attachments = vec![raw_attachment(), renamed_heic("old.jpg")];
     store.insert_message(&old_message).expect("message");
     store
         .set_active_leaf(conversation.id, Some(old_message.id))
@@ -151,7 +198,7 @@ async fn photo_metadata_is_neither_sent_nor_stored() {
             conversation_id: conversation.id,
             parent_id: Some(old_message.id),
             content: "And these?".into(),
-            attachments: vec![attached, raw_attachment()],
+            attachments: vec![attached, raw_attachment(), renamed_heic("new.jpg")],
             provider_id: Some(provider.id),
             provider: ProviderKind::Anthropic,
             model_id: "claude-sonnet-4-5".into(),
@@ -159,42 +206,75 @@ async fn photo_metadata_is_neither_sent_nor_stored() {
             use_knowledge: false,
         })
         .expect("send");
-    let wait_for_finish = async {
-        loop {
-            match events.recv().await.expect("engine event") {
-                CoreEvent::StreamError { error, .. } => panic!("stream failed: {error}"),
-                CoreEvent::StreamFinished { .. } => break,
-                _ => {}
-            }
-        }
-    };
-    let (body, ()) = tokio::time::timeout(Duration::from_secs(60), async {
-        tokio::join!(capture_one_request(listener), wait_for_finish)
-    })
-    .await
-    .expect("turn completes");
+    let (body, warnings) = finish_turn(&listener, &mut events).await;
+    assert_eq!(
+        warnings.len(),
+        2,
+        "one for the new message, one for the old"
+    );
+    assert!(
+        warnings[0].contains("`new.jpg` was not sent"),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings[1].contains("`old.jpg` was not sent"),
+        "{warnings:?}"
+    );
+    assert_eq!(
+        sent_images(&body).len(),
+        3,
+        "the old photo and both new ones"
+    );
+    for note in [
+        "[Image `old.jpg` was not sent",
+        "[Image `new.jpg` was not sent",
+    ] {
+        assert!(body.to_string().contains(note), "{note}");
+    }
 
-    let sent: Vec<&str> = body["messages"]
-        .as_array()
-        .expect("messages")
-        .iter()
-        .filter_map(|message| message["content"].as_array())
-        .flatten()
-        .filter_map(|block| block["source"]["data"].as_str())
-        .collect();
-    assert_eq!(sent.len(), 3, "the replayed photo and both new ones");
-    for data in sent {
+    for data in sent_images(&body) {
         assert_clean_and_upright(data);
     }
 
     let tree = store.load_tree(conversation.id).expect("tree");
     let new_message = tree
         .all_messages()
-        .find(|message| message.content == "And these?")
+        .find(|message| message.content.starts_with("And these?"))
         .expect("stored message");
+    assert!(
+        new_message
+            .content
+            .contains("[Image `new.jpg` was not sent")
+    );
     assert_eq!(new_message.attachments.len(), 2);
     for attachment in &new_message.attachments {
         assert_clean_and_upright(attachment.data_base64.as_deref().expect("data"));
     }
+
+    // An edit resends the attachments of the old message, and stores them again.
+    engine
+        .send(AppCommand::EditAndBranch {
+            conversation_id: conversation.id,
+            target_message_id: old_message.id,
+            new_content: "Which town?".into(),
+            attachments: old_message.attachments.clone(),
+            provider_id: Some(provider.id),
+            provider: ProviderKind::Anthropic,
+            model_id: "claude-sonnet-4-5".into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .expect("edit");
+    let (body, warnings) = finish_turn(&listener, &mut events).await;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(sent_images(&body).len(), 1);
+    let tree = store.load_tree(conversation.id).expect("tree");
+    let edited = tree
+        .all_messages()
+        .find(|message| message.content.starts_with("Which town?"))
+        .expect("stored edit");
+    assert!(edited.content.contains("[Image `old.jpg` was not sent"));
+    assert_eq!(edited.attachments.len(), 1);
+    assert_clean_and_upright(edited.attachments[0].data_base64.as_deref().expect("data"));
     engine.shutdown();
 }

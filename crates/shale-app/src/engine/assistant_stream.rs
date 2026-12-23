@@ -15,7 +15,7 @@ use shale_providers::{
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
-use super::image_metadata::strip_history_metadata;
+use super::image_metadata::clean_history_images;
 use super::knowledge::inject_knowledge_context;
 use super::mcp::{
     PendingWireToolCall, RefusedToolCallParams, ToolRoundContext, execute_round_tool_calls,
@@ -171,30 +171,6 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             return;
         }
 
-        // Images are replayed on every turn, and those stored by older versions or imported
-        // still hold their metadata. Only the request is cleaned, not the stored message.
-        if history.iter().any(|msg| !msg.attachments.is_empty()) {
-            let stripped = tokio::task::spawn_blocking(move || {
-                strip_history_metadata(&mut history);
-                history
-            })
-            .await;
-            match stripped {
-                Ok(stripped_history) => history = stripped_history,
-                Err(err) => {
-                    persist_and_emit_stream_error(
-                        &state,
-                        &mut assistant_msg,
-                        format!("Could not remove image metadata: {err}"),
-                        &suppress_events,
-                        &persist_lock,
-                    )
-                    .await;
-                    return;
-                }
-            }
-        }
-
         let (resolved_cfg, client) = match state
             .resolve_provider_client(provider_id, provider_kind)
             .await
@@ -249,6 +225,36 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             )
             .await;
             return;
+        }
+
+        // Images are replayed on every turn, and those stored by older versions or imported
+        // still hold their metadata. Only the request is cleaned, not the stored message. An
+        // image that cannot be cleaned is replaced by a note.
+        if history.iter().any(|msg| !msg.attachments.is_empty()) {
+            let cleaned = tokio::task::spawn_blocking(move || {
+                let omitted = clean_history_images(&mut history);
+                (history, omitted)
+            })
+            .await;
+            match cleaned {
+                Ok((cleaned_history, omitted)) => {
+                    history = cleaned_history;
+                    if !suppress_events.load(Ordering::SeqCst) {
+                        state.notify_images_not_sent(&omitted);
+                    }
+                }
+                Err(err) => {
+                    persist_and_emit_stream_error(
+                        &state,
+                        &mut assistant_msg,
+                        format!("Could not remove image metadata: {err}"),
+                        &suppress_events,
+                        &persist_lock,
+                    )
+                    .await;
+                    return;
+                }
+            }
         }
 
         let effective_provider_id = Some(resolved_cfg.id);

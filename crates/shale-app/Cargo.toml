@@ -25,6 +25,7 @@ anyhow.workspace = true
 base64.workspace = true
 chrono.workspace = true
 dirs.workspace = true
+flate2.workspace = true
 futures.workspace = true
 gpui-kit.workspace = true
 image = { workspace = true, features = ["gif", "jpeg", "webp"] }
