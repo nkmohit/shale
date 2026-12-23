@@ -145,6 +145,9 @@ impl ShaleUiState {
         let kind = self.active_provider;
         let preset = self.preset_of_selection();
         let is_from_older_version = !self.active_provider_id_is_exact;
+        let is_missing = self
+            .active_provider_id
+            .is_some_and(|id| !self.providers.iter().any(|c| c.id == id));
         let is_usable = match self.active_provider_id {
             None => !Self::may_be_private(kind),
             Some(id) => match self.providers.iter().find(|c| c.id == id) {
@@ -162,10 +165,12 @@ impl ShaleUiState {
             },
         };
         let repaired = (!is_usable).then(|| {
-            preset.map_or_else(
-                || self.instance_for_kind(kind),
-                |preset| self.instance_for_preset(preset, kind),
-            )
+            match preset {
+                Some(preset) => self.instance_for_preset(preset, kind),
+                // Chosen by hand and then removed: nothing may take over without a word.
+                None if is_missing => ProviderId::UNRESOLVED,
+                None => self.instance_for_kind(kind),
+            }
         });
         self.active_provider_id_is_exact = true;
         let Some(provider_id) = repaired else {
@@ -204,12 +209,16 @@ impl ShaleUiState {
         let preset = self
             .preset_of_selection()
             .or_else(|| self.unrecorded_custom_preset());
-        let subject = preset.map_or_else(
-            || "The selected model".to_owned(),
-            |p| format!("The preset \"{}\"", p.name),
-        );
-        let reason = match preset.map(|p| &p.default_instance) {
-            Some(Some(recorded)) => {
+        let Some(preset) = preset else {
+            return Some(format!(
+                "Nothing was sent. The {name} provider chosen for {} is unknown or was removed. \
+                 Choose the model again from the model picker.",
+                self.active_model_id
+            ));
+        };
+        let subject = format!("The preset \"{}\"", preset.name);
+        let reason = match &preset.default_instance {
+            Some(recorded) => {
                 let moved = self
                     .providers
                     .iter()
@@ -225,17 +234,12 @@ impl ShaleUiState {
                     ),
                 }
             }
-            Some(None) if kind == ProviderKind::OpenAiCompatible => {
+            None if kind == ProviderKind::OpenAiCompatible => {
                 format!(
                     "{subject} was saved before Shale recorded its provider. {choose_in_preset}"
                 )
             }
-            _ if kind == ProviderKind::OpenAiCompatible => format!(
-                "It is not known which {name} provider {} belongs to. Choose it again from the \
-                 model picker.",
-                self.active_model_id
-            ),
-            _ => {
+            None => {
                 let has_several = self
                     .providers
                     .iter()
@@ -742,5 +746,21 @@ mod tests {
         assert!(several.contains("more than one"), "{several}");
         assert!(several.contains("model picker"), "{several}");
         assert!(!several.contains("Settings → Presets"), "{several}");
+    }
+
+    #[test]
+    fn removed_provider_chosen_by_hand_is_not_replaced() {
+        let standard = ProviderConfig::for_kind(ProviderKind::OpenAi);
+        let gateway = provider(ProviderKind::OpenAi, "http://10.0.0.5:4000/v1");
+        let mut state = state_with(&[&standard, &gateway]);
+        select(&mut state, &gateway, "gpt");
+        for _ in 0..2 {
+            load_providers(&mut state, &[&standard]);
+            assert_eq!(state.active_provider_id, Some(ProviderId::UNRESOLVED));
+        }
+        let message = state
+            .undecided_provider_message(state.active_provider_id)
+            .expect("refused");
+        assert!(message.contains("was removed"), "{message}");
     }
 }

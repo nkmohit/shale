@@ -66,8 +66,9 @@ impl Drop for InFlightGuard {
 
 /// Picks the provider configuration that serves a request.
 ///
-/// A request that names its provider follows [`resolve_provider_card`], so an ID of another
-/// kind or of a removed provider never leads from a local model to a hosted service.
+/// A request that names its provider follows [`resolve_provider_card`], so an undecided
+/// or removed provider is refused, and an ID of another kind never leads from a local model
+/// to a hosted service.
 pub(super) fn select_provider_config(
     configs: &[ProviderConfig],
     provider_id: Option<ProviderId>,
@@ -76,10 +77,6 @@ pub(super) fn select_provider_config(
     let refuse = |err: ProviderChoiceError| -> shale_store::StoreError {
         shale_core::CoreError::InvalidProviderConfig(err.to_string()).into()
     };
-    // The user has to decide, so not even the only card of the kind may stand in.
-    if provider_id == Some(ProviderId::UNRESOLVED) {
-        return Err(refuse(ProviderChoiceError::Unclear(provider_kind)));
-    }
     if provider_id.is_some() {
         let cfg = resolve_provider_card(configs, provider_id, provider_kind).map_err(refuse)?;
         Ok((ProviderCacheKey::ById(cfg.id), cfg.clone()))
