@@ -14,12 +14,16 @@ mod hotkey_router;
 mod termination_signals;
 mod window_bridge;
 mod windows_console;
+mod windows_dialog;
 
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use shale_app::cli::open_store_with_recovery;
+use shale_app::cli::{
+    database_location_error_message, database_location_notices, open_store_with_recovery,
+    prepare_startup_database,
+};
 use shale_app::{
     APP_ID, APP_NAME, CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig,
     HotkeyRequestSender, ShaleEngine, help_text, parse_args, persisted_quick_ask_shortcut,
@@ -42,6 +46,7 @@ use crate::window_bridge::{
     spawn_primary_window_bridge, spawn_secondary_window_loop,
 };
 use crate::windows_console::attach_parent_console;
+use crate::windows_dialog::ask_to_retry;
 
 fn main() -> ExitCode {
     let cli_action = match parse_args(std::env::args().skip(1)) {
@@ -98,10 +103,28 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
     let deferred_secrets = DeferredSecretStore::spawn_probe();
     let secrets: Arc<dyn SecretStore> = Arc::clone(&deferred_secrets) as Arc<dyn SecretStore>;
 
-    let db_path = config.resolved_db_path();
+    // Runs before the store and the window open: normally a quick rename, and
+    // only on the first launch after upgrading on Windows.
+    let prepared = loop {
+        match prepare_startup_database(&config) {
+            Ok(prepared) => break prepared,
+            Err(err) => {
+                let message = database_location_error_message(&err);
+                tracing::error!(error = %err, "cannot choose a database");
+                if !ask_to_retry(&message) {
+                    anyhow::bail!(message);
+                }
+            }
+        }
+    };
+    let database = prepared.database.clone();
+    let db_path = database.path.clone();
     let opened = open_store_with_recovery(&db_path, Arc::clone(&secrets))?;
+    // Another Shale may move the file only while no process has it open.
+    drop(prepared);
     let store = opened.store;
     let recovery_notice = opened.recovery_notice;
+    let location_notices = database_location_notices(&store, &database);
 
     if config.demo_seed {
         let seeded = seed_demo_data(&store)?;
@@ -228,6 +251,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                 PrimaryWindowBridgeConfig {
                     quick_ask,
                     recovery_notice,
+                    location_notices,
                     bench_ready_file,
                     on_command,
                     on_new_window,

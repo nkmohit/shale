@@ -727,6 +727,9 @@ pub const TOAST_ERROR_DURATION_MS: u64 = 15_000;
 /// Fallback timeout for in-progress keyed toasts (e.g. model refresh) if no resolution arrives.
 pub const TOAST_PROGRESS_DURATION_MS: u64 = 15_000;
 
+/// Toast key prefix of startup notices whose dismissal is recorded.
+const ACKNOWLEDGED_NOTICE_KEY_PREFIX: &str = "acknowledged-startup-notice:";
+
 /// Returns the default auto-dismiss duration in milliseconds for a notification level.
 #[must_use]
 pub const fn default_toast_duration_ms(level: NotificationLevel) -> u64 {
@@ -4012,9 +4015,7 @@ impl ShaleUiState {
             self.notifications.push(existing);
             return;
         }
-        while self.notifications.len() >= 3 {
-            self.notifications.remove(0);
-        }
+        self.make_room_for_notification();
         let id = self.next_toast_id;
         self.next_toast_id = self.next_toast_id.saturating_add(1);
         self.notifications.push(ToastMessage {
@@ -4027,6 +4028,38 @@ impl ShaleUiState {
             remaining_ms: duration,
             paused: false,
         });
+    }
+
+    /// Drops the oldest toasts above the stack limit. Toasts without a timer stay,
+    /// because only the user may dismiss them.
+    fn make_room_for_notification(&mut self) {
+        while self.notifications.len() >= 3
+            && let Some(oldest) = self
+                .notifications
+                .iter()
+                .position(|toast| toast.remaining_ms.is_some())
+        {
+            self.notifications.remove(oldest);
+        }
+    }
+
+    /// Shows a startup notice that stays until the user dismisses it.
+    ///
+    /// With an `acknowledge_id`, dismissing it also yields a command that records
+    /// the notice as dealt with (see [`Self::dismiss_notification`]).
+    pub fn push_startup_notice(
+        &mut self,
+        acknowledge_id: Option<&str>,
+        level: NotificationLevel,
+        title: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        let title = title.into();
+        let key = match acknowledge_id {
+            Some(id) => format!("{ACKNOWLEDGED_NOTICE_KEY_PREFIX}{id}"),
+            None => format!("startup-notice:{title}"),
+        };
+        self.upsert_keyed_notification(key, level, title, message, None);
     }
 
     /// Inserts or replaces a keyed progress notification toast in place.
@@ -4056,9 +4089,7 @@ impl ShaleUiState {
             self.notifications.push(existing);
             return;
         }
-        while self.notifications.len() >= 3 {
-            self.notifications.remove(0);
-        }
+        self.make_room_for_notification();
         let id = self.next_toast_id;
         self.next_toast_id = self.next_toast_id.saturating_add(1);
         self.notifications.push(ToastMessage {
@@ -4200,8 +4231,17 @@ impl ShaleUiState {
     }
 
     /// Dismisses a single toast notification by its monotonic identifier.
-    pub fn dismiss_notification(&mut self, id: u64) {
-        self.notifications.retain(|t| t.id != id);
+    ///
+    /// Returns the command that records the dismissal, if the notice asks for one.
+    #[must_use]
+    pub fn dismiss_notification(&mut self, id: u64) -> Option<AppCommand> {
+        let index = self.notifications.iter().position(|t| t.id == id)?;
+        let toast = self.notifications.remove(index);
+        let id = toast
+            .key?
+            .strip_prefix(ACKNOWLEDGED_NOTICE_KEY_PREFIX)?
+            .to_owned();
+        Some(AppCommand::AcknowledgeStartupNotice { id })
     }
 
     /// Returns conversation IDs in exact sidebar display order (Pinned -> open Folders -> Today -> Yesterday -> Earlier).
@@ -8194,6 +8234,33 @@ mod tests {
         assert!(state.advance_notification_timers(7_000));
         assert!(state.notifications.is_empty());
         assert!(!state.has_expiring_notifications());
+    }
+
+    #[test]
+    fn startup_notices_stay_until_dismissed_and_report_the_dismissal() {
+        let mut state = ShaleUiState::default();
+        state.push_startup_notice(
+            Some("legacy-database:old.db"),
+            NotificationLevel::Warning,
+            "Older Database Found",
+            "old.db",
+        );
+        state.push_startup_notice(None, NotificationLevel::Info, "Database Moved", "new.db");
+        // Neither time nor a burst of other toasts may remove them.
+        for index in 0..5 {
+            state.push_notification(NotificationLevel::Error, "Stream error", index.to_string());
+        }
+        assert_eq!(state.notifications.len(), 3);
+        assert!(state.advance_notification_timers(u64::MAX));
+        let ids: Vec<u64> = state.notifications.iter().map(|toast| toast.id).collect();
+        assert_eq!(ids.len(), 2);
+
+        assert!(matches!(
+            state.dismiss_notification(ids[0]),
+            Some(AppCommand::AcknowledgeStartupNotice { id }) if id == "legacy-database:old.db"
+        ));
+        assert!(state.dismiss_notification(ids[1]).is_none());
+        assert!(state.notifications.is_empty());
     }
 
     #[test]

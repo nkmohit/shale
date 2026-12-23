@@ -10,7 +10,10 @@ use shale_core::{CoreEvent, NotificationLevel, SecretStore, late_keychain_note};
 use shale_store::secrets::{
     IntegrityCheckOutcome, SecretBackendStatus, is_corrupt_store_error, is_locked_store_error,
 };
-use shale_store::{Store, StoreError};
+use shale_store::{
+    DefaultDatabase, DefaultDatabaseStatus, PreparedDatabase, Store, StoreError, StoreResult,
+    is_windows_network_path, record_former_location_check,
+};
 
 /// Application version string reported by `--version`.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -46,13 +49,184 @@ pub enum CliAction {
     PrintVersion,
 }
 
-/// Returns the default OS database path (`<data_dir>/shale/shale.db`), matching
+/// Returns the default OS database path (`<data_local_dir>/shale/shale.db`), matching
 /// [`shale_store::db::default_db_path`] consistently across Linux, macOS, and
-/// Windows (`%APPDATA%\shale\shale.db`).
+/// Windows (`%LOCALAPPDATA%\shale\shale.db`, or `%APPDATA%\shale\shale.db` for a
+/// profile whose local files Windows can delete at sign-out).
 #[must_use]
 pub fn default_db_path() -> Option<PathBuf> {
     shale_store::db::default_db_path()
-        .or_else(|| dirs::data_local_dir().map(|dir| dir.join("shale").join("shale.db")))
+}
+
+/// Resolves the database to open at startup, first moving one left at the other
+/// Windows default location (normally `%APPDATA%\shale\shale.db`).
+///
+/// Unlike [`CliConfig::resolved_db_path`] this touches the disk. A `--db` path
+/// is returned as given and never triggers a move. Keep the result until the
+/// database is open.
+///
+/// # Errors
+///
+/// Fails instead of returning the path of a new database that could hide an
+/// existing one. See [`database_location_error_message`].
+pub fn prepare_startup_database(config: &CliConfig) -> StoreResult<PreparedDatabase> {
+    if config.db_path.is_none()
+        && let Some(prepared) = shale_store::prepare_default_database()?
+    {
+        return Ok(prepared);
+    }
+    Ok(PreparedDatabase::unchecked(config.resolved_db_path()))
+}
+
+/// Explains why [`prepare_startup_database`] refused to choose a database.
+#[must_use]
+pub fn database_location_error_message(err: &StoreError) -> String {
+    match err {
+        StoreError::DatabaseUnreachable { location, reason } => format!(
+            "Shale cannot tell whether your chats are at {location} ({reason}).\n\nNo new database was created, so nothing is hidden or lost. If this folder is on a server, connect to your network or VPN and try again.\n\nIf the folder is gone for good, start Shale with `--db <path>` to choose another database file."
+        ),
+        StoreError::DatabaseMoveInProgress { target } => format!(
+            "Another Shale is still moving or opening the database at {}. Wait until its window appears, then try again.",
+            target.display()
+        ),
+        other => format!("cannot choose a database: {other}"),
+    }
+}
+
+/// A message about the database location shown when the first window opens. It
+/// stays until the user dismisses it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabaseLocationNotice {
+    /// Set for a lasting condition, which is shown at every start until the user
+    /// has dismissed it once (see [`acknowledge_startup_notice`]).
+    pub acknowledge_id: Option<String>,
+    pub level: NotificationLevel,
+    pub title: &'static str,
+    pub message: String,
+}
+
+/// Prefix of the settings that record dismissed startup notices.
+const ACKNOWLEDGED_NOTICE_SETTING_PREFIX: &str = "startup.acknowledged_notice.";
+
+/// Builds the startup notices for where the database was found, and records in
+/// `store` that the old location was examined.
+#[must_use]
+pub fn database_location_notices(
+    store: &Store,
+    database: &DefaultDatabase,
+) -> Vec<DatabaseLocationNotice> {
+    if let Err(err) = record_former_location_check(store, &database.status) {
+        tracing::warn!(error = %err, "could not record the check of the old database location");
+    }
+    // The network check follows Windows path rules, where `//a/b` is a share.
+    let on_network = cfg!(windows) && is_windows_network_path(&database.path);
+    build_database_location_notices(store, database, on_network)
+}
+
+fn build_database_location_notices(
+    store: &Store,
+    database: &DefaultDatabase,
+    on_network: bool,
+) -> Vec<DatabaseLocationNotice> {
+    let path = database.path.display();
+    let mut notices = Vec::new();
+    match &database.status {
+        DefaultDatabaseStatus::NotChecked | DefaultDatabaseStatus::Current => {}
+        DefaultDatabaseStatus::Moved {
+            from,
+            kept_copy,
+            set_aside,
+        } => {
+            let mut message = format!("Your database was moved from {} to {path}.", from.display());
+            if let Some(kept_copy) = kept_copy {
+                message.push_str(&format!(
+                    " The original is still at {}. Shale does not update it. You can delete it once you no longer need it.",
+                    kept_copy.display()
+                ));
+            }
+            if let Some(set_aside) = set_aside {
+                message.push_str(&format!(
+                    " A database without chats was in its place and is now at {}.",
+                    set_aside.display()
+                ));
+            }
+            notices.push(DatabaseLocationNotice {
+                acknowledge_id: None,
+                level: NotificationLevel::Info,
+                title: "Database Moved",
+                message,
+            });
+        }
+        DefaultDatabaseStatus::Restored { from } => notices.push(DatabaseLocationNotice {
+            acknowledge_id: None,
+            level: NotificationLevel::Warning,
+            title: "Older Chats Restored",
+            message: format!(
+                "There was no database at {path}, so Shale copied an earlier one from {}. Newer chats may be on another computer. If you see this again on this computer, its local files are being deleted: start Shale with `--db <path>` and a folder that is kept.",
+                from.display()
+            ),
+        }),
+        DefaultDatabaseStatus::LegacyKept { legacy } => notices.push(DatabaseLocationNotice {
+            acknowledge_id: Some(format!("legacy-database:{}", legacy.display())),
+            level: NotificationLevel::Warning,
+            title: "Older Database Found",
+            message: format!(
+                "Shale is using {path}. A different database also exists at {} and was not changed. To see its chats, launch with `--db` and that path.",
+                legacy.display()
+            ),
+        }),
+        DefaultDatabaseStatus::LegacyUnreachable { location, reason } => {
+            notices.push(DatabaseLocationNotice {
+                acknowledge_id: Some(format!("unreachable-database:{location}")),
+                level: NotificationLevel::Warning,
+                title: "Older Database Not Checked",
+                message: format!(
+                    "Shale is using {path}. It could not check whether older chats are at {location} ({reason}). If chats are missing, connect to your network or VPN and restart Shale."
+                ),
+            });
+        }
+        DefaultDatabaseStatus::MoveFailed { reason } => notices.push(DatabaseLocationNotice {
+            acknowledge_id: None,
+            level: NotificationLevel::Warning,
+            title: "Database Not Moved",
+            message: format!(
+                "Shale could not move your database to its new default folder ({reason}) and is still using {path}. Close other Shale windows and restart to try again."
+            ),
+        }),
+    }
+    if on_network {
+        tracing::warn!(path = %path, "database is on a network share, where SQLite WAL mode is unsafe");
+        notices.push(DatabaseLocationNotice {
+            acknowledge_id: Some(format!("network-database:{path}")),
+            level: NotificationLevel::Warning,
+            title: "Database on a Network Share",
+            message: format!(
+                "{path} is on a network share, where SQLite can fail or corrupt data. Never open it on two computers at once. To avoid the share, launch with `--db <path>` on a local drive whose files are kept when you sign out."
+            ),
+        });
+    }
+    notices.retain(|notice| {
+        let Some(id) = &notice.acknowledge_id else {
+            return true;
+        };
+        match store.get_setting(&format!("{ACKNOWLEDGED_NOTICE_SETTING_PREFIX}{id}")) {
+            Ok(acknowledged) => acknowledged.is_none(),
+            Err(err) => {
+                tracing::warn!(id, error = %err, "could not read notice state");
+                true
+            }
+        }
+    });
+    notices
+}
+
+/// Records that the user dismissed the startup notice `id`.
+///
+/// # Errors
+///
+/// Fails when the setting cannot be written.
+pub fn acknowledge_startup_notice(store: &Store, id: &str) -> StoreResult<()> {
+    store.set_setting(&format!("{ACKNOWLEDGED_NOTICE_SETTING_PREFIX}{id}"), "1")
 }
 
 /// Formatted CLI usage help text.
@@ -548,6 +722,97 @@ mod tests {
     #[test]
     fn default_db_path_matches_store_crate() {
         assert_eq!(default_db_path(), shale_store::db::default_db_path());
+    }
+
+    #[test]
+    fn explicit_db_path_is_never_relocated() {
+        let config = CliConfig {
+            db_path: Some(PathBuf::from("custom.db")),
+            ..CliConfig::default()
+        };
+        assert_eq!(
+            prepare_startup_database(&config).unwrap().database,
+            DefaultDatabase {
+                path: PathBuf::from("custom.db"),
+                status: DefaultDatabaseStatus::NotChecked,
+            }
+        );
+    }
+
+    #[test]
+    fn lasting_location_notices_return_until_they_are_dismissed() {
+        let secrets = Arc::new(shale_store::MemorySecretStore::new());
+        let store = Store::open_in_memory(secrets).expect("open store");
+        let notices = |status: DefaultDatabaseStatus, on_network| {
+            let database = DefaultDatabase {
+                path: PathBuf::from("new.db"),
+                status,
+            };
+            build_database_location_notices(&store, &database, on_network)
+        };
+        let titles = |notices: &[DatabaseLocationNotice]| {
+            notices
+                .iter()
+                .map(|notice| notice.title)
+                .collect::<Vec<_>>()
+        };
+        let dismiss = |notices: &[DatabaseLocationNotice]| {
+            for id in notices.iter().filter_map(|n| n.acknowledge_id.as_deref()) {
+                acknowledge_startup_notice(&store, id).unwrap();
+            }
+        };
+        let kept = |name: &str| DefaultDatabaseStatus::LegacyKept {
+            legacy: PathBuf::from(name),
+        };
+        let failed = || DefaultDatabaseStatus::MoveFailed {
+            reason: "busy".to_owned(),
+        };
+
+        assert!(notices(DefaultDatabaseStatus::Current, false).is_empty());
+        let moved = DefaultDatabaseStatus::Moved {
+            from: PathBuf::from("old.db"),
+            kept_copy: Some(PathBuf::from("old.db.before-move")),
+            set_aside: Some(PathBuf::from("new.db.set-aside.1")),
+        };
+        let shown = notices(moved, false);
+        assert_eq!(titles(&shown), ["Database Moved"]);
+        for file in ["old.db.before-move", "new.db.set-aside.1"] {
+            assert!(shown[0].message.contains(file), "{}", shown[0].message);
+        }
+
+        // Closing the app without dismissing the notice does not hide it.
+        for _ in 0..2 {
+            assert_eq!(
+                titles(&notices(kept("a.db"), false)),
+                ["Older Database Found"]
+            );
+        }
+        dismiss(&notices(kept("a.db"), false));
+        assert!(notices(kept("a.db"), false).is_empty());
+        assert_eq!(
+            titles(&notices(kept("b.db"), false)),
+            ["Older Database Found"]
+        );
+
+        // A failed move is actionable, so it is repeated until it succeeds.
+        let shown = notices(failed(), true);
+        assert_eq!(
+            titles(&shown),
+            ["Database Not Moved", "Database on a Network Share"]
+        );
+        dismiss(&shown);
+        assert_eq!(titles(&notices(failed(), true)), ["Database Not Moved"]);
+    }
+
+    #[test]
+    fn refused_start_names_the_folder_and_a_way_out() {
+        let message = database_location_error_message(&StoreError::DatabaseUnreachable {
+            location: r"\\server\home\shale\shale.db".to_owned(),
+            reason: "network path not found".to_owned(),
+        });
+        for part in [r"\\server\home", "network path not found", "--db"] {
+            assert!(message.contains(part), "{message}");
+        }
     }
 
     #[test]

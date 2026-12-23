@@ -1,5 +1,7 @@
 //! Typed errors for the storage layer.
 
+use std::path::PathBuf;
+
 use thiserror::Error;
 
 /// Storage layer errors.
@@ -37,6 +39,15 @@ pub enum StoreError {
     /// The database was written by a newer version of Shale.
     #[error("database schema version {found} is newer than supported version {supported}")]
     SchemaTooNew { found: i64, supported: i64 },
+
+    /// It is unknown whether a database exists at `location`, so no new one was
+    /// created that would hide it.
+    #[error("cannot tell whether a database exists at {location}: {reason}")]
+    DatabaseUnreachable { location: String, reason: String },
+
+    /// Another process is moving or opening the default database.
+    #[error("another Shale is still preparing the database at {}", target.display())]
+    DatabaseMoveInProgress { target: PathBuf },
 
     /// An import source could not be read or parsed.
     #[error("import error: {0}")]
