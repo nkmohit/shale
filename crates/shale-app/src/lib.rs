@@ -14,6 +14,7 @@ pub mod hotkey;
 pub mod portal_dbus;
 pub mod rss;
 pub mod startup;
+pub mod windows_console;
 
 pub use cli::{
     APP_VERSION, BENCH_READY_FILE_ENV, CliAction, CliConfig, bench_ready_file_from_env,

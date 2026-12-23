@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use shale_app::diagnostics::{RotatingLog, install_panic_hook};
 use shale_app::{EngineConfig, ShaleEngine};
-use shale_core::{AppCommand, CoreEvent, NotificationLevel, SecretStore};
+use shale_core::{AppCommand, CoreEvent, NotificationLevel, SecretStore, WindowId};
 use shale_store::{MemorySecretStore, Store};
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -79,6 +79,8 @@ async fn background_panic_is_reported_without_its_message_and_engine_survives() 
     // The engine still answers commands after the panic.
     engine
         .send(AppCommand::SearchConversations {
+            window_id: WindowId::new(),
+            request_seq: 1,
             query: "anything".into(),
             limit: 5,
         })

@@ -1,8 +1,15 @@
 //! Entry point for the Shale desktop application.
 
+// Release builds are GUI-subsystem executables on Windows. A console-subsystem
+// build opens a console window next to the app, and closing that window kills
+// the process before `ShutdownCoordinator` can persist streams and checkpoint
+// the WAL. Debug builds keep the console so `cargo run` shows logs.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 extern crate gpui_kit as gpui;
 
 mod app_lifecycle;
+mod hotkey_router;
 mod startup_error_window;
 mod window_bridge;
 
@@ -13,6 +20,7 @@ use std::time::Duration;
 
 use shale_app::diagnostics::{self, Diagnostics};
 use shale_app::startup::{StartupResources, prepare_startup};
+use shale_app::windows_console::attach_parent_console;
 use shale_app::{
     CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig, ShaleEngine, help_text, parse_args,
     version_text,
@@ -25,6 +33,7 @@ use tokio::sync::mpsc;
 use crate::app_lifecycle::{
     SHALE_BENCH_READY_FILE_ENV, ShutdownCoordinator, bench_ready_file_path,
 };
+use crate::hotkey_router::HotkeyWindowRouter;
 use crate::startup_error_window::WindowStartupErrorPresenter;
 use crate::window_bridge::{
     PrimaryWindowBridgeConfig, SecondaryWindowBridgeConfig, spawn_primary_window_bridge,
@@ -35,6 +44,7 @@ fn main() -> ExitCode {
     let cli_action = match parse_args(std::env::args().skip(1)) {
         Ok(action) => action,
         Err(err) => {
+            attach_parent_console();
             eprintln!("error: {err}");
             return ExitCode::from(2);
         }
@@ -42,10 +52,12 @@ fn main() -> ExitCode {
 
     let config = match cli_action {
         CliAction::PrintHelp => {
+            attach_parent_console();
             print!("{}", help_text());
             return ExitCode::SUCCESS;
         }
         CliAction::PrintVersion => {
+            attach_parent_console();
             println!("{}", version_text());
             return ExitCode::SUCCESS;
         }
@@ -81,6 +93,8 @@ fn run_app(config: CliConfig, diagnostics: &Diagnostics) -> ExitCode {
     };
     let (engine_handle, primary_event_rx) =
         ShaleEngine::spawn_on(runtime.handle(), Arc::clone(&store), secrets, engine_cfg);
+    // Reload credentials if the keychain probe answers after its timeout.
+    engine_handle.follow_secret_store(&deferred_secrets);
 
     let event_broadcaster = engine_handle.event_broadcaster();
     let cmd_tx = engine_handle.command_sender();
@@ -134,6 +148,9 @@ fn run_app(config: CliConfig, diagnostics: &Diagnostics) -> ExitCode {
             .run(move |cx| {
                 gpui_kit::init(cx);
                 register_keybindings(cx);
+                // Only macOS has a system menu bar; it reads the keymap set above.
+                #[cfg(target_os = "macos")]
+                shale_ui::register_app_menus(cx);
                 apply_shale_dark(cx);
 
                 // Trigger clean engine shutdown and app exit immediately when the
@@ -158,6 +175,8 @@ fn run_app(config: CliConfig, diagnostics: &Diagnostics) -> ExitCode {
                 })
                 .detach();
 
+                let hotkey_router = HotkeyWindowRouter::default();
+
                 spawn_secondary_window_loop(
                     cx,
                     SecondaryWindowBridgeConfig {
@@ -167,6 +186,7 @@ fn run_app(config: CliConfig, diagnostics: &Diagnostics) -> ExitCode {
                         on_new_window: Arc::clone(&on_new_window),
                         rss_atomic: Arc::clone(&rss_atomic),
                         deferred_secrets: Arc::clone(&deferred_secrets),
+                        hotkey_router: hotkey_router.clone(),
                         ui_stop: app_shutdown.ui_stop_token(),
                     },
                 );
@@ -181,6 +201,7 @@ fn run_app(config: CliConfig, diagnostics: &Diagnostics) -> ExitCode {
                         on_new_window,
                         event_rx: primary_event_rx,
                         hotkey_rx,
+                        hotkey_router,
                         deferred_hotkey_inline,
                         deferred_secrets,
                         rss_atomic,

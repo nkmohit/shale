@@ -9,6 +9,7 @@ use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 use crate::cli::{CliConfig, OpenedStore, open_store_with_recovery};
 use crate::demo::seed_demo_data;
 use crate::diagnostics::Diagnostics;
+use crate::windows_console::attach_parent_console;
 
 /// Everything a presenter needs to explain a fatal startup error.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +50,7 @@ pub fn prepare_startup(
     let db_path = config.resolved_db_path();
     create_resources(config, &db_path, secrets).map_err(|err| {
         let message = format!("{err:#}");
+        attach_parent_console();
         eprintln!("shale failed to start: {message}");
         diagnostics.record_startup_error(&message);
         presenter.present(&StartupErrorReport {
