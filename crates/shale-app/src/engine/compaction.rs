@@ -196,11 +196,12 @@ pub(super) async fn handle_compact_branch(
     let stamp = state.tree_cache_stamp(conversation_id);
     let cached = state.cached_tree_clone(conversation_id);
     let store = Arc::clone(&state.store);
+    let task_state = Arc::clone(state);
 
     match tokio::task::spawn_blocking(move || {
         let mut tree = match cached {
             Some(tree) => tree,
-            None => store.load_tree(conversation_id)?,
+            None => task_state.load_tree_blocking(conversation_id)?,
         };
         let summary_msg = Message::system(conversation_id, None, summary_text);
         let summary_id = tree.insert_message(summary_msg.clone())?;

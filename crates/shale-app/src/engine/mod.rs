@@ -67,10 +67,7 @@ use self::streaming::StreamRegistry;
 use self::tree_cache::TreeCache;
 
 /// Capacity of the multi-window [`CoreEvent`] broadcast fan-out channel.
-///
-/// Kept moderate so broadcast ring slots do not retain large `ConversationLoaded`
-/// trees indefinitely across chat switches; lagged secondary windows resync cleanly.
-const EVENT_BROADCAST_CAPACITY: usize = 256;
+const EVENT_BROADCAST_CAPACITY: usize = 2048;
 
 /// Default interval between intermediate SQLite checkpoints while streaming.
 pub const DEFAULT_STREAM_PERSIST_INTERVAL: Duration = Duration::from_millis(500);

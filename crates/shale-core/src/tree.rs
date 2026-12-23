@@ -905,6 +905,37 @@ impl ConversationTree {
         Ok(cursor)
     }
 
+    /// Returns the remembered `(parent, child)` branch choices that a tree rebuilt by
+    /// [`Self::from_messages`] would not reproduce, because the chosen child is not the
+    /// newest sibling.
+    #[must_use]
+    pub fn branch_choices(&self) -> Vec<(MessageId, MessageId)> {
+        self.preferred_child
+            .iter()
+            .map(|(&parent, &child)| (parent, child))
+            .filter(|&(parent, child)| self.children_of(Some(parent)).last() != Some(&child))
+            .collect()
+    }
+
+    /// Reapplies choices from [`Self::branch_choices`] to a rebuilt tree.
+    ///
+    /// Choices whose messages are gone are ignored, and the current `active_leaf` wins
+    /// over an older choice on its path.
+    pub fn restore_branch_choices(&mut self, choices: &[(MessageId, MessageId)]) {
+        for &(parent, child) in choices {
+            if self
+                .messages
+                .get(&child)
+                .is_some_and(|message| message.parent_id == Some(parent))
+            {
+                self.preferred_child.insert(parent, child);
+            }
+        }
+        if let Some(leaf) = self.conversation.active_leaf {
+            self.record_preferred_ancestry(leaf);
+        }
+    }
+
     /// Generates a pre-order flattened branch tree map for the right inspector panel.
     ///
     /// Uses an explicit heap-allocated stack (zero recursion), so trees of arbitrary

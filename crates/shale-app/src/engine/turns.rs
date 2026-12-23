@@ -80,7 +80,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
     let prep = tokio::task::spawn_blocking(move || {
         let (mut tree, created_conversation) = match cached {
             Some(tree) => (tree, false),
-            None => match store.load_tree(conversation_id) {
+            None => match task_state.load_tree_blocking(conversation_id) {
                 Ok(tree) => (tree, false),
                 Err(shale_store::StoreError::NotFound { .. }) => {
                     let title = if auto_title_enabled {
@@ -229,7 +229,7 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
     let prep = tokio::task::spawn_blocking(move || {
         let mut tree = match cached {
             Some(tree) => tree,
-            None => store.load_tree(conversation_id)?,
+            None => task_state.load_tree_blocking(conversation_id)?,
         };
         reconcile_tree_in_progress_messages(&task_state, &mut tree)?;
         let branched_id = tree.edit_and_branch(target_message_id, new_content, attachments)?;
@@ -322,7 +322,7 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
     let prep = tokio::task::spawn_blocking(move || {
         let mut tree = match cached {
             Some(tree) => tree,
-            None => store.load_tree(conversation_id)?,
+            None => task_state.load_tree_blocking(conversation_id)?,
         };
         reconcile_tree_in_progress_messages(&task_state, &mut tree)?;
         let target = tree.get(assistant_message_id).ok_or_else(|| {

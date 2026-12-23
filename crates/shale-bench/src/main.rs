@@ -12,7 +12,7 @@ use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use shale_bench::{
     AppTargetSpec, CacheDropPolicy, CiRunConfig, CompareConfig, CompareDataset, CompareRunMode,
     DEFAULT_SEED, MockFaultInjection, MockServerConfig, SeedConfig, SeedPreset, SoakConfig,
@@ -636,6 +636,9 @@ fn cmd_working_set_probe(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Stack size of the thread that renders the UI for `chat-switch-rss-probe`.
+const PROBE_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 fn cmd_chat_switch_rss_probe(args: &[String]) -> Result<()> {
     let mut db_path: Option<PathBuf> = None;
     let mut chats_per_cycle: usize = 20;
@@ -664,7 +667,15 @@ fn cmd_chat_switch_rss_probe(args: &[String]) -> Result<()> {
     }
 
     let path = db_path.context("missing required `--db <PATH>` for `chat-switch-rss-probe`")?;
-    let probe = run_chat_switch_rss_probe(&path, chats_per_cycle, cycles)?;
+    // Rendering the UI in a debug build needs more than the 1 MiB stack that Windows gives
+    // the main thread.
+    let probe = std::thread::Builder::new()
+        .name("chat-switch-rss-probe".into())
+        .stack_size(PROBE_STACK_BYTES)
+        .spawn(move || run_chat_switch_rss_probe(&path, chats_per_cycle, cycles))
+        .context("failed to start the chat-switch RSS probe thread")?
+        .join()
+        .map_err(|_| anyhow!("chat-switch RSS probe thread panicked"))??;
     let encoded =
         serde_json::to_string(&probe).context("failed to serialize chat-switch RSS probe JSON")?;
     println!("{encoded}");

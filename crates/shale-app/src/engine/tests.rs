@@ -1,6 +1,6 @@
 use super::conversations::{
-    handle_create_conversation, handle_fork_conversation, handle_select_conversation,
-    handle_switch_branch,
+    handle_create_conversation, handle_fork_conversation, handle_select_branch_node,
+    handle_select_conversation, handle_switch_branch,
 };
 use super::import_export::resolve_export_path;
 use super::providers::{ProviderCacheKey, resolve_preset_for_config, select_provider_config};
@@ -1157,6 +1157,73 @@ fn eviction_keeps_the_conversation_version() {
 
     state.cache_loaded_tree_if_fresh(stale, stamp);
     assert!(state.cached_tree_clone(conversation_id).is_none());
+}
+
+/// SQLite stores only the active leaf, so the engine must remember which nested branch was
+/// viewed below another branch when it evicts a tree.
+#[tokio::test]
+async fn eviction_keeps_the_last_viewed_nested_branch() {
+    let (state, _event_rx) = test_engine_state();
+    let conversation = Conversation::new("Nested branches");
+    let conversation_id = conversation.id;
+    let mut tree = ConversationTree::new(conversation);
+    let started_at = chrono::Utc::now();
+    let mut add = |parent, text: &str| {
+        let mut message = Message::user(conversation_id, parent, text);
+        // Distinct times keep the sibling order the same after a reload.
+        message.created_at = started_at + chrono::Duration::seconds(tree.len() as i64);
+        tree.insert_message(message).expect("insert message")
+    };
+    let root = add(None, "root");
+    let first = add(Some(root), "first");
+    let viewed = add(Some(first), "first, older reply");
+    let newest = add(Some(first), "first, newest reply");
+    let second = add(Some(root), "second");
+    state.store.save_tree(&tree).expect("save tree");
+    state.cache_tree(tree);
+
+    let evict = || {
+        let (_, _, oversized) = make_sized_tree("Oversized", MAX_CACHED_TREE_BYTES);
+        state.cache_tree(oversized);
+        assert!(state.cached_tree_clone(conversation_id).is_none());
+    };
+    let active_leaf = || {
+        let stored = state.store.get_conversation(conversation_id);
+        stored.expect("load conversation").active_leaf
+    };
+
+    handle_select_branch_node(&state, conversation_id, viewed).await;
+    handle_select_branch_node(&state, conversation_id, second).await;
+
+    // The branch switch itself reads the evicted tree.
+    evict();
+    handle_switch_branch(&state, conversation_id, second, -1).await;
+    assert_eq!(active_leaf(), Some(viewed));
+
+    // The chat is opened again first, and the switch then uses the cached tree.
+    handle_select_branch_node(&state, conversation_id, second).await;
+    evict();
+    let selection_seq = state.next_selection_seq();
+    handle_select_conversation(&state, conversation_id, selection_seq).await;
+    handle_switch_branch(&state, conversation_id, second, -1).await;
+    assert_eq!(active_leaf(), Some(viewed));
+
+    // A later choice replaces the remembered one.
+    handle_select_branch_node(&state, conversation_id, newest).await;
+    handle_select_branch_node(&state, conversation_id, second).await;
+    evict();
+    handle_switch_branch(&state, conversation_id, second, -1).await;
+    assert_eq!(active_leaf(), Some(newest));
+
+    // Deleting a chat forgets its choices.
+    handle_select_branch_node(&state, conversation_id, viewed).await;
+    handle_select_branch_node(&state, conversation_id, second).await;
+    evict();
+    state.invalidate_cached_tree(conversation_id);
+    let reloaded = state
+        .load_tree_blocking(conversation_id)
+        .expect("reload tree");
+    assert!(reloaded.branch_choices().is_empty());
 }
 
 /// Tool payloads are often the largest part of a message, so the byte budget must see them.

@@ -801,3 +801,40 @@ fn builtin_themes_palette_validity_serde_and_wcag_contrast() {
         assert_eq!(*theme, roundtrip);
     }
 }
+
+/// Restored branch choices steer later switches, but never override the current branch and
+/// never point at messages that are gone.
+#[test]
+fn restored_branch_choices_yield_to_the_active_branch_and_skip_missing_messages() {
+    let conversation = Conversation::new("Branch choices");
+    let conversation_id = conversation.id;
+    let mut tree = ConversationTree::new(conversation);
+    let started_at = chrono::Utc::now();
+    let mut add = |parent, text: &str| {
+        let mut message = Message::user(conversation_id, parent, text);
+        message.created_at = started_at + chrono::Duration::seconds(tree.len() as i64);
+        tree.insert_message(message).expect("insert message")
+    };
+    let root = add(None, "root");
+    let first = add(Some(root), "first");
+    let older = add(Some(first), "older");
+    let newest = add(Some(first), "newest");
+    let second = add(Some(root), "second");
+    let rebuild = |active_leaf| {
+        let mut conversation = tree.conversation().clone();
+        conversation.active_leaf = Some(active_leaf);
+        let messages = tree.all_messages().cloned().collect();
+        ConversationTree::from_messages(conversation, messages).expect("rebuild tree")
+    };
+    let choices = [(first, older), (first, MessageId::new()), (second, newest)];
+
+    let mut elsewhere = rebuild(second);
+    elsewhere.restore_branch_choices(&choices);
+    assert_eq!(elsewhere.branch_choices(), [(first, older)]);
+    assert_eq!(elsewhere.conversation().active_leaf, Some(second));
+    assert_eq!(elsewhere.switch_to_branch(first).unwrap(), older);
+
+    let mut on_newest = rebuild(newest);
+    on_newest.restore_branch_choices(&choices);
+    assert_eq!(on_newest.switch_to_branch(first).unwrap(), newest);
+}
