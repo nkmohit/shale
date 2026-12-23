@@ -36,7 +36,7 @@ use crate::views::artifact_pane::compute_artifact_pane_effective_width;
 use crate::views::rich_blocks::uuid_element_key;
 use crate::views::{ShaleRootView, approval_args, keyed_focus_handle, tool_output_preview};
 
-/// Estimates the inner width available to full-width rich cards (Mermaid/Math) inside
+/// Estimates the inner width available to full-width Mermaid cards inside
 /// the active chat thread column, accounting for the sidebar, inspector, artifact pane,
 /// row horizontal padding (`px_4`), the `760px` thread column cap, and the card border.
 #[must_use]

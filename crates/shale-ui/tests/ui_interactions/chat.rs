@@ -576,6 +576,58 @@ fn issue_355_medium_mermaid_scales_to_fit_and_extra_wide_diagram_scrolls_cleanly
     .unwrap();
 }
 
+/// A `$$` block that never closes holds the rest of the reply as plain text, so its card must
+/// wrap that text to the card width instead of cutting it off at the right edge.
+#[gpui_kit::test]
+fn unclosed_math_card_wraps_long_text_at_900x600(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings(cx);
+    });
+
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Chat;
+    state.sidebar_collapsed = false;
+    let conv = Conversation::new("Unclosed Math");
+    let conv_id = conv.id;
+    let long_line = "alpha beta gamma delta ".repeat(25);
+    let mut messages: Vec<Message> = Vec::new();
+    for body in ["x + y", long_line.trim()] {
+        let user = Message::user(conv_id, messages.last().map(|m| m.id), "Explain.");
+        let reply = Message::assistant(
+            conv_id,
+            Some(user.id),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            format!("Derivation:\n\n$$\n{body}"),
+            MessageStatus::Complete,
+        );
+        messages.extend([user, reply]);
+    }
+    state.active_tree = Some(ConversationTree::from_messages(conv, messages).expect("valid tree"));
+
+    let mut content = None;
+    let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+        let view = cx.new(|cx| ShaleRootView::with_state(state, Arc::new(|_| {}), window, cx));
+        content = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = content.expect("root view mounted");
+    cx.update_window(handle.into(), |_, window, cx| {
+        let scroller = view.read(cx).scroller().clone();
+        scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        window.render_frame(cx);
+
+        let one_line: f32 = window.find("math-card-r1-b1").bounds().size.height.into();
+        let wrapped: f32 = window.find("math-card-r3-b1").bounds().size.height.into();
+        assert!(
+            wrapped > one_line + 60.0,
+            "a long unclosed math line must wrap onto several lines (one_line={one_line}, wrapped={wrapped})"
+        );
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn stopped_message_renders_badge_partial_usage_continue_action_and_never_zero_tps(
     cx: &mut TestAppContext,

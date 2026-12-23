@@ -787,23 +787,13 @@ fn render_math_display_card(
                     "math-scroll-r{row_ix}-b{block_idx}"
                 )))
                 .w_full()
-                .min_w_0()
-                .flex()
-                .flex_row()
                 .overflow_x_scroll()
-                .restrict_scroll_to_axis()
-                .child(
-                    div()
-                        .flex_none()
-                        .w_auto()
-                        .min_w_full()
-                        .px(px(20.))
-                        .py(px(18.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(body),
-                ),
+                .px(px(20.))
+                .py(px(18.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(body),
         )
 }
 
