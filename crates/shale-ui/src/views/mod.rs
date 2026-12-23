@@ -1132,6 +1132,12 @@ impl ShaleRootView {
         if let Some(text) = effect.restore_composer_text.take() {
             self.replace_composer_text(text, window, cx);
         }
+        if let Some((conversation_id, message_id)) = effect.reveal_message {
+            self.emit_command(AppCommand::RevealMessage {
+                conversation_id,
+                message_id,
+            });
+        }
         if let Some(ref edit_id) = self.editing_mcp_server_id
             && !self.state.mcp_servers.iter().any(|(c, _)| c.id == *edit_id)
         {
@@ -4942,7 +4948,7 @@ impl ShaleRootView {
             self.state.highlighted_message_id = None;
             self.active_prompt_vars = None;
         }
-        self.emit_command(AppCommand::SelectConversation {
+        self.emit_navigation(AppCommand::SelectConversation {
             conversation_id: conv_id,
         });
         cx.notify();
@@ -5575,13 +5581,22 @@ impl ShaleRootView {
         (self.on_command)(command);
     }
 
+    /// Emits a command by which the user moves to another conversation or branch.
+    ///
+    /// Forgets the target of an earlier search jump first. Its reload may never arrive, and a
+    /// leftover target would make the next `ConversationLoaded` switch back to the hit's branch.
+    pub(crate) fn emit_navigation(&mut self, command: AppCommand) {
+        self.state.pending_scroll_message_id = None;
+        self.emit_command(command);
+    }
+
     pub(crate) fn create_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_quick_ask_state(cx);
         self.active_prompt_vars = None;
         self.show_blank_chat(window, cx);
         // First messages already queued in `pending_sends` keep waiting for their own creates.
         let request_id = self.state.begin_create_conversation();
-        self.emit_command(AppCommand::CreateConversation {
+        self.emit_navigation(AppCommand::CreateConversation {
             title: None,
             folder_id: None,
             preset_id: self.state.active_preset_id,
@@ -5742,7 +5757,11 @@ impl ShaleRootView {
             self.state.begin_compaction(*conversation_id);
             self.state.context_budget_popover_open = false;
         }
-        self.emit_command(command);
+        if matches!(command, AppCommand::Regenerate { .. }) {
+            self.emit_navigation(command);
+        } else {
+            self.emit_command(command);
+        }
         cx.notify();
     }
 
@@ -5800,7 +5819,7 @@ impl ShaleRootView {
                 s.reset(count, cx);
                 s.scroll_to_end(cx);
             });
-            self.emit_command(AppCommand::EditAndBranch {
+            self.emit_navigation(AppCommand::EditAndBranch {
                 conversation_id: conv_id,
                 target_message_id: target_id,
                 new_content: content,
@@ -6056,7 +6075,7 @@ impl ShaleRootView {
             let count = self.state.active_message_count();
             self.scroller.update(cx, |s, cx| s.reset(count, cx));
         }
-        self.emit_command(AppCommand::SwitchBranch {
+        self.emit_navigation(AppCommand::SwitchBranch {
             conversation_id,
             message_id,
             delta,
@@ -6078,7 +6097,7 @@ impl ShaleRootView {
             let count = self.state.active_message_count();
             self.scroller.update(cx, |s, cx| s.reset(count, cx));
         }
-        self.emit_command(AppCommand::SelectBranchNode {
+        self.emit_navigation(AppCommand::SelectBranchNode {
             conversation_id,
             message_id,
         });

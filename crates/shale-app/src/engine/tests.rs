@@ -1,7 +1,7 @@
 use super::bootstrap::dispatch_sync_window_state;
 use super::conversations::{
-    handle_create_conversation, handle_fork_conversation, handle_select_branch_node,
-    handle_select_conversation, handle_switch_branch,
+    handle_create_conversation, handle_fork_conversation, handle_reveal_message,
+    handle_select_branch_node, handle_select_conversation, handle_switch_branch,
 };
 use super::import_export::{
     handle_import_default_external_config, resolve_export_path, write_generated_file,
@@ -1946,6 +1946,105 @@ async fn select_cache_miss_racing_stream_finish_keeps_completed_reply() {
         }
         assert_next_send_keeps_reply(&state, conversation_id, reply_id, &context).await;
     }
+}
+
+fn last_loaded_tree(events: &mut mpsc::UnboundedReceiver<CoreEvent>) -> Box<ConversationTree> {
+    std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            CoreEvent::ConversationLoaded { tree } => Some(tree),
+            _ => None,
+        })
+        .last()
+        .expect("ConversationLoaded emitted")
+}
+
+/// `RevealMessage` had the race of issue #481 too. All windows share one engine, so a reply
+/// started in another window can finish, and be titled, while a search jump reads the chat.
+#[tokio::test]
+async fn reveal_cache_miss_racing_changes_from_another_window_shows_newest_content() {
+    let (state, mut event_rx) = test_engine_state();
+    let reply = StreamingReply::new(&state);
+    let conversation_id = reply.conversation_id;
+    let reply_id = reply.streaming.id;
+    let hit = Message::user(conversation_id, None, "Abandoned question");
+    state.store.insert_message(&hit).expect("insert hit");
+    state
+        .store
+        .set_active_leaf(conversation_id, Some(reply_id))
+        .expect("keep the reply's branch active");
+
+    let hook_state = Arc::clone(&state);
+    *state.after_tree_load_hook.lock().expect("lock hook") = Some(Box::new(move || {
+        reply.finish();
+        hook_state
+            .store
+            .rename_conversation(conversation_id, "Newest title")
+            .expect("rename");
+        let renamed = hook_state
+            .store
+            .get_conversation(conversation_id)
+            .expect("renamed conversation");
+        hook_state.update_cached_conversation(&renamed);
+    }));
+
+    handle_reveal_message(&state, conversation_id, hit.id, 0).await;
+
+    assert!(
+        state
+            .after_tree_load_hook
+            .lock()
+            .expect("lock hook")
+            .is_none(),
+        "the changes must have happened during the jump"
+    );
+    let revealed = last_loaded_tree(&mut event_rx);
+    assert_eq!(revealed.conversation().active_leaf, Some(hit.id));
+    assert_reply_complete(revealed.get(reply_id), "revealed tree");
+
+    // The outdated snapshot was not cached, so going back shows the finished reply and title.
+    handle_switch_branch(&state, conversation_id, hit.id, -1).await;
+    let shown = last_loaded_tree(&mut event_rx);
+    assert_eq!(shown.conversation().active_leaf, Some(reply_id));
+    assert_eq!(shown.conversation().title, "Newest title");
+    assert_reply_complete(shown.get(reply_id), "after going back");
+}
+
+/// On a cache miss, a search jump must wait for a running checkpoint. Otherwise the tree it
+/// caches already holds text that the checkpoint then appends a second time.
+#[tokio::test]
+async fn reveal_on_cache_miss_waits_for_stream_checkpoint() {
+    let (state, _event_rx) = test_engine_state();
+    let reply = StreamingReply::new(&state);
+    let conversation_id = reply.conversation_id;
+    let reply_id = reply.streaming.id;
+    let persist_lock = state
+        .active_stream_persist_lock(conversation_id)
+        .expect("live stream");
+
+    let checkpoint = persist_lock.lock().await;
+    // A real checkpoint also writes SQLite before it updates the cache.
+    state
+        .store
+        .append_message_content(reply_id, "MORE", None)
+        .expect("checkpoint");
+    let reveal_state = Arc::clone(&state);
+    let user_id = reply.user_id;
+    let reveal = tokio::spawn(async move {
+        handle_reveal_message(&reveal_state, conversation_id, user_id, 0).await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!reveal.is_finished(), "the jump must wait");
+    state.append_cached_message_content(conversation_id, reply_id, "MORE", None);
+    drop(checkpoint);
+    reveal.await.expect("reveal task");
+
+    let cached = state
+        .cached_tree_clone(conversation_id)
+        .expect("tree is cached");
+    assert_eq!(
+        cached.get(reply_id).expect("reply").content,
+        format!("{PARTIAL_REPLY}MORE")
+    );
 }
 
 /// Issue #481: `ForkConversation` caches its source tree and had the same race.

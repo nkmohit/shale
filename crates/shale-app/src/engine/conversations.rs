@@ -326,6 +326,89 @@ async fn activate_branch<F>(
     }
 }
 
+/// Shows `message_id`, activating the branch that contains it if it is not on the active path.
+///
+/// A live stream keeps running, and the tree cache is kept in step with it in the same way as
+/// in [`activate_branch`]. Unlike a branch switch, this gives way to a newer selection.
+pub(super) async fn handle_reveal_message(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    message_id: MessageId,
+    selection_seq: u64,
+) {
+    if state.current_selection_seq() != selection_seq {
+        return;
+    }
+    // Takes the persist lock itself, so it must run before that lock is held below.
+    state.flush_dirty_active_streams().await;
+    if state.current_selection_seq() != selection_seq {
+        return;
+    }
+
+    let pre_load_terminal_seq = state.current_terminal_seq();
+    let cached = state.cached_tree_clone(conversation_id);
+    let loads_from_store = cached.is_none();
+    let _persist_guard = match state.active_stream_persist_lock(conversation_id) {
+        Some(persist_lock) if loads_from_store => Some(persist_lock.lock_owned().await),
+        _ => None,
+    };
+    // Captured under the persist lock, for the reason given in `activate_branch`.
+    let stamp = state.tree_cache_stamp(conversation_id);
+
+    let task_state = Arc::clone(state);
+    match tokio::task::spawn_blocking(move || {
+        let mut tree = match cached {
+            Some(tree) => tree,
+            None => task_state.load_tree_blocking(conversation_id)?,
+        };
+        let on_active_path = tree
+            .current_active_path()
+            .iter()
+            .any(|msg| msg.id == message_id);
+        let new_leaf = if on_active_path {
+            None
+        } else {
+            let leaf = tree.switch_to_branch(message_id)?;
+            task_state
+                .store
+                .set_active_leaf(conversation_id, Some(leaf))?;
+            Some(leaf)
+        };
+        Ok::<_, shale_store::StoreError>((tree, new_leaf))
+    })
+    .await
+    {
+        Ok(Ok((tree, new_leaf))) => {
+            if loads_from_store {
+                state.cache_loaded_tree_if_fresh(tree.clone(), stamp);
+            } else if let Some(leaf) = new_leaf {
+                state.set_cached_active_branch(conversation_id, leaf);
+            }
+            if new_leaf.is_some() {
+                state.emit(CoreEvent::ConversationUpdated {
+                    conversation: tree.conversation().clone(),
+                });
+            }
+            state.overlay_and_emit_selected_conversation(
+                tree,
+                conversation_id,
+                selection_seq,
+                pre_load_terminal_seq,
+            );
+        }
+        Ok(Err(shale_store::StoreError::NotFound { .. }))
+            if state.is_conversation_deleted(conversation_id) => {}
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Warning,
+                "Could Not Show Message",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "reveal_message panicked"),
+    }
+}
+
 pub(super) async fn handle_fork_conversation(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,
