@@ -17,6 +17,7 @@ import argparse
 import os
 from pathlib import Path
 import struct
+import sys
 import zlib
 
 
@@ -133,9 +134,11 @@ def render_png_bytes(size: int, cache: dict[int, bytes]) -> bytes:
     return cache[size]
 
 
+ICO_SIZES = [16, 32, 48, 256]
+
+
 def write_ico(path: Path, cache: dict[int, bytes]) -> None:
-    sizes = [16, 32, 48, 256]
-    images = [(sz, render_png_bytes(sz, cache)) for sz in sizes]
+    images = [(sz, render_png_bytes(sz, cache)) for sz in ICO_SIZES]
     header = struct.pack("<HHH", 0, 1, len(images))
     offset = 6 + 16 * len(images)
     entries = bytearray()
@@ -147,6 +150,37 @@ def write_ico(path: Path, cache: dict[int, bytes]) -> None:
         offset += len(png_data)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(header + bytes(entries) + bytes(payload))
+
+
+def _png_pixels(png_data: bytes) -> bytes:
+    """Return the decompressed scanlines of a PNG written by ``encode_png``."""
+    offset = 8
+    idat = b""
+    while offset < len(png_data):
+        (length,) = struct.unpack_from(">I", png_data, offset)
+        if png_data[offset + 4 : offset + 8] == b"IDAT":
+            idat += png_data[offset + 8 : offset + 8 + length]
+        offset += 12 + length
+    return zlib.decompress(idat)
+
+
+def ico_matches_mark(path: Path, cache: dict[int, bytes]) -> bool:
+    """Compare a committed ``.ico`` with the current mark.
+
+    Pixels are compared rather than bytes because zlib builds may compress the
+    same scanlines differently.
+    """
+    data = path.read_bytes()
+    _, _, count = struct.unpack_from("<HHH", data)
+    if count != len(ICO_SIZES):
+        return False
+    for index, size in enumerate(ICO_SIZES):
+        width, height, _, _, _, _, length, offset = struct.unpack_from("<BBBBHHII", data, 6 + 16 * index)
+        if (width or 256, height or 256) != (size, size):
+            return False
+        if _png_pixels(data[offset : offset + length]) != _png_pixels(render_png_bytes(size, cache)):
+            return False
+    return True
 
 
 def write_iconset(iconset_dir: Path, cache: dict[int, bytes]) -> None:
@@ -193,17 +227,23 @@ def write_icns(path: Path, cache: dict[int, bytes]) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate Shale desktop icons.")
     parser.add_argument("--ico", type=Path, help="Output path for Windows .ico")
+    parser.add_argument("--check-ico", type=Path, help="Fail unless this .ico matches the current mark")
     parser.add_argument("--iconset", type=Path, help="Output directory for macOS .iconset")
     parser.add_argument("--icns", type=Path, help="Output path for macOS .icns")
     args = parser.parse_args()
 
-    if not (args.ico or args.iconset or args.icns):
-        parser.error("at least one of --ico, --iconset, or --icns must be provided")
+    if not (args.ico or args.check_ico or args.iconset or args.icns):
+        parser.error("at least one of --ico, --check-ico, --iconset, or --icns must be provided")
 
     cache: dict[int, bytes] = {}
     if args.ico:
         write_ico(args.ico, cache)
         print(f"Generated Windows icon: {args.ico} ({os.path.getsize(args.ico)} bytes)")
+    if args.check_ico:
+        if not ico_matches_mark(args.check_ico, cache):
+            print(f"error: {args.check_ico} is out of date; regenerate it with --ico", file=sys.stderr)
+            return 1
+        print(f"Windows icon is up to date: {args.check_ico}")
     if args.iconset:
         write_iconset(args.iconset, cache)
         print(f"Generated macOS iconset: {args.iconset}")
