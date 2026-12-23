@@ -51,6 +51,8 @@ fn parse_sha256_sums_handles_utf8_bom_crlf_and_leading_whitespace() {
 async fn updater_errors_when_sha256sums_omits_selected_platform_asset() {
     let other_hex = sha256_hex(b"other-platform-binary");
     let sums_body = format!("{other_hex}  shale-v0.4.0-{TARGET_MACOS_ARM64}.tar.gz\n");
+    let signer = ReleaseSigner::new();
+    let signature = signer.sign(&sums_body, "v0.4.0");
     let base_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let base_srv = Arc::clone(&base_holder);
 
@@ -74,10 +76,21 @@ async fn updater_errors_when_sha256sums_omits_selected_platform_asset() {
                             {
                                 "name": "SHA256SUMS.txt",
                                 "browser_download_url": format!("{base}/dl/SHA256SUMS.txt")
+                            },
+                            {
+                                "name": "SHA256SUMS.txt.minisig",
+                                "browser_download_url": format!("{base}/dl/SHA256SUMS.txt.minisig")
                             }
                         ]
                     }))
                 }
+            }),
+        )
+        .route(
+            "/dl/SHA256SUMS.txt.minisig",
+            get(move || {
+                let body = signature.clone();
+                async move { body }
             }),
         )
         .route(
@@ -93,6 +106,8 @@ async fn updater_errors_when_sha256sums_omits_selected_platform_asset() {
 
     let err = UpdateChecker::with_endpoint(format!("{base}/releases/latest"))
         .expect("checker")
+        .with_release_public_key(&signer.public_key())
+        .expect("release key")
         .with_target(TARGET_LINUX_X86_64)
         .check_latest_release("0.1.0")
         .await;
@@ -153,6 +168,8 @@ async fn updater_matches_macos_intel_linux_arm64_windows_arm64_and_never_spoofs_
          {win_arm_hex} *shale-v0.4.0-{TARGET_WINDOWS_ARM64}.zip\r\n\
          {linux_x64_hex}  shale-v0.4.0-{TARGET_LINUX_X86_64}.tar.gz\r\n"
     );
+    let signer = ReleaseSigner::new();
+    let signature = signer.sign(&sums_body, "v0.4.0");
 
     let base_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let base_srv = Arc::clone(&base_holder);
@@ -189,10 +206,21 @@ async fn updater_matches_macos_intel_linux_arm64_windows_arm64_and_never_spoofs_
                             {
                                 "name": "SHA256SUMS.txt",
                                 "browser_download_url": format!("{base}/dl/SHA256SUMS.txt")
+                            },
+                            {
+                                "name": "SHA256SUMS.txt.minisig",
+                                "browser_download_url": format!("{base}/dl/SHA256SUMS.txt.minisig")
                             }
                         ]
                     }))
                 }
+            }),
+        )
+        .route(
+            "/dl/SHA256SUMS.txt.minisig",
+            get(move || {
+                let body = signature.clone();
+                async move { body }
             }),
         )
         .route(
@@ -225,6 +253,8 @@ async fn updater_matches_macos_intel_linux_arm64_windows_arm64_and_never_spoofs_
     ] {
         let status = UpdateChecker::with_endpoint(format!("{base}/releases/latest"))
             .expect("checker")
+            .with_release_public_key(&signer.public_key())
+            .expect("release key")
             .with_target(target)
             .check_latest_release("0.1.0")
             .await
@@ -240,6 +270,8 @@ async fn updater_matches_macos_intel_linux_arm64_windows_arm64_and_never_spoofs_
     for unsupported in [TARGET_UNKNOWN, ""] {
         let status = UpdateChecker::with_endpoint(format!("{base}/releases/latest"))
             .expect("checker")
+            .with_release_public_key(&signer.public_key())
+            .expect("release key")
             .with_target(unsupported)
             .check_latest_release("0.1.0")
             .await
@@ -274,6 +306,8 @@ async fn linux_updater_prefers_appimage_over_tarball_and_ignores_zsync_sidecars(
          {appimage_hex}  {appimage_name}\n\
          {arm_tarball_hex}  {arm_tarball_name}\n"
     );
+    let signer = ReleaseSigner::new();
+    let signature = signer.sign(&sums_body, "v0.4.0");
 
     let base_holder = Arc::new(tokio::sync::Mutex::new(String::new()));
     let base_for_rel = Arc::clone(&base_holder);
@@ -319,10 +353,21 @@ async fn linux_updater_prefers_appimage_over_tarball_and_ignores_zsync_sidecars(
                             {
                                 "name": "SHA256SUMS.txt",
                                 "browser_download_url": format!("{base}/dl/SHA256SUMS.txt")
+                            },
+                            {
+                                "name": "SHA256SUMS.txt.minisig",
+                                "browser_download_url": format!("{base}/dl/SHA256SUMS.txt.minisig")
                             }
                         ]
                     }))
                 }
+            }),
+        )
+        .route(
+            "/dl/SHA256SUMS.txt.minisig",
+            get(move || {
+                let body = signature.clone();
+                async move { body }
             }),
         )
         .route(
@@ -338,6 +383,8 @@ async fn linux_updater_prefers_appimage_over_tarball_and_ignores_zsync_sidecars(
 
     let status = UpdateChecker::with_endpoint(format!("{base}/releases/latest"))
         .expect("checker")
+        .with_release_public_key(&signer.public_key())
+        .expect("release key")
         .with_target(TARGET_LINUX_X86_64)
         .check_latest_release("0.1.0")
         .await
@@ -351,6 +398,8 @@ async fn linux_updater_prefers_appimage_over_tarball_and_ignores_zsync_sidecars(
     // Linux ARM64 must not select the x86_64 AppImage; it should fall back to its ARM64 tarball.
     let arm_status = UpdateChecker::with_endpoint(format!("{base}/releases/latest"))
         .expect("checker")
+        .with_release_public_key(&signer.public_key())
+        .expect("release key")
         .with_target(TARGET_LINUX_ARM64)
         .check_latest_release("0.1.0")
         .await
@@ -372,6 +421,8 @@ async fn linux_updater_prefers_appimage_over_tarball_and_ignores_zsync_sidecars(
 async fn linux_updater_matches_short_arch_appimage_and_never_selects_zsync_only() {
     let appimage_hex = "e".repeat(64);
     let sums_body = format!("{appimage_hex}  shale-0.4.0-x86_64.AppImage\n");
+    let signer = ReleaseSigner::new();
+    let signature = signer.sign(&sums_body, "v0.4.0");
 
     let base_holder = Arc::new(tokio::sync::Mutex::new(String::new()));
     let base_for_short = Arc::clone(&base_holder);
@@ -399,6 +450,10 @@ async fn linux_updater_matches_short_arch_appimage_and_never_selects_zsync_only(
                             {
                                 "name": "SHA256SUMS.txt",
                                 "browser_download_url": format!("{base}/dl/SHA256SUMS.txt")
+                            },
+                            {
+                                "name": "SHA256SUMS.txt.minisig",
+                                "browser_download_url": format!("{base}/dl/SHA256SUMS.txt.minisig")
                             }
                         ]
                     }))
@@ -418,10 +473,25 @@ async fn linux_updater_matches_short_arch_appimage_and_never_selects_zsync_only(
                             {
                                 "name": format!("shale-0.4.0-{TARGET_LINUX_X86_64}.AppImage.zsync"),
                                 "browser_download_url": format!("{base}/dl/shale.AppImage.zsync")
+                            },
+                            {
+                                "name": "SHA256SUMS.txt",
+                                "browser_download_url": format!("{base}/dl/SHA256SUMS.txt")
+                            },
+                            {
+                                "name": "SHA256SUMS.txt.minisig",
+                                "browser_download_url": format!("{base}/dl/SHA256SUMS.txt.minisig")
                             }
                         ]
                     }))
                 }
+            }),
+        )
+        .route(
+            "/dl/SHA256SUMS.txt.minisig",
+            get(move || {
+                let body = signature.clone();
+                async move { body }
             }),
         )
         .route(
@@ -437,6 +507,8 @@ async fn linux_updater_matches_short_arch_appimage_and_never_selects_zsync_only(
 
     let status = UpdateChecker::with_endpoint(format!("{base}/releases/short-arch"))
         .expect("checker")
+        .with_release_public_key(&signer.public_key())
+        .expect("release key")
         .with_target(TARGET_LINUX_X86_64)
         .check_latest_release("0.1.0")
         .await
@@ -452,6 +524,8 @@ async fn linux_updater_matches_short_arch_appimage_and_never_selects_zsync_only(
 
     let zsync_only = UpdateChecker::with_endpoint(format!("{base}/releases/zsync-only"))
         .expect("checker")
+        .with_release_public_key(&signer.public_key())
+        .expect("release key")
         .with_target(TARGET_LINUX_X86_64)
         .check_latest_release("0.1.0")
         .await

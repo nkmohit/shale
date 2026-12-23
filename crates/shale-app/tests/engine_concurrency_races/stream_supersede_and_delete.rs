@@ -1,7 +1,8 @@
 use super::*;
 
 #[tokio::test]
-async fn concurrent_send_edit_regenerate_and_switch_branch_drain_superseded_stream_first() {
+async fn concurrent_send_edit_and_regenerate_drain_superseded_stream_first_but_switch_branch_keeps_it()
+ {
     let gate_1 = Arc::new(Notify::new());
     let gate_2 = Arc::new(Notify::new());
     let gate_3 = Arc::new(Notify::new());
@@ -50,7 +51,7 @@ async fn concurrent_send_edit_regenerate_and_switch_branch_drain_superseded_stre
                 },
             ],
         },
-        // Stream 4 (from Regenerate): will be superseded by SwitchBranch
+        // Stream 4 (from Regenerate): keeps running across SwitchBranch
         ScriptedResponse {
             steps: vec![
                 SseStep::Delta {
@@ -59,7 +60,7 @@ async fn concurrent_send_edit_regenerate_and_switch_branch_drain_superseded_stre
                 },
                 SseStep::WaitGate(Arc::clone(&gate_4)),
                 SseStep::Delta {
-                    text: "ShouldNotArrive4",
+                    text: " and Stream4-Rest",
                     reasoning: None,
                 },
             ],
@@ -311,7 +312,8 @@ async fn concurrent_send_edit_regenerate_and_switch_branch_drain_superseded_stre
         "Stream3-Partial"
     );
 
-    // 5. While Stream 4 is active, SwitchBranch back to m3_id's sibling!
+    // 5. While Stream 4 is active, SwitchBranch back to m3_id's sibling. Viewing another branch
+    // must not cancel the stream (#463).
     handle
         .send(AppCommand::SwitchBranch {
             conversation_id: conv_id,
@@ -320,25 +322,31 @@ async fn concurrent_send_edit_regenerate_and_switch_branch_drain_superseded_stre
         })
         .expect("switch branch");
 
-    let mut saw_m4_cancelled = false;
     recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
         CoreEvent::StreamFinished {
-            conversation_id,
-            message_id,
-            status: MessageStatus::Cancelled,
-            ..
-        } if conversation_id == conv_id && message_id == m4_id => {
-            saw_m4_cancelled = true;
-            None
+            message_id, status, ..
+        } if message_id == m4_id => {
+            panic!("SwitchBranch must not end the stream, got {status:?}")
         }
         CoreEvent::ConversationLoaded { tree }
             if tree.conversation().id == conv_id
                 && tree.conversation().active_leaf == Some(m3_id) =>
         {
-            assert!(
-                saw_m4_cancelled,
-                "m4 must finish cancelling BEFORE SwitchBranch reloads the conversation"
-            );
+            let live = tree.get(m4_id).expect("m4 in switched tree");
+            assert_eq!(live.status, MessageStatus::Streaming);
+            assert_eq!(live.content, "Stream4-Partial");
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    gate_4.notify_one();
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::StreamFinished {
+            message_id, status, ..
+        } if message_id == m4_id => {
+            assert_eq!(status, MessageStatus::Complete);
             Some(())
         }
         _ => None,
@@ -346,8 +354,37 @@ async fn concurrent_send_edit_regenerate_and_switch_branch_drain_superseded_stre
     .await;
 
     let m4_db = store.get_message(m4_id).expect("m4 in DB");
-    assert_eq!(m4_db.status, MessageStatus::Cancelled);
-    assert_eq!(m4_db.content, "Stream4-Partial");
+    assert_eq!(m4_db.status, MessageStatus::Complete);
+    assert_eq!(m4_db.content, "Stream4-Partial and Stream4-Rest");
+    assert_eq!(
+        store
+            .get_conversation(conv_id)
+            .expect("conversation in DB")
+            .active_leaf,
+        Some(m3_id),
+        "a finishing stream must not move the user's chosen branch"
+    );
+
+    // 6. Selecting m4 in the branch map shows the completed reply from the cached tree.
+    handle
+        .send(AppCommand::SelectBranchNode {
+            conversation_id: conv_id,
+            message_id: m4_id,
+        })
+        .expect("select branch node");
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree }
+            if tree.conversation().id == conv_id
+                && tree.conversation().active_leaf == Some(m4_id) =>
+        {
+            let done = tree.get(m4_id).expect("m4 in selected tree");
+            assert_eq!(done.status, MessageStatus::Complete);
+            assert_eq!(done.content, "Stream4-Partial and Stream4-Rest");
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
 
     handle.shutdown();
     server_task.abort();
