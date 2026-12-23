@@ -111,6 +111,32 @@ fn compute_cost_summary_aggregates_per_model_and_handles_local_and_cached() {
 }
 
 #[test]
+fn cost_summary_prices_openrouter_free_variants_at_zero() {
+    let store = mem_store();
+    let conv = Conversation::new("OpenRouter free variant");
+    store.create_conversation(&conv).unwrap();
+    let mut reply = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::OpenRouter,
+        "deepseek/deepseek-r1:free",
+        "free reply",
+        MessageStatus::Complete,
+    );
+    reply.usage = Some(TokenUsage {
+        input_tokens: 1_000_000,
+        output_tokens: 1_000_000,
+        ..Default::default()
+    });
+    store.insert_messages(&[reply]).unwrap();
+
+    let summary = store.compute_cost_summary().unwrap();
+    assert_eq!(summary.total_requests, 1);
+    assert_eq!(summary.unpriced_requests, 0);
+    assert_eq!(summary.total_cost_usd, 0.0);
+}
+
+#[test]
 fn fork_from_does_not_double_count_usage_or_cost() {
     let store = mem_store();
     let conv = Conversation::new("Cost Dedup Original");

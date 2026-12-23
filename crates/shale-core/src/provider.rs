@@ -470,6 +470,9 @@ impl Default for ModelParams {
 /// (common on OpenRouter) before matching, and treats explicit local runtime prefixes
 /// (`"ollama/"`, `"lmstudio/"`, `"lm-studio/"`, `"local/"`) as zero-cost.
 ///
+/// OpenRouter's `:free` variants (e.g. `deepseek/deepseek-r1:free`) are zero-cost too.
+/// Any other `:tag` resolves to its base model.
+///
 /// Bare open-weight model ids (e.g. `llama-3.3-70b-versatile`, `qwen-qwq-32b`) are
 /// NOT assumed free here because cloud providers (Groq, Cerebras, OpenRouter, etc.)
 /// bill for them; local providers (`Ollama`, `LmStudio`) are priced at `$0.00` by
@@ -506,6 +509,12 @@ pub fn default_model_pricing_at(model_id: &str, at: DateTime<Utc>) -> Option<Mod
     }
     if let Some(changed) = scheduled_model_pricing_at(&lower, at) {
         return Some(changed);
+    }
+
+    // Checked before the table because `matches_model_prefix` accepts `:` as a delimiter,
+    // which would otherwise bill the variant at its base model's paid rates.
+    if lower.ends_with(":free") {
+        return Some(ModelPricing::free());
     }
 
     let normalized = lower.rsplit('/').next().unwrap_or(&lower);
