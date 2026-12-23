@@ -997,13 +997,60 @@ fn settings_mcp_hints_and_placeholders_reflect_secret_store_backend(cx: &mut Tes
             .unwrap()
             .to_owned();
         assert!(volatile_edit_help.contains("this session only"));
-        assert!(volatile_edit_help.contains("current session secret"));
+        assert!(volatile_edit_help.contains("re-enter it if the app has restarted"));
         assert_eq!(
             window.find("settings-mcp-secret-val-0").placeholder(),
-            Some("Leave blank to keep current session secret")
+            Some("Leave blank to keep (re-enter after a restart)")
         );
 
-        // 5. Restoring OS keychain while still editing updates Edit help, import desc, and
+        // 5. Saving an edit that leaves the existing secret blank must not claim a secret is held:
+        //    after a restart only the key name survives, and the UI cannot tell the difference.
+        let name_in = view.read(cx).new_mcp_name_input().clone();
+        name_in.update(cx, |s, cx| s.set_value("SynthMCP renamed", window, cx));
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+        let blank_edit_toast = view
+            .read(cx)
+            .state()
+            .notifications
+            .last()
+            .expect("MCP edit toast");
+        assert_eq!(
+            blank_edit_toast.level,
+            shale_core::NotificationLevel::Success
+        );
+        assert_eq!(blank_edit_toast.title, "MCP server updated");
+        assert_eq!(
+            blank_edit_toast.message,
+            "Saved MCP server \"SynthMCP renamed\"."
+        );
+
+        // 6. Changing the target with a blank secret only claims what this session may still hold.
+        window.click("settings-mcp-edit-0", cx);
+        window.render_frame(cx);
+        let cmd_in = view.read(cx).new_mcp_cmd_input().clone();
+        cmd_in.update(cx, |s, cx| s.set_value("uvx synth-mcp", window, cx));
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+        let target_toast = view
+            .read(cx)
+            .state()
+            .notifications
+            .last()
+            .expect("MCP target change toast");
+        assert_eq!(target_toast.title, "MCP server updated (target changed)");
+        assert!(
+            target_toast
+                .message
+                .contains("re-enter them if the app has restarted")
+        );
+
+        window.click("settings-mcp-edit-0", cx);
+        window.render_frame(cx);
+
+        // 7. Restoring OS keychain while still editing updates Edit help, import desc, and
         //    existing-secret placeholder back to OS keychain wording.
         view.update(cx, |v, cx| {
             v.apply_core_event(

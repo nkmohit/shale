@@ -1688,7 +1688,6 @@ pub struct ShaleUiState {
     pub standalone_quick_ask: bool,
     pub local_ollama_detected: bool,
     pub secret_store_volatile: bool,
-    pub secret_store_fallback_reason: Option<String>,
     pub pending_send: Option<PendingSend>,
     next_toast_id: u64,
     sidebar_generation: u64,
@@ -1842,7 +1841,6 @@ impl Default for ShaleUiState {
             standalone_quick_ask: false,
             local_ollama_detected: false,
             secret_store_volatile: false,
-            secret_store_fallback_reason: None,
             pending_send: None,
             next_toast_id: 1,
             sidebar_generation: 1,
@@ -3310,12 +3308,11 @@ impl ShaleUiState {
                     }
                 }
             }
-            CoreEvent::SecretStoreStatusChanged { volatile, reason } => {
+            CoreEvent::SecretStoreStatusChanged { volatile, .. } => {
                 if self.secret_store_volatile != volatile {
                     effect.sync_secret_store_placeholders = true;
                 }
                 self.secret_store_volatile = volatile;
-                self.secret_store_fallback_reason = if volatile { reason } else { None };
             }
             CoreEvent::BudgetThresholdCrossed {
                 scope: _,
@@ -5192,7 +5189,7 @@ impl ShaleUiState {
     pub fn mcp_secrets_help(&self, is_editing: bool) -> &'static str {
         match (self.secret_store_volatile, is_editing) {
             (true, true) => {
-                "OS keychain is unavailable — values are masked and kept in volatile memory for this session only (cleared on restart); never written to SQLite. Leave a value blank to keep its current session secret; remove a row to delete it."
+                "OS keychain is unavailable — values are masked and kept in volatile memory for this session only (cleared on restart); never written to SQLite. Leave a value blank to keep its secret from this session, or re-enter it if the app has restarted; remove a row to delete it."
             }
             (true, false) => {
                 "OS keychain is unavailable — values are masked and kept in volatile memory for this session only (cleared on restart); never written to SQLite."
@@ -5240,7 +5237,7 @@ pub fn mcp_secret_value_placeholder_for(
     is_existing: bool,
 ) -> &'static str {
     match (secret_store_volatile, is_existing) {
-        (true, true) => "Leave blank to keep current session secret",
+        (true, true) => "Leave blank to keep (re-enter after a restart)",
         (true, false) => "Secret value (masked, session only)",
         (false, true) => "Leave blank to keep existing secret",
         (false, false) => "Secret value (masked)",
@@ -7032,10 +7029,6 @@ mod tests {
             reason: Some("no default keychain".into()),
         });
         assert!(eff.sync_secret_store_placeholders);
-        assert_eq!(
-            state.secret_store_fallback_reason.as_deref(),
-            Some("no default keychain")
-        );
         assert!(
             state
                 .empty_state_description()
@@ -7061,13 +7054,18 @@ mod tests {
         );
         assert!(state.mcp_secrets_help(false).contains("this session only"));
         assert!(state.mcp_secrets_help(true).contains("this session only"));
+        assert!(
+            state
+                .mcp_secrets_help(true)
+                .contains("re-enter it if the app has restarted")
+        );
         assert_eq!(
             state.mcp_secret_value_placeholder(false),
             "Secret value (masked, session only)"
         );
         assert_eq!(
             state.mcp_secret_value_placeholder(true),
-            "Leave blank to keep current session secret"
+            "Leave blank to keep (re-enter after a restart)"
         );
         assert!(state.mcp_import_description().contains("this session only"));
         assert!(
@@ -7083,13 +7081,12 @@ mod tests {
         });
         assert!(!noop_eff.sync_secret_store_placeholders);
 
-        // Restoring keychain triggers placeholder sync and clears fallback reason.
+        // Restoring keychain triggers placeholder sync.
         let restore_eff = state.apply_core_event(CoreEvent::SecretStoreStatusChanged {
             volatile: false,
             reason: None,
         });
         assert!(restore_eff.sync_secret_store_placeholders);
-        assert!(state.secret_store_fallback_reason.is_none());
         assert_eq!(
             state.provider_api_key_placeholder(),
             "Enter API key (stored in OS keychain)"

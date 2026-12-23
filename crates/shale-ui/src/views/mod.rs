@@ -2909,7 +2909,9 @@ impl ShaleRootView {
             .trim()
             .to_owned();
         let secrets = self.collect_mcp_secret_rows(cx);
-        let has_secrets = !secrets.is_empty();
+        // Blank values mean "keep whatever is stored". The UI only knows key names, so it cannot
+        // tell whether a session-only secret survived a restart; only newly entered values count.
+        let has_new_secret_values = secrets.values().any(|value| !value.is_empty());
 
         if name.is_empty() || raw_target.is_empty() {
             self.state.push_notification(
@@ -3050,7 +3052,7 @@ impl ShaleRootView {
                 "MCP server updated (target changed)",
                 if self.state.secret_store_volatile {
                     format!(
-                        "Saved \"{name}\". Existing session secrets were kept for the new target — remove or rotate them if they should not be shared."
+                        "Saved \"{name}\". Any existing secrets still held this session were kept for the new target — remove or rotate them if they should not be shared, or re-enter them if the app has restarted."
                     )
                 } else {
                     format!(
@@ -3058,7 +3060,7 @@ impl ShaleRootView {
                     )
                 },
             );
-        } else if has_secrets && self.state.secret_store_volatile {
+        } else if has_new_secret_values && self.state.secret_store_volatile {
             self.state.push_notification(
                 NotificationLevel::Warning,
                 if is_edit {
