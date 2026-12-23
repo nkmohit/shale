@@ -135,7 +135,7 @@ pub struct ShaleRootView {
     /// Focus held when the Command Palette opened, for entries that act relative to it.
     palette_previous_focus: Option<FocusHandle>,
     /// Palette entry the user moved to with the arrow keys, or `None` while the default applies.
-    palette_chosen_action: Option<overlays::PaletteAction>,
+    palette_choice: Option<overlays::PaletteChoice>,
     pub(crate) sidebar_list_focus: FocusHandle,
     pub(crate) thread_focus: FocusHandle,
     pub(crate) inspector_focus: FocusHandle,
@@ -946,7 +946,7 @@ impl ShaleRootView {
             focus_handle,
             quick_ask_previous_focus: None,
             palette_previous_focus: None,
-            palette_chosen_action: None,
+            palette_choice: None,
             sidebar_list_focus,
             thread_focus,
             inspector_focus,

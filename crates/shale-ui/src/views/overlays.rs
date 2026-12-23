@@ -94,6 +94,24 @@ impl PaletteAction {
             _ => std::mem::discriminant(self) == std::mem::discriminant(other),
         }
     }
+
+    /// Whether this entry approves or denies the first pending tool call.
+    fn decides_tool_call(&self) -> bool {
+        let Self::Dispatch(build) = self else {
+            return false;
+        };
+        let action = build();
+        let action = action.as_any();
+        action.is::<ApprovePendingTool>() || action.is::<DenyPendingTool>()
+    }
+}
+
+/// The palette entry that the user moved to with the arrow keys.
+pub(crate) struct PaletteChoice {
+    action: PaletteAction,
+    /// The call that was waiting when the user moved to "Approve Tool Call" or "Deny Tool Call".
+    /// The choice is only valid for that call. `None` for every other entry.
+    tool_call: Option<shale_core::ToolCallId>,
 }
 
 /// A fixed Command Palette entry.
@@ -918,14 +936,20 @@ impl ShaleRootView {
     ///
     /// The list can change while the palette is open, for example when a tool call starts waiting
     /// for approval. An entry the user moved to therefore stays selected wherever it ends up, and
-    /// nothing takes its place if it goes away. Before the user moves, the best match is selected,
-    /// skipping entries that need an explicit choice.
+    /// nothing takes its place if it goes away. A choice to approve or deny ends with the call it was
+    /// made for: the entry looks the same for the next call, which the user has not decided on.
+    /// Before the user moves, the best match is selected, skipping entries that need an explicit
+    /// choice.
     fn selected_palette_index(&self, entries: &[PaletteEntry]) -> Option<usize> {
-        let Some(chosen) = &self.palette_chosen_action else {
+        let Some(choice) = &self.palette_choice else {
             return entries
                 .iter()
                 .position(|entry| !entry.needs_explicit_choice);
         };
+        if choice.tool_call != self.tool_call_decided_by(&choice.action) {
+            return None;
+        }
+        let chosen = &choice.action;
         // Check the last known index first, because two rows can share a target.
         let last = self.state.command_palette_selected;
         if entries
@@ -937,6 +961,16 @@ impl ShaleRootView {
         entries
             .iter()
             .position(|entry| entry.action.same_target(chosen))
+    }
+
+    /// The pending tool call that running `action` would approve or deny now.
+    fn tool_call_decided_by(&self, action: &PaletteAction) -> Option<shale_core::ToolCallId> {
+        if !action.decides_tool_call() {
+            return None;
+        }
+        self.state
+            .first_pending_tool_call()
+            .map(|(_, _, tool_call_id)| tool_call_id)
     }
 
     pub(crate) fn move_palette_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -952,14 +986,17 @@ impl ShaleRootView {
             None => 0,
         };
         self.state.command_palette_selected = next;
-        self.palette_chosen_action = entries.get(next).map(|entry| entry.action.clone());
+        self.palette_choice = entries.get(next).map(|entry| PaletteChoice {
+            tool_call: self.tool_call_decided_by(&entry.action),
+            action: entry.action.clone(),
+        });
         cx.notify();
     }
 
     /// Returns to the default selection, as if the user had not moved yet.
     pub(crate) fn reset_palette_selection(&mut self) {
         self.state.command_palette_selected = 0;
-        self.palette_chosen_action = None;
+        self.palette_choice = None;
     }
 
     pub(crate) fn execute_selected_palette_entry(
@@ -2570,6 +2607,7 @@ fn render_highlighted_snippet(snippet: &str, query: &str, p: ShalePalette) -> im
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::actions::sounds_consequential;
     use std::collections::HashSet;
 
     fn dummy_entry(group: &'static str, label: &str) -> PaletteEntry {
@@ -2628,6 +2666,31 @@ mod tests {
                 assert!(registered.contains(name), "{name} is not an action");
             }
         });
+    }
+
+    /// Checks the texts the user reads as well as the action name, so that an entry whose name hides
+    /// what it does, or that has no GPUI action to carry the mark, is still found.
+    #[test]
+    fn consequential_palette_entries_are_never_preselected() {
+        for command in PALETTE_COMMANDS {
+            let action = command.gpui_action.map(|build| build());
+            let marked = action
+                .as_ref()
+                .is_some_and(|action| needs_explicit_choice(action.as_ref()));
+            let action_name = action.as_ref().map_or("", |action| action.name());
+            let consequential = [
+                action_name,
+                command.label,
+                command.subtitle.unwrap_or_default(),
+            ]
+            .into_iter()
+            .any(sounds_consequential);
+            assert!(
+                !consequential || marked,
+                "\"{}\" needs an action with `needs_explicit_choice` set in SHORTCUTS",
+                command.label
+            );
+        }
     }
 
     #[test]

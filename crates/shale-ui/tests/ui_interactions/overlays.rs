@@ -1408,12 +1408,14 @@ fn command_palette_region_entries_continue_from_the_focused_region(cx: &mut Test
     }
 }
 
-/// Whether a tool call was approved or denied.
+/// Whether a tool call was approved or denied, which stopping the turn does too.
 fn decided_a_tool_call(commands: &Mutex<Vec<AppCommand>>) -> bool {
     commands.lock().unwrap().iter().any(|command| {
         matches!(
             command,
-            AppCommand::ApproveToolCall { .. } | AppCommand::DenyToolCall { .. }
+            AppCommand::ApproveToolCall { .. }
+                | AppCommand::DenyToolCall { .. }
+                | AppCommand::StopGeneration { .. }
         )
     })
 }
@@ -1461,9 +1463,22 @@ fn conversation_summary(title: &str) -> shale_core::ConversationSummary {
 
 #[gpui_kit::test]
 fn command_palette_return_never_decides_a_tool_call_by_itself(cx: &mut TestAppContext) {
-    let chat = conversation_summary("Tool comparison");
+    // Each of these chats is also matched by an entry that needs an explicit choice.
+    let chats = [
+        ("tool", conversation_summary("Tool comparison")),
+        (
+            "generation",
+            conversation_summary("Image generation prompts"),
+        ),
+        ("stop", conversation_summary("Stop words in Rust")),
+        ("quit", conversation_summary("Quitting smoking plan")),
+    ];
     for query in [
         "tool",
+        "generation",
+        "stop",
+        "quit",
+        "Stop Generation",
         "app",
         "call",
         "all",
@@ -1476,7 +1491,9 @@ fn command_palette_return_never_decides_a_tool_call_by_itself(cx: &mut TestAppCo
         "Deny Tool Call",
     ] {
         let mut state = pending_approval_state(json!({ "cmd": "ls" }));
-        state.conversations.push(chat.clone());
+        state
+            .conversations
+            .extend(chats.iter().map(|(_, chat)| chat.clone()));
         let (handle, view, commands) = mount_window(cx, state);
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -1486,10 +1503,105 @@ fn command_palette_return_never_decides_a_tool_call_by_itself(cx: &mut TestAppCo
         .unwrap();
         cx.run_until_parked();
         assert!(!decided_a_tool_call(&commands), "{query}");
-        if query == "tool" {
-            assert!(opened_conversation(&commands, chat.id));
+        if let Some((_, chat)) = chats.iter().find(|(chat_query, _)| *chat_query == query) {
+            assert!(opened_conversation(&commands, chat.id), "{query}");
         }
     }
+}
+
+#[gpui_kit::test]
+fn command_palette_approval_choice_ends_with_its_tool_call(cx: &mut TestAppContext) {
+    let mut state = pending_approval_state(json!({ "cmd": "ls" }));
+    let (conversation_id, message_id, _) = state.first_pending_tool_call().unwrap();
+    let message = state
+        .active_tree
+        .as_mut()
+        .and_then(|tree| tree.get_mut(message_id))
+        .unwrap();
+    let second_call =
+        shale_core::ToolCallRecord::pending("shell", "run_command", json!({ "cmd": "rm" }));
+    let second_call_id = second_call.id;
+    let mut finished_call = message.tool_calls[0].clone();
+    finished_call.approval = shale_core::ToolApprovalState::Approved;
+    message.tool_calls.push(second_call);
+    state.invalidate_active_path_cache();
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        search_palette(&view, "Approve Tool Call", window, cx);
+        window.press("down", cx);
+        // Another window approves the first call, so the entry now stands for the second one.
+        view.update(cx, |root, cx| {
+            root.apply_core_event(
+                CoreEvent::ToolCallUpdated {
+                    conversation_id,
+                    message_id,
+                    tool_call: finished_call,
+                },
+                window,
+                cx,
+            );
+        });
+        let pending = view.read(cx).state().first_pending_tool_call();
+        assert_eq!(pending.map(|(_, _, id)| id), Some(second_call_id));
+        window.render_frame(cx);
+        window.press("enter", cx);
+        assert!(view.read(cx).state().command_palette_open);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!decided_a_tool_call(&commands));
+
+    // Moving to the entry again chooses the second call.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.press("down", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(commands.lock().unwrap().iter().any(|command| matches!(
+        command,
+        AppCommand::ApproveToolCall { tool_call_id, .. } if *tool_call_id == second_call_id
+    )));
+}
+
+#[gpui_kit::test]
+fn command_palette_typing_clears_a_choice_to_approve(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, pending_approval_state(json!({ "cmd": "ls" })));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press(&mod_shortcut("k"), cx);
+    })
+    .unwrap();
+    // Real typing, unlike `set_value`, sends the change event that clears the choice. The event
+    // arrives after the window update that typed the text.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.input("approve tool cal", cx);
+    })
+    .unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("palette-row-0").label(),
+            Some("Approve Tool Call")
+        );
+        window.press("down", cx);
+        window.input("l", cx);
+    })
+    .unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("palette-row-0").label(),
+            Some("Approve Tool Call")
+        );
+        window.press("enter", cx);
+        assert!(view.read(cx).state().command_palette_open);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!decided_a_tool_call(&commands));
 }
 
 #[gpui_kit::test]
@@ -1639,7 +1751,11 @@ fn command_palette_offers_stop_while_a_tool_call_is_pending(cx: &mut TestAppCont
     );
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
+        // Return alone does nothing, because stopping would deny the pending call.
         run_palette_command(&view, "Stop Generation", window, cx);
+        assert!(view.read(cx).state().command_palette_open);
+        window.press("down", cx);
+        window.press("enter", cx);
     })
     .unwrap();
     cx.run_until_parked();

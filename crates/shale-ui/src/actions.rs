@@ -165,8 +165,8 @@ pub(crate) struct Shortcut {
     #[cfg_attr(not(test), expect(dead_code))]
     notes: &'static str,
     contexts: &'static [&'static str],
-    /// Set for actions that approve, allow, deny, or delete something. The Command Palette never
-    /// preselects them, so Return runs them only after the user has moved to the entry.
+    /// Set for actions that approve, allow, deny, stop, delete, clear, or quit something. The Command
+    /// Palette never preselects them, so Return runs them only after the user has moved to the entry.
     needs_explicit_choice: bool,
     pub(crate) actions: &'static [ActionKeys],
 }
@@ -322,7 +322,8 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Stop Generation",
         notes: "Cancels the active chat, Arena, or Quick Ask stream",
         contexts: WORKSPACE,
-        needs_explicit_choice: false,
+        // Stopping also denies a tool call that is waiting for approval.
+        needs_explicit_choice: true,
         actions: &[keys::<StopGeneration>(&["cmd-."], &["ctrl-."])],
     },
     Shortcut {
@@ -563,7 +564,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Quit Shale",
         notes: "Closes all windows and quits",
         contexts: WORKSPACE,
-        needs_explicit_choice: false,
+        needs_explicit_choice: true,
         actions: &[keys::<Quit>(&["cmd-q"], &[])],
     },
     Shortcut {
@@ -675,6 +676,27 @@ pub fn register_keybindings(cx: &mut App) {
     cx.bind_keys(bindings);
 }
 
+/// Whether an action name or a palette text says that it does something the user must not trigger by
+/// accident. Tests use it to find entries that lack the `needs_explicit_choice` mark.
+#[cfg(test)]
+pub(crate) fn sounds_consequential(text: &str) -> bool {
+    const VERBS: &[&str] = &[
+        "approve", "allow", "deny", "reject", "stop", "cancel", "abort", "delete", "remove",
+        "erase", "discard", "clear", "quit",
+    ];
+    // Split `CamelCase` names too. Without that, "CycleArtifact" would contain "clear".
+    let mut words = String::new();
+    for c in text.chars() {
+        if c.is_uppercase() {
+            words.push(' ');
+        }
+        words.extend(c.to_lowercase());
+    }
+    words
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| VERBS.iter().any(|verb| word.starts_with(verb)))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeSet, HashSet};
@@ -759,17 +781,16 @@ mod tests {
     }
 
     #[test]
-    fn approving_and_deleting_actions_need_an_explicit_choice() {
+    fn consequential_actions_need_an_explicit_choice() {
         assert!(needs_explicit_choice(&ApprovePendingTool));
         assert!(needs_explicit_choice(&DenyPendingTool));
+        assert!(needs_explicit_choice(&StopGeneration));
+        assert!(needs_explicit_choice(&Quit));
         assert!(!needs_explicit_choice(&NewChat));
         for action in SHORTCUTS.iter().flat_map(|shortcut| shortcut.actions) {
             let name = action.name();
-            let consequential = ["Approve", "Allow", "Deny", "Delete", "Remove", "Clear"]
-                .iter()
-                .any(|verb| name.contains(verb));
             assert!(
-                !consequential || needs_explicit_choice((action.build)().as_ref()),
+                !sounds_consequential(name) || needs_explicit_choice((action.build)().as_ref()),
                 "{name} must set `needs_explicit_choice`"
             );
         }
