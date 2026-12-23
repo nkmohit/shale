@@ -6,12 +6,14 @@ use super::providers::{ProviderCacheKey, resolve_preset_for_config, select_provi
 use super::settings::{
     handle_delete_prompt_template, handle_record_prompt_template_use, handle_save_prompt_template,
 };
+use super::titles::{derive_conversation_title, persist_refined_title};
 use super::turns::resolve_cancelled_usage;
 use super::*;
 use shale_core::{
     AssistantPreset, Conversation, ConversationTree, ExportFormat, Folder, Message, MessageId,
     MessageStatus, ModelParams, PresetId, PromptTemplate, ProviderConfig, TokenUsage,
 };
+use shale_store::repo::TitleOrigin;
 use std::sync::atomic::AtomicBool;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
@@ -603,6 +605,13 @@ async fn delete_message_is_refused_only_while_its_own_subtree_streams() {
                 ..
             })
         ));
+        assert_eq!(
+            event_rx.try_recv().expect("the UI is told the outcome"),
+            CoreEvent::MessageDeleteFailed {
+                conversation_id: conv_id,
+                message_id: target,
+            }
+        );
         assert!(event_rx.try_recv().is_err());
     }
     assert_eq!(state.store.load_tree(conv_id).expect("load").len(), 3);
@@ -622,4 +631,126 @@ async fn delete_message_is_refused_only_while_its_own_subtree_streams() {
     let cached = state.cached_tree_clone(conv_id).expect("cached");
     assert_eq!(cached.len(), 2);
     assert!(cached.get(second).is_some());
+}
+
+const SECRET_PROMPT: &str = "sk-zebra1234567890credential";
+
+/// A conversation titled `title` with a secret prompt, its answer, and a second root prompt.
+fn seed_secret_prompt(
+    state: &Arc<EngineState>,
+    title: &str,
+) -> (ConversationId, MessageId, MessageId, MessageId) {
+    let mut tree = ConversationTree::new(Conversation::new(title));
+    let conv_id = tree.conversation().id;
+    let other = tree
+        .insert_message(Message::user(conv_id, None, "Plan a garden"))
+        .expect("insert other prompt");
+    let secret = tree
+        .insert_message(Message::user(conv_id, None, SECRET_PROMPT))
+        .expect("insert secret prompt");
+    let answer = tree
+        .insert_message(Message::assistant(
+            conv_id,
+            Some(secret),
+            ProviderKind::OpenAi,
+            "gpt-4o",
+            "Revoke that key.",
+            MessageStatus::Complete,
+        ))
+        .expect("insert answer");
+    state.store.save_tree(&tree).expect("save tree");
+    state.cache_tree(tree);
+    (conv_id, secret, answer, other)
+}
+
+fn stored_title(state: &Arc<EngineState>, conv_id: ConversationId) -> String {
+    let conversation = state.store.get_conversation(conv_id).expect("stored");
+    if let Some(cached) = state.cached_tree_clone(conv_id) {
+        assert_eq!(cached.conversation().title, conversation.title);
+    }
+    conversation.title
+}
+
+#[tokio::test]
+async fn deleting_the_prompt_behind_an_automatic_title_replaces_the_title() {
+    let (state, mut event_rx) = test_engine_state();
+    // Both ways a title is derived from a first prompt, without a recorded origin.
+    for title in [
+        derive_conversation_title(SECRET_PROMPT).expect("derived title"),
+        shale_core::generate_auto_title(SECRET_PROMPT),
+    ] {
+        let (conv_id, secret, answer, other) = seed_secret_prompt(&state, &title);
+        // The answer was not the source, so the title stays.
+        handle_delete_message(&state, conv_id, answer).await;
+        assert_eq!(stored_title(&state, conv_id), title);
+
+        while event_rx.try_recv().is_ok() {}
+        handle_delete_message(&state, conv_id, secret).await;
+        assert_eq!(stored_title(&state, conv_id), "Plan a garden");
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(CoreEvent::MessageDeleted { .. })
+        ));
+        match event_rx.try_recv().expect("title event") {
+            CoreEvent::ConversationUpdated { conversation } => {
+                assert_eq!(conversation.title, "Plan a garden");
+                assert_eq!(conversation.active_leaf, Some(other));
+            }
+            other => panic!("expected the new title, got {other:?}"),
+        }
+
+        // The replacement is automatic too, and an empty conversation has no title.
+        handle_delete_message(&state, conv_id, other).await;
+        assert_eq!(stored_title(&state, conv_id), "New Chat");
+    }
+}
+
+#[tokio::test]
+async fn deleting_a_message_never_changes_a_title_the_user_typed() {
+    let (state, _event_rx) = test_engine_state();
+    // Even one that equals the automatic title, and also after a restart, which forgets the
+    // in-memory rename marker that this test never sets.
+    let (conv_id, secret, ..) = seed_secret_prompt(&state, SECRET_PROMPT);
+    state
+        .store
+        .rename_conversation(conv_id, SECRET_PROMPT)
+        .expect("rename");
+    handle_delete_message(&state, conv_id, secret).await;
+    assert_eq!(stored_title(&state, conv_id), SECRET_PROMPT);
+
+    // An unrecorded title that no prompt explains may have been typed in an older version.
+    let (conv_id, secret, ..) = seed_secret_prompt(&state, "Credential question");
+    handle_delete_message(&state, conv_id, secret).await;
+    assert_eq!(stored_title(&state, conv_id), "Credential question");
+}
+
+#[tokio::test]
+async fn deleting_a_source_message_replaces_a_model_written_title_and_blocks_a_late_one() {
+    let (state, _event_rx) = test_engine_state();
+    let (conv_id, secret, answer, _) = seed_secret_prompt(&state, "New Chat");
+    persist_refined_title(&state, conv_id, "Zebra Credential".into(), answer).await;
+    assert_eq!(stored_title(&state, conv_id), "Zebra Credential");
+
+    // A fork inherits the origin, pointing at its own copy of the source.
+    handle_fork_conversation(&state, conv_id, secret, None).await;
+    let forked = state
+        .store
+        .list_conversations()
+        .expect("list")
+        .into_iter()
+        .find(|c| c.id != conv_id)
+        .expect("fork");
+    assert_eq!(forked.title, "Zebra Credential (Fork)");
+    let origin = state.store.conversation_title_origin(forked.id);
+    let TitleOrigin::Message(copy) = origin.expect("origin") else {
+        panic!("the fork lost the title origin");
+    };
+    handle_delete_message(&state, forked.id, copy).await;
+    assert_eq!(stored_title(&state, forked.id), "New Chat");
+
+    handle_delete_message(&state, conv_id, secret).await;
+    assert_eq!(stored_title(&state, conv_id), "Plan a garden");
+    // A title request that was still running when its source was deleted.
+    persist_refined_title(&state, conv_id, "Zebra Credential".into(), answer).await;
+    assert_eq!(stored_title(&state, conv_id), "Plan a garden");
 }

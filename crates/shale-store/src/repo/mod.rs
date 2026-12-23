@@ -21,7 +21,7 @@ use shale_core::{ConversationId, CoreError, MessageId};
 
 use crate::error::{StoreError, StoreResult};
 
-pub use conversations::DeletedUsageEntry;
+pub use conversations::{DeletedUsageEntry, TitleOrigin};
 pub use mcp::{mcp_env_account, mcp_header_account, mcp_url_query_account};
 
 pub(crate) use conversations::{conversation_exists_tx, insert_conversation_tx};

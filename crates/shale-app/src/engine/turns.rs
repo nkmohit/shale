@@ -120,7 +120,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             && let Some(derived) = derive_conversation_title(&user_msg.content)
         {
             tree.conversation_mut().title = derived.clone();
-            store.rename_conversation(conversation_id, &derived)?;
+            store.set_automatic_title(conversation_id, &derived, user_id)?;
             conversations_changed = true;
         }
 

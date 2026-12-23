@@ -1092,6 +1092,30 @@ fn message_context_menu_deletes_only_after_confirmation(cx: &mut TestAppContext)
             .collect();
         assert_eq!(deleted, vec![(conv_id, second)]);
 
+        // Until the engine answers, sending would reply to a message that is about to go. The
+        // draft has to stay in the composer instead of being cleared and then rejected.
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |input, cx| {
+            input.set_value("My next question", window, cx)
+        });
+        let sent = || {
+            commands
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|c| match c {
+                    AppCommand::SendMessage {
+                        parent_id, content, ..
+                    } => Some((*parent_id, content.clone())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        window.render_frame(cx);
+        window.click("composer-send-btn", cx);
+        assert!(sent().is_empty());
+        assert_eq!(composer.read(cx).value().as_ref(), "My next question");
+
         // The row waits for the engine, then the sibling branch takes its place.
         assert_eq!(window.find("branch-counter").label(), Some("2/2"));
         view.update(cx, |view, cx| {
@@ -1115,6 +1139,11 @@ fn message_context_menu_deletes_only_after_confirmation(cx: &mut TestAppContext)
             .collect();
         assert_eq!(path, vec![prompt_id, first]);
         assert!(window.try_find("branch-counter").is_none());
+
+        // The same draft now goes out below the surviving branch.
+        window.click("composer-send-btn", cx);
+        assert_eq!(sent(), vec![(Some(first), "My next question".to_owned())]);
+        assert!(composer.read(cx).value().is_empty());
     })
     .unwrap();
 }

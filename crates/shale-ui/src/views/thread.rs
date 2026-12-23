@@ -919,7 +919,12 @@ fn render_message_row(
                         .label("Continue")
                         .tooltip("Continue generating from where it stopped")
                         .on_click(move |_, _, cx| {
-                            view_continue.update(cx, |this, _cx| {
+                            view_continue.update(cx, |this, cx| {
+                                if this.state.hold_send_during_deletion() {
+                                    this.ensure_toast_timer(cx);
+                                    cx.notify();
+                                    return;
+                                }
                                 let use_knowledge = this.state.knowledge_rag_enabled
                                     && this.state.knowledge_folders.iter().any(|f| f.enabled);
                                 this.emit_command(AppCommand::SendMessage {

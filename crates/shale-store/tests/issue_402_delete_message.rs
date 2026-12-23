@@ -7,6 +7,7 @@ use shale_core::{
     Conversation, ConversationId, CoreError, CostPeriod, Message, MessageId, MessageStatus,
     ProviderKind, TokenUsage,
 };
+use shale_store::repo::TitleOrigin;
 use shale_store::{MemorySecretStore, Store, StoreError};
 
 fn mem_store() -> Store {
@@ -70,7 +71,7 @@ fn deleting_a_branch_updates_search_summary_leaf_and_usage() {
     );
 
     let (deleted, usage) = store
-        .delete_message_subtree(unwanted.id, Some(kept.id))
+        .delete_message_subtree(unwanted.id, Some(kept.id), None)
         .unwrap();
     assert_eq!(deleted, 3);
     assert_eq!(usage.len(), 2, "only the two deleted answers carry usage");
@@ -96,7 +97,7 @@ fn deleting_a_branch_updates_search_summary_leaf_and_usage() {
     assert_eq!(costs.total_requests, 1);
 
     // Deleting the only root leaves a valid, empty conversation.
-    let (deleted, _) = store.delete_message_subtree(prompt.id, None).unwrap();
+    let (deleted, _) = store.delete_message_subtree(prompt.id, None, None).unwrap();
     assert_eq!(deleted, 2);
     let summary = store.get_conversation_summary(conv.id).unwrap();
     assert_eq!(summary.message_count, 0);
@@ -117,13 +118,53 @@ fn an_invalid_next_leaf_rolls_the_whole_deletion_back() {
 
     // The proposed leaf is itself inside the deleted subtree.
     assert!(matches!(
-        store.delete_message_subtree(prompt.id, Some(reply.id)),
+        store.delete_message_subtree(prompt.id, Some(reply.id), Some(("Lost", None))),
         Err(StoreError::Core(CoreError::MessageNotFound(id))) if id == reply.id
     ));
-    assert_eq!(store.load_tree(conv.id).unwrap().len(), 2);
+    let tree = store.load_tree(conv.id).unwrap();
+    assert_eq!(tree.len(), 2);
+    assert_eq!(tree.conversation().title, "Rollback");
 
     assert!(matches!(
-        store.delete_message_subtree(MessageId::new(), None),
+        store.delete_message_subtree(MessageId::new(), None, None),
         Err(StoreError::NotFound { .. })
     ));
+}
+
+#[test]
+fn title_origin_is_recorded_and_a_deleted_source_cannot_name_the_conversation() {
+    let store = mem_store();
+    let conv = Conversation::new("Created");
+    store.create_conversation(&conv).unwrap();
+    let prompt = user(conv.id, None, "prompt", Utc::now());
+    store
+        .insert_messages(std::slice::from_ref(&prompt))
+        .unwrap();
+    let origin = || store.conversation_title_origin(conv.id).unwrap();
+    let title = || store.get_conversation(conv.id).unwrap().title;
+    assert_eq!(origin(), TitleOrigin::Unknown);
+
+    assert!(
+        store
+            .set_automatic_title(conv.id, "Automatic", prompt.id)
+            .unwrap()
+    );
+    assert_eq!(origin(), TitleOrigin::Message(prompt.id));
+
+    store
+        .delete_message_subtree(prompt.id, None, Some(("New Chat", None)))
+        .unwrap();
+    assert_eq!(
+        (title().as_str(), origin()),
+        ("New Chat", TitleOrigin::Unknown)
+    );
+    assert!(
+        !store
+            .set_automatic_title(conv.id, "Too late", prompt.id)
+            .unwrap()
+    );
+    assert_eq!(title(), "New Chat");
+
+    store.rename_conversation(conv.id, "Typed").unwrap();
+    assert_eq!((title().as_str(), origin()), ("Typed", TitleOrigin::User));
 }

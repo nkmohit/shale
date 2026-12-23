@@ -5140,6 +5140,12 @@ impl ShaleRootView {
         if content.is_empty() && self.state.composer_attachments.is_empty() {
             return;
         }
+        // Before anything is cleared: the draft and its attachments stay in the composer.
+        if self.state.hold_send_during_deletion() {
+            self.ensure_toast_timer(cx);
+            cx.notify();
+            return;
+        }
         if !bypass_budget_confirm
             && self.state.confirm_over_budget_send
             && !self.state.active_provider.is_local()
@@ -5412,15 +5418,23 @@ impl ShaleRootView {
 
     /// Emits the deletion the user just confirmed. The row stays until the engine answers with
     /// `CoreEvent::MessageDeleted`, because it refuses while the subtree is streaming.
+    /// New messages in the conversation are held back until then.
     pub(crate) fn confirm_delete_message(&mut self, cx: &mut Context<Self>) {
         if let Some(message_id) = self.state.pending_delete_message_id.take()
             && let Some(tree) = self.state.active_tree.as_ref()
             && tree.get(message_id).is_some()
         {
-            self.emit_command(AppCommand::DeleteMessage {
-                conversation_id: tree.conversation().id,
-                message_id,
-            });
+            let conversation_id = tree.conversation().id;
+            if self
+                .state
+                .deleting_messages
+                .insert((conversation_id, message_id))
+            {
+                self.emit_command(AppCommand::DeleteMessage {
+                    conversation_id,
+                    message_id,
+                });
+            }
         }
         cx.notify();
     }

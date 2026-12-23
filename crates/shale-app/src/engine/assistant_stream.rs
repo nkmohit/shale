@@ -612,6 +612,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                             model_id.clone(),
                             first_user.content.clone(),
                             assistant_msg.content.clone(),
+                            message_id,
                         );
                     }
                 }

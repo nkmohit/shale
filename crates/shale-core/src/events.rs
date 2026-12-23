@@ -585,6 +585,7 @@ pub enum AppCommand {
     /// Permanently deletes a message together with every reply below it on all branches.
     ///
     /// Refused with a warning notification while a response inside that subtree is streaming.
+    /// Always answered with [`CoreEvent::MessageDeleted`] or [`CoreEvent::MessageDeleteFailed`].
     DeleteMessage {
         conversation_id: ConversationId,
         message_id: MessageId,
@@ -765,6 +766,12 @@ pub enum CoreEvent {
         message_id: MessageId,
         /// Active leaf after the removal, or `None` if the conversation is now empty.
         active_leaf: Option<MessageId>,
+    },
+    /// A requested message deletion was refused or failed, and nothing was removed. The reason
+    /// arrives as a separate [`CoreEvent::Notification`].
+    MessageDeleteFailed {
+        conversation_id: ConversationId,
+        message_id: MessageId,
     },
     /// A new message node was inserted into the active or background conversation.
     MessageAdded {

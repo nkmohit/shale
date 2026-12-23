@@ -421,6 +421,9 @@ impl Store {
     /// because the remembered branch preferences that decide it exist only in memory. It must
     /// be a surviving message of the same conversation, otherwise nothing is deleted.
     ///
+    /// When the title was made from a deleted message, `replacement_title` replaces it in the
+    /// same transaction. It pairs the new title with the message it was made from, if any.
+    ///
     /// Existing triggers drop the FTS5 rows and refresh `message_count` / `last_preview`.
     /// Returns the number of deleted messages and their token usage, so callers can update
     /// cached cost summaries incrementally.
@@ -428,6 +431,7 @@ impl Store {
         &self,
         id: MessageId,
         next_active_leaf: Option<MessageId>,
+        replacement_title: Option<(&str, Option<MessageId>)>,
     ) -> StoreResult<(usize, Vec<DeletedUsageEntry>)> {
         self.with_tx(|tx| {
             let root = id.to_string();
@@ -471,6 +475,16 @@ impl Store {
                     conversation,
                     next_active_leaf.map(|leaf| leaf.to_string())
                 ])?;
+            if let Some((title, source)) = replacement_title {
+                tx.prepare_cached(
+                    "UPDATE conversations SET title = ?2, title_source = ?3 WHERE id = ?1",
+                )?
+                .execute(params![
+                    conversation,
+                    title,
+                    source.map(|message| message.to_string())
+                ])?;
+            }
             Ok((deleted, removed_usage))
         })
     }

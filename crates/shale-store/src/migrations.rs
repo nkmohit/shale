@@ -392,6 +392,15 @@ CREATE TABLE prompt_templates (
 CREATE INDEX idx_prompt_templates_usage ON prompt_templates(use_count DESC, slug ASC);
 "#;
 
+/// Schema version 9: where a conversation title came from, so that deleting the message
+/// behind an automatic title can replace the title too.
+///
+/// `NULL` means not recorded (every title written before this version), `user` means typed
+/// by the user, anything else is the id of the deepest message the title was made from.
+const V9_CONVERSATION_TITLE_SOURCE: &str = r#"
+ALTER TABLE conversations ADD COLUMN title_source TEXT;
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -433,6 +442,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 8,
         name: "prompt_templates",
         sql: V8_PROMPT_TEMPLATES,
+    },
+    Migration {
+        version: 9,
+        name: "conversation_title_source",
+        sql: V9_CONVERSATION_TITLE_SOURCE,
     },
 ];
 

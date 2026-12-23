@@ -3,12 +3,85 @@ use std::time::Duration;
 
 use futures::StreamExt as _;
 use shale_core::{
-    AutoTitleMode, ConversationId, CoreEvent, FALLBACK_CONVERSATION_TITLE, Message, ModelParams,
-    NotificationLevel, ProviderId, ProviderKind, Role,
+    AutoTitleMode, ConversationId, ConversationTree, CoreEvent, FALLBACK_CONVERSATION_TITLE,
+    Message, MessageId, ModelParams, NotificationLevel, ProviderId, ProviderKind, Role,
 };
 use shale_providers::ChatRequest;
+use shale_store::repo::TitleOrigin;
 
 use super::*;
+
+/// Title of a conversation that has nothing to be named after yet.
+const UNTITLED_CONVERSATION: &str = "New Chat";
+
+/// Suffix that forking appends to the title of the source conversation.
+pub(super) const FORK_TITLE_SUFFIX: &str = " (Fork)";
+
+fn is_placeholder_title(title: &str) -> bool {
+    title.is_empty()
+        || title.eq_ignore_ascii_case(UNTITLED_CONVERSATION)
+        || title.eq_ignore_ascii_case(FALLBACK_CONVERSATION_TITLE)
+}
+
+/// Returns the messages whose deletion must also replace the title of `tree`.
+///
+/// Without a recorded origin, a title counts as automatic only if it is exactly what a
+/// prompt in the conversation would have produced. Anything else may have been typed by the
+/// user and is left alone.
+pub(super) fn automatic_title_sources(
+    tree: &ConversationTree,
+    origin: TitleOrigin,
+) -> Vec<MessageId> {
+    match origin {
+        TitleOrigin::User => Vec::new(),
+        TitleOrigin::Message(id) => vec![id],
+        TitleOrigin::Unknown => {
+            let title = tree
+                .conversation()
+                .title
+                .trim()
+                .trim_end_matches(FORK_TITLE_SUFFIX);
+            if is_placeholder_title(title) {
+                return Vec::new();
+            }
+            tree.all_messages()
+                .filter(|m| m.role == Role::User)
+                .filter(|m| {
+                    derive_conversation_title(&m.content).as_deref() == Some(title)
+                        || shale_core::generate_auto_title(&m.content) == title
+                })
+                .map(|m| m.id)
+                .collect()
+        }
+    }
+}
+
+/// Names a conversation after what is left in it: the first usable prompt on the active
+/// branch, else the oldest one on any branch, else the untitled placeholder. The prompt used
+/// is returned with the title.
+pub(super) fn title_from_remaining_messages(
+    tree: &ConversationTree,
+    mode: AutoTitleMode,
+) -> (String, Option<MessageId>) {
+    if mode != AutoTitleMode::Off {
+        let active = tree
+            .conversation()
+            .active_leaf
+            .map(|leaf| tree.active_path(leaf))
+            .unwrap_or_default();
+        let mut others: Vec<&Message> = tree.all_messages().collect();
+        others.sort_by_key(|m| m.created_at);
+        let derived = active
+            .into_iter()
+            .chain(others)
+            .filter(|m| m.role == Role::User)
+            .find_map(|m| Some((derive_conversation_title(&m.content)?, Some(m.id))));
+        if let Some(derived) = derived {
+            return derived;
+        }
+    }
+    (UNTITLED_CONVERSATION.to_owned(), None)
+}
 
 pub(super) fn derive_conversation_title(content: &str) -> Option<String> {
     let mut in_fence = false;
@@ -140,6 +213,7 @@ pub(super) fn maybe_spawn_background_auto_title(
     model_id: String,
     first_user_content: String,
     first_assistant_content: String,
+    assistant_message_id: MessageId,
 ) {
     let mode = state.current_preferences().auto_title_mode;
     if mode == AutoTitleMode::Off || state.is_manually_renamed(conversation_id) {
@@ -227,33 +301,59 @@ pub(super) fn maybe_spawn_background_auto_title(
             return;
         }
 
-        let store = Arc::clone(&state.store);
-        let title_for_db = refined_title.clone();
-        match tokio::task::spawn_blocking(move || {
-            store.rename_conversation(conversation_id, &title_for_db)?;
-            store.get_conversation(conversation_id)
-        })
-        .await
-        {
-            Ok(Ok(conversation)) => {
-                if !state.is_manually_renamed(conversation_id)
-                    && !state.is_conversation_deleted(conversation_id)
-                {
-                    state.update_cached_conversation(&conversation);
-                    state.emit(CoreEvent::ConversationUpdated { conversation });
-                    state
-                        .emit_conversation_summary_updated(conversation_id)
-                        .await;
-                }
-            }
-            Ok(Err(err)) => {
-                tracing::debug!(error = %err, "background auto-title persistence skipped");
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "background auto-title blocking task failed");
-            }
-        }
+        // Store it on the conversation's command lane: a rename or a message deletion that ran
+        // while the model was answering is then either fully done or has not started.
+        let lane_state = Arc::clone(&state);
+        state.enqueue_conversation_task(conversation_id, async move {
+            persist_refined_title(
+                &lane_state,
+                conversation_id,
+                refined_title,
+                assistant_message_id,
+            )
+            .await;
+        });
     });
+}
+
+/// Stores a title refined by a model, unless the user renamed the conversation or deleted
+/// it or the answer the title was made from in the meantime.
+pub(super) async fn persist_refined_title(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    title: String,
+    source_message_id: MessageId,
+) {
+    if state.is_manually_renamed(conversation_id) || state.is_conversation_deleted(conversation_id)
+    {
+        return;
+    }
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        if !store.set_automatic_title(conversation_id, &title, source_message_id)? {
+            return Ok(None);
+        }
+        store.get_conversation(conversation_id).map(Some)
+    })
+    .await
+    {
+        Ok(Ok(Some(conversation))) => {
+            state.update_cached_conversation(&conversation);
+            state.emit(CoreEvent::ConversationUpdated { conversation });
+            state
+                .emit_conversation_summary_updated(conversation_id)
+                .await;
+        }
+        Ok(Ok(None)) => {
+            tracing::debug!("background auto-title dropped: its source message was deleted");
+        }
+        Ok(Err(err)) => {
+            tracing::debug!(error = %err, "background auto-title persistence skipped");
+        }
+        Err(err) => {
+            tracing::debug!(error = %err, "background auto-title blocking task failed");
+        }
+    }
 }
 
 pub(super) async fn handle_regenerate_title(
@@ -280,16 +380,18 @@ pub(super) async fn handle_regenerate_title(
         let first_user = path
             .iter()
             .find(|m| m.role == Role::User)
-            .map(|m| m.content.clone())
+            .map(|m| (m.id, m.content.clone()))
             .or_else(|| {
                 tree.all_messages()
                     .find(|m| m.role == Role::User)
-                    .map(|m| m.content.clone())
+                    .map(|m| (m.id, m.content.clone()))
             });
+        // Only an answer below the prompt: the title then has one deepest source message.
         let first_assistant = path
             .iter()
+            .skip_while(|m| m.role != Role::User)
             .find(|m| m.role == Role::Assistant && !m.content.trim().is_empty())
-            .map(|m| m.content.clone());
+            .map(|m| (m.id, m.content.clone()));
         Ok::<_, shale_store::StoreError>((first_user, first_assistant))
     })
     .await
@@ -309,7 +411,7 @@ pub(super) async fn handle_regenerate_title(
         }
     };
 
-    let Some(first_user) = extracted.0 else {
+    let Some((first_user_id, first_user)) = extracted.0 else {
         state.notify(
             NotificationLevel::Info,
             "Nothing to Title",
@@ -327,8 +429,8 @@ pub(super) async fn handle_regenerate_title(
     let user_snippet: String = first_user.chars().take(600).collect();
     let assistant_snippet: String = extracted
         .1
-        .as_deref()
-        .unwrap_or("")
+        .as_ref()
+        .map_or("", |(_, content)| content.as_str())
         .chars()
         .take(400)
         .collect();
@@ -343,7 +445,7 @@ pub(super) async fn handle_regenerate_title(
         ..ModelParams::default()
     };
 
-    let new_title = collect_provider_completion(
+    let refined_title = collect_provider_completion(
         state,
         provider_id,
         provider,
@@ -353,14 +455,21 @@ pub(super) async fn handle_regenerate_title(
         Duration::from_secs(12),
     )
     .await
-    .and_then(|raw| sanitize_llm_title(&raw))
-    .or_else(|| derive_conversation_title(&first_user))
-    .unwrap_or_else(|| FALLBACK_CONVERSATION_TITLE.to_owned());
+    .and_then(|raw| sanitize_llm_title(&raw));
+    let (new_title, source_message_id) = match refined_title {
+        Some(title) => (title, extracted.1.map_or(first_user_id, |(id, _)| id)),
+        None => (
+            derive_conversation_title(&first_user)
+                .unwrap_or_else(|| FALLBACK_CONVERSATION_TITLE.to_owned()),
+            first_user_id,
+        ),
+    };
 
     let store = Arc::clone(&state.store);
     let title_for_db = new_title.clone();
     match tokio::task::spawn_blocking(move || {
-        store.rename_conversation(conversation_id, &title_for_db)?;
+        // Deletions wait on the same lane, so the source message is still there.
+        store.set_automatic_title(conversation_id, &title_for_db, source_message_id)?;
         store.get_conversation(conversation_id)
     })
     .await

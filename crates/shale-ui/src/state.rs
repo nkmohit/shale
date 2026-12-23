@@ -1715,6 +1715,9 @@ pub struct ShaleUiState {
     pub active_thread_menu_id: Option<ConversationId>,
     /// Message whose permanent deletion (with every reply below it) awaits confirmation.
     pub pending_delete_message_id: Option<MessageId>,
+    /// Confirmed deletions the engine has not answered yet. Their conversations take no new
+    /// messages meanwhile, because the message to reply to may be about to disappear.
+    pub deleting_messages: HashSet<(ConversationId, MessageId)>,
     pub renaming_conversation_id: Option<ConversationId>,
     pub active_tree: Option<ConversationTree>,
     pub active_provider_id: Option<ProviderId>,
@@ -1874,6 +1877,7 @@ impl Default for ShaleUiState {
             renaming_folder_id: None,
             active_thread_menu_id: None,
             pending_delete_message_id: None,
+            deleting_messages: HashSet::new(),
             renaming_conversation_id: None,
             active_tree: None,
             active_provider_id: None,
@@ -2796,6 +2800,8 @@ impl ShaleUiState {
             }
             CoreEvent::ConversationDeleted { conversation_id } => {
                 self.prune_conversation_citations(conversation_id);
+                self.deleting_messages
+                    .retain(|(id, _)| *id != conversation_id);
                 self.conversations.retain(|c| c.id != conversation_id);
                 self.bump_sidebar_generation();
                 if self.compacting_conversation_id == Some(conversation_id) {
@@ -2819,6 +2825,8 @@ impl ShaleUiState {
                 message_id,
                 active_leaf,
             } => {
+                self.deleting_messages
+                    .remove(&(conversation_id, message_id));
                 let removed = self
                     .active_tree
                     .as_mut()
@@ -2858,6 +2866,13 @@ impl ShaleUiState {
                     effect.reset_scroller = Some(self.active_message_count());
                     effect.scroll_to_end = true;
                 }
+            }
+            CoreEvent::MessageDeleteFailed {
+                conversation_id,
+                message_id,
+            } => {
+                self.deleting_messages
+                    .remove(&(conversation_id, message_id));
             }
             CoreEvent::MessageAdded {
                 conversation_id,
@@ -3703,6 +3718,24 @@ impl ShaleUiState {
     #[must_use]
     pub fn refresh_models_toast_key(provider_id: ProviderId) -> String {
         format!("refresh-models:{provider_id}")
+    }
+
+    /// Whether a new message must wait because a deletion in the open conversation is still
+    /// running. Tells the user why when it must.
+    pub fn hold_send_during_deletion(&mut self) -> bool {
+        let deleting = self.active_conversation_id().is_some_and(|active| {
+            self.deleting_messages
+                .iter()
+                .any(|(conversation_id, _)| *conversation_id == active)
+        });
+        if deleting {
+            self.push_notification(
+                NotificationLevel::Info,
+                "Message Not Sent",
+                "A message in this conversation is still being deleted. Try again in a moment.",
+            );
+        }
+        deleting
     }
 
     /// Appends a transient notification toast, coalescing identical active toasts with a count
@@ -9875,6 +9908,44 @@ mod tests {
         assert_eq!(state.expanded_reasoning, HashSet::from([kept]));
         assert_eq!(state.editing_message_id, None);
         assert_eq!(state.copied_message_id, Some(kept));
+    }
+
+    #[test]
+    fn sends_are_held_only_in_a_conversation_with_an_unanswered_deletion() {
+        let mut state = ShaleUiState::default();
+        let (tree, answers) = build_rag_tree("Hold sends", 1);
+        let conversation_id = tree.conversation().id;
+        let message_id = answers[0];
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+
+        // A deletion elsewhere does not matter.
+        state
+            .deleting_messages
+            .insert((ConversationId::new(), message_id));
+        assert!(!state.hold_send_during_deletion());
+
+        for answer in [
+            CoreEvent::MessageDeleteFailed {
+                conversation_id,
+                message_id,
+            },
+            CoreEvent::MessageDeleted {
+                conversation_id,
+                message_id,
+                active_leaf: None,
+            },
+            CoreEvent::ConversationDeleted { conversation_id },
+        ] {
+            state
+                .deleting_messages
+                .insert((conversation_id, message_id));
+            assert!(state.hold_send_during_deletion());
+            state.apply_core_event(answer);
+            assert!(!state.hold_send_during_deletion());
+            assert_eq!(state.deleting_messages.len(), 1);
+        }
     }
 
     #[test]
