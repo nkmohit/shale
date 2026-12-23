@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, FixedOffset, Local, TimeZone, Utc};
 use serde_json::json;
 use shale_core::mcp::parse_scoped_tool_key;
 use shale_core::{
@@ -1612,6 +1612,12 @@ pub struct ShaleUiState {
     pub auto_title_conversations: bool,
     pub auto_title_mode: AutoTitleMode,
     pub show_timestamps: bool,
+    /// Optional explicit timezone offset for message header timestamps.
+    ///
+    /// When `None` (default), message headers format timestamps in the system's
+    /// local timezone (`chrono::Local`). Setting a fixed offset enables deterministic
+    /// timezone rendering in tests and previews.
+    pub timestamp_offset: Option<FixedOffset>,
     pub update_check_status: Option<String>,
     pub update_check_result: Option<UpdateCheckStatus>,
     pub global_quick_ask_shortcut: String,
@@ -1772,6 +1778,7 @@ impl Default for ShaleUiState {
             auto_title_conversations: true,
             auto_title_mode: AutoTitleMode::ActiveModel,
             show_timestamps: true,
+            timestamp_offset: None,
             update_check_status: None,
             update_check_result: None,
             global_quick_ask_shortcut: DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
@@ -5509,6 +5516,18 @@ pub fn short_preset_label(name: &str) -> String {
 }
 
 impl ShaleUiState {
+    /// Formats a UTC message timestamp as `HH:MM` for display in message headers.
+    ///
+    /// Uses [`Self::timestamp_offset`] when explicitly configured; otherwise converts
+    /// the stored UTC timestamp into the system's local timezone without mutating it.
+    #[must_use]
+    pub fn format_message_timestamp(&self, ts: DateTime<Utc>) -> String {
+        match self.timestamp_offset {
+            Some(offset) => format_message_timestamp_in(ts, &offset),
+            None => format_message_timestamp_local(ts),
+        }
+    }
+
     /// Filters both saved [`PromptTemplate`]s (sorted by fuzzy relevance & `use_count`)
     /// and built-in slash action commands (`/fork`, `/arena`, `/system`, `/export`, `/theme`, `/clear`).
     ///
@@ -5919,6 +5938,24 @@ pub fn relative_time_short_at(ts: chrono::DateTime<Utc>, now: chrono::DateTime<U
 #[must_use]
 pub fn relative_time_short(ts: chrono::DateTime<Utc>) -> String {
     relative_time_short_at(ts, Utc::now())
+}
+
+/// Formats a UTC message timestamp as `HH:MM` in an explicit timezone.
+///
+/// Accepting an explicit [`chrono::TimeZone`] (such as [`chrono::FixedOffset`])
+/// keeps timestamp conversion tests deterministic regardless of the host timezone.
+#[must_use]
+pub fn format_message_timestamp_in<Tz: TimeZone>(ts: DateTime<Utc>, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    ts.with_timezone(tz).format("%H:%M").to_string()
+}
+
+/// Formats a UTC message timestamp as `HH:MM` in the user's local timezone.
+#[must_use]
+pub fn format_message_timestamp_local(ts: DateTime<Utc>) -> String {
+    format_message_timestamp_in(ts, &Local)
 }
 
 /// Builds a rich, realistic showcase state for demo previews and offscreen visual tests.
@@ -10124,5 +10161,58 @@ mod tests {
         assert_eq!(off_branch_effect.remeasure_row, Some(second_oldest_row));
         assert!(off_branch_effect.extra_remeasure_rows.is_empty());
         assert_eq!(off_branch_effect.remeasure_rows(), vec![second_oldest_row]);
+    }
+
+    #[test]
+    fn message_timestamp_converts_fractional_hour_and_midnight_offsets() {
+        let ist = FixedOffset::east_opt(5 * 3600 + 30 * 60).expect("UTC+05:30");
+        let npt = FixedOffset::east_opt(5 * 3600 + 45 * 60).expect("UTC+05:45");
+        let nst = FixedOffset::west_opt(3 * 3600 + 30 * 60).expect("UTC-03:30");
+        let pst = FixedOffset::west_opt(8 * 3600).expect("UTC-08:00");
+        let utc_zero = FixedOffset::east_opt(0).expect("UTC+00:00");
+
+        // Exact issue #363 scenario: 17:46 UTC in Asia/Kolkata (+05:30) displays 23:16.
+        let ts_evening = Utc.with_ymd_and_hms(2026, 12, 19, 17, 46, 0).unwrap();
+        assert_eq!(format_message_timestamp_in(ts_evening, &ist), "23:16");
+        assert_eq!(format_message_timestamp_in(ts_evening, &utc_zero), "17:46");
+
+        // Forward midnight rollover across a fractional-hour offset (+05:30 and +05:45).
+        let ts_late_utc = Utc.with_ymd_and_hms(2026, 12, 19, 20, 45, 0).unwrap();
+        assert_eq!(format_message_timestamp_in(ts_late_utc, &ist), "02:15");
+        let ts_midnight_boundary = Utc.with_ymd_and_hms(2026, 12, 19, 18, 30, 0).unwrap();
+        assert_eq!(
+            format_message_timestamp_in(ts_midnight_boundary, &ist),
+            "00:00"
+        );
+        assert_eq!(
+            format_message_timestamp_in(ts_midnight_boundary, &npt),
+            "00:15"
+        );
+
+        // Backward midnight rollover across negative fractional and whole-hour offsets.
+        let ts_early_utc = Utc.with_ymd_and_hms(2026, 12, 19, 2, 15, 0).unwrap();
+        assert_eq!(format_message_timestamp_in(ts_early_utc, &nst), "22:45");
+        let ts_early_pst = Utc.with_ymd_and_hms(2026, 12, 19, 3, 5, 0).unwrap();
+        assert_eq!(format_message_timestamp_in(ts_early_pst, &pst), "19:05");
+
+        // Local helper matches chrono::Local directly.
+        assert_eq!(
+            format_message_timestamp_local(ts_evening),
+            ts_evening.with_timezone(&Local).format("%H:%M").to_string()
+        );
+
+        // ShaleUiState honors explicit timestamp_offset and falls back to Local without
+        // altering the stored UTC timestamp on Message.
+        let mut msg = Message::user(ConversationId::new(), None, "Check timestamp");
+        msg.created_at = ts_evening;
+
+        let mut state = ShaleUiState::default();
+        assert_eq!(
+            state.format_message_timestamp(msg.created_at),
+            format_message_timestamp_local(ts_evening)
+        );
+        state.timestamp_offset = Some(ist);
+        assert_eq!(state.format_message_timestamp(msg.created_at), "23:16");
+        assert_eq!(msg.created_at, ts_evening);
     }
 }
