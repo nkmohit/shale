@@ -588,7 +588,17 @@ fn assert_quick_ask_chrome_and_footer_in_bounds(
     let answer = window.find("quick-ask-answer-pane").bounds();
     let footer = window.find("quick-ask-footer").bounds();
     let promote = window.find("quick-ask-promote").bounds();
-    let arena = window.find("quick-ask-arena").bounds();
+    // The standalone window never draws Arena, so it must not offer the Arena action.
+    let standalone = window.try_find("shale-standalone-quick-ask").is_some();
+    assert_eq!(
+        window.try_find("quick-ask-arena").is_none(),
+        standalone,
+        "{context}: Open in Arena must be offered only by the in-window overlay"
+    );
+    let mut footer_actions = vec![("quick-ask-promote", promote)];
+    if !standalone {
+        footer_actions.push(("quick-ask-arena", window.find("quick-ask-arena").bounds()));
+    }
 
     let card_top: f32 = card.top().into();
     let card_bottom: f32 = card.bottom().into();
@@ -622,7 +632,7 @@ fn assert_quick_ask_chrome_and_footer_in_bounds(
         "{context}: footer [{footer_top}..{footer_bottom}] right={footer_right} must remain visible inside {vw}x{vh}"
     );
 
-    for (name, bounds) in [("quick-ask-promote", promote), ("quick-ask-arena", arena)] {
+    for (name, bounds) in footer_actions {
         let l: f32 = bounds.left().into();
         let r: f32 = bounds.right().into();
         let t: f32 = bounds.top().into();
@@ -833,7 +843,7 @@ fn standalone_quick_ask_footer_actions_work_by_mouse_and_keyboard_across_viewpor
     for (vw, vh) in [(520.0_f32, 300.0_f32), (680.0, 420.0), (900.0, 650.0)] {
         let label = format!("actions {vw}x{vh}");
 
-        // (1) Mouse Stop while streaming + Keyboard Stop + Mouse Open in Arena + Keyboard Cmd/Ctrl+Shift+A
+        // (1) Mouse Stop while streaming + Keyboard Stop + the Arena shortcut keeps the answer
         let (handle, view, commands) =
             mount_standalone_quick_ask(cx, vw, vh, demo_showcase_state());
         let win: gpui_kit::AnyWindowHandle = handle.into();
@@ -907,7 +917,7 @@ fn standalone_quick_ask_footer_actions_work_by_mouse_and_keyboard_across_viewpor
                 "{label}: StopGeneration shortcut must cancel streaming"
             );
 
-            // Start another stream for completed Arena handoff checks.
+            // Start another stream to check that a completed answer survives the Arena shortcut.
             let qa_input = view.read(cx).quick_ask_input().clone();
             qa_input.update(cx, |s, cx| s.focus(window, cx));
             window.press("enter", cx);
@@ -922,7 +932,7 @@ fn standalone_quick_ask_footer_actions_work_by_mouse_and_keyboard_across_viewpor
                 .state()
                 .quick_ask
                 .active_request_id
-                .expect("active request for arena handoff");
+                .expect("active request for arena shortcut check");
             view.update(cx, |v, cx| {
                 v.apply_core_event(
                     CoreEvent::QuickAskDelta {
@@ -952,36 +962,32 @@ fn standalone_quick_ask_footer_actions_work_by_mouse_and_keyboard_across_viewpor
         cx.update_window(win, |_, window, cx| {
             window.render_frame(cx);
             assert_quick_ask_chrome_and_footer_in_bounds(window, vw, vh, false, &label);
-            window.click("quick-ask-arena", cx);
-            window.render_frame(cx);
-            assert_eq!(
-                view.read(cx).state().mode,
-                AppMode::Arena,
-                "{label}: clicking Open in Arena must switch mode to Arena"
-            );
-            assert_eq!(
-                view.read(cx)
-                    .arena_composer_input()
-                    .read(cx)
-                    .value()
-                    .as_ref(),
-                "Compare WAL and rollback journal"
-            );
+            let answer_body_before = window.find("quick-ask-answer-body").bounds();
 
-            // Reset mode and verify keyboard Cmd/Ctrl+Shift+A Open in Arena.
-            view.update(cx, |v, cx| {
-                v.state_mut().mode = AppMode::Chat;
-                cx.notify();
-            });
+            // Arena is never drawn in this window, so its shortcut must leave the
+            // rendered answer and the input focus alone.
             let qa_input = view.read(cx).quick_ask_input().clone();
             qa_input.update(cx, |s, cx| s.focus(window, cx));
             window.render_frame(cx);
             window.press(&mod_shortcut("shift-a"), cx);
             window.render_frame(cx);
+            assert_quick_ask_chrome_and_footer_in_bounds(
+                window,
+                vw,
+                vh,
+                false,
+                &format!("{label} after Arena shortcut"),
+            );
             assert_eq!(
-                view.read(cx).state().mode,
-                AppMode::Arena,
-                "{label}: Cmd/Ctrl+Shift+A must hand off standalone Quick Ask to Arena"
+                window.find("quick-ask-answer-body").bounds(),
+                answer_body_before,
+                "{label}: the full answer must still be rendered after Cmd/Ctrl+Shift+A"
+            );
+            assert!(window.try_find("shale-arena-view").is_none());
+            assert_eq!(view.read(cx).state().quick_ask.response, long_reply);
+            assert!(
+                qa_input.read(cx).focus_handle(cx).is_focused(window),
+                "{label}: focus must stay on the rendered Quick Ask input"
             );
         })
         .unwrap();

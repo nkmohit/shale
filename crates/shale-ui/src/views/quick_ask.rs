@@ -550,21 +550,25 @@ impl ShaleRootView {
                             .when(!compact_footer, |row| {
                                 row.child(kbd_chip(platform_shortcut("⌘↵", "Ctrl+↵"), cx))
                             })
-                            .child(
-                                Button::new("quick-ask-arena")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::LayoutDashboard)
-                                    .label("Open in Arena")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_quick_ask_in_arena(window, cx);
-                                    })),
-                            )
-                            .when(!compact_footer, |row| {
-                                row.child(kbd_chip(
-                                    platform_shortcut("⌘⇧A", "Ctrl+Shift+A"),
-                                    cx,
-                                ))
+                            // The standalone window only ever draws this card, so opening Arena
+                            // there would discard the answer and show nothing in its place.
+                            .when(!standalone, |row| {
+                                row.child(
+                                    Button::new("quick-ask-arena")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::LayoutDashboard)
+                                        .label("Open in Arena")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_quick_ask_in_arena(window, cx);
+                                        })),
+                                )
+                                .when(!compact_footer, |row| {
+                                    row.child(kbd_chip(
+                                        platform_shortcut("⌘⇧A", "Ctrl+Shift+A"),
+                                        cx,
+                                    ))
+                                })
                             }),
                     )
                     .child(if is_local {

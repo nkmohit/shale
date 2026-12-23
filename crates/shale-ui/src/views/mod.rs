@@ -5552,9 +5552,6 @@ impl Render for ShaleRootView {
                 .on_action(cx.listener(|this, _: &SendPrompt, window, cx| {
                     this.promote_quick_ask(window, cx);
                 }))
-                .on_action(cx.listener(|this, _: &ToggleArenaMode, window, cx| {
-                    this.open_quick_ask_in_arena(window, cx);
-                }))
                 .on_action(cx.listener(|this, _: &StopGeneration, _, cx| {
                     this.cancel_quick_ask(cx);
                 }))
