@@ -124,6 +124,53 @@ fn fence_repair_matches_the_open_fence_and_leaves_closed_ones_alone() {
 }
 
 #[test]
+fn fences_that_ended_with_their_list_item_are_not_repaired() {
+    for ended in [
+        // Never closed, but the item ends before the last line.
+        "- a\n\n  ```sh\n  x\n\ndone",
+        "- a\n\n  ~~~sh\n  x\n\ndone",
+        "- a\n  - b\n\n    ```sh\n    x\n\n  back in the outer item",
+        "- a\n  - b\n\n    ```sh\n    x\n- c",
+        "-\t~~~\n\tx\n\ndone",
+        "- a\nstill the same paragraph\n\n  ```sh\n  x\n\ndone",
+        "> Note\n2. Run:\n   ```sh\n   ls\n\ndone",
+        // Closed by a line indented deeper than the opening one.
+        "1. Run:\n\n   ```sh\n   ls\n    ```\n\ndone",
+        "- a\n  - b\n\n    ~~~\n    x\n      ~~~\n\ndone",
+    ] {
+        let turns = [turn(Role::User, ended), turn(Role::Assistant, "next")];
+        let markdown = export(&turns);
+        assert!(!markdown.contains("truncated"), "repaired {ended:?}");
+        assert!(markdown.contains(&format!("{ended}\n<!-- ")));
+        assert_eq!(import(&markdown), turns);
+    }
+}
+
+#[test]
+fn fences_still_open_at_the_end_are_closed_inside_their_list_item() {
+    for (open, close) in [
+        ("- a\n  - b\n\n    ```sh\n    x", "    ```"),
+        ("- ```sh\n  ls", "  ```"),
+        ("1. - ~~~~\n     x\n     ~~~", "     ~~~~"),
+        ("1. a\n\n   ```go\n\tx", "   ```"),
+        // The unindented line ends the item, so it opens a new fence.
+        ("1. Run:\n   ```sh\n   ls\n```\n\ndone", "```"),
+        // Not a list: the item ended at the blank line, or it is a rule.
+        ("-\n\n  ```\n  x\n\ndone", "  ```"),
+        ("* * *\n  ```\n  x\n\ndone", "  ```"),
+    ] {
+        let turns = [turn(Role::User, open), turn(Role::Assistant, "next")];
+        let markdown = export(&turns);
+        assert!(
+            markdown.contains(&format!("{open}\n{close}\n<!-- ")),
+            "{open:?} was not closed with {close:?}"
+        );
+        assert!(markdown.contains("truncated"));
+        assert_eq!(import(&markdown), turns);
+    }
+}
+
+#[test]
 fn reasoning_with_details_tags_survives_and_stays_hidden() {
     let reasoning = "Step 1: emit </details> in html.\n\n</details>\n\n<details>\n````\nStep 2";
     let turns = [
@@ -195,6 +242,10 @@ fn structural_text() -> impl Strategy<Value = String> {
             "~~~",
             "- ```sh",
             "  ```",
+            "- item",
+            "  - nested",
+            "    ~~~sh",
+            "\t```",
             "<details>",
             "<summary>Reasoning</summary>",
             "</details>",

@@ -187,51 +187,165 @@ fn sanitize_markdown_heading(raw: &str) -> String {
         .join(" ")
 }
 
-/// Splits a list item line into its text and the column where that text starts.
-fn split_list_marker(line: &str) -> Option<(&str, usize)> {
-    let unindented = line.trim_start_matches(' ');
-    let digits = unindented.bytes().take_while(u8::is_ascii_digit).count();
-    let after_marker = if digits == 0 {
-        unindented.strip_prefix(['-', '*', '+'])?
-    } else {
-        unindented[digits..].strip_prefix(['.', ')'])?
+/// Expands tabs to the next multiple of four columns, as CommonMark does when
+/// it measures indentation, so that byte offsets into the structural prefix of
+/// the line equal columns.
+fn expand_tabs(line: &str) -> String {
+    let mut expanded = String::with_capacity(line.len());
+    for ch in line.chars() {
+        if ch == '\t' {
+            expanded.push_str(&"    "[expanded.len() % 4..]);
+        } else {
+            expanded.push(ch);
+        }
+    }
+    expanded
+}
+
+fn indent_width(line: &str) -> usize {
+    line.len() - line.trim_start_matches(' ').len()
+}
+
+/// Whether `line` is a horizontal rule. `* * *` is one, not nested list items.
+fn is_thematic_break(line: &str) -> bool {
+    let mut chars = line.chars().filter(|ch| *ch != ' ');
+    let Some(first @ ('-' | '*' | '_')) = chars.next() else {
+        return false;
     };
-    let text = after_marker.trim_start_matches(' ');
-    (text.len() < after_marker.len()).then(|| (text, line.len() - text.len()))
+    indent_width(line) < 4 && chars.clone().count() >= 2 && chars.all(|ch| ch == first)
+}
+
+fn is_atx_heading(line: &str) -> bool {
+    let text = line.trim_start_matches(' ');
+    let after_hashes = text.trim_start_matches('#');
+    indent_width(line) < 4
+        && (1..=6).contains(&(text.len() - after_hashes.len()))
+        && (after_hashes.is_empty() || after_hashes.starts_with(' '))
+}
+
+/// Returns the column where the text of a list item starting on `line` begins.
+///
+/// `interrupts_paragraph` means that `line` directly follows paragraph text of
+/// the same container, where only a non-empty item that is a bullet or is
+/// numbered 1 can start a list.
+fn list_item_text_column(line: &str, interrupts_paragraph: bool) -> Option<usize> {
+    let indent = indent_width(line);
+    if indent >= 4 || is_thematic_break(line) {
+        return None;
+    }
+    let unindented = &line[indent..];
+    let digits = unindented.bytes().take_while(u8::is_ascii_digit).count();
+    let after_marker = match digits {
+        0 => unindented.strip_prefix(['-', '*', '+'])?,
+        1..=9 => unindented[digits..].strip_prefix(['.', ')'])?,
+        _ => return None,
+    };
+    let marker_end = line.len() - after_marker.len();
+    if after_marker.trim().is_empty() {
+        return (!interrupts_paragraph).then_some(marker_end + 1);
+    }
+    if interrupts_paragraph && digits > 0 && unindented[..digits].parse() != Ok(1) {
+        return None;
+    }
+    match indent_width(after_marker) {
+        0 => None,
+        spaces @ 1..=4 => Some(marker_end + spaces),
+        // The item starts with an indented code block.
+        _ => Some(marker_end + 1),
+    }
+}
+
+/// The paragraph that the next line of a message could continue.
+#[derive(Clone, Copy, PartialEq)]
+enum OpenParagraph {
+    None,
+    /// Text directly in the innermost list item, or outside any list.
+    Direct,
+    /// Text in a block quote. Any list item can follow it, because the list
+    /// starts outside the quote and does not interrupt the paragraph.
+    Quoted,
 }
 
 /// Returns the line that closes the code fence `text` leaves open, if any.
 ///
 /// A reply that was stopped or cut off by a token limit often ends inside a
 /// fence. Left open, it would swallow the rest of the document in a viewer.
+///
+/// A fence inside a list item also ends where the item does. Adding a line for
+/// such a fence would open a new code block instead of closing one, so this
+/// follows the CommonMark rules for which list items each line belongs to.
 fn missing_fence_close(text: &str) -> Option<String> {
+    // Text columns of the open list items, outermost first.
+    let mut items: Vec<usize> = Vec::new();
+    // The open fence belongs to the innermost open item.
     let mut fence: Option<(char, usize)> = None;
     let mut fence_indent = 0;
-    // A fence opened on a list item's own line (`- ```sh`), with the item's
-    // text column. Its closing line must not be taken for a new opening fence,
-    // and it needs no repair because the fence ends with the list item.
-    let mut item_fence: Option<((char, usize), usize)> = None;
+    // A line can continue this without being indented to the text column.
+    let mut paragraph = OpenParagraph::None;
+    // Whether the previous line was a list marker without any text.
+    let mut item_is_empty = false;
 
     for line in text.lines() {
-        let indent = line.len() - line.trim_start_matches(' ').len();
-        if let Some((state, text_column)) = item_fence.take()
-            && (line.trim().is_empty() || indent >= text_column)
+        let line = expand_tabs(line);
+        if line.trim().is_empty() {
+            // An item can start with at most one blank line.
+            if std::mem::take(&mut item_is_empty) {
+                items.pop();
+            }
+            paragraph = OpenParagraph::None;
+            continue;
+        }
+        item_is_empty = false;
+
+        let indent = indent_width(&line);
+        let continued = items.iter().take_while(|column| indent >= **column).count();
+        let mut column = continued.checked_sub(1).map_or(0, |last| items[last]);
+        if continued < items.len() {
+            let rest = &line[column..];
+            let starts_block = update_fence_state(rest, &mut None)
+                || is_atx_heading(rest)
+                || is_thematic_break(rest)
+                || (indent - column < 4 && rest.trim_start().starts_with('>'))
+                || list_item_text_column(rest, false).is_some();
+            if paragraph != OpenParagraph::None && !starts_block {
+                continue;
+            }
+            items.truncate(continued);
+            fence = None;
+            paragraph = OpenParagraph::None;
+        }
+
+        if fence.is_some() {
+            update_fence_state(&line[column..], &mut fence);
+            continue;
+        }
+
+        while let Some(text_column) =
+            list_item_text_column(&line[column..], paragraph == OpenParagraph::Direct)
         {
-            let mut state = Some(state);
-            update_fence_state(line.get(text_column..).unwrap_or(""), &mut state);
-            item_fence = state.map(|state| (state, text_column));
-            continue;
+            paragraph = OpenParagraph::None;
+            column += text_column;
+            items.push(column);
+            if column >= line.len() {
+                item_is_empty = true;
+                break;
+            }
         }
-        let was_open = fence.is_some();
-        if !was_open && let Some((item_text, text_column)) = split_list_marker(line) {
-            let mut state = None;
-            update_fence_state(item_text, &mut state);
-            item_fence = state.map(|state| (state, text_column));
-            continue;
-        }
-        update_fence_state(line, &mut fence);
-        if !was_open && fence.is_some() {
-            fence_indent = indent;
+        let rest = line.get(column..).unwrap_or("");
+        if update_fence_state(rest, &mut fence) {
+            fence_indent = column + indent_width(rest);
+            paragraph = OpenParagraph::None;
+        } else if rest.trim().is_empty()
+            || is_atx_heading(rest)
+            || is_thematic_break(rest)
+            // Deeper indentation is code, unless it continues a paragraph.
+            || (paragraph == OpenParagraph::None && indent_width(rest) >= 4)
+        {
+            paragraph = OpenParagraph::None;
+        } else if indent_width(rest) < 4 && rest.trim_start().starts_with('>') {
+            paragraph = OpenParagraph::Quoted;
+        } else if paragraph == OpenParagraph::None {
+            paragraph = OpenParagraph::Direct;
         }
     }
 
