@@ -11,7 +11,7 @@ use shale_app::cli::{
     DbRecoveryNotice, adjust_event_for_secret_status, integrity_check_notification,
     secret_store_status_event,
 };
-use shale_app::{DeferredHotkeyDaemon, HotkeyEvent, HotkeyRequest};
+use shale_app::{APP_ID, DeferredHotkeyDaemon, HotkeyEvent, HotkeyRequest};
 use shale_core::{AppCommand, ConversationId, CoreEvent, NotificationLevel, WindowId};
 use shale_store::Store;
 use shale_store::secrets::{
@@ -84,8 +84,20 @@ fn rss_bytes_to_mb(bytes: u64) -> f32 {
     }
 }
 
+/// Applies Shale's application id to `options`.
+///
+/// Without an id, GPUI leaves the Wayland app id and X11 `WM_CLASS` unset, so shells
+/// cannot match the window to its desktop entry, and `Window::activate_window` does
+/// nothing on Wayland. Every window Shale opens must therefore go through this.
+fn with_app_id(options: WindowOptions) -> WindowOptions {
+    WindowOptions {
+        app_id: Some(APP_ID.to_owned()),
+        ..options
+    }
+}
+
 fn primary_window_options(quick_ask: bool, cx: &gpui::App) -> WindowOptions {
-    if quick_ask {
+    let options = if quick_ask {
         WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(680.), px(420.)), cx)),
             window_min_size: Some(size(px(520.), px(140.))),
@@ -98,15 +110,16 @@ fn primary_window_options(quick_ask: bool, cx: &gpui::App) -> WindowOptions {
             window_min_size: Some(size(px(900.), px(600.))),
             ..TitleBar::window_options()
         }
-    }
+    };
+    with_app_id(options)
 }
 
 fn secondary_window_options(cx: &gpui::App) -> WindowOptions {
-    WindowOptions {
+    with_app_id(WindowOptions {
         window_bounds: Some(WindowBounds::centered(None, size(px(1360.), px(860.)), cx)),
         window_min_size: Some(size(px(900.), px(600.))),
         ..TitleBar::window_options()
-    }
+    })
 }
 
 /// Spawns the secondary workspace window listener sharing the single `ShaleEngine` & `Store`.
@@ -643,6 +656,8 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
 
 #[cfg(test)]
 mod tests {
+    use gpui::TestAppContext;
+
     use super::*;
 
     #[test]
@@ -694,5 +709,24 @@ mod tests {
         let primary = failed(None);
         assert!(should_deliver_event_to_window(&primary, window, true));
         assert!(!should_deliver_event_to_window(&primary, window, false));
+    }
+
+    #[gpui::test]
+    fn every_window_carries_the_desktop_entry_app_id(cx: &mut TestAppContext) {
+        // The release guard `linux_desktop_entry_matches_window_app_id` ties `APP_ID`
+        // to the packaged desktop file.
+        cx.update(|cx| {
+            for (window, options) in [
+                ("primary", primary_window_options(false, cx)),
+                ("Quick Ask", primary_window_options(true, cx)),
+                ("secondary", secondary_window_options(cx)),
+            ] {
+                assert_eq!(
+                    options.app_id.as_deref(),
+                    Some(APP_ID),
+                    "{window} window must carry the application id"
+                );
+            }
+        });
     }
 }
