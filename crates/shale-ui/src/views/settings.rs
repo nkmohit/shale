@@ -1580,7 +1580,8 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
-        let active_name = self.state.active_theme_name.clone();
+        // Mark the theme on screen, which is a built-in one if the saved theme is unavailable.
+        let active_name = self.state.effective_theme().name;
         let custom_themes = self.state.custom_themes.clone();
         let vw: f32 = window.viewport_size().width.into();
         let cols_per_row = if vw < 1160.0 { 2 } else { 4 };

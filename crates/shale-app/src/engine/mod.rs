@@ -26,6 +26,7 @@ mod secret_upgrade;
 mod settings;
 mod stream_recovery;
 mod streaming;
+mod themes;
 mod titles;
 mod tree_cache;
 mod turn_meter;

@@ -1516,3 +1516,116 @@ fn issue_365_same_named_folders_and_servers_show_and_announce_distinct_names(
     })
     .unwrap();
 }
+
+fn imported_theme_549() -> shale_core::ShaleThemeTokens {
+    let mut theme = shale_core::ShaleThemeTokens::shale_dark();
+    theme.name = "My Imported Theme".into();
+    theme.background = shale_core::RgbaColor::rgb(0x2E, 0x34, 0x40);
+    theme
+}
+
+fn themes_event_549() -> CoreEvent {
+    CoreEvent::ThemesImported {
+        themes: vec![
+            shale_core::ShaleThemeTokens::gruvbox_dark(),
+            imported_theme_549(),
+        ],
+    }
+}
+
+fn preferences_event_549(theme_name: &str, is_dark: bool) -> CoreEvent {
+    CoreEvent::PreferencesLoaded {
+        preferences: shale_core::AppPreferences {
+            active_theme_name: theme_name.into(),
+            is_dark,
+            ..Default::default()
+        },
+    }
+}
+
+#[gpui_kit::test]
+fn issue_549_imported_theme_is_restored_in_either_event_order(cx: &mut TestAppContext) {
+    let imported_bg = shale_ui::theme::core_rgba_to_hsla(imported_theme_549().background);
+    let preferences = || preferences_event_549("My Imported Theme", true);
+    for events in [
+        [preferences(), themes_event_549()],
+        [themes_event_549(), preferences()],
+    ] {
+        let (handle, view, _) = mount_window(cx, shale_ui::ShaleUiState::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            assert_ne!(cx.theme().background, imported_bg);
+            for event in events {
+                view.update(cx, |v, cx| v.apply_core_event(event, window, cx));
+            }
+            assert_eq!(cx.theme().background, imported_bg);
+            assert_eq!(
+                view.read(cx).state().effective_theme().name,
+                "My Imported Theme"
+            );
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn issue_549_unavailable_theme_falls_back_to_matching_builtin(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, shale_ui::ShaleUiState::default());
+    cx.update_window(handle.into(), |_, window, cx| {
+        let event = preferences_event_549("Gone Theme", false);
+        view.update(cx, |v, cx| v.apply_core_event(event, window, cx));
+        assert!(!cx.theme().is_dark());
+        let state = view.read(cx).state();
+        assert_eq!(state.effective_theme().name, "Shale Light");
+        // The saved choice is kept, so it returns once the theme is readable again.
+        assert_eq!(state.active_theme_name, "Gone Theme");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_549_new_window_inherits_the_global_theme(cx: &mut TestAppContext) {
+    let (first, view, _) = mount_window(cx, shale_ui::ShaleUiState::default());
+    cx.update_window(first.into(), |_, window, cx| {
+        let event = preferences_event_549("Shale Light", false);
+        view.update(cx, |v, cx| v.apply_core_event(event, window, cx));
+        assert!(!cx.theme().is_dark());
+    })
+    .unwrap();
+
+    let mut secondary_state = shale_ui::ShaleUiState::default();
+    secondary_state.multi_window_scoped = true;
+    secondary_state.inherit_global_theme = true;
+    let (second, second_view, _) = mount_window(cx, secondary_state);
+    cx.update_window(second.into(), |_, window, cx| {
+        assert!(
+            !cx.theme().is_dark(),
+            "opening a window must not restyle the app"
+        );
+
+        // Preferences naming a theme this window has not received yet must not reset it either.
+        let event = preferences_event_549("My Imported Theme", true);
+        second_view.update(cx, |v, cx| v.apply_core_event(event, window, cx));
+        assert!(!cx.theme().is_dark());
+
+        second_view.update(cx, |v, cx| {
+            v.apply_core_event(themes_event_549(), window, cx);
+        });
+        assert_eq!(
+            cx.theme().background,
+            shale_ui::theme::core_rgba_to_hsla(imported_theme_549().background)
+        );
+    })
+    .unwrap();
+}
+
+#[test]
+fn issue_549_core_and_ui_agree_on_builtin_theme_names() {
+    for theme in shale_ui::theme::builtin_all_themes() {
+        assert!(
+            shale_core::is_builtin_theme_name(&theme.name),
+            "{}",
+            theme.name
+        );
+    }
+    assert!(!shale_core::is_builtin_theme_name("My Imported Theme"));
+}
