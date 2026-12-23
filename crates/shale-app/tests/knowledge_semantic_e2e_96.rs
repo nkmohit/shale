@@ -60,6 +60,9 @@ fn concept_vector(text: &str) -> [f32; 3] {
     v
 }
 
+/// Longer inputs are rejected with HTTP 400, like a model's token limit.
+const MOCK_MAX_INPUT_BYTES: usize = 6_000;
+
 async fn spawn_mock_embedding_http_server()
 -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -123,6 +126,17 @@ async fn spawn_mock_embedding_http_server()
                     .unwrap_or_default();
 
                 hits_req.fetch_add(1, Ordering::SeqCst);
+
+                if inputs.iter().any(|t| t.len() > MOCK_MAX_INPUT_BYTES) {
+                    let body = r#"{"error":{"message":"input is too long"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                    return;
+                }
 
                 let data: Vec<Value> = inputs
                     .iter()
@@ -300,6 +314,112 @@ async fn engine_indexes_and_retrieves_paraphrased_docs_via_mock_http_embeddings_
     assert_eq!(lex_res.passages[0].relative_path, "fallback_doc.md");
 
     handle.shutdown();
+}
+
+/// Issue #459: a chunk the endpoint rejects must be reported, and must not cost
+/// later files their semantic vectors.
+#[tokio::test]
+async fn rejected_chunk_is_reported_and_later_files_keep_semantic_vectors() {
+    let dir = TempDir::new().expect("tempdir");
+    let docs_dir = dir.path().join("knowledge");
+    fs::create_dir_all(&docs_dir).expect("mkdir");
+    fs::write(docs_dir.join("a.md"), "Login flow.\n").expect("write");
+    fs::write(docs_dir.join("b.json"), "x".repeat(7_000)).expect("write");
+    fs::write(docs_dir.join("c.md"), "Billing flow.\n").expect("write");
+
+    let (embed_url, _hits, server) = spawn_mock_embedding_http_server().await;
+    let secrets: Arc<dyn shale_core::SecretStore> = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(
+        Store::open(dir.path().join("shale.db"), Arc::clone(&secrets)).expect("open store"),
+    );
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        Arc::clone(&store),
+        secrets,
+        EngineConfig {
+            auto_detect_local: false,
+            rss_poll_interval: Duration::from_secs(60),
+            ..EngineConfig::default()
+        },
+    );
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PreferencesLoaded { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    let save_embeddings = |enabled| {
+        handle
+            .send(AppCommand::SavePreferences {
+                preferences: AppPreferences {
+                    knowledge_embeddings: KnowledgeEmbeddingConfig {
+                        enabled,
+                        endpoint_url: embed_url.clone(),
+                        model: "mock-embed-v1".into(),
+                    },
+                    ..AppPreferences::default()
+                },
+            })
+            .expect("send SavePreferences");
+    };
+    save_embeddings(true);
+    wait_for_preferences_endpoint(&store, &embed_url).await;
+
+    handle
+        .send(AppCommand::AddKnowledgeFolder {
+            path: docs_dir.to_string_lossy().into_owned(),
+        })
+        .expect("send AddKnowledgeFolder");
+
+    let counts = recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {
+        CoreEvent::KnowledgeFolderIndexed {
+            semantic_chunks_embedded,
+            semantic_chunks_failed,
+            ..
+        } => Some((semantic_chunks_embedded, semantic_chunks_failed)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(counts, (2, 1));
+
+    let coverage = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::KnowledgeFoldersUpdated { folders } => folders
+            .first()
+            .map(|f| (f.chunk_count, f.semantic_chunk_count)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(coverage, (3, Some(2)));
+
+    let (level, message) = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::Notification {
+            level,
+            title,
+            message,
+            ..
+        } if title == "Knowledge Folder Indexed" => Some((level, message)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(level, shale_core::NotificationLevel::Warning);
+    assert!(
+        message.contains("2 chunks succeeded, 1 failed"),
+        "{message}"
+    );
+
+    // Turning embeddings off refreshes the cards without a reindex.
+    save_embeddings(false);
+    let coverage = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::KnowledgeFoldersUpdated { folders } => {
+            folders.first().map(|f| f.semantic_chunk_count)
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(coverage, None);
+
+    handle.shutdown();
+    server.abort();
 }
 
 async fn spawn_mock_chat_sse_server() -> (String, tokio::task::JoinHandle<()>) {

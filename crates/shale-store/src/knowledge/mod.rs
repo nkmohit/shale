@@ -13,6 +13,7 @@
 //! falls back to the built-in lexical backend if the endpoint is disabled or
 //! unavailable.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
@@ -98,6 +99,10 @@ const MIN_VECTOR_SIMILARITY: f32 = 0.20;
 const MIN_SEMANTIC_SIMILARITY: f32 = 0.25;
 /// Maximum number of chunk texts sent per [`KnowledgeEmbedder::embed_batch`] call.
 const EMBED_BATCH_SIZE: usize = 32;
+/// Short input used to tell an unavailable embedding endpoint from a rejected chunk.
+const EMBED_PROBE_TEXT: &str = "ping";
+/// Failed single-chunk requests in a row before the endpoint is probed again.
+const MAX_CONSECUTIVE_EMBED_FAILURES: usize = 4;
 /// Automatically scan all enabled vectors alongside FTS5 up to this chunk count.
 const VECTOR_FULL_SCAN_THRESHOLD: i64 = 4_000;
 /// Upper bound on rows scanned during pure-vector fallback for very large indexes.
@@ -138,7 +143,8 @@ const STOP_WORDS: &[&str] = &[
 ///
 /// Errors returned by [`KnowledgeEmbedder::embed_batch`] never abort indexing or
 /// retrieval: [`Store`] logs a warning and falls back cleanly to its built-in
-/// lexical BM25 + 256-dim feature-hashed vectors.
+/// lexical BM25 + 256-dim feature-hashed vectors. While indexing, a failed batch
+/// is retried chunk by chunk unless a short probe input fails as well.
 pub trait KnowledgeEmbedder: Send + Sync {
     /// Stable model identifier stored alongside semantic vectors in SQLite so
     /// queries only compare vectors produced in the same embedding space.
@@ -184,6 +190,13 @@ pub struct IndexStats {
     pub files_removed: usize,
     /// Total chunks inserted into SQLite in this run.
     pub chunks_written: usize,
+    /// Chunks stored with a new semantic vector in this run.
+    #[serde(default)]
+    pub semantic_chunks_embedded: usize,
+    /// Chunks that needed a semantic vector in this run but still have none for
+    /// the requested model. Always zero when indexing without an embedder.
+    #[serde(default)]
+    pub semantic_chunks_failed: usize,
     /// Wall-clock duration of the indexing run in milliseconds.
     pub elapsed_ms: u64,
 }
@@ -311,6 +324,28 @@ impl Store {
                 .query_map([], read_folder_row)?
                 .collect::<Result<Vec<_>, _>>()?;
             rows.into_iter().map(FolderRow::into_folder).collect()
+        })
+    }
+
+    /// Counts chunks holding a semantic vector for `model_id`, keyed by knowledge
+    /// folder id. Folders without any such chunk are absent from the map.
+    pub fn semantic_chunk_counts(&self, model_id: &str) -> StoreResult<HashMap<String, u64>> {
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT folder_id, COUNT(*)
+                 FROM knowledge_chunks
+                 WHERE semantic_model = ?1 AND semantic_vector_blob IS NOT NULL
+                 GROUP BY folder_id",
+            )?;
+            let rows = stmt
+                .query_map(params![model_id.trim()], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows
+                .into_iter()
+                .map(|(folder_id, count)| (folder_id, u64::try_from(count).unwrap_or(0)))
+                .collect())
         })
     }
 

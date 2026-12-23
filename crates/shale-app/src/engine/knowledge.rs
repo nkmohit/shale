@@ -15,6 +15,7 @@ use super::*;
 
 pub(super) fn knowledge_folder_to_summary(
     f: shale_store::KnowledgeFolder,
+    semantic_chunk_count: Option<u64>,
 ) -> KnowledgeFolderSummary {
     KnowledgeFolderSummary {
         id: f.id,
@@ -23,6 +24,7 @@ pub(super) fn knowledge_folder_to_summary(
         enabled: f.enabled,
         doc_count: f.doc_count,
         chunk_count: f.chunk_count,
+        semantic_chunk_count,
         last_indexed_at: f.last_indexed_at,
     }
 }
@@ -180,17 +182,25 @@ pub(super) async fn handle_add_knowledge_folder(state: &Arc<EngineState>, path: 
                 folder_id: folder.id,
                 files_indexed: stats.files_indexed,
                 chunks_indexed: stats.chunks_written,
+                semantic_chunks_embedded: stats.semantic_chunks_embedded,
+                semantic_chunks_failed: stats.semantic_chunks_failed,
                 elapsed_ms: stats.elapsed_ms,
             });
             state.emit_knowledge_folders_updated().await;
-            state.notify(
-                NotificationLevel::Success,
-                "Knowledge Folder Indexed",
-                format!(
-                    "Indexed {} ({} files, {} chunks in {} ms).",
-                    folder.name, stats.files_indexed, stats.chunks_written, stats.elapsed_ms
-                ),
+            let mut body = format!(
+                "Indexed {} ({} files, {} chunks in {} ms).",
+                folder.name, stats.files_indexed, stats.chunks_written, stats.elapsed_ms
             );
+            let level = if stats.semantic_chunks_failed > 0 {
+                body.push_str(&format!(
+                    " Semantic embedding: {} chunks succeeded, {} failed and fall back to lexical search.",
+                    stats.semantic_chunks_embedded, stats.semantic_chunks_failed
+                ));
+                NotificationLevel::Warning
+            } else {
+                NotificationLevel::Success
+            };
+            state.notify(level, "Knowledge Folder Indexed", body);
         }
         Ok(Err(err)) => {
             state.notify(
@@ -264,6 +274,8 @@ pub(super) async fn handle_reindex_knowledge_folder(state: &Arc<EngineState>, fo
                 folder_id,
                 files_indexed: stats.files_indexed,
                 chunks_indexed: stats.chunks_written,
+                semantic_chunks_embedded: stats.semantic_chunks_embedded,
+                semantic_chunks_failed: stats.semantic_chunks_failed,
                 elapsed_ms: stats.elapsed_ms,
             });
             state.emit_knowledge_folders_updated().await;
@@ -353,17 +365,36 @@ impl EngineState {
         let store = Arc::clone(&self.store);
         match tokio::task::spawn_blocking(move || {
             let folders = store.list_knowledge_folders()?;
+            // Unreadable preferences mean no embedder, as in `resolve_knowledge_embedder`.
+            let semantic_counts = match store
+                .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
+                .ok()
+                .flatten()
+                .map(|mut prefs| {
+                    prefs.sanitize();
+                    prefs.knowledge_embeddings
+                })
+                .filter(|embeddings| embeddings.is_configured())
+            {
+                Some(embeddings) => Some(store.semantic_chunk_counts(&embeddings.model)?),
+                None => None,
+            };
+            let summaries: Vec<KnowledgeFolderSummary> = folders
+                .into_iter()
+                .map(|folder| {
+                    let semantic_chunk_count = semantic_counts
+                        .as_ref()
+                        .map(|counts| counts.get(&folder.id).copied().unwrap_or(0));
+                    knowledge_folder_to_summary(folder, semantic_chunk_count)
+                })
+                .collect();
             let files = store.list_indexed_files("", 200).unwrap_or_default();
-            Ok::<_, shale_store::StoreError>((folders, files))
+            Ok::<_, shale_store::StoreError>((summaries, files))
         })
         .await
         {
             Ok(Ok((folders, files))) => {
-                let summaries = folders
-                    .into_iter()
-                    .map(knowledge_folder_to_summary)
-                    .collect();
-                self.emit(CoreEvent::KnowledgeFoldersUpdated { folders: summaries });
+                self.emit(CoreEvent::KnowledgeFoldersUpdated { folders });
                 self.emit(CoreEvent::IndexedFilesLoaded { files });
             }
             Ok(Err(err)) => {

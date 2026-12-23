@@ -100,15 +100,29 @@ pub(super) async fn handle_save_preferences(
     let store = Arc::clone(&state.store);
     let to_save = preferences.clone();
     match tokio::task::spawn_blocking(move || {
-        store.set_setting_json(PREFERENCES_SETTING_KEY, &to_save)
+        let previous_embeddings = store
+            .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .knowledge_embeddings;
+        store.set_setting_json(PREFERENCES_SETTING_KEY, &to_save)?;
+        Ok::<_, shale_store::StoreError>(previous_embeddings != to_save.knowledge_embeddings)
     })
     .await
     {
-        Ok(Ok(())) => {
+        Ok(Ok(embeddings_changed)) => {
             state.set_cached_preferences(&preferences);
             reconcile_mcp_always_allow_from_preferences(state, &preferences.always_allow_tools);
             state.emit(CoreEvent::PreferencesLoaded { preferences });
             state.reevaluate_monthly_spend_guardrail_from_cache();
+            if embeddings_changed {
+                // Folder cards show coverage for the configured embedding model.
+                let s = Arc::clone(state);
+                state.enqueue_lane(LaneKey::Knowledge, async move {
+                    s.emit_knowledge_folders_updated().await;
+                });
+            }
         }
         Ok(Err(err)) => {
             state.report_persistence_error("Failed to persist preferences", err);

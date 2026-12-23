@@ -316,6 +316,10 @@ pub struct KnowledgeFolderSummary {
     pub enabled: bool,
     pub doc_count: u64,
     pub chunk_count: u64,
+    /// Chunks with a semantic vector for the configured embedding model, or
+    /// `None` when semantic embeddings are not configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_chunk_count: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_indexed_at: Option<DateTime<Utc>>,
 }
@@ -871,6 +875,12 @@ pub enum CoreEvent {
         folder_id: String,
         files_indexed: usize,
         chunks_indexed: usize,
+        /// Chunks stored with a new semantic vector in this run.
+        #[serde(default)]
+        semantic_chunks_embedded: usize,
+        /// Chunks still lacking a semantic vector after this run tried to embed them.
+        #[serde(default)]
+        semantic_chunks_failed: usize,
         elapsed_ms: u64,
     },
     /// Retrieved local knowledge citations attached to an assistant message.

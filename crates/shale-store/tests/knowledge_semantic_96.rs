@@ -327,9 +327,11 @@ fn failing_embedder_trips_per_run_circuit_breaker_across_multiple_files() {
     assert_eq!(stats.files_indexed, 5);
     assert_eq!(
         embedder.calls.load(Ordering::SeqCst),
-        1,
-        "circuit breaker must stop calling failing embedder after the first error"
+        2,
+        "circuit breaker must stop after one failed batch and one failed probe"
     );
+    assert_eq!(stats.semantic_chunks_embedded, 0);
+    assert_eq!(stats.semantic_chunks_failed, 5);
 }
 
 #[test]

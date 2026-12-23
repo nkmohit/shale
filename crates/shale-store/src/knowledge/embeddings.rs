@@ -2,7 +2,10 @@
 
 use crate::KnowledgeEmbedder;
 
-use super::{EMBED_BATCH_SIZE, EMBEDDING_DIM, LineChunk, STOP_WORDS};
+use super::{
+    EMBED_BATCH_SIZE, EMBED_PROBE_TEXT, EMBEDDING_DIM, LineChunk, MAX_CONSECUTIVE_EMBED_FAILURES,
+    STOP_WORDS,
+};
 
 // ---------------------------------------------------------------------------
 // Built-in lexical feature-hashing vectors (word + identifier + n-gram hashing)
@@ -251,9 +254,16 @@ pub fn cosine_similarity_f32_le(query_unit: &[f32], blob: &[u8]) -> Option<f32> 
 }
 
 /// Computes optional semantic vector BLOBs for all chunks of a file in bounded
-/// batches, falling back cleanly to `None` entries on any embedder failure and
-/// tripping `embedder_failed` so subsequent files in the same indexing run skip
-/// the broken endpoint immediately.
+/// batches, leaving `None` for every chunk that could not be embedded.
+///
+/// A failed batch does not say whether the endpoint is down or one input is
+/// unacceptable (for example longer than the model's context window), and
+/// servers report the latter inconsistently (HTTP 400, HTTP 500, or a dropped
+/// connection). A short probe request settles it:
+/// - probe answered: the batch is retried chunk by chunk, so only the offending
+///   chunks lose their vectors;
+/// - probe failed: `embedder_failed` is set so the rest of the indexing run
+///   skips the unavailable endpoint.
 pub(super) fn compute_semantic_chunk_blobs(
     relative_path: &str,
     chunks: &[LineChunk],
@@ -277,43 +287,110 @@ pub(super) fn compute_semantic_chunk_blobs(
         .map(|c| format!("{relative_path}\n{}", c.content))
         .collect();
 
-    for (batch_idx, batch) in formatted.chunks(EMBED_BATCH_SIZE).enumerate() {
+    for (batch, slots) in formatted
+        .chunks(EMBED_BATCH_SIZE)
+        .zip(results.chunks_mut(EMBED_BATCH_SIZE))
+    {
         let refs: Vec<&str> = batch.iter().map(String::as_str).collect();
-        let base_offset = batch_idx * EMBED_BATCH_SIZE;
-        match emb.embed_batch(&refs) {
-            Ok(vectors) if vectors.len() == batch.len() => {
-                for (i, vec) in vectors.into_iter().enumerate() {
-                    if let Some(blob) = encode_semantic_vector(&vec)
-                        && let Some(slot) = results.get_mut(base_offset + i)
-                    {
-                        *slot = Some((blob, model_id.to_owned()));
-                    }
-                }
-            }
+        let batch_err = match embed_exact(emb, &refs) {
             Ok(vectors) => {
-                tracing::warn!(
-                    model = model_id,
-                    path = relative_path,
-                    expected = batch.len(),
-                    returned = vectors.len(),
-                    "semantic embedder returned mismatched batch size; falling back to lexical vectors for batch"
-                );
+                store_vectors(slots, &vectors, model_id);
+                continue;
             }
-            Err(err) => {
-                *embedder_failed = true;
-                tracing::warn!(
-                    model = model_id,
-                    path = relative_path,
-                    error = %err,
-                    "semantic chunk embedding failed; tripping per-run circuit breaker and falling back to lexical vectors"
-                );
-                // Avoid hammering an unreachable endpoint for the remaining chunks and files in this run.
-                break;
-            }
+            Err(err) => err,
+        };
+        if !endpoint_answers_probe(emb) {
+            *embedder_failed = true;
+            tracing::warn!(
+                model = model_id,
+                path = relative_path,
+                error = %batch_err,
+                "semantic embedding endpoint unavailable; using lexical vectors for the rest of this run"
+            );
+            break;
+        }
+        tracing::warn!(
+            model = model_id,
+            path = relative_path,
+            error = %batch_err,
+            "semantic embedding batch failed; retrying its chunks one by one"
+        );
+        if !embed_individually(emb, relative_path, &refs, slots, model_id) {
+            *embedder_failed = true;
+            break;
         }
     }
 
     results
+}
+
+/// Embeds each text in its own request, leaving `None` for those that fail.
+///
+/// Returns `false` once the endpoint itself stops answering, which is checked
+/// after every [`MAX_CONSECUTIVE_EMBED_FAILURES`] failures in a row.
+fn embed_individually(
+    emb: &dyn KnowledgeEmbedder,
+    relative_path: &str,
+    texts: &[&str],
+    slots: &mut [Option<(Vec<u8>, String)>],
+    model_id: &str,
+) -> bool {
+    let mut consecutive_failures = 0_usize;
+    for (text, slot) in texts.iter().zip(slots.chunks_mut(1)) {
+        match embed_exact(emb, &[*text]) {
+            Ok(vectors) => {
+                store_vectors(slot, &vectors, model_id);
+                consecutive_failures = 0;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    model = model_id,
+                    path = relative_path,
+                    error = %err,
+                    "semantic chunk embedding failed; using lexical vectors for this chunk"
+                );
+                consecutive_failures += 1;
+                if consecutive_failures == MAX_CONSECUTIVE_EMBED_FAILURES {
+                    if !endpoint_answers_probe(emb) {
+                        tracing::warn!(
+                            model = model_id,
+                            path = relative_path,
+                            "semantic embedding endpoint unavailable; using lexical vectors for the rest of this run"
+                        );
+                        return false;
+                    }
+                    consecutive_failures = 0;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Calls the embedder and treats a wrong number of returned vectors as an error,
+/// because they could no longer be matched to their inputs.
+fn embed_exact(emb: &dyn KnowledgeEmbedder, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
+    let vectors = emb.embed_batch(texts)?;
+    if vectors.len() == texts.len() {
+        Ok(vectors)
+    } else {
+        Err(format!(
+            "expected {} vectors, received {}",
+            texts.len(),
+            vectors.len()
+        ))
+    }
+}
+
+/// Returns `true` if the endpoint can embed a short input that any model accepts.
+fn endpoint_answers_probe(emb: &dyn KnowledgeEmbedder) -> bool {
+    embed_exact(emb, &[EMBED_PROBE_TEXT]).is_ok()
+}
+
+fn store_vectors(slots: &mut [Option<(Vec<u8>, String)>], vectors: &[Vec<f32>], model_id: &str) {
+    for (slot, vector) in slots.iter_mut().zip(vectors) {
+        *slot = encode_semantic_vector(vector).map(|blob| (blob, model_id.to_owned()));
+    }
 }
 
 pub(super) fn hash_add(
