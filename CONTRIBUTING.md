@@ -26,7 +26,7 @@ sudo apt-get install -y \
   clang mold pkg-config \
   libfontconfig-dev libwayland-dev \
   libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev \
-  libssl-dev libzstd-dev libasound2-dev libsqlite3-dev \
+  libssl-dev libzstd-dev libasound2-dev \
   libvulkan1 mesa-vulkan-drivers
 ```
 
