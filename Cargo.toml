@@ -51,7 +51,7 @@ url = "2"
 axum = "0.8"
 
 # Persistence & OS secret storage
-rusqlite = { version = "0.44", features = ["bundled", "modern_sqlite"] }
+rusqlite = { version = "0.44", features = ["bundled", "functions", "modern_sqlite"] }
 keyring = { version = "3", features = ["apple-native", "windows-native"] }
 oo7 = { version = "0.7.3", default-features = false, features = ["async-std", "native_crypto"] }
 dirs = "6"

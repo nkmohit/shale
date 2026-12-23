@@ -629,6 +629,11 @@ pub fn default_model_pricing_at(model_id: &str, at: DateTime<Utc>) -> Option<Mod
             "gpt-5.6-luna",
             ModelPricing::with_cache_rates(0.20, 1.20, 0.02, 0.25),
         ),
+        // OpenAI's alias of `gpt-5.6-sol`; see `EXACT_ID_ROWS`.
+        (
+            "gpt-5.6",
+            ModelPricing::with_cache_rates(5.00, 30.00, 0.50, 6.25),
+        ),
         ("gpt-5.5-pro", ModelPricing::new(30.00, 180.00)),
         ("gpt-5.5", ModelPricing::with_cached(5.00, 30.00, 0.50)),
         ("gpt-5.4-pro", ModelPricing::new(30.00, 180.00)),
@@ -925,7 +930,7 @@ pub fn default_model_pricing_at(model_id: &str, at: DateTime<Utc>) -> Option<Mod
         ),
         (
             "gemini-2.5-pro",
-            ModelPricing::with_cached(1.25, 10.00, 0.3125),
+            ModelPricing::with_cached(1.25, 10.00, 0.125),
         ),
         (
             "gemini-2.5-flash-lite",
@@ -933,7 +938,7 @@ pub fn default_model_pricing_at(model_id: &str, at: DateTime<Utc>) -> Option<Mod
         ),
         (
             "gemini-2.5-flash",
-            ModelPricing::with_cached(0.30, 2.50, 0.075),
+            ModelPricing::with_cached(0.30, 2.50, 0.03),
         ),
         ("gemini-2.0-flash-lite", ModelPricing::new(0.075, 0.30)),
         (
@@ -974,10 +979,15 @@ pub fn default_model_pricing_at(model_id: &str, at: DateTime<Utc>) -> Option<Mod
 /// A published price change that replaces a table row from a given instant on.
 struct ScheduledPriceChange {
     model_prefix: &'static str,
+    /// Applies to `model_prefix` itself and its `:` tags, but not to longer ids.
+    exact_id: bool,
     /// Unix seconds (UTC) from which `pricing` applies.
     effective_from_unix_secs: i64,
     pricing: ModelPricing,
 }
+
+/// 2026-12-01T00:00:00Z, with the same time zone assumption as below.
+const DECEMBER_1_2026_UNIX_SECS: i64 = 1_796_083_200;
 
 /// 2027-01-01T00:00:00Z. Google's page gives a date without a time zone; UTC is assumed.
 const JANUARY_1_2027_UNIX_SECS: i64 = 1_798_761_600;
@@ -987,14 +997,32 @@ const JANUARY_1_2027_UNIX_SECS: i64 = 1_798_761_600;
 ///
 /// Gemini 3.6/3.8 Flash promotional rates run "through December 31, 2026" (checked
 /// 2026-12-23 against https://aistudio.google.com/docs/pricing).
+///
+/// Google has served `gemini-2.5-pro` with Gemini 3.8 Flash, at that model's rates, since
+/// 2026-12-01 (checked 2026-12-24 against https://aistudio.google.com/docs/deprecations).
+/// Ids such as `gemini-2.5-pro-preview-tts` are not routed, so those entries are exact.
 const SCHEDULED_PRICE_CHANGES: &[ScheduledPriceChange] = &[
     ScheduledPriceChange {
+        model_prefix: "gemini-2.5-pro",
+        exact_id: true,
+        effective_from_unix_secs: DECEMBER_1_2026_UNIX_SECS,
+        pricing: ModelPricing::with_cached(0.75, 3.75, 0.075),
+    },
+    ScheduledPriceChange {
+        model_prefix: "gemini-2.5-pro",
+        exact_id: true,
+        effective_from_unix_secs: JANUARY_1_2027_UNIX_SECS,
+        pricing: ModelPricing::with_cached(1.50, 7.50, 0.15),
+    },
+    ScheduledPriceChange {
         model_prefix: "gemini-3.8-flash",
+        exact_id: false,
         effective_from_unix_secs: JANUARY_1_2027_UNIX_SECS,
         pricing: ModelPricing::with_cached(1.50, 7.50, 0.15),
     },
     ScheduledPriceChange {
         model_prefix: "gemini-3.6-flash",
+        exact_id: false,
         effective_from_unix_secs: JANUARY_1_2027_UNIX_SECS,
         pricing: ModelPricing::with_cached(1.50, 7.50, 0.15),
     },
@@ -1017,6 +1045,7 @@ pub fn scheduled_model_pricing_at(model_id: &str, at: DateTime<Utc>) -> Option<M
         .find(|change| {
             at.timestamp() >= change.effective_from_unix_secs
                 && matches_model_prefix(normalized, change.model_prefix)
+                && (!change.exact_id || is_exact_id(normalized, change.model_prefix))
         })
         .map(|change| change.pricing)
 }
@@ -1046,8 +1075,18 @@ const SINGLE_VERSION_ROWS: &[&str] = &[
     "claude-sonnet-5",
 ];
 
+/// Rows for an alias of another model. Longer ids (`gpt-5.6-cyber`) are other models with
+/// their own prices and must stay unpriced instead of inheriting the alias's rates.
+const EXACT_ID_ROWS: &[&str] = &["gpt-5.6"];
+
+/// Returns `true` for `id` itself, with or without a `:` tag such as `:online`.
+fn is_exact_id(normalized: &str, id: &str) -> bool {
+    normalized.split(':').next() == Some(id)
+}
+
 fn matches_pricing_row(normalized: &str, prefix: &str) -> bool {
     matches_model_prefix(normalized, prefix)
+        && (!EXACT_ID_ROWS.contains(&prefix) || is_exact_id(normalized, prefix))
         && !(SINGLE_VERSION_ROWS.contains(&prefix)
             && starts_with_minor_version(&normalized[prefix.len()..]))
 }
@@ -1643,6 +1682,8 @@ mod catalog_tests {
             ("gpt-6.1-terra", write(1.00, 5.00, 0.05, 1.25)),
             ("gpt-6-luna", write(0.10, 0.50, 0.01, 0.125)),
             ("gpt-5.6-sol", write(5.00, 30.00, 0.50, 6.25)),
+            ("gpt-5.6", write(5.00, 30.00, 0.50, 6.25)),
+            ("openai/gpt-5.6", write(5.00, 30.00, 0.50, 6.25)),
             ("gpt-5.6-terra", write(2.00, 12.00, 0.20, 2.50)),
             ("gpt-5.6-luna", write(0.20, 1.20, 0.02, 0.25)),
             ("gpt-5.5", cached(5.00, 30.00, 0.50)),
@@ -1675,6 +1716,7 @@ mod catalog_tests {
             ("claude-mythos-5", write(10.00, 50.00, 1.00, 12.50)),
             ("gemini-helium", cached(1.50, 7.50, 0.075)),
             ("google/gemini-helium", cached(1.50, 7.50, 0.075)),
+            ("gemini-2.5-flash", cached(0.30, 2.50, 0.03)),
             ("gemini-2.5-flash-lite", cached(0.10, 0.40, 0.01)),
         ] {
             assert_eq!(
@@ -1689,6 +1731,7 @@ mod catalog_tests {
     fn base_version_rows_do_not_price_later_minor_versions() {
         for later in [
             "gpt-5.3",
+            "gpt-5.6-cyber",
             "gpt-5.7",
             "gpt-5.7-pro",
             "gpt-5.10",
@@ -1713,6 +1756,43 @@ mod catalog_tests {
     }
 
     #[test]
+    fn gemini_2_5_pro_follows_the_gemini_3_8_flash_rates_it_is_routed_to() {
+        let own = ModelPricing::with_cached(1.25, 10.00, 0.125);
+        let promotion = ModelPricing::with_cached(0.75, 3.75, 0.075);
+        let regular = ModelPricing::with_cached(1.50, 7.50, 0.15);
+        let one_second = chrono::Duration::seconds(1);
+        let routed = utc(2026, 12, 1);
+        let promotion_end = utc(2027, 1, 1);
+
+        for id in ["gemini-2.5-pro", "google/gemini-2.5-pro"] {
+            for (at, expected) in [
+                (routed - one_second, own),
+                (routed, promotion),
+                (promotion_end - one_second, promotion),
+                (promotion_end, regular),
+            ] {
+                assert_eq!(
+                    default_model_pricing_at(id, at),
+                    Some(expected),
+                    "{id} at {at}"
+                );
+            }
+        }
+
+        // The speech model is not routed, so neither change may reach it.
+        for at in [routed, promotion_end] {
+            assert_eq!(
+                scheduled_model_pricing_at("gemini-2.5-pro-preview-tts", at),
+                None
+            );
+        }
+        assert_eq!(
+            default_model_pricing_at("google/gemini-2.5-pro:free", promotion_end),
+            Some(ModelPricing::free())
+        );
+    }
+
+    #[test]
     fn gemini_flash_promotion_ends_with_the_message_date() {
         let promotion = ModelPricing::with_cached(0.75, 3.75, 0.075);
         let regular = ModelPricing::with_cached(1.50, 7.50, 0.15);
@@ -1723,7 +1803,7 @@ mod catalog_tests {
             output_tokens: 1_000_000,
             ..TokenUsage::default()
         };
-        assert_eq!(pricing_change_instants(), vec![change]);
+        assert_eq!(pricing_change_instants(), vec![utc(2026, 12, 1), change]);
 
         for id in [
             "gemini-3.6-flash",
