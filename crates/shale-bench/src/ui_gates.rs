@@ -1,9 +1,10 @@
 //! Headless GPUI render/interaction gates (10k scroll, token-to-pixels, keystroke-to-glyph)
 //! and real-binary desktop runtime gates (cold start, idle RSS, idle CPU).
 
-use std::fs;
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::fs::{self, File};
+use std::io::{Read as _, Seek as _, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -37,6 +38,81 @@ pub struct AppRuntimeGateOptions {
     pub pass_db_flag: bool,
     pub extra_args: Vec<String>,
     pub software_rasterizer: bool,
+    /// Directory that receives a `run_<N>.log` per launch (outcome line, then the app's
+    /// stdout and stderr). `None` keeps the logs only in the deleted temporary profile.
+    pub log_dir: Option<PathBuf>,
+}
+
+/// Number of trailing app output lines quoted in gate notes when a launch fails.
+const APP_LOG_TAIL_LINES: usize = 40;
+/// Upper bound on the bytes read from the end of an app log when building the tail.
+const APP_LOG_TAIL_BYTES: u64 = 64 * 1024;
+/// Longer lines are cut so that one huge log record cannot flood the gate notes.
+const APP_LOG_TAIL_LINE_CHARS: usize = 400;
+
+/// What happened to a launch that did not complete its gate measurements.
+#[derive(Debug)]
+struct FailedLaunch {
+    /// 1-based launch number, matching the `run_<N>.log` file name.
+    run: usize,
+    /// Exit status or "still running at timeout".
+    outcome: String,
+    output_tail: String,
+}
+
+/// Lists each failed launch as `run N <outcome>`, followed by its output tail if requested.
+fn describe_failed_launches(launches: &[FailedLaunch], include_output: bool) -> String {
+    let mut description = String::new();
+    for launch in launches {
+        description.push_str(&format!("; run {} {}", launch.run, launch.outcome));
+        if include_output {
+            if launch.output_tail.is_empty() {
+                description.push_str("; no app output");
+            } else {
+                description.push_str(&format!(
+                    "; last {} line(s) of app output:\n{}\n",
+                    launch.output_tail.lines().count(),
+                    launch.output_tail
+                ));
+            }
+        }
+    }
+    description.trim_end().to_owned()
+}
+
+/// Reads the last [`APP_LOG_TAIL_LINES`] lines of an app log without loading all of it.
+fn read_log_tail(log_path: &Path) -> std::io::Result<String> {
+    let mut file = File::open(log_path)?;
+    let start = file.metadata()?.len().saturating_sub(APP_LOG_TAIL_BYTES);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(APP_LOG_TAIL_BYTES).read_to_end(&mut bytes)?;
+
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| {
+            line.chars()
+                .filter(|c| !c.is_control() || *c == '\t')
+                .take(APP_LOG_TAIL_LINE_CHARS)
+                .collect()
+        })
+        .collect();
+    Ok(lines[lines.len().saturating_sub(APP_LOG_TAIL_LINES)..].join("\n"))
+}
+
+/// Copies a launch log to `log_dir/run_<N>.log`, starting with the launch outcome so that slow
+/// but successful startups can be diagnosed too.
+fn save_launch_log(log_dir: &Path, run: usize, outcome: &str, log_path: &Path) -> Result<()> {
+    fs::create_dir_all(log_dir)
+        .with_context(|| format!("failed creating app log dir {}", log_dir.display()))?;
+    let mut contents = format!("# run {run} {outcome}\n").into_bytes();
+    contents.extend(
+        fs::read(log_path).with_context(|| format!("failed reading {}", log_path.display()))?,
+    );
+    let destination = log_dir.join(format!("run_{run}.log"));
+    fs::write(&destination, contents)
+        .with_context(|| format!("failed writing {}", destination.display()))
 }
 
 fn mount_headless_window(
@@ -343,7 +419,7 @@ pub fn bench_app_runtime_gates(
             &config.desktop_budgets,
             software_rasterizer,
             skip_status,
-            "no DISPLAY/WAYLAND_DISPLAY available; run under `xvfb-run -a` with lavapipe or on a desktop session",
+            "no DISPLAY/WAYLAND_DISPLAY available; run under `xvfb-run -a -s \"-screen 0 1280x1024x24 -noreset\"` with lavapipe or on a desktop session",
         ));
     }
 
@@ -365,6 +441,7 @@ pub fn bench_app_runtime_gates(
         pass_db_flag: true,
         extra_args: Vec::new(),
         software_rasterizer,
+        log_dir: config.app_log_dir.clone(),
     };
 
     bench_app_runtime_gates_with_binary(
@@ -378,6 +455,9 @@ pub fn bench_app_runtime_gates(
 /// Launches `binary_path` `opts.runs` times with isolated profile directories and
 /// `SHALE_BENCH_READY_FILE`, measuring cold start, settled idle process-tree RSS/PSS,
 /// and background idle CPU%.
+///
+/// Launches are never retried: a missed ready file fails the gates, and the notes carry the
+/// exit status (or "still running at timeout") and the end of the app's output.
 pub fn bench_app_runtime_gates_with_binary(
     binary_path: &Path,
     opts: &AppRuntimeGateOptions,
@@ -389,7 +469,8 @@ pub fn bench_app_runtime_gates_with_binary(
     let mut idle_rss_samples_mib = Vec::with_capacity(runs);
     let mut idle_pss_samples_mib = Vec::with_capacity(runs);
     let mut idle_cpu_samples_pct = Vec::with_capacity(runs);
-    let mut unverified_startups = 0usize;
+    let mut missed_startups: Vec<FailedLaunch> = Vec::new();
+    let mut exits_after_ready: Vec<FailedLaunch> = Vec::new();
 
     for run_ix in 0..runs {
         let temp_dir = TempDir::new().with_context(|| {
@@ -405,6 +486,14 @@ pub fn bench_app_runtime_gates_with_binary(
                 .with_context(|| format!("failed creating {}", dir.display()))?;
         }
         let ready_file = root.join(format!("ready_{run_ix}.flag"));
+        // The app logs through `tracing` to stdout and panics to stderr, so both streams share
+        // one file. The cloned handle shares its offset, so the streams do not overwrite each other.
+        let log_path = root.join("app.log");
+        let stdout_log = File::create(&log_path)
+            .with_context(|| format!("failed creating {}", log_path.display()))?;
+        let stderr_log = stdout_log
+            .try_clone()
+            .with_context(|| format!("failed sharing {}", log_path.display()))?;
 
         let mut cmd = Command::new(binary_path);
         if opts.pass_db_flag {
@@ -419,9 +508,10 @@ pub fn bench_app_runtime_gates_with_binary(
             .env("LOCALAPPDATA", &data_dir)
             .env("USERPROFILE", &home_dir)
             .env("SHALE_BENCH_READY_FILE", &ready_file)
+            .env("NO_COLOR", "1")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stdout(stdout_log)
+            .stderr(stderr_log);
 
         let launch_t0 = Instant::now();
         let mut child = cmd
@@ -431,17 +521,26 @@ pub fn bench_app_runtime_gates_with_binary(
 
         let startup_deadline = launch_t0 + Duration::from_millis(opts.startup_timeout_ms);
         let mut ready_ms: Option<f64> = None;
+        let mut early_exit: Option<(ExitStatus, f64)> = None;
         while Instant::now() < startup_deadline {
             if ready_file.is_file() {
                 ready_ms = Some(launch_t0.elapsed().as_secs_f64() * 1_000.0);
                 break;
             }
-            if let Ok(Some(_)) = child.try_wait() {
+            if let Ok(Some(status)) = child.try_wait() {
+                let elapsed_ms = launch_t0.elapsed().as_secs_f64() * 1_000.0;
+                // The app may have written the file and exited since the check above.
+                if ready_file.is_file() {
+                    ready_ms = Some(elapsed_ms);
+                } else {
+                    early_exit = Some((status, elapsed_ms));
+                }
                 break;
             }
             thread::sleep(Duration::from_millis(5));
         }
 
+        let mut exit_after_ready = None;
         if let Some(ms) = ready_ms {
             startup_samples_ms.push(ms);
 
@@ -476,14 +575,48 @@ pub fn bench_app_runtime_gates_with_binary(
                     }
                 }
             }
-        } else {
-            unverified_startups += 1;
+
+            // Read the status before the harness terminates the app itself.
+            exit_after_ready = child.try_wait().ok().flatten();
         }
 
         terminate_process_tree(pid);
         let _ = child.kill();
         let _ = child.wait();
+
+        let run = run_ix + 1;
+        let outcome = match (ready_ms, exit_after_ready, early_exit) {
+            (Some(ready), Some(status), _) => {
+                format!("was ready after {ready:.0} ms, then exited by itself ({status})")
+            }
+            (Some(ready), None, _) => format!("was ready after {ready:.0} ms"),
+            (None, _, Some((status, elapsed))) => {
+                format!("exited after {elapsed:.0} ms without the ready file ({status})")
+            }
+            (None, _, None) => format!(
+                "was still running at the {} ms timeout",
+                opts.startup_timeout_ms
+            ),
+        };
+        if let Some(log_dir) = &opts.log_dir {
+            save_launch_log(log_dir, run, &outcome, &log_path)?;
+        }
+        if ready_ms.is_none() || exit_after_ready.is_some() {
+            let failed_launch = FailedLaunch {
+                run,
+                outcome,
+                // An unreadable log must not hide the exit status.
+                output_tail: read_log_tail(&log_path)
+                    .unwrap_or_else(|err| format!("(could not read app output: {err})")),
+            };
+            if ready_ms.is_none() {
+                missed_startups.push(failed_launch);
+            } else {
+                exits_after_ready.push(failed_launch);
+            }
+        }
     }
+    let unverified_startups = missed_startups.len();
 
     let env_note = if opts.software_rasterizer {
         "Xvfb/Lavapipe software Vulkan CI ceiling"
@@ -518,8 +651,9 @@ pub fn bench_app_runtime_gates_with_binary(
             stats,
             GateStatus::Fail,
             format!(
-                "{}/{runs} runs missed SHALE_BENCH_READY_FILE within {} ms",
-                unverified_startups, opts.startup_timeout_ms
+                "{unverified_startups}/{runs} runs missed SHALE_BENCH_READY_FILE within {} ms{}",
+                opts.startup_timeout_ms,
+                describe_failed_launches(&missed_startups, true)
             ),
         )
     };
@@ -570,13 +704,17 @@ pub fn bench_app_runtime_gates_with_binary(
             .then(|| SummaryStats::from_samples(&idle_rss_samples_mib));
         let reason = if unverified_startups > 0 {
             format!(
-                "incomplete idle RSS sampling ({}/{runs} sampled; {unverified_startups}/{runs} runs missed SHALE_BENCH_READY_FILE)",
-                idle_rss_samples_mib.len()
+                "incomplete idle RSS sampling ({}/{runs} sampled; {unverified_startups}/{runs} runs missed SHALE_BENCH_READY_FILE){}{}",
+                idle_rss_samples_mib.len(),
+                describe_failed_launches(&missed_startups, false),
+                // Gate 9a only covers launches that were never ready.
+                describe_failed_launches(&exits_after_ready, true)
             )
         } else {
             format!(
-                "incomplete idle RSS sampling ({}/{runs} runs survived settle window)",
-                idle_rss_samples_mib.len()
+                "incomplete idle RSS sampling ({}/{runs} runs survived settle window){}",
+                idle_rss_samples_mib.len(),
+                describe_failed_launches(&exits_after_ready, true)
             )
         };
         (stats, GateStatus::Fail, reason)
@@ -623,13 +761,17 @@ pub fn bench_app_runtime_gates_with_binary(
             .then(|| SummaryStats::from_samples(&idle_cpu_samples_pct));
         let reason = if unverified_startups > 0 {
             format!(
-                "incomplete idle CPU sampling ({}/{runs} sampled; {unverified_startups}/{runs} runs missed SHALE_BENCH_READY_FILE)",
-                idle_cpu_samples_pct.len()
+                "incomplete idle CPU sampling ({}/{runs} sampled; {unverified_startups}/{runs} runs missed SHALE_BENCH_READY_FILE){}{}",
+                idle_cpu_samples_pct.len(),
+                describe_failed_launches(&missed_startups, false),
+                describe_failed_launches(&exits_after_ready, false)
             )
         } else {
             format!(
-                "incomplete idle CPU sampling ({}/{runs} runs survived idle CPU window)",
-                idle_cpu_samples_pct.len()
+                "incomplete idle CPU sampling ({}/{runs} runs survived idle CPU window){}",
+                idle_cpu_samples_pct.len(),
+                // Gate 9b quotes the output unless the app exited after its RSS sample.
+                describe_failed_launches(&exits_after_ready, idle_rss_samples_mib.len() == runs)
             )
         };
         (stats, GateStatus::Fail, reason)
