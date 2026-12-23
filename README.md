@@ -62,7 +62,8 @@ All numbers below are reproducible **headless library and storage microbenchmark
 Reproduce all 13 CI gates locally or measure cold startup and full process-tree RSS/PSS against Electron-based clients on your own desktop hardware:
 
 ```bash
-# Run all 13 CI gates (on a headless Linux host, prefix the second command with `xvfb-run -a`)
+# Run all 13 CI gates (on a headless Linux host, prefix the second command with
+# `xvfb-run -a -s "-screen 0 1280x1024x24 -noreset"`)
 cargo build --release -p shale-app -p shale-bench --locked
 ./target/release/shale-bench ci --messages 100000 --binary target/release/shale --app-gates --fail-on-budget
 

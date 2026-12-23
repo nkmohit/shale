@@ -304,7 +304,12 @@ jobs:
               fi
             done
           fi
-          xvfb-run -a cargo run --release -p shale-bench --locked -- ci \
+          # By default Xvfb resets, and drops clients that are still connecting, whenever its last
+          # client disconnects. The app's hotkey probe opens and closes a connection while the
+          # window backend is connecting, so without `-noreset` a launch can lose its display.
+          # `-s` replaces xvfb-run's default arguments, so the default screen is repeated.
+          xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" \
+            cargo run --release -p shale-bench --locked -- ci \
             --binary target/release/shale \
             --require-binary \
             --app-gates \

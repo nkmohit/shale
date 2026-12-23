@@ -419,7 +419,7 @@ pub fn bench_app_runtime_gates(
             &config.desktop_budgets,
             software_rasterizer,
             skip_status,
-            "no DISPLAY/WAYLAND_DISPLAY available; run under `xvfb-run -a` with lavapipe or on a desktop session",
+            "no DISPLAY/WAYLAND_DISPLAY available; run under `xvfb-run -a -s \"-screen 0 1280x1024x24 -noreset\"` with lavapipe or on a desktop session",
         ));
     }
 
@@ -704,9 +704,11 @@ pub fn bench_app_runtime_gates_with_binary(
             .then(|| SummaryStats::from_samples(&idle_rss_samples_mib));
         let reason = if unverified_startups > 0 {
             format!(
-                "incomplete idle RSS sampling ({}/{runs} sampled; {unverified_startups}/{runs} runs missed SHALE_BENCH_READY_FILE){}",
+                "incomplete idle RSS sampling ({}/{runs} sampled; {unverified_startups}/{runs} runs missed SHALE_BENCH_READY_FILE){}{}",
                 idle_rss_samples_mib.len(),
-                describe_failed_launches(&missed_startups, false)
+                describe_failed_launches(&missed_startups, false),
+                // Gate 9a only covers launches that were never ready.
+                describe_failed_launches(&exits_after_ready, true)
             )
         } else {
             format!(
@@ -759,9 +761,10 @@ pub fn bench_app_runtime_gates_with_binary(
             .then(|| SummaryStats::from_samples(&idle_cpu_samples_pct));
         let reason = if unverified_startups > 0 {
             format!(
-                "incomplete idle CPU sampling ({}/{runs} sampled; {unverified_startups}/{runs} runs missed SHALE_BENCH_READY_FILE){}",
+                "incomplete idle CPU sampling ({}/{runs} sampled; {unverified_startups}/{runs} runs missed SHALE_BENCH_READY_FILE){}{}",
                 idle_cpu_samples_pct.len(),
-                describe_failed_launches(&missed_startups, false)
+                describe_failed_launches(&missed_startups, false),
+                describe_failed_launches(&exits_after_ready, false)
             )
         } else {
             format!(

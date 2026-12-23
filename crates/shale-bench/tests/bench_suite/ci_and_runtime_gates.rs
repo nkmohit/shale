@@ -1070,6 +1070,103 @@ fn app_runtime_gates_report_exit_code_and_stderr_tail_when_the_app_exits_early()
     }
 }
 
+/// Mock app whose first launch exits with code 3 before readiness, and whose later launches
+/// signal readiness and then exit with code 9.
+fn write_miss_then_crash_mock(dir: &std::path::Path) -> (PathBuf, Vec<String>) {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let script = dir.join("mock_miss_then_crash.py");
+        fs::write(
+            &script,
+            r#"import os, sys
+marker = os.path.join(os.path.dirname(os.path.abspath(__file__)), "first_launch_done")
+if not os.path.exists(marker):
+    open(marker, "w").close()
+    sys.exit(3)
+with open(os.environ["SHALE_BENCH_READY_FILE"], "w", encoding="utf-8") as f:
+    f.write("ready\n")
+print("crashed after ready", file=sys.stderr)
+sys.exit(9)
+"#,
+        )
+        .expect("write mock miss-then-crash script");
+        (
+            PathBuf::from("python3"),
+            vec![script.to_string_lossy().into_owned()],
+        )
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let script = dir.join("mock_miss_then_crash.cmd");
+        fs::write(
+            &script,
+            "@echo off\r\n\
+             if exist \"%~dp0first_launch_done\" goto ready\r\n\
+             echo done> \"%~dp0first_launch_done\"\r\n\
+             exit 3\r\n\
+             :ready\r\n\
+             echo ready> \"%SHALE_BENCH_READY_FILE%\"\r\n\
+             echo crashed after ready 1>&2\r\n\
+             exit 9\r\n",
+        )
+        .expect("write mock miss-then-crash cmd script");
+        (
+            windows_cmd_exe(),
+            vec![
+                "/D".to_owned(),
+                "/C".to_owned(),
+                script.to_string_lossy().into_owned(),
+            ],
+        )
+    }
+}
+
+#[test]
+fn app_runtime_gates_report_a_crash_after_ready_even_when_another_launch_was_missed() {
+    let dir = TempDir::new().expect("tempdir");
+    let (binary, extra_args) = write_miss_then_crash_mock(dir.path());
+    let opts = AppRuntimeGateOptions {
+        runs: 2,
+        settle_ms: 250,
+        idle_cpu_window_ms: 250,
+        startup_timeout_ms: MOCK_APP_STARTUP_TIMEOUT_MS,
+        pass_db_flag: false,
+        extra_args,
+        software_rasterizer: true,
+        log_dir: None,
+    };
+
+    let gates = bench_app_runtime_gates_with_binary(
+        &binary,
+        &opts,
+        &CiBudgets::default(),
+        &DesktopBudgets::default(),
+    )
+    .expect("run app runtime gates with miss-then-crash mock binary");
+
+    for gate in &gates[1..] {
+        assert_eq!(gate.status, GateStatus::Fail, "{}", gate.gate_id);
+        assert!(
+            gate.notes.contains("; run 1 exited after") && gate.notes.contains(": 3)"),
+            "{} notes must describe the missed launch: {}",
+            gate.gate_id,
+            gate.notes
+        );
+        assert!(
+            gate.notes.contains("; run 2 was ready after") && gate.notes.contains(": 9)"),
+            "{} notes must describe the crash after readiness: {}",
+            gate.gate_id,
+            gate.notes
+        );
+    }
+    assert!(
+        gates[1].notes.contains("crashed after ready"),
+        "gate 9b must quote the output of the crash: {}",
+        gates[1].notes
+    );
+}
+
 #[test]
 fn app_runtime_gates_fail_9b_and_9c_on_partial_crash_after_ready() {
     let dir = TempDir::new().expect("tempdir");

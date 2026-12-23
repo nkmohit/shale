@@ -247,6 +247,16 @@ fn ci_workflow_enforces_pr_and_headline_budget_gates() {
         perf_job.contains("--app-gates") && perf_job.contains("--require-app-gates"),
         "perf-and-size-gates must enforce real-binary --app-gates"
     );
+    // Without `-noreset`, Xvfb can drop an app that is still connecting (issue #419).
+    let xvfb_commands: Vec<&str> = perf_job
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("xvfb-run "))
+        .collect();
+    assert!(
+        !xvfb_commands.is_empty() && xvfb_commands.iter().all(|line| line.contains(" -noreset")),
+        "perf-and-size-gates must start Xvfb with -noreset: {xvfb_commands:?}"
+    );
     assert!(
         perf_job.contains("--app-log-dir \"${RUNNER_TEMP}/bench-report/app-gate-logs\"")
             && perf_job.contains("path: ${{ runner.temp }}/bench-report")

@@ -1145,7 +1145,7 @@ pub fn format_ci_markdown(report: &CiSuiteReport) -> String {
     );
     let _ = writeln!(
         md,
-        "| Idle CPU (background) | `< {:.1}%` (~0%) | Gated in CI via `shale-bench ci --app-gates` (`gate9c_idle_cpu`) | `xvfb-run -a cargo run --release -p shale-bench -- ci --app-gates --fail-on-budget` |\n",
+        "| Idle CPU (background) | `< {:.1}%` (~0%) | Gated in CI via `shale-bench ci --app-gates` (`gate9c_idle_cpu`) | `xvfb-run -a -s \"-screen 0 1280x1024x24 -noreset\" cargo run --release -p shale-bench -- ci --app-gates --fail-on-budget` |\n",
         report.desktop_budgets.idle_cpu_max_pct
     );
 
