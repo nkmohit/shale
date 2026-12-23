@@ -65,7 +65,11 @@ pub(super) async fn handle_select_conversation(
     }
 }
 
-pub(super) async fn handle_create_conversation(state: &Arc<EngineState>, conv: Conversation) {
+pub(super) async fn handle_create_conversation(
+    state: &Arc<EngineState>,
+    conv: Conversation,
+    request_id: Option<u64>,
+) {
     let epoch = state.tree_cache_epoch();
     let store = Arc::clone(&state.store);
     let conv_id = conv.id;
@@ -74,19 +78,25 @@ pub(super) async fn handle_create_conversation(state: &Arc<EngineState>, conv: C
         Ok(Ok(())) => {
             let tree = ConversationTree::new(conv);
             state.cache_tree_if_fresh(tree.clone(), epoch);
-            state.emit(CoreEvent::ConversationLoaded {
+            state.emit(CoreEvent::ConversationCreated {
+                request_id,
                 tree: Box::new(tree),
             });
             state.emit_conversation_summary_updated(conv_id).await;
         }
         Ok(Err(err)) => {
-            state.notify(
-                NotificationLevel::Error,
-                "Create Failed",
-                format!("Could not create conversation: {err}"),
-            );
+            state.emit(CoreEvent::ConversationCreateFailed {
+                request_id,
+                error: format!("Could not create conversation: {err}"),
+            });
         }
-        Err(err) => tracing::error!(error = %err, "create conversation panicked"),
+        Err(err) => {
+            tracing::error!(error = %err, "create conversation panicked");
+            state.emit(CoreEvent::ConversationCreateFailed {
+                request_id,
+                error: "Could not create conversation: worker task failed.".to_owned(),
+            });
+        }
     }
 }
 

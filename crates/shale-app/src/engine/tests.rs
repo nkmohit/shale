@@ -455,7 +455,7 @@ async fn create_and_fork_conversation_respect_tree_cache_epoch_guards() {
     conv.folder_id = Some(folder_id);
     conv.preset_id = Some(preset_id);
     let conv_id = conv.id;
-    handle_create_conversation(&state, conv).await;
+    handle_create_conversation(&state, conv, None).await;
     let cached = state
         .cached_tree_clone(conv_id)
         .expect("fresh create should populate tree_cache");

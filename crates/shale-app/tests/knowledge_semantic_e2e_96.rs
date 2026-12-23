@@ -545,10 +545,11 @@ async fn stream_skips_embeddings_http_when_no_enabled_or_matching_semantic_chunk
             title: None,
             folder_id: None,
             preset_id: None,
+            request_id: None,
         })
         .expect("create conv");
     let conv_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        CoreEvent::ConversationCreated { tree, .. } => Some(tree.conversation().id),
         _ => None,
     })
     .await;
@@ -737,10 +738,11 @@ async fn stream_cancel_aborts_hanging_embedding_request_immediately() {
             title: None,
             folder_id: None,
             preset_id: None,
+            request_id: None,
         })
         .expect("create conv");
     let conv_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        CoreEvent::ConversationCreated { tree, .. } => Some(tree.conversation().id),
         _ => None,
     })
     .await;

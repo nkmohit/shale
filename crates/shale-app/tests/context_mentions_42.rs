@@ -444,10 +444,11 @@ async fn folder_rag_grounding_injects_cited_passages_into_chat_request() {
             title: Some("RAG Test".into()),
             folder_id: None,
             preset_id: None,
+            request_id: None,
         })
         .expect("send create conversation");
     let conv_id = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        CoreEvent::ConversationCreated { tree, .. } => Some(tree.conversation().id),
         _ => None,
     })
     .await;

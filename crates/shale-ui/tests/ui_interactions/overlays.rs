@@ -1063,7 +1063,7 @@ fn command_palette_search_conversations_enter_focuses_global_search_without_crea
         assert!(root.state().global_search_open);
         assert!(window.try_find("shale-global-search").is_some());
         assert!(
-            !root.state().awaiting_new_conversation,
+            root.state().pending_create_request_id.is_none(),
             "running Search conversations must not start a new conversation"
         );
         assert_eq!(

@@ -111,6 +111,7 @@ async fn single_conversation_turns_and_mutations_emit_incremental_sidebar_and_co
             title: Some("Incremental Perf Chat".into()),
             folder_id: None,
             preset_id: None,
+            request_id: None,
         })
         .unwrap();
     let created_summary = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
