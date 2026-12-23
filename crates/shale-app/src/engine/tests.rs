@@ -1157,11 +1157,20 @@ async fn budget_change_does_not_restore_grants_of_a_removed_server() {
 fn select_provider_config_rejects_an_instance_of_another_kind() {
     let hosted = ProviderConfig::for_kind(ProviderKind::Anthropic);
     let local = ProviderConfig::for_kind(ProviderKind::Ollama);
-    let configs = [hosted.clone(), local.clone()];
+    let remote = ProviderConfig {
+        base_url: "https://ollama.example.com".into(),
+        ..ProviderConfig::for_kind(ProviderKind::Ollama)
+    };
 
+    let configs = [hosted.clone(), remote];
     let err = select_provider_config(&configs, Some(hosted.id), ProviderKind::Ollama)
         .expect_err("a hosted instance must not serve a request for a local model");
     assert!(err.to_string().contains("nothing was sent"), "{err}");
+
+    let configs = [hosted.clone(), local.clone()];
+    let (_, chosen) = select_provider_config(&configs, Some(hosted.id), ProviderKind::Ollama)
+        .expect("the only local instance");
+    assert_eq!(chosen.id, local.id);
     let err = select_provider_config(&configs, Some(ProviderId::UNRESOLVED), ProviderKind::Ollama)
         .expect_err("an undecided instance must not be routed by kind");
     assert!(err.to_string().contains("nothing was sent"), "{err}");

@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use shale_core::{
-    CoreEvent, NotificationLevel, ProviderConfig, ProviderId, ProviderKind, SecretKey,
+    CoreEvent, NotificationLevel, ProviderChoiceError, ProviderConfig, ProviderId, ProviderKind,
+    SecretKey, resolve_provider_card,
 };
 use shale_providers::{
     build_provider_with_pool, find_provider_preset, find_provider_preset_by_url,
@@ -65,41 +66,23 @@ impl Drop for InFlightGuard {
 
 /// Picks the provider configuration that serves a request.
 ///
-/// Fails when `provider_id` names an instance of another kind. The caller then shows
-/// one provider while pointing at a different one, and sending anyway could hand a
-/// prompt meant for a local model to a hosted service.
+/// A request that names its provider follows [`resolve_provider_card`], so an ID of another
+/// kind or of a removed provider never leads from a local model to a hosted service.
 pub(super) fn select_provider_config(
     configs: &[ProviderConfig],
     provider_id: Option<ProviderId>,
     provider_kind: ProviderKind,
 ) -> Result<(ProviderCacheKey, ProviderConfig), shale_store::StoreError> {
+    let refuse = |err: ProviderChoiceError| -> shale_store::StoreError {
+        shale_core::CoreError::InvalidProviderConfig(err.to_string()).into()
+    };
+    // The user has to decide, so not even the only card of the kind may stand in.
     if provider_id == Some(ProviderId::UNRESOLVED) {
-        return Err(shale_core::CoreError::InvalidProviderConfig(format!(
-            "it is not decided which {} provider to use, so nothing was sent; choose the \
-             model again",
-            provider_kind.display_name()
-        ))
-        .into());
+        return Err(refuse(ProviderChoiceError::Unclear(provider_kind)));
     }
-    if let Some(pid) = provider_id {
-        let cfg = configs
-            .iter()
-            .find(|c| c.id == pid)
-            .cloned()
-            .ok_or_else(|| shale_store::StoreError::NotFound {
-                entity: "provider",
-                id: pid.to_string(),
-            })?;
-        if cfg.kind != provider_kind {
-            return Err(shale_core::CoreError::InvalidProviderConfig(format!(
-                "the selected provider \"{}\" is not a {} provider, so nothing was sent; \
-                 choose the model again",
-                cfg.display_name,
-                provider_kind.display_name()
-            ))
-            .into());
-        }
-        Ok((ProviderCacheKey::ById(cfg.id), cfg))
+    if provider_id.is_some() {
+        let cfg = resolve_provider_card(configs, provider_id, provider_kind).map_err(refuse)?;
+        Ok((ProviderCacheKey::ById(cfg.id), cfg.clone()))
     } else {
         let matching: Vec<&ProviderConfig> =
             configs.iter().filter(|c| c.kind == provider_kind).collect();

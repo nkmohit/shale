@@ -7477,7 +7477,6 @@ dependencies = [
  "serde_json",
  "shale-core",
  "tracing",
- "url",
  "uuid",
 ]
 

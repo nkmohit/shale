@@ -71,6 +71,13 @@ async fn message_for_a_local_model_is_never_sent_to_a_hosted_instance() {
         ..ProviderConfig::for_kind(ProviderKind::OpenAiCompatible)
     };
     store.upsert_provider_config(&hosted).unwrap();
+    // Every Ollama provider is remote, so nothing local may stand in either.
+    for mut config in store.list_provider_configs().unwrap() {
+        if config.kind == ProviderKind::Ollama {
+            config.base_url = "https://ollama.invalid".into();
+            store.upsert_provider_config(&config).unwrap();
+        }
+    }
     let (handle, mut rx) = ShaleEngine::spawn_on(
         &tokio::runtime::Handle::current(),
         store,

@@ -5,45 +5,17 @@
 //! hosted. Nothing here guesses between them: without a clear match the selection gets
 //! [`ProviderId::UNRESOLVED`], which is refused everywhere until the user decides.
 
-use std::net::IpAddr;
-
-use shale_core::{AssistantPreset, PresetInstance, ProviderConfig, ProviderId, ProviderKind};
-use url::{Host, Url};
+use shale_core::{
+    AssistantPreset, EndpointClass, PresetInstance, ProviderConfig, ProviderId, ProviderKind,
+    only_card_of_kind,
+};
 
 use crate::state::ShaleUiState;
 
-/// Returns the address requests to `config` go to.
-fn endpoint(config: &ProviderConfig) -> &str {
-    let configured = config.base_url.trim().trim_end_matches('/');
-    if configured.is_empty() {
-        config.kind.default_base_url().trim_end_matches('/')
-    } else {
-        configured
-    }
-}
-
-/// Returns whether `config` points at this machine or at the local network, using the
-/// same host rules as the provider clients. Anything unclear counts as hosted.
-fn is_on_local_network(config: &ProviderConfig) -> bool {
-    let Ok(url) = Url::parse(endpoint(config)) else {
-        return false;
-    };
-    let ip = match url.host() {
-        Some(Host::Ipv4(ip)) => IpAddr::V4(ip),
-        Some(Host::Ipv6(ip)) => IpAddr::V6(ip).to_canonical(),
-        Some(Host::Domain(name)) => {
-            let name = name.trim_end_matches('.').to_ascii_lowercase();
-            return !name.contains('.')
-                || [".localhost", ".local", ".lan"]
-                    .iter()
-                    .any(|suffix| name.ends_with(suffix));
-        }
-        None => return false,
-    };
-    match ip {
-        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
-        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
-    }
+/// Returns whether a preset that names only the kind may use `config`. A preset for a local
+/// kind promises that prompts stay on this computer or the local network.
+fn fits_preset_kind(config: &ProviderConfig, kind: ProviderKind) -> bool {
+    config.kind == kind && (!kind.is_local() || config.endpoint_class() == EndpointClass::Local)
 }
 
 impl ShaleUiState {
@@ -74,10 +46,11 @@ impl ShaleUiState {
         if kind == ProviderKind::OpenAiCompatible {
             return ProviderId::UNRESOLVED;
         }
-        let candidates: Vec<&ProviderConfig> = self
+        let candidates: Vec<ProviderConfig> = self
             .providers
             .iter()
-            .filter(|c| c.kind == kind && (!kind.is_local() || is_on_local_network(c)))
+            .filter(|c| fits_preset_kind(c, kind))
+            .cloned()
             .collect();
         if let Some(active) = candidates
             .iter()
@@ -85,15 +58,17 @@ impl ShaleUiState {
         {
             return active.id;
         }
-        let standard: Vec<&&ProviderConfig> = candidates
+        let standard: Vec<ProviderConfig> = candidates
             .iter()
-            .filter(|c| endpoint(c) == kind.default_base_url().trim_end_matches('/'))
+            .filter(|c| {
+                c.effective_base_url().trim_end_matches('/')
+                    == kind.default_base_url().trim_end_matches('/')
+            })
+            .cloned()
             .collect();
-        match (standard.as_slice(), candidates.as_slice()) {
-            ([only], _) => only.id,
-            (_, [only]) => only.id,
-            _ => ProviderId::UNRESOLVED,
-        }
+        only_card_of_kind(&standard, kind)
+            .or_else(|| only_card_of_kind(&candidates, kind))
+            .map_or(ProviderId::UNRESOLVED, |c| c.id)
     }
 
     /// Returns the active instance in the form a new preset records it.
@@ -181,7 +156,7 @@ impl ShaleUiState {
                     // Picked by hand after the preset, which earlier versions did not tell
                     // apart from an ID that was left over.
                     Some(Some(_)) => !is_from_older_version,
-                    Some(None) if kind.is_local() => is_on_local_network(config),
+                    Some(None) if kind.is_local() => fits_preset_kind(config, kind),
                     _ => !is_from_older_version || self.unrecorded_custom_preset().is_none(),
                 },
             },
@@ -264,7 +239,7 @@ impl ShaleUiState {
                 let has_several = self
                     .providers
                     .iter()
-                    .filter(|c| c.kind == kind && (!kind.is_local() || is_on_local_network(c)))
+                    .filter(|c| fits_preset_kind(c, kind))
                     .count()
                     > 1;
                 let place = if kind.is_local() {
@@ -548,28 +523,6 @@ mod tests {
                 hosted.id
             };
             assert_eq!(state.active_provider_id, Some(expected));
-        }
-    }
-
-    #[test]
-    fn local_addresses_are_told_apart_from_hosted_ones() {
-        for (url, expected) in [
-            ("", true),
-            ("http://localhost:11434", true),
-            ("http://[::1]:11434", true),
-            ("http://10.0.0.5:11434", true),
-            ("http://gpu-box:11434", true),
-            ("http://gpu.lan:11434", true),
-            ("https://ollama.com", false),
-            ("https://localhost.example.com", false),
-            ("https://localhost@example.com", false),
-            ("https://8.8.8.8", false),
-            // Parsed as the host "ollama.com", which a plain text check misses.
-            ("https:/ollama.com", false),
-            ("not a url", false),
-        ] {
-            let config = provider(ProviderKind::Ollama, url);
-            assert_eq!(is_on_local_network(&config), expected, "{url}");
         }
     }
 

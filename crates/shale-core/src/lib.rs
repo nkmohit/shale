@@ -20,6 +20,7 @@ pub mod mermaid;
 pub mod preset;
 pub mod prompts;
 pub mod provider;
+pub mod provider_choice;
 pub mod proxy_env;
 pub mod text;
 pub mod theme;
@@ -103,6 +104,9 @@ pub use provider::{
     builtin_model_catalog, default_model_pricing, default_model_pricing_at,
     estimate_cost_for_model, estimate_cost_for_model_at, pricing_change_instants,
     scheduled_model_pricing_at,
+};
+pub use provider_choice::{
+    EndpointClass, ProviderChoiceError, endpoint_class, only_card_of_kind, resolve_provider_card,
 };
 pub use text::{fold_for_match, grapheme_count, normalize_lowercase_char, truncate_graphemes};
 pub use theme::{
