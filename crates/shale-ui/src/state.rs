@@ -1792,6 +1792,8 @@ pub struct ShaleUiState {
     pub cost_period: CostPeriod,
     pub monthly_budget_usd: f64,
     pub budget_warning_pct: f64,
+    /// Seconds a chat request may wait for response headers before it fails.
+    pub response_header_timeout_secs: u32,
     pub confirm_over_budget_send: bool,
     pub context_budget_popover_open: bool,
     pub pending_over_budget_confirm: bool,
@@ -1950,6 +1952,7 @@ impl Default for ShaleUiState {
             cost_period: CostPeriod::Last30Days,
             monthly_budget_usd: 25.0,
             budget_warning_pct: 80.0,
+            response_header_timeout_secs: shale_core::DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
             confirm_over_budget_send: false,
             context_budget_popover_open: false,
             pending_over_budget_confirm: false,
@@ -3263,6 +3266,7 @@ impl ShaleUiState {
                 self.always_visible_focus_rings = preferences.always_visible_focus_rings;
                 self.monthly_budget_usd = preferences.monthly_budget_usd;
                 self.budget_warning_pct = preferences.budget_warning_pct;
+                self.response_header_timeout_secs = preferences.response_header_timeout_secs;
                 self.confirm_over_budget_send = preferences.confirm_over_budget_send;
                 self.auto_title_mode = preferences.auto_title_mode;
                 self.auto_title_conversations = preferences.auto_title_mode != AutoTitleMode::Off;
@@ -4318,6 +4322,7 @@ impl ShaleUiState {
             always_visible_focus_rings: self.always_visible_focus_rings,
             monthly_budget_usd: self.monthly_budget_usd,
             budget_warning_pct: self.budget_warning_pct,
+            response_header_timeout_secs: self.response_header_timeout_secs,
             confirm_over_budget_send: self.confirm_over_budget_send,
             auto_title_mode: self.auto_title_mode,
             knowledge_rag_enabled: self.knowledge_rag_enabled,

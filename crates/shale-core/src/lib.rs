@@ -52,10 +52,11 @@ pub use diff::{
 pub use error::{CoreError, CoreResult};
 pub use events::{
     AppCommand, AppPreferences, ArenaTarget, AutoTitleMode, ConversationSummary, CoreEvent,
-    DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DiscoveredRuntimeSummary, ExportFormat, GlobalHotkeyState,
-    GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgeCitation,
-    KnowledgeEmbeddingConfig, KnowledgeFolderSummary, KnowledgePreviewHit, NotificationLevel,
-    SendMode, UpdateCheckStatus,
+    DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
+    DiscoveredRuntimeSummary, ExportFormat, GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary,
+    IndexedFileEntry, KnowledgeCitation, KnowledgeEmbeddingConfig, KnowledgeFolderSummary,
+    KnowledgePreviewHit, MAX_RESPONSE_HEADER_TIMEOUT_SECS, MIN_RESPONSE_HEADER_TIMEOUT_SECS,
+    NotificationLevel, SendMode, UpdateCheckStatus,
 };
 pub use ids::{
     ArenaSessionId, AttachmentId, ConversationId, FolderId, MessageId, PresetId, ProviderId,
@@ -1084,6 +1085,29 @@ mod tests {
                 "{}: accent_foreground/accent contrast {accent_fg:.2} < 7.0",
                 theme.name
             );
+        }
+    }
+
+    #[test]
+    fn response_header_timeout_defaults_for_old_preferences_and_clamps() {
+        // Preferences saved before the field existed must load the default.
+        let old: AppPreferences = serde_json::from_str("{}").expect("deserialize");
+        assert_eq!(
+            old.response_header_timeout_secs,
+            DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS
+        );
+
+        for (raw, expected) in [
+            (0, MIN_RESPONSE_HEADER_TIMEOUT_SECS),
+            (600, 600),
+            (u32::MAX, MAX_RESPONSE_HEADER_TIMEOUT_SECS),
+        ] {
+            let mut prefs = AppPreferences {
+                response_header_timeout_secs: raw,
+                ..AppPreferences::default()
+            };
+            prefs.sanitize();
+            assert_eq!(prefs.response_header_timeout_secs, expected);
         }
     }
 
