@@ -24,8 +24,8 @@ use shale_core::{
     ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary, PromptTemplate,
     ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit,
     ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator, TokenUsage,
-    ToolCallId, ToolCallRecord, UpdateCheckStatus, builtin_model_catalog, builtin_presets,
-    calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
+    ToolCallId, ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog,
+    builtin_presets, calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
     estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
     extract_tree_artifacts,
 };
@@ -309,9 +309,31 @@ pub struct KnowledgeFolder {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnowledgeCitation {
     pub index: usize,
+    /// Display name of the knowledge folder that `path` is relative to.
+    pub folder_name: String,
     pub path: String,
-    pub line: usize,
+    /// 1-indexed inclusive line range covered by `excerpt`.
+    pub start_line: usize,
+    pub end_line: usize,
     pub excerpt: String,
+}
+
+impl KnowledgeCitation {
+    /// Formats the path and line range as `path:12` or `path:12-48`.
+    #[must_use]
+    pub fn location(&self) -> String {
+        format!("{}{}", self.path, self.line_suffix())
+    }
+
+    /// Formats only the line range, as `:12` or `:12-48`.
+    #[must_use]
+    pub fn line_suffix(&self) -> String {
+        if self.start_line == self.end_line {
+            format!(":{}", self.start_line)
+        } else {
+            format!(":{}-{}", self.start_line, self.end_line)
+        }
+    }
 }
 
 /// Auto-computed semantic winner badges for a single Arena comparison column.
@@ -850,6 +872,12 @@ struct ActivePathCache {
     active_usage: TokenUsage,
     active_cost_usd: f64,
     history_tokens: usize,
+    /// Message last known to be generating anywhere in the tree, on or off the active path.
+    /// Readers must re-check its status, which changes in place without a rebuild.
+    generating_message_id: Option<MessageId>,
+    /// Row whose sibling group contains the generating branch, when that branch is not the
+    /// one being viewed.
+    generating_branch_row: Option<usize>,
     streaming_tokens: Option<StreamingTokenEstimate>,
     streaming_token_scans: u64,
     rebuild_count: u64,
@@ -890,6 +918,35 @@ impl StreamingTokenEstimate {
 }
 
 impl ActivePathCache {
+    /// Records `message_id` as generating and, if it is off the active path, finds the row
+    /// where its branch leaves the path by walking up its ancestors in `O(depth)` time.
+    fn track_generating_message(&mut self, tree: &ConversationTree, message_id: MessageId) {
+        self.generating_message_id = Some(message_id);
+        self.generating_branch_row = None;
+        if self.row_index_by_id.contains_key(&message_id) {
+            return;
+        }
+        let mut cursor = message_id;
+        for _ in 0..tree.len() {
+            let Some(msg) = tree.get(cursor) else {
+                return;
+            };
+            let sibling_row = match msg.parent_id {
+                // A different root: the branches split at the first row.
+                None => Some(0),
+                Some(parent_id) => self.row_index_by_id.get(&parent_id).map(|row| row + 1),
+            };
+            if let Some(row) = sibling_row {
+                self.generating_branch_row = (row < self.nodes.len()).then_some(row);
+                return;
+            }
+            let Some(parent_id) = msg.parent_id else {
+                return;
+            };
+            cursor = parent_id;
+        }
+    }
+
     /// Appends a stream delta to `msg`, an active-path message already counted in
     /// `history_tokens`, and applies the resulting token change.
     ///
@@ -954,6 +1011,8 @@ impl ActivePathCache {
         self.active_usage = TokenUsage::default();
         self.active_cost_usd = 0.0;
         self.history_tokens = 0;
+        self.generating_message_id = None;
+        self.generating_branch_row = None;
         self.streaming_tokens = None;
 
         match tree {
@@ -1005,6 +1064,16 @@ impl ActivePathCache {
                         next_sibling_id,
                     });
                     self.row_index_by_id.insert(msg.id, ix);
+                }
+
+                // The engine runs at most one stream per conversation, so the newest
+                // in-progress message is the live one.
+                if let Some(generating) = t
+                    .all_messages()
+                    .filter(|msg| msg.status.is_in_progress())
+                    .max_by_key(|msg| msg.created_at)
+                {
+                    self.track_generating_message(t, generating.id);
                 }
             }
         }
@@ -1215,6 +1284,15 @@ pub enum SidebarDisplayRow {
     },
 }
 
+/// Why the sidebar has no conversation to list, so the view can explain the gap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarEmptyState {
+    /// The profile has no conversations yet.
+    NoConversations,
+    /// Conversations exist, but the sidebar filter matches none of their titles.
+    NoMatches,
+}
+
 /// Cached grouped/filtered sidebar display rows and visible conversation IDs.
 ///
 /// Keyed by [`ShaleUiState::sidebar_generation`] and cheap structural guards so
@@ -1231,6 +1309,8 @@ struct SidebarCache {
     search_query: String,
     rows: Arc<Vec<SidebarDisplayRow>>,
     visible_conversation_ids: Vec<ConversationId>,
+    /// Conversations that pass the filter, including those inside collapsed folders.
+    matched_conversation_count: usize,
     flat_to_display_row: Vec<usize>,
     rebuild_count: u64,
 }
@@ -1255,11 +1335,13 @@ impl SidebarCache {
         let mut today: Vec<usize> = Vec::new();
         let mut yesterday: Vec<usize> = Vec::new();
         let mut earlier: Vec<usize> = Vec::new();
+        let mut matched_conversation_count = 0usize;
 
         for (conv_idx, conv) in state.conversations.iter().enumerate() {
             if !query.is_empty() && !conv.title.to_lowercase().contains(&query) {
                 continue;
             }
+            matched_conversation_count += 1;
             if conv.pinned {
                 pinned.push(conv_idx);
             } else if let Some(fid) = conv.folder_id {
@@ -1397,6 +1479,7 @@ impl SidebarCache {
         self.search_query = state.sidebar_search_query.clone();
         self.rows = Arc::new(rows);
         self.visible_conversation_ids = visible_ids;
+        self.matched_conversation_count = matched_conversation_count;
         self.flat_to_display_row = flat_to_display;
         self.rebuild_count = self.rebuild_count.saturating_add(1);
     }
@@ -1690,6 +1773,10 @@ pub struct ShaleUiState {
     pub search_query: String,
     pub search_hits: Vec<SearchHit>,
     pub search_elapsed_ms: u64,
+    /// Monotonic per-window sequence number of the latest Global Search request issued by this window.
+    pub search_request_seq: u64,
+    /// Highest Global Search request sequence applied to this window's search results.
+    pub last_applied_search_seq: u64,
     pub highlighted_message_id: Option<MessageId>,
     pub pending_scroll_message_id: Option<MessageId>,
     pub is_dark: bool,
@@ -1701,6 +1788,8 @@ pub struct ShaleUiState {
     pub line_height: f32,
     pub compact_density: bool,
     pub send_mode: SendMode,
+    /// Stable per-window scope identifier used to isolate window-local commands and results.
+    pub window_id: WindowId,
     /// When true (multi-window mode), ignores broadcast `ConversationLoaded` events for
     /// conversations this window did not explicitly request.
     pub multi_window_scoped: bool,
@@ -1708,6 +1797,9 @@ pub struct ShaleUiState {
     /// `ConversationLoaded` event to populate `active_tree` once. Blank secondary
     /// windows keep this `false` so they never hijack clicks from another window.
     pub accept_initial_conversation: bool,
+    /// Set by the first `ConversationsLoaded` event. Until then an empty `conversations`
+    /// list means "still loading", not "this profile has no conversations".
+    pub conversations_loaded: bool,
     /// Tracks whether this window has already hydrated persisted preferences at least once,
     /// so subsequent `PreferencesLoaded` broadcasts do not clobber window-local pane collapse state.
     pub preferences_hydrated: bool,
@@ -1791,6 +1883,8 @@ pub struct ShaleUiState {
     pub cost_period: CostPeriod,
     pub monthly_budget_usd: f64,
     pub budget_warning_pct: f64,
+    /// Seconds a chat request may wait for response headers before it fails.
+    pub response_header_timeout_secs: u32,
     pub confirm_over_budget_send: bool,
     pub context_budget_popover_open: bool,
     pub pending_over_budget_confirm: bool,
@@ -1860,6 +1954,8 @@ impl Default for ShaleUiState {
             search_query: String::new(),
             search_hits: Vec::new(),
             search_elapsed_ms: 0,
+            search_request_seq: 0,
+            last_applied_search_seq: 0,
             highlighted_message_id: None,
             pending_scroll_message_id: None,
             is_dark: true,
@@ -1871,8 +1967,10 @@ impl Default for ShaleUiState {
             line_height: 1.55,
             compact_density: false,
             send_mode: SendMode::EnterSends,
+            window_id: WindowId::new(),
             multi_window_scoped: false,
             accept_initial_conversation: false,
+            conversations_loaded: false,
             preferences_hydrated: false,
             pending_conversation_id: None,
             awaiting_new_conversation: false,
@@ -1945,6 +2043,7 @@ impl Default for ShaleUiState {
             cost_period: CostPeriod::Last30Days,
             monthly_budget_usd: 25.0,
             budget_warning_pct: 80.0,
+            response_header_timeout_secs: shale_core::DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
             confirm_over_budget_send: false,
             context_budget_popover_open: false,
             pending_over_budget_confirm: false,
@@ -2133,6 +2232,22 @@ impl ShaleUiState {
     pub fn sidebar_display_rows(&self) -> Arc<Vec<SidebarDisplayRow>> {
         self.ensure_sidebar_cache();
         Arc::clone(&self.sidebar_cache.borrow().rows)
+    }
+
+    /// Returns why the sidebar lists no conversations, or `None` when it has some to show.
+    ///
+    /// Counts matches rather than display rows: folder rows stay visible while filtering, and
+    /// a match inside a collapsed folder is reachable even though it has no row of its own.
+    #[must_use]
+    pub fn sidebar_empty_state(&self) -> Option<SidebarEmptyState> {
+        if self.conversations.is_empty() {
+            return self
+                .conversations_loaded
+                .then_some(SidebarEmptyState::NoConversations);
+        }
+        self.ensure_sidebar_cache();
+        (self.sidebar_cache.borrow().matched_conversation_count == 0)
+            .then_some(SidebarEmptyState::NoMatches)
     }
 
     /// Maps a flat keyboard-navigation conversation index to its row index in [`Self::sidebar_display_rows`].
@@ -2521,25 +2636,16 @@ impl ShaleUiState {
             .map_or("New chat", |tree| tree.conversation().title.as_str())
     }
 
-    /// Returns `true` if any message on the active path is currently pending or streaming.
+    /// Returns `true` if a reply is pending or streaming on any branch of the active conversation.
     #[must_use]
     pub fn is_streaming(&self) -> bool {
-        let Some(tree) = self.active_tree.as_ref() else {
-            return false;
-        };
-        self.ensure_active_path_cache();
-        let cache = self.active_path_cache.borrow();
-        cache.nodes.iter().rev().any(|node| {
-            tree.get(node.message_id).is_some_and(|msg| {
-                matches!(
-                    msg.status,
-                    MessageStatus::Pending | MessageStatus::Streaming
-                )
-            })
-        })
+        self.streaming_message_id().is_some()
     }
 
     /// Returns the currently streaming message ID, if any.
+    ///
+    /// Prefers a message on the active path, then falls back to a reply still generating on
+    /// another branch so Stop keeps working after the user navigates away from it.
     #[must_use]
     pub fn streaming_message_id(&self) -> Option<MessageId> {
         let tree = self.active_tree.as_ref()?;
@@ -2558,6 +2664,24 @@ impl ShaleUiState {
                 })
             })
             .map(|node| node.message_id)
+            .or_else(|| {
+                cache.generating_message_id.filter(|&message_id| {
+                    tree.get(message_id)
+                        .is_some_and(|msg| msg.status.is_in_progress())
+                })
+            })
+    }
+
+    /// Returns the reply generating on a branch other than the viewed one, with the active-path
+    /// row whose `< 2/3 >` sibling group leads to it.
+    #[must_use]
+    pub fn generating_branch(&self) -> Option<(usize, &Message)> {
+        let tree = self.active_tree.as_ref()?;
+        self.ensure_active_path_cache();
+        let cache = self.active_path_cache.borrow();
+        let row = cache.generating_branch_row?;
+        let msg = tree.get(cache.generating_message_id?)?;
+        msg.status.is_in_progress().then_some((row, msg))
     }
 
     /// Returns `(conversation_id, message_id, tool_call_id)` for the first pending
@@ -2735,6 +2859,7 @@ impl ShaleUiState {
                     self.accept_initial_conversation = false;
                 }
                 self.conversations = conversations;
+                self.conversations_loaded = true;
                 self.folders = folders;
                 self.bump_sidebar_generation();
             }
@@ -2925,10 +3050,19 @@ impl ShaleUiState {
                             append_delta_text(msg, &text_delta, reasoning_delta.as_deref());
                         }
                     }
+                    // Also for replies on another branch, whose cached text would otherwise be
+                    // stale when the user navigates back.
+                    if !text_delta.is_empty() {
+                        self.mark_message_text_dirty(message_id);
+                    }
+                    let cache = self.active_path_cache.get_mut();
+                    if cache.generating_message_id != Some(message_id)
+                        && let Some(tree) = self.active_tree.as_ref()
+                        && tree.get(message_id).is_some()
+                    {
+                        cache.track_generating_message(tree, message_id);
+                    }
                     if let Some(ix) = row_ix {
-                        if !text_delta.is_empty() {
-                            self.mark_message_text_dirty(message_id);
-                        }
                         effect.remeasure_row = Some(ix);
                     }
                 }
@@ -3190,10 +3324,19 @@ impl ShaleUiState {
                 self.mcp_tools = tools;
             }
             CoreEvent::SearchResults {
+                window_id,
+                request_seq,
                 query,
                 hits,
                 elapsed_ms,
             } => {
+                if window_id != self.window_id
+                    || request_seq < self.search_request_seq
+                    || request_seq < self.last_applied_search_seq
+                {
+                    return effect;
+                }
+                self.last_applied_search_seq = request_seq;
                 self.search_query = query;
                 self.search_hits = hits;
                 self.search_elapsed_ms = elapsed_ms;
@@ -3270,6 +3413,7 @@ impl ShaleUiState {
                 self.always_visible_focus_rings = preferences.always_visible_focus_rings;
                 self.monthly_budget_usd = preferences.monthly_budget_usd;
                 self.budget_warning_pct = preferences.budget_warning_pct;
+                self.response_header_timeout_secs = preferences.response_header_timeout_secs;
                 self.confirm_over_budget_send = preferences.confirm_over_budget_send;
                 self.auto_title_mode = preferences.auto_title_mode;
                 self.auto_title_conversations = preferences.auto_title_mode != AutoTitleMode::Off;
@@ -3342,8 +3486,10 @@ impl ShaleUiState {
                     .into_iter()
                     .map(|c| KnowledgeCitation {
                         index: c.citation_index,
+                        folder_name: c.folder_name,
                         path: c.relative_path,
-                        line: c.start_line,
+                        start_line: c.start_line,
+                        end_line: c.end_line,
                         excerpt: c.excerpt,
                     })
                     .collect();
@@ -3936,6 +4082,22 @@ impl ShaleUiState {
         self.sidebar_cache.borrow().visible_conversation_ids.clone()
     }
 
+    /// Advances this window's monotonic Global Search sequence, records the active
+    /// query locally, and returns a window-scoped [`AppCommand::SearchConversations`].
+    #[must_use]
+    pub fn begin_global_search(&mut self, query: String, limit: usize) -> AppCommand {
+        let request_seq = self.search_request_seq.saturating_add(1);
+        self.search_request_seq = request_seq;
+        self.search_query = query.clone();
+        self.global_search_selected = 0;
+        AppCommand::SearchConversations {
+            window_id: self.window_id,
+            request_seq,
+            query,
+            limit,
+        }
+    }
+
     /// Returns global search hits filtered by active role and `Has Code` chips.
     #[must_use]
     pub fn filtered_search_hits(&self) -> Vec<SearchHit> {
@@ -4309,6 +4471,7 @@ impl ShaleUiState {
             always_visible_focus_rings: self.always_visible_focus_rings,
             monthly_budget_usd: self.monthly_budget_usd,
             budget_warning_pct: self.budget_warning_pct,
+            response_header_timeout_secs: self.response_header_timeout_secs,
             confirm_over_budget_send: self.confirm_over_budget_send,
             auto_title_mode: self.auto_title_mode,
             knowledge_rag_enabled: self.knowledge_rag_enabled,
@@ -6628,14 +6791,18 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
     let demo_citations = vec![
         KnowledgeCitation {
             index: 1,
+            folder_name: "shale".into(),
             path: "crates/shale-ui/src/views/thread.rs".into(),
-            line: 44,
+            start_line: 44,
+            end_line: 78,
             excerpt: "MessageScroller::new(\"shale-message-scroller\", self.scroller.clone(), ...) with native SumTree variable-height measurement.".into(),
         },
         KnowledgeCitation {
             index: 2,
-            path: "docs/architecture.md".into(),
-            line: 112,
+            folder_name: "docs".into(),
+            path: "architecture.md".into(),
+            start_line: 112,
+            end_line: 126,
             excerpt: "Coalesce streaming deltas every 8 ms and call remeasure_items(ix..ix+1) so 10,000-message threads hold 120 FPS.".into(),
         },
     ];
@@ -8264,6 +8431,75 @@ mod tests {
     }
 
     #[test]
+    fn generating_branch_points_at_row_where_branches_split() {
+        let conv = Conversation::new("Split");
+        let conv_id = conv.id;
+        let mut tree = ConversationTree::new(conv);
+        let assistant = |parent, text: &str| {
+            Message::assistant(
+                conv_id,
+                Some(parent),
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                text,
+                MessageStatus::Complete,
+            )
+        };
+        let mut insert = |msg| tree.insert_message(msg).expect("insert");
+        let prompt_id = insert(Message::user(conv_id, None, "Prompt"));
+        let viewed_id = insert(assistant(prompt_id, "Viewed"));
+        let other_id = insert(assistant(prompt_id, "Other"));
+        let follow_up_id = insert(Message::user(conv_id, Some(other_id), "Follow-up"));
+        let live_id = insert(assistant(follow_up_id, ""));
+        let other_root_id = insert(Message::user(conv_id, None, "Edited prompt"));
+        tree.switch_to_branch(viewed_id).expect("view first reply");
+
+        let mut state = ShaleUiState::default();
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+        assert!(state.generating_branch().is_none());
+        assert!(!state.is_streaming());
+        let rebuilds = state.active_path_cache_rebuilds();
+
+        // The first delta of an off-path reply is tracked without rebuilding the cache.
+        state.apply_core_event(CoreEvent::StreamDelta {
+            conversation_id: conv_id,
+            message_id: live_id,
+            text_delta: "Hi".into(),
+            reasoning_delta: None,
+        });
+        let generating = |state: &ShaleUiState| state.generating_branch().map(|(r, m)| (r, m.id));
+        assert_eq!(generating(&state), Some((1, live_id)));
+        assert_eq!(state.streaming_message_id(), Some(live_id));
+        assert_eq!(state.active_path_cache_rebuilds(), rebuilds);
+
+        // From another root, the branches split at the first row.
+        let view = |state: &mut ShaleUiState, id| {
+            let tree = state.active_tree.as_mut().expect("tree");
+            tree.switch_to_branch(id).expect("switch");
+        };
+        view(&mut state, other_root_id);
+        assert_eq!(generating(&state), Some((0, live_id)));
+
+        // Viewing the streaming branch itself leaves nothing to point at.
+        view(&mut state, live_id);
+        assert_eq!(generating(&state), None);
+        assert!(state.is_streaming());
+
+        view(&mut state, viewed_id);
+        state.apply_core_event(CoreEvent::StreamFinished {
+            conversation_id: conv_id,
+            message_id: live_id,
+            usage: None,
+            latency: None,
+            status: MessageStatus::Complete,
+        });
+        assert_eq!(generating(&state), None);
+        assert!(!state.is_streaming());
+    }
+
+    #[test]
     fn active_path_cache_precomputes_siblings_and_invalidates_on_updates() {
         let mut state = ShaleUiState::default();
         let conv = Conversation::new("Branching cache test");
@@ -9804,16 +10040,217 @@ mod tests {
         assert!(state.message_text_cache.borrow().entries.is_empty());
     }
 
+    #[test]
+    fn global_search_interleaved_windows_and_out_of_order_delivery() {
+        let make_hit = |title: &str, snippet: &str| SearchHit {
+            conversation_id: ConversationId::new(),
+            conversation_title: title.to_owned(),
+            message_id: MessageId::new(),
+            snippet: snippet.to_owned(),
+            role: Role::User,
+            created_at: Utc::now(),
+        };
+
+        let hit_a1 = make_hit("Alpha Thread 1", "alpha first");
+        let hit_b1 = make_hit("Beta Thread 1", "beta match");
+        let hit_a2 = make_hit("Alpha Thread 2", "alpha second");
+
+        // Delivery order #1: A2 arrives before A1, with B1 in between (A2 -> B1 -> A1).
+        let mut win_a = ShaleUiState::default();
+        let mut win_b = ShaleUiState::default();
+        assert_ne!(win_a.window_id, win_b.window_id);
+
+        let cmd_a1 = win_a.begin_global_search("alpha".into(), 50);
+        let cmd_b1 = win_b.begin_global_search("beta".into(), 50);
+        let cmd_a2 = win_a.begin_global_search("alpha2".into(), 50);
+
+        let (a_id, a1_seq) = match cmd_a1 {
+            AppCommand::SearchConversations {
+                window_id,
+                request_seq,
+                query,
+                ..
+            } => {
+                assert_eq!(query, "alpha");
+                (window_id, request_seq)
+            }
+            other => panic!("expected SearchConversations, got {other:?}"),
+        };
+        let (b_id, b1_seq) = match cmd_b1 {
+            AppCommand::SearchConversations {
+                window_id,
+                request_seq,
+                query,
+                ..
+            } => {
+                assert_eq!(query, "beta");
+                (window_id, request_seq)
+            }
+            other => panic!("expected SearchConversations, got {other:?}"),
+        };
+        let (a2_id, a2_seq) = match cmd_a2 {
+            AppCommand::SearchConversations {
+                window_id,
+                request_seq,
+                query,
+                ..
+            } => {
+                assert_eq!(query, "alpha2");
+                (window_id, request_seq)
+            }
+            other => panic!("expected SearchConversations, got {other:?}"),
+        };
+        assert_eq!(a_id, win_a.window_id);
+        assert_eq!(a2_id, win_a.window_id);
+        assert_eq!(b_id, win_b.window_id);
+        assert_eq!(a1_seq, 1);
+        assert_eq!(b1_seq, 1);
+        assert_eq!(a2_seq, 2);
+
+        let ev_a1 = CoreEvent::SearchResults {
+            window_id: a_id,
+            request_seq: a1_seq,
+            query: "alpha".into(),
+            hits: vec![hit_a1.clone()],
+            elapsed_ms: 5,
+        };
+        let ev_b1 = CoreEvent::SearchResults {
+            window_id: b_id,
+            request_seq: b1_seq,
+            query: "beta".into(),
+            hits: vec![hit_b1.clone()],
+            elapsed_ms: 7,
+        };
+        let ev_a2 = CoreEvent::SearchResults {
+            window_id: a_id,
+            request_seq: a2_seq,
+            query: "alpha2".into(),
+            hits: vec![hit_a2.clone()],
+            elapsed_ms: 12,
+        };
+
+        // Broadcast A2 -> B1 -> A1 to BOTH windows.
+        for ev in [&ev_a2, &ev_b1, &ev_a1] {
+            win_a.apply_core_event(ev.clone());
+            win_b.apply_core_event(ev.clone());
+        }
+
+        assert_eq!(win_a.search_query, "alpha2");
+        assert_eq!(win_a.search_hits, vec![hit_a2.clone()]);
+        assert_eq!(win_a.search_elapsed_ms, 12);
+        assert_eq!(win_a.last_applied_search_seq, 2);
+
+        assert_eq!(win_b.search_query, "beta");
+        assert_eq!(win_b.search_hits, vec![hit_b1.clone()]);
+        assert_eq!(win_b.search_elapsed_ms, 7);
+        assert_eq!(win_b.last_applied_search_seq, 1);
+
+        // Delivery order #2: stale A1 arrives FIRST (before A2), then B1, then A2.
+        // Neither window may ever accept A1 even before A2 arrives.
+        let mut win_a = ShaleUiState::default();
+        let mut win_b = ShaleUiState::default();
+        let _ = win_a.begin_global_search("alpha".into(), 50);
+        let _ = win_b.begin_global_search("beta".into(), 50);
+        let _ = win_a.begin_global_search("alpha2".into(), 50);
+
+        let ev_a1 = CoreEvent::SearchResults {
+            window_id: win_a.window_id,
+            request_seq: 1,
+            query: "alpha".into(),
+            hits: vec![hit_a1],
+            elapsed_ms: 5,
+        };
+        let ev_b1 = CoreEvent::SearchResults {
+            window_id: win_b.window_id,
+            request_seq: 1,
+            query: "beta".into(),
+            hits: vec![hit_b1.clone()],
+            elapsed_ms: 7,
+        };
+        let ev_a2 = CoreEvent::SearchResults {
+            window_id: win_a.window_id,
+            request_seq: 2,
+            query: "alpha2".into(),
+            hits: vec![hit_a2.clone()],
+            elapsed_ms: 12,
+        };
+
+        // Deliver stale A1 first: both windows must ignore it.
+        win_a.apply_core_event(ev_a1.clone());
+        win_b.apply_core_event(ev_a1);
+        assert_eq!(win_a.search_query, "alpha2");
+        assert!(
+            win_a.search_hits.is_empty(),
+            "Window A must reject stale A1"
+        );
+        assert_eq!(win_b.search_query, "beta");
+        assert!(
+            win_b.search_hits.is_empty(),
+            "Window B must reject Window A's A1"
+        );
+
+        // Deliver B1 next: only Window B accepts it.
+        win_a.apply_core_event(ev_b1.clone());
+        win_b.apply_core_event(ev_b1);
+        assert_eq!(win_a.search_query, "alpha2");
+        assert!(
+            win_a.search_hits.is_empty(),
+            "Window A must reject Window B's B1"
+        );
+        assert_eq!(win_b.search_query, "beta");
+        assert_eq!(win_b.search_hits, vec![hit_b1.clone()]);
+
+        // Deliver A2 last: only Window A accepts it.
+        win_a.apply_core_event(ev_a2.clone());
+        win_b.apply_core_event(ev_a2);
+        assert_eq!(win_a.search_query, "alpha2");
+        assert_eq!(win_a.search_hits, vec![hit_a2]);
+        assert_eq!(win_b.search_query, "beta");
+        assert_eq!(win_b.search_hits, vec![hit_b1]);
+    }
+
     fn test_core_citation(tag: &str) -> shale_core::KnowledgeCitation {
         shale_core::KnowledgeCitation {
             citation_index: 1,
             folder_id: "docs".into(),
+            folder_name: "docs".into(),
             relative_path: format!("notes/{tag}.md"),
             start_line: 10,
             end_line: 24,
             excerpt: format!("Retrieved RAG excerpt for {tag}."),
             score: 0.92,
         }
+    }
+
+    #[test]
+    fn citations_keep_line_range_and_folder_name() {
+        let (tree, msgs) = build_rag_tree("Cited Thread", 1);
+        let conversation_id = tree.conversation().id;
+        let mut state = ShaleUiState {
+            active_tree: Some(tree),
+            ..ShaleUiState::default()
+        };
+        let mut single_line = test_core_citation("beta");
+        single_line.citation_index = 2;
+        single_line.folder_name = "archive".into();
+        single_line.end_line = single_line.start_line;
+        state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+            conversation_id,
+            message_id: msgs[0],
+            citations: vec![test_core_citation("alpha"), single_line],
+        });
+
+        let shown: Vec<(String, &str)> = state.message_citations[&msgs[0]]
+            .iter()
+            .map(|c| (c.location(), c.folder_name.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("notes/alpha.md:10-24".to_owned(), "docs"),
+                ("notes/beta.md:10".to_owned(), "archive"),
+            ]
+        );
     }
 
     fn build_rag_tree(title: &str, assistant_count: usize) -> (ConversationTree, Vec<MessageId>) {
@@ -9914,8 +10351,10 @@ mod tests {
             msgs_c[0],
             vec![KnowledgeCitation {
                 index: 1,
+                folder_name: "docs".into(),
                 path: "README.md".into(),
-                line: 1,
+                start_line: 1,
+                end_line: 1,
                 excerpt: "Direct entry".into(),
             }],
         );

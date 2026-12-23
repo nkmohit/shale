@@ -14,6 +14,9 @@
 //!   endpoint) after re-validating HTTPS and SSRF rules on every hop,
 //! - a strict 10-second timeout, and
 //! - a 2 MiB response body cap.
+//!
+//! Checksums are reported only from a `SHA256SUMS.txt` whose detached minisign
+//! signature verifies against the release key compiled into this crate.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -35,6 +38,7 @@ use crate::http::{
     DnsPolicy, HardenedClient, HttpSendError, ProxyMode, build_hardened_client, is_blocked_ip,
     is_loopback_ip, is_private_ip,
 };
+use crate::release_signature::{ReleaseKey, SIGNATURE_SUFFIX};
 
 /// Default GitHub Releases API endpoint for Shale stable releases.
 pub const DEFAULT_GITHUB_RELEASE_URL: &str =
@@ -114,6 +118,20 @@ pub enum UpdateError {
     /// Release API payload was invalid JSON or missing required fields.
     #[error("invalid release payload: {0}")]
     InvalidPayload(String),
+
+    /// `SHA256SUMS.txt` was missing, unsigned, signed by another key, tampered
+    /// with, or signed for a different release.
+    #[error("release checksums could not be authenticated: {0}")]
+    UntrustedManifest(String),
+
+    /// A newer release exists, but its checksum manifest could not be
+    /// authenticated. Carries no download URL or digest, so callers can tell the user
+    /// about the version without offering an unverified download.
+    #[error(
+        "Shale v{version} is newer than this version but could not be verified, \
+         so it is not offered for download ({reason})"
+    )]
+    UnverifiedRelease { version: SemVer, reason: String },
 
     /// Local filesystem error while reading an artifact for verification.
     #[error("I/O error while verifying artifact: {0}")]
@@ -743,7 +761,8 @@ pub struct ReleaseUpdateInfo {
     pub asset_name: Option<String>,
     /// Verified HTTPS download URL for the selected platform archive, if present.
     pub asset_url: Option<String>,
-    /// Expected lowercase 64-char SHA-256 digest from `SHA256SUMS.txt`, if present.
+    /// Expected lowercase 64-char SHA-256 digest from the signature-verified
+    /// `SHA256SUMS.txt`. `None` only when no platform archive was selected.
     pub expected_sha256: Option<String>,
 }
 
@@ -1044,13 +1063,16 @@ struct GitHubReleaseAsset {
 }
 
 /// Opt-in GitHub Releases update checker with HTTPS/SSRF enforcement and
-/// `SHA256SUMS.txt` manifest verification.
+/// signed `SHA256SUMS.txt` manifest verification.
 #[derive(Debug, Clone)]
 pub struct UpdateChecker {
     endpoint: String,
     allow_loopback_assets: bool,
     include_prereleases: bool,
     target: String,
+    /// `None` when this build has no pinned release key; manifests are then
+    /// rejected rather than trusted.
+    release_key: Option<ReleaseKey>,
     client: HardenedClient,
 }
 
@@ -1152,6 +1174,7 @@ impl UpdateChecker {
             allow_loopback_assets: validated.is_loopback,
             include_prereleases: false,
             target: current_platform_target().to_owned(),
+            release_key: ReleaseKey::pinned()?,
             client,
         })
     }
@@ -1162,6 +1185,16 @@ impl UpdateChecker {
     pub fn with_target(mut self, target: impl Into<String>) -> Self {
         self.target = target.into();
         self
+    }
+
+    /// Replaces the compiled-in release signing key with `public_key`, the
+    /// base64 line of a `minisign.pub` file (primarily for testing).
+    ///
+    /// # Errors
+    /// Returns [`UpdateError::UntrustedManifest`] if `public_key` is malformed.
+    pub fn with_release_public_key(mut self, public_key: &str) -> Result<Self, UpdateError> {
+        self.release_key = Some(ReleaseKey::from_base64(public_key)?);
+        Ok(self)
     }
 
     /// Opts in to receiving pre-release updates (releases flagged with
@@ -1185,8 +1218,9 @@ impl UpdateChecker {
     /// # Errors
     /// Returns an [`UpdateError`] on invalid versions, HTTP errors (including
     /// blocked redirects or redirect loops), oversized payloads, malformed
-    /// JSON, missing checksum entries when `SHA256SUMS.txt` is present, or
-    /// SSRF/HTTPS/allowlist violations in release asset URLs.
+    /// JSON, missing checksum entries, or SSRF/HTTPS/allowlist violations in
+    /// release asset URLs. A newer release whose `SHA256SUMS.txt` is missing,
+    /// unsigned, or wrongly signed yields [`UpdateError::UnverifiedRelease`].
     pub async fn check_latest_release(
         &self,
         current_version: &str,
@@ -1225,32 +1259,35 @@ impl UpdateChecker {
             None => (None, None),
         };
 
-        let expected_sha256 = if let Some(sums_asset) = find_checksums_asset(&payload.assets) {
-            let sums_url = validate_endpoint_url(
-                &sums_asset.browser_download_url,
-                self.allow_loopback_assets,
-            )?
-            .url;
-            let sums_bytes = self
-                .fetch_capped(&sums_url, false, MAX_ASSET_REDIRECTS)
-                .await?;
-            let sums_text = String::from_utf8(sums_bytes).map_err(|_| {
-                UpdateError::InvalidPayload("SHA256SUMS manifest is not valid UTF-8".to_owned())
-            })?;
-            let sums = parse_sha256_sums(&sums_text);
-            match asset_name.as_deref() {
-                Some(name) => {
-                    let digest = sums.get(name).cloned().ok_or_else(|| {
-                        UpdateError::InvalidPayload(format!(
-                            "SHA256SUMS manifest missing valid checksum entry for `{name}`"
-                        ))
-                    })?;
-                    Some(digest)
-                }
-                None => None,
+        // Every genuine release has a signed manifest. Without one nothing shows
+        // who published the release, whether or not a file matches this platform.
+        let Some(sums_asset) = find_checksums_asset(&payload.assets) else {
+            let cause = UpdateError::UntrustedManifest("release has no SHA256SUMS.txt".to_owned());
+            return Err(unverified_release(&latest, &cause));
+        };
+        let sums_url =
+            validate_endpoint_url(&sums_asset.browser_download_url, self.allow_loopback_assets)?
+                .url;
+        let sums_bytes = self
+            .fetch_capped(&sums_url, false, MAX_ASSET_REDIRECTS)
+            .await?;
+        self.authenticate_manifest(&payload, sums_asset, &sums_bytes)
+            .await
+            .map_err(|cause| unverified_release(&latest, &cause))?;
+        let sums_text = String::from_utf8(sums_bytes).map_err(|_| {
+            UpdateError::InvalidPayload("SHA256SUMS manifest is not valid UTF-8".to_owned())
+        })?;
+        let sums = parse_sha256_sums(&sums_text);
+        let expected_sha256 = match asset_name.as_deref() {
+            Some(name) => {
+                let digest = sums.get(name).cloned().ok_or_else(|| {
+                    UpdateError::InvalidPayload(format!(
+                        "SHA256SUMS manifest missing valid checksum entry for `{name}`"
+                    ))
+                })?;
+                Some(digest)
             }
-        } else {
-            None
+            None => None,
         };
 
         Ok(UpdateStatus::UpdateAvailable(ReleaseUpdateInfo {
@@ -1262,6 +1299,37 @@ impl UpdateChecker {
             asset_url,
             expected_sha256,
         }))
+    }
+
+    /// Verifies the detached signature published next to `sums_asset`.
+    async fn authenticate_manifest(
+        &self,
+        payload: &GitHubReleasePayload,
+        sums_asset: &GitHubReleaseAsset,
+        sums_bytes: &[u8],
+    ) -> Result<(), UpdateError> {
+        let release_key = self.release_key.as_ref().ok_or_else(|| {
+            UpdateError::UntrustedManifest(
+                "this build has no pinned release signing key".to_owned(),
+            )
+        })?;
+        let signature_name = format!("{}{SIGNATURE_SUFFIX}", sums_asset.name);
+        let signature_asset = payload
+            .assets
+            .iter()
+            .find(|asset| asset.name.eq_ignore_ascii_case(&signature_name))
+            .ok_or_else(|| {
+                UpdateError::UntrustedManifest(format!("release has no `{signature_name}`"))
+            })?;
+        let signature_url = validate_endpoint_url(
+            &signature_asset.browser_download_url,
+            self.allow_loopback_assets,
+        )?
+        .url;
+        let signature = self
+            .fetch_capped(&signature_url, false, MAX_ASSET_REDIRECTS)
+            .await?;
+        release_key.verify_manifest(sums_bytes, &signature, &payload.tag_name)
     }
 
     async fn fetch_capped(
@@ -1462,6 +1530,15 @@ fn select_platform_asset<'a>(
         let name_lower = asset.name.to_ascii_lowercase();
         !is_sidecar_asset(&name_lower) && name_lower.contains(&target_lower)
     })
+}
+
+/// Names the newer release in the error, so that a failed signature check does
+/// not hide from the user that an update exists.
+fn unverified_release(version: &SemVer, cause: &UpdateError) -> UpdateError {
+    UpdateError::UnverifiedRelease {
+        version: version.clone(),
+        reason: cause.to_string(),
+    }
 }
 
 fn find_checksums_asset(assets: &[GitHubReleaseAsset]) -> Option<&GitHubReleaseAsset> {
