@@ -151,11 +151,20 @@ fn assert_converged(stores: &[&Store]) {
     }
 }
 
+/// Inserts a message and returns it as stored. The clock has nanoseconds on
+/// Linux but not on macOS, and the database keeps microseconds, so a sub-micro
+/// part is always added here to get the same behaviour on every platform.
+fn insert(store: &Store, mut message: Message) -> Message {
+    message.created_at += chrono::Duration::nanoseconds(57);
+    store.insert_message(&message).unwrap();
+    store.get_message(message.id).unwrap()
+}
+
 fn chat(store: &Store, title: &str) -> (Conversation, Message) {
     let conversation = Conversation::new(title);
     store.create_conversation(&conversation).unwrap();
     let prompt = Message::user(conversation.id, None, format!("{title} prompt"));
-    store.insert_message(&prompt).unwrap();
+    let prompt = insert(store, prompt);
     store
         .set_active_leaf(conversation.id, Some(prompt.id))
         .unwrap();
@@ -171,8 +180,7 @@ fn reply(store: &Store, parent: &Message, text: &str) -> Message {
         text,
         MessageStatus::Complete,
     );
-    store.insert_message(&message).unwrap();
-    message
+    insert(store, message)
 }
 
 #[test]
