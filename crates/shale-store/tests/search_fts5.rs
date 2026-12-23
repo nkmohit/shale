@@ -119,6 +119,13 @@ fn snippets_highlight_exactly_the_tokens_fts5_matched() {
         // Diacritics are folded, and phrases must match as a whole.
         ("Le Café ouvre", "cafe", "Le [Café] ouvre"),
         ("foo then foo-bar", "foo-bar", "foo then [foo-bar]"),
+        // The tokenizer ends these words before their last vowel sign.
+        ("हिन्दी भाषा में", "भाषा", "हिन्दी [भाषा] में"),
+        ("বাংলা ভাষা শেখা", "ভাষা", "বাংলা [ভাষা] শেখা"),
+        ("தமிழ் மொழி பேசு", "மொழி", "தமிழ் [மொழி] பேசு"),
+        ("อากาศ ดี มาก", "ดี", "อากาศ [ดี] มาก"),
+        // Text after a NUL character is indexed and found too.
+        ("bin\0ary needle here", "needle", "bin\0ary [needle] here"),
     ] {
         assert_eq!(snippet_for(content, query), expected, "query {query:?}");
     }
@@ -275,6 +282,44 @@ fn fts5_search_performance_smoke_10k_messages() {
     let (common_hits, common_ms) = store.search_messages("sqlite fts5 ranking", 50).unwrap();
     assert_eq!(common_hits.len(), 50);
     assert!(common_ms < 100, "common query took {common_ms}ms");
+}
+
+/// `highlight()` takes time in proportion to matches times length, which was seconds for
+/// a few long logs. Only the text around the first match may be highlighted.
+#[test]
+fn fts5_search_stays_fast_when_long_messages_match_often() {
+    let store = mem_store();
+    let conv = Conversation::new("Logs");
+    store.create_conversation(&conv).unwrap();
+    let log = |lines: usize| {
+        (0..lines)
+            .map(|n| format!("12:00:00 worker {n} error: connection to upstream was reset\n"))
+            .collect::<String>()
+    };
+    let common = "error word word word word word word word word word word word word word word \
+                  word word word word word "
+        .repeat(200);
+    let mut late = "nothing to see here ".repeat(50_000);
+    late.push_str("finally a xylophone");
+    let mut messages: Vec<Message> = (0..3)
+        .map(|_| Message::user(conv.id, None, log(5_000)))
+        .collect();
+    messages.extend((0..47).map(|_| Message::user(conv.id, None, common.as_str())));
+    messages.push(Message::user(conv.id, None, late));
+    store.insert_messages(&messages).unwrap();
+
+    for (query, expected_hits) in [("error", 50), ("connections", 3), ("xylophones", 1)] {
+        let mut fastest_ms = u64::MAX;
+        for _ in 0..5 {
+            let (hits, ms) = store.search_messages(query, 50).unwrap();
+            assert_eq!(hits.len(), expected_hits);
+            assert!(hits.iter().all(|hit| hit.snippet.contains(SNIPPET_OPEN)));
+            fastest_ms = fastest_ms.min(ms);
+        }
+        eprintln!("long messages, {query:?}: {fastest_ms}ms");
+        // Far above the usual time, for slow hosts and debug builds.
+        assert!(fastest_ms < 400, "{query:?} took {fastest_ms}ms");
+    }
 }
 
 const FTS5_100K_RELEASE_P50_BUDGET_MS: u64 = 50;

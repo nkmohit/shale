@@ -21,6 +21,7 @@ pub mod migrations;
 pub mod pdf;
 pub mod repo;
 pub mod search;
+mod search_matches;
 pub mod secrets;
 
 pub use db::{Store, write_private_file, write_private_file_atomic};

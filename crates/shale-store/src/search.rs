@@ -14,6 +14,7 @@ pub use shale_core::{SNIPPET_CLOSE, SNIPPET_OPEN};
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 use crate::repo::{enum_from_string, from_micros};
+use crate::search_matches::MatchFinder;
 
 /// Maximum number of terms honoured in a single query.
 const MAX_TERMS: usize = 16;
@@ -35,6 +36,12 @@ pub const SNIPPET_MAX_CHARS: usize = 240;
 /// Returns `None` when nothing searchable remains.
 #[must_use]
 pub fn sanitize_fts_query(input: &str) -> Option<String> {
+    let terms = quoted_terms(input);
+    (!terms.is_empty()).then(|| terms.join(" "))
+}
+
+/// Returns the quoted phrases that [`sanitize_fts_query`] joins.
+pub(crate) fn quoted_terms(input: &str) -> Vec<String> {
     let cleaned: String = input
         .chars()
         .map(|c| if c == '\0' || c.is_control() { ' ' } else { c })
@@ -83,11 +90,7 @@ pub fn sanitize_fts_query(input: &str) -> Option<String> {
         }
     }
 
-    if terms.is_empty() {
-        None
-    } else {
-        Some(terms.join(" "))
-    }
+    terms
 }
 
 impl Store {
@@ -97,67 +100,49 @@ impl Store {
     /// Empty or punctuation-only queries return no hits.
     pub fn search_messages(&self, query: &str, limit: usize) -> StoreResult<(Vec<SearchHit>, u64)> {
         let started = Instant::now();
-        let Some(expr) = sanitize_fts_query(query) else {
-            return Ok((Vec::new(), elapsed_ms(started)));
-        };
-        if limit == 0 {
+        let terms = quoted_terms(query);
+        if terms.is_empty() || limit == 0 {
             return Ok((Vec::new(), elapsed_ms(started)));
         }
+        let expr = terms.join(" ");
+        let match_finder = MatchFinder::new(terms)?;
         let limit_sql = i64::try_from(limit).unwrap_or(i64::MAX);
 
         let hits = self.with_read_conn(|conn| {
             let mut stmt = conn.prepare_cached(
                 "WITH top_hits AS MATERIALIZED (
-                     SELECT rowid AS fts_rowid, rank AS fts_rank,
-                            highlight(messages_fts, 0, ?3, ?4) AS highlighted
+                     SELECT rowid AS fts_rowid, rank AS fts_rank
                      FROM messages_fts
                      WHERE messages_fts MATCH ?1
                      ORDER BY rank
                      LIMIT ?2
                  )
                  SELECT m.id, m.conversation_id, c.title,
-                        m.content, m.role, m.created_at, t.highlighted
+                        m.content, m.role, m.created_at
                  FROM top_hits t
                  JOIN messages m ON m.seq = t.fts_rowid
                  JOIN conversations c ON c.id = m.conversation_id
                  ORDER BY t.fts_rank ASC",
             )?;
-            let rows = stmt
-                .query_map(
-                    params![
-                        expr,
-                        limit_sql,
-                        SNIPPET_OPEN.to_string(),
-                        SNIPPET_CLOSE.to_string()
-                    ],
-                    |r| {
-                        // Built per row, so only one message's text is held at a time.
-                        let content = r.get_ref(3)?.as_str()?;
-                        let matches = highlighted_ranges(content, r.get_ref(6)?.as_str()?);
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            build_highlighted_snippet(content, &matches),
-                            r.get::<_, String>(4)?,
-                            r.get::<_, i64>(5)?,
-                        ))
-                    },
-                )?
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut hits = Vec::with_capacity(rows.len());
-            for (message_id, conversation_id, title, snippet, role, created) in rows {
+            let mut rows = stmt.query(params![expr, limit_sql])?;
+            let mut hits = Vec::new();
+            while let Some(row) = rows.next()? {
+                // Built per row, so only one message's text is held at a time.
+                let content = row.get_ref(3)?.as_str().map_err(rusqlite::Error::from)?;
+                let snippet = build_highlighted_snippet(content, &match_finder.find(content)?);
                 hits.push(SearchHit {
-                    conversation_id: conversation_id
+                    conversation_id: row
+                        .get::<_, String>(1)?
                         .parse()
                         .map_err(|e| StoreError::corrupt("search conversation id", e))?,
-                    conversation_title: title,
-                    message_id: message_id
+                    conversation_title: row.get(2)?,
+                    message_id: row
+                        .get::<_, String>(0)?
                         .parse()
                         .map_err(|e| StoreError::corrupt("search message id", e))?,
                     snippet,
-                    role: enum_from_string("search role", &role)?,
-                    created_at: from_micros("search created_at", created)?,
+                    role: enum_from_string("search role", &row.get::<_, String>(4)?)?,
+                    created_at: from_micros("search created_at", row.get(5)?)?,
                 });
             }
             Ok(hits)
@@ -176,35 +161,6 @@ impl Store {
             Ok(())
         })
     }
-}
-
-/// Returns the byte ranges of `content` that `highlighted` encloses in
-/// [`SNIPPET_OPEN`] and [`SNIPPET_CLOSE`].
-///
-/// `highlighted` is the output of FTS5 `highlight()`, so these are the tokens the
-/// index matched, with its own stemming, case and diacritics rules. Both strings
-/// are walked together, and a character is only taken for a marker if it is not the
-/// next one of `content`. Text that contains the marker characters itself
-/// therefore cannot shift a range, and separators that only the indexed copy has
-/// are skipped.
-fn highlighted_ranges(content: &str, highlighted: &str) -> Vec<Range<usize>> {
-    let mut ranges = Vec::new();
-    let mut open: Option<usize> = None;
-    let mut rest = content;
-    for c in highlighted.chars() {
-        let pos = content.len() - rest.len();
-        if let Some(after) = rest.strip_prefix(c) {
-            rest = after;
-        } else if c == SNIPPET_OPEN {
-            open = Some(pos);
-        } else if c == SNIPPET_CLOSE
-            && let Some(start) = open.take()
-            && start < pos
-        {
-            ranges.push(start..pos);
-        }
-    }
-    ranges
 }
 
 /// Returns `(byte_len, char_count)` for the longest prefix of `s` containing at
@@ -290,21 +246,35 @@ fn render_snippet(content: &str, window: Range<usize>, matches: &[Range<usize>])
 /// Builds an excerpt of at most [`SNIPPET_MAX_CHARS`] around the first of
 /// `matches`, or of the beginning of `content` if there is none.
 fn build_highlighted_snippet(content: &str, matches: &[Range<usize>]) -> String {
-    let words: Vec<Range<usize>> = content
-        .split_whitespace()
-        .map(|word| {
-            let start = word.as_ptr() as usize - content.as_ptr() as usize;
-            start..start + word.len()
-        })
-        .collect();
-    if words.is_empty() {
+    let text_start = content.len() - content.trim_start().len();
+    if text_start == content.len() {
         return String::new();
     }
-    let text_start = words[0].start;
     let first = matches.first().cloned().unwrap_or(text_start..text_start);
 
-    // Whole words, when they fit.
-    let match_word = words.partition_point(|word| word.end <= first.start);
+    // Whole words, when they fit. Only words that can be shown are looked at, because
+    // the text can be very long.
+    let word_range = |word: &str| {
+        let start = word.as_ptr() as usize - content.as_ptr() as usize;
+        start..start + word.len()
+    };
+    let match_word_start = content[..first.start]
+        .trim_end_matches(|c: char| !c.is_whitespace())
+        .len();
+    let mut words: Vec<Range<usize>> = content[..match_word_start]
+        .split_whitespace()
+        .rev()
+        .take(SNIPPET_TOKENS)
+        .map(word_range)
+        .collect();
+    words.reverse();
+    let match_word = words.len();
+    words.extend(
+        content[match_word_start..]
+            .split_whitespace()
+            .take(SNIPPET_TOKENS)
+            .map(word_range),
+    );
     let end = (match_word.saturating_sub(SNIPPET_TOKENS / 3) + SNIPPET_TOKENS).min(words.len());
     let start = end.saturating_sub(SNIPPET_TOKENS);
     let word_bytes: usize = words[start..end].iter().map(Range::len).sum();
@@ -341,7 +311,7 @@ fn elapsed_ms(started: Instant) -> u64 {
 mod tests {
     use super::{
         SNIPPET_CLOSE, SNIPPET_MAX_CHARS, SNIPPET_OPEN, build_highlighted_snippet,
-        highlighted_ranges, sanitize_fts_query,
+        sanitize_fts_query,
     };
 
     #[test]
@@ -409,24 +379,12 @@ mod tests {
     }
 
     #[test]
-    fn marker_characters_in_the_text_do_not_move_or_fake_a_highlight() {
+    fn marker_characters_in_the_text_are_left_out_of_the_snippet() {
         let content = format!("{SNIPPET_CLOSE} icon {SNIPPET_OPEN} then\n  match  end");
-        let highlighted = content.replace("match", &format!("{SNIPPET_OPEN}match{SNIPPET_CLOSE}"));
-        let ranges = highlighted_ranges(&content, &highlighted);
-        assert_eq!(ranges.len(), 1);
-        assert_eq!(&content[ranges[0].clone()], "match");
+        let start = content.find("match").unwrap();
         assert_eq!(
-            build_highlighted_snippet(&content, &ranges),
+            build_highlighted_snippet(&content, std::slice::from_ref(&(start..start + 5))),
             format!("icon then {SNIPPET_OPEN}match{SNIPPET_CLOSE} end")
         );
-    }
-
-    #[test]
-    fn highlight_ranges_skip_separators_added_for_the_index() {
-        let highlighted = format!("我 用 {SNIPPET_OPEN}编 程{SNIPPET_CLOSE} 吧");
-        let content = "我用编程吧";
-        let ranges = highlighted_ranges(content, &highlighted);
-        assert_eq!(ranges.len(), 1);
-        assert_eq!(&content[ranges[0].clone()], "编程");
     }
 }

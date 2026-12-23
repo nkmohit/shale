@@ -65,6 +65,7 @@ chrono = { version = "0.4", features = ["serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 base64 = "0.23"
+unicode-segmentation = "1"
 flate2 = "1"
 # Verifies the minisign signature on release checksum manifests (no dependencies)
 minisign-verify = "0.3.2"
