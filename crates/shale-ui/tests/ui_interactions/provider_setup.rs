@@ -218,6 +218,10 @@ fn arena_run_is_disabled_until_every_slot_has_a_ready_provider(cx: &mut TestAppC
 #[gpui_kit::test]
 fn arena_notice_rescans_for_a_local_runtime_started_after_launch(cx: &mut TestAppContext) {
     let mut state = state_with_keys(&[ProviderKind::OpenAi]);
+    // A scan that found nothing: before it reports, local slots are not held back.
+    let _ = state.apply_core_event(CoreEvent::LocalRuntimesDiscovered {
+        runtimes: Vec::new(),
+    });
     state.mode = AppMode::Arena;
     state.sync_default_arena_slots();
     state.arena_slots[0].provider_id = None;
@@ -246,4 +250,86 @@ fn arena_notice_rescans_for_a_local_runtime_started_after_launch(cx: &mut TestAp
             .iter()
             .any(|c| matches!(c, AppCommand::DiscoverLocalRuntimes))
     );
+}
+
+/// Earlier versions could save a hosted endpoint's ID next to a local provider's kind. The engine
+/// picks the endpoint by ID, so sending that pair would take a local chat to the hosted service.
+#[gpui_kit::test]
+fn saved_mismatch_never_sends_a_local_chat_to_the_hosted_endpoint(cx: &mut TestAppContext) {
+    let mut hosted = shale_core::ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    hosted.base_url = "https://api.example.com/v1".into();
+    let hosted_id = hosted.id;
+
+    let mut state = ShaleUiState::default();
+    let ollama_id = state
+        .providers
+        .iter()
+        .find(|c| c.kind == ProviderKind::Ollama)
+        .map(|c| c.id);
+    let mut providers = state.providers.clone();
+    providers.insert(0, hosted);
+    let mut preferences = state.to_preferences();
+    preferences.active_provider_id = Some(hosted_id);
+    preferences.active_provider = ProviderKind::Ollama;
+    preferences.active_model_id = "llama3.2".into();
+    let _ = state.apply_core_event(CoreEvent::PreferencesLoaded { preferences });
+    let conv = Conversation::new("Private");
+    let conv_id = conv.id;
+    let user = Message::user(conv_id, None, "Hi");
+    let reply = Message::assistant(
+        conv_id,
+        Some(user.id),
+        ProviderKind::Ollama,
+        "llama3.2",
+        "Hello",
+        MessageStatus::Complete,
+    );
+    state.active_tree =
+        Some(ConversationTree::from_messages(conv, vec![user, reply]).expect("valid tree"));
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let input = view.read(cx).composer_input().clone();
+        input.update(cx, |s, cx| s.set_value("Private prompt", window, cx));
+        window.render_frame(cx);
+        window.click("composer-send-btn", cx);
+        assert_eq!(
+            input.read(cx).value().as_ref(),
+            "Private prompt",
+            "a prompt that is held back must stay in the composer"
+        );
+        assert!(
+            !commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::SendMessage { .. }))
+        );
+
+        view.update(cx, |v, cx| {
+            let event = CoreEvent::ProvidersUpdated {
+                providers,
+                configured_keys: Vec::new(),
+                configured_provider_ids: vec![hosted_id],
+            };
+            v.apply_core_event(event, window, cx);
+        });
+        window.render_frame(cx);
+        window.click("composer-send-btn", cx);
+        window.render_frame(cx);
+        window.click(("msg-regen", 1usize), cx);
+    })
+    .unwrap();
+
+    let targets: Vec<_> = commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|c| match c {
+            AppCommand::SendMessage { provider_id, .. }
+            | AppCommand::Regenerate { provider_id, .. } => Some(*provider_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(targets, vec![ollama_id, ollama_id]);
 }

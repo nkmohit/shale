@@ -1722,7 +1722,7 @@ pub struct ShaleUiState {
     ///
     /// Kept separate from the `active_*` fields so a fallback is never persisted as the user's
     /// own choice, and so that choice returns once its provider becomes ready.
-    displaced_model_selection: Option<ModelSelection>,
+    displaced_model_selection: Option<DisplacedSelection>,
     /// `true` once the engine has reported which providers have keys. Until then every hosted
     /// provider looks unconfigured, so neither fallback nor setup guidance may act on it.
     provider_readiness_known: bool,
@@ -1809,6 +1809,24 @@ const MISSING_KEY_ERROR: &str = "API key is not configured";
 #[must_use]
 pub fn is_missing_key_error(error: &str) -> bool {
     error.contains(MISSING_KEY_ERROR)
+}
+
+/// Why a request whose OpenAI-compatible endpoint is not known is held back.
+///
+/// These endpoints all share one [`ProviderKind`], so the kind alone cannot tell a server on the
+/// user's machine from a hosted service. Guessing could send a private prompt to the latter.
+const ENDPOINT_CHOICE_NEEDED: &str =
+    "This model is not linked to an endpoint. Switch model, or add its endpoint in Settings.";
+
+/// Why a request is held back while the saved provider has not been looked up yet.
+const PROVIDERS_LOADING: &str = "Providers are still loading. Try again in a moment.";
+
+/// The user's own selection, and the fallback that is standing in for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DisplacedSelection {
+    preferred: ModelSelection,
+    /// Once chat is on anything else, the user has chosen again and `preferred` is out of date.
+    stand_in: ModelSelection,
 }
 
 /// A chat model together with the provider instance that serves it.
@@ -2659,20 +2677,14 @@ impl ShaleUiState {
             .position(|m| m.id == self.active_model_id && m.provider_kind == self.active_provider)
             .unwrap_or(0);
         let next = &self.models[(idx + 1) % self.models.len()];
-        self.active_provider = next.provider_kind;
-        self.active_model_id = next.id.clone();
-        self.align_active_provider_id();
-        self.displaced_model_selection = None;
-        self.sync_quick_ask_model();
+        let (provider, model_id) = (next.provider_kind, next.id.clone());
+        self.select_model(provider, model_id);
     }
 
     /// Selects a specific model by provider and model ID.
     pub fn select_model(&mut self, provider: ProviderKind, model_id: impl Into<String>) {
-        let provider_id = self
-            .providers
-            .iter()
-            .find(|c| c.kind == provider)
-            .map(|c| c.id);
+        let model_id = model_id.into();
+        let provider_id = self.provider_id_serving(provider, &model_id);
         self.select_model_with_provider(provider_id, provider, model_id);
     }
 
@@ -2706,13 +2718,9 @@ impl ShaleUiState {
         self.active_preset_id = Some(preset.id);
         if let Some(provider) = preset.default_provider {
             self.active_provider = provider;
-            self.align_active_provider_id();
         }
         if let Some(model) = &preset.default_model {
             self.active_model_id = model.clone();
-        }
-        if preset.default_provider.is_some() || preset.default_model.is_some() {
-            self.displaced_model_selection = None;
         }
         self.model_params = preset.default_params.clone();
         if self.model_params.system_prompt.is_none() && !preset.system_prompt.is_empty() {
@@ -3222,9 +3230,16 @@ impl ShaleUiState {
                 self.providers = providers;
                 self.configured_keys = configured_keys;
                 self.configured_provider_ids = configured_provider_ids;
-                self.provider_readiness_known = true;
+                let first_report = !std::mem::replace(&mut self.provider_readiness_known, true);
+                // Saved preferences usually load first, when an ID cannot be checked yet. Drop one
+                // that turns out to be deleted or to belong to another kind of provider.
+                self.active_provider_id = self.matching_active_provider_id();
                 self.sync_active_model();
-                self.sync_default_arena_slots();
+                if first_report {
+                    self.reset_default_arena_slots();
+                } else {
+                    self.sync_default_arena_slots();
+                }
                 effect.sync_provider_urls = true;
             }
             CoreEvent::PresetsUpdated {
@@ -3284,7 +3299,7 @@ impl ShaleUiState {
                 // of the one a fallback is covering, carries no news: re-applying it would undo the
                 // fallback, or move the user off an unready model they just picked on purpose.
                 let is_echo = saved == self.active_model_selection()
-                    || self.displaced_model_selection.as_ref() == Some(&saved);
+                    || self.displaced_selection() == Some(&saved);
                 self.model_params = preferences.model_params;
                 if is_echo {
                     self.sync_quick_ask_model();
@@ -4299,8 +4314,8 @@ impl ShaleUiState {
         always_allow.sort();
         // Persist the user's own choice, not the model an automatic fallback put in its place.
         let selection = self
-            .displaced_model_selection
-            .clone()
+            .displaced_selection()
+            .cloned()
             .unwrap_or_else(|| self.active_model_selection());
 
         let mut prefs = AppPreferences {
@@ -4521,46 +4536,129 @@ impl ShaleUiState {
             )
     }
 
-    /// Returns `active_provider_id` only when its configured [`ProviderKind`] matches `active_provider`.
+    /// Returns the provider ID that requests for the active model may use.
+    ///
+    /// See [`Self::provider_id_matching_kind`] for IDs that do not fit `active_provider`.
     #[must_use]
     fn matching_active_provider_id(&self) -> Option<ProviderId> {
         self.provider_id_matching_kind(self.active_provider_id, self.active_provider)
     }
 
-    /// Drops `provider_id` when its config is known to belong to a different kind.
+    /// Replaces a `provider_id` that is known to be deleted or of another kind by the card of
+    /// `kind`.
+    ///
+    /// OpenAI-compatible endpoints get no replacement, because any other card may be a hosted
+    /// service: a mismatched ID is dropped, and a deleted one is kept so that it matches nothing.
+    /// IDs that cannot be checked yet are returned as they are.
     fn provider_id_matching_kind(
         &self,
         provider_id: Option<ProviderId>,
         kind: ProviderKind,
     ) -> Option<ProviderId> {
-        provider_id.filter(|pid| {
-            self.providers
-                .iter()
-                .find(|c| c.id == *pid)
-                .is_none_or(|c| c.kind == kind)
-        })
+        let id = provider_id?;
+        let is_custom_endpoint = kind == ProviderKind::OpenAiCompatible;
+        match self.providers.iter().find(|c| c.id == id) {
+            Some(cfg) if cfg.kind == kind => Some(id),
+            None if is_custom_endpoint || !self.provider_readiness_known => Some(id),
+            _ if is_custom_endpoint => None,
+            _ => self.default_provider_id(kind),
+        }
     }
 
-    /// Points `active_provider_id` at a provider of the active kind after only the kind changed.
-    fn align_active_provider_id(&mut self) {
-        self.active_provider_id = self.matching_active_provider_id().or_else(|| {
-            self.providers
-                .iter()
-                .find(|c| c.kind == self.active_provider)
-                .map(|c| c.id)
-        });
+    /// Returns the card that stands for a built-in `kind`, preferring one on a private network.
+    fn default_provider_id(&self, kind: ProviderKind) -> Option<ProviderId> {
+        self.providers
+            .iter()
+            .filter(|c| c.kind == kind)
+            .min_by_key(|c| !is_private_endpoint(effective_base_url(c)))
+            .map(|c| c.id)
     }
 
-    /// Returns `true` when prompts to this provider stay on the user's own machine or network, or
-    /// when that cannot be ruled out because a custom endpoint's config is gone or blank.
-    fn keeps_prompts_local(&self, provider_id: Option<ProviderId>, kind: ProviderKind) -> bool {
+    /// Resolves the provider for a model chosen by kind and model ID only.
+    ///
+    /// An OpenAI-compatible model is linked to a card only when exactly one card lists it.
+    fn provider_id_serving(&self, kind: ProviderKind, model_id: &str) -> Option<ProviderId> {
         if kind != ProviderKind::OpenAiCompatible {
-            return kind.is_local();
+            return self.default_provider_id(kind);
+        }
+        let mut serving = self.providers.iter().filter(|c| {
+            c.kind == kind
+                && self
+                    .models_by_provider_id
+                    .get(&c.id)
+                    .is_some_and(|models| models.iter().any(|m| m.id == model_id))
+        });
+        let only = serving.next()?;
+        serving.next().is_none().then_some(only.id)
+    }
+
+    /// Returns `true` when an OpenAI-compatible model is not linked to an existing card, so the
+    /// engine would have to guess which endpoint receives the prompt.
+    fn needs_endpoint_choice(&self, provider_id: Option<ProviderId>, kind: ProviderKind) -> bool {
+        kind == ProviderKind::OpenAiCompatible
+            && !self
+                .providers
+                .iter()
+                .any(|c| c.kind == kind && Some(c.id) == provider_id)
+    }
+
+    /// Returns the provider ID to send a request with, or the reason not to send it at all.
+    ///
+    /// The engine picks the endpoint by ID and ignores the kind, so every request must go through
+    /// here: an ID left over from another provider would reach that provider's endpoint.
+    pub fn request_provider_id(
+        &self,
+        provider_id: Option<ProviderId>,
+        kind: ProviderKind,
+    ) -> Result<Option<ProviderId>, &'static str> {
+        let provider_id = self.provider_id_matching_kind(provider_id, kind);
+        let is_unchecked = !self.provider_readiness_known
+            && provider_id.is_some_and(|id| self.providers.iter().all(|c| c.id != id));
+        if is_unchecked {
+            return Err(PROVIDERS_LOADING);
+        }
+        if self.needs_endpoint_choice(provider_id, kind) {
+            return Err(ENDPOINT_CHOICE_NEEDED);
+        }
+        Ok(provider_id)
+    }
+
+    /// Like [`Self::request_provider_id`], for the active chat model.
+    pub fn active_request_provider_id(&self) -> Result<Option<ProviderId>, &'static str> {
+        self.request_provider_id(self.active_provider_id, self.active_provider)
+    }
+
+    /// Returns `true` unless prompts to this provider are known to leave the user's own machine or
+    /// network. Used for the provider chat is on, so an unknown endpoint counts as local.
+    fn may_keep_prompts_local(&self, provider_id: Option<ProviderId>, kind: ProviderKind) -> bool {
+        if kind.is_local() || self.needs_endpoint_choice(provider_id, kind) {
+            return true;
         }
         self.providers
             .iter()
             .find(|c| c.kind == kind && provider_id.is_none_or(|id| c.id == id))
-            .is_none_or(|c| c.base_url.trim().is_empty() || is_private_endpoint(&c.base_url))
+            .is_some_and(|c| {
+                let url = effective_base_url(c);
+                is_private_endpoint(url)
+                    || (kind == ProviderKind::OpenAiCompatible && url.trim().is_empty())
+            })
+    }
+
+    /// Returns `true` only when prompts to this model are known to stay on the user's own machine
+    /// or network. Used for a model chat would move to, so an unknown endpoint counts as hosted.
+    fn surely_keeps_prompts_local(&self, selection: &ModelSelection) -> bool {
+        let kind = selection.provider;
+        if is_ollama_cloud_model(kind, &selection.model_id)
+            || self.needs_endpoint_choice(selection.provider_id, kind)
+        {
+            return false;
+        }
+        self.providers
+            .iter()
+            .find(|c| c.kind == kind && selection.provider_id.is_none_or(|id| c.id == id))
+            .map_or(kind.is_local(), |c| {
+                is_private_endpoint(effective_base_url(c))
+            })
     }
 
     /// Returns the online runtime that discovery found at this provider's own endpoint.
@@ -4568,11 +4666,7 @@ impl ShaleUiState {
     /// Matching by kind alone would attribute this machine's runtime to a provider that points at
     /// another one.
     fn online_runtime_for(&self, cfg: &ProviderConfig) -> Option<&DiscoveredRuntimeSummary> {
-        let endpoint = if cfg.base_url.trim().is_empty() {
-            cfg.kind.default_base_url()
-        } else {
-            cfg.base_url.as_str()
-        };
+        let endpoint = effective_base_url(cfg);
         self.discovered_runtimes
             .iter()
             .find(|r| r.online && r.kind == cfg.kind && is_same_endpoint(&r.base_url, endpoint))
@@ -4588,7 +4682,7 @@ impl ShaleUiState {
                 .models
                 .iter()
                 // Ollama lists models it forwards to its hosted service next to installed ones.
-                .find(|m| !m.id.ends_with("-cloud") && !m.id.ends_with(":cloud"))
+                .find(|m| !is_ollama_cloud_model(cfg.kind, &m.id))
                 .map(|m| (Some(cfg.id), cfg.kind, m.id.clone()))
         })
     }
@@ -4643,6 +4737,17 @@ impl ShaleUiState {
         }
     }
 
+    /// Returns the user's own selection while the fallback that displaced it is still active.
+    fn displaced_selection(&self) -> Option<&ModelSelection> {
+        let displaced = self.displaced_model_selection.as_ref()?;
+        let stand_in = &displaced.stand_in;
+        let is_active = self.active_provider == stand_in.provider
+            && self.active_model_id == stand_in.model_id
+            && self.matching_active_provider_id()
+                == self.provider_id_matching_kind(stand_in.provider_id, stand_in.provider);
+        is_active.then_some(&displaced.preferred)
+    }
+
     /// Replaces the current chat selection without touching the displaced one.
     fn set_active_model_selection(&mut self, selection: ModelSelection) {
         self.active_provider_id = selection.provider_id;
@@ -4653,7 +4758,9 @@ impl ShaleUiState {
     /// Returns `true` when the selected chat model's provider can take requests.
     #[must_use]
     pub fn is_active_provider_ready(&self) -> bool {
-        self.is_provider_ready(self.matching_active_provider_id(), self.active_provider)
+        let provider_id = self.matching_active_provider_id();
+        !self.needs_endpoint_choice(provider_id, self.active_provider)
+            && self.is_provider_ready(provider_id, self.active_provider)
     }
 
     /// Moves chat off a model whose provider is not ready and onto the first configured one,
@@ -4674,40 +4781,52 @@ impl ShaleUiState {
     }
 
     fn apply_active_model_fallback(&mut self) {
-        let provider_id = self.matching_active_provider_id();
-        let active_is_local = self.keeps_prompts_local(provider_id, self.active_provider);
-        if let Some(preferred) = self.displaced_model_selection.clone()
+        let displaced = self.displaced_selection().cloned();
+        if displaced.is_none() {
+            self.displaced_model_selection = None;
+        }
+        let current = self.active_model_selection();
+        let may_be_local = self.may_keep_prompts_local(current.provider_id, current.provider);
+        if let Some(preferred) = &displaced
             // The factory default was never chosen, so gaining a key for it is no reason to pull
             // a running session off the fallback model.
             && !preferred.is_factory_default()
             && self.is_provider_ready(preferred.provider_id, preferred.provider)
-            && (!active_is_local
-                || self.keeps_prompts_local(preferred.provider_id, preferred.provider))
+            && (!may_be_local || self.surely_keeps_prompts_local(preferred))
         {
-            self.set_active_model_selection(preferred);
+            self.set_active_model_selection(preferred.clone());
             self.displaced_model_selection = None;
             return;
         }
         if self.is_active_provider_ready() {
             return;
         }
-        let replacement = if !active_is_local {
+        let replacement = if !may_be_local {
             self.first_configured_model_selection()
-        } else if self.is_provider_unusable(provider_id, self.active_provider) {
+        } else if current.provider_id.is_none()
+            && self.needs_endpoint_choice(current.provider_id, current.provider)
+        {
+            // The model may well be running; only its endpoint is unknown. Let the notice ask.
+            None
+        } else if self.is_provider_unusable(current.provider_id, current.provider) {
             self.first_on_device_model_selection()
         } else {
             None
         };
         if let Some((provider_id, provider, model_id)) = replacement {
-            let current = self.active_model_selection();
-            self.displaced_model_selection.get_or_insert(current);
-            self.set_active_model_selection(ModelSelection {
+            let stand_in = ModelSelection {
                 provider_id,
                 provider,
                 model_id,
+            };
+            self.displaced_model_selection = Some(DisplacedSelection {
+                preferred: displaced.unwrap_or(current),
+                stand_in: stand_in.clone(),
             });
-        } else if !active_is_local && let Some(preferred) = self.displaced_model_selection.take() {
+            self.set_active_model_selection(stand_in);
+        } else if !may_be_local && let Some(preferred) = displaced {
             self.set_active_model_selection(preferred);
+            self.displaced_model_selection = None;
         }
     }
 
@@ -4737,6 +4856,9 @@ impl ShaleUiState {
         provider_id: Option<ProviderId>,
         provider: ProviderKind,
     ) -> bool {
+        if self.needs_endpoint_choice(provider_id, provider) {
+            return true;
+        }
         if self.is_provider_ready(provider_id, provider) {
             return false;
         }
@@ -4768,6 +4890,9 @@ impl ShaleUiState {
         if !self.provider_readiness_known {
             return None;
         }
+        if self.needs_endpoint_choice(provider_id, self.active_provider) {
+            return Some(ENDPOINT_CHOICE_NEEDED.to_owned());
+        }
         Some(if self.first_configured_model_selection().is_some() {
             format!("{label} has no API key. Add one, or switch model.")
         } else {
@@ -4776,10 +4901,14 @@ impl ShaleUiState {
     }
 
     /// Returns the Arena slots whose provider cannot take requests.
+    ///
+    /// Local runtimes count as reachable until a scan has reported: additional windows never
+    /// receive the result of the startup scan.
     #[must_use]
     pub fn unready_arena_targets(&self) -> Vec<ArenaTarget> {
         self.resolved_arena_targets()
             .into_iter()
+            .filter(|t| self.local_runtimes_probed || !t.provider_kind.is_local())
             .filter(|t| self.is_provider_unusable(t.provider_id, t.provider_kind))
             .collect()
     }
@@ -4801,16 +4930,14 @@ impl ShaleUiState {
     #[must_use]
     pub fn resolve_quick_ask_default_model(&self) -> (Option<ProviderId>, ProviderKind, String) {
         let active_pid = self.matching_active_provider_id();
-        if !self.active_model_id.trim().is_empty()
-            && self.is_provider_ready(active_pid, self.active_provider)
-        {
+        if !self.active_model_id.trim().is_empty() && self.is_active_provider_ready() {
             return (
                 active_pid,
                 self.active_provider,
                 self.active_model_id.clone(),
             );
         }
-        let replacement = if !self.keeps_prompts_local(active_pid, self.active_provider) {
+        let replacement = if !self.may_keep_prompts_local(active_pid, self.active_provider) {
             self.first_configured_model_selection()
         } else if self.is_provider_unusable(active_pid, self.active_provider) {
             self.first_on_device_model_selection()
@@ -5265,6 +5392,31 @@ impl ShaleUiState {
     /// Synchronizes default pre-session Arena slots from configured providers and online local
     /// runtimes unless the user has explicitly customized Arena slots.
     pub fn sync_default_arena_slots(&mut self) {
+        if self.arena_slots_customized || self.arena_session.is_some() {
+            return;
+        }
+        let targets = self.default_arena_targets();
+        // An all-local comparison keeps its prompt private. Do not add a hosted provider to it
+        // because a key was added or a runtime stopped; the user can add a column for one.
+        let adds_first_hosted_slot = !self.arena_slots.is_empty()
+            && self
+                .arena_slots
+                .iter()
+                .all(|t| self.may_keep_prompts_local(t.provider_id, t.provider_kind))
+            && !targets.iter().all(|t| {
+                self.surely_keeps_prompts_local(&ModelSelection {
+                    provider_id: t.provider_id,
+                    provider: t.provider_kind,
+                    model_id: t.model_id.clone(),
+                })
+            });
+        if !(self.provider_readiness_known && adds_first_hosted_slot) {
+            self.arena_slots = targets;
+        }
+    }
+
+    /// Picks the default Arena slots afresh, for the first time provider keys are known.
+    fn reset_default_arena_slots(&mut self) {
         if !self.arena_slots_customized && self.arena_session.is_none() {
             self.arena_slots = self.default_arena_targets();
         }
@@ -5286,12 +5438,8 @@ impl ShaleUiState {
                             slot.provider_kind == col.provider_kind && slot.model_id == col.model_id
                         })
                         .and_then(|slot| slot.provider_id)
-                        .or_else(|| {
-                            self.providers
-                                .iter()
-                                .find(|c| c.kind == col.provider_kind)
-                                .map(|c| c.id)
-                        });
+                        // A session records only kind and model.
+                        .or_else(|| self.provider_id_serving(col.provider_kind, &col.model_id));
                     ArenaTarget {
                         provider_id: matched_pid,
                         provider_kind: col.provider_kind,
@@ -6076,11 +6224,28 @@ fn is_same_endpoint(a: &str, b: &str) -> bool {
     canonical(a) == canonical(b)
 }
 
+/// Returns the URL requests to this provider use: its own, or the default of its kind.
+fn effective_base_url(cfg: &ProviderConfig) -> &str {
+    if cfg.base_url.trim().is_empty() {
+        cfg.kind.default_base_url()
+    } else {
+        &cfg.base_url
+    }
+}
+
+/// Returns `true` for a model that Ollama lists but forwards to its hosted service.
+fn is_ollama_cloud_model(kind: ProviderKind, model_id: &str) -> bool {
+    kind == ProviderKind::Ollama && (model_id.ends_with("-cloud") || model_id.ends_with(":cloud"))
+}
+
 /// Returns `true` when an endpoint URL names this machine or an address on a private network.
+///
+/// Host names follow `classify_host` in `shale-providers`: `.local`, `.lan` and names without a
+/// dot are private. Anything that is not plainly one of these counts as hosted.
 fn is_private_endpoint(url: &str) -> bool {
     let url = normalize_endpoint_url(url);
     let rest = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
     let host_port = authority.rsplit('@').next().unwrap_or_default();
     let host = match host_port.strip_prefix('[') {
         Some(v6) => v6.split(']').next().unwrap_or_default(),
@@ -6089,9 +6254,28 @@ fn is_private_endpoint(url: &str) -> bool {
     match host.parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_unspecified(),
         Ok(std::net::IpAddr::V6(ip)) => {
-            ip.is_loopback() || ip.is_unique_local() || ip.is_unspecified()
+            ip.is_loopback()
+                || ip.is_unique_local()
+                || ip.is_unspecified()
+                || ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_loopback() || v4.is_private())
         }
-        Err(_) => host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local"),
+        Err(_) => {
+            let host = host.strip_suffix('.').unwrap_or(host);
+            // URL parsers read `134744072` and `0x8080808` as the IPv4 address 8.8.8.8, and
+            // decode escapes such as `%2e`, so only a plain name may count as a LAN host.
+            let is_plain_name = !host.is_empty()
+                && host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                && !host.chars().all(|c| c.is_ascii_digit())
+                && !host.starts_with("0x");
+            is_plain_name
+                || [".localhost", ".local", ".lan"]
+                    .iter()
+                    .any(|suffix| host.ends_with(suffix))
+        }
     }
 }
 
@@ -10643,12 +10827,10 @@ mod tests {
             .cloned()
             .expect("built-in Anthropic preset");
         state.apply_preset(&preset);
-        let anthropic_id = state
-            .providers
-            .iter()
-            .find(|c| c.kind == ProviderKind::Anthropic)
-            .map(|c| c.id);
-        assert_eq!(state.active_provider_id, anthropic_id);
+        assert_eq!(
+            state.to_preferences().active_provider,
+            ProviderKind::Anthropic
+        );
 
         for _ in 0..4 {
             set_ready_providers(&mut state, &[ProviderKind::OpenAi]);
@@ -10741,6 +10923,233 @@ mod tests {
         assert_eq!(state.active_model_id, "my-local-model");
     }
 
+    /// Puts one OpenAI-compatible card in front of the others and returns its ID.
+    fn add_custom_endpoint(state: &mut ShaleUiState, base_url: &str) -> ProviderId {
+        let mut cfg = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+        cfg.base_url = base_url.into();
+        let id = cfg.id;
+        state.providers.insert(0, cfg);
+        id
+    }
+
+    fn provider_id_of(state: &ShaleUiState, kind: ProviderKind) -> Option<ProviderId> {
+        state
+            .providers
+            .iter()
+            .find(|c| c.kind == kind)
+            .map(|c| c.id)
+    }
+
+    fn compatible_models(provider_id: Option<ProviderId>, model_id: &str) -> CoreEvent {
+        CoreEvent::ModelsUpdated {
+            provider_id,
+            provider: ProviderKind::OpenAiCompatible,
+            models: vec![sample_model(model_id, ProviderKind::OpenAiCompatible)],
+        }
+    }
+
+    #[test]
+    fn saved_id_of_another_kind_is_repaired_when_providers_load_after_preferences() {
+        let mut state = ShaleUiState::default();
+        let mut engine_side = ShaleUiState::default();
+        let hosted_id = add_custom_endpoint(&mut engine_side, "https://api.example.com/v1");
+        let ollama_id = provider_id_of(&state, ProviderKind::Ollama);
+        let mut preferences = state.to_preferences();
+        preferences.active_provider_id = Some(hosted_id);
+        preferences.active_provider = ProviderKind::Ollama;
+        preferences.active_model_id = "llama3.2".into();
+
+        let load = CoreEvent::PreferencesLoaded { preferences };
+        let _ = state.apply_core_event(load.clone());
+        assert!(
+            state.active_request_provider_id().is_err(),
+            "nothing may be sent while the saved ID cannot be checked"
+        );
+
+        state.providers = engine_side.providers;
+        set_ready_providers(&mut state, &[]);
+        assert_eq!(state.active_provider_id, ollama_id);
+        assert_eq!(state.active_request_provider_id(), Ok(ollama_id));
+
+        // The opposite order ends in the same place.
+        let _ = state.apply_core_event(load);
+        assert_eq!(state.active_request_provider_id(), Ok(ollama_id));
+        assert_eq!(state.to_preferences().active_provider_id, ollama_id);
+    }
+
+    #[test]
+    fn deleted_endpoint_does_not_break_a_built_in_provider() {
+        let mut state = state_with_ready_providers(&[ProviderKind::Anthropic]);
+        let custom_id = add_custom_endpoint(&mut state, "http://127.0.0.1:8000/v1");
+        state.select_model_with_provider(Some(custom_id), ProviderKind::OpenAiCompatible, "m");
+        state.providers.retain(|c| c.id != custom_id);
+        set_ready_providers(&mut state, &[ProviderKind::Anthropic]);
+        assert!(state.active_request_provider_id().is_err());
+
+        let preset = state
+            .presets
+            .iter()
+            .find(|p| p.default_provider == Some(ProviderKind::Anthropic))
+            .cloned()
+            .expect("built-in Anthropic preset");
+        state.apply_preset(&preset);
+        assert_eq!(
+            state.active_request_provider_id(),
+            Ok(provider_id_of(&state, ProviderKind::Anthropic))
+        );
+    }
+
+    #[test]
+    fn endpoint_of_a_kind_only_selection_is_asked_for_instead_of_guessed() {
+        let mut state = state_with_ready_providers(&[]);
+        let _local_id = add_custom_endpoint(&mut state, "http://127.0.0.1:8000/v1");
+        let hosted_id = add_custom_endpoint(&mut state, "https://api.example.com/v1");
+        set_ready_providers(&mut state, &[]);
+        let _ = state.apply_core_event(compatible_models(Some(hosted_id), "llama"));
+        state.select_model(ProviderKind::Ollama, "qwen3:8b");
+
+        // A preset saved on the local server records only the kind they share.
+        let mut preset = state.presets[0].clone();
+        preset.default_provider = Some(ProviderKind::OpenAiCompatible);
+        preset.default_model = Some("llama".into());
+        state.apply_preset(&preset);
+        for _ in 0..2 {
+            assert!(state.active_request_provider_id().is_err());
+            assert!(state.active_provider_setup_notice().is_some());
+            set_ready_providers(&mut state, &[]);
+            assert_eq!(state.active_provider, ProviderKind::OpenAiCompatible);
+        }
+        assert!(
+            state
+                .request_provider_id(state.quick_ask.provider_id, state.quick_ask.provider)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn model_picked_by_name_is_linked_only_to_the_one_endpoint_that_lists_it() {
+        let mut state = state_with_ready_providers(&[]);
+        let local_id = add_custom_endpoint(&mut state, "http://127.0.0.1:8000/v1");
+        let hosted_id = add_custom_endpoint(&mut state, "https://api.example.com/v1");
+        let _ = state.apply_core_event(compatible_models(Some(local_id), "llama"));
+        state.select_model(ProviderKind::OpenAiCompatible, "llama");
+        assert_eq!(state.active_request_provider_id(), Ok(Some(local_id)));
+
+        let _ = state.apply_core_event(compatible_models(Some(hosted_id), "llama"));
+        state.select_model(ProviderKind::OpenAiCompatible, "llama");
+        assert!(state.active_request_provider_id().is_err());
+    }
+
+    #[test]
+    fn runtime_without_a_card_is_never_sent_to_another_endpoint() {
+        let mut state = state_with_ready_providers(&[]);
+        add_custom_endpoint(&mut state, "https://api.example.com/v1");
+        state.select_model_with_provider(None, ProviderKind::OpenAiCompatible, "llama");
+        set_ready_providers(&mut state, &[]);
+        assert!(state.active_request_provider_id().is_err());
+
+        state.arena_slots[0].provider_id = None;
+        state.arena_slots[0].provider_kind = ProviderKind::OpenAiCompatible;
+        assert!(
+            state
+                .unready_arena_targets()
+                .iter()
+                .any(|t| t.provider_kind == ProviderKind::OpenAiCompatible)
+        );
+    }
+
+    #[test]
+    fn preset_applied_over_a_fallback_becomes_the_saved_choice() {
+        let mut state =
+            state_with_ready_providers(&[ProviderKind::OpenAi, ProviderKind::Anthropic]);
+        state.select_model(ProviderKind::Anthropic, "claude-sonnet-4-20250514");
+        set_ready_providers(&mut state, &[ProviderKind::OpenAi]);
+        assert_eq!(state.active_provider, ProviderKind::OpenAi);
+
+        let mut preset = state.presets[0].clone();
+        preset.default_provider = Some(ProviderKind::Ollama);
+        preset.default_model = Some("qwen3:8b".into());
+        state.apply_preset(&preset);
+        assert_eq!(state.to_preferences().active_model_id, "qwen3:8b");
+        set_ready_providers(&mut state, &[ProviderKind::OpenAi, ProviderKind::Anthropic]);
+        assert_eq!(state.active_model_id, "qwen3:8b");
+    }
+
+    #[test]
+    fn hosted_choice_does_not_reclaim_a_session_from_a_lan_server() {
+        let mut state = state_with_ready_providers(&[ProviderKind::Anthropic]);
+        state.select_model(ProviderKind::Anthropic, "claude-sonnet-4-20250514");
+        let lan_id = add_custom_endpoint(&mut state, "https://gpu-box/v1");
+        let _ = state.apply_core_event(compatible_models(Some(lan_id), "llama"));
+        set_ready_providers(&mut state, &[]);
+        assert_eq!(state.active_provider_id, Some(lan_id));
+
+        set_ready_providers(&mut state, &[ProviderKind::Anthropic]);
+        assert_eq!(state.active_provider_id, Some(lan_id));
+    }
+
+    #[test]
+    fn ollama_cloud_choice_does_not_reclaim_a_local_session() {
+        let mut state = state_with_ready_providers(&[]);
+        let runtimes = |ollama_online: bool| {
+            let CoreEvent::LocalRuntimesDiscovered { mut runtimes } =
+                ollama_discovered(ollama_online, &["gpt-oss:120b-cloud"])
+            else {
+                unreachable!()
+            };
+            let mut lm_studio = runtimes[0].clone();
+            lm_studio.kind = ProviderKind::LmStudio;
+            lm_studio.base_url = ProviderKind::LmStudio.default_base_url().into();
+            lm_studio.online = true;
+            lm_studio.models = vec![sample_model("local-model", ProviderKind::LmStudio)];
+            runtimes.push(lm_studio);
+            CoreEvent::LocalRuntimesDiscovered { runtimes }
+        };
+        state.select_model(ProviderKind::Ollama, "gpt-oss:120b-cloud");
+        let _ = state.apply_core_event(runtimes(false));
+        assert_eq!(state.active_model_id, "local-model");
+
+        let _ = state.apply_core_event(runtimes(true));
+        assert_eq!(state.active_model_id, "local-model");
+    }
+
+    #[test]
+    fn arena_does_not_block_local_slots_before_any_scan_has_reported() {
+        let mut state = state_with_ready_providers(&[ProviderKind::OpenAi]);
+        state.arena_slots[0].provider_id = provider_id_of(&state, ProviderKind::Ollama);
+        state.arena_slots[0].provider_kind = ProviderKind::Ollama;
+        state.arena_slots_customized = true;
+        assert!(state.unready_arena_targets().is_empty());
+
+        let _ = state.apply_core_event(ollama_discovered(false, &[]));
+        assert_eq!(state.unready_arena_targets().len(), 1);
+    }
+
+    #[test]
+    fn all_local_arena_does_not_gain_a_hosted_column_by_itself() {
+        let mut state = ShaleUiState::default();
+        let is_local = |state: &ShaleUiState| {
+            state
+                .arena_slots
+                .iter()
+                .all(|t| t.provider_kind == ProviderKind::Ollama)
+        };
+        let _ = state.apply_core_event(ollama_discovered(true, &["qwen3:8b", "llama3.2"]));
+        set_ready_providers(&mut state, &[]);
+        assert!(is_local(&state));
+
+        set_ready_providers(&mut state, &[ProviderKind::OpenAi]);
+        assert!(is_local(&state));
+        let _ = state.apply_core_event(ollama_discovered(false, &[]));
+        assert!(is_local(&state));
+
+        // The first report still decides the defaults of a new session.
+        let mut state = ShaleUiState::default();
+        let _ = state.apply_core_event(ollama_discovered(true, &["qwen3:8b"]));
+        set_ready_providers(&mut state, &[ProviderKind::OpenAi]);
+        assert!(!is_local(&state));
+    }
+
     #[test]
     fn private_endpoints_are_told_apart_from_hosted_ones() {
         for url in [
@@ -10749,6 +11158,9 @@ mod tests {
             "http://[::1]:8000/v1",
             "http://192.168.1.5:11434",
             "http://gpu-box.local/v1",
+            "https://gpu-box/v1",
+            "https://GPU-box.lan.:8443/v1",
+            "http://[::ffff:192.168.1.5]:8000/v1",
         ] {
             assert!(is_private_endpoint(url), "{url}");
         }
@@ -10757,6 +11169,11 @@ mod tests {
             "https://localhost.example.com",
             "https://127.0.0.1@api.example.com/v1",
             "https://8.8.8.8/v1",
+            "https://134744072/v1",
+            "https://0x08080808/v1",
+            "https://api%2eexample%2ecom/v1",
+            "https://api.example.com\\.lan/v1",
+            "",
         ] {
             assert!(!is_private_endpoint(url), "{url}");
         }

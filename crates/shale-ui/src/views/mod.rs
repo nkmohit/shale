@@ -126,6 +126,12 @@ pub(crate) struct ActivePromptVarFill {
     pub(crate) inputs: Vec<Entity<InputState>>,
 }
 
+/// The provider card a chat request may be sent to; `None` lets the engine pick by kind, which
+/// is only allowed for built-in kinds.
+pub(crate) struct ChatTarget {
+    pub(crate) provider_id: Option<ProviderId>,
+}
+
 /// Root GPUI workspace view.
 pub struct ShaleRootView {
     pub state: ShaleUiState,
@@ -3786,16 +3792,31 @@ impl ShaleRootView {
         cx.notify();
     }
 
-    /// Resolves the [`ProviderId`] to attach to Quick Ask requests and promotions.
-    fn resolved_quick_ask_provider_id(&self) -> Option<ProviderId> {
+    /// Resolves the [`ProviderId`] to attach to Quick Ask requests and promotions, or the reason
+    /// not to send them.
+    fn resolved_quick_ask_provider_id(&self) -> Result<Option<ProviderId>, &'static str> {
         let provider = self.state.quick_ask.provider;
-        self.state.quick_ask.provider_id.or_else(|| {
-            if self.state.active_provider == provider {
-                self.state.active_provider_id
-            } else {
+        let provider_id = self.state.quick_ask.provider_id.or_else(|| {
+            // Two OpenAI-compatible models can belong to different endpoints.
+            (self.state.active_provider == provider && provider != ProviderKind::OpenAiCompatible)
+                .then_some(self.state.active_provider_id)
+                .flatten()
+        });
+        self.state.request_provider_id(provider_id, provider)
+    }
+
+    /// Returns the provider ID for a request with the active chat model. When there is none that
+    /// is safe to use, tells the user why and returns `None`, and nothing may be sent.
+    pub(crate) fn chat_request_target(&mut self, cx: &mut Context<Self>) -> Option<ChatTarget> {
+        match self.state.active_request_provider_id() {
+            Ok(provider_id) => Some(ChatTarget { provider_id }),
+            Err(reason) => {
+                self.state
+                    .push_notification(NotificationLevel::Warning, "Not Sent", reason);
+                cx.notify();
                 None
             }
-        })
+        }
     }
 
     /// Streams an ephemeral Quick Ask answer in place inside the Quick Ask card (#114).
@@ -3822,10 +3843,19 @@ impl ShaleRootView {
             return;
         }
 
+        let provider_id = match self.resolved_quick_ask_provider_id() {
+            Ok(provider_id) => provider_id,
+            Err(reason) => {
+                self.state.quick_ask.prompt = prompt;
+                self.state.quick_ask.error = Some(reason.into());
+                cx.notify();
+                return;
+            }
+        };
+
         let request_id = self.state.quick_ask.next_request_id.max(1);
         self.state.quick_ask.next_request_id = request_id.saturating_add(1);
         let provider = self.state.quick_ask.provider;
-        let provider_id = self.resolved_quick_ask_provider_id();
         let model_id = self.state.quick_ask.model_id.clone();
         let params = self.state.model_params.clone();
 
@@ -3881,6 +3911,17 @@ impl ShaleRootView {
             cx.notify();
             return;
         }
+        let provider_id = match self.resolved_quick_ask_provider_id() {
+            Ok(provider_id) => provider_id,
+            // A finished answer is only copied into a conversation; nothing is sent.
+            Err(_) if can_promote_answer => None,
+            Err(reason) => {
+                self.state.quick_ask.prompt = prompt;
+                self.state.quick_ask.error = Some(reason.into());
+                cx.notify();
+                return;
+            }
+        };
         self.cancel_quick_ask(cx);
         self.state.quick_ask.prompt = prompt.clone();
         let response = if can_promote_answer {
@@ -3898,7 +3939,6 @@ impl ShaleRootView {
         } else {
             None
         };
-        let provider_id = self.resolved_quick_ask_provider_id();
         let provider = self.state.quick_ask.provider;
         let model_id = self.state.quick_ask.model_id.clone();
 
@@ -5151,6 +5191,10 @@ impl ShaleRootView {
         if content.is_empty() && self.state.composer_attachments.is_empty() {
             return;
         }
+        // Checked before the composer is cleared, so a held-back prompt is not lost.
+        let Some(ChatTarget { provider_id }) = self.chat_request_target(cx) else {
+            return;
+        };
         if !bypass_budget_confirm
             && self.state.confirm_over_budget_send
             && !self.state.active_provider.is_local()
@@ -5195,7 +5239,7 @@ impl ShaleRootView {
                 target_message_id: target_id,
                 new_content: content,
                 attachments,
-                provider_id: self.state.active_provider_id,
+                provider_id,
                 provider: self.state.active_provider,
                 model_id: self.state.active_model_id.clone(),
                 params: self.state.model_params.clone(),
@@ -5215,7 +5259,7 @@ impl ShaleRootView {
                 parent_id,
                 content,
                 attachments,
-                provider_id: self.state.active_provider_id,
+                provider_id,
                 provider: self.state.active_provider,
                 model_id: self.state.active_model_id.clone(),
                 params: self.state.model_params.clone(),
@@ -5230,7 +5274,7 @@ impl ShaleRootView {
             self.state.pending_send = Some(PendingSend {
                 content,
                 attachments,
-                provider_id: self.state.active_provider_id,
+                provider_id,
                 provider: self.state.active_provider,
                 model_id: self.state.active_model_id.clone(),
                 params: self.state.model_params.clone(),
@@ -5273,12 +5317,15 @@ impl ShaleRootView {
             return;
         };
         let conversation_id = tree.conversation().id;
+        let Some(ChatTarget { provider_id }) = self.chat_request_target(cx) else {
+            return;
+        };
         self.state.begin_compaction(conversation_id);
         self.state.context_budget_popover_open = false;
         self.emit_command(AppCommand::CompactBranch {
             conversation_id,
             pivot_message_id: Some(pivot_message_id),
-            provider_id: self.state.active_provider_id,
+            provider_id,
             provider: self.state.active_provider,
             model_id: self.state.active_model_id.clone(),
             params: self.state.model_params.clone(),
@@ -5297,9 +5344,12 @@ impl ShaleRootView {
             return;
         };
         let conversation_id = tree.conversation().id;
+        let Some(ChatTarget { provider_id }) = self.chat_request_target(cx) else {
+            return;
+        };
         self.emit_command(AppCommand::RegenerateTitle {
             conversation_id,
-            provider_id: self.state.active_provider_id,
+            provider_id,
             provider: self.state.active_provider,
             model_id: self.state.active_model_id.clone(),
         });
