@@ -341,7 +341,12 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         );
     }
     for notice in location_notices {
-        initial_state.push_notification(notice.level, notice.title, notice.message);
+        initial_state.push_startup_notice(
+            notice.acknowledge_id.as_deref(),
+            notice.level,
+            notice.title,
+            notice.message,
+        );
     }
 
     let options = primary_window_options(quick_ask, cx);

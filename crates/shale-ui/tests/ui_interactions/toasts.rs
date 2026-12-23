@@ -615,3 +615,31 @@ fn toast_hover_pause_and_resume_survives_eviction_coalesce_and_expiry_shifts(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn dismissing_a_startup_notice_records_it(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.push_startup_notice(
+        Some("legacy-database:old.db"),
+        NotificationLevel::Warning,
+        "Older Database Found",
+        "old.db",
+    );
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_secs(120));
+    cx.run_until_parked();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().notifications.len(), 1);
+        window.click("toast-dismiss-0", cx);
+        assert!(view.read(cx).state().notifications.is_empty());
+    })
+    .unwrap();
+    assert!(commands.lock().unwrap().iter().any(|command| matches!(
+        command,
+        AppCommand::AcknowledgeStartupNotice { id } if id == "legacy-database:old.db"
+    )));
+}

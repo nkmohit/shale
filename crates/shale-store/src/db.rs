@@ -10,6 +10,7 @@ use shale_core::SecretStore;
 
 use crate::error::{StoreError, StoreResult};
 use crate::migrations;
+use crate::profile::{ProfileStorage, profile_storage};
 
 /// SQLite sidecar suffixes that may exist alongside the main database file.
 pub(crate) const SQLITE_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
@@ -494,37 +495,75 @@ impl std::fmt::Debug for Store {
     }
 }
 
+/// Where an earlier start may have left the default database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormerLocation {
+    /// The platform has a single default location.
+    None,
+    /// The other default location.
+    At(PathBuf),
+    /// Another location exists, but the system did not say where it is, for
+    /// example because `%APPDATA%` is on a server that cannot be reached.
+    Unresolved { location: String },
+}
+
 /// Returns the default database location (`<local data dir>/shale/shale.db`).
 ///
-/// On Windows this is `%LOCALAPPDATA%\shale\shale.db`. The roaming `%APPDATA%`
-/// directory is unsuitable: it is copied between machines at logon and logoff,
-/// and can be redirected to a network share, where WAL mode is unsafe.
+/// On Windows this is `%LOCALAPPDATA%\shale\shale.db`, because `%APPDATA%` can
+/// be redirected to a network share, where WAL mode is unsafe. If the user has a
+/// roaming, mandatory or temporary profile, it is `%APPDATA%\shale\shale.db`
+/// instead: Windows can delete the local directory of such a profile at
+/// sign-out, which would destroy the only copy of the history.
 ///
 /// Returns `None` when the platform exposes no per-user data directory.
 #[must_use]
 pub fn default_db_path() -> Option<PathBuf> {
-    default_db_paths(dirs::data_local_dir(), dirs::data_dir()).0
+    default_database_locations()
+        .ok()
+        .flatten()
+        .map(|(path, _)| path)
 }
 
-/// Returns the location that earlier versions used by default, when it differs
-/// from [`default_db_path`]. Only Windows has a separate roaming directory.
-#[must_use]
-pub fn legacy_default_db_path() -> Option<PathBuf> {
-    default_db_paths(dirs::data_local_dir(), dirs::data_dir()).1
+/// Returns [`default_db_path`] and the location that another version, or the same
+/// version under another kind of profile, uses by default.
+///
+/// Fails when Windows does not name the directory that should hold the database.
+pub(crate) fn default_database_locations() -> StoreResult<Option<(PathBuf, FormerLocation)>> {
+    let (local, roaming) = (dirs::data_local_dir(), dirs::data_dir());
+    if cfg!(windows) {
+        windows_database_locations(local, roaming, profile_storage()).map(Some)
+    } else {
+        Ok(local.map(|dir| (database_in(&dir), FormerLocation::None)))
+    }
 }
 
-/// Derives the current and the former default database path from the platform's
-/// local and roaming data directories.
-fn default_db_paths(
-    local_data_dir: Option<PathBuf>,
-    roaming_data_dir: Option<PathBuf>,
-) -> (Option<PathBuf>, Option<PathBuf>) {
-    let db_in = |dir: PathBuf| dir.join("shale").join("shale.db");
-    let current = local_data_dir.map(db_in);
-    let legacy = roaming_data_dir
-        .map(db_in)
-        .filter(|legacy| current.as_ref() != Some(legacy));
-    (current, legacy)
+fn database_in(data_dir: &Path) -> PathBuf {
+    data_dir.join("shale").join("shale.db")
+}
+
+fn windows_database_locations(
+    local: Option<PathBuf>,
+    roaming: Option<PathBuf>,
+    profile: ProfileStorage,
+) -> StoreResult<(PathBuf, FormerLocation)> {
+    let local = (local, "%LOCALAPPDATA%");
+    let roaming = (roaming, "%APPDATA%");
+    let ((current, current_name), (former, former_name)) = match profile {
+        ProfileStorage::KeepsLocalFiles => (local, roaming),
+        ProfileStorage::MayDeleteLocalFiles => (roaming, local),
+    };
+    let current = current.ok_or_else(|| StoreError::DatabaseUnreachable {
+        location: format!("{current_name}\\shale\\shale.db"),
+        reason: "Windows did not return this folder".to_owned(),
+    })?;
+    let former = match former {
+        Some(dir) if dir == current => FormerLocation::None,
+        Some(dir) => FormerLocation::At(database_in(&dir)),
+        None => FormerLocation::Unresolved {
+            location: format!("{former_name}\\shale\\shale.db"),
+        },
+    };
+    Ok((database_in(&current), former))
 }
 
 impl Store {
@@ -562,15 +601,16 @@ impl Store {
     }
 
     /// Opens the database at [`default_db_path`], first moving one left at the
-    /// former default location (see [`crate::relocate`]).
+    /// other default location (see [`crate::relocate`]).
     pub fn open_default(secrets: Arc<dyn SecretStore>) -> StoreResult<Self> {
-        let database = crate::relocate::prepare_default_database().ok_or_else(|| {
+        let prepared = crate::relocate::prepare_default_database()?.ok_or_else(|| {
             StoreError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "no per-user data directory available on this platform",
             ))
         })?;
-        Self::open(database.path, secrets)
+        // `prepared` keeps other processes from moving the file until it is open.
+        Self::open(&prepared.database.path, secrets)
     }
 
     fn init(
@@ -747,41 +787,81 @@ mod tests {
     use shale_core::{Conversation, Message, MessageStatus, ProviderKind, TokenUsage};
     use tempfile::tempdir;
 
-    use super::{Store, default_db_path, default_db_paths, legacy_default_db_path};
-    use crate::MemorySecretStore;
+    use super::{
+        FormerLocation, ProfileStorage, Store, database_in, default_database_locations,
+        default_db_path, profile_storage, windows_database_locations,
+    };
+    use crate::{MemorySecretStore, StoreError};
 
     #[test]
-    fn default_db_path_uses_the_local_data_directory() {
-        let expected = dirs::data_local_dir().map(|dir| dir.join("shale").join("shale.db"));
-        assert_eq!(default_db_path(), expected);
-
-        // Windows has two directories: the roaming one is only a move source.
-        let local = std::path::PathBuf::from("AppData/Local");
-        let roaming = std::path::PathBuf::from("AppData/Roaming");
+    fn default_database_locations_follow_the_platform() {
+        let local = dirs::data_local_dir().expect("local data directory");
+        let roaming = dirs::data_dir().expect("data directory");
+        let expected = if cfg!(windows) {
+            assert_ne!(local, roaming);
+            match profile_storage() {
+                ProfileStorage::KeepsLocalFiles => (local, FormerLocation::At(roaming)),
+                ProfileStorage::MayDeleteLocalFiles => (roaming, FormerLocation::At(local)),
+            }
+        } else {
+            assert_eq!(profile_storage(), ProfileStorage::KeepsLocalFiles);
+            (local, FormerLocation::None)
+        };
+        let former = match expected.1 {
+            FormerLocation::At(dir) => FormerLocation::At(database_in(&dir)),
+            other => other,
+        };
+        let current = database_in(&expected.0);
+        assert_eq!(default_db_path(), Some(current.clone()));
         assert_eq!(
-            default_db_paths(Some(local.clone()), Some(roaming.clone())),
-            (
-                Some(local.join("shale").join("shale.db")),
-                Some(roaming.join("shale").join("shale.db")),
-            )
-        );
-        // macOS and Linux have one, so there is nothing to move.
-        assert_eq!(
-            default_db_paths(Some(local.clone()), Some(local.clone())),
-            (Some(local.join("shale").join("shale.db")), None)
+            default_database_locations().unwrap(),
+            Some((current, former))
         );
     }
 
     #[test]
-    fn only_windows_has_a_former_default_db_path() {
-        let legacy = legacy_default_db_path();
-        if cfg!(windows) {
-            let roaming = dirs::data_dir().map(|dir| dir.join("shale").join("shale.db"));
-            assert!(legacy.is_some());
-            assert_eq!(legacy, roaming);
-        } else {
-            assert_eq!(legacy, None);
-        }
+    fn windows_default_never_uses_a_folder_that_sign_out_may_delete() {
+        let local = std::path::PathBuf::from("AppData/Local");
+        let roaming = std::path::PathBuf::from("AppData/Roaming");
+        let locations = |local: Option<&std::path::PathBuf>, roaming: Option<&_>, profile| {
+            windows_database_locations(local.cloned(), roaming.cloned(), profile)
+        };
+
+        assert_eq!(
+            locations(
+                Some(&local),
+                Some(&roaming),
+                ProfileStorage::KeepsLocalFiles
+            )
+            .unwrap(),
+            (
+                database_in(&local),
+                FormerLocation::At(database_in(&roaming))
+            )
+        );
+        assert_eq!(
+            locations(
+                Some(&local),
+                Some(&roaming),
+                ProfileStorage::MayDeleteLocalFiles
+            )
+            .unwrap(),
+            (
+                database_in(&roaming),
+                FormerLocation::At(database_in(&local))
+            )
+        );
+
+        // Windows names no folder while its server is unreachable. That is not
+        // the same as having no such folder.
+        let (current, former) =
+            locations(Some(&local), None, ProfileStorage::KeepsLocalFiles).unwrap();
+        assert_eq!(current, database_in(&local));
+        assert!(matches!(former, FormerLocation::Unresolved { .. }));
+        assert!(matches!(
+            locations(Some(&local), None, ProfileStorage::MayDeleteLocalFiles),
+            Err(StoreError::DatabaseUnreachable { .. })
+        ));
     }
 
     #[test]

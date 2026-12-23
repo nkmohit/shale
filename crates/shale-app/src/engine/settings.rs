@@ -9,7 +9,7 @@ use shale_core::{
 };
 use shale_providers::{UpdateChecker, UpdateStatus};
 
-use crate::cli::APP_VERSION;
+use crate::cli::{APP_VERSION, acknowledge_startup_notice};
 
 use super::mcp::reconcile_mcp_always_allow_from_preferences;
 use super::*;
@@ -192,6 +192,17 @@ pub(super) async fn handle_delete_prompt_template(state: &Arc<EngineState>, comm
             );
         }
         Err(err) => tracing::error!(error = %err, "delete prompt template panicked"),
+    }
+}
+
+pub(super) async fn handle_acknowledge_startup_notice(state: &Arc<EngineState>, id: String) {
+    let store = Arc::clone(&state.store);
+    let saved = tokio::task::spawn_blocking(move || acknowledge_startup_notice(&store, &id)).await;
+    match saved {
+        Ok(Ok(())) => {}
+        // The only consequence is that the notice returns at the next start.
+        Ok(Err(err)) => tracing::warn!(error = %err, "failed to save a dismissed notice"),
+        Err(err) => tracing::warn!(error = %err, "saving a dismissed notice did not finish"),
     }
 }
 
