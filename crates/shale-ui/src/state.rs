@@ -3156,6 +3156,16 @@ impl ShaleUiState {
                 self.search_hits = hits;
                 self.search_elapsed_ms = elapsed_ms;
             }
+            CoreEvent::SearchFailed {
+                window_id,
+                request_seq,
+                message,
+            } => {
+                if window_id != self.window_id || request_seq < self.search_request_seq {
+                    return effect;
+                }
+                self.push_notification(NotificationLevel::Error, "Search Failed", message);
+            }
             CoreEvent::ModelsUpdated {
                 provider_id,
                 provider,
@@ -6628,7 +6638,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
             conversation_id: active_conv_id,
             conversation_title: "GPUI Virtualized Scroll & MCP Tools".into(),
             message_id: a1_main_id,
-            snippet: "Use `MessageScroller` backed by GPUI's `ListState` (`FollowMode::Tail`) for 10,000-message <mark>virtualized</mark> scrolling at 120 FPS...".into(),
+            snippet: "Use `MessageScroller` backed by GPUI's `ListState` (`FollowMode::Tail`) for 10,000-message \u{E000}virtualized\u{E001} scrolling at 120 FPS...".into(),
             role: Role::Assistant,
             created_at: now - Duration::minutes(38),
         },
@@ -6636,7 +6646,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
             conversation_id: active_conv_id,
             conversation_title: "GPUI Virtualized Scroll & MCP Tools".into(),
             message_id: u1_id,
-            snippet: "How should we structure variable-height <mark>virtualized</mark> message rendering in GPUI without layout jitter during streaming?".into(),
+            snippet: "How should we structure variable-height \u{E000}virtualized\u{E001} message rendering in GPUI without layout jitter during streaming?".into(),
             role: Role::User,
             created_at: now - Duration::minutes(41),
         },
@@ -6644,7 +6654,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
             conversation_id: conversations[1].id,
             conversation_title: "Full-Text Ranking & Snippets".into(),
             message_id: MessageId::new(),
-            snippet: "```sql\nSELECT message_id, bm25(messages_fts) FROM messages_fts WHERE messages_fts MATCH '<mark>virtualized</mark>' LIMIT 50;\n```".into(),
+            snippet: "```sql\nSELECT message_id, bm25(messages_fts) FROM messages_fts WHERE messages_fts MATCH '\u{E000}virtualized\u{E001}' LIMIT 50;\n```".into(),
             role: Role::Assistant,
             created_at: now - Duration::minutes(35),
         },
@@ -6652,7 +6662,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
             conversation_id: conversations[2].id,
             conversation_title: "Arena 4-Column Synced Scroll".into(),
             message_id: MessageId::new(),
-            snippet: "Can we proportionally sync scroll offsets across all four <mark>virtualized</mark> Arena columns without feedback loops?".into(),
+            snippet: "Can we proportionally sync scroll offsets across all four \u{E000}virtualized\u{E001} Arena columns without feedback loops?".into(),
             role: Role::User,
             created_at: now - Duration::hours(2),
         },
@@ -9776,6 +9786,28 @@ mod tests {
             tree: Box::new(tree2),
         });
         assert!(state.message_text_cache.borrow().entries.is_empty());
+    }
+
+    #[test]
+    fn search_failure_is_reported_only_for_the_latest_search_of_its_window() {
+        let mut searching = ShaleUiState::default();
+        let mut other = ShaleUiState::default();
+        let _ = searching.begin_global_search("alpha".into(), 50);
+        let _ = searching.begin_global_search("alpha2".into(), 50);
+        let failure = |request_seq| CoreEvent::SearchFailed {
+            window_id: searching.window_id,
+            request_seq,
+            message: "disk I/O error".into(),
+        };
+        let (stale, latest) = (failure(1), failure(2));
+
+        other.apply_core_event(latest.clone());
+        assert!(other.notifications.is_empty());
+        searching.apply_core_event(stale);
+        assert!(searching.notifications.is_empty());
+        searching.apply_core_event(latest);
+        assert_eq!(searching.notifications.len(), 1);
+        assert_eq!(searching.notifications[0].title, "Search Failed");
     }
 
     #[test]

@@ -4,24 +4,21 @@
 //! into a conjunction of quoted phrases so operators and punctuation (`"`, `*`,
 //! `-`, `:`, `OR`, `NEAR(`, parentheses, …) can never raise an FTS5 syntax error.
 
+use std::ops::Range;
 use std::time::Instant;
 
 use rusqlite::params;
 use shale_core::SearchHit;
+pub use shale_core::{SNIPPET_CLOSE, SNIPPET_OPEN};
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 use crate::repo::{enum_from_string, from_micros};
 
-/// Marker inserted before a matched term in [`SearchHit::snippet`].
-pub const SNIPPET_OPEN: &str = "<mark>";
-/// Marker inserted after a matched term in [`SearchHit::snippet`].
-pub const SNIPPET_CLOSE: &str = "</mark>";
-
 /// Maximum number of terms honoured in a single query.
 const MAX_TERMS: usize = 16;
 /// Maximum number of snippet tokens.
-const SNIPPET_TOKENS: u32 = 18;
+const SNIPPET_TOKENS: usize = 18;
 /// Maximum number of Unicode scalar values in [`SearchHit::snippet`],
 /// including ellipses and highlight markers.
 pub const SNIPPET_MAX_CHARS: usize = 240;
@@ -108,45 +105,48 @@ impl Store {
         }
         let limit_sql = i64::try_from(limit).unwrap_or(i64::MAX);
 
-        let highlight_terms = extract_highlight_terms(query);
-
         let hits = self.with_read_conn(|conn| {
             let mut stmt = conn.prepare_cached(
                 "WITH top_hits AS MATERIALIZED (
-                     SELECT rowid AS fts_rowid, rank AS fts_rank
+                     SELECT rowid AS fts_rowid, rank AS fts_rank,
+                            highlight(messages_fts, 0, ?3, ?4) AS highlighted
                      FROM messages_fts
                      WHERE messages_fts MATCH ?1
                      ORDER BY rank
                      LIMIT ?2
                  )
                  SELECT m.id, m.conversation_id, c.title,
-                        m.content, m.role, m.created_at
+                        m.content, m.role, m.created_at, t.highlighted
                  FROM top_hits t
                  JOIN messages m ON m.seq = t.fts_rowid
                  JOIN conversations c ON c.id = m.conversation_id
                  ORDER BY t.fts_rank ASC",
             )?;
             let rows = stmt
-                .query_map(params![expr, limit_sql], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, i64>(5)?,
-                    ))
-                })?
+                .query_map(
+                    params![
+                        expr,
+                        limit_sql,
+                        SNIPPET_OPEN.to_string(),
+                        SNIPPET_CLOSE.to_string()
+                    ],
+                    |r| {
+                        // Built per row, so only one message's text is held at a time.
+                        let content = r.get_ref(3)?.as_str()?;
+                        let matches = highlighted_ranges(content, r.get_ref(6)?.as_str()?);
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            build_highlighted_snippet(content, &matches),
+                            r.get::<_, String>(4)?,
+                            r.get::<_, i64>(5)?,
+                        ))
+                    },
+                )?
                 .collect::<Result<Vec<_>, _>>()?;
             let mut hits = Vec::with_capacity(rows.len());
-            for (message_id, conversation_id, title, content, role, created) in rows {
-                let snippet = build_highlighted_snippet(
-                    &content,
-                    &highlight_terms,
-                    SNIPPET_OPEN,
-                    SNIPPET_CLOSE,
-                    SNIPPET_TOKENS as usize,
-                );
+            for (message_id, conversation_id, title, snippet, role, created) in rows {
                 hits.push(SearchHit {
                     conversation_id: conversation_id
                         .parse()
@@ -178,54 +178,33 @@ impl Store {
     }
 }
 
-fn extract_highlight_terms(query: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for raw in query.split_whitespace() {
-        let trimmed = raw.trim_matches('"').trim_end_matches('*');
-        for part in trimmed.split(|c: char| !c.is_alphanumeric() && c != '_') {
-            if !part.is_empty() {
-                out.push(part.to_lowercase());
-            }
+/// Returns the byte ranges of `content` that `highlighted` encloses in
+/// [`SNIPPET_OPEN`] and [`SNIPPET_CLOSE`].
+///
+/// `highlighted` is the output of FTS5 `highlight()`, so these are the tokens the
+/// index matched, with its own stemming, case and diacritics rules. Both strings
+/// are walked together, and a character is only taken for a marker if it is not the
+/// next one of `content`. Text that contains the marker characters itself
+/// therefore cannot shift a range, and separators that only the indexed copy has
+/// are skipped.
+fn highlighted_ranges(content: &str, highlighted: &str) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut open: Option<usize> = None;
+    let mut rest = content;
+    for c in highlighted.chars() {
+        let pos = content.len() - rest.len();
+        if let Some(after) = rest.strip_prefix(c) {
+            rest = after;
+        } else if c == SNIPPET_OPEN {
+            open = Some(pos);
+        } else if c == SNIPPET_CLOSE
+            && let Some(start) = open.take()
+            && start < pos
+        {
+            ranges.push(start..pos);
         }
     }
-    out
-}
-
-fn word_matches_terms(word_lower: &str, terms: &[String]) -> bool {
-    terms.iter().any(|t| {
-        word_lower == t
-            || word_lower.starts_with(t.as_str())
-            || (t.len() >= 4 && word_lower.len() >= 4 && t.starts_with(word_lower))
-    })
-}
-
-fn token_matches_terms(token: &str, terms: &[String], max_term_chars: usize) -> bool {
-    if terms.is_empty() || max_term_chars == 0 {
-        return false;
-    }
-    let cleaned: String = token
-        .chars()
-        .filter(|c| c.is_alphanumeric() || *c == '_')
-        .take(max_term_chars + 1)
-        .flat_map(char::to_lowercase)
-        .collect();
-    !cleaned.is_empty() && word_matches_terms(&cleaned, terms)
-}
-
-fn exceeds_char_budget(words: &[&str], budget: usize) -> bool {
-    let mut total = 0usize;
-    for (i, w) in words.iter().enumerate() {
-        if i > 0 {
-            total += 1;
-        }
-        for _ in w.chars() {
-            total += 1;
-            if total > budget {
-                return true;
-            }
-        }
-    }
-    false
+    ranges
 }
 
 /// Returns `(byte_len, char_count)` for the longest prefix of `s` containing at
@@ -260,292 +239,97 @@ fn take_suffix_chars(s: &str, max_chars: usize) -> (usize, usize) {
     (0, count)
 }
 
-fn collapse_whitespace(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut in_ws = false;
-    for ch in s.chars() {
-        if ch.is_whitespace() {
-            if !in_ws {
-                out.push(' ');
-                in_ws = true;
+/// Renders `content[window]` on one line, with every range of `matches` inside it
+/// enclosed in markers and an ellipsis on each side where text was cut off.
+/// `matches` must be sorted and must not overlap.
+fn render_snippet(content: &str, window: Range<usize>, matches: &[Range<usize>]) -> String {
+    let mut out = String::with_capacity(window.len() + 16);
+    if !content[..window.start].trim().is_empty() {
+        out.push('…');
+    }
+    let mut upcoming = matches.iter();
+    let mut current = upcoming.next();
+    let mut is_open = false;
+    let mut wrote_text = false;
+    let mut pending_space = false;
+    for (offset, c) in content[window.clone()].char_indices() {
+        let pos = window.start + offset;
+        while current.is_some_and(|m| m.end <= pos) {
+            if std::mem::take(&mut is_open) {
+                out.push(SNIPPET_CLOSE);
             }
-        } else {
-            out.push(ch);
-            in_ws = false;
+            current = upcoming.next();
         }
-    }
-    out
-}
-
-fn narrow_run_match(run: &str, terms: &[String], max_term_chars: usize) -> (usize, usize) {
-    let max_whole_word = max_term_chars.saturating_add(16);
-    let (prefix_bytes, prefix_chars) = take_prefix_chars(run, max_whole_word + 1);
-    if prefix_chars <= max_whole_word {
-        return (0, run.len());
-    }
-    let (probe_bytes, _) = take_prefix_chars(&run[..prefix_bytes], max_term_chars + 4);
-    find_substring_match_bytes(&run[..probe_bytes], terms).unwrap_or((0, probe_bytes))
-}
-
-fn find_token_run_match(
-    s: &str,
-    terms: &[String],
-    max_term_chars: usize,
-    include_underscore: bool,
-) -> Option<(usize, usize)> {
-    let is_token_char = |c: char| c.is_alphanumeric() || (include_underscore && c == '_');
-    let mut run_start: Option<usize> = None;
-    for (idx, ch) in s.char_indices() {
-        if is_token_char(ch) {
-            if run_start.is_none() {
-                run_start = Some(idx);
-            }
-        } else if let Some(start) = run_start.take() {
-            let run = &s[start..idx];
-            if token_matches_terms(run, terms, max_term_chars) {
-                let (sub_start, sub_end) = narrow_run_match(run, terms, max_term_chars);
-                return Some((start + sub_start, start + sub_end));
-            }
-        }
-    }
-    if let Some(start) = run_start {
-        let run = &s[start..];
-        if token_matches_terms(run, terms, max_term_chars) {
-            let (sub_start, sub_end) = narrow_run_match(run, terms, max_term_chars);
-            return Some((start + sub_start, start + sub_end));
-        }
-    }
-    None
-}
-
-/// Finds the byte span `(start, end)` in `s` of the earliest case-insensitive
-/// substring match for any non-empty term in `terms`.
-/// Returned offsets are guaranteed to lie on valid UTF-8 char boundaries in `s`.
-fn find_substring_match_bytes(s: &str, terms: &[String]) -> Option<(usize, usize)> {
-    if terms.is_empty() || s.is_empty() {
-        return None;
-    }
-    if s.is_ascii() {
-        let lower = s.to_ascii_lowercase();
-        let mut best: Option<(usize, usize)> = None;
-        for term in terms {
-            if term.is_empty() {
-                continue;
-            }
-            if let Some(pos) = lower.find(term.as_str()) {
-                let end = pos + term.len();
-                if best.is_none_or(|(b, _)| pos < b) {
-                    best = Some((pos, end));
-                }
-            }
-        }
-        return best;
-    }
-
-    let mut lower = String::with_capacity(s.len());
-    let mut orig_spans: Vec<(usize, usize)> = Vec::with_capacity(s.len());
-    for (orig_start, ch) in s.char_indices() {
-        let orig_end = orig_start + ch.len_utf8();
-        for lc in ch.to_lowercase() {
-            let mut buf = [0u8; 4];
-            let encoded = lc.encode_utf8(&mut buf);
-            lower.push_str(encoded);
-            for _ in 0..encoded.len() {
-                orig_spans.push((orig_start, orig_end));
-            }
-        }
-    }
-    let mut best: Option<(usize, usize)> = None;
-    for term in terms {
-        if term.is_empty() {
+        if c.is_whitespace() {
+            pending_space = wrote_text;
             continue;
         }
-        if let Some(pos) = lower.find(term.as_str()) {
-            let end_byte = pos + term.len();
-            if let (Some(&(orig_start, _)), Some(&(_, orig_end))) = (
-                orig_spans.get(pos),
-                end_byte.checked_sub(1).and_then(|i| orig_spans.get(i)),
-            ) && orig_start < orig_end
-                && best.is_none_or(|(b, _)| orig_start < b)
-            {
-                best = Some((orig_start, orig_end));
-            }
+        // The text's own marker characters would be read as match boundaries.
+        if matches!(c, SNIPPET_OPEN | SNIPPET_CLOSE) {
+            continue;
         }
-    }
-    best
-}
-
-fn find_match_span(s: &str, terms: &[String], max_term_chars: usize) -> Option<(usize, usize)> {
-    if terms.is_empty() || s.is_empty() {
-        return None;
-    }
-    find_token_run_match(s, terms, max_term_chars, true)
-        .or_else(|| find_token_run_match(s, terms, max_term_chars, false))
-        .or_else(|| find_substring_match_bytes(s, terms))
-}
-
-fn build_char_bounded_snippet(
-    content: &str,
-    terms: &[String],
-    max_term_chars: usize,
-    open_tag: &str,
-    close_tag: &str,
-    max_chars: usize,
-) -> String {
-    if max_chars == 0 || content.trim().is_empty() {
-        return String::new();
-    }
-    let tag_chars = open_tag.chars().count() + close_tag.chars().count();
-    let match_span = find_match_span(content, terms, max_term_chars);
-
-    if let Some((match_start, raw_match_end)) = match_span
-        && max_chars > tag_chars + 2
-    {
-        let content_budget = max_chars - 2 - tag_chars;
-        let (clamped_len, match_chars) =
-            take_prefix_chars(&content[match_start..raw_match_end], content_budget);
-        let match_end = match_start + clamped_len;
-        let context_budget = content_budget.saturating_sub(match_chars);
-
-        let desired_left = context_budget / 2;
-        let (mut win_start, left_taken) = take_suffix_chars(&content[..match_start], desired_left);
-        let desired_right = context_budget.saturating_sub(left_taken);
-        let (right_len, right_taken) = take_prefix_chars(&content[match_end..], desired_right);
-        let win_end = match_end + right_len;
-
-        let leftover = context_budget.saturating_sub(left_taken + right_taken);
-        if leftover > 0 && win_start > 0 {
-            let (extra_start, _) = take_suffix_chars(&content[..win_start], leftover);
-            win_start = extra_start;
+        if std::mem::take(&mut pending_space) {
+            out.push(' ');
         }
-
-        let truncated_left = !content[..win_start].trim().is_empty();
-        let truncated_right = !content[win_end..].trim().is_empty();
-
-        let left_collapsed = collapse_whitespace(&content[win_start..match_start]);
-        let left = left_collapsed.trim_start();
-        let matched = collapse_whitespace(&content[match_start..match_end]);
-        let right_collapsed = collapse_whitespace(&content[match_end..win_end]);
-        let right = right_collapsed.trim_end();
-
-        let mut out = String::with_capacity(
-            left.len() + matched.len() + right.len() + open_tag.len() + close_tag.len() + 6,
-        );
-        if truncated_left {
-            out.push('…');
+        if !is_open && current.is_some_and(|m| m.contains(&pos)) {
+            out.push(SNIPPET_OPEN);
+            is_open = true;
         }
-        out.push_str(left);
-        out.push_str(open_tag);
-        out.push_str(&matched);
-        out.push_str(close_tag);
-        out.push_str(right);
-        if truncated_right {
-            out.push('…');
-        }
-        return out;
+        out.push(c);
+        wrote_text = true;
     }
-
-    let trimmed = content.trim();
-    let (prefix_bytes, _) = take_prefix_chars(trimmed, max_chars);
-    if prefix_bytes == trimmed.len() {
-        return collapse_whitespace(trimmed);
+    if is_open {
+        out.push(SNIPPET_CLOSE);
     }
-    let budget = max_chars.saturating_sub(1);
-    let (cut_bytes, _) = take_prefix_chars(trimmed, budget);
-    let mut out = collapse_whitespace(trimmed[..cut_bytes].trim_end());
-    out.push('…');
+    if !content[window.end..].trim().is_empty() {
+        out.push('…');
+    }
     out
 }
 
-fn build_highlighted_snippet(
-    content: &str,
-    terms: &[String],
-    open_tag: &str,
-    close_tag: &str,
-    max_tokens: usize,
-) -> String {
-    build_highlighted_snippet_bounded(
-        content,
-        terms,
-        open_tag,
-        close_tag,
-        max_tokens,
-        SNIPPET_MAX_CHARS,
-    )
-}
-
-fn build_highlighted_snippet_bounded(
-    content: &str,
-    terms: &[String],
-    open_tag: &str,
-    close_tag: &str,
-    max_tokens: usize,
-    max_chars: usize,
-) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let words: Vec<&str> = content.split_whitespace().collect();
+/// Builds an excerpt of at most [`SNIPPET_MAX_CHARS`] around the first of
+/// `matches`, or of the beginning of `content` if there is none.
+fn build_highlighted_snippet(content: &str, matches: &[Range<usize>]) -> String {
+    let words: Vec<Range<usize>> = content
+        .split_whitespace()
+        .map(|word| {
+            let start = word.as_ptr() as usize - content.as_ptr() as usize;
+            start..start + word.len()
+        })
+        .collect();
     if words.is_empty() {
         return String::new();
     }
-    let max_term_chars = terms.iter().map(|t| t.chars().count()).max().unwrap_or(0);
-    let window = max_tokens.max(1);
+    let text_start = words[0].start;
+    let first = matches.first().cloned().unwrap_or(text_start..text_start);
 
-    let first_match = words
-        .iter()
-        .position(|w| token_matches_terms(w, terms, max_term_chars));
-
-    if let Some(match_idx) = first_match {
-        let half = window / 3;
-        let start = match_idx.saturating_sub(half);
-        let end = (start + window).min(words.len());
-        let start = end.saturating_sub(window);
-
-        if !exceeds_char_budget(&words[start..end], max_chars) {
-            let mut out = String::with_capacity(window * 10);
-            if start > 0 {
-                out.push('…');
-            }
-            for (idx, word) in words[start..end].iter().enumerate() {
-                if idx > 0 {
-                    out.push(' ');
-                }
-                if token_matches_terms(word, terms, max_term_chars) {
-                    out.push_str(open_tag);
-                    out.push_str(word);
-                    out.push_str(close_tag);
-                } else {
-                    out.push_str(word);
-                }
-            }
-            if end < words.len() {
-                out.push('…');
-            }
-            if out.chars().count() <= max_chars {
-                return out;
-            }
-        }
-    } else if !exceeds_char_budget(&words[..window.min(words.len())], max_chars)
-        && find_match_span(content, terms, max_term_chars).is_none()
-    {
-        let end = window.min(words.len());
-        let mut out = words[..end].join(" ");
-        if end < words.len() {
-            out.push('…');
-        }
-        if out.chars().count() <= max_chars {
-            return out;
+    // Whole words, when they fit.
+    let match_word = words.partition_point(|word| word.end <= first.start);
+    let end = (match_word.saturating_sub(SNIPPET_TOKENS / 3) + SNIPPET_TOKENS).min(words.len());
+    let start = end.saturating_sub(SNIPPET_TOKENS);
+    let word_bytes: usize = words[start..end].iter().map(Range::len).sum();
+    // No character is longer than 4 bytes, so more than this cannot fit.
+    if word_bytes <= SNIPPET_MAX_CHARS * 4 {
+        let snippet = render_snippet(content, words[start].start..words[end - 1].end, matches);
+        if snippet.chars().count() <= SNIPPET_MAX_CHARS {
+            return snippet;
         }
     }
 
-    build_char_bounded_snippet(
+    // Otherwise a window of characters centred on the first match, less two
+    // ellipses and two markers.
+    let budget = SNIPPET_MAX_CHARS - 4;
+    let (match_len, match_chars) = take_prefix_chars(&content[first.clone()], budget);
+    let shown_match = first.start..first.start + match_len;
+    let context = budget - match_chars;
+    let (_, left_chars) = take_suffix_chars(&content[..shown_match.start], context / 2);
+    let (right_len, right_chars) =
+        take_prefix_chars(&content[shown_match.end..], context - left_chars);
+    let (window_start, _) = take_suffix_chars(&content[..shown_match.start], context - right_chars);
+    render_snippet(
         content,
-        terms,
-        max_term_chars,
-        open_tag,
-        close_tag,
-        max_chars,
+        window_start..shown_match.end + right_len,
+        std::slice::from_ref(&shown_match),
     )
 }
 
@@ -556,8 +340,8 @@ fn elapsed_ms(started: Instant) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        SNIPPET_CLOSE, SNIPPET_MAX_CHARS, SNIPPET_OPEN, SNIPPET_TOKENS, build_highlighted_snippet,
-        extract_highlight_terms, sanitize_fts_query,
+        SNIPPET_CLOSE, SNIPPET_MAX_CHARS, SNIPPET_OPEN, build_highlighted_snippet,
+        highlighted_ranges, sanitize_fts_query,
     };
 
     #[test]
@@ -597,46 +381,52 @@ mod tests {
 
     #[test]
     fn snippet_caps_whitespace_free_and_unicode_blobs() {
+        let marked_needle = format!("{SNIPPET_OPEN}needle{SNIPPET_CLOSE}");
         let ascii_blob = format!("{}-needle-{}", "a".repeat(10_000), "b".repeat(10_000));
-        let terms = extract_highlight_terms("needle");
-        let snippet = build_highlighted_snippet(
-            &ascii_blob,
-            &terms,
-            SNIPPET_OPEN,
-            SNIPPET_CLOSE,
-            SNIPPET_TOKENS as usize,
-        );
-        assert!(snippet.chars().count() <= SNIPPET_MAX_CHARS);
-        assert!(snippet.starts_with('…'));
-        assert!(snippet.ends_with('…'));
-        assert!(snippet.contains("<mark>needle</mark>"));
-
         // CJK + emoji + Turkish capital dotted I (case folding changes UTF-8 byte length).
         let unicode_blob = format!(
             "{}İstanbul🚀needle{}",
             "漢".repeat(4_000),
             "語".repeat(4_000)
         );
-        let snippet = build_highlighted_snippet(
-            &unicode_blob,
-            &terms,
-            SNIPPET_OPEN,
-            SNIPPET_CLOSE,
-            SNIPPET_TOKENS as usize,
-        );
-        assert!(snippet.chars().count() <= SNIPPET_MAX_CHARS);
-        assert!(snippet.contains("<mark>needle</mark>"));
+        for blob in [&ascii_blob, &unicode_blob] {
+            let start = blob.find("needle").unwrap();
+            let snippet =
+                build_highlighted_snippet(blob, std::slice::from_ref(&(start..start + 6)));
+            assert!(snippet.chars().count() <= SNIPPET_MAX_CHARS);
+            assert!(snippet.starts_with('…'));
+            assert!(snippet.ends_with('…'));
+            assert!(snippet.contains(&marked_needle));
 
-        // No match in a huge multi-byte blob still caps cleanly without panic.
-        let no_match_terms = extract_highlight_terms("absent");
-        let fallback = build_highlighted_snippet(
-            &unicode_blob,
-            &no_match_terms,
-            SNIPPET_OPEN,
-            SNIPPET_CLOSE,
-            SNIPPET_TOKENS as usize,
+            // A match longer than the cap is cut, and no match falls back to the start.
+            for whole_text in [Some(0..blob.len()), None] {
+                let snippet = build_highlighted_snippet(blob, whole_text.as_slice());
+                assert!(snippet.chars().count() <= SNIPPET_MAX_CHARS);
+                assert!(snippet.ends_with('…'));
+                assert_eq!(snippet.starts_with(SNIPPET_OPEN), whole_text.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn marker_characters_in_the_text_do_not_move_or_fake_a_highlight() {
+        let content = format!("{SNIPPET_CLOSE} icon {SNIPPET_OPEN} then\n  match  end");
+        let highlighted = content.replace("match", &format!("{SNIPPET_OPEN}match{SNIPPET_CLOSE}"));
+        let ranges = highlighted_ranges(&content, &highlighted);
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(&content[ranges[0].clone()], "match");
+        assert_eq!(
+            build_highlighted_snippet(&content, &ranges),
+            format!("icon then {SNIPPET_OPEN}match{SNIPPET_CLOSE} end")
         );
-        assert!(fallback.chars().count() <= SNIPPET_MAX_CHARS);
-        assert!(fallback.ends_with('…'));
+    }
+
+    #[test]
+    fn highlight_ranges_skip_separators_added_for_the_index() {
+        let highlighted = format!("我 用 {SNIPPET_OPEN}编 程{SNIPPET_CLOSE} 吧");
+        let content = "我用编程吧";
+        let ranges = highlighted_ranges(content, &highlighted);
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(&content[ranges[0].clone()], "编程");
     }
 }

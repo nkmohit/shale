@@ -74,6 +74,67 @@ fn fts5_search_ranking_snippets_stemming_and_trigger_sync() {
     assert!(store.search_messages("borrowing", 10).unwrap().0.is_empty());
 }
 
+/// Stores `content` as the only message and returns its snippet for `query`, with the
+/// highlight markers shown as `[` and `]`.
+fn snippet_for(content: &str, query: &str) -> String {
+    let store = mem_store();
+    let conv = Conversation::new("Snippets");
+    store.create_conversation(&conv).unwrap();
+    store
+        .insert_message(&Message::user(conv.id, None, content))
+        .unwrap();
+    let (hits, _) = store.search_messages(query, 10).unwrap();
+    assert_eq!(hits.len(), 1, "{query:?} must match {content:?}");
+    hits[0]
+        .snippet
+        .replace(SNIPPET_OPEN, "[")
+        .replace(SNIPPET_CLOSE, "]")
+}
+
+#[test]
+fn snippets_highlight_exactly_the_tokens_fts5_matched() {
+    // Stemmed matches, far behind the first words of the message.
+    let filler = "unrelated ".repeat(30);
+    let snippet = snippet_for(
+        &format!("{filler}two independent studies confirmed it"),
+        "study",
+    );
+    assert!(snippet.starts_with('…'), "{snippet}");
+    assert!(
+        snippet.ends_with("two independent [studies] confirmed it"),
+        "{snippet}"
+    );
+
+    for (content, query, expected) in [
+        ("she runs daily", "running", "she [runs] daily"),
+        ("one policy, two", "policies", "one [policy], two"),
+        // Short terms match whole tokens only, unless a prefix is asked for.
+        ("an apple a day", "a", "an apple [a] day"),
+        (
+            "C++ tips: call clang",
+            "c++ tips",
+            "[C]++ [tips]: call clang",
+        ),
+        ("an apple a day", "app*", "an [apple] a day"),
+        // Diacritics are folded, and phrases must match as a whole.
+        ("Le Café ouvre", "cafe", "Le [Café] ouvre"),
+        ("foo then foo-bar", "foo-bar", "foo then [foo-bar]"),
+    ] {
+        assert_eq!(snippet_for(content, query), expected, "query {query:?}");
+    }
+}
+
+#[test]
+fn snippets_keep_literal_mark_tags_as_text() {
+    assert_eq!(
+        snippet_for(
+            "Use the <mark>tag</mark> element to highlight text",
+            "highlight"
+        ),
+        "Use the <mark>tag</mark> element to [highlight] text"
+    );
+}
+
 #[test]
 fn fts5_never_indexes_attachment_base64_blobs() {
     let store = mem_store();

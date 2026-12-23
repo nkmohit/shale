@@ -623,6 +623,46 @@ fn search_coordinator_isolates_windows_and_coalesces_per_window() {
     );
 }
 
+#[test]
+fn closing_a_window_drops_its_searches_and_errors_stay_in_their_window() {
+    let (state, mut event_rx) = test_engine_state();
+    let win_a = WindowId::new();
+    let win_b = WindowId::new();
+
+    // Window A closes with one search running and a newer one queued.
+    state.enqueue_search(win_a, 1, "running".into(), 50);
+    let running = state.take_next_search().expect("running search");
+    state.enqueue_search(win_a, 2, "queued".into(), 50);
+    state.enqueue_search(win_b, 7, "beta".into(), 50);
+    dispatch::dispatch_command(&state, AppCommand::WindowClosed { window_id: win_a });
+
+    assert!(!state.is_latest_search(win_a, running.engine_seq));
+    state.emit_search_result_if_latest(
+        win_a,
+        running.request_seq,
+        running.engine_seq,
+        running.query,
+        Vec::new(),
+        1,
+    );
+    state.finish_in_flight_search(win_a);
+
+    // Window A's queued search is gone, Window B's is untouched.
+    let beta = state.take_next_search().expect("window B search");
+    assert_eq!((beta.window_id, beta.query.as_str()), (win_b, "beta"));
+    state.emit_search_error_if_latest(win_b, beta.request_seq, beta.engine_seq, "boom".into());
+    state.finish_in_flight_search(win_b);
+    assert!(state.take_next_search().is_none());
+
+    // The only event is the failure, addressed to the window that searched.
+    assert!(matches!(
+        event_rx.try_recv(),
+        Ok(CoreEvent::SearchFailed { window_id, request_seq: 7, message })
+            if window_id == win_b && message == "boom"
+    ));
+    assert!(event_rx.try_recv().is_err());
+}
+
 const PARTIAL_REPLY: &str = "PARTIAL-";
 const FULL_REPLY: &str = "PARTIAL-REST-OF-ANSWER";
 

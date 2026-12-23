@@ -633,6 +633,9 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
         AppCommand::SyncWindowState => {
             dispatch_sync_window_state(state);
         }
+        AppCommand::WindowClosed { window_id } => {
+            state.forget_window_searches(window_id);
+        }
         AppCommand::CompactBranch {
             conversation_id,
             pivot_message_id,

@@ -4,9 +4,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use shale_core::{
-    ConversationId, CoreEvent, CostPeriod, NotificationLevel, ProviderId, ProviderKind, WindowId,
-};
+use shale_core::{ConversationId, CoreEvent, CostPeriod, ProviderId, ProviderKind, WindowId};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -333,8 +331,9 @@ pub(super) async fn run_search_worker(state: Arc<EngineState>) {
                     );
                 }
                 Ok(Err(err)) => {
-                    state.notify_search_error_if_latest(
+                    state.emit_search_error_if_latest(
                         req.window_id,
+                        req.request_seq,
                         req.engine_seq,
                         format!("FTS5 query failed: {err}"),
                     );
@@ -486,6 +485,16 @@ impl EngineState {
         }
     }
 
+    /// Drops the search state of a closed window. Its queued search never runs,
+    /// and the result of one already running is discarded because the window no
+    /// longer has a latest request.
+    pub(super) fn forget_window_searches(&self, window_id: WindowId) {
+        if let Ok(mut queue) = self.search.state.lock() {
+            queue.slots.remove(&window_id);
+            queue.ready_windows.retain(|queued| *queued != window_id);
+        }
+    }
+
     pub(super) fn take_next_search(&self) -> Option<SearchRequest> {
         let Ok(mut queue) = self.search.state.lock() else {
             return None;
@@ -552,9 +561,10 @@ impl EngineState {
         });
     }
 
-    pub(super) fn notify_search_error_if_latest(
+    pub(super) fn emit_search_error_if_latest(
         &self,
         window_id: WindowId,
+        request_seq: u64,
         engine_seq: u64,
         message: String,
     ) {
@@ -568,6 +578,10 @@ impl EngineState {
         if !is_latest {
             return;
         }
-        self.notify(NotificationLevel::Error, "Search Failed", message);
+        self.emit(CoreEvent::SearchFailed {
+            window_id,
+            request_seq,
+            message,
+        });
     }
 }

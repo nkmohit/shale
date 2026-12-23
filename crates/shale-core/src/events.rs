@@ -712,6 +712,8 @@ pub enum AppCommand {
     RefreshGlobalHotkeyStatus,
     /// Re-emits current conversations, folders, preferences, and presets to hydrate a newly opened window.
     SyncWindowState,
+    /// Drops queued and running work that only served `window_id`, which has closed.
+    WindowClosed { window_id: WindowId },
     /// Non-destructively summarizes and compacts the active conversation branch into
     /// a clean continuation branch (preserving 100% of original messages in SQLite).
     CompactBranch {
@@ -851,6 +853,12 @@ pub enum CoreEvent {
         query: String,
         hits: Vec<SearchHit>,
         elapsed_ms: u64,
+    },
+    /// A full-text search failed. Only the originating window reports it.
+    SearchFailed {
+        window_id: WindowId,
+        request_seq: u64,
+        message: String,
     },
     /// Available model catalog updated for a provider.
     ModelsUpdated {

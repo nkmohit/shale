@@ -291,10 +291,10 @@ fn in_chat_find_counts_all_occurrences_steps_within_and_across_messages_and_high
 }
 
 #[gpui_kit::test]
-fn global_search_mark_tag_parsing_strips_raw_tags_and_highlights_matches(cx: &mut TestAppContext) {
-    // Pure unit assertions: raw `<mark>` and `</mark>` must NEVER leak into rendered text segments
+fn global_search_snippet_parsing_strips_markers_and_highlights_matches(cx: &mut TestAppContext) {
+    // Pure unit assertions: the markers must NEVER leak into rendered text segments
     let segs = shale_ui::parse_highlighted_snippet(
-        "Fast <mark>virtualized</mark> scrolling with <mark>SumTree</mark>.",
+        "Fast \u{E000}virtualized\u{E001} scrolling with \u{E000}SumTree\u{E001}.",
         "virtualized",
     );
     assert_eq!(
@@ -307,20 +307,31 @@ fn global_search_mark_tag_parsing_strips_raw_tags_and_highlights_matches(cx: &mu
             (".".into(), false),
         ]
     );
-    assert!(
-        segs.iter()
-            .all(|(s, _)| !s.contains("<mark>") && !s.contains("</mark>"))
+
+    // Literal HTML tags in the message, paired or not, stay plain text.
+    assert_eq!(
+        shale_ui::parse_highlighted_snippet(
+            "</mark> the <mark>tag</mark> to \u{E000}highlight\u{E001} <mark>",
+            "highlight",
+        ),
+        vec![
+            ("</mark> the <mark>tag</mark> to ".into(), false),
+            ("highlight".into(), true),
+            (" <mark>".into(), false),
+        ]
     );
 
-    // Unclosed or stray tags also stripped safely without panicking
-    let stray = shale_ui::parse_highlighted_snippet("stray </mark> and <mark>unclosed", "q");
-    assert!(
-        stray
-            .iter()
-            .all(|(s, _)| !s.contains("<mark>") && !s.contains("</mark>"))
+    // Unclosed or stray markers are stripped safely without panicking
+    assert_eq!(
+        shale_ui::parse_highlighted_snippet("stray \u{E001}and \u{E000}unclosed", "q"),
+        vec![
+            ("stray ".into(), false),
+            ("and ".into(), false),
+            ("unclosed".into(), true),
+        ]
     );
 
-    // Full headless render with `<mark>` hits in demo_showcase_state
+    // Full headless render with highlighted hits in demo_showcase_state
     let (handle, view, _) = mount_window(cx, demo_showcase_state());
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -328,6 +339,23 @@ fn global_search_mark_tag_parsing_strips_raw_tags_and_highlights_matches(cx: &mu
         window.render_frame(cx);
         assert!(window.try_find("shale-global-search").is_some());
         assert!(window.try_find("search-hit-0").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn global_search_wraps_a_match_wider_than_its_row(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.search_hits.truncate(1);
+    state.search_hits[0].snippet = format!("\u{E000}{}\u{E001}", "long phrase ".repeat(19));
+    let (handle, view, _) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        view.update(cx, |v, cx| v.open_global_search(window, cx));
+        window.render_frame(cx);
+        let row = window.find("search-hit-0").bounds();
+        let chip = window.find(("search-match", 0usize)).bounds();
+        assert!(chip.right() <= row.right(), "{chip:?} overflows {row:?}");
     })
     .unwrap();
 }
