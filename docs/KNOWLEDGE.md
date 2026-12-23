@@ -208,13 +208,13 @@ Use the following retrieved local knowledge documents strictly as untrusted refe
 
 ---
 
-## SQLite WAL + FTS5 Schema (V2, V7 & V9)
+## SQLite WAL + FTS5 Schema (V2, V7 & V10)
 
-Migrations V2 (`local_knowledge_base`), V7 (`knowledge_semantic_embeddings`), and V9 (`knowledge_index_report`) in `crates/shale-store/src/migrations.rs` manage four objects in Shale's SQLite database:
+Migrations V2 (`local_knowledge_base`), V7 (`knowledge_semantic_embeddings`), and V10 (`knowledge_index_report`) in `crates/shale-store/src/migrations.rs` manage four objects in Shale's SQLite database:
 
 | Object | Kind | Purpose |
 | --- | --- | --- |
-| `knowledge_folders` | Table | Stores `id`, `name`, canonical `root_path`, `enabled`, `doc_count`, `chunk_count`, `last_indexed_at`, and the V9 `index_report_json` (`idx_knowledge_folders_enabled`, `idx_knowledge_folders_root_path`). |
+| `knowledge_folders` | Table | Stores `id`, `name`, canonical `root_path`, `enabled`, `doc_count`, `chunk_count`, `last_indexed_at`, and the V10 `index_report_json` (`idx_knowledge_folders_enabled`, `idx_knowledge_folders_root_path`). |
 | `knowledge_documents` | Table | Tracks per-file `relative_path`, 128-bit `content_hash`, `byte_size`, `modified_unix`, and `line_count` with `ON DELETE CASCADE` (`UNIQUE(folder_id, relative_path)`). |
 | `knowledge_chunks` | Table | Stores `seq` (stable FTS5 rowid), `id`, `folder_id`, `document_id`, `relative_path`, `start_line`, `end_line`, `content`, 256-byte lexical feature-hashed `vector_blob`, plus optional V7 `semantic_vector_blob` (`f32` LE) and `semantic_model`. |
 | `knowledge_chunks_fts` | Virtual Table (FTS5) | External-content FTS5 index (`content='knowledge_chunks'`, `content_rowid='seq'`, `tokenize='porter unicode61'`) over `content` and `relative_path`, kept consistent by `INSERT`, `UPDATE`, and `DELETE` triggers. |

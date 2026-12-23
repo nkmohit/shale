@@ -549,7 +549,11 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
             "GPUI Virtualized Scroll & MCP Tools",
             shale_core::ExportFormat::Markdown
         ),
-        "gpui-virtualized-scroll-mcp-tools.md"
+        "gpui-virtualized-scroll-&-mcp-tools.md"
+    );
+    assert_eq!(
+        shale_ui::sanitized_export_filename("日本語メモ", shale_core::ExportFormat::Markdown),
+        "日本語メモ.md"
     );
     assert_eq!(
         shale_ui::sanitized_export_filename("   ", shale_core::ExportFormat::Json),
@@ -623,8 +627,9 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
         );
 
         // 4. Safe title-derived sanitized exports (never bare "conversation.md" / "conversation.json")
-        window.click("export-md-btn", cx);
-        window.click("export-json-btn", cx);
+        // A double click must export once, because a second export would leave a numbered copy.
+        window.double_click("export-md-btn", cx);
+        window.double_click("export-json-btn", cx);
     })
     .unwrap();
 
@@ -646,14 +651,19 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
     assert!(cmds.iter().any(|c| matches!(c, AppCommand::ImportExternalConfig { source_path } if source_path == "/tmp/claude_desktop_config.json")));
     assert!(cmds.iter().any(|c| matches!(
         c,
-        AppCommand::ExportConversation { format: shale_core::ExportFormat::Markdown, destination_path, .. }
-        if destination_path == "gpui-virtualized-scroll-mcp-tools.md"
+        AppCommand::ExportConversation { format: shale_core::ExportFormat::Markdown, destination_path, overwrite_existing: false, .. }
+        if destination_path == "gpui-virtualized-scroll-&-mcp-tools.md"
     )));
     assert!(cmds.iter().any(|c| matches!(
         c,
-        AppCommand::ExportConversation { format: shale_core::ExportFormat::Json, destination_path, .. }
-        if destination_path == "gpui-virtualized-scroll-mcp-tools.json"
+        AppCommand::ExportConversation { format: shale_core::ExportFormat::Json, destination_path, overwrite_existing: false, .. }
+        if destination_path == "gpui-virtualized-scroll-&-mcp-tools.json"
     )));
+    let exports = cmds
+        .iter()
+        .filter(|c| matches!(c, AppCommand::ExportConversation { .. }))
+        .count();
+    assert_eq!(exports, 2, "one export per double-clicked button");
 }
 
 #[gpui_kit::test]

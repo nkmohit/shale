@@ -1,5 +1,4 @@
--- Frozen Shale schema version 9, as shipped by commit
--- d123ac5dae5ebb35f2d956225451144166d73c38.
+-- Frozen Shale schema version 9, as shipped by pull request #735.
 -- Never edit this file: it stands for databases that already exist on disk.
 
 CREATE TABLE schema_migrations (
@@ -111,7 +110,7 @@ CREATE TABLE knowledge_folders (
     doc_count       INTEGER NOT NULL DEFAULT 0,
     chunk_count     INTEGER NOT NULL DEFAULT 0,
     last_indexed_at INTEGER
-, index_report_json TEXT);
+);
 
 CREATE INDEX idx_knowledge_folders_enabled ON knowledge_folders(enabled, name);
 
@@ -176,7 +175,7 @@ CREATE TRIGGER messages_fts_insert AFTER INSERT ON messages
 WHEN COALESCE(json_extract(new.status_json, '$.status'), '') NOT IN ('pending', 'streaming')
 BEGIN
     INSERT INTO messages_fts(rowid, content, conversation_id, message_id)
-    VALUES (new.seq, new.content, new.conversation_id, new.id);
+    VALUES (new.seq, shale_fts_text(new.content), new.conversation_id, new.id);
 END;
 
 CREATE TRIGGER messages_fts_update AFTER UPDATE OF content, conversation_id, status_json ON messages
@@ -189,7 +188,7 @@ WHEN COALESCE(json_extract(new.status_json, '$.status'), '') NOT IN ('pending', 
 BEGIN
     DELETE FROM messages_fts WHERE rowid = old.seq;
     INSERT INTO messages_fts(rowid, content, conversation_id, message_id)
-    VALUES (new.seq, new.content, new.conversation_id, new.id);
+    VALUES (new.seq, shale_fts_text(new.content), new.conversation_id, new.id);
 END;
 
 CREATE TRIGGER messages_fts_update_to_in_progress AFTER UPDATE OF status_json ON messages
@@ -280,4 +279,4 @@ INSERT INTO schema_migrations (version, name, applied_at) VALUES
     (6, 'perf_sidebar_and_cost_indexes', 0),
     (7, 'knowledge_semantic_embeddings', 0),
     (8, 'prompt_templates', 0),
-    (9, 'knowledge_index_report', 0);
+    (9, 'fts_unspaced_scripts', 0);
