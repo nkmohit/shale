@@ -15,6 +15,7 @@ mod convert;
 pub mod embeddings;
 pub mod error;
 pub mod gemini;
+mod html_text;
 mod http;
 pub mod local_detect;
 pub mod openai;
@@ -55,6 +56,7 @@ pub use error::{ProviderError, ProviderResult, redact};
 pub use gemini::{
     GeminiProvider, MAX_SCHEMA_DEPTH, format_fallback_tool_result, sanitize_openapi_schema,
 };
+pub use html_text::strip_html_to_text;
 pub use http::{
     DnsPolicy, HttpClientPool, ValidatingDnsResolver, is_blocked_ip, is_loopback_ip, is_private_ip,
 };
@@ -84,8 +86,8 @@ pub use updater::{
     sha256, sha256_hex, verify_bytes_sha256, verify_file_sha256,
 };
 pub use url_context::{
-    FetchedUrlContext, MAX_URL_CONTEXT_BYTES, MAX_URL_REDIRECTS, URL_CONTEXT_TIMEOUT,
-    fetch_url_context, strip_html_to_text, validate_context_url,
+    FetchedUrlContext, MAX_URL_CONTEXT_BYTES, MAX_URL_DOWNLOAD_BYTES, MAX_URL_REDIRECTS,
+    URL_CONTEXT_TIMEOUT, fetch_url_context, validate_context_url,
 };
 
 /// Builds a concrete [`LlmProvider`] for any [`ProviderKind`].
