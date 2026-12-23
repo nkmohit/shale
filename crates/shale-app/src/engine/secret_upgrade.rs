@@ -45,6 +45,10 @@ fn apply_late_probe(state: &Arc<EngineState>, report: &LateProbeReport) {
     }
     let (level, message) = upgrade_message(report);
     state.notify(level, "OS Keychain Connected", message);
+    if let Some(message) = unremoved_message(report) {
+        // An error stays on screen longer than a warning, and this one has steps to follow.
+        state.notify(NotificationLevel::Error, "Keychain Removal Failed", message);
+    }
 
     // Clients built during the wait may lack a key or hold a stale one.
     state.invalidate_provider_cache();
@@ -69,24 +73,26 @@ fn upgrade_message(report: &LateProbeReport) -> (NotificationLevel, String) {
             report.saved_keys
         ));
     }
-    if report.unsaved_accounts.is_empty() && report.unremoved_accounts.is_empty() {
+    if report.unsaved_accounts.is_empty() {
         return (NotificationLevel::Info, message);
     }
-    if !report.unsaved_accounts.is_empty() {
-        message.push_str(&format!(
-            " These credentials could not be saved and will be lost on restart: {}. Save them again.",
-            report.unsaved_accounts.join(", ")
-        ));
-    }
-    if !report.unremoved_accounts.is_empty() {
-        // The provider or MCP server may be gone, so there may be no form left in
-        // which to remove the secret again.
-        message.push_str(&format!(
-            " These removed credentials could not be deleted and are still in the OS keychain: {}. {KEYCHAIN_DELETE_HINT}",
-            report.unremoved_accounts.join(", ")
-        ));
-    }
+    message.push_str(&format!(
+        " These credentials could not be saved and will be lost on restart: {}. Save them again.",
+        report.unsaved_accounts.join(", ")
+    ));
     (NotificationLevel::Warning, message)
+}
+
+/// The provider or MCP server may be gone, so there may be no form left in which
+/// to remove the secret again.
+fn unremoved_message(report: &LateProbeReport) -> Option<String> {
+    if report.unremoved_accounts.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "These removed credentials could not be deleted and are still in the OS keychain: {}. {KEYCHAIN_DELETE_HINT}",
+        report.unremoved_accounts.join(", ")
+    ))
 }
 
 /// How to delete an entry by hand. Every entry has the service name
@@ -175,8 +181,7 @@ mod tests {
             unsaved_accounts: Vec::new(),
             unremoved_accounts: vec!["mcp:docs:header:Authorization".to_owned()],
         };
-        let (level, message) = upgrade_message(&report);
-        assert_eq!(level, NotificationLevel::Warning);
+        let message = unremoved_message(&report).expect("a rejected removal is reported");
         assert!(
             message.contains("still in the OS keychain: mcp:docs:header:Authorization."),
             "{message}"
@@ -184,8 +189,11 @@ mod tests {
         assert!(message.contains(KEYCHAIN_DELETE_HINT), "{message}");
         assert!(!message.contains("lost on restart"), "{message}");
 
+        assert_eq!(upgrade_message(&report).0, NotificationLevel::Info);
+
         report.unsaved_accounts = vec!["provider:openai".to_owned()];
-        let (_, message) = upgrade_message(&report);
+        let (level, message) = upgrade_message(&report);
+        assert_eq!(level, NotificationLevel::Warning);
         assert!(
             message.contains("lost on restart: provider:openai. Save them again."),
             "{message}"

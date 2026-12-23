@@ -686,7 +686,7 @@ impl DeferredSecretStore {
 
     fn settle_timeout_locked(&self, guard: &mut ProbeState) -> SecretBackendStatus {
         let reason = format!(
-            "OS keychain probe timed out after {} ms; Shale will switch to the keychain if it responds later",
+            "OS keychain probe timed out after {} ms; if it responds later, Shale will switch to it, and changes made until then will replace what is stored there",
             self.inner.timeout.as_millis()
         );
         tracing::warn!(reason = %reason, "using volatile in-memory secret store");

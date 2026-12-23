@@ -681,16 +681,8 @@ impl ShaleRootView {
                                                 cfg.display_name
                                             ))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.state
-                                                    .configured_provider_ids
-                                                    .retain(|id| *id != provider_id);
-                                                if kind != ProviderKind::OpenAiCompatible {
-                                                    this.state
-                                                        .configured_keys
-                                                        .retain(|k| *k != kind);
-                                                }
-                                                this.state.sync_quick_ask_model();
-                                                this.state.sync_default_arena_slots();
+                                                // The keychain can refuse, so the card shows
+                                                // the key until the engine reports the result.
                                                 this.emit_command(AppCommand::DeleteApiKey {
                                                     provider_id: Some(provider_id),
                                                     provider: kind,

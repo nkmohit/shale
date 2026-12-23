@@ -224,6 +224,18 @@ impl Drop for SecretKey {
     }
 }
 
+/// What happens to changes made while the OS keychain is unavailable if it
+/// answers after all. Every text that calls a secret "session only" must add
+/// this, because those changes then replace what the keychain holds.
+///
+/// A macro, so that it can be used in `concat!`.
+#[macro_export]
+macro_rules! late_keychain_note {
+    () => {
+        "If the OS keychain becomes available before a restart, Shale applies your changes there, and they replace what is stored."
+    };
+}
+
 /// Abstract secret storage backend implemented by OS keychain or in-memory test stores.
 pub trait SecretStore: Send + Sync {
     /// Retrieves the secret stored under `account`, if present.

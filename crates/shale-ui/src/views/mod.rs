@@ -107,6 +107,8 @@ pub(crate) struct McpSecretRowInput {
     /// Key under which the row was loaded from a saved server, or `None` for a
     /// row added in the form.
     pub(crate) saved_key: Option<String>,
+    /// Keeps the value placeholder in step with the name in `key_input`.
+    _key_changes: Subscription,
 }
 
 /// Tracks when the virtualized sidebar [`ListState`] needs a structural reset, count splice, or height remeasure.
@@ -1882,18 +1884,45 @@ impl ShaleRootView {
             _ => None,
         };
         for row in &self.mcp_secret_rows {
-            let blank = match &row.saved_key {
-                None => McpBlankValue::New,
-                Some(key) if saved_secrets.is_some_and(|saved| saved.contains_key(key)) => {
-                    McpBlankValue::KeepsSaved
-                }
-                Some(_) => McpBlankValue::NotCarriedOver,
+            // The store keeps a secret by the name that is in the form when saving.
+            let key = row.key_input.read(cx).value().trim().to_owned();
+            let renamed = row.saved_key.as_ref().is_some_and(|saved| *saved != key);
+            let blank = if !renamed && saved_secrets.is_some_and(|saved| saved.contains_key(&key)) {
+                McpBlankValue::KeepsSaved
+            } else if row.saved_key.is_some() {
+                McpBlankValue::NotCarriedOver
+            } else {
+                McpBlankValue::New
             };
             let placeholder = self.state.mcp_secret_value_placeholder(blank);
             row.value_input.update(cx, |input, cx| {
                 input.set_placeholder(placeholder, window, cx);
             });
         }
+    }
+
+    /// Names of saved MCP secrets that saving the form would delete because their
+    /// row has another name now and no value to store under it.
+    fn renamed_mcp_secrets_without_value(&self, cx: &Context<Self>) -> Vec<String> {
+        if self.mcp_secrets_form() != McpSecretsForm::Edit {
+            return Vec::new();
+        }
+        let Some(saved_secrets) = self.edited_mcp_transport().map(mcp_transport_secrets) else {
+            return Vec::new();
+        };
+        self.mcp_secret_rows
+            .iter()
+            .filter_map(|row| {
+                let saved_key = row.saved_key.as_ref()?;
+                let key = row.key_input.read(cx).value();
+                let key = key.trim();
+                // A row without a name is not saved at all, whatever its value is.
+                let has_no_value =
+                    key.is_empty() || row.value_input.read(cx).value().trim().is_empty();
+                (key != saved_key && has_no_value && saved_secrets.contains_key(saved_key))
+                    .then(|| saved_key.clone())
+            })
+            .collect()
     }
 
     /// Installs a curated provider preset by emitting [`AppCommand::InstallProviderPreset`]
@@ -2722,10 +2751,20 @@ impl ShaleRootView {
                 .placeholder(val_placeholder)
                 .masked(true)
         });
+        let key_changes = cx.subscribe_in(
+            &key_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.sync_mcp_secret_value_placeholders(window, cx);
+                }
+            },
+        );
         McpSecretRowInput {
             key_input,
             value_input,
             saved_key: is_existing.then(|| key.to_owned()),
+            _key_changes: key_changes,
         }
     }
 
@@ -3044,6 +3083,21 @@ impl ShaleRootView {
                 env: secrets,
             }
         };
+
+        // The form never sees saved values, so it cannot move one to another name.
+        let renamed_secrets = self.renamed_mcp_secrets_without_value(cx);
+        if !renamed_secrets.is_empty() {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "Enter the renamed secret again",
+                format!(
+                    "Nothing was saved. The secret stored for {} cannot be moved to another name. Enter the new name and the value again, restore the old name to keep the secret, or remove the row to delete it.",
+                    renamed_secrets.join(", ")
+                ),
+            );
+            cx.notify();
+            return;
+        }
 
         let mut target_changed_with_kept_secrets = false;
         let mut keys_without_value: Vec<String> = Vec::new();

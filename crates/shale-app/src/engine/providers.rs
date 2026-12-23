@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use shale_core::late_keychain_note;
 use shale_core::{
     CoreEvent, NotificationLevel, ProviderConfig, ProviderId, ProviderKind, SecretKey,
 };
@@ -204,25 +205,40 @@ pub(super) async fn handle_save_api_key(
         let (resolved_account, label) =
             resolve_api_key_target(&store, provider_id, provider, account);
         secrets.set(&resolved_account, &api_key)?;
-        Ok::<_, shale_core::CoreError>(label)
+        // Decided once, here: the backend can change before a window shows the notice.
+        let session_only = secrets.is_session_only(&resolved_account);
+        Ok::<_, shale_core::CoreError>((label, session_only))
     })
     .await
     {
-        Ok(Ok(label)) => {
+        Ok(Ok((label, session_only))) => {
             state.invalidate_provider_cache();
             state.emit_providers_updated().await;
-            state.notify(
-                NotificationLevel::Success,
-                "API Key Saved",
-                format!("Stored credential for {label} in secret store."),
-            );
+            if session_only {
+                state.notify(
+                    NotificationLevel::Warning,
+                    "API Key Saved (Session Only)",
+                    format!(
+                        "OS keychain is unavailable: the key for {label} is held in volatile memory only and will be lost on restart. {} Set the provider environment variable (e.g. OPENAI_API_KEY, ANTHROPIC_API_KEY) for persistent storage.",
+                        late_keychain_note!()
+                    ),
+                );
+            } else {
+                state.notify(
+                    NotificationLevel::Success,
+                    "API Key Saved",
+                    format!("Stored credential for {label} in secret store."),
+                );
+            }
         }
         Ok(Err(err)) => {
+            // Settings already shows the provider as configured.
+            state.emit_providers_updated().await;
             state.notify(
                 NotificationLevel::Error,
                 "Keychain Error",
                 format!(
-                    "Could not store credential for {}: {err}",
+                    "Could not store credential for {}: {err}. Enter the key again to retry.",
                     provider.display_name()
                 ),
             );
@@ -260,7 +276,7 @@ pub(super) async fn handle_delete_api_key(
             state.notify(
                 NotificationLevel::Error,
                 "Keychain Error",
-                format!("Could not remove credential: {err}"),
+                format!("Could not remove credential, so it is still stored: {err}"),
             );
         }
         Err(err) => tracing::error!(error = %err, "delete api key task panicked"),
@@ -306,6 +322,8 @@ pub(super) async fn handle_delete_provider_config(
             state.emit_providers_updated().await;
         }
         Ok(Err(err)) => {
+            // Settings has already taken the provider off its list.
+            state.emit_providers_updated().await;
             state.notify(
                 NotificationLevel::Error,
                 "Provider Delete Failed",

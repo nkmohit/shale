@@ -1201,3 +1201,114 @@ fn settings_mcp_form_tells_which_saved_secrets_are_kept(cx: &mut TestAppContext)
     })
     .unwrap();
 }
+
+/// The store keeps a secret by its name, so a rename with a blank value would
+/// delete it. The form must ask for the value before it sends anything.
+#[gpui_kit::test]
+fn settings_mcp_rename_without_a_value_never_deletes_the_saved_secret(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Mcp;
+    state.mcp_servers = vec![(
+        shale_core::McpServerConfig {
+            id: "synth".into(),
+            name: "Synth".into(),
+            transport: shale_core::McpTransport::Http {
+                url: "https://one.example/mcp".into(),
+                headers: std::collections::BTreeMap::from([(
+                    "authorization".into(),
+                    String::new(),
+                )]),
+            },
+            enabled: true,
+            tool_timeout_secs: None,
+        },
+        shale_core::McpServerStatus::Disconnected,
+    )];
+    let (handle, view, commands) = mount_window(cx, state);
+    let saved_headers = || {
+        commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|command| match command {
+                AppCommand::SaveMcpServer { config } => Some(config.transport.clone()),
+                _ => None,
+            })
+            .map(|transport| match transport {
+                shale_core::McpTransport::Http { headers, .. } => headers,
+                other => panic!("expected an HTTP server, got {other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // Typing in the name field updates what the value field promises.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-mcp-edit-0", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("settings-mcp-secret-val-0").placeholder(),
+            Some("Leave blank to keep existing secret")
+        );
+        window.click("settings-mcp-secret-key-0", cx);
+        window.input("X", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("settings-mcp-secret-val-0").placeholder(),
+            Some("Enter this value again")
+        );
+
+        // A changed or cleared name with a blank value is refused, and the form stays.
+        let key = view.read(cx).mcp_secret_key_input(0).unwrap().clone();
+        for name in ["Authorization", ""] {
+            key.update(cx, |s, cx| s.set_value(name, window, cx));
+            window.render_frame(cx);
+            window.click("settings-add-mcp-btn", cx);
+            window.render_frame(cx);
+            assert!(saved_headers().is_empty(), "{name:?} must not be saved");
+            let toast = view.read(cx).state().notifications.last().unwrap().clone();
+            assert_eq!(toast.title, "Enter the renamed secret again");
+            assert!(toast.message.contains("authorization"), "{}", toast.message);
+            assert_eq!(key.read(cx).value().to_string(), name);
+        }
+
+        // With the value typed again, the rename is saved.
+        key.update(cx, |s, cx| s.set_value("Authorization", window, cx));
+        let value = view.read(cx).mcp_secret_value_input(0).unwrap().clone();
+        value.update(cx, |s, cx| s.set_value("synthetic", window, cx));
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            saved_headers(),
+            [std::collections::BTreeMap::from([(
+                "Authorization".to_owned(),
+                "synthetic".to_owned()
+            )])]
+        );
+
+        // Restoring the old name keeps the secret, so a blank value is fine.
+        window.click("settings-mcp-edit-0", cx);
+        window.render_frame(cx);
+        let key = view.read(cx).mcp_secret_key_input(0).unwrap().clone();
+        key.update(cx, |s, cx| s.set_value("other", window, cx));
+        key.update(cx, |s, cx| s.set_value("Authorization", window, cx));
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            saved_headers().last(),
+            Some(&std::collections::BTreeMap::from([(
+                "Authorization".to_owned(),
+                String::new()
+            )]))
+        );
+    })
+    .unwrap();
+}

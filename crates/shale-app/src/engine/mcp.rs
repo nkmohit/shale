@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use serde_json::Value;
+use shale_core::late_keychain_note;
 use shale_core::mcp::{parse_scoped_tool_key, scoped_tool_key};
 use shale_core::{
     AppPreferences, ConversationId, CoreEvent, McpServerConfig, Message, MessageId,
@@ -35,6 +36,8 @@ pub(super) async fn handle_delete_mcp_server(state: &Arc<EngineState>, server_id
             state.emit_mcp_snapshot();
         }
         Ok(Err(err)) => {
+            // Settings has already taken the server off its list.
+            state.emit_mcp_snapshot();
             state.notify(
                 NotificationLevel::Error,
                 "MCP Delete Failed",
@@ -621,7 +624,8 @@ pub(super) async fn handle_save_mcp_server(state: &Arc<EngineState>, config: Mcp
                     NotificationLevel::Warning,
                     "MCP Server Saved (Session Only)",
                     format!(
-                        "Saved MCP server \"{name}\". OS keychain is unavailable: secrets entered this session are held in volatile memory only and will be lost on restart, unless the keychain becomes available first."
+                        "Saved MCP server \"{name}\". OS keychain is unavailable: secrets entered this session are held in volatile memory only and will be lost on restart. {}",
+                        late_keychain_note!()
                     ),
                 );
             } else {

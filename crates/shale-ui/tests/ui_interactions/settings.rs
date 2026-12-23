@@ -1406,3 +1406,66 @@ fn issue_353_settings_presets_actions_stay_in_bounds_at_900x600(cx: &mut TestApp
         "clicking Reset Built-ins at 900x600 @ 140% must emit SavePreset commands"
     );
 }
+
+/// The keychain can refuse the removal, so the card shows the key until the engine
+/// reports that it is gone.
+#[gpui_kit::test]
+fn clearing_a_key_shows_it_until_the_engine_confirms_the_removal(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Providers;
+    let openai = state
+        .providers
+        .iter()
+        .find(|c| c.kind == ProviderKind::OpenAi)
+        .unwrap()
+        .id;
+    state.configured_keys = vec![ProviderKind::OpenAi];
+    state.configured_provider_ids = vec![openai];
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let before = window
+            .find("provider-status-OpenAI")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert_ne!(before, "Not configured");
+
+        window.click("provider-delete-key-OpenAI", cx);
+        window.render_frame(cx);
+        assert!(
+            commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::DeleteApiKey { .. }))
+        );
+        assert_eq!(
+            window.find("provider-status-OpenAI").label(),
+            Some(before.as_str())
+        );
+        assert!(window.try_find("provider-delete-key-OpenAI").is_some());
+
+        let providers = view.read(cx).state().providers.clone();
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ProvidersUpdated {
+                    providers,
+                    configured_keys: Vec::new(),
+                    configured_provider_ids: Vec::new(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("provider-status-OpenAI").label(),
+            Some("Not configured")
+        );
+        assert!(window.try_find("provider-delete-key-OpenAI").is_none());
+    })
+    .unwrap();
+}

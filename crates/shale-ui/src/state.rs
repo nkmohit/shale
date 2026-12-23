@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Duration, FixedOffset, Local, TimeZone, Utc};
 use serde_json::json;
+use shale_core::late_keychain_note;
 use shale_core::mcp::parse_scoped_tool_key;
 use shale_core::{
     AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget,
@@ -5508,7 +5509,10 @@ impl ShaleUiState {
     #[must_use]
     pub fn empty_state_description(&self) -> &'static str {
         if self.secret_store_volatile {
-            "Local-first. Any model. OS keychain unavailable — keys you enter now stay in memory for this session only (cleared on restart)."
+            concat!(
+                "Local-first. Any model. OS keychain unavailable — keys you enter now stay in memory for this session only (cleared on restart). ",
+                late_keychain_note!()
+            )
         } else {
             "Local-first. Any model. Your keys stay in the OS keychain."
         }
@@ -5518,7 +5522,10 @@ impl ShaleUiState {
     #[must_use]
     pub fn providers_settings_subtitle(&self) -> &'static str {
         if self.secret_store_volatile {
-            "OS keychain is unavailable — API keys you enter now are held in volatile memory for this session only (cleared on restart) and are never stored in the database."
+            concat!(
+                "OS keychain is unavailable — API keys you enter now are held in volatile memory for this session only (cleared on restart) and are never stored in the database. A key saved in the keychain earlier cannot be read right now, so its provider may show \"Not configured\". ",
+                late_keychain_note!()
+            )
         } else {
             "API keys live exclusively in your OS keychain and are never stored in the database."
         }
@@ -5552,13 +5559,22 @@ impl ShaleUiState {
     pub fn mcp_secrets_help(&self, form: McpSecretsForm) -> &'static str {
         match (self.secret_store_volatile, form) {
             (true, McpSecretsForm::Add) => {
-                "OS keychain is unavailable. Values are masked and kept in volatile memory for this session only (cleared on restart); never written to SQLite."
+                concat!(
+                    "OS keychain is unavailable. Values are masked and kept in volatile memory for this session only (cleared on restart); never written to SQLite. ",
+                    late_keychain_note!()
+                )
             }
             (true, McpSecretsForm::Edit) => {
-                "OS keychain is unavailable. Values you enter now are masked and kept in volatile memory for this session only (cleared on restart); never written to SQLite. A blank value keeps any secret already saved for that key, including one in the OS keychain that Shale cannot read right now. Removing a row cannot delete a secret from the OS keychain while it is unavailable."
+                concat!(
+                    "OS keychain is unavailable. Values you enter now are masked and kept in volatile memory for this session only (cleared on restart); never written to SQLite. A blank value keeps any secret already saved for that key, including one in the OS keychain that Shale cannot read right now. Removing a row cannot delete a secret from the OS keychain while it is unavailable. ",
+                    late_keychain_note!()
+                )
             }
             (true, McpSecretsForm::EditOtherTransport) => {
-                "Secrets saved for the previous transport are not carried over: enter each value again. OS keychain is unavailable. Values you enter now are masked and kept in volatile memory for this session only (cleared on restart); never written to SQLite. Switching the transport cannot delete a secret from the OS keychain while it is unavailable."
+                concat!(
+                    "Secrets saved for the previous transport are not carried over: enter each value again. OS keychain is unavailable. Values you enter now are masked and kept in volatile memory for this session only (cleared on restart); never written to SQLite. Switching the transport cannot delete a secret from the OS keychain while it is unavailable. ",
+                    late_keychain_note!()
+                )
             }
             (false, McpSecretsForm::Add) => {
                 "Values are masked and stored in the OS keychain; never written to SQLite."
@@ -5588,7 +5604,10 @@ impl ShaleUiState {
     #[must_use]
     pub fn mcp_import_description(&self) -> &'static str {
         if self.secret_store_volatile {
-            "Import existing MCP server definitions in one click. OS keychain is unavailable — extracted API keys and env secrets are kept in volatile memory for this session only (cleared on restart)."
+            concat!(
+                "Import existing MCP server definitions in one click. OS keychain is unavailable — extracted API keys and env secrets are kept in volatile memory for this session only (cleared on restart). ",
+                late_keychain_note!()
+            )
         } else {
             "Import existing MCP server definitions in one click. Extracted API keys and env secrets are isolated in the OS keychain."
         }
@@ -5598,7 +5617,10 @@ impl ShaleUiState {
     #[must_use]
     pub fn data_external_config_description(&self) -> &'static str {
         if self.secret_store_volatile {
-            "Import MCP servers and provider definitions from existing AI tools. OS keychain is unavailable — extracted secrets stay in volatile memory for this session only (cleared on restart)."
+            concat!(
+                "Import MCP servers and provider definitions from existing AI tools. OS keychain is unavailable — extracted secrets stay in volatile memory for this session only (cleared on restart). ",
+                late_keychain_note!()
+            )
         } else {
             "Import MCP servers and provider definitions from existing AI tools. Extracted secrets are stored in the OS keychain."
         }
@@ -5624,7 +5646,8 @@ pub enum McpBlankValue {
     New,
     /// The secret already saved for that key is kept.
     KeepsSaved,
-    /// The row came from a saved server, but its secret will not be kept.
+    /// The row came from a saved server, but its secret will not be kept, because
+    /// the transport or the name of the row was changed.
     NotCarriedOver,
 }
 
@@ -7506,6 +7529,24 @@ mod tests {
             state
                 .data_external_config_description()
                 .contains("this session only")
+        );
+
+        // "This session only" is not the whole truth if the keychain answers late.
+        for text in [
+            state.empty_state_description(),
+            state.providers_settings_subtitle(),
+            state.mcp_secrets_help(McpSecretsForm::Add),
+            state.mcp_secrets_help(McpSecretsForm::Edit),
+            state.mcp_secrets_help(McpSecretsForm::EditOtherTransport),
+            state.mcp_import_description(),
+            state.data_external_config_description(),
+        ] {
+            assert!(text.ends_with(late_keychain_note!()), "{text}");
+        }
+        assert!(
+            state
+                .providers_settings_subtitle()
+                .contains("cannot be read right now")
         );
 
         // Redundant volatile event does not re-trigger placeholder sync.
