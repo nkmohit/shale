@@ -136,8 +136,12 @@ pub fn init() -> Diagnostics {
                 .with_max_level_hint(tracing::Level::INFO),
         )
     });
+    // By default a failed write is reported with `eprintln!`, which panics
+    // when stderr is gone too. Closing the terminal that launched Shale
+    // breaks both, so any log line would then break the clean shutdown.
+    let console_layer = tracing_subscriber::fmt::layer().log_internal_errors(false);
     tracing_subscriber::registry()
-        .with(tracing_subscriber::fmt::layer().with_filter(console_filter))
+        .with(console_layer.with_filter(console_filter))
         .with(file_layer)
         .init();
 

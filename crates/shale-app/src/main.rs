@@ -11,6 +11,8 @@ extern crate gpui_kit as gpui;
 mod app_lifecycle;
 mod hotkey_router;
 mod startup_error_window;
+#[cfg(unix)]
+mod termination_signals;
 mod window_bridge;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -19,6 +21,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shale_app::diagnostics::{self, Diagnostics};
+#[cfg(unix)]
+use shale_app::startup::report_startup_error;
 use shale_app::startup::{StartupResources, prepare_startup};
 use shale_app::windows_console::attach_parent_console;
 use shale_app::{
@@ -30,8 +34,10 @@ use shale_store::secrets::DeferredSecretStore;
 use shale_ui::{CommandCallback, NewWindowCallback, apply_shale_dark, register_keybindings};
 use tokio::sync::mpsc;
 
+#[cfg(unix)]
+use crate::app_lifecycle::quit_on_termination_signal;
 use crate::app_lifecycle::{
-    SHALE_BENCH_READY_FILE_ENV, ShutdownCoordinator, bench_ready_file_path,
+    SHALE_BENCH_READY_FILE_ENV, ShutdownCoordinator, bench_ready_file_path, install_quit_hooks,
 };
 use crate::hotkey_router::HotkeyWindowRouter;
 use crate::startup_error_window::WindowStartupErrorPresenter;
@@ -85,6 +91,27 @@ fn run_app(config: CliConfig, diagnostics: &Diagnostics) -> ExitCode {
     };
     let store = opened.store;
     let recovery_notice = opened.recovery_notice;
+
+    // From here on SIGTERM, SIGINT and SIGHUP drain the engine instead of
+    // killing the process. A signal that arrives before the event loop starts
+    // is kept and handled on its first turn. Failing to set this up is fatal,
+    // since a half-installed handler would swallow the signal.
+    #[cfg(unix)]
+    let termination_signal = match termination_signals::watch() {
+        Ok(termination_signal) => termination_signal,
+        Err(err) => {
+            // The error window ends the process without running destructors.
+            drop(store);
+            drop(runtime);
+            report_startup_error(
+                &format!("could not prepare for a clean shutdown: {err}. Try starting Shale again"),
+                &db_path,
+                diagnostics,
+                &WindowStartupErrorPresenter,
+            );
+            return ExitCode::FAILURE;
+        }
+    };
 
     // The UI owns the only global hotkey daemon; the engine reaches it through
     // this channel, drained by `spawn_hotkey_request_loop`.
@@ -162,27 +189,9 @@ fn run_app(config: CliConfig, diagnostics: &Diagnostics) -> ExitCode {
                 shale_ui::register_app_menus(cx);
                 apply_shale_dark(cx);
 
-                // Trigger clean engine shutdown and app exit immediately when the
-                // last window closes (even when idle with no incoming CoreEvents).
-                let close_shutdown = Arc::clone(&app_shutdown);
-                cx.on_window_closed(move |cx, _window_id| {
-                    if cx.windows().is_empty() {
-                        close_shutdown.begin_shutdown();
-                        cx.quit();
-                    }
-                })
-                .detach();
-
-                // Trigger and await clean engine drain + WAL checkpoint on app quit.
-                let quit_shutdown = Arc::clone(&app_shutdown);
-                cx.on_app_quit(move |cx| {
-                    quit_shutdown.begin_shutdown();
-                    let waiter = Arc::clone(&quit_shutdown);
-                    cx.background_executor().spawn(async move {
-                        waiter.wait_finished();
-                    })
-                })
-                .detach();
+                install_quit_hooks(cx, &app_shutdown);
+                #[cfg(unix)]
+                quit_on_termination_signal(cx, &app_shutdown, termination_signal);
 
                 spawn_hotkey_request_loop(
                     cx,
@@ -230,8 +239,10 @@ fn run_app(config: CliConfig, diagnostics: &Diagnostics) -> ExitCode {
     });
     let ui_result = catch_unwind(run_ui);
 
-    // Guarantee engine drain and SQLite WAL checkpoint complete cleanly before
-    // process exit even if GPUI's short on_app_quit grace timeout elapsed first.
+    // `run` returns only on Linux and after a normal Windows quit; macOS and a
+    // Windows session end call `exit()` first, so the quit hook above does the
+    // drain. This covers what is left where `run` does return: a hotkey thread
+    // that outlived the hook's budget, or an exit that skipped the hook.
     shutdown.shutdown_and_wait();
 
     if ui_result.is_err() {

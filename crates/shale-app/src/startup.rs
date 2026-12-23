@@ -49,17 +49,28 @@ pub fn prepare_startup(
 ) -> Result<StartupResources, StartupFailed> {
     let db_path = config.resolved_db_path();
     create_resources(config, &db_path, secrets).map_err(|err| {
-        let message = format!("{err:#}");
-        attach_parent_console();
-        eprintln!("shale failed to start: {message}");
-        diagnostics.record_startup_error(&message);
-        presenter.present(&StartupErrorReport {
-            message,
-            data_folder: existing_data_folder(&db_path),
-            log_path: diagnostics.log_path(),
-        });
+        report_startup_error(&format!("{err:#}"), &db_path, diagnostics, presenter);
         StartupFailed
     })
+}
+
+/// Writes a fatal startup error to stderr and the log file, then presents it.
+///
+/// On macOS a presenter that opens a window does not return.
+pub fn report_startup_error(
+    message: &str,
+    db_path: &Path,
+    diagnostics: &Diagnostics,
+    presenter: &dyn StartupErrorPresenter,
+) {
+    attach_parent_console();
+    eprintln!("shale failed to start: {message}");
+    diagnostics.record_startup_error(message);
+    presenter.present(&StartupErrorReport {
+        message: message.to_owned(),
+        data_folder: existing_data_folder(db_path),
+        log_path: diagnostics.log_path(),
+    });
 }
 
 fn create_resources(
