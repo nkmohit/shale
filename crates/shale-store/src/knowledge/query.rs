@@ -21,7 +21,8 @@ use super::{
     CitedPassage, HASHED_WEIGHT, KnowledgeEmbedder, KnowledgeRetrievalMode, KnowledgeSearchResult,
     LEXICAL_MODE_FTS_WEIGHT, MAX_EXCERPT_CHARS, MAX_VECTOR_FALLBACK_SCAN, MIN_RANKED_SIMILARITY,
     MIN_SEMANTIC_SIMILARITY, MIN_VECTOR_SIMILARITY, RRF_K, SEMANTIC_MODE_FTS_WEIGHT,
-    SEMANTIC_WEIGHT, VECTOR_FULL_SCAN_THRESHOLD, elapsed_ms, truncate_with_ellipsis,
+    SEMANTIC_WEIGHT, VECTOR_FULL_SCAN_THRESHOLD, elapsed_ms, last_covered_line, truncate_chars,
+    truncate_with_ellipsis,
 };
 
 impl Store {
@@ -393,14 +394,24 @@ impl Store {
             let passages = scored
                 .into_iter()
                 .enumerate()
-                .map(|(idx, (score, cand))| CitedPassage {
-                    citation_index: idx + 1,
-                    folder_id: cand.folder_id,
-                    relative_path: cand.relative_path,
-                    start_line: cand.start_line,
-                    end_line: cand.end_line,
-                    excerpt: truncate_with_ellipsis(&cand.content, MAX_EXCERPT_CHARS),
-                    score,
+                .map(|(idx, (score, cand))| {
+                    // Stored chunks may be longer than an excerpt, so narrow the range to
+                    // the lines that survive (one character goes to the ellipsis).
+                    let end_line = if cand.content.chars().count() > MAX_EXCERPT_CHARS {
+                        let kept = truncate_chars(&cand.content, MAX_EXCERPT_CHARS - 1);
+                        last_covered_line(cand.start_line, cand.end_line, kept)
+                    } else {
+                        cand.end_line
+                    };
+                    CitedPassage {
+                        citation_index: idx + 1,
+                        folder_id: cand.folder_id,
+                        relative_path: cand.relative_path,
+                        start_line: cand.start_line,
+                        end_line,
+                        excerpt: truncate_with_ellipsis(&cand.content, MAX_EXCERPT_CHARS),
+                        score,
+                    }
                 })
                 .collect();
 

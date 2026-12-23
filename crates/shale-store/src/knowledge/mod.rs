@@ -40,7 +40,7 @@ mod tests;
 
 pub use crate::pdf::extract_pdf_text;
 pub use chunking::chunk_document;
-pub use citations::format_cited_context;
+pub use citations::{CitedContext, format_cited_context};
 pub use embeddings::{
     cosine_similarity_f32_le, cosine_similarity_quantized, embed_text, encode_semantic_vector,
     normalize_f32_vector, quantize_embedding,
@@ -496,6 +496,13 @@ fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
     out.push_str(prefix);
     out.push('…');
     out
+}
+
+/// Last source line reached by `kept`, a leading part of the text of
+/// `start_line..=end_line`. A partly kept line counts; trailing blank text does not.
+fn last_covered_line(start_line: usize, end_line: usize, kept: &str) -> usize {
+    let kept_lines = kept.trim_end().lines().count().max(1);
+    start_line.saturating_add(kept_lines - 1).min(end_line)
 }
 
 fn elapsed_ms(started: Instant) -> u64 {
