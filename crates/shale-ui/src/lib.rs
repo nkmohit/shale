@@ -22,8 +22,8 @@ pub use state::{
     TOAST_INFO_DURATION_MS, TOAST_PROGRESS_DURATION_MS, TOAST_WARNING_DURATION_MS, ToastMessage,
     benchmark_10k_state, compute_arena_badges, default_toast_duration_ms, demo_math_mermaid_state,
     demo_showcase_state, filtered_slash_commands, find_case_insensitive_ranges,
-    format_branch_preview, sanitized_export_filename, short_preset_label, strip_markdown_plain,
-    word_count,
+    format_branch_preview, format_message_timestamp_in, format_message_timestamp_local,
+    sanitized_export_filename, short_preset_label, strip_markdown_plain, word_count,
 };
 pub use theme::{
     BASE_UI_FONT_SIZE_PX, MAX_UI_FONT_SCALE, MIN_UI_FONT_SCALE, ShaleFocusRingConfig,
