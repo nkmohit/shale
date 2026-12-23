@@ -192,6 +192,7 @@ async fn provider_save_deduplicates_stop_reconciles_stuck_streaming_and_empty_qu
     let model = MOCK_ARENA_MODELS[0].0.to_owned();
     handle
         .send(AppCommand::PromoteQuickAsk {
+            conversation_id: None,
             prompt: "What does Pin guarantee in Rust?".into(),
             response: String::new(),
             provider: ProviderKind::OpenAiCompatible,

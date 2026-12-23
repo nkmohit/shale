@@ -7277,6 +7277,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "dirs 7.0.0",
+ "embed-resource",
  "futures",
  "gpui-kit",
  "image",
