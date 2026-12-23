@@ -787,6 +787,8 @@ fn render_message_row(
         let error_banner = match &msg.status {
             MessageStatus::Error(err) => Some(
                 h_flex()
+                    .id(("message-error", ix))
+                    .test_support()
                     .w_full()
                     .px(px(12.))
                     .py(px(8.))
@@ -803,6 +805,12 @@ fn render_message_row(
                     )
                     .child(
                         div()
+                            .id(("message-error-text", ix))
+                            .test_support()
+                            // Without this the item cannot shrink below its
+                            // unwrapped text, and the end of the error is cut off.
+                            .flex_1()
+                            .min_w_0()
                             .text_size(px(12.5))
                             .text_color(p.danger)
                             .child(err.clone()),

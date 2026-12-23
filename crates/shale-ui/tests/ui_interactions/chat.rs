@@ -2815,6 +2815,53 @@ fn reply_stopped_by_safety_filter_shows_the_provider_reason(cx: &mut TestAppCont
     }
 }
 
+#[gpui_kit::test]
+fn long_message_error_wraps_inside_its_banner(cx: &mut TestAppContext) {
+    let conv = Conversation::new("Slow server");
+    let conv_id = conv.id;
+    let mut tree = ConversationTree::new(conv);
+    let user = tree
+        .insert_message(Message::user(conv_id, None, "ping"))
+        .unwrap();
+    let error = "network error: OpenAI-compatible: no response headers within 300s. If the \
+                 server needs longer, raise \"Wait for a model server to respond\" in \
+                 Settings \u{2192} General.";
+    tree.insert_message(Message::assistant(
+        conv_id,
+        Some(user),
+        ProviderKind::OpenAiCompatible,
+        "local-model",
+        "",
+        MessageStatus::Error(error.into()),
+    ))
+    .unwrap();
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(tree);
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings(cx);
+    });
+    let handle = cx.open_window(size(px(1024.), px(700.)), |window, cx| {
+        let view = cx.new(|cx| ShaleRootView::with_state(state, Arc::new(|_| {}), window, cx));
+        Root::new(view, window, cx)
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let banner = window.find(("message-error", 1usize)).bounds();
+        let text = window.find(("message-error-text", 1usize)).bounds();
+        assert!(
+            text.right() <= banner.right(),
+            "error text runs past its banner (text={text:?}, banner={banner:?})"
+        );
+        assert!(
+            text.size.height > px(12.5 * 2.),
+            "a long error should take more than one line: {text:?}"
+        );
+    })
+    .unwrap();
+}
+
 /// Builds a prompt with a finished reply (viewed) and a regenerated sibling still streaming.
 fn viewing_old_reply_while_sibling_streams() -> (
     shale_ui::ShaleUiState,

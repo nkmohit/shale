@@ -38,6 +38,8 @@ API keys are stored in the OS keychain (accounts `web-search:brave`, `web-search
 
 If web search is on but the selected backend is not configured, Shale shows a warning and offers only `web_fetch`. If the selected model does not support tools, Shale shows a warning and sends the message without web tools.
 
+If the connection to a search service is lost before it answers, Shale sends the search again. A paid service can then charge for the same search more than once.
+
 ## Provider-Native Search
 
 **Provider search** is **off by default**. Turn it on in **Settings → MCP Servers → Web Search**, and Claude 4.5 and later on the official Anthropic API use Anthropic's server-side web search instead of the backend above.
