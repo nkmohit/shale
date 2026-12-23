@@ -32,6 +32,8 @@ use shale_core::{
 
 pub use shale_core::SendMode;
 
+use crate::plain_text::strip_markdown_plain;
+
 /// Callback invoked by the UI whenever user interaction emits a [`shale_core::AppCommand`].
 pub type CommandCallback = Arc<dyn Fn(AppCommand) + Send + Sync>;
 
@@ -1763,6 +1765,8 @@ pub struct ShaleUiState {
     pub knowledge_preview_hits: Vec<KnowledgePreviewHit>,
     pub pending_url_fetches: Vec<String>,
     pub preview_attachment_id: Option<AttachmentId>,
+    /// Attachment of a sent message whose preview is open, by position in the message.
+    pub opened_message_attachment: Option<(MessageId, usize)>,
     pub in_chat_find_open: bool,
     pub in_chat_find_query: String,
     pub in_chat_find_matches: Vec<InChatFindMatch>,
@@ -1957,6 +1961,7 @@ impl Default for ShaleUiState {
             knowledge_preview_hits: Vec::new(),
             pending_url_fetches: Vec::new(),
             preview_attachment_id: None,
+            opened_message_attachment: None,
             in_chat_find_open: false,
             in_chat_find_query: String::new(),
             in_chat_find_matches: Vec::new(),
@@ -2483,6 +2488,28 @@ impl ShaleUiState {
         self.active_artifact_revision_in(&branch)
     }
 
+    /// Keeps the pane on the opened snippet when its artifact was joined to an earlier one.
+    ///
+    /// An unnamed block has its own artifact while its reply is generated and can become a
+    /// revision of an earlier artifact when the reply ends.
+    fn follow_joined_artifact(&mut self) {
+        let Some(target_id) = self.artifact_pane.selected_artifact_id.as_deref() else {
+            return;
+        };
+        let branch = self.branch_artifacts();
+        if branch.iter().any(|h| h.id == target_id) {
+            return;
+        }
+        let joined = branch.iter().find_map(|h| {
+            h.revision_index_for_unnamed_id(target_id)
+                .map(|idx| (h.id.clone(), idx))
+        });
+        if let Some((id, idx)) = joined {
+            self.artifact_pane.selected_artifact_id = Some(id);
+            self.artifact_pane.selected_version_idx = idx;
+        }
+    }
+
     /// Reconciles Artifact Pane selection and view mode after a branch switch or
     /// same-conversation reload so stale ad-hoc blocks, line selections, revision
     /// indices, or unsupported view modes never persist.
@@ -2491,6 +2518,7 @@ impl ShaleUiState {
         self.artifact_pane.dropdown_open = false;
         self.artifact_pane.active_hunk_idx = 0;
         self.artifact_pane.clear_selection();
+        self.follow_joined_artifact();
 
         let branch = self.branch_artifacts();
         if let Some(ref target_id) = self.artifact_pane.selected_artifact_id
@@ -3160,6 +3188,7 @@ impl ShaleUiState {
                         }
                         effect.remeasure_row = Some(ix);
                     }
+                    self.follow_joined_artifact();
                 }
             }
             CoreEvent::StreamError {
@@ -3192,6 +3221,7 @@ impl ShaleUiState {
                         }
                         effect.remeasure_row = Some(ix);
                     }
+                    self.follow_joined_artifact();
                 }
                 self.push_notification(NotificationLevel::Error, "Stream error", error);
             }
@@ -5986,48 +6016,6 @@ pub fn filtered_slash_commands(draft: &str) -> Vec<&'static SlashCommand> {
                 || cmd.description.to_lowercase().contains(&needle[1..])
         })
         .collect()
-}
-
-/// Strips Markdown formatting into clean plain text for `"Copy plain"`.
-#[must_use]
-pub fn strip_markdown_plain(md: &str) -> String {
-    let mut out = String::with_capacity(md.len());
-    for line in md.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("```") {
-            continue;
-        }
-        if trimmed.starts_with('|') && trimmed.ends_with('|') {
-            let is_sep = trimmed.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '));
-            if is_sep {
-                continue;
-            }
-            let cells: Vec<&str> = trimmed
-                .trim_matches('|')
-                .split('|')
-                .map(str::trim)
-                .collect();
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str(&cells.join(" — "));
-            continue;
-        }
-        let mut s = line.trim_start();
-        while let Some(rest) = s.strip_prefix('#') {
-            s = rest;
-        }
-        s = s.trim_start_matches([' ', '>']);
-        if let Some(rest) = s.strip_prefix("- ").or_else(|| s.strip_prefix("* ")) {
-            s = rest;
-        }
-        let clean = s.replace("**", "").replace("__", "").replace('`', "");
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(&clean);
-    }
-    out.trim().to_owned()
 }
 
 /// Formats a single-line plain-text branch-map preview by stripping Markdown syntax
@@ -9485,6 +9473,52 @@ mod tests {
         assert!(state.artifact_pane.selected_artifact_id.is_none());
         assert!(state.artifact_pane.selected_line_range().is_none());
         assert_eq!(state.artifact_pane.view_mode, ArtifactViewMode::Code);
+    }
+
+    #[test]
+    fn opened_snippet_stays_open_when_its_reply_ends_and_it_joins_an_earlier_artifact() {
+        let code: String = (0..15).map(|n| format!("value_{n} = {n}\n")).collect();
+        let edited = code.replace("value_3 = 3", "value_3 = 33");
+        let mut tree = ConversationTree::new(Conversation::new("Join"));
+        let conversation_id = tree.conversation().id;
+        let mut parent = None;
+        for (content, status) in [
+            (format!("```python\n{code}```"), MessageStatus::Complete),
+            (format!("```py\n{edited}```"), MessageStatus::Streaming),
+        ] {
+            parent = Some(
+                tree.insert_message(Message::assistant(
+                    conversation_id,
+                    parent,
+                    ProviderKind::Anthropic,
+                    "claude-sonnet-4-6",
+                    content,
+                    status,
+                ))
+                .unwrap(),
+            );
+        }
+        let mut state = ShaleUiState::default();
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+        let streaming = state.branch_artifacts();
+        assert_eq!(streaming.len(), 2);
+        state.artifact_pane.open = true;
+        state.artifact_pane.selected_artifact_id = Some(streaming[1].id.clone());
+
+        state.apply_core_event(CoreEvent::StreamFinished {
+            conversation_id,
+            message_id: parent.unwrap(),
+            usage: None,
+            latency: None,
+            status: MessageStatus::Complete,
+        });
+        assert_eq!(state.branch_artifacts().len(), 1);
+        let (history, revision) = state.active_artifact_revision().expect("still open");
+        assert_eq!(history.version_count(), 2);
+        assert_eq!(revision.version, 2);
+        assert!(revision.content.contains("value_3 = 33"));
     }
 
     #[test]

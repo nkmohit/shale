@@ -3,6 +3,7 @@
 mod approval_args;
 mod arena;
 mod artifact_pane;
+mod attachments;
 mod composer;
 mod empty_state;
 mod inspector;
@@ -211,6 +212,8 @@ pub struct ShaleRootView {
     arena_diff_cache: RefCell<arena::ArenaDiffCache>,
     /// Bounded cache of decoded composer attachment preview snippets (`SharedString`).
     composer_attachment_preview_cache: RefCell<composer::ComposerAttachmentPreviewCache>,
+    /// Bounded cache of decoded attachment pictures and attachment token estimates.
+    attachment_cache: RefCell<attachments::AttachmentCache>,
     /// Rolling GPUI frame-interval tracker driving the titlebar perf chip when enabled.
     frame_timing: FrameTimingTracker,
     /// Whether an `on_next_frame` sampling chain is currently active.
@@ -1018,6 +1021,7 @@ impl ShaleRootView {
             tool_output_preview_cache: RefCell::default(),
             arena_diff_cache: RefCell::default(),
             composer_attachment_preview_cache: RefCell::default(),
+            attachment_cache: RefCell::default(),
             frame_timing: FrameTimingTracker::new(),
             frame_sampler_scheduled: false,
             frame_sampler_generation: 0,
@@ -1035,6 +1039,14 @@ impl ShaleRootView {
         self.tool_output_preview_cache
             .try_borrow()
             .map_or(0, |cache| cache.len())
+    }
+
+    /// Number of attachment pictures decoded and ready to paint on this view.
+    #[must_use]
+    pub fn decoded_attachment_picture_count(&self) -> usize {
+        self.attachment_cache
+            .try_borrow()
+            .map_or(0, |cache| cache.ready_count())
     }
 
     /// Creates a standalone borderless Quick Ask window view (for `--quick-ask`).
@@ -5632,6 +5644,7 @@ impl Render for ShaleRootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_arena_scroll_from_drift();
         self.sync_live_input_values(cx);
+        self.attachment_cache.get_mut().begin_render();
 
         let p = ShalePalette::from_app(cx);
         let sans = cx.theme().font_family.clone();

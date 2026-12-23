@@ -29,6 +29,7 @@ use crate::theme::{
     format_usd, kbd_chip, platform_shortcut, popover_shadow, provider_dot, tabular_mono_features,
     text_tooltip,
 };
+use crate::views::attachments::{PictureSize, attachment_icon, composer_picture, render_picture};
 use crate::views::{ShaleRootView, keyed_focus_handle};
 
 /// Center pane width below which the composer toolbar uses compact pill widths.
@@ -94,15 +95,15 @@ const ATTACHMENT_PREVIEW_FULL_HASH_BYTES: usize = 2048;
 const ATTACHMENT_PREVIEW_HEAD_HASH_BYTES: usize = 1536;
 const ATTACHMENT_PREVIEW_SAMPLE_BYTES: usize = 256;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct AttachmentPreviewFingerprint {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct AttachmentPreviewFingerprint {
     data_len: Option<usize>,
     hash: u64,
 }
 
 impl AttachmentPreviewFingerprint {
     #[must_use]
-    fn compute(att: &Attachment) -> Self {
+    pub(crate) fn compute(att: &Attachment) -> Self {
         let mut hasher = DefaultHasher::new();
         std::mem::discriminant(&att.kind).hash(&mut hasher);
         att.name.hash(&mut hasher);
@@ -1013,20 +1014,17 @@ impl ShaleRootView {
                 let is_snippet =
                     att.kind == AttachmentKind::TextSnippet && att.data_base64.is_some();
                 let is_previewed = preview_attachment_id == Some(att_id);
-                let kind_icon =
-                    match att.kind {
-                        AttachmentKind::Image => IconName::Palette,
-                        AttachmentKind::TextSnippet => {
-                            if att.path.as_deref().is_some_and(|u| {
-                                u.starts_with("http://") || u.starts_with("https://")
-                            }) {
-                                IconName::Globe
-                            } else {
-                                IconName::SquareTerminal
-                            }
-                        }
-                        AttachmentKind::File => IconName::FileText,
-                    };
+                let kind_icon = attachment_icon(att);
+                let thumbnail = (att.kind == AttachmentKind::Image).then(|| {
+                    let view = cx.entity();
+                    composer_picture(
+                        &self.attachment_cache,
+                        att,
+                        PictureSize::Thumbnail,
+                        &view,
+                        cx,
+                    )
+                });
                 let remove_label = format!("Remove {name}");
                 let remove_focus = keyed_focus_handle(("focus-remove-att", idx), window, cx);
                 chip_row = chip_row.child(
@@ -1035,7 +1033,7 @@ impl ShaleRootView {
                         .test_support()
                         .aria_label(name.clone())
                         .cursor_pointer()
-                        .h(px(24.))
+                        .h(px(if thumbnail.is_some() { 48. } else { 24. }))
                         .px(px(8.))
                         .gap(px(6.))
                         .rounded(px(6.))
@@ -1061,11 +1059,23 @@ impl ShaleRootView {
                             }
                             cx.notify();
                         }))
-                        .child(Icon::new(kind_icon).xsmall().text_color(if is_previewed {
-                            p.primary
-                        } else {
-                            p.muted_foreground
-                        }))
+                        .child(match thumbnail {
+                            Some(picture) => div()
+                                .w(px(64.))
+                                .h(px(40.))
+                                .overflow_hidden()
+                                .rounded(px(3.))
+                                .child(render_picture(picture, p))
+                                .into_any_element(),
+                            None => Icon::new(kind_icon)
+                                .xsmall()
+                                .text_color(if is_previewed {
+                                    p.primary
+                                } else {
+                                    p.muted_foreground
+                                })
+                                .into_any_element(),
+                        })
                         .child(
                             div()
                                 .text_size(px(12.))
@@ -1146,6 +1156,10 @@ impl ShaleRootView {
         {
             let preview_body =
                 cached_attachment_preview_body(&self.composer_attachment_preview_cache, att);
+            let preview_picture = (att.kind == AttachmentKind::Image).then(|| {
+                let view = cx.entity();
+                composer_picture(&self.attachment_cache, att, PictureSize::Preview, &view, cx)
+            });
             card = card.child(
                 v_flex()
                     .id("composer-att-preview")
@@ -1183,6 +1197,15 @@ impl ShaleRootView {
                                     .child(Icon::new(IconName::Close).xsmall()),
                             ),
                     )
+                    .when_some(preview_picture, |this, picture| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .h(px(200.))
+                                .overflow_hidden()
+                                .child(render_picture(picture, p)),
+                        )
+                    })
                     .child(
                         div()
                             .text_size(px(11.5))

@@ -29,9 +29,10 @@ pub mod tree;
 pub use analytics::{CostPeriod, CostSummary, ModelCostBreakdown, SearchHit};
 pub use arena::{ArenaColumn, ArenaSession, MAX_ARENA_COLUMNS};
 pub use artifact::{
-    ArtifactHistory, ArtifactRevision, DEFAULT_DIFF_CONTEXT_LINES, MIN_STRUCTURED_BLOCK_LINES,
-    MIN_SUBSTANTIAL_CODE_LINES, extract_branch_artifacts, extract_message_artifacts,
-    extract_tree_artifacts, format_line_quote, sanitize_artifact_filename,
+    ArtifactHistory, ArtifactRevision, DEFAULT_DIFF_CONTEXT_LINES, MIN_REVISION_SIMILARITY_PERCENT,
+    MIN_STRUCTURED_BLOCK_LINES, MIN_SUBSTANTIAL_CODE_LINES, extract_branch_artifacts,
+    extract_message_artifacts, extract_tree_artifacts, format_line_quote,
+    sanitize_artifact_filename,
 };
 pub use context_budget::{
     BudgetStatus, BudgetThresholds, CombinedSpendEvaluation, CompactionConfig, CompactionPlan,
@@ -81,8 +82,8 @@ pub use mcp::{
     ToolApprovalState, ToolCallOutput, ToolCallRecord, USER_CANCELLED_REASON,
 };
 pub use mention::{
-    MentionCategory, MentionTrigger, decode_base64_utf8, encode_base64, parse_mention_trigger,
-    strip_mention_trigger,
+    MentionCategory, MentionTrigger, decode_base64, decode_base64_utf8, encode_base64,
+    parse_mention_trigger, strip_mention_trigger,
 };
 pub use mermaid::{
     DiagramKind, EdgeStyle, FlowDirection, LayoutEdge, LayoutGraph, LayoutGroup, LayoutNode,

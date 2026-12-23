@@ -29,16 +29,17 @@ use crate::motion::{
     INSPECTOR_EXPANDED_WIDTH, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH,
     render_streaming_caret,
 };
-use crate::state::{
-    AppMode, InChatFindField, KnowledgeCitation, estimate_tokens, strip_markdown_plain, word_count,
-};
+use crate::plain_text::strip_markdown_plain;
+use crate::state::{AppMode, InChatFindField, KnowledgeCitation, estimate_tokens, word_count};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut,
     popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features, text_tooltip,
 };
 use crate::views::artifact_pane::compute_artifact_pane_effective_width;
 use crate::views::rich_blocks::uuid_element_key;
-use crate::views::{ShaleRootView, approval_args, keyed_focus_handle, tool_output_preview};
+use crate::views::{
+    ShaleRootView, approval_args, attachments, keyed_focus_handle, tool_output_preview,
+};
 
 /// Estimates the inner width available to full-width Mermaid cards inside
 /// the active chat thread column, accounting for the sidebar, inspector, artifact pane,
@@ -267,6 +268,7 @@ fn render_message_row(
         show_assistant_actions_row,
         header,
         body_el,
+        attachment_strip,
         error_banner,
         actions_row,
         reasoning_info,
@@ -746,6 +748,10 @@ fn render_message_row(
                 .into_any_element()
         };
 
+        let attachment_strip = is_user
+            .then(|| root.attachment_strip(msg_id, &msg.attachments))
+            .flatten();
+
         // Error banner if message failed
         let error_banner = match &msg.status {
             MessageStatus::Error(err) => Some(
@@ -1134,6 +1140,7 @@ fn render_message_row(
             show_assistant_actions_row,
             header,
             body_el,
+            attachment_strip,
             error_banner,
             actions_row,
             reasoning_info,
@@ -1466,6 +1473,10 @@ fn render_message_row(
         ));
     }
 
+    let attachments_el = attachment_strip.map(|strip| {
+        attachments::render_attachment_strip(view, msg_id, ix, strip, &mono, p, window, cx)
+    });
+
     let row_gap = if compact { px(4.) } else { px(6.) };
     let inner = if is_user {
         v_flex()
@@ -1475,6 +1486,7 @@ fn render_message_row(
             .gap(row_gap)
             .child(header)
             .child(body_el)
+            .when_some(attachments_el, |this, strip| this.child(strip))
             .when(show_assistant_actions_row, |this| this.child(actions_row))
     } else {
         v_flex()

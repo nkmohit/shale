@@ -8,12 +8,14 @@ extern crate gpui_kit as gpui;
 pub mod actions;
 pub mod menus;
 pub mod motion;
+mod plain_text;
 pub mod state;
 pub mod theme;
 pub mod views;
 
 pub use actions::register_keybindings;
 pub use menus::register_app_menus;
+pub use plain_text::strip_markdown_plain;
 pub use state::{
     ActivePathNode, AppMode, ArenaColumnBadges, ArtifactPaneState, ArtifactViewMode,
     BUILTIN_PROVIDER_PRESETS, BUILTIN_SLASH_COMMANDS, CommandCallback, CoreEventEffect,
@@ -25,7 +27,7 @@ pub use state::{
     benchmark_10k_state, compute_arena_badges, default_toast_duration_ms, demo_math_mermaid_state,
     demo_showcase_state, filtered_slash_commands, find_case_insensitive_ranges,
     format_branch_preview, format_message_timestamp_in, format_message_timestamp_local,
-    sanitized_export_filename, short_preset_label, strip_markdown_plain, word_count,
+    sanitized_export_filename, short_preset_label, word_count,
 };
 pub use theme::{
     SYSTEM_UI_FONT_FAMILY, ShaleFocusRingConfig, ShaleFocusRingExt, ShalePalette, TintedRowColors,
