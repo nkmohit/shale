@@ -532,6 +532,33 @@ fn is_font_installed_in_text_system(
             .is_some_and(|fallback| fallback != MISSING_FONT_PROBE && fallback == family)
 }
 
+/// Resolves `requested` or the first installed family of `fallbacks` in `text_system`.
+///
+/// The fallback list is a parameter so that each platform's order can be tested on any host.
+fn resolve_installed_font_family(
+    text_system: &TextSystem,
+    requested: &str,
+    fallbacks: &[&str],
+    allow_fallback_family_match: bool,
+    last_resort: &str,
+) -> SharedString {
+    let (missing_id, missing_family) = missing_font_resolution(text_system);
+    resolve_font_family_with(
+        requested,
+        fallbacks,
+        |candidate| {
+            is_font_installed_in_text_system(
+                text_system,
+                candidate,
+                missing_id,
+                missing_family.as_deref(),
+                allow_fallback_family_match,
+            )
+        },
+        last_resort,
+    )
+}
+
 /// Resolves the preferred monospace font family against GPUI's active [`TextSystem`].
 ///
 /// When `requested` (e.g. `"JetBrains Mono"`) is not installed on the host OS, GPUI's
@@ -545,19 +572,11 @@ pub fn resolve_mono_font_family(requested: &str, cx: &App) -> SharedString {
     if cfg!(target_family = "wasm") && text_system.all_font_names().is_empty() {
         return SharedString::from(default_platform_mono_font());
     }
-    let (missing_id, missing_family) = missing_font_resolution(text_system);
-    let resolved = resolve_font_family_with(
+    let resolved = resolve_installed_font_family(
+        text_system,
         requested,
         platform_mono_fallbacks(),
-        |candidate| {
-            is_font_installed_in_text_system(
-                text_system,
-                candidate,
-                missing_id,
-                missing_family.as_deref(),
-                false,
-            )
-        },
+        false,
         default_platform_mono_font(),
     );
     if resolved.as_ref() != requested.trim() {
@@ -582,19 +601,11 @@ pub fn resolve_sans_font_family(requested: &str, cx: &App) -> SharedString {
     if cfg!(target_family = "wasm") && text_system.all_font_names().is_empty() {
         return SharedString::from(SYSTEM_UI_FONT_FAMILY);
     }
-    let (missing_id, missing_family) = missing_font_resolution(text_system);
-    let resolved = resolve_font_family_with(
+    let resolved = resolve_installed_font_family(
+        text_system,
         requested,
         platform_sans_fallbacks(),
-        |candidate| {
-            is_font_installed_in_text_system(
-                text_system,
-                candidate,
-                missing_id,
-                missing_family.as_deref(),
-                true,
-            )
-        },
+        true,
         SYSTEM_UI_FONT_FAMILY,
     );
     if resolved.as_ref() != requested.trim() {
@@ -1620,9 +1631,22 @@ mod tests {
                     .as_ref(),
                 "DejaVu Sans Mono"
             );
-            assert_eq!(cx.theme().font_family.as_ref(), "DejaVu Sans");
             assert_fixed_width_advances(cx.text_system(), cx.theme().mono_font_family.as_ref());
-            assert_proportional_advances(cx.text_system(), cx.theme().font_family.as_ref());
+
+            // The theme uses the host's prose list, and only the Linux one names DejaVu Sans,
+            // so pass that list in explicitly to cover the collision on every OS.
+            let prose = resolve_installed_font_family(
+                cx.text_system(),
+                "Inter",
+                LINUX_SANS_FALLBACKS,
+                true,
+                SYSTEM_UI_FONT_FAMILY,
+            );
+            assert_eq!(prose.as_ref(), "DejaVu Sans");
+            assert_proportional_advances(cx.text_system(), prose.as_ref());
+            if cfg!(target_os = "linux") {
+                assert_eq!(cx.theme().font_family, prose);
+            }
         });
     }
 
