@@ -196,6 +196,8 @@ pub struct WaylandPortalBackend {
     bindings: BTreeMap<String, ShortcutBinding>,
     active: BTreeMap<String, RegisteredShortcut>,
     signal_state: Arc<Mutex<WaylandSignalDispatchState>>,
+    /// Whether the current portal session already used its one `BindShortcuts`.
+    bind_attempted: bool,
 }
 
 impl WaylandPortalBackend {
@@ -217,6 +219,7 @@ impl WaylandPortalBackend {
             bindings: BTreeMap::new(),
             active: BTreeMap::new(),
             signal_state: Arc::new(Mutex::new(WaylandSignalDispatchState::default())),
+            bind_attempted: false,
         }
     }
 
@@ -264,7 +267,34 @@ impl WaylandPortalBackend {
         }
     }
 
+    fn open_session(&mut self) -> Result<(), HotkeyError> {
+        let req = self.session.begin_create_session()?;
+        let (code, handle) = self.transport.create_session(&req).map_err(|detail| {
+            HotkeyError::PortalUnavailable {
+                backend: BackendKind::WaylandXdgPortal,
+                reason: detail,
+                fallback_instructions: self.env.wayland_fallback_instructions(),
+            }
+        })?;
+        self.session.on_create_session_response(code, handle)?;
+        self.bind_attempted = false;
+        Ok(())
+    }
+
+    fn close_session(&mut self) {
+        if let Some(close_req) = self.session.close() {
+            let _ = self.transport.close_session(&close_req);
+        }
+    }
+
     fn sync_portal_bindings(&mut self) -> Result<(), HotkeyError> {
+        // The portal lets an application attempt BindShortcuts only once per
+        // session, so any later change (such as a rebind) needs a new session.
+        if self.bind_attempted {
+            self.close_session();
+            self.open_session()?;
+        }
+        self.bind_attempted = true;
         self.sync_signal_state();
         let all_bindings: Vec<ShortcutBinding> = self.bindings.values().cloned().collect();
         let req = self.session.begin_bind_shortcuts("", &all_bindings)?;
@@ -357,15 +387,7 @@ impl HotkeyBackend for WaylandPortalBackend {
                 }
             }));
 
-        let req = self.session.begin_create_session()?;
-        let (code, handle) = self.transport.create_session(&req).map_err(|detail| {
-            HotkeyError::PortalUnavailable {
-                backend: BackendKind::WaylandXdgPortal,
-                reason: detail,
-                fallback_instructions: self.env.wayland_fallback_instructions(),
-            }
-        })?;
-        self.session.on_create_session_response(code, handle)?;
+        self.open_session()?;
         self.sink = Some(sink);
         self.sync_signal_state();
         Ok(())
@@ -420,9 +442,7 @@ impl HotkeyBackend for WaylandPortalBackend {
         self.bindings.clear();
         self.active.clear();
         self.sink = None;
-        if let Some(close_req) = self.session.close() {
-            let _ = self.transport.close_session(&close_req);
-        }
+        self.close_session();
         self.sync_signal_state();
         Ok(())
     }
