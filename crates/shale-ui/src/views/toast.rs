@@ -68,11 +68,6 @@ impl ShaleRootView {
             };
             let title = toast.title.clone();
             let message = toast.message.clone();
-            let a11y_label = if count > 1 {
-                format!("{title} (×{count}): {message}")
-            } else {
-                format!("{title}: {message}")
-            };
 
             let pill = div()
                 .id(SharedString::from(format!("shale-toast-hover-{toast_id}")))
@@ -87,7 +82,7 @@ impl ShaleRootView {
                         .id(SharedString::from(format!("shale-toast-{idx}")))
                         .role(AccessRole::Group)
                         .test_support()
-                        .aria_label(a11y_label)
+                        .aria_label(title.clone())
                         .relative()
                         .w_full()
                         .pl(px(14.))
@@ -171,6 +166,10 @@ impl ShaleRootView {
                                         )
                                         .child(
                                             div()
+                                                .id(SharedString::from(format!(
+                                                    "shale-toast-message-{idx}"
+                                                )))
+                                                .a11y_static_text(message.clone())
                                                 .text_size(px(11.5))
                                                 .line_height(px(16.))
                                                 .text_color(p.muted_foreground)

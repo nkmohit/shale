@@ -11,8 +11,8 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Window, div, prelude::*, px, relative,
+    ClickEvent, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, Styled as _, Window, div, prelude::*, px, relative,
 };
 use shale_core::{
     AppCommand, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat, GlobalHotkeyState,
@@ -316,7 +316,7 @@ impl ShaleRootView {
                             .id(SharedString::from(format!("discovered-runtime-{r_idx}")))
                             .role(AccessRole::Group)
                             .test_support()
-                            .aria_label(format!("{} {}", rt.display_name, rt.base_url))
+                            .aria_label(rt.display_name.clone())
                             .px(px(10.))
                             .py(px(8.))
                             .rounded(px(6.))
@@ -353,6 +353,10 @@ impl ShaleRootView {
                                             )
                                             .child(
                                                 div()
+                                                    .id(SharedString::from(format!(
+                                                        "discovered-runtime-url-{r_idx}"
+                                                    )))
+                                                    .a11y_static_text(rt.base_url.clone())
                                                     .text_size(px(11.))
                                                     .font_family(mono.clone())
                                                     .text_color(p.tertiary)
@@ -5570,7 +5574,12 @@ impl ShaleRootView {
                             .small()
                             .label("Export Markdown")
                             .disabled(active_id.is_none())
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                // The second click of a double click would export a
+                                // second, numbered copy.
+                                if event.click_count() > 1 {
+                                    return;
+                                }
                                 if let Some(cid) = active_id {
                                     let custom = this.export_path_input.read(cx).value().trim().to_owned();
                                     let destination_path = if custom.is_empty() {
@@ -5582,6 +5591,9 @@ impl ShaleRootView {
                                         conversation_id: cid,
                                         format: ExportFormat::Markdown,
                                         destination_path,
+                                        // Neither the default name nor a typed path
+                                        // confirms that a file may be replaced.
+                                        overwrite_existing: false,
                                     });
                                 }
                                 cx.notify();
@@ -5593,7 +5605,12 @@ impl ShaleRootView {
                             .small()
                             .label("Export JSON")
                             .disabled(active_id.is_none())
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                // The second click of a double click would export a
+                                // second, numbered copy.
+                                if event.click_count() > 1 {
+                                    return;
+                                }
                                 if let Some(cid) = active_id {
                                     let custom = this.export_path_input.read(cx).value().trim().to_owned();
                                     let destination_path = if custom.is_empty() {
@@ -5605,6 +5622,9 @@ impl ShaleRootView {
                                         conversation_id: cid,
                                         format: ExportFormat::Json,
                                         destination_path,
+                                        // Neither the default name nor a typed path
+                                        // confirms that a file may be replaced.
+                                        overwrite_existing: false,
                                     });
                                 }
                                 cx.notify();

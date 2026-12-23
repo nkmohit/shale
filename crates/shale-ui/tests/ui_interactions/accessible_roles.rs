@@ -61,7 +61,11 @@ fn unexposed_custom_elements(source: &str) -> Vec<String> {
             .collect();
         let has = |name: &str| calls.iter().any(|call| call.starts_with(name));
         let mut missing = Vec::new();
-        if !has(".role(") && !has(".a11y_") && !head.contains(".role(") {
+        // `.a11y_disabled(..)` only marks a state, unlike the helpers that set a role.
+        let has_role_helper = calls
+            .iter()
+            .any(|call| call.starts_with(".a11y_") && !call.starts_with(".a11y_disabled("));
+        if !has(".role(") && !has_role_helper && !head.contains(".role(") {
             missing.push("role");
         }
         if interactive && !has(".aria_label(") && !has(".a11y_static_text(") {
@@ -127,6 +131,21 @@ fn the_source_scan_reports_missing_roles_and_names() {
     assert!(unexposed_custom_elements(kit_widget).is_empty());
 }
 
+/// Longest name a control or a group may have. Names are read in full each time the element or
+/// something inside it gets focus, so text of any length belongs in a static text node.
+const MAX_NAME_CHARS: usize = 120;
+
+/// Checks that only static text nodes hold text that can be of any length.
+fn assert_names_are_short(scene: &str, nodes: &[NativeNode]) {
+    for node in nodes.iter().filter(|node| node.role != "Label") {
+        assert!(
+            node.label.chars().count() <= MAX_NAME_CHARS,
+            "{scene}: a {} is named after a long text: {node:?}",
+            node.role
+        );
+    }
+}
+
 /// A node of the tree GPUI hands to the platform's assistive technology.
 #[derive(Debug)]
 struct NativeNode {
@@ -134,6 +153,8 @@ struct NativeNode {
     role: String,
     /// The accessible name. Static text carries it in the value.
     name: String,
+    /// The label alone, which is the name of every node that is not static text.
+    label: String,
     clickable: bool,
 }
 
@@ -156,6 +177,7 @@ fn native_nodes(window: &gpui_kit::Window) -> Vec<NativeNode> {
                     label if label.is_empty() => text(&aria["value"]),
                     label => label,
                 },
+                label: text(&aria["label"]),
                 clickable: aria["on_action"]
                     .as_array()
                     .is_some_and(|actions| actions.iter().any(|action| action == "Click")),
@@ -186,6 +208,7 @@ fn assert_frame_is_exposed(scene: &str, window: &mut gpui_kit::Window, cx: &mut 
     }
     let nodes = native_nodes(window);
     assert!(nodes.len() > 5, "{scene}: accessibility tree is empty");
+    assert_names_are_short(scene, &nodes);
     for node in nodes.iter().filter(|node| node.clickable) {
         assert!(
             !node.name.trim().is_empty(),
@@ -367,6 +390,129 @@ fn messages_expose_their_author_and_a_failed_reply_its_error(cx: &mut TestAppCon
     .unwrap();
 }
 
+/// Text from a model, a provider, a tool or a file can be of any length. It must be readable as
+/// static text, and must never become the name of the group or control around it.
+#[gpui_kit::test]
+fn long_text_never_becomes_the_name_of_a_control_or_group(cx: &mut TestAppContext) {
+    let long_text = "unbounded text ".repeat(20).trim().to_owned();
+    let long_formula = vec!["x"; 200].join(" + ");
+    let address_token = "token-that-is-not-on-screen";
+
+    let conversation = Conversation::new("Long texts");
+    let conversation_id = conversation.id;
+    let question = Message::user(conversation_id, None, "Hello?");
+    let assistant = |parent, content: &str, status| {
+        Message::assistant(
+            conversation_id,
+            Some(parent),
+            ProviderKind::Anthropic,
+            "local-test-model",
+            content,
+            status,
+        )
+    };
+    let formula_reply = assistant(
+        question.id,
+        &format!("$$\n{long_formula}\n$$"),
+        MessageStatus::Complete,
+    );
+    let mut tool_reply = assistant(question.id, "Done.", MessageStatus::Complete);
+    let mut call = ToolCallRecord::pending("files-server", "read_file", json!({}));
+    call.approval = ToolApprovalState::Approved;
+    call.output = Some(shale_core::ToolCallOutput {
+        content: long_text.clone(),
+        is_error: false,
+        structured_content: None,
+    });
+    let call_id = call.id;
+    tool_reply.tool_calls.push(call);
+    let failed_reply = assistant(
+        question.id,
+        &long_text,
+        MessageStatus::Error(long_text.clone()),
+    );
+
+    // Each reply is shown alone, so that the virtualized timeline renders it in full.
+    for (scene, reply, text_id) in [
+        ("formula", formula_reply, "math-scroll"),
+        ("tool output", tool_reply, "mcp-out-scroll"),
+        ("failed reply", failed_reply, "msg-error"),
+    ] {
+        let mut state = shale_ui::ShaleUiState::default();
+        let tree =
+            ConversationTree::from_messages(conversation.clone(), vec![question.clone(), reply])
+                .expect("conversation tree");
+        state.active_tree = Some(tree);
+        state.expanded_tool_outputs.insert(call_id);
+        let (handle, _, _) = mount_window(cx, state);
+        activate_accessibility(cx, handle);
+        cx.update_window(handle.into(), |_, window, cx| {
+            assert_frame_is_exposed(scene, window, cx);
+            let texts = static_text(&native_nodes(window), text_id);
+            assert!(
+                texts
+                    .iter()
+                    .any(|text| text.chars().count() > MAX_NAME_CHARS),
+                "{scene}: the text itself is exposed: {texts:?}"
+            );
+        })
+        .unwrap();
+    }
+
+    let mut state = demo_showcase_state();
+    let session = state.arena_session.as_mut().expect("arena session");
+    session.columns[0].content = long_text.clone();
+    session.columns[0].status = MessageStatus::Error(long_text.clone());
+    state.pending_url_fetches = vec![format!(
+        "https://example.test/a/long/path/to/a/page?key={address_token}"
+    )];
+    let (handle, view, _) = mount_window(cx, state);
+    activate_accessibility(cx, handle);
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.state
+                .push_notification(NotificationLevel::Error, "Stream error", long_text.clone());
+            let message_id = v
+                .state
+                .active_tree
+                .as_ref()
+                .and_then(|tree| tree.conversation().active_leaf)
+                .expect("the demo conversation has messages");
+            v.open_artifact_from_code_block(
+                message_id,
+                Some("rust:main.rs".into()),
+                long_text.clone(),
+                window,
+                cx,
+            );
+        });
+        assert_frame_is_exposed("toast, artifact and address", window, cx);
+        let nodes = native_nodes(window);
+        assert!(static_text(&nodes, "shale-toast-message").contains(&long_text));
+        assert_eq!(
+            static_text(&nodes, "artifact-line-text-1"),
+            [long_text.as_str()]
+        );
+        assert_eq!(static_text(&nodes, "composer-pending-url").len(), 1);
+        assert!(
+            !nodes.iter().any(|node| node.name.contains(address_token)),
+            "an address is exposed only as far as it is shown"
+        );
+
+        view.update(cx, |v, cx| v.set_mode(AppMode::Arena, window, cx));
+        assert_frame_is_exposed("failed arena column", window, cx);
+        assert_eq!(
+            window.find("arena-col-partial-0").label(),
+            Some("Column 1 partial reply")
+        );
+        assert_eq!(
+            static_text(&native_nodes(window), "arena-col-error-msg-0"),
+            [long_text.as_str()]
+        );
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn tool_calls_expose_their_server_and_approval_state(cx: &mut TestAppContext) {
     for (approval, expected) in [
@@ -431,6 +577,25 @@ fn arena_result_columns_are_named_after_their_model(cx: &mut TestAppContext) {
                 button.label(),
                 Some(format!("Choose model for column {}: {model}", ix + 1).as_str())
             );
+        }
+
+        // No column's model can be changed while any reply is streaming.
+        for (status, disabled) in [
+            (MessageStatus::Complete, false),
+            (MessageStatus::Streaming, true),
+        ] {
+            view.update(cx, |v, _| {
+                let session = v.state.arena_session.as_mut().expect("arena session");
+                for column in &mut session.columns {
+                    column.status = MessageStatus::Complete;
+                }
+                session.columns[0].status = status;
+            });
+            window.render_frame(cx);
+            for ix in 0..models.len() {
+                let button = window.find(format!("arena-col-model-{ix}"));
+                assert_eq!(button.disabled() == Some(true), disabled, "column {ix}");
+            }
         }
     })
     .unwrap();
@@ -606,7 +771,11 @@ fn folder_and_toast_controls_are_named_after_their_item(cx: &mut TestAppContext)
         assert!(
             nodes
                 .iter()
-                .any(|node| node.name == "Stream error: HTTP 503"),
+                .any(|node| node.role == "Group" && node.name == "Stream error"),
+            "the toast is named after its title"
+        );
+        assert!(
+            static_text(&nodes, "shale-toast-message").contains(&"HTTP 503".to_owned()),
             "the toast text itself is exposed"
         );
     })

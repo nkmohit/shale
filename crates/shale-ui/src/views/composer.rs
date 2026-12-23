@@ -988,12 +988,14 @@ impl ShaleRootView {
                     );
             }
             for (idx, pending_url) in pending_urls.into_iter().enumerate() {
+                // The rest of the address may hold a token, so only the visible part is exposed.
                 let short_url: String = pending_url.chars().take(36).collect();
+                let pending_label = SharedString::from(format!("Fetching {short_url}…"));
                 chip_row = chip_row.child(
                     h_flex()
                         .id(SharedString::from(format!("composer-pending-url-{idx}")))
                         .test_support()
-                        .a11y_static_text(format!("Fetching {pending_url}"))
+                        .a11y_static_text(pending_label.clone())
                         .h(px(24.))
                         .px(px(8.))
                         .gap(px(6.))
@@ -1011,7 +1013,7 @@ impl ShaleRootView {
                                 .font_family(mono.clone())
                                 .text_color(p.primary)
                                 .whitespace_nowrap()
-                                .child(format!("Fetching {short_url}…")),
+                                .child(pending_label),
                         ),
                 );
             }

@@ -689,9 +689,9 @@ fn render_math_display_card(
     } else {
         None
     };
-    let aria_label = match &parsed {
-        Some(pm) => format!("Math: {}", pm.unicode_label),
-        None => format!("Math: {trimmed}"),
+    let formula_text = match &parsed {
+        Some(pm) => pm.unicode_label.clone(),
+        None => SharedString::from(trimmed.to_owned()),
     };
 
     let card_id: SharedString = format!("math-card-r{row_ix}-b{block_idx}").into();
@@ -722,7 +722,7 @@ fn render_math_display_card(
         .id(card_id)
         .role(AccessRole::Group)
         .test_support()
-        .aria_label(aria_label)
+        .aria_label("Math formula")
         .w_full()
         .rounded(px(8.))
         .bg(p.surface)
@@ -788,6 +788,7 @@ fn render_math_display_card(
                 .id(SharedString::from(format!(
                     "math-scroll-r{row_ix}-b{block_idx}"
                 )))
+                .a11y_static_text(formula_text)
                 .w_full()
                 .overflow_x_scroll()
                 .px(px(20.))
