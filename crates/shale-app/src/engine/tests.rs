@@ -501,3 +501,99 @@ async fn prompt_template_handlers_persist_and_emit_events() {
         other => panic!("expected PromptTemplatesUpdated, got {other:?}"),
     }
 }
+
+/// Every user-facing stream must take its response-header deadline from
+/// preferences, so a server that accepts and never answers ends each one.
+#[tokio::test]
+async fn silent_server_ends_chat_arena_and_quick_ask_at_the_preferred_header_deadline() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback listener");
+    let addr = listener.local_addr().expect("local_addr");
+    let server = tokio::spawn(async move {
+        // Hold every socket open without ever writing to it.
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = listener.accept().await {
+            held.push(sock);
+        }
+    });
+
+    let (state, mut rx) = test_engine_state();
+    let mut cfg = ProviderConfig::for_kind(ProviderKind::LmStudio);
+    cfg.base_url = format!("http://{addr}/v1");
+    cfg.enabled = true;
+    state
+        .store
+        .upsert_provider_config(&cfg)
+        .expect("save provider");
+    // Below the range `sanitize` accepts, so that the test stays fast.
+    state.set_cached_preferences(&AppPreferences {
+        response_header_timeout_secs: 1,
+        ..AppPreferences::default()
+    });
+
+    let conversation = Conversation::new("Silent server");
+    let conversation_id = conversation.id;
+    state
+        .store
+        .create_conversation(&conversation)
+        .expect("create conversation");
+    super::turns::handle_send_message(
+        &state,
+        super::turns::SendMessageParams {
+            conversation_id,
+            parent_id: None,
+            content: "ping".into(),
+            attachments: Vec::new(),
+            provider_id: Some(cfg.id),
+            provider: cfg.kind,
+            model_id: "local".into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        },
+    )
+    .await;
+    super::arena::handle_run_arena(
+        &state,
+        "ping".into(),
+        vec![shale_core::ArenaTarget {
+            provider_id: Some(cfg.id),
+            provider_kind: cfg.kind,
+            model_id: "local".into(),
+            params: ModelParams::default(),
+        }],
+    )
+    .await;
+    super::quick_ask::dispatch_run_quick_ask(
+        &state,
+        7,
+        "ping".into(),
+        Some(cfg.id),
+        cfg.kind,
+        "local".into(),
+        ModelParams::default(),
+    );
+
+    let (mut chat, mut arena, mut quick_ask) = (None, None, None);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while chat.is_none() || arena.is_none() || quick_ask.is_none() {
+            match rx.recv().await.expect("event channel open") {
+                CoreEvent::StreamError { error, .. } => chat = Some(error),
+                CoreEvent::ArenaColumnFinished { status, .. } => {
+                    arena = Some(format!("{status:?}"))
+                }
+                CoreEvent::QuickAskError { error, .. } => quick_ask = Some(error),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("a stream ignored the preferred header deadline");
+    for error in [chat, arena, quick_ask].into_iter().flatten() {
+        assert!(
+            error.contains("no response headers within 1s"),
+            "unexpected error: {error}"
+        );
+    }
+    server.abort();
+}
