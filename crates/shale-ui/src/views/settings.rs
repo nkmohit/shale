@@ -4961,15 +4961,28 @@ impl ShaleRootView {
             .child(
                 h_flex()
                     .w_full()
+                    .flex_wrap()
                     .gap(px(8.))
                     .items_center()
                     .child(
-                        div().flex_1().min_w_0().child(
+                        div().flex_1().min_w(px(160.)).child(
                             Input::new(&self.import_path_input)
                                 .id("settings-import-auto-input")
                                 .small()
                                 .aria_label("Chat export file path"),
                         ),
+                    )
+                    .child(
+                        Button::new("settings-import-auto-browse-btn")
+                            .outline()
+                            .small()
+                            .icon(IconName::FolderOpen)
+                            .label("Browse…")
+                            .tooltip("Browse for a chat export file")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let input = this.import_path_input.clone();
+                                this.browse_import_file(input, "Choose chat export", window, cx);
+                            })),
                     )
                     .child(
                         Button::new("settings-import-auto-btn")
@@ -5046,15 +5059,28 @@ impl ShaleRootView {
             .child(
                 h_flex()
                     .w_full()
+                    .flex_wrap()
                     .gap(px(8.))
                     .items_center()
                     .child(
-                        div().flex_1().min_w_0().child(
+                        div().flex_1().min_w(px(160.)).child(
                             Input::new(&self.external_config_path_input)
                                 .id("settings-import-config-input")
                                 .small()
                                 .aria_label("External config file path"),
                         ),
+                    )
+                    .child(
+                        Button::new("settings-import-config-browse-btn")
+                            .outline()
+                            .small()
+                            .icon(IconName::FolderOpen)
+                            .label("Browse…")
+                            .tooltip("Browse for an external config file")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let input = this.external_config_path_input.clone();
+                                this.browse_import_file(input, "Choose config file", window, cx);
+                            })),
                     )
                     .child(
                         Button::new("settings-import-config-btn")
@@ -5090,6 +5116,7 @@ impl ShaleRootView {
 
         // 4. Safe Sanitized Title-Derived Export Card
         let default_md_for_click = default_md_name.clone();
+        let default_name_for_browse = default_md_name.clone();
         let default_json_for_click = default_json_name;
         let export_card = v_flex()
             .id("settings-export-card")
@@ -5118,10 +5145,30 @@ impl ShaleRootView {
                     )),
             )
             .child(
-                Input::new(&self.export_path_input)
-                    .id("settings-export-path-input")
-                    .small()
-                    .aria_label("Custom export destination path"),
+                h_flex()
+                    .w_full()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.export_path_input)
+                                .id("settings-export-path-input")
+                                .small()
+                                .aria_label("Custom export destination path"),
+                        ),
+                    )
+                    .child(
+                        Button::new("settings-export-browse-btn")
+                            .outline()
+                            .small()
+                            .icon(IconName::FolderOpen)
+                            .label("Browse…")
+                            .tooltip("Browse for an export destination")
+                            .disabled(active_id.is_none())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.browse_export_destination(&default_name_for_browse, window, cx);
+                            })),
+                    ),
             )
             .child(
                 h_flex()

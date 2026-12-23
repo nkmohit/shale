@@ -32,7 +32,7 @@ Shale's **Universal Chat Import** (`shale_store::import_auto_file` / `AppCommand
    > **Note:** Shale does not read `.zip` archives directly—unzip first and point Shale at `conversations.json` or the extracted folder.
 3. **Import into Shale**:
    - Open **Settings → Data** (`⌘,` / `Ctrl+,` → **Data**, or click **Import chats** on the empty start screen).
-   - Under **Universal Chat Import (8 Formats)**, enter the path to `conversations.json` (or the extracted folder) and click **Import** (`AppCommand::ImportAuto`).
+   - Under **Universal Chat Import (8 Formats)**, click **Browse…** and choose `conversations.json` (or enter the path to it or to the extracted folder), then click **Import** (`AppCommand::ImportAuto`).
    - Shale streams one conversation at a time (`serde` `Visitor::visit_seq`), commits each conversation in its own SQLite transaction, re-parents surviving messages across hidden system/tool nodes, preserves reasoning summaries (`thoughts` / `analysis` channels), strips ChatGPT private-use citation markers (`U+E200..U+E2FF`), and optimizes the SQLite FTS5 index automatically.
    - **Idempotent re-imports**: Conversation UUIDs are deterministic—re-running an import skips conversations that already exist locally without overwriting them.
 4. **Connect OpenAI**: Open **Settings → Providers → OpenAI** and save your OpenAI API key (stored exclusively in your OS Keychain), or export `OPENAI_API_KEY` in your shell.
@@ -44,7 +44,7 @@ Shale's **Universal Chat Import** (`shale_store::import_auto_file` / `AppCommand
 1. **Connect Anthropic**: Open **Settings → Providers → Anthropic** and enter your Anthropic API key (or set `ANTHROPIC_API_KEY`). Shale streams `/v1/messages` directly with `x-api-key`, normalizes cached token billing, and supports **Extended Thinking** (`low` = 2,048 / `medium` = 8,192 / `high` = 16,384 thinking tokens) from the right Inspector (`⌘I` / `Ctrl+I`).
 2. **Import Past Threads**:
    - Export your Claude data archive from **claude.ai → Settings → Privacy → Export Data** and unzip `conversations.json`.
-   - Open **Settings → Data** (`⌘,` / `Ctrl+,` → **Data**), paste the path to your Claude `conversations.json` (or Markdown export) into **Universal Chat Import (8 Formats)**, and click **Import** (`AppCommand::ImportAuto`).
+   - Open **Settings → Data** (`⌘,` / `Ctrl+,` → **Data**), click **Browse…** under **Universal Chat Import (8 Formats)** and choose your Claude `conversations.json` or Markdown export (or paste its path), then click **Import** (`AppCommand::ImportAuto`).
 3. **Move Claude Projects to Shale**:
    - **Project Instructions** → Create an `AssistantPreset` in **Settings → Presets** with your system prompt, default Claude model (for example `claude-sonnet-5-5`), temperature, and `ReasoningEffort`. Bind it to a quick-switch slot (`⌘1`–`⌘5` / `Ctrl+1`–`Ctrl+5`).
    - **Project Knowledge Files** → Open **Settings → Data → Local Knowledge Base (RAG)**, enter your project directory path, and click **Add folder** (see [Local Folder Knowledge Base](KNOWLEDGE.md)). Queries run 100% locally with hybrid BM25 + 256-dim `i8` retrieval and inject exact `[1]` file:line citations.
@@ -55,7 +55,7 @@ Shale's **Universal Chat Import** (`shale_store::import_auto_file` / `AppCommand
 
 Cherry Studio users rely on multi-provider routing, local knowledge folders, MCP servers, and assistant personas—all first-class in Shale without Electron's multi-process RAM overhead:
 
-1. **Import Chat History**: Export your conversations from Cherry Studio (JSON or Markdown), open **Settings → Data → Universal Chat Import (8 Formats)**, enter the file path, and click **Import** (`AppCommand::ImportAuto`).
+1. **Import Chat History**: Export your conversations from Cherry Studio (JSON or Markdown), open **Settings → Data → Universal Chat Import (8 Formats)**, choose the file with **Browse…** or enter its path, and click **Import** (`AppCommand::ImportAuto`).
 2. **Providers & Built-In Presets**:
    - Configure **OpenAI**, **Anthropic**, **Google Gemini**, and **OpenRouter** in **Settings → Providers** (keys move out of app config files into your OS Keychain).
    - For **Groq**, **DeepSeek**, **Together AI**, **Mistral**, and 25+ other providers, use Shale's curated [Built-In Provider Presets](PROVIDERS.md#built-in-provider-presets) with pre-validated `https://` URLs, keychain slots, and default model pricing.
@@ -69,7 +69,7 @@ Cherry Studio users rely on multi-provider routing, local knowledge folders, MCP
 
 ## 4. Migrating from Chatbox
 
-1. **Import Chat History**: Export your Chatbox history as JSON or Markdown, open **Settings → Data → Universal Chat Import (8 Formats)**, enter the file path, and click **Import** (`AppCommand::ImportAuto`).
+1. **Import Chat History**: Export your Chatbox history as JSON or Markdown, open **Settings → Data → Universal Chat Import (8 Formats)**, choose the file with **Browse…** or enter its path, and click **Import** (`AppCommand::ImportAuto`).
 2. **Providers & Local Models**:
    - Enter your OpenAI, Anthropic, Gemini, or OpenRouter keys in **Settings → Providers** (or reuse existing `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` / `OPENROUTER_API_KEY` environment variables).
    - If you use **Ollama** or **LM Studio** in Chatbox, start the local server as usual—Shale auto-detects `127.0.0.1:11434` and `127.0.0.1:1234` with zero configuration and bills local runs at `$0.00`.
@@ -84,7 +84,7 @@ Cherry Studio users rely on multi-provider routing, local knowledge folders, MCP
 
 If you run Open WebUI locally for Ollama, vLLM, or LiteLLM and want a single `< 30 MB` native binary with zero Docker containers, Python virtualenvs, or browser tabs:
 
-1. **Import Chat History**: Export your Open WebUI conversations as JSON (preserving branching trees) or Markdown, open **Settings → Data → Universal Chat Import (8 Formats)**, enter the file path, and click **Import** (`AppCommand::ImportAuto`).
+1. **Import Chat History**: Export your Open WebUI conversations as JSON (preserving branching trees) or Markdown, open **Settings → Data → Universal Chat Import (8 Formats)**, choose the file with **Browse…** or enter its path, and click **Import** (`AppCommand::ImportAuto`).
 2. **Connect Directly to Your Existing Local Runtime**:
    - **Ollama (`:11434`)**: Already auto-detected on startup—no Docker networking (`host.docker.internal`) workarounds needed. Remember to keep `OLLAMA_CONTEXT_LENGTH` raised (e.g., `32768`) if you rely on long multi-turn context.
    - **vLLM / llama.cpp / LiteLLM**: Add your loopback endpoint (e.g., `http://127.0.0.1:8080/v1` or `http://127.0.0.1:4000/v1`) under **Settings → Providers → OpenAI-Compatible** (or accept auto-discovered local runtimes).
@@ -234,5 +234,5 @@ After moving your keys, history, MCP servers, and folders into Shale, run throug
 2. **Test instant global search**: Open global search from the sidebar search button or the Command Palette (there is no shortcut) and query your imported chat archive across all threads via SQLite FTS5 (`< 50 ms` p50 even at 100k messages).
 3. **Verify branch preservation**: Open an imported thread that had edited prompts or regenerated replies and confirm the `< 2/3 >` branch controls and Inspector **Branch Map** (`⌘I` / `Ctrl+I`) display every fork.
 4. **Test an MCP approval card**: Enable one server in **Settings → MCP Servers**, ask a question that triggers a tool call, and verify the inline **Pending** approval card displays the full JSON arguments before execution.
-5. **Confirm portable backups**: Open **Settings → Data → Export Active Thread** to export any thread as clean **Markdown** (**Export Markdown**, active branch with branch labels) or lossless **JSON** (**Export JSON**, `shale.conversation` v1 preserving the entire branch tree), with an optional custom destination path.
+5. **Confirm portable backups**: Open **Settings → Data → Export Active Thread** to export any thread as clean **Markdown** (**Export Markdown**, active branch with branch labels) or lossless **JSON** (**Export JSON**, `shale.conversation` v1 preserving the entire branch tree), with an optional custom destination path (type it or click **Browse…**).
 6. **Optional isolated profiles**: Launch Shale against a separate database file at any time with `shale --db /path/to/work.db` (or `shale --db :memory:` for ephemeral testing).

@@ -3537,6 +3537,81 @@ impl ShaleRootView {
         .detach();
     }
 
+    /// Opens the native OS file picker and fills `input` with the chosen file's path.
+    ///
+    /// Choosing a file does not start the import, so the path can still be reviewed or edited.
+    pub(crate) fn browse_import_file(
+        &mut self,
+        input: Entity<InputState>,
+        prompt: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            // A dropped sender means that the dialog went away without an answer.
+            let Ok(selection) = rx.await else { return };
+            let selection = selection.map(|paths| paths.and_then(|p| p.into_iter().next()));
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.apply_picked_path(&input, selection, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the native OS save panel and fills the custom export path with the chosen destination.
+    ///
+    /// The panel starts in the Downloads folder with `suggested_name` as the file name.
+    pub(crate) fn browse_export_destination(
+        &mut self,
+        suggested_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Only builds a path. If the folder does not exist, the OS dialog picks its own start.
+        let directory = home_dir_from_env()
+            .map(|home| home.join("Downloads"))
+            .unwrap_or_default();
+        let rx = cx.prompt_for_new_path(&directory, Some(suggested_name));
+        let input = self.export_path_input.clone();
+        cx.spawn_in(window, async move |weak, cx| {
+            let Ok(selection) = rx.await else { return };
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.apply_picked_path(&input, selection, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Writes a picker result into `input`. Cancelling keeps the current text, and a picker that
+    /// could not open (for example no file chooser portal on Linux) is reported to the user.
+    fn apply_picked_path<E: std::fmt::Display>(
+        &mut self,
+        input: &Entity<InputState>,
+        selection: Result<Option<std::path::PathBuf>, E>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match selection {
+            Ok(Some(path)) => {
+                let path = path.to_string_lossy().into_owned();
+                input.update(cx, |s, cx| s.set_value(path, window, cx));
+            }
+            Ok(None) => return,
+            Err(err) => self.state.push_notification(
+                NotificationLevel::Error,
+                "Could not open file picker",
+                format!("Type or paste the path instead. ({err})"),
+            ),
+        }
+        cx.notify();
+    }
+
     /// Handles external file/folder paths dropped onto the thread/composer or chosen via picker.
     ///
     /// Emits [`AppCommand::AttachFiles`] so all disk I/O runs off-thread on `ShaleEngine`.
@@ -5936,14 +6011,17 @@ impl Render for ShaleRootView {
     }
 }
 
+/// Returns the user's home directory from the environment, without any filesystem I/O.
+fn home_dir_from_env() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+}
+
 /// Computes the platform-standard external config path for an AI tool without performing any
 /// filesystem I/O. Returns `None` if no home / roaming config directory environment variable is set.
 pub(crate) fn default_external_config_path_for(source: McpExternalImportSource) -> Option<String> {
-    let home = || {
-        std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(std::path::PathBuf::from)
-    };
+    let home = home_dir_from_env;
     let windows_roaming_dir = || {
         std::env::var_os("APPDATA")
             .map(std::path::PathBuf::from)

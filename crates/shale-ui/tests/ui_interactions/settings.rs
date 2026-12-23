@@ -604,6 +604,89 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
 }
 
 #[gpui_kit::test]
+fn data_settings_browse_buttons_fill_paths_from_native_pickers_426(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Data;
+    let (handle, view, commands) = mount_window(cx, state);
+    let (chat_input, config_input, export_input) = cx.update(|cx| {
+        let view = view.read(cx);
+        (
+            view.import_path_input().clone(),
+            view.external_config_path_input().clone(),
+            view.export_path_input().clone(),
+        )
+    });
+    let click = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .unwrap();
+    };
+
+    // Both imports open a single-file picker, and the chosen path lands in the matching field.
+    for (button, input, path) in [
+        (
+            "settings-import-auto-browse-btn",
+            &chat_input,
+            "/tmp/picked/conversations.json",
+        ),
+        (
+            "settings-import-config-browse-btn",
+            &config_input,
+            "/tmp/picked/mcp.json",
+        ),
+    ] {
+        assert!(!cx.did_prompt_for_paths());
+        click(cx, button);
+        assert!(cx.did_prompt_for_paths(), "{button} must open a picker");
+        cx.simulate_path_prompt_response(|options| {
+            assert!(options.files && !options.directories && !options.multiple);
+            Some(vec![path.into()])
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| input.read(cx).value().to_string()), path);
+
+        // Cancelling a second prompt keeps the path that is already there.
+        click(cx, button);
+        cx.simulate_path_prompt_response(|_| None);
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| input.read(cx).value().to_string()), path);
+    }
+
+    // Export opens a save panel instead.
+    let export_path = "/tmp/picked/thread.md";
+    click(cx, "settings-export-browse-btn");
+    assert!(cx.did_prompt_for_new_path());
+    assert!(!cx.did_prompt_for_paths());
+    cx.simulate_new_path_selection(|_| Some(export_path.into()));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|cx| export_input.read(cx).value().to_string()),
+        export_path
+    );
+
+    // Browsing only fills the fields. The existing buttons then submit the chosen paths.
+    let is_submit = |c: &AppCommand| {
+        matches!(
+            c,
+            AppCommand::ImportAuto { .. }
+                | AppCommand::ImportExternalConfig { .. }
+                | AppCommand::ExportConversation { .. }
+        )
+    };
+    assert!(!commands.lock().unwrap().iter().any(is_submit));
+    click(cx, "settings-import-auto-btn");
+    click(cx, "settings-import-config-btn");
+    click(cx, "export-md-btn");
+    let cmds = commands.lock().unwrap();
+    assert!(cmds.iter().any(|c| matches!(c, AppCommand::ImportAuto { source_path } if source_path == "/tmp/picked/conversations.json")));
+    assert!(cmds.iter().any(|c| matches!(c, AppCommand::ImportExternalConfig { source_path } if source_path == "/tmp/picked/mcp.json")));
+    assert!(cmds.iter().any(|c| matches!(c, AppCommand::ExportConversation { destination_path, .. } if destination_path == export_path)));
+}
+
+#[gpui_kit::test]
 fn settings_general_update_available_banner_and_error_status(cx: &mut TestAppContext) {
     let mut state = demo_showcase_state();
     state.mode = AppMode::Settings;
