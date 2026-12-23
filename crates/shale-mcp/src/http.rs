@@ -2,13 +2,15 @@
 //!
 //! Every client message is a separate `POST` to a single endpoint. Responses
 //! are either a single JSON body or a `text/event-stream` carrying zero or
-//! more server messages followed by the response to the request.
+//! more server messages followed by the response to the request. Resuming such
+//! a stream, and the standalone `GET` stream for messages that belong to no
+//! request, are implemented in `http_stream`.
 
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -18,13 +20,15 @@ use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, redirect};
 use serde_json::Value;
 
 use crate::error::{McpError, McpResult};
+use crate::http_stream::ServerStreamSlot;
 use crate::jsonrpc::{self, Incoming, RequestId};
 use crate::proxy_dns::{DnsProxyGuard, PreflightError, ProxyCheck, SystemProxySnapshot};
 use crate::transport::{MAX_MESSAGE_BYTES, Transport, TransportEventSender};
 
 const SESSION_HEADER: &str = "mcp-session-id";
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const LAST_EVENT_ID_HEADER: &str = "last-event-id";
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DELETE_TIMEOUT: Duration = Duration::from_secs(2);
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
 const SERVER_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -33,6 +37,13 @@ const ERROR_BODY_SNIPPET: usize = 512;
 /// Maximum number of server-initiated JSON-RPC requests answered per HTTP
 /// response stream or batch to prevent reply amplification.
 pub const MAX_SERVER_REQUESTS_PER_RESPONSE: usize = 8;
+
+/// How often the reply allowance is renewed on the long-lived server stream,
+/// where regular keep-alive `ping`s must keep being answered.
+const REPLY_BUDGET_WINDOW: Duration = Duration::from_secs(10);
+
+/// Longest SSE event id kept for `Last-Event-ID`.
+const MAX_EVENT_ID_BYTES: usize = 1024;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -169,6 +180,7 @@ fn is_reserved_header(name: &HeaderName) -> bool {
             | "accept"
             | SESSION_HEADER
             | PROTOCOL_HEADER
+            | LAST_EVENT_ID_HEADER
     )
 }
 
@@ -255,12 +267,18 @@ impl Resolve for ValidatingDnsResolver {
 /// Incremental parser for `text/event-stream` bodies.
 ///
 /// Feeds raw chunks in and yields the `data` payload of each completed event.
-/// Events without data (comments, priming events) are not dispatched.
+/// Events without data (comments, priming events) are not dispatched, but
+/// their `id` and `retry` fields still update the resume state.
 #[derive(Debug)]
 pub struct SseParser {
     line: Vec<u8>,
     data: Vec<u8>,
     has_data: bool,
+    /// Latest `id` field. It becomes `last_event_id` once its event is
+    /// complete, so an event cut off mid-way is replayed on resume.
+    pending_event_id: Vec<u8>,
+    last_event_id: Vec<u8>,
+    retry: Option<Duration>,
     cap: usize,
 }
 
@@ -271,8 +289,45 @@ impl SseParser {
             line: Vec::new(),
             data: Vec::new(),
             has_data: false,
+            pending_event_id: Vec::new(),
+            last_event_id: Vec::new(),
+            retry: None,
             cap,
         }
+    }
+
+    /// Id of the last complete event, or empty when there is none.
+    #[must_use]
+    pub fn last_event_id(&self) -> &[u8] {
+        &self.last_event_id
+    }
+
+    /// Reconnect delay requested by the server through `retry`.
+    #[must_use]
+    pub fn retry(&self) -> Option<Duration> {
+        self.retry
+    }
+
+    /// `Last-Event-ID` value to resume with, if the server sent a usable id.
+    pub(crate) fn last_event_id_header(&self) -> Option<HeaderValue> {
+        if self.last_event_id.is_empty() {
+            return None;
+        }
+        HeaderValue::from_bytes(&self.last_event_id).ok()
+    }
+
+    /// Discards a partial event but keeps the resume state.
+    pub(crate) fn start_new_connection(&mut self) {
+        self.line.clear();
+        self.data.clear();
+        self.has_data = false;
+        self.pending_event_id.clone_from(&self.last_event_id);
+    }
+
+    /// Drops the resume point so the next connection starts a fresh stream.
+    pub(crate) fn forget_event_id(&mut self) {
+        self.last_event_id.clear();
+        self.pending_event_id.clear();
     }
 
     /// Consumes a chunk, returning the payloads of all events completed by it.
@@ -313,6 +368,7 @@ impl SseParser {
             line.pop();
         }
         if line.is_empty() {
+            self.last_event_id.clone_from(&self.pending_event_id);
             return Ok(self.dispatch());
         }
         if line[0] == b':' {
@@ -338,6 +394,21 @@ impl SseParser {
             }
             self.has_data = true;
             self.data.extend_from_slice(value);
+        } else if field == b"id" {
+            // The SSE specification ignores ids that contain NUL.
+            if !value.contains(&0) {
+                self.pending_event_id.clear();
+                if value.len() <= MAX_EVENT_ID_BYTES {
+                    self.pending_event_id.extend_from_slice(value);
+                }
+            }
+        } else if field == b"retry"
+            && value.iter().all(u8::is_ascii_digit)
+            && let Some(millis) = std::str::from_utf8(value)
+                .ok()
+                .and_then(|digits| digits.parse().ok())
+        {
+            self.retry = Some(Duration::from_millis(millis));
         }
         Ok(None)
     }
@@ -349,20 +420,43 @@ struct SessionState {
     protocol_version: Option<String>,
 }
 
+/// Limits how many server-initiated requests are answered.
 #[derive(Default)]
-struct ReplyBudget {
+pub(crate) struct ReplyBudget {
     sent: usize,
     aborted: bool,
+    /// When the current allowance started, for budgets that renew.
+    window_started: Option<Instant>,
+}
+
+impl ReplyBudget {
+    /// A budget that is granted again every [`REPLY_BUDGET_WINDOW`].
+    pub(crate) fn renewing() -> Self {
+        Self {
+            window_started: Some(Instant::now()),
+            ..Self::default()
+        }
+    }
+
+    fn renew_if_due(&mut self) {
+        if self
+            .window_started
+            .is_some_and(|started| started.elapsed() >= REPLY_BUDGET_WINDOW)
+        {
+            *self = Self::renewing();
+        }
+    }
 }
 
 /// JSON-RPC transport over MCP Streamable HTTP.
 pub struct HttpTransport {
-    client: Client,
+    pub(crate) client: Client,
     guard: DnsProxyGuard,
-    url: Url,
+    pub(crate) url: Url,
     base_headers: HeaderMap,
     state: Mutex<SessionState>,
-    events: TransportEventSender,
+    pub(crate) events: TransportEventSender,
+    server_stream: Mutex<ServerStreamSlot>,
 }
 
 impl fmt::Debug for HttpTransport {
@@ -525,10 +619,15 @@ impl HttpTransport {
             base_headers,
             state: Mutex::new(SessionState::default()),
             events,
+            server_stream: Mutex::new(ServerStreamSlot::default()),
         })
     }
 
-    async fn ensure_target_resolved(&self, timeout: Duration) -> McpResult<()> {
+    pub(crate) fn server_stream_slot(&self) -> MutexGuard<'_, ServerStreamSlot> {
+        lock(&self.server_stream)
+    }
+
+    pub(crate) async fn ensure_target_resolved(&self, timeout: Duration) -> McpResult<()> {
         match self.guard.preflight(&self.url, timeout).await {
             Ok(()) => Ok(()),
             Err(PreflightError::TimedOut { .. }) => Err(McpError::Timeout(timeout)),
@@ -564,7 +663,7 @@ impl HttpTransport {
         out
     }
 
-    fn decorate(&self, builder: RequestBuilder, with_session: bool) -> RequestBuilder {
+    pub(crate) fn decorate(&self, builder: RequestBuilder, with_session: bool) -> RequestBuilder {
         let mut headers = self.base_headers.clone();
         if with_session {
             let state = lock(&self.state);
@@ -618,8 +717,11 @@ impl HttpTransport {
                     && err.is_timeout()
                 {
                     McpError::Timeout(limit)
-                } else {
+                } else if err.is_connect() {
                     McpError::from(err)
+                } else {
+                    // The server may have received the message.
+                    McpError::ResponseLost(McpError::from(err).to_string())
                 }
             })?;
         let status = response.status();
@@ -668,11 +770,12 @@ impl HttpTransport {
         }
     }
 
-    /// Handles one decoded message. Returns the outcome if it answers `id`.
+    /// Handles one decoded message. Returns the outcome if it answers `id`,
+    /// which is `None` on streams that carry no replies.
     async fn handle_incoming(
         &self,
         message: Incoming,
-        id: u64,
+        id: Option<u64>,
         budget: &mut ReplyBudget,
     ) -> Option<McpResult<Value>> {
         match message {
@@ -680,7 +783,7 @@ impl HttpTransport {
                 id: resp_id,
                 outcome,
             } => {
-                if resp_id.as_ref().and_then(RequestId::as_client_id) == Some(id) {
+                if id.is_some() && resp_id.as_ref().and_then(RequestId::as_client_id) == id {
                     Some(outcome.map_err(|e| McpError::Rpc {
                         code: e.code,
                         message: e.message,
@@ -695,6 +798,7 @@ impl HttpTransport {
                 method,
                 ..
             } => {
+                budget.renew_if_due();
                 if budget.aborted || budget.sent >= MAX_SERVER_REQUESTS_PER_RESPONSE {
                     if !budget.aborted {
                         tracing::warn!(
@@ -718,10 +822,10 @@ impl HttpTransport {
         }
     }
 
-    async fn handle_payload(
+    pub(crate) async fn handle_payload(
         &self,
         payload: &[u8],
-        id: u64,
+        id: Option<u64>,
         budget: &mut ReplyBudget,
     ) -> Option<McpResult<Value>> {
         let messages = match jsonrpc::parse_payload(payload) {
@@ -750,42 +854,21 @@ impl HttpTransport {
         let mut body = Vec::new();
         let mut stream = response.bytes_stream();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
+            let chunk =
+                chunk.map_err(|err| McpError::ResponseLost(McpError::from(err).to_string()))?;
             if body.len() + chunk.len() > MAX_MESSAGE_BYTES {
                 return Err(McpError::ResponseTooLarge(MAX_MESSAGE_BYTES));
             }
             body.extend_from_slice(&chunk);
         }
         let mut budget = ReplyBudget::default();
-        self.handle_payload(&body, id, &mut budget)
+        self.handle_payload(&body, Some(id), &mut budget)
             .await
             .unwrap_or_else(|| {
                 Err(McpError::Protocol(
                     "response did not contain a reply".into(),
                 ))
             })
-    }
-
-    async fn read_sse_response(&self, response: Response, id: u64) -> McpResult<Value> {
-        let mut parser = SseParser::new(MAX_MESSAGE_BYTES);
-        let mut stream = response.bytes_stream();
-        let mut budget = ReplyBudget::default();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            for event in parser.push(&chunk)? {
-                if let Some(outcome) = self.handle_payload(&event, id, &mut budget).await {
-                    return outcome;
-                }
-            }
-        }
-        if let Some(event) = parser.finish()?
-            && let Some(outcome) = self.handle_payload(&event, id, &mut budget).await
-        {
-            return outcome;
-        }
-        Err(McpError::Protocol(
-            "event stream ended before the response arrived".into(),
-        ))
     }
 }
 
@@ -811,6 +894,7 @@ impl Transport for HttpTransport {
             *lock(&self.state) = SessionState::default();
         }
         let body = serde_json::to_string(&jsonrpc::request(id, method, params))?;
+        let mut session = self.session_id();
         let response = self.post(body, !is_initialize, None).await?;
         if is_initialize
             && let Some(session) = response
@@ -820,6 +904,9 @@ impl Transport for HttpTransport {
                 .filter(|v| !v.is_empty() && v.bytes().all(|b| (0x21..=0x7e).contains(&b)))
         {
             lock(&self.state).session_id = Some(session.to_owned());
+        }
+        if is_initialize {
+            session = self.session_id();
         }
         if response.status() == StatusCode::ACCEPTED {
             return Err(McpError::Protocol(
@@ -835,7 +922,7 @@ impl Transport for HttpTransport {
         if content_type.starts_with("application/json") {
             self.read_json_response(response, id).await
         } else if content_type.starts_with("text/event-stream") {
-            self.read_sse_response(response, id).await
+            self.read_sse_response(response, id, session).await
         } else {
             Err(McpError::Protocol(format!(
                 "unexpected response content type `{content_type}`"
@@ -855,7 +942,12 @@ impl Transport for HttpTransport {
         lock(&self.state).protocol_version = Some(version.to_owned());
     }
 
+    fn open_server_stream(self: Arc<Self>) {
+        self.spawn_server_stream();
+    }
+
     async fn shutdown(&self) {
+        self.close_server_stream().await;
         let session = lock(&self.state).session_id.take();
         if session.is_none() {
             return;
@@ -917,6 +1009,39 @@ mod tests {
             ],
         );
         assert_eq!(out, vec![r#"{"a":1}"#, "l1\nl2", "nospace"]);
+    }
+
+    #[test]
+    fn sse_tracks_retry_and_ids_of_complete_events_only() {
+        let mut p = SseParser::new(1024);
+        assert!(p.last_event_id_header().is_none());
+        // A priming event has no payload but sets the resume point.
+        assert!(p.push(b"id: 1\nretry: 500\ndata:\n\n").unwrap().is_empty());
+        assert_eq!(p.last_event_id(), b"1");
+        assert_eq!(p.retry(), Some(Duration::from_millis(500)));
+
+        // An event cut off by a disconnect must be replayed.
+        assert!(p.push(b"id: 2\ndata: {\"par").unwrap().is_empty());
+        assert_eq!(p.last_event_id(), b"1");
+        p.start_new_connection();
+        assert_eq!(p.push(b"data: x\n\n").unwrap(), vec![b"x".to_vec()]);
+        assert_eq!(p.last_event_id(), b"1");
+
+        // Invalid fields are ignored.
+        p.push(b"retry: 5s\nretry:\nid: a\0b\n\n").unwrap();
+        assert_eq!(p.retry(), Some(Duration::from_millis(500)));
+        assert_eq!(p.last_event_id(), b"1");
+
+        // An empty or oversized id leaves nothing to resume from.
+        p.push(b"id\n\n").unwrap();
+        assert!(p.last_event_id_header().is_none());
+        let mut oversized = b"id: ".to_vec();
+        oversized.resize(oversized.len() + MAX_EVENT_ID_BYTES + 1, b'x');
+        let mut p2 = SseParser::new(4096);
+        p2.push(b"id: 3\n\n").unwrap();
+        p2.push(&oversized).unwrap();
+        p2.push(b"\n\n").unwrap();
+        assert!(p2.last_event_id_header().is_none());
     }
 
     #[test]

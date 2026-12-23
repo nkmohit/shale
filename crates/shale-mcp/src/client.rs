@@ -54,6 +54,18 @@ fn is_valid_tool_name(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
+/// Whether an `initialize` result declares `listChanged` for any capability.
+fn advertises_list_changed(initialize_result: &Value) -> bool {
+    initialize_result
+        .get("capabilities")
+        .and_then(Value::as_object)
+        .is_some_and(|capabilities| {
+            capabilities
+                .values()
+                .any(|capability| capability.get("listChanged") == Some(&Value::Bool(true)))
+        })
+}
+
 /// Sends `notifications/cancelled` if dropped while still armed.
 ///
 /// Used so abandoning an in-flight JSON-RPC request (Stop drops the
@@ -325,6 +337,9 @@ impl McpClient {
         self.transport
             .notify("notifications/initialized", None)
             .await?;
+        if advertises_list_changed(&result) {
+            Arc::clone(&self.transport).open_server_stream();
+        }
         let mut state = lock(&self.state);
         state.protocol_version = Some(version);
         state.server_name = result
@@ -342,7 +357,8 @@ impl McpClient {
     /// Dropping this future while a cancellable request is in flight sends
     /// `notifications/cancelled` with reason [`USER_CANCELLED_REASON`]. A
     /// timeout still sends reason `"timeout"` and does not also emit the
-    /// user-cancel notification.
+    /// user-cancel notification. A lost response sends reason
+    /// `"response lost"`.
     ///
     /// When `track_progress` is `true`, a `_meta.progressToken` matching the
     /// JSON-RPC request id is attached and each matching `notifications/progress`
@@ -405,6 +421,17 @@ impl McpClient {
         };
 
         match outcome {
+            Ok(Err(err @ McpError::ResponseLost(_))) => {
+                // The server may still be working on the request. The guard
+                // stays armed so that a Stop during this wait also cancels.
+                if cancellable {
+                    self.notify_cancelled(id, "response lost").await;
+                }
+                if let Some(guard) = cancel_on_drop.as_mut() {
+                    guard.disarm();
+                }
+                Err(err)
+            }
             Ok(result) => {
                 if let Some(guard) = cancel_on_drop.as_mut() {
                     guard.disarm();
@@ -416,17 +443,21 @@ impl McpClient {
                     guard.disarm();
                 }
                 if cancellable {
-                    let params = json!({"requestId": id, "reason": "timeout"});
-                    let _ = tokio::time::timeout(
-                        CANCEL_NOTIFY_TIMEOUT,
-                        self.transport
-                            .notify("notifications/cancelled", Some(params)),
-                    )
-                    .await;
+                    self.notify_cancelled(id, "timeout").await;
                 }
                 Err(McpError::Timeout(timeout))
             }
         }
+    }
+
+    async fn notify_cancelled(&self, id: u64, reason: &str) {
+        let params = json!({"requestId": id, "reason": reason});
+        let _ = tokio::time::timeout(
+            CANCEL_NOTIFY_TIMEOUT,
+            self.transport
+                .notify("notifications/cancelled", Some(params)),
+        )
+        .await;
     }
 
     /// Sends a request, transparently re-initializing once if an HTTP
@@ -736,6 +767,9 @@ async fn event_loop(
                 let Some(client) = weak_client.upgrade() else {
                     return;
                 };
+                if !lock(&client.state).supports_tools {
+                    continue;
+                }
                 refresh_fut = Some(Box::pin(async move { client.refresh_tools().await }));
             }
 

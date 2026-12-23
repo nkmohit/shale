@@ -330,6 +330,12 @@ pub trait Transport: Send + Sync + 'static {
     /// Records the negotiated protocol version (sent as a header over HTTP).
     fn set_protocol_version(&self, _version: &str) {}
 
+    /// Starts receiving server messages that belong to no request. Called
+    /// after each handshake in which the server advertised `listChanged`.
+    ///
+    /// Only Streamable HTTP needs this; other transports are always listening.
+    fn open_server_stream(self: Arc<Self>) {}
+
     /// Gracefully terminates the connection. Idempotent.
     async fn shutdown(&self);
 

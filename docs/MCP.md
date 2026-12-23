@@ -62,6 +62,8 @@ Connects to a remote or local MCP server over a single HTTP/HTTPS endpoint.
 | Request format | One JSON-RPC 2.0 message per `POST` with `Content-Type: application/json` and `Accept: application/json, text/event-stream` |
 | Response handling | Parses both `application/json` bodies and `text/event-stream` SSE streams (including interleaved notifications or `ping` requests); response size capped at `4 MiB` |
 | Sessions | Tracks `Mcp-Session-Id` and `MCP-Protocol-Version` headers after `initialize`; handles `202 Accepted` for notifications; re-initializes once on `404` expired session; sends `DELETE` on disconnect |
+| Dropped response streams | Tracks SSE `id` and `retry`. If a response stream ends before the reply, waits `retry` (default `1 s`) and resumes with `GET` + `Last-Event-ID` until the reply arrives or the tool timeout fires. The request itself is never sent again. If the stream cannot be resumed, sends `notifications/cancelled` (`reason: "response lost"`) and reports that the call may still have taken effect |
+| Server stream | After the handshake, if the server advertises `listChanged`, keeps a standalone `GET` event stream open for messages outside any request (`405` means not offered). Reconnects with backoff, `retry`, and `Last-Event-ID`; lists tools again when missed events cannot be replayed; closes before the session `DELETE` |
 | Transport hygiene | Enforces `http://` or `https://` schemes, disables redirects (`redirect::Policy::none()`), and marks configured headers sensitive |
 
 ### Handshake & Tool Discovery

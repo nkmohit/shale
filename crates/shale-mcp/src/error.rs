@@ -34,6 +34,11 @@ pub enum McpError {
     #[error("connection closed: {0}")]
     Closed(String),
 
+    /// A request was sent but its reply can no longer be received. The server
+    /// may still be processing it, so it must not be sent again.
+    #[error("response lost: {0}")]
+    ResponseLost(String),
+
     #[error("request timed out after {0:?}")]
     Timeout(std::time::Duration),
 
