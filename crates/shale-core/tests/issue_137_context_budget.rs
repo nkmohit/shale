@@ -5,8 +5,9 @@
 use shale_core::{
     Attachment, AttachmentId, AttachmentKind, BudgetStatus, CompactionConfig, ConversationId,
     IMAGE_ATTACHMENT_ESTIMATE_TOKENS, MAX_INLINE_TEXT_ATTACHMENT_BYTES, Message, MessageStatus,
-    ProviderKind, calculate_context_budget, estimate_attachment_tokens, estimate_context_usage,
-    estimate_message_tokens, estimate_tokens, plan_branch_compaction_for_budget,
+    ProviderKind, ToolCallRecord, calculate_context_budget, estimate_attachment_tokens,
+    estimate_context_usage, estimate_message_tokens, estimate_tokens,
+    plan_branch_compaction_for_budget,
 };
 
 fn base64_encode(input: &[u8]) -> String {
@@ -96,6 +97,46 @@ fn prior_turn_reasoning_is_excluded_from_message_and_context_budget() {
         assert_eq!(budget.status, BudgetStatus::Healthy);
         assert!(!budget.is_over_budget());
         assert!(!budget.should_suggest_compaction());
+    }
+}
+
+/// Issue #444: finished tool rounds send their reasoning again on later requests.
+#[test]
+fn replayed_tool_round_reasoning_is_counted_once_per_round() {
+    let text = "Check the config file before answering the question.";
+    let details = serde_json::json!([{ "type": "reasoning.text", "text": text }]);
+    for state in [
+        serde_json::json!({ "reasoning_content": text }),
+        serde_json::json!({ "reasoning_details": details }),
+        // The same reasoning in two forms.
+        serde_json::json!({ "reasoning": text, "reasoning_details": details }),
+    ] {
+        let mut msg = Message::assistant(
+            ConversationId::new(),
+            None,
+            ProviderKind::OpenRouter,
+            "anthropic/claude-sonnet-4",
+            "Done.",
+            MessageStatus::Complete,
+        );
+        msg.reasoning = Some(text.into());
+        for _ in 0..2 {
+            msg.tool_calls
+                .push(ToolCallRecord::pending("fs", "read", serde_json::json!({})));
+        }
+        let without_state = estimate_message_tokens(&msg);
+        msg.tool_calls[0].provider_state = Some(state);
+        assert_eq!(
+            estimate_message_tokens(&msg),
+            without_state + estimate_tokens(text)
+        );
+
+        // While streaming, `reasoning` already includes every round.
+        msg.status = MessageStatus::Streaming;
+        assert_eq!(
+            estimate_message_tokens(&msg),
+            without_state + estimate_tokens(text)
+        );
     }
 }
 
