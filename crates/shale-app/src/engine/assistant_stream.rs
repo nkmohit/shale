@@ -26,7 +26,8 @@ use super::streaming::ActiveStreamGuard;
 use super::titles::maybe_spawn_background_auto_title;
 use super::turn_meter::TurnMeter;
 use super::turns::{
-    combine_usage, finalize_cancelled, persist_and_emit_stream_error, status_for_finish,
+    combine_usage, finalize_cancelled, persist_and_emit_stream_error, record_discarded_usage,
+    status_for_finish,
 };
 use super::web_tools::{NATIVE_SEARCH_REFUSED_HINT, WebTurn, is_native_search_refusal};
 use super::{EngineState, FILTERED_TOOL_CALL_REASON, TRUNCATED_TOOL_CALL_REASON};
@@ -383,6 +384,8 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         if chat_req.native_web_search && is_native_search_refusal(&err) {
                             message.push_str(NATIVE_SEARCH_REFUSED_HINT);
                         }
+                        // Earlier tool rounds of this turn were already billed.
+                        assistant_msg.usage = total_usage;
                         persist_and_emit_stream_error(
                             &state,
                             &mut assistant_msg,
@@ -546,6 +549,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                             )
                             .await;
                         } else {
+                            assistant_msg.usage = combine_usage(total_usage, round_usage);
                             persist_and_emit_stream_error(
                                 &state,
                                 &mut assistant_msg,
@@ -618,7 +622,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     .await;
                 }
                 assistant_msg.usage = total_usage;
-                let emitted = persist_and_emit_stream_error(
+                persist_and_emit_stream_error(
                     &state,
                     &mut assistant_msg,
                     reason.to_owned(),
@@ -626,9 +630,6 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     &persist_lock,
                 )
                 .await;
-                if emitted {
-                    state.record_message_cost(&assistant_msg).await;
-                }
                 return;
             }
 
@@ -637,6 +638,13 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 if suppress_events.load(Ordering::SeqCst)
                     || state.is_conversation_deleted(conversation_id)
                 {
+                    record_discarded_usage(
+                        &state,
+                        &assistant_msg,
+                        total_usage,
+                        u64::from(round_index) + 1,
+                    )
+                    .await;
                     return;
                 }
 
@@ -652,6 +660,13 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     if suppress_events.load(Ordering::SeqCst)
                         || state.is_conversation_deleted(conversation_id)
                     {
+                        record_discarded_usage(
+                            &state,
+                            &assistant_msg,
+                            total_usage,
+                            u64::from(round_index) + 1,
+                        )
+                        .await;
                         return;
                     }
                     let store = Arc::clone(&state.store);
@@ -662,6 +677,13 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                             if suppress_events.load(Ordering::SeqCst)
                                 || state.is_conversation_deleted(conversation_id) =>
                         {
+                            record_discarded_usage(
+                                &state,
+                                &assistant_msg,
+                                total_usage,
+                                u64::from(round_index) + 1,
+                            )
+                            .await;
                             return;
                         }
                         Ok(Err(err)) => {
@@ -736,6 +758,13 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 if suppress_events.load(Ordering::SeqCst)
                     || state.is_conversation_deleted(conversation_id)
                 {
+                    record_discarded_usage(
+                        &state,
+                        &assistant_msg,
+                        total_usage,
+                        u64::from(round_index) + 1,
+                    )
+                    .await;
                     return;
                 }
 
@@ -791,7 +820,6 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         "Tool Round Limit Reached",
                         error_msg,
                     );
-                    state.record_message_cost(&assistant_msg).await;
                     state
                         .emit_conversation_summary_updated(conversation_id)
                         .await;

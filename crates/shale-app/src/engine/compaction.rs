@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use shale_core::{
     ConversationId, CoreEvent, Message, MessageId, ModelParams, NotificationLevel, ProviderId,
-    ProviderKind, Role, build_compaction_prompt, estimate_context_usage,
+    ProviderKind, Role, UsageSource, build_compaction_prompt, estimate_context_usage,
 };
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -494,6 +494,7 @@ async fn run_branch_compaction(
     let completion = collect_provider_completion(
         &state,
         CompletionRequest {
+            source: UsageSource::Compaction,
             provider_id: req.provider_id,
             provider: req.provider,
             model_id: req.model_id,
@@ -504,11 +505,16 @@ async fn run_branch_compaction(
         &run.cancel,
     )
     .await;
+    // Recorded before the stop check below: the request was billed either way.
+    if let Some(usage) = completion.usage {
+        state.record_ledger_usage(usage).await;
+    }
     // Checked before the offline fallback: a stopped compaction must not write any summary.
     if run.cancel.is_cancelled() {
         return;
     }
     let text = completion
+        .text
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| build_offline_compaction_summary(&snapshot.path));

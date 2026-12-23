@@ -500,11 +500,11 @@ fn compute_cost_summary_includes_arena_columns_and_merges_with_messages() {
     assert_eq!(after_promote.total_requests, 4);
     assert!((after_promote.total_cost_usd - 6.10).abs() < 1e-9);
 
-    // 4. Deleting the arena session removes its spend while keeping the chat message.
+    // 4. Deleting the arena session keeps its spend: the money was already spent.
     assert!(store.delete_arena_session(session.id).unwrap());
     let after_delete = store.compute_cost_summary().unwrap();
-    assert_eq!(after_delete.total_requests, 1);
-    assert!((after_delete.total_cost_usd - 2.50).abs() < 1e-9);
+    assert_eq!(after_delete.total_requests, 4);
+    assert!((after_delete.total_cost_usd - 6.10).abs() < 1e-9);
 }
 
 #[test]

@@ -113,12 +113,9 @@ fn stored_tool_loops_cost_the_same_as_the_message_itself() {
     store.insert_messages(&[completed, stopped, plain]).unwrap();
     assert_usd(total_since(&store, None), expected.iter().sum());
 
-    // Deleting reports the same costs, so incremental totals return to zero.
-    let (_, removed) = store
-        .delete_conversation_returning_usage(conversation)
-        .unwrap();
-    let removed_usd: f64 = removed.iter().filter_map(|entry| entry.4).sum();
-    assert_usd(removed_usd, expected.iter().sum());
+    // The spend stays when the chat is deleted.
+    store.delete_conversation(conversation).unwrap();
+    assert_usd(total_since(&store, None), expected.iter().sum());
 }
 
 /// One summary and one deletion price every message by its own date and prompt length:
@@ -172,8 +169,6 @@ fn date_and_prompt_length_both_decide_the_stored_price() {
 
     assert_usd(total_since(&store, None), expected);
     assert_usd(total_since(&store, Some(change)), 1.575 + 0.644 + 1.238004);
-    let (_, removed) = store
-        .delete_conversation_returning_usage(conversation)
-        .unwrap();
-    assert_usd(removed.iter().filter_map(|entry| entry.4).sum(), expected);
+    store.delete_conversation(conversation).unwrap();
+    assert_usd(total_since(&store, None), expected);
 }
