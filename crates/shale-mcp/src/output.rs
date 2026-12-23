@@ -293,7 +293,7 @@ fn describe_part(part: &Value) -> String {
 
 /// Maps a `tools/call` `result` object to the output shown to the model.
 ///
-/// Output is capped at [`MAX_OUTPUT_BYTES`]. Annotations and any other
+/// Output is capped at [`MAX_OUTPUT_BYTES`]. Content annotations and any other
 /// server-provided metadata are ignored.
 #[must_use]
 pub fn format_tool_result(result: &Value) -> ToolCallOutput {
@@ -320,6 +320,25 @@ pub fn format_tool_result(result: &Value) -> ToolCallOutput {
             .and_then(Value::as_bool)
             .unwrap_or(false),
         structured_content: structured,
+    }
+}
+
+/// Marks a result that does not conform to the tool's declared `outputSchema`.
+///
+/// The original content is kept, because the tool did run: hiding what it
+/// returned could lead the model to repeat a call that already had effects.
+#[must_use]
+pub(crate) fn mark_schema_mismatch(output: ToolCallOutput, reason: &str) -> ToolCallOutput {
+    let content = format!(
+        "[The tool ran, but its result does not match the output schema the server declared: \
+         {reason}. The call may have had side effects, so do not assume it is safe to retry. \
+         The result as returned follows.]\n{}",
+        output.content
+    );
+    ToolCallOutput {
+        content: truncate_utf8(&content, MAX_OUTPUT_BYTES),
+        is_error: true,
+        structured_content: output.structured_content,
     }
 }
 

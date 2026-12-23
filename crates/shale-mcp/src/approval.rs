@@ -14,8 +14,11 @@
 //!
 //! A call can never run without an explicit `Pending → Approved` transition
 //! for that exact id, and an id can never be decided twice. Dropping an
-//! in-flight call does not rewrite it as `Denied`. Server-provided annotations
-//! play no part in this module.
+//! in-flight call does not rewrite it as `Denied`.
+//!
+//! Server-provided annotations never approve anything here. They only take part
+//! in drift detection: an `Always allow` grant is bound to
+//! [`McpToolSpec::approval_binding`], so changing them revokes the grant.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -133,8 +136,9 @@ pub(crate) struct RegisterOutcome {
 
 #[derive(Debug, Clone)]
 struct AlwaysAllowEntry {
-    /// Tool `input_schema` captured when the grant was created. When `Some`,
-    /// auto-approval only applies while the live tool's schema matches exactly.
+    /// [`McpToolSpec::approval_binding`] captured when the grant was created.
+    /// When `Some`, auto-approval only applies while the live tool's binding
+    /// matches exactly.
     expected_schema: Option<Value>,
 }
 
@@ -344,13 +348,13 @@ impl ApprovalGate {
     /// discovered `tools` list.
     ///
     /// Revokes any grant for `server_id` whose tool was removed or whose
-    /// `input_schema` changed, while leaving grants for all other servers
+    /// [`McpToolSpec::approval_binding`] changed, while leaving grants for all other servers
     /// untouched. Returns the number of revoked grants.
     pub fn reconcile_server_tools(&self, server_id: &str, tools: &[McpToolSpec]) -> usize {
-        let by_name: HashMap<&str, &Value> = tools
+        let by_name: HashMap<&str, Value> = tools
             .iter()
             .filter(|t| t.server_id == server_id)
-            .map(|t| (t.name.as_str(), &t.input_schema))
+            .map(|t| (t.name.as_str(), t.approval_binding()))
             .collect();
         let mut state = self.state();
         let before = state.always_allow.len();
@@ -358,7 +362,7 @@ impl ApprovalGate {
             if key.server_id != server_id {
                 return true;
             }
-            let Some(&live_schema) = by_name.get(key.tool_name.as_str()) else {
+            let Some(live_schema) = by_name.get(key.tool_name.as_str()) else {
                 return false;
             };
             match &entry.expected_schema {
@@ -436,7 +440,7 @@ impl ApprovalGate {
                     auto_approved_schema = Some(expected.clone());
                 }
                 (Some(_), Some(_)) => {
-                    // Tool input_schema mutated: revoke the stale grant and fail closed.
+                    // The tool definition mutated: revoke the stale grant and fail closed.
                     state.always_allow.remove(&key);
                     revoked_stale_allow = true;
                 }
@@ -1006,6 +1010,7 @@ mod tests {
             name: "read_file".into(),
             description: "Read file".into(),
             input_schema: schema_v2,
+            ..McpToolSpec::default()
         }];
         assert_eq!(gate.reconcile_server_tools("server_b", &updated_tools), 1);
         assert!(gate.always_allowed_tools().is_empty());

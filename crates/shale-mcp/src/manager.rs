@@ -559,8 +559,8 @@ impl McpManager {
     }
 
     /// Re-fetches the tool list from a connected server and revokes any
-    /// `Always allow` grants whose tool disappeared or whose `input_schema`
-    /// changed.
+    /// `Always allow` grants whose tool disappeared or whose definition
+    /// ([`McpToolSpec::approval_binding`]) changed.
     pub async fn refresh_tools(&self, server_id: &str) -> McpResult<Vec<McpToolSpec>> {
         let client = self
             .inner
@@ -597,8 +597,9 @@ impl McpManager {
     ///
     /// When enabling (`allowed = true`), the server must be enabled and
     /// connected and must currently expose `tool_name`; the grant is bound to
-    /// the tool's live `input_schema` and is automatically invalidated if the
-    /// server is reconfigured, removed, or changes the tool's schema.
+    /// the tool's live [`McpToolSpec::approval_binding`] and is automatically
+    /// invalidated if the server is reconfigured, removed, or changes the
+    /// tool's schemas, title or annotations.
     pub fn set_always_allow(
         &self,
         server_id: &str,
@@ -614,7 +615,7 @@ impl McpManager {
         let (_, tool_spec) = self.callable_tool(server_id, tool_name)?;
         self.inner
             .gate
-            .allow_tool_always(server_id, tool_name, Some(tool_spec.input_schema));
+            .allow_tool_always(server_id, tool_name, Some(tool_spec.approval_binding()));
         self.inner.bump();
         Ok(())
     }
@@ -636,7 +637,7 @@ impl McpManager {
         self.inner.gate.allow_tool_always(
             &approved.server_id,
             &approved.tool_name,
-            Some(tool_spec.input_schema),
+            Some(tool_spec.approval_binding()),
         );
         self.inner.bump();
         Ok(approved)
@@ -669,7 +670,7 @@ impl McpManager {
         };
         self.inner
             .gate
-            .is_always_allowed(server_id, tool_name, Some(&tool_spec.input_schema))
+            .is_always_allowed(server_id, tool_name, Some(&tool_spec.approval_binding()))
     }
 
     /// Lists all active `(server_id, tool_name)` `Always allow` grants.
@@ -753,10 +754,11 @@ impl McpManager {
     /// is sent to the server.
     pub fn request_approval(&self, record: ToolCallRecord) -> Result<ToolCallId, ApprovalError> {
         let (_, tool_spec) = self.callable_tool(&record.server_id, &record.tool_name)?;
-        let outcome =
-            self.inner
-                .gate
-                .register_with_policy(None, record, Some(&tool_spec.input_schema))?;
+        let outcome = self.inner.gate.register_with_policy(
+            None,
+            record,
+            Some(&tool_spec.approval_binding()),
+        )?;
         if outcome.revoked_stale_allow {
             self.inner.bump();
         }
@@ -776,7 +778,7 @@ impl McpManager {
         let outcome = self.inner.gate.register_with_policy(
             Some(conversation_id),
             record,
-            Some(&tool_spec.input_schema),
+            Some(&tool_spec.approval_binding()),
         )?;
         if outcome.revoked_stale_allow {
             self.inner.bump();
@@ -840,7 +842,7 @@ impl McpManager {
     /// * Denied → returns the record with the `"User denied this tool call"`
     ///   error output; the server is never contacted.
     /// * Approved → re-validates the approval under the gate's lock, verifies
-    ///   any auto-approved tool schema has not changed, runs `tools/call` with
+    ///   any auto-approved tool definition has not changed, runs `tools/call` with
     ///   the server's configured `tool_timeout_secs` (falling back to `timeout`,
     ///   clamped to 10 minutes), and returns the completed record.
     ///
@@ -878,11 +880,11 @@ impl McpManager {
         {
             Ok((client, tool_spec, server_timeout)) => {
                 if let Some(expected_schema) = auto_approved_schema
-                    && tool_spec.input_schema != expected_schema
+                    && tool_spec.approval_binding() != expected_schema
                 {
                     gate.revoke_tool_always(&record.server_id, &record.tool_name);
                     self.inner.bump();
-                    error_output("tool call aborted: tool input schema changed after auto-approval")
+                    error_output("tool call aborted: tool definition changed after auto-approval")
                 } else {
                     let effective_timeout = server_timeout
                         .unwrap_or(timeout)
@@ -893,6 +895,7 @@ impl McpManager {
                             &record.tool_name,
                             record.arguments.clone(),
                             effective_timeout,
+                            tool_spec.output_schema.as_ref(),
                         )
                         .await;
                     // Leave `started` set across `record_health`. A fatal call

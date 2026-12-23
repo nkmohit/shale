@@ -144,7 +144,7 @@ Claude Desktop's biggest workflow investment is usually its `claude_desktop_conf
 
 - **OS Keychain secret stripping**: Unlike `claude_desktop_config.json` (which stores tokens like `GITHUB_PERSONAL_ACCESS_TOKEN` in plaintext JSON), Shale strips every value in `env` and `headers` before writing to SQLite and stores them in your OS Keychain under `mcp:<id>:env:<KEY>` / `mcp:<id>:header:<KEY>`.
 - **Zero LLM key leakage**: Shale runs `.env_clear()` on every stdio child process so `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` in your shell can never be read by third-party MCP servers.
-- **Strict deny-by-default approval**: Every `tools/call` pauses in `ToolApprovalState::Pending` with full pretty-printed JSON arguments until you explicitly click **Approve**—ignoring untrusted server `readOnlyHint` annotations.
+- **Strict deny-by-default approval**: Every `tools/call` pauses in `ToolApprovalState::Pending` with full pretty-printed JSON arguments until you explicitly click **Approve**. Untrusted server annotations such as `readOnlyHint` only add badges to the card and never approve a call.
 
 ---
 

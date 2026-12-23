@@ -238,16 +238,124 @@ pub enum McpServerStatus {
     Error(String),
 }
 
-/// Schema specification of a tool exposed by an MCP server.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Behavior hints a server attaches to a tool (`annotations` in `tools/list`).
+///
+/// Every field is a claim made by the server and nothing verifies it. The hints
+/// inform the user and may add a warning. They must never approve a call, skip
+/// an approval, or make one easier to give. `None` means the server did not say.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpToolAnnotations {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_only_hint: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destructive_hint: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idempotent_hint: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_world_hint: Option<bool>,
+}
+
+/// One server-reported hint worth showing before a tool call is approved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpToolHint {
+    Destructive,
+    ReadOnly,
+    OpenWorld,
+}
+
+impl McpToolHint {
+    /// Short badge text.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Destructive => "Destructive",
+            Self::ReadOnly => "Read-only",
+            Self::OpenWorld => "Open-world",
+        }
+    }
+}
+
+impl McpToolAnnotations {
+    /// Whether the tool should carry a destructive warning.
+    ///
+    /// An explicit `destructiveHint: true` always warns, even next to a
+    /// contradictory `readOnlyHint: true`. A tool that says it is not read-only
+    /// also warns unless it says it is not destructive, because the MCP default
+    /// for `destructiveHint` is `true`. A tool with neither hint does not warn:
+    /// the server said nothing, and marking every such tool would make the
+    /// warning meaningless.
+    #[must_use]
+    pub fn is_destructive(&self) -> bool {
+        self.destructive_hint
+            .unwrap_or(self.read_only_hint == Some(false))
+    }
+
+    /// Hints to show the user, most important first. "Read-only" is withheld
+    /// from a tool that also claims to be destructive.
+    #[must_use]
+    pub fn hints(&self) -> Vec<McpToolHint> {
+        let mut hints = Vec::new();
+        if self.is_destructive() {
+            hints.push(McpToolHint::Destructive);
+        } else if self.read_only_hint == Some(true) {
+            hints.push(McpToolHint::ReadOnly);
+        }
+        if self.open_world_hint == Some(true) {
+            hints.push(McpToolHint::OpenWorld);
+        }
+        hints
+    }
+}
+
+/// Specification of a tool exposed by an MCP server.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct McpToolSpec {
     pub server_id: String,
     pub name: String,
     pub description: String,
     pub input_schema: Value,
+    /// Human-readable name. Chosen by the server, so always show it together
+    /// with [`Self::name`], never in place of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<McpToolAnnotations>,
+    /// JSON Schema the server declares for `structuredContent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
 }
 
 impl McpToolSpec {
+    /// Title to display next to the tool name: `title`, then
+    /// `annotations.title`. `None` if it only repeats the name.
+    #[must_use]
+    pub fn display_title(&self) -> Option<&str> {
+        self.title
+            .as_deref()
+            .or_else(|| self.annotations.as_ref()?.title.as_deref())
+            .filter(|title| *title != self.name)
+    }
+
+    /// The parts of the tool an `Always allow` grant is bound to.
+    ///
+    /// Covers the input schema, title, annotations and output schema, so a tool
+    /// approved as read-only cannot turn destructive and keep the grant. Compare
+    /// or fingerprint this value rather than `input_schema` alone. The value is
+    /// always a wrapper object, so no input schema can imitate another tool's
+    /// binding.
+    #[must_use]
+    pub fn approval_binding(&self) -> Value {
+        serde_json::json!({
+            "input_schema": self.input_schema,
+            "title": self.title,
+            "annotations": self.annotations,
+            "output_schema": self.output_schema,
+        })
+    }
+
     /// Returns the canonical `"{server_id}::{name}"` permission key for this tool.
     #[must_use]
     pub fn scoped_key(&self) -> String {
@@ -362,6 +470,87 @@ impl ToolCallRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_hints_prefer_the_warning() {
+        let hints = |read_only_hint, destructive_hint, open_world_hint| {
+            McpToolAnnotations {
+                read_only_hint,
+                destructive_hint,
+                open_world_hint,
+                ..McpToolAnnotations::default()
+            }
+            .hints()
+        };
+        assert_eq!(hints(None, None, None), []);
+        assert_eq!(hints(Some(true), None, None), [McpToolHint::ReadOnly]);
+        assert_eq!(hints(None, Some(true), None), [McpToolHint::Destructive]);
+        // A contradictory server gets the warning, not the reassuring badge.
+        assert_eq!(
+            hints(Some(true), Some(true), Some(true)),
+            [McpToolHint::Destructive, McpToolHint::OpenWorld]
+        );
+        // `destructiveHint` defaults to true for a tool that is not read-only.
+        assert_eq!(hints(Some(false), None, None), [McpToolHint::Destructive]);
+        assert_eq!(hints(Some(false), Some(false), Some(false)), []);
+    }
+
+    #[test]
+    fn approval_binding_covers_every_declared_field_but_not_the_description() {
+        let base = McpToolSpec {
+            server_id: "srv".into(),
+            name: "tool".into(),
+            input_schema: serde_json::json!({"type": "object"}),
+            ..McpToolSpec::default()
+        };
+        let binding = base.approval_binding();
+        let changed = [
+            McpToolSpec {
+                input_schema: serde_json::json!({}),
+                ..base.clone()
+            },
+            McpToolSpec {
+                title: Some("Tool".into()),
+                ..base.clone()
+            },
+            McpToolSpec {
+                annotations: Some(McpToolAnnotations {
+                    destructive_hint: Some(true),
+                    ..McpToolAnnotations::default()
+                }),
+                ..base.clone()
+            },
+            McpToolSpec {
+                output_schema: Some(serde_json::json!({"type": "object"})),
+                ..base.clone()
+            },
+        ];
+        for spec in changed {
+            assert_ne!(spec.approval_binding(), binding, "{spec:?}");
+        }
+        let reworded = McpToolSpec {
+            description: "Reworded".into(),
+            ..base
+        };
+        assert_eq!(reworded.approval_binding(), binding);
+    }
+
+    #[test]
+    fn display_title_falls_back_to_annotations_and_skips_a_repeated_name() {
+        let mut spec = McpToolSpec {
+            name: "delete_issue".into(),
+            annotations: Some(McpToolAnnotations {
+                title: Some("Delete an issue".into()),
+                ..McpToolAnnotations::default()
+            }),
+            ..McpToolSpec::default()
+        };
+        assert_eq!(spec.display_title(), Some("Delete an issue"));
+        spec.title = Some("Delete issue".into());
+        assert_eq!(spec.display_title(), Some("Delete issue"));
+        spec.title = Some("delete_issue".into());
+        assert_eq!(spec.display_title(), None);
+    }
 
     #[test]
     fn redact_url_strips_userinfo_query_and_fragment() {

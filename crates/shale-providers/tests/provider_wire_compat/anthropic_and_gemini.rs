@@ -68,6 +68,7 @@ async fn anthropic_interleaved_thinking_and_content_block_start_input() {
         name: "read".into(),
         description: "Read file".into(),
         input_schema: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        ..McpToolSpec::default()
     };
 
     let mut s1 = provider
