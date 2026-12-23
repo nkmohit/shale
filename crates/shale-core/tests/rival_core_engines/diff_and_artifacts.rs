@@ -404,6 +404,144 @@ fn diff_parse_unified_preserves_in_hunk_triple_minus_and_plus_across_multifile_b
     );
 }
 
+/// Renders hunks as text so expectations on the parsed structure stay readable.
+fn describe_hunks(patch: &str) -> Vec<String> {
+    parse_unified_diff(patch)
+        .iter()
+        .map(|hunk| {
+            let mut out = hunk.header();
+            for line in &hunk.lines {
+                out.push('\n');
+                out.push(line.marker());
+                out.push_str(line.content());
+            }
+            out
+        })
+        .collect()
+}
+
+#[test]
+fn diff_parse_unified_accepts_hunk_headers_without_ranges() {
+    // Regression test for #512: apply_patch / Aider style `@@` headers carry no ranges.
+    let patch = "--- a/app.py\n+++ b/app.py\n@@\n def f():\n-    return 1\n+    return 2";
+    let hunks = parse_unified_diff(patch);
+    assert_eq!(hunks.len(), 1);
+    assert_eq!(
+        hunks[0].lines,
+        vec![
+            DiffLine::Equal {
+                old_line: 1,
+                new_line: 1,
+                content: "def f():".to_owned(),
+            },
+            DiffLine::Removed {
+                old_line: 2,
+                content: "    return 1".to_owned(),
+            },
+            DiffLine::Added {
+                new_line: 2,
+                content: "    return 2".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(hunks[0].header(), "@@ -1,2 +1,2 @@");
+
+    // Section text, stacked headers, several files and apply_patch markers.
+    let patch = "\
+*** Begin Patch
+*** Update File: a.py
+@@ class A:
+@@ def f(): @@
+-old
+
++new
+@@
+-x
+--- a/b.py
++++ b/b.py
+@@
++y
+*** Add File: c.py
++z
+*** End Patch
+";
+    assert_eq!(
+        describe_hunks(patch),
+        [
+            "@@ -1,2 +1,2 @@\n-old\n \n+new",
+            "@@ -1,1 +1,0 @@\n-x",
+            "@@ -1,0 +1,1 @@\n+y",
+            "@@ -1,0 +1,1 @@\n+z",
+        ]
+    );
+}
+
+#[test]
+fn diff_parse_unified_overcounted_hunk_stops_at_next_file_header() {
+    // Regression test for #512: the first header promises more lines than follow.
+    for header in ["@@ -1,5 +1,5 @@", "@@ -1,3 +1,3 @@"] {
+        for separator in ["", "\n\n"] {
+            let patch = format!(
+                "--- a/x.py\n+++ b/x.py\n{header}\n a\n-b\n+B\n{separator}--- a/y.py\n+++ b/y.py\n@@ -1,4 +1,4 @@\n-c\n+C\n"
+            );
+            let mut hunks = describe_hunks(&patch);
+            if header == "@@ -1,3 +1,3 @@" && !separator.is_empty() {
+                // One blank line satisfies this header's counts, so it is kept as context.
+                assert_eq!(hunks[0].pop(), Some(' '));
+                assert_eq!(hunks[0].pop(), Some('\n'));
+            }
+            assert_eq!(
+                hunks,
+                [
+                    format!("{header}\n a\n-b\n+B"),
+                    "@@ -1,4 +1,4 @@\n-c\n+C".to_owned(),
+                ],
+                "{patch}"
+            );
+        }
+    }
+
+    // A rename has labels that differ and no `a/`, `b/` prefixes, but a hunk follows it.
+    let renamed = "@@ -1,9 +1,9 @@\n-b\n--- old.py\n+++ new.py\n@@ -1 +1 @@\n-c\n+C\n";
+    assert_eq!(
+        describe_hunks(renamed),
+        ["@@ -1,9 +1,9 @@\n-b", "@@ -1,1 +1,1 @@\n-c\n+C"]
+    );
+
+    // A changed `-- ` / `++ ` line that ends a correctly counted hunk is still content.
+    let comments = "@@ -1 +1 @@\n--- old note\n+++ new note\n@@ -9 +9 @@\n-c\n+C\n";
+    assert_eq!(
+        describe_hunks(comments),
+        [
+            "@@ -1,1 +1,1 @@\n--- old note\n+++ new note",
+            "@@ -9,1 +9,1 @@\n-c\n+C",
+        ]
+    );
+}
+
+#[test]
+fn diff_parse_unified_without_any_hunk_header_keeps_changed_lines() {
+    // Regression test for #512: changes must never be reported as "No differences".
+    let expected = ["@@ -1,2 +1,2 @@\n keep\n-old\n+new"];
+    for prefix in [
+        "",
+        "diff --git a/x b/x\nindex 1..2 100644\n",
+        "--- a/x\n+++ b/x\n",
+        "@@ -N,N +N,N @@\n",
+    ] {
+        let patch = format!("{prefix} keep\n-old\n+new\n");
+        assert_eq!(describe_hunks(&patch), expected, "{patch}");
+    }
+
+    assert!(parse_unified_diff("").is_empty());
+    assert!(parse_unified_diff("just prose\n indented\n").is_empty());
+    // Bullets around a well-formed patch are not changes.
+    assert_eq!(
+        describe_hunks("- note\n@@ -1 +1 @@\n-a\n+b\n"),
+        ["@@ -1,1 +1,1 @@\n-a\n+b"]
+    );
+}
+
 #[test]
 fn diff_parse_unified_multifile_with_diff_git_blank_context_and_crlf() {
     let patch = concat!(
