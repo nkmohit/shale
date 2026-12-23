@@ -92,7 +92,7 @@ cargo build --release -p shale-app -p shale-bench --locked
     </td>
     <td width="50%">
       <img src="docs/screenshots/empty-state-dark.png" alt="Shale Raycast-Style Empty State and Quick Onboarding">
-      <p align="center"><strong>Raycast-Style Empty State &amp; Instant Onboarding</strong><br>Jump straight into 8-format chat migration, auto-detected local models, 4-Model Arena, or <code>⌘1</code>–<code>⌘9</code> assistant presets from a distraction-free start view.</p>
+      <p align="center"><strong>Raycast-Style Empty State &amp; Instant Onboarding</strong><br>Jump straight into 8-format chat migration, auto-detected local models, 4-Model Arena, or one of your first five assistant presets from a distraction-free start view.</p>
     </td>
   </tr>
 </table>
@@ -133,7 +133,7 @@ cargo build --release -p shale-app -p shale-bench --locked
 ## Core Capabilities
 
 - **GPU-Native Rendering & Native Math/Mermaid**: Virtualized variable-height chat timeline (`MessageScroller`), 8 ms coalesced streaming, live tokens/sec sparklines, `syntect` syntax highlighting across ~200 languages, and zero-WebView GPUI rendering for **LaTeX math equations** and **Mermaid flowcharts, sequence, and state diagrams** (with clean source fallback and one-click copy).
-- **Raycast-Style Empty State & Keyboard-First UX**: Focused start screen with instant action cards for chat migration, live-detected local runtimes, 4-Model Arena, and `⌘1`–`⌘9` preset pills; inline `/` slash command & prompt library picker, fuzzy Command Palette (`⌘K` / `Ctrl+K`), Global FTS5 Search from the sidebar search button or the Command Palette (no shortcut), and instant **Keyboard Cheat-Sheet** (`⌘/` / `Ctrl+/`).
+- **Raycast-Style Empty State & Keyboard-First UX**: Focused start screen with instant action cards for chat migration, live-detected local runtimes, 4-Model Arena, and pills for your first five assistant presets; `⌘1`–`⌘9` / `Ctrl+1`–`Ctrl+9` preset shortcuts; inline `/` slash command & prompt library picker, fuzzy Command Palette (`⌘K` / `Ctrl+K`), Global FTS5 Search from the sidebar search button or the Command Palette (no shortcut), and instant **Keyboard Cheat-Sheet** (`⌘/` / `Ctrl+/`).
 - **Non-Destructive Branching & Visual Branch Map**: Edit any user prompt or regenerate any assistant response to create a sibling branch (`< 2/3 >`), inspect every fork in the right-hand Branch Tree Map, and switch branches in microseconds (`O(siblings + depth)`).
 - **4-Model Side-by-Side Arena with Live Winner Badges & Myers Diff**: Send a single prompt to up to 4 models simultaneously, compare TTFT, throughput, and estimated USD cost with live `Fastest TTFT`, `Highest tok/s`, and `Lowest Cost` badges, toggle line-level **Myers `Diff vs Winner`** across columns, sync scroll, and promote the winning response into a full chat thread.
 - **29 Provider Presets & 8 Local Runtime Auto-Discovery**: Native OpenAI, Anthropic, Google Gemini, OpenRouter, and OpenAI-compatible wire adapters plus **29 curated provider presets** (Groq, DeepSeek, Together AI, Mistral, Perplexity, xAI, Fireworks, Cerebras, SambaNova, Cohere, GitHub Models, Hugging Face, NVIDIA NIM, Hyperbolic, Nebius, SiliconFlow, Novita, LiteLLM, Azure OpenAI, Vercel AI Gateway, Cloudflare AI Gateway, and 8 local runtimes) with strict loopback auto-discovery for **Ollama, LM Studio, llama.cpp server, vLLM, Jan, LocalAI, MLX LM Server, and KoboldCpp** — supporting multi-instance installs, streaming reasoning replay, vision attachments, and connect-time DNS SSRF/redirect hardening.
