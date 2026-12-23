@@ -29,7 +29,7 @@ use crate::convert::{
     assistant_replay_rounds, attachment_text, call_id, inline_image, next_synthetic_call_id,
     object_schema, parse_tool_arguments, system_text, tool_result,
 };
-use crate::error::{ProviderError, redact};
+use crate::error::{ProviderError, redact, truncate_message};
 use crate::http::{
     BaseUrl, DEFAULT_IDLE_TIMEOUT, HardenedClient, HttpClientPool, ReqCtx, SseDecoder,
     StreamRequest, build_provider_clients, drive_sse, get_json, join_url, retry_info_secs,
@@ -922,6 +922,8 @@ impl OpenAiSseDecoder {
 }
 
 impl SseDecoder for OpenAiSseDecoder {
+    const BASE_URL_HINT: &'static str = " (often needs /v1)";
+
     fn on_event(
         &mut self,
         event: SseEvent,
@@ -962,7 +964,7 @@ impl SseDecoder for OpenAiSseDecoder {
                 .get("code")
                 .and_then(Value::as_u64)
                 .and_then(|c| u16::try_from(c).ok());
-            let clean = redact(&msg, self.secret.as_ref());
+            let clean = truncate_message(&redact(&msg, self.secret.as_ref()));
             return Err(match status {
                 Some(401 | 403) => ProviderError::Auth {
                     message: format!("{}: {clean}", self.label),

@@ -24,7 +24,7 @@ use crate::convert::{
     next_synthetic_call_id, object_schema, parse_tool_arguments, system_text, tool_replay_state,
     tool_result,
 };
-use crate::error::{ProviderError, redact};
+use crate::error::{ProviderError, redact, truncate_message};
 use crate::http::{
     DEFAULT_IDLE_TIMEOUT, FallbackUrl, HardenedClient, HttpClientPool, ReqCtx, SseDecoder,
     StreamRequest, build_provider_clients, drive_sse, join_url, sensitive_header,
@@ -1473,7 +1473,7 @@ impl SseDecoder for AnthropicSseDecoder {
                     .and_then(|o| o.get("message"))
                     .and_then(Value::as_str)
                     .unwrap_or("Anthropic stream error");
-                let clean = redact(err_msg, self.secret.as_ref());
+                let clean = truncate_message(&redact(err_msg, self.secret.as_ref()));
                 return Err(match err_type {
                     "authentication_error" | "permission_error" => ProviderError::Auth {
                         message: format!("Anthropic: {clean}"),

@@ -2,9 +2,9 @@
 //! headers, status/error mapping with bounded transient retries (`Retry-After`
 //! and jittered exponential backoff), strict JSON body reading, and the generic
 //! SSE → [`StreamPart`] driver with idle timeout, cancellation, and replay of
-//! streams that fail before producing any output. Streaming requests also get a
-//! response-header deadline, since the idle timeout only starts once headers
-//! have arrived.
+//! streams in which the server reports a transient error before any output.
+//! Streaming requests also get a response-header deadline, since the idle
+//! timeout only starts once headers have arrived.
 
 use std::collections::VecDeque;
 use std::error::Error as StdError;
@@ -47,8 +47,9 @@ pub const MAX_AUTO_RETRY_WAIT_SECS: u64 = 10;
 /// Upper bound applied to parsed `Retry-After` values (24 hours).
 pub const MAX_RETRY_AFTER_SECS: u64 = 86_400;
 /// Maximum number of automatic retries per request for transient failures: HTTP
-/// `429`, `500`, `502`, `503`, `504` and `529`, dropped connections, and streams
-/// that fail before any output.
+/// `429`, `500`, `502`, `503`, `504` and `529`, connections dropped before a
+/// response, and streams in which the server reports such an error before any
+/// output.
 pub const MAX_TRANSIENT_RETRIES: u32 = 3;
 /// Base delay (milliseconds) for exponential backoff when `Retry-After` is absent.
 const INITIAL_RETRY_BACKOFF_MS: u64 = 250;
@@ -1189,9 +1190,11 @@ fn body_retry_delay(body: &str) -> Option<Duration> {
 /// Failures that would only repeat, such as a refused connection, a bad
 /// certificate, a DNS error or an address blocked by policy, are reported at
 /// once. So is a total request timeout, which already used its whole budget.
-fn is_retryable_transport_error(err: &reqwest::Error) -> bool {
+///
+/// `retry_connect_timeout` is false for metadata requests, see [`send_request`].
+fn is_retryable_transport_error(err: &reqwest::Error, retry_connect_timeout: bool) -> bool {
     if err.is_timeout() {
-        return err.is_connect();
+        return retry_connect_timeout && err.is_connect();
     }
     let mut source = StdError::source(err);
     while let Some(cause) = source {
@@ -1247,13 +1250,17 @@ fn retry_backoff_delay(attempt: u32) -> Duration {
 
 /// Takes one retry from the request's budget and returns how long to wait first.
 ///
-/// The provider's own delay is used as given. Returns `None` when the budget is
-/// spent or that delay is longer than [`MAX_AUTO_RETRY_WAIT_SECS`].
+/// The provider's own delay is used as given, except that zero counts as no
+/// stated delay, so that the retries are not all used up within an instant.
+/// Returns `None` when the budget is spent or that delay is longer than
+/// [`MAX_AUTO_RETRY_WAIT_SECS`].
 fn take_retry(attempts: &mut u32, provider_delay: Option<Duration>) -> Option<Duration> {
     if *attempts >= MAX_TRANSIENT_RETRIES {
         return None;
     }
-    let wait = provider_delay.unwrap_or_else(|| retry_backoff_delay(*attempts));
+    let wait = provider_delay
+        .filter(|delay| !delay.is_zero())
+        .unwrap_or_else(|| retry_backoff_delay(*attempts));
     if wait > Duration::from_secs(MAX_AUTO_RETRY_WAIT_SECS) {
         return None;
     }
@@ -1379,7 +1386,9 @@ pub(crate) struct ReqCtx<'a> {
 /// response headers arrive, and expiry is not retried. Streaming clients have
 /// no total timeout, so callers must pass `Some` for them: a server that
 /// accepts the connection and never answers would otherwise hang the turn.
-/// `None` is for clients that already carry a total timeout.
+/// `None` is for metadata requests (model lists, health checks, embeddings),
+/// whose clients already carry a total timeout. Their connect timeouts are not
+/// retried either: they often delay something else, and Ollama tries two URLs.
 pub(crate) async fn send_request<F>(
     make: F,
     ctx: &ReqCtx<'_>,
@@ -1414,7 +1423,7 @@ where
                     return Err(ProviderError::Network(format!("{}: {err}", ctx.label)));
                 }
                 Err(HttpSendError::Transport(err)) => {
-                    let retry = is_retryable_transport_error(&err)
+                    let retry = is_retryable_transport_error(&err, header_timeout.is_some())
                         .then(|| take_retry(attempts, None))
                         .flatten();
                     let err = from_reqwest(err, ctx.label, ctx.secret);
@@ -1676,6 +1685,10 @@ pub(crate) enum Flow {
 
 /// Provider-specific translation of SSE events into [`StreamPart`]s.
 pub(crate) trait SseDecoder: Send + 'static {
+    /// Added to "Check the base URL" when the server did not answer with a
+    /// stream. Empty for providers whose API version Shale adds by itself.
+    const BASE_URL_HINT: &'static str = "";
+
     /// Handles one SSE event. Returning `Flow::Done` ends the stream (the
     /// decoder must have emitted its final parts).
     fn on_event(
@@ -1698,11 +1711,11 @@ pub(crate) trait SseDecoder: Send + 'static {
     fn on_abort(&mut self, _out: &mut VecDeque<StreamPart>) {}
 }
 
-fn html_page_error(label: &str) -> ProviderError {
-    ProviderError::InvalidConfig(format!(
-        "{label}: base URL returned an HTML page, not an API stream. Check the base URL (often \
-         needs /v1)"
-    ))
+/// Whether a body starts like an HTML or XML page. No event stream does. The
+/// `Content-Type` is no proof, because small relays label streams `text/html`.
+fn starts_with_markup(body: &[u8]) -> bool {
+    let body = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body);
+    body.trim_ascii_start().starts_with(b"<")
 }
 
 /// A streaming request that can be sent again unchanged.
@@ -1755,8 +1768,12 @@ struct DriveState<D> {
     /// Body received so far, kept only until the first SSE event arrives.
     undecoded: Vec<u8>,
     saw_event: bool,
-    /// Cleared once repeating the request could duplicate or re-bill output.
+    /// Cleared once a part has been passed on, because a repeat could duplicate it.
     replayable: bool,
+    /// Set when the server itself reported the failure in its response. Any
+    /// other failure after the headers (a lost connection, silence, an early
+    /// end) leaves open whether the model ran, so a repeat could be billed twice.
+    server_reported: bool,
     parser: SseParser,
     decoder: D,
     cancel: CancellationToken,
@@ -1788,21 +1805,18 @@ impl<D: SseDecoder> DriveState<D> {
             .and_then(|v| v.split(';').next())
             .map(|v| v.trim().to_ascii_lowercase())
             .filter(|v| !v.is_empty());
-        let pending_err = media_type
-            .as_deref()
-            .is_some_and(|t| t.contains("html"))
-            .then(|| html_page_error(request.label));
         Self {
             bytes: byte_stream(resp, request.label, request.secret.clone()),
             decoder: new_decoder(),
-            done: pending_err.is_some(),
-            pending_err,
+            done: false,
+            pending_err: None,
             request,
             new_decoder,
             media_type,
             undecoded: Vec::new(),
             saw_event: false,
             replayable: true,
+            server_reported: false,
             parser: SseParser::new(),
             cancel,
             idle,
@@ -1811,14 +1825,46 @@ impl<D: SseDecoder> DriveState<D> {
         }
     }
 
-    /// Takes a retry for `err` if sending the request again is safe: the error
-    /// is transient and nothing the model produced has arrived yet.
+    /// Takes a retry for `err` if sending the request again is safe: the server
+    /// reported a transient error itself, and nothing the model produced has
+    /// arrived yet.
     fn take_replay(&mut self, err: &ProviderError) -> Option<Duration> {
-        if !self.replayable || self.decoder.saw_output() || !err.is_transient() {
+        if !self.server_reported
+            || !self.replayable
+            || self.decoder.saw_output()
+            || !err.is_transient()
+        {
             return None;
         }
         let provider_delay = err.retry_after_secs().map(Duration::from_secs);
         take_retry(&mut self.request.attempts, provider_delay)
+    }
+
+    /// Tells the user why a response that broke off without any output was not
+    /// requested again.
+    fn explain_no_replay(&self, err: ProviderError) -> ProviderError {
+        if !self.replayable || self.decoder.saw_output() {
+            return err;
+        }
+        let explain = |msg: String| {
+            format!(
+                "{msg}. No reply had arrived yet. Shale did not send the request again, because \
+                 the provider may already have billed it"
+            )
+        };
+        match err {
+            ProviderError::Network(msg) => ProviderError::Network(explain(msg)),
+            ProviderError::Truncated(msg) => ProviderError::Truncated(explain(msg)),
+            other => other,
+        }
+    }
+
+    fn html_page_error(&self) -> ProviderError {
+        ProviderError::InvalidConfig(format!(
+            "{}: base URL returned an HTML page, not an API stream. Check the base URL{}",
+            self.request.label,
+            D::BASE_URL_HINT
+        ))
     }
 
     /// Explains a `200` body that ended without a single SSE event, or returns
@@ -1827,9 +1873,6 @@ impl<D: SseDecoder> DriveState<D> {
         let label = self.request.label;
         let body = String::from_utf8_lossy(&self.undecoded).into_owned();
         let text = body.trim();
-        if text.starts_with('<') {
-            return Some(html_page_error(label));
-        }
         match serde_json::from_str::<Value>(text) {
             Ok(value @ (Value::Object(_) | Value::Array(_))) => {
                 Some(self.json_body_error(text, &value))
@@ -1840,9 +1883,9 @@ impl<D: SseDecoder> DriveState<D> {
                 .filter(|media_type| *media_type != "text/event-stream")
                 .map(|media_type| {
                     ProviderError::InvalidConfig(format!(
-                        "{label}: base URL returned {}, not an API stream. Check the base URL \
-                         (often needs /v1)",
-                        truncate_message(&redact(media_type, self.request.secret.as_ref()))
+                        "{label}: base URL returned {}, not an API stream. Check the base URL{}",
+                        truncate_message(&redact(media_type, self.request.secret.as_ref())),
+                        D::BASE_URL_HINT
                     ))
                 }),
         }
@@ -1865,6 +1908,7 @@ impl<D: SseDecoder> DriveState<D> {
             if let Err(err) = self.decoder.on_event(event, &mut VecDeque::new())
                 && !matches!(err, ProviderError::Protocol(_))
             {
+                self.server_reported = true;
                 return err;
             }
         } else if ["choices", "content", "candidates"]
@@ -1882,8 +1926,8 @@ impl<D: SseDecoder> DriveState<D> {
                 truncate_message(&redact(&msg, self.request.secret.as_ref()))
             )),
             None => ProviderError::InvalidConfig(format!(
-                "{label}: base URL returned JSON, not an API stream. Check the base URL (often \
-                 needs /v1)"
+                "{label}: base URL returned JSON, not an API stream. Check the base URL{}",
+                D::BASE_URL_HINT
             )),
         }
     }
@@ -1905,6 +1949,7 @@ impl<D: SseDecoder> DriveState<D> {
                     return;
                 }
                 Err(e) => {
+                    self.server_reported = true;
                     self.abort(e);
                     return;
                 }
@@ -1936,7 +1981,7 @@ impl<D: SseDecoder> DriveState<D> {
             return;
         }
         if let Err(e) = self.decoder.on_eof(&mut self.queue) {
-            self.pending_err = Some(e);
+            self.pending_err = Some(self.explain_no_replay(e));
         }
         self.done = true;
     }
@@ -1948,8 +1993,10 @@ impl<D: SseDecoder> DriveState<D> {
 /// cancellation (yielding [`ProviderError::Cancelled`]), or after `idle`
 /// without bytes. Dropping the returned stream closes the connection.
 ///
-/// A transient error that arrives before any model output is not yielded:
-/// `request` is sent again with a fresh decoder, within its retry budget.
+/// A transient error that the server reports before any model output is not
+/// yielded: `request` is sent again with a fresh decoder, within its retry
+/// budget. A lost connection, silence or an early end is always yielded, because
+/// the model may have run and been billed without anything reaching Shale.
 pub(crate) fn drive_sse<D: SseDecoder>(
     resp: reqwest::Response,
     request: StreamRequest,
@@ -1978,7 +2025,7 @@ pub(crate) fn drive_sse<D: SseDecoder>(
                     error = %err,
                     attempt = st.request.attempts,
                     wait_ms = wait.as_millis(),
-                    "retrying stream that failed before any output"
+                    "retrying stream after the server reported an error before any output"
                 );
                 // Close the failed response before waiting.
                 st.bytes = Box::pin(futures::stream::empty());
@@ -2009,14 +2056,12 @@ pub(crate) fn drive_sse<D: SseDecoder>(
                     st.done = true;
                 }
                 Step::IdleTimeout => {
-                    // The server accepted the request and may still be
-                    // generating, so sending it again could bill it twice.
-                    st.replayable = false;
                     let err = ProviderError::Network(format!(
                         "{}: no data received for {}s",
                         st.request.label,
                         st.idle.as_secs()
                     ));
+                    let err = st.explain_no_replay(err);
                     st.abort(err);
                 }
                 Step::Chunk(Some(Ok(bytes))) => {
@@ -2024,6 +2069,11 @@ pub(crate) fn drive_sse<D: SseDecoder>(
                         let room = MAX_UNDECODED_BODY_BYTES.saturating_sub(st.undecoded.len());
                         st.undecoded
                             .extend_from_slice(&bytes[..bytes.len().min(room)]);
+                        if starts_with_markup(&st.undecoded) {
+                            st.pending_err = Some(st.html_page_error());
+                            st.done = true;
+                            continue;
+                        }
                     }
                     let mut events = std::mem::take(&mut st.events);
                     match st.parser.push_into(&bytes, &mut events) {
@@ -2039,11 +2089,8 @@ pub(crate) fn drive_sse<D: SseDecoder>(
                     }
                 }
                 Step::Chunk(Some(Err(e))) => {
-                    // An event cut off by the failure may have carried output.
-                    if !matches!(st.parser.finish(), Ok(None)) {
-                        st.replayable = false;
-                    }
-                    st.abort(e);
+                    let err = st.explain_no_replay(e);
+                    st.abort(err);
                 }
                 Step::Chunk(None) => st.handle_eof(),
             }
@@ -2817,6 +2864,69 @@ mod tests {
             !std::ptr::eq(lb1, lan1),
             "LoopbackOnly and LocalNetwork discovery clients must remain distinct instances"
         );
+    }
+
+    /// A server that accepts the connection but never finishes the TLS handshake
+    /// runs into the connect timeout without any external network access.
+    #[tokio::test]
+    async fn connect_timeouts_are_repeated_for_streams_but_not_for_metadata() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let url = format!("https://{}/v1", listener.local_addr().expect("addr"));
+        let connections = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&connections);
+        let server = tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                open.push(sock);
+            }
+        });
+        let client = build_client(
+            true,
+            None,
+            Duration::from_millis(200),
+            DnsPolicy::LoopbackOnly,
+        )
+        .expect("client");
+        let ctx = ReqCtx {
+            label: "Test",
+            secret: None,
+        };
+
+        let err = get_json(|| client.get(&url), &ctx)
+            .await
+            .expect_err("no handshake");
+        assert!(matches!(err, ProviderError::Network(_)), "{err:?}");
+        assert_eq!(connections.swap(0, Ordering::SeqCst), 1);
+
+        let err = send_request(
+            || client.post(&url),
+            &ctx,
+            &CancellationToken::new(),
+            &mut 0,
+            Some(Duration::from_secs(30)),
+        )
+        .await
+        .expect_err("no handshake");
+        assert!(matches!(err, ProviderError::Network(_)), "{err:?}");
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            u64::from(MAX_TRANSIENT_RETRIES) + 1
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn zero_provider_delay_uses_the_normal_backoff() {
+        for stated in [None, Some(Duration::ZERO)] {
+            let mut attempts = 0;
+            let wait = take_retry(&mut attempts, stated).expect("retry");
+            assert!(wait >= Duration::from_millis(150), "{stated:?}: {wait:?}");
+        }
+        let stated = Duration::from_millis(30);
+        assert_eq!(take_retry(&mut 0, Some(stated)), Some(stated));
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
-//! Regression tests for retrying failures that a `200` status or a dropped
-//! connection hides (#559), explaining `200` responses that are not event
+//! Regression tests for retrying errors that the server reports inside a `200`
+//! response and connections dropped before a response (#559), explaining `200` responses that are not event
 //! streams (#560), and honouring Google's `RetryInfo` delay (#705).
 //!
 //! Every test runs against a scripted loopback server with no external network
@@ -258,6 +258,22 @@ async fn in_band_transient_error_before_output_is_retried() {
         .await
         .assert_reply("hello", 2);
     }
+    // The error is still the server's own report without its final blank line.
+    run(
+        ProviderKind::Anthropic,
+        vec![sse(ANTHROPIC_OVERLOADED.trim_end()), sse(ANTHROPIC_OK)],
+    )
+    .await
+    .assert_reply("hello", 2);
+    run(
+        ProviderKind::OpenRouter,
+        vec![
+            sse("data: {\"error\":{\"code\":429,\"message\":\"slow down\"}}\n\n"),
+            sse(OPENAI_OK),
+        ],
+    )
+    .await
+    .assert_reply("hello", 2);
     run(
         ProviderKind::OpenRouter,
         vec![
@@ -444,17 +460,64 @@ async fn permanent_in_band_error_is_not_retried() {
 }
 
 #[tokio::test]
-async fn dropped_connection_before_output_recovers() {
-    let ok = || sse(OPENAI_OK);
-    for failure in [Reply::Drop, Reply::Cut(OPENAI_ROLE.to_owned())] {
-        run(ProviderKind::OpenAi, vec![failure, ok()])
-            .await
-            .assert_reply("hello", 2);
+async fn connection_dropped_before_the_response_recovers() {
+    run(ProviderKind::OpenAi, vec![Reply::Drop, sse(OPENAI_OK)])
+        .await
+        .assert_reply("hello", 2);
+}
+
+/// Once the headers have arrived, the model may have run and been billed even
+/// though nothing reached Shale, for example while it was reasoning.
+#[tokio::test]
+async fn response_that_breaks_off_without_a_server_error_is_never_sent_again() {
+    const PROCESSING: &str = ": OPENROUTER PROCESSING\n\n";
+    const GEMINI_PROMPT_ONLY: &str = "data: {\"usageMetadata\":{\"promptTokenCount\":3}}\n\n";
+    let partial_event = r#"data: {"choices":[{"delta":{"content":"par"#;
+    for (kind, part, reply) in [
+        (ProviderKind::OpenRouter, PROCESSING, OPENAI_OK),
+        (ProviderKind::OpenAi, OPENAI_ROLE, OPENAI_OK),
+        (ProviderKind::OpenAi, partial_event, OPENAI_OK),
+        (ProviderKind::Anthropic, ANTHROPIC_START, ANTHROPIC_OK),
+        (ProviderKind::Google, GEMINI_PROMPT_ONLY, GEMINI_OK),
+    ] {
+        let lost = run(kind, vec![Reply::Cut(part.to_owned()), sse(reply)]).await;
+        let err = lost.error(1);
+        assert!(matches!(err, ProviderError::Network(_)), "{part}: {err:?}");
+        assert!(
+            err.to_string().contains("did not send the request again"),
+            "{err}"
+        );
     }
-    // The connection died inside an event that was carrying text.
-    let partial = r#"data: {"choices":[{"delta":{"content":"par"#.to_owned();
-    let out = run(ProviderKind::OpenAi, vec![Reply::Cut(partial), ok()]).await;
-    assert!(matches!(out.error(1), ProviderError::Network(_)), "{out:?}");
+    for (kind, body, reply) in [
+        (ProviderKind::OpenAi, "", OPENAI_OK),
+        (ProviderKind::OpenRouter, PROCESSING, OPENAI_OK),
+        (ProviderKind::OpenAi, OPENAI_ROLE, OPENAI_OK),
+        (ProviderKind::Anthropic, ANTHROPIC_START, ANTHROPIC_OK),
+        (ProviderKind::Google, GEMINI_PROMPT_ONLY, GEMINI_OK),
+    ] {
+        let ended = run(kind, vec![sse(body), sse(reply)]).await;
+        let err = ended.error(1);
+        assert!(
+            matches!(err, ProviderError::Truncated(_)),
+            "{body}: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("did not send the request again"),
+            "{err}"
+        );
+    }
+
+    // The same holds for a request that was already repeated for a good reason.
+    let out = run(
+        ProviderKind::OpenRouter,
+        vec![
+            sse(OPENAI_502),
+            Reply::Cut(PROCESSING.to_owned()),
+            sse(OPENAI_OK),
+        ],
+    )
+    .await;
+    assert!(matches!(out.error(2), ProviderError::Network(_)), "{out:?}");
 }
 
 #[tokio::test]
@@ -604,6 +667,17 @@ async fn gemini_retry_info_sets_the_wait() {
 }
 
 #[tokio::test]
+async fn zero_provider_delay_is_treated_as_not_stated() {
+    let body = gemini_error(429, "0s");
+    let out = run(ProviderKind::Google, vec![status(429, "", &body)]).await;
+    let err = out.error(4);
+    assert_eq!(err.retry_after_secs(), None, "{err:?}");
+    assert!(!err.to_string().contains("retry after"), "{err}");
+    // Three default backoffs take at least 1312 ms.
+    assert!(out.elapsed >= Duration::from_millis(1300), "{out:?}");
+}
+
+#[tokio::test]
 async fn long_provider_delay_is_reported_instead_of_retried() {
     let body = gemini_error(429, "40s");
     let (from_status, in_band) = tokio::join!(
@@ -658,10 +732,15 @@ async fn non_stream_success_bodies_are_explained_and_not_retried() {
     for (kind, completion) in [
         (ProviderKind::OpenAiCompatible, openai_completion),
         (ProviderKind::Anthropic, anthropic_completion),
+        (ProviderKind::Google, r#"{"candidates":[]}"#),
     ] {
         for (reply, expected) in [
             (ok("text/html; charset=utf-8", page), "HTML page"),
             (ok("text/plain", page), "HTML page"),
+            (
+                ok("text/html", &format!("\u{feff}\r\n {page}")),
+                "HTML page",
+            ),
             (ok("text/plain", "It works!"), "returned text/plain"),
             (ok(json, completion), "server ignored streaming"),
             (ok(json, r#"{"status":"up"}"#), "returned JSON"),
@@ -670,6 +749,11 @@ async fn non_stream_success_bodies_are_explained_and_not_retried() {
             let err = out.error(1);
             assert!(matches!(err, ProviderError::InvalidConfig(_)), "{err:?}");
             assert!(err.to_string().contains(expected), "{expected}: {err}");
+            // Shale adds the version for Anthropic and Google by itself.
+            let hint = err.to_string().contains("often needs /v1");
+            let expects_hint =
+                kind == ProviderKind::OpenAiCompatible && !expected.contains("ignored");
+            assert_eq!(hint, expects_hint, "{err}");
         }
 
         for body in [
@@ -711,10 +795,38 @@ async fn event_stream_with_a_wrong_or_missing_content_type_still_works() {
     for reply in [
         ok("text/plain", OPENAI_OK),
         ok("application/json", OPENAI_OK),
+        // The default type of PHP, which small relays forget to change.
+        ok("text/html; charset=UTF-8", OPENAI_OK),
         status(200, "", OPENAI_OK),
     ] {
         run(ProviderKind::OpenAiCompatible, vec![reply])
             .await
             .assert_reply("hello", 1);
+    }
+}
+
+/// A gateway may put a whole upstream page into its error message.
+#[tokio::test]
+async fn long_server_messages_are_shortened() {
+    let long = "x".repeat(5000);
+    for (kind, error) in [
+        (ProviderKind::OpenRouter, r#""code":400"#),
+        (ProviderKind::Anthropic, r#""type":"invalid_request_error""#),
+        (ProviderKind::Google, r#""code":400"#),
+    ] {
+        let body = format!(r#"{{"type":"error","error":{{{error},"message":"{long}"}}}}"#);
+        for reply in [
+            ok("application/json", &body),
+            sse(&format!("data: {body}\n\n")),
+        ] {
+            let out = run(kind, vec![reply]).await;
+            let err = out.error(1);
+            assert!(
+                matches!(err, ProviderError::Http { status: 400, .. }),
+                "{err:?}"
+            );
+            let length = err.to_string().chars().count();
+            assert!((600..700).contains(&length), "{length} characters");
+        }
     }
 }

@@ -28,7 +28,7 @@ use crate::convert::{
     assistant_has_payload, assistant_replay_rounds, attachment_text, bare_model, call_id,
     inline_image, next_synthetic_call_id, system_text, tool_replay_state, tool_result,
 };
-use crate::error::{ProviderError, redact};
+use crate::error::{ProviderError, redact, truncate_message};
 use crate::http::{
     DEFAULT_IDLE_TIMEOUT, FallbackUrl, HardenedClient, HttpClientPool, ReqCtx, SseDecoder,
     StreamRequest, build_provider_clients, drive_sse, is_api_version_segment, join_url,
@@ -1391,7 +1391,7 @@ impl SseDecoder for GeminiSseDecoder {
                 .get("code")
                 .and_then(Value::as_u64)
                 .and_then(|c| u16::try_from(c).ok());
-            let clean = redact(msg, self.secret.as_ref());
+            let clean = truncate_message(&redact(msg, self.secret.as_ref()));
             return Err(match code {
                 Some(401 | 403) => ProviderError::Auth {
                     message: format!("Google Gemini: {clean}"),

@@ -87,12 +87,13 @@ impl ProviderError {
         retry_after_secs: Option<u64>,
         message: String,
     ) -> Self {
+        let retry_after_secs = retry_after_secs.filter(|&secs| secs > 0);
         match (status, retry_after_secs) {
             (429, _) => Self::RateLimit {
                 retry_after_secs,
                 message,
             },
-            (_, Some(retry_after_secs @ 1..)) if is_transient_status(status) => Self::Overloaded {
+            (_, Some(retry_after_secs)) if is_transient_status(status) => Self::Overloaded {
                 status,
                 retry_after_secs,
                 message,
@@ -423,6 +424,13 @@ mod tests {
         assert!(matches!(
             status_error("OpenAI", 503, "", Some(0), None),
             ProviderError::Http { status: 503, .. }
+        ));
+        assert!(matches!(
+            status_error("OpenAI", 429, "{}", Some(0), None),
+            ProviderError::RateLimit {
+                retry_after_secs: None,
+                ..
+            }
         ));
     }
 }
