@@ -1,4 +1,6 @@
-use super::conversations::{handle_create_conversation, handle_fork_conversation};
+use super::conversations::{
+    handle_create_conversation, handle_delete_message, handle_fork_conversation,
+};
 use super::import_export::resolve_export_path;
 use super::providers::{ProviderCacheKey, resolve_preset_for_config, select_provider_config};
 use super::settings::{
@@ -7,8 +9,8 @@ use super::settings::{
 use super::turns::resolve_cancelled_usage;
 use super::*;
 use shale_core::{
-    AssistantPreset, Conversation, ConversationTree, ExportFormat, Folder, Message, MessageStatus,
-    ModelParams, PresetId, PromptTemplate, ProviderConfig, TokenUsage,
+    AssistantPreset, Conversation, ConversationTree, ExportFormat, Folder, Message, MessageId,
+    MessageStatus, ModelParams, PresetId, PromptTemplate, ProviderConfig, TokenUsage,
 };
 use std::sync::atomic::AtomicBool;
 use tokio::sync::{Mutex as AsyncMutex, watch};
@@ -500,4 +502,124 @@ async fn prompt_template_handlers_persist_and_emit_events() {
         }
         other => panic!("expected PromptTemplatesUpdated, got {other:?}"),
     }
+}
+
+/// A prompt with two answers, persisted and cached; the second answer is the active leaf.
+fn seed_two_answers(state: &Arc<EngineState>) -> (ConversationId, MessageId, [MessageId; 2]) {
+    let mut tree = ConversationTree::new(Conversation::new("Delete message"));
+    let conv_id = tree.conversation().id;
+    let prompt_id = tree
+        .insert_message(Message::user(conv_id, None, "Prompt"))
+        .expect("insert prompt");
+    let answers = ["first answer", "second answer"].map(|text| {
+        let mut answer = Message::assistant(
+            conv_id,
+            Some(prompt_id),
+            ProviderKind::OpenAi,
+            "gpt-4o",
+            text,
+            MessageStatus::Complete,
+        );
+        answer.usage = Some(TokenUsage {
+            input_tokens: 1_000,
+            output_tokens: 500,
+            ..TokenUsage::default()
+        });
+        tree.insert_message(answer).expect("insert answer")
+    });
+    state.store.save_tree(&tree).expect("save tree");
+    state.cache_tree(tree);
+    (conv_id, prompt_id, answers)
+}
+
+fn register_test_stream(state: &Arc<EngineState>, conv_id: ConversationId, msg_id: MessageId) {
+    let (done_tx, _done_rx) = watch::channel(false);
+    state.register_conversation_stream(
+        conv_id,
+        msg_id,
+        CancellationToken::new(),
+        done_tx,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AsyncMutex::new(())),
+    );
+}
+
+#[tokio::test]
+async fn delete_message_repairs_the_leaf_and_refreshes_summary_and_cost() {
+    let (state, mut event_rx) = test_engine_state();
+    let (conv_id, prompt_id, [first, second]) = seed_two_answers(&state);
+    state.emit_cost_summary().await;
+    while event_rx.try_recv().is_ok() {}
+
+    handle_delete_message(&state, conv_id, second).await;
+
+    assert_eq!(
+        event_rx.try_recv().expect("deletion event"),
+        CoreEvent::MessageDeleted {
+            conversation_id: conv_id,
+            message_id: second,
+            active_leaf: Some(first),
+        }
+    );
+    match event_rx.try_recv().expect("summary event") {
+        CoreEvent::ConversationSummaryUpdated { summary } => {
+            assert_eq!(summary.message_count, 2);
+            assert_eq!(summary.preview.as_deref(), Some("first answer"));
+        }
+        other => panic!("expected sidebar summary, got {other:?}"),
+    }
+    match event_rx.try_recv().expect("cost event") {
+        CoreEvent::CostSummaryUpdated { summary, .. } => assert_eq!(summary.total_requests, 1),
+        other => panic!("expected cost summary, got {other:?}"),
+    }
+
+    let cached = state.cached_tree_clone(conv_id).expect("still cached");
+    let stored = state.store.load_tree(conv_id).expect("load tree");
+    for tree in [&cached, &stored] {
+        assert_eq!(tree.len(), 2);
+        assert!(tree.get(second).is_none());
+        assert_eq!(tree.conversation().active_leaf, Some(first));
+    }
+
+    // Without a cached tree the subtree is resolved from SQLite.
+    state.invalidate_cached_tree(conv_id);
+    handle_delete_message(&state, conv_id, prompt_id).await;
+    assert!(state.store.load_tree(conv_id).expect("load").is_empty());
+}
+
+#[tokio::test]
+async fn delete_message_is_refused_only_while_its_own_subtree_streams() {
+    let (state, mut event_rx) = test_engine_state();
+    let (conv_id, prompt_id, [first, second]) = seed_two_answers(&state);
+    register_test_stream(&state, conv_id, second);
+
+    // The streaming answer and its ancestor are both protected.
+    for target in [second, prompt_id] {
+        handle_delete_message(&state, conv_id, target).await;
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(CoreEvent::Notification {
+                level: NotificationLevel::Warning,
+                ..
+            })
+        ));
+        assert!(event_rx.try_recv().is_err());
+    }
+    assert_eq!(state.store.load_tree(conv_id).expect("load").len(), 3);
+    assert_eq!(state.cached_tree_clone(conv_id).expect("cached").len(), 3);
+
+    // A sibling branch can go, and the stream keeps its cached message and the active leaf.
+    handle_delete_message(&state, conv_id, first).await;
+    assert_eq!(
+        event_rx.try_recv().expect("deletion event"),
+        CoreEvent::MessageDeleted {
+            conversation_id: conv_id,
+            message_id: first,
+            active_leaf: Some(second),
+        }
+    );
+    assert_eq!(state.active_stream_message_id(conv_id), Some(second));
+    let cached = state.cached_tree_clone(conv_id).expect("cached");
+    assert_eq!(cached.len(), 2);
+    assert!(cached.get(second).is_some());
 }

@@ -578,6 +578,13 @@ pub enum AppCommand {
         conversation_id: ConversationId,
         message_id: MessageId,
     },
+    /// Permanently deletes a message together with every reply below it on all branches.
+    ///
+    /// Refused with a warning notification while a response inside that subtree is streaming.
+    DeleteMessage {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    },
     /// Forks a new conversation from the path ending at `pivot_message_id`.
     ForkConversation {
         conversation_id: ConversationId,
@@ -747,6 +754,14 @@ pub enum CoreEvent {
     ConversationSummaryUpdated { summary: ConversationSummary },
     /// A conversation was removed from storage.
     ConversationDeleted { conversation_id: ConversationId },
+    /// A message and every reply below it were removed from storage.
+    MessageDeleted {
+        conversation_id: ConversationId,
+        /// Root of the removed subtree.
+        message_id: MessageId,
+        /// Active leaf after the removal, or `None` if the conversation is now empty.
+        active_leaf: Option<MessageId>,
+    },
     /// A new message node was inserted into the active or background conversation.
     MessageAdded {
         conversation_id: ConversationId,

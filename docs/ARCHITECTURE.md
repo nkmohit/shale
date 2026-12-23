@@ -107,6 +107,7 @@ Every conversation is stored as a rooted tree (`shale_core::tree::ConversationTr
 - **Indexed structure**: Messages live in `HashMap<MessageId, Message>`, paired with chronologically ordered `children: HashMap<Option<MessageId>, Vec<MessageId>>` and `preferred_child: HashMap<MessageId, MessageId>` for remembering the last visited leaf under every fork.
 - **`O(N)` load validation**: `ConversationTree::from_messages` validates every `parent_id`, rejects duplicate `MessageId`s, and checks for cycles in linear time using 3-state (`Unvisited` / `Visiting` / `Verified`) memoized traversal—loading 10,000 messages in `< 10 ms`.
 - **Sub-millisecond branch navigation**: `active_path`, `siblings`, `switch_sibling`, `switch_to_branch`, and non-destructive `edit_and_branch` walk only the active root-to-leaf path in `O(depth)` (`< 1 ms` even at depth 1,000). `subtree_map` projects the tree cleanly for the Inspector's Branch Map.
+- **Explicit deletion**: `remove_subtree` drops a message with everything below it, then falls back to the nearest sibling branch or the parent when the active leaf was removed. `Store::delete_message_subtree` mirrors it in one transaction (recursive CTE; triggers maintain FTS5 and sidebar summaries). The engine refuses `AppCommand::DeleteMessage` while a response inside the subtree is streaming.
 
 ---
 

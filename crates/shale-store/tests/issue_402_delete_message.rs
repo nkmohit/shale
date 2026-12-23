@@ -1,0 +1,129 @@
+//! Regression tests for issue #402: deleting a message subtree from SQLite.
+
+use std::sync::Arc;
+
+use chrono::{DateTime, Duration, Utc};
+use shale_core::{
+    Conversation, ConversationId, CoreError, CostPeriod, Message, MessageId, MessageStatus,
+    ProviderKind, TokenUsage,
+};
+use shale_store::{MemorySecretStore, Store, StoreError};
+
+fn mem_store() -> Store {
+    Store::open_in_memory(Arc::new(MemorySecretStore::new())).unwrap()
+}
+
+fn user(conv: ConversationId, parent: Option<MessageId>, text: &str, at: DateTime<Utc>) -> Message {
+    let mut msg = Message::user(conv, parent, text);
+    msg.created_at = at;
+    msg
+}
+
+fn answer(conv: ConversationId, parent: MessageId, text: &str, at: DateTime<Utc>) -> Message {
+    let mut msg = Message::assistant(
+        conv,
+        Some(parent),
+        ProviderKind::OpenAi,
+        "gpt-4o",
+        text,
+        MessageStatus::Complete,
+    );
+    msg.created_at = at;
+    msg.usage = Some(TokenUsage {
+        input_tokens: 1_000,
+        output_tokens: 500,
+        ..TokenUsage::default()
+    });
+    msg
+}
+
+#[test]
+fn deleting_a_branch_updates_search_summary_leaf_and_usage() {
+    let store = mem_store();
+    let conv = Conversation::new("Branches");
+    store.create_conversation(&conv).unwrap();
+    let start = Utc::now() - Duration::minutes(5);
+    let at = |secs| start + Duration::seconds(secs);
+
+    let prompt = user(conv.id, None, "prompt", at(0));
+    let kept = answer(conv.id, prompt.id, "kept answer", at(1));
+    let unwanted = answer(conv.id, prompt.id, "unwanted answer", at(2));
+    let secret = user(conv.id, Some(unwanted.id), "zebracredential", at(3));
+    let last = answer(conv.id, secret.id, "echo zebracredential", at(4));
+    store
+        .insert_messages(&[
+            prompt.clone(),
+            kept.clone(),
+            unwanted.clone(),
+            secret,
+            last.clone(),
+        ])
+        .unwrap();
+    store.set_active_leaf(conv.id, Some(last.id)).unwrap();
+    assert_eq!(
+        store
+            .search_messages("zebracredential", 10)
+            .unwrap()
+            .0
+            .len(),
+        2
+    );
+
+    let (deleted, usage) = store
+        .delete_message_subtree(unwanted.id, Some(kept.id))
+        .unwrap();
+    assert_eq!(deleted, 3);
+    assert_eq!(usage.len(), 2, "only the two deleted answers carry usage");
+
+    assert!(
+        store
+            .search_messages("zebracredential", 10)
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    let summary = store.get_conversation_summary(conv.id).unwrap();
+    assert_eq!(summary.message_count, 2);
+    assert_eq!(summary.preview.as_deref(), Some("kept answer"));
+
+    let tree = store.load_tree(conv.id).unwrap();
+    assert_eq!(tree.len(), 2);
+    assert_eq!(tree.conversation().active_leaf, Some(kept.id));
+
+    let costs = store
+        .compute_cost_summary_for_period(CostPeriod::Last30Days, Utc::now())
+        .unwrap();
+    assert_eq!(costs.total_requests, 1);
+
+    // Deleting the only root leaves a valid, empty conversation.
+    let (deleted, _) = store.delete_message_subtree(prompt.id, None).unwrap();
+    assert_eq!(deleted, 2);
+    let summary = store.get_conversation_summary(conv.id).unwrap();
+    assert_eq!(summary.message_count, 0);
+    assert_eq!(summary.preview, None);
+    assert!(store.load_tree(conv.id).unwrap().is_empty());
+}
+
+#[test]
+fn an_invalid_next_leaf_rolls_the_whole_deletion_back() {
+    let store = mem_store();
+    let conv = Conversation::new("Rollback");
+    store.create_conversation(&conv).unwrap();
+    let prompt = user(conv.id, None, "prompt", Utc::now());
+    let reply = answer(conv.id, prompt.id, "reply", Utc::now());
+    store
+        .insert_messages(&[prompt.clone(), reply.clone()])
+        .unwrap();
+
+    // The proposed leaf is itself inside the deleted subtree.
+    assert!(matches!(
+        store.delete_message_subtree(prompt.id, Some(reply.id)),
+        Err(StoreError::Core(CoreError::MessageNotFound(id))) if id == reply.id
+    ));
+    assert_eq!(store.load_tree(conv.id).unwrap().len(), 2);
+
+    assert!(matches!(
+        store.delete_message_subtree(MessageId::new(), None),
+        Err(StoreError::NotFound { .. })
+    ));
+}

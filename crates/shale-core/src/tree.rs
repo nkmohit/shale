@@ -905,6 +905,85 @@ impl ConversationTree {
         Ok(cursor)
     }
 
+    /// Returns `node_id` followed by every descendant across all branches below it.
+    ///
+    /// Returns an empty vector if `node_id` does not exist in the tree. Uses an explicit
+    /// work list (zero recursion), so arbitrarily deep threads cannot overflow the stack.
+    #[must_use]
+    pub fn subtree_ids(&self, node_id: MessageId) -> Vec<MessageId> {
+        if !self.messages.contains_key(&node_id) {
+            return Vec::new();
+        }
+        let mut ids = vec![node_id];
+        let mut next = 0;
+        while let Some(&id) = ids.get(next) {
+            ids.extend_from_slice(self.children_of(Some(id)));
+            next += 1;
+        }
+        ids
+    }
+
+    /// Permanently removes `node_id` and every message below it, returning the removed IDs
+    /// (`node_id` first).
+    ///
+    /// Remaining siblings close the gap, so their indices and counts are renumbered. When the
+    /// active leaf was inside the removed subtree, the nearest sibling branch (previous, else
+    /// next) becomes active down to its preferred leaf; without siblings the parent becomes the
+    /// leaf, and removing the only root leaves an empty conversation. An active leaf outside the
+    /// subtree is untouched.
+    pub fn remove_subtree(&mut self, node_id: MessageId) -> CoreResult<Vec<MessageId>> {
+        let parent_id = self
+            .messages
+            .get(&node_id)
+            .ok_or(CoreError::MessageNotFound(node_id))?
+            .parent_id;
+
+        let removed = self.subtree_ids(node_id);
+        let mut active_leaf_removed = false;
+        for &id in &removed {
+            self.messages.remove(&id);
+            self.children.remove(&Some(id));
+            self.preferred_child.remove(&id);
+            active_leaf_removed |= self.conversation.active_leaf == Some(id);
+        }
+
+        let mut fallback_sibling = None;
+        let mut siblings_left = 0;
+        if let Some(siblings) = self.children.get_mut(&parent_id) {
+            if let Some(index) = siblings.iter().position(|&id| id == node_id) {
+                siblings.remove(index);
+                fallback_sibling = siblings.get(index.saturating_sub(1)).copied();
+            }
+            siblings_left = siblings.len();
+        }
+        if siblings_left == 0 {
+            // Childless nodes have no `children` entry anywhere else in the tree.
+            self.children.remove(&parent_id);
+        }
+
+        // An inactive parent may still remember the removed branch as its last visited child.
+        if let Some(parent) = parent_id
+            && self.preferred_child.get(&parent) == Some(&node_id)
+        {
+            match fallback_sibling {
+                Some(sibling) if siblings_left > 1 => {
+                    self.preferred_child.insert(parent, sibling);
+                }
+                _ => {
+                    self.preferred_child.remove(&parent);
+                }
+            }
+        }
+
+        if active_leaf_removed {
+            self.conversation.active_leaf = None;
+            if let Some(next) = fallback_sibling.or(parent_id) {
+                self.switch_to_branch(next)?;
+            }
+        }
+        Ok(removed)
+    }
+
     /// Generates a pre-order flattened branch tree map for the right inspector panel.
     ///
     /// Uses an explicit heap-allocated stack (zero recursion), so trees of arbitrary

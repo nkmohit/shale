@@ -9,9 +9,10 @@ use super::bootstrap::dispatch_sync_window_state;
 use super::compaction::handle_compact_branch;
 use super::conversations::{
     handle_create_conversation, handle_create_folder, handle_delete_conversation,
-    handle_delete_folder, handle_fork_conversation, handle_move_conversation_to_folder,
-    handle_pin_conversation, handle_rename_conversation, handle_rename_folder,
-    handle_select_branch_node, handle_select_conversation, handle_switch_branch,
+    handle_delete_folder, handle_delete_message, handle_fork_conversation,
+    handle_move_conversation_to_folder, handle_pin_conversation, handle_rename_conversation,
+    handle_rename_folder, handle_select_branch_node, handle_select_conversation,
+    handle_switch_branch,
 };
 use super::costs::handle_update_monthly_budget;
 use super::import_export::{
@@ -306,6 +307,15 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             let s = Arc::clone(state);
             state.enqueue_conversation_task(conversation_id, async move {
                 handle_select_branch_node(&s, conversation_id, message_id).await;
+            });
+        }
+        AppCommand::DeleteMessage {
+            conversation_id,
+            message_id,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_delete_message(&s, conversation_id, message_id).await;
             });
         }
         AppCommand::ForkConversation {

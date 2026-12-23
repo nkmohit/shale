@@ -87,8 +87,43 @@ pub(crate) fn insert_conversation_tx(conn: &Connection, c: &Conversation) -> Sto
     Ok(())
 }
 
-/// Token usage record returned by [`Store::delete_conversation_returning_usage`].
+/// Token usage record returned by [`Store::delete_conversation_returning_usage`] and
+/// [`Store::delete_message_subtree`].
 pub type DeletedUsageEntry = (DateTime<Utc>, ProviderKind, String, TokenUsage);
+
+/// Runs `sql` (one text parameter, columns in `created_at`, `provider_id`, `model_id`,
+/// input, output, reasoning, cached, cache-creation order) and decodes the usage entries
+/// about to be deleted. Rows from providers this build does not know are skipped, matching
+/// the cost summary queries.
+pub(super) fn collect_usage_entries(
+    conn: &Connection,
+    sql: &str,
+    id: &str,
+) -> StoreResult<Vec<DeletedUsageEntry>> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let mut rows = stmt.query(params![id])?;
+    let mut removed = Vec::new();
+    while let Some(row) = rows.next()? {
+        let created_micros: i64 = row.get(0)?;
+        let provider: String = row.get(1)?;
+        let model: String = row.get(2)?;
+        let Ok(kind) = enum_from_string::<ProviderKind>("message provider", &provider) else {
+            continue;
+        };
+        let created_at = from_micros("message created_at", created_micros)?;
+        let usage = TokenUsage {
+            input_tokens: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+            output_tokens: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+            reasoning_tokens: u64::try_from(row.get::<_, Option<i64>>(5)?.unwrap_or(0))
+                .unwrap_or(0),
+            cached_tokens: u64::try_from(row.get::<_, Option<i64>>(6)?.unwrap_or(0)).unwrap_or(0),
+            cache_creation_tokens: u64::try_from(row.get::<_, Option<i64>>(7)?.unwrap_or(0))
+                .unwrap_or(0),
+        };
+        removed.push((created_at, kind, model, usage));
+    }
+    Ok(removed)
+}
 
 type RawConversationSummaryRow = (
     String,
@@ -351,7 +386,8 @@ impl Store {
         id: ConversationId,
     ) -> StoreResult<(bool, Vec<DeletedUsageEntry>)> {
         self.with_tx(|tx| {
-            let mut stmt = tx.prepare_cached(
+            let removed = collect_usage_entries(
+                tx,
                 "SELECT created_at, provider_id, model_id,
                         usage_input_tokens, usage_output_tokens,
                         usage_reasoning_tokens, usage_cached_tokens,
@@ -361,34 +397,8 @@ impl Store {
                    AND usage_input_tokens IS NOT NULL
                    AND provider_id IS NOT NULL
                    AND model_id IS NOT NULL",
+                &id.to_string(),
             )?;
-            let mut rows = stmt.query(params![id.to_string()])?;
-            let mut removed = Vec::new();
-            while let Some(row) = rows.next()? {
-                let created_micros: i64 = row.get(0)?;
-                let provider: String = row.get(1)?;
-                let model: String = row.get(2)?;
-                let Ok(kind) = enum_from_string::<ProviderKind>("message provider", &provider)
-                else {
-                    continue;
-                };
-                let created_at = from_micros("message created_at", created_micros)?;
-                let usage = TokenUsage {
-                    input_tokens: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
-                    output_tokens: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
-                    reasoning_tokens: u64::try_from(row.get::<_, Option<i64>>(5)?.unwrap_or(0))
-                        .unwrap_or(0),
-                    cached_tokens: u64::try_from(row.get::<_, Option<i64>>(6)?.unwrap_or(0))
-                        .unwrap_or(0),
-                    cache_creation_tokens: u64::try_from(
-                        row.get::<_, Option<i64>>(7)?.unwrap_or(0),
-                    )
-                    .unwrap_or(0),
-                };
-                removed.push((created_at, kind, model, usage));
-            }
-            drop(rows);
-            drop(stmt);
 
             let deleted = tx.execute(
                 "DELETE FROM conversations WHERE id = ?1",

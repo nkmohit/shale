@@ -1619,6 +1619,8 @@ pub struct ShaleUiState {
     pub creating_folder: bool,
     pub renaming_folder_id: Option<FolderId>,
     pub active_thread_menu_id: Option<ConversationId>,
+    /// Message whose permanent deletion (with every reply below it) awaits confirmation.
+    pub pending_delete_message_id: Option<MessageId>,
     pub renaming_conversation_id: Option<ConversationId>,
     pub active_tree: Option<ConversationTree>,
     pub active_provider_id: Option<ProviderId>,
@@ -1776,6 +1778,7 @@ impl Default for ShaleUiState {
             creating_folder: false,
             renaming_folder_id: None,
             active_thread_menu_id: None,
+            pending_delete_message_id: None,
             renaming_conversation_id: None,
             active_tree: None,
             active_provider_id: None,
@@ -2624,6 +2627,7 @@ impl ShaleUiState {
                     self.active_row_index(target_id).map(|ix| (target_id, ix))
                 });
                 self.editing_message_id = None;
+                self.pending_delete_message_id = None;
                 if let Some((target_id, row_ix)) = target_row {
                     self.highlighted_message_id = Some(target_id);
                     effect.scroll_to_row = Some(row_ix);
@@ -2707,6 +2711,51 @@ impl ShaleUiState {
                     effect.reset_scroller = Some(0);
                 }
                 self.sync_compaction_in_progress();
+            }
+            CoreEvent::MessageDeleted {
+                conversation_id,
+                message_id,
+                active_leaf,
+            } => {
+                let removed = self
+                    .active_tree
+                    .as_mut()
+                    .filter(|tree| tree.conversation().id == conversation_id)
+                    .and_then(|tree| {
+                        let removed = tree.remove_subtree(message_id).ok()?;
+                        // The engine may remember a different branch below the fallback
+                        // sibling, and its choice is the one that was persisted.
+                        tree.conversation_mut().active_leaf = active_leaf;
+                        Some(removed)
+                    });
+                if let Some(removed) = removed {
+                    let removed: HashSet<MessageId> = removed.into_iter().collect();
+                    for &id in &removed {
+                        self.remove_message_citation(id);
+                        self.expanded_reasoning.remove(&id);
+                    }
+                    self.message_citation_order
+                        .retain(|id| !removed.contains(id));
+                    for slot in [
+                        &mut self.copied_message_id,
+                        &mut self.copied_plain_message_id,
+                        &mut self.editing_message_id,
+                        &mut self.highlighted_message_id,
+                        &mut self.pending_delete_message_id,
+                    ] {
+                        if slot.is_some_and(|id| removed.contains(&id)) {
+                            *slot = None;
+                        }
+                    }
+                    self.invalidate_message_text_cache();
+                    self.rebuild_active_path_cache();
+                    self.reconcile_artifact_pane_for_active_branch();
+                    if self.in_chat_find_open {
+                        self.recompute_in_chat_find_matches();
+                    }
+                    effect.reset_scroller = Some(self.active_message_count());
+                    effect.scroll_to_end = true;
+                }
             }
             CoreEvent::MessageAdded {
                 conversation_id,
@@ -9358,6 +9407,51 @@ mod tests {
         }
         let tree = ConversationTree::from_messages(conv, messages).expect("tree");
         (tree, assistant_ids)
+    }
+
+    #[test]
+    fn message_deleted_prunes_per_message_state_and_ignores_other_conversations() {
+        let mut state = ShaleUiState::default();
+        let (tree, answers) = build_rag_tree("Delete message", 2);
+        let conv_id = tree.conversation().id;
+        let [kept, removed] = answers[..] else {
+            panic!("expected two answers");
+        };
+        let removed_prompt = tree.get(removed).and_then(|m| m.parent_id).expect("parent");
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+        for id in [kept, removed] {
+            state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+                conversation_id: conv_id,
+                message_id: id,
+                citations: vec![test_core_citation("cite")],
+            });
+            state.expanded_reasoning.insert(id);
+        }
+        state.editing_message_id = Some(removed_prompt);
+        state.copied_message_id = Some(kept);
+
+        let other = state.apply_core_event(CoreEvent::MessageDeleted {
+            conversation_id: ConversationId::new(),
+            message_id: removed_prompt,
+            active_leaf: None,
+        });
+        assert_eq!(other.reset_scroller, None);
+        assert_eq!(state.active_message_count(), 4);
+
+        let effect = state.apply_core_event(CoreEvent::MessageDeleted {
+            conversation_id: conv_id,
+            message_id: removed_prompt,
+            active_leaf: Some(kept),
+        });
+        assert_eq!(effect.reset_scroller, Some(2));
+        assert_eq!(state.active_message_count(), 2);
+        assert!(!state.message_citations.contains_key(&removed));
+        assert!(state.message_citations.contains_key(&kept));
+        assert_eq!(state.expanded_reasoning, HashSet::from([kept]));
+        assert_eq!(state.editing_message_id, None);
+        assert_eq!(state.copied_message_id, Some(kept));
     }
 
     #[test]

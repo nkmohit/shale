@@ -905,6 +905,71 @@ impl ShaleRootView {
             );
         }
 
+        // Shown here instead of inside the message row so it stays on screen when the row is
+        // taller than the viewport.
+        let pending_delete_count = self
+            .state
+            .pending_delete_message_id
+            .and_then(|id| Some(self.state.active_tree.as_ref()?.subtree_ids(id).len()))
+            .filter(|&count| count > 0);
+        if let Some(count) = pending_delete_count {
+            let question = match count - 1 {
+                0 => "Permanently delete the highlighted message?".to_owned(),
+                1 => "Permanently delete the highlighted message and the 1 message below it?"
+                    .to_owned(),
+                below => format!(
+                    "Permanently delete the highlighted message and the {below} messages below it on all branches?"
+                ),
+            };
+            card = card.child(
+                h_flex()
+                    .id("composer-delete-message-banner")
+                    .test_support()
+                    .aria_label(question.clone())
+                    .px(px(12.))
+                    .py(px(6.))
+                    .bg(p.danger.opacity(0.10))
+                    .border_b_1()
+                    .border_color(p.danger.opacity(0.35))
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.danger)
+                            .min_w_0()
+                            .child(question),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .flex_shrink_0()
+                            .child(
+                                Button::new("composer-delete-message-confirm")
+                                    .danger()
+                                    .xsmall()
+                                    .label("Delete")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_delete_message(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("composer-delete-message-cancel")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.pending_delete_message_id = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+        }
+
         // Context chips: local knowledge folder pills + pending URL pills + attached files
         if !attachments.is_empty() || !knowledge_folders.is_empty() || !pending_urls.is_empty() {
             let mut chip_row = h_flex().px(px(12.)).pt(px(10.)).gap(px(6.)).flex_wrap();

@@ -5351,6 +5351,21 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// Emits the deletion the user just confirmed. The row stays until the engine answers with
+    /// `CoreEvent::MessageDeleted`, because it refuses while the subtree is streaming.
+    pub(crate) fn confirm_delete_message(&mut self, cx: &mut Context<Self>) {
+        if let Some(message_id) = self.state.pending_delete_message_id.take()
+            && let Some(tree) = self.state.active_tree.as_ref()
+            && tree.get(message_id).is_some()
+        {
+            self.emit_command(AppCommand::DeleteMessage {
+                conversation_id: tree.conversation().id,
+                message_id,
+            });
+        }
+        cx.notify();
+    }
+
     pub(crate) fn select_branch_node(
         &mut self,
         conversation_id: ConversationId,
@@ -5802,6 +5817,7 @@ impl Render for ShaleRootView {
                     || this.state.context_budget_popover_open
                     || this.state.pending_over_budget_confirm
                     || this.state.pending_arena_over_budget_confirm
+                    || this.state.pending_delete_message_id.is_some()
                     || this.state.creating_folder
                     || this.state.renaming_folder_id.is_some()
                     || this.state.renaming_conversation_id.is_some()
@@ -5820,6 +5836,7 @@ impl Render for ShaleRootView {
                 this.state.context_budget_popover_open = false;
                 this.state.pending_over_budget_confirm = false;
                 this.state.pending_arena_over_budget_confirm = false;
+                this.state.pending_delete_message_id = None;
                 if !had_modal_overlay && this.active_prompt_vars.is_some() {
                     this.active_prompt_vars = None;
                 }

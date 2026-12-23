@@ -285,6 +285,63 @@ pub(super) async fn handle_select_branch_node(
     }
 }
 
+pub(super) async fn handle_delete_message(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    message_id: MessageId,
+) {
+    // Streams only start on this conversation's command lane, so none can begin while this
+    // runs. One may still be writing to another branch, though, so work on a clone here and
+    // prune the shared cached tree in place below: taking it out of the cache would lose the
+    // updates that stream makes in the meantime.
+    let streaming_id = state.active_stream_message_id(conversation_id);
+    let cached = state.cached_tree_clone(conversation_id);
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        let mut tree = match cached {
+            Some(tree) => tree,
+            None => store.load_tree(conversation_id)?,
+        };
+        let removed = tree.remove_subtree(message_id)?;
+        if streaming_id.is_some_and(|id| removed.contains(&id)) {
+            return Ok(None);
+        }
+        let active_leaf = tree.conversation().active_leaf;
+        let (_, removed_usage) = store.delete_message_subtree(message_id, active_leaf)?;
+        Ok::<_, shale_store::StoreError>(Some((active_leaf, removed_usage)))
+    })
+    .await
+    {
+        Ok(Ok(Some((active_leaf, removed_usage)))) => {
+            state.remove_cached_subtree(conversation_id, message_id);
+            state.emit(CoreEvent::MessageDeleted {
+                conversation_id,
+                message_id,
+                active_leaf,
+            });
+            state
+                .emit_conversation_summary_updated(conversation_id)
+                .await;
+            state.remove_incremental_cost(&removed_usage).await;
+        }
+        Ok(Ok(None)) => {
+            state.notify(
+                NotificationLevel::Warning,
+                "Response Still Streaming",
+                "Stop the response before deleting this message.",
+            );
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Delete Failed",
+                format!("Could not delete message: {err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "delete message task panicked"),
+    }
+}
+
 pub(super) async fn handle_fork_conversation(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,
