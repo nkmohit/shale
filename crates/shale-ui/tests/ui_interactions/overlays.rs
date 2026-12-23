@@ -1192,7 +1192,13 @@ fn command_palette_offers_approval_only_while_a_tool_call_is_pending(cx: &mut Te
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
+        // Return alone does nothing, because the only match is not preselected.
         run_palette_command(&view, "Approve Tool Call", window, cx);
+        assert!(view.read(cx).state().command_palette_open);
+        assert!(view.read(cx).state().first_pending_tool_call_id().is_some());
+        window.press("down", cx);
+        window.press("enter", cx);
+        assert!(!view.read(cx).state().command_palette_open);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1253,6 +1259,158 @@ fn command_palette_region_entries_continue_from_the_focused_region(cx: &mut Test
     }
 }
 
+/// Whether a tool call was approved or denied.
+fn decided_a_tool_call(commands: &Mutex<Vec<AppCommand>>) -> bool {
+    commands.lock().unwrap().iter().any(|command| {
+        matches!(
+            command,
+            AppCommand::ApproveToolCall { .. } | AppCommand::DenyToolCall { .. }
+        )
+    })
+}
+
+/// Whether a command to open `conversation` was emitted.
+fn opened_conversation(
+    commands: &Mutex<Vec<AppCommand>>,
+    conversation: shale_core::ConversationId,
+) -> bool {
+    commands.lock().unwrap().iter().any(|command| {
+        matches!(
+            command,
+            AppCommand::SelectConversation { conversation_id } if *conversation_id == conversation
+        )
+    })
+}
+
+/// Opens the palette and types `query` without running anything.
+fn search_palette(
+    view: &Entity<ShaleRootView>,
+    query: &str,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) {
+    view.update(cx, |root, cx| root.open_command_palette(window, cx));
+    let palette_input = view.read(cx).palette_input().clone();
+    palette_input.update(cx, |input, cx| input.set_value(query, window, cx));
+    window.render_frame(cx);
+}
+
+fn conversation_summary(title: &str) -> shale_core::ConversationSummary {
+    let conversation = Conversation::new(title);
+    shale_core::ConversationSummary {
+        id: conversation.id,
+        title: conversation.title,
+        folder_id: None,
+        pinned: false,
+        preset_id: None,
+        created_at: conversation.created_at,
+        updated_at: conversation.updated_at,
+        message_count: 1,
+        preview: None,
+    }
+}
+
+#[gpui_kit::test]
+fn command_palette_return_never_decides_a_tool_call_by_itself(cx: &mut TestAppContext) {
+    let chat = conversation_summary("Tool comparison");
+    for query in [
+        "tool",
+        "app",
+        "call",
+        "all",
+        "prov",
+        "pending",
+        "approve",
+        "deny",
+        "tool call",
+        "Approve Tool Call",
+        "Deny Tool Call",
+    ] {
+        let mut state = pending_approval_state(json!({ "cmd": "ls" }));
+        state.conversations.push(chat.clone());
+        let (handle, view, commands) = mount_window(cx, state);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            search_palette(&view, query, window, cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(!decided_a_tool_call(&commands), "{query}");
+        if query == "tool" {
+            assert!(opened_conversation(&commands, chat.id));
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn command_palette_selection_survives_an_approval_request(cx: &mut TestAppContext) {
+    // The user moves to `target` (or keeps the default when it is `None`), a tool call starts
+    // waiting for approval, and only then does the user press Return.
+    for (query, target) in [("tool", None), ("oo", Some("Zoom Out"))] {
+        let mut state = pending_approval_state(json!({ "cmd": "ls" }));
+        let chat = conversation_summary("Tool comparison");
+        state.conversations.push(chat.clone());
+        let (conversation_id, message_id, _) = state.first_pending_tool_call().unwrap();
+        let message = state
+            .active_tree
+            .as_mut()
+            .and_then(|tree| tree.get_mut(message_id))
+            .unwrap();
+        let tool_call = message.tool_calls.remove(0);
+        state.invalidate_active_path_cache();
+        let (handle, view, commands) = mount_window(cx, state);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            search_palette(&view, query, window, cx);
+            let row_of = |label: &str, window: &mut gpui_kit::Window| {
+                (0..20).find(|row| {
+                    window
+                        .try_find(gpui_kit::SharedString::from(format!("palette-row-{row}")))
+                        .is_some_and(|row| row.label() == Some(label))
+                })
+            };
+            assert_eq!(row_of("Approve Tool Call", window), None);
+            let row_before = target.map(|label| row_of(label, window).unwrap());
+            for _ in 0..row_before.unwrap_or(0) {
+                window.press("down", cx);
+            }
+
+            view.update(cx, |root, cx| {
+                root.apply_core_event(
+                    CoreEvent::ToolApprovalRequested {
+                        conversation_id,
+                        message_id,
+                        tool_call,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            assert!(row_of("Approve Tool Call", window).is_some());
+            if let Some(label) = target {
+                assert_ne!(
+                    row_of(label, window),
+                    row_before,
+                    "the list must have shifted"
+                );
+            }
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(!decided_a_tool_call(&commands), "{query}");
+        if target.is_some() {
+            let scale = cx.update(|cx| view.read(cx).state().ui_font_scale);
+            assert!((scale - 0.95).abs() < 0.001, "Zoom Out must still run");
+        } else {
+            assert!(opened_conversation(&commands, chat.id));
+        }
+    }
+}
+
 /// Opens the palette, types `query`, and reports whether an entry with that label comes first.
 fn palette_offers(
     handle: WindowHandle<Root>,
@@ -1288,6 +1446,10 @@ fn command_palette_hides_entries_that_would_do_nothing(cx: &mut TestAppContext) 
             "Stop Generation",
             "Toggle Inspector",
             "Toggle Context Budget Breakdown",
+            "Toggle Artifact Pane",
+            "Attach File",
+            "Focus Next Workspace Region",
+            "Focus Previous Workspace Region",
         ] {
             assert_eq!(
                 palette_offers(handle, &view, query, cx),
@@ -1301,7 +1463,18 @@ fn command_palette_hides_entries_that_would_do_nothing(cx: &mut TestAppContext) 
         view.update(cx, |root, cx| root.set_mode(AppMode::Arena, window, cx));
     })
     .unwrap();
-    assert!(!palette_offers(handle, &view, "Toggle Inspector", cx));
+    for query in [
+        "Toggle Inspector",
+        "Toggle Artifact Pane",
+        "Attach File",
+        "Focus Next Workspace Region",
+        "Focus Previous Workspace Region",
+    ] {
+        assert!(
+            !palette_offers(handle, &view, query, cx),
+            "{query} in Arena"
+        );
+    }
     // The menu bar commands only have handlers on macOS.
     assert_eq!(
         palette_offers(handle, &view, "Quit Shale", cx),

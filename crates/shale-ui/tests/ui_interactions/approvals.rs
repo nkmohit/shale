@@ -551,3 +551,32 @@ fn approval_shortcuts_do_not_intercept_quick_ask_mode(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn deny_shortcut_only_edits_text_outside_the_composer(cx: &mut TestAppContext) {
+    let (handle, view, cmds) = mount_window(cx, pending_approval_state(json!({"cmd": "ls"})));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press(&mod_shortcut("f"), cx);
+        let find_input = view.read(cx).in_chat_find_input().clone();
+        find_input.update(cx, |input, cx| {
+            input.set_value("draft", window, cx);
+            input.focus(window, cx);
+        });
+        window.render_frame(cx);
+
+        window.press(&mod_shortcut("backspace"), cx);
+        window.render_frame(cx);
+        assert_eq!(find_input.read(cx).value().as_ref(), "");
+        assert!(view.read(cx).state().has_active_pending_approval());
+        assert!(
+            !cmds
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::DenyToolCall { .. })),
+            "Cmd/Ctrl+Backspace in the find bar must not deny the tool call"
+        );
+    })
+    .unwrap();
+}

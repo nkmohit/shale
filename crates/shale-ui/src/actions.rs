@@ -71,7 +71,8 @@ gpui_kit::actions!(
 const WORKSPACE: &[&str] = &["Shale"];
 
 /// Contexts for the tool-approval keys. The second one matches at the depth of the composer's own
-/// `Input`, whose editing keys would otherwise win. Other text inputs are deliberately not matched.
+/// `Input`, whose editing keys would otherwise win. Other text inputs are deliberately not matched, so the
+/// deny key edits text there. They pass the approve key on, so the first context still handles it.
 const PENDING_APPROVAL: &[&str] = &[
     "Shale && PendingApproval",
     "(Shale && PendingApproval) > ShaleComposer > Input",
@@ -164,6 +165,9 @@ pub(crate) struct Shortcut {
     #[cfg_attr(not(test), expect(dead_code))]
     notes: &'static str,
     contexts: &'static [&'static str],
+    /// Set for actions that approve, allow, deny, or delete something. The Command Palette never
+    /// preselects them, so Return runs them only after the user has moved to the entry.
+    needs_explicit_choice: bool,
     pub(crate) actions: &'static [ActionKeys],
 }
 
@@ -200,6 +204,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Command Palette",
         notes: "Searches actions, conversations, models, presets, and themes",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<OpenCommandPalette>(&["cmd-k"], &["ctrl-k"])],
     },
     Shortcut {
@@ -207,6 +212,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Quick Ask",
         notes: "Opens or closes the floating Quick Ask overlay (or launch it standalone with `shale --quick-ask`)",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<ToggleQuickAsk>(
             &["cmd-shift-space"],
             &["ctrl-shift-space"],
@@ -217,6 +223,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "New Chat",
         notes: "Creates a chat and focuses the composer",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<NewChat>(&["cmd-n"], &["ctrl-n"])],
     },
     Shortcut {
@@ -224,6 +231,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "New Workspace Window",
         notes: "Opens an independent window that shares the same engine",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<NewWindow>(&["cmd-shift-n"], &["ctrl-shift-n"])],
     },
     Shortcut {
@@ -231,6 +239,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "4-Model Arena",
         notes: "Switches between Chat and Arena. With Quick Ask open, opens its prompt in Arena",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<ToggleArenaMode>(&["cmd-shift-a"], &["ctrl-shift-a"])],
     },
     Shortcut {
@@ -238,6 +247,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Settings",
         notes: "Opens the Settings workspace",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<OpenSettings>(&["cmd-,"], &["ctrl-,"])],
     },
     Shortcut {
@@ -245,6 +255,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Find in Chat",
         notes: "Opens the find bar when the chat has messages. Focuses the sidebar filter when the sidebar has focus or the chat is empty",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<FocusSearch>(&["cmd-f"], &["ctrl-f"])],
     },
     Shortcut {
@@ -252,6 +263,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Search All Conversations",
         notes: "No shortcut. Open it from the sidebar search button or the Command Palette",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<OpenGlobalSearch>(&[], &[])],
     },
     Shortcut {
@@ -259,6 +271,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Toggle Sidebar",
         notes: "Shows or collapses the conversation sidebar",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<ToggleSidebar>(&["cmd-b"], &["ctrl-b"])],
     },
     Shortcut {
@@ -266,6 +279,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Toggle Inspector",
         notes: "Shows or hides the Inspector (parameters, usage, MCP, branch map)",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<ToggleInspector>(&["cmd-i"], &["ctrl-i"])],
     },
     Shortcut {
@@ -273,6 +287,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Next / Previous Workspace Region",
         notes: "Moves focus between the sidebar, thread, composer, and Inspector",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[
             keys::<CyclePaneNext>(&["f6"], &["f6"]),
             keys::<CyclePanePrev>(&["shift-f6"], &["shift-f6"]),
@@ -283,6 +298,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Keyboard Shortcuts",
         notes: "Shows or hides the keyboard cheat sheet",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<ToggleKeyboardCheatSheet>(&["cmd-/"], &["ctrl-/"])],
     },
     Shortcut {
@@ -290,6 +306,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Dismiss Overlay / Cancel Edit",
         notes: "Closes the open overlay, menu, or find bar. Otherwise cancels Edit & Branch, then closes the artifact pane",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<DismissOverlay>(&["escape"], &["escape"])],
     },
     Shortcut {
@@ -297,6 +314,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Send Prompt",
         notes: "Sends the chat or Arena prompt in either send-key mode. In Quick Ask, opens the exchange in a full chat",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<SendPrompt>(&["cmd-enter"], &["ctrl-enter"])],
     },
     Shortcut {
@@ -304,6 +322,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Stop Generation",
         notes: "Cancels the active chat, Arena, or Quick Ask stream",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<StopGeneration>(&["cmd-."], &["ctrl-."])],
     },
     Shortcut {
@@ -311,6 +330,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Attach File",
         notes: "Opens the file picker and attaches files to the message",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<AttachFile>(&["cmd-u"], &["ctrl-u"])],
     },
     Shortcut {
@@ -318,6 +338,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Paste Raw Text",
         notes: "Pastes into the focused composer without collapsing long text into a snippet attachment",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<PasteRaw>(&["cmd-shift-v"], &["ctrl-shift-v"])],
     },
     Shortcut {
@@ -325,6 +346,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "System Prompt Editor",
         notes: "Shows or hides the system prompt editor in the Inspector",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<ToggleSystemPromptEditor>(
             &["cmd-shift-s"],
             &["ctrl-shift-s"],
@@ -335,6 +357,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Context Budget Breakdown",
         notes: "Shows or hides token usage by system prompt, history, attachments, and draft",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<ToggleContextBudget>(
             &["cmd-shift-b"],
             &["ctrl-shift-b"],
@@ -345,6 +368,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Approve Tool Call",
         notes: "Approves the first pending MCP tool call. Active in Chat while an approval card is waiting and no overlay is open",
         contexts: PENDING_APPROVAL,
+        needs_explicit_choice: true,
         actions: &[keys::<ApprovePendingTool>(&["cmd-enter"], &["ctrl-enter"])],
     },
     Shortcut {
@@ -352,6 +376,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Deny Tool Call",
         notes: "Denies the first pending MCP tool call, under the same conditions",
         contexts: PENDING_APPROVAL,
+        needs_explicit_choice: true,
         actions: &[keys::<DenyPendingTool>(
             &["cmd-backspace"],
             &["ctrl-backspace"],
@@ -362,6 +387,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Edit & Branch",
         notes: "Loads your latest message into the composer to create a sibling branch. Press `Esc` to cancel",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<EditAndBranch>(&["cmd-e"], &["ctrl-e"])],
     },
     Shortcut {
@@ -369,6 +395,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Compact & Summarize Branch",
         notes: "Summarizes the active branch into a new continuation branch",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<CompactActiveBranch>(
             &["cmd-shift-m"],
             &["ctrl-shift-m"],
@@ -379,6 +406,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Regenerate Title",
         notes: "Generates a new title for the conversation",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<RegenerateConversationTitle>(
             &["cmd-shift-r"],
             &["ctrl-shift-r"],
@@ -389,6 +417,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Select Preset 1–9",
         notes: "Applies the preset assigned to that slot. See [Assistant Presets](#assistant-presets)",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[
             keys::<SelectPreset1>(&["cmd-1"], &["ctrl-1"]),
             keys::<SelectPreset2>(&["cmd-2"], &["ctrl-2"]),
@@ -406,6 +435,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Toggle Artifact Pane",
         notes: "Shows or hides the artifact pane. The other keys in this table work while it is open",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<ToggleArtifactPane>(
             &["cmd-shift-e"],
             &["ctrl-shift-e"],
@@ -416,6 +446,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Cycle Artifact View",
         notes: "Steps through the available code, unified diff, split diff, and preview views",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<CycleArtifactViewMode>(
             &["cmd-shift-d"],
             &["ctrl-shift-d"],
@@ -426,6 +457,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Previous / Next Artifact Version",
         notes: "Steps through the revisions of the artifact",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[
             keys::<PrevArtifactVersion>(&["cmd-["], &["ctrl-["]),
             keys::<NextArtifactVersion>(&["cmd-]"], &["ctrl-]"]),
@@ -436,6 +468,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Previous / Next Diff Hunk",
         notes: "Steps through the changes in the selected revision",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[
             keys::<PrevDiffHunk>(&["alt-up"], &["alt-up"]),
             keys::<NextDiffHunk>(&["alt-down"], &["alt-down"]),
@@ -446,6 +479,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Copy Artifact",
         notes: "Copies the selected revision to the clipboard",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<CopyActiveArtifact>(
             &["cmd-shift-c"],
             &["ctrl-shift-c"],
@@ -456,6 +490,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Toggle Theme",
         notes: "Switches between Shale Dark and Shale Light",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<ToggleTheme>(&["cmd-shift-t"], &["ctrl-shift-t"])],
     },
     Shortcut {
@@ -463,6 +498,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Performance Chip",
         notes: "Shows or hides live memory and frame rate in the title bar",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<TogglePerfChip>(&["cmd-shift-p"], &["ctrl-shift-p"])],
     },
     Shortcut {
@@ -470,6 +506,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Zoom In",
         notes: "Increases the interface font size",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<ZoomIn>(&["cmd-=", "cmd-+"], &["ctrl-=", "ctrl-+"])],
     },
     Shortcut {
@@ -477,6 +514,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Zoom Out",
         notes: "Decreases the interface font size",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<ZoomOut>(&["cmd--"], &["ctrl--"])],
     },
     Shortcut {
@@ -484,6 +522,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Reset Zoom",
         notes: "Restores the default interface font size",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<ZoomReset>(&["cmd-0"], &["ctrl-0"])],
     },
     // The context keeps these keys recordable while Settings captures a global shortcut.
@@ -492,6 +531,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "About Shale",
         notes: "Shows the version. In the Shale menu and the Command Palette",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<About>(&[], &[])],
     },
     Shortcut {
@@ -499,6 +539,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Hide Shale",
         notes: "Hides every Shale window",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<Hide>(&["cmd-h"], &[])],
     },
     Shortcut {
@@ -506,6 +547,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Hide Others",
         notes: "Hides all other apps",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<HideOthers>(&["cmd-alt-h"], &[])],
     },
     Shortcut {
@@ -513,6 +555,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Show All Apps",
         notes: "Shows hidden apps again. In the Shale menu and the Command Palette",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<ShowAll>(&[], &[])],
     },
     Shortcut {
@@ -520,6 +563,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Quit Shale",
         notes: "Closes all windows and quits",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<Quit>(&["cmd-q"], &[])],
     },
     Shortcut {
@@ -527,6 +571,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Minimize Window",
         notes: "Minimizes the active window to the Dock",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<Minimize>(&["cmd-m"], &[])],
     },
     Shortcut {
@@ -534,6 +579,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Zoom Window",
         notes: "Switches the active window between its own size and the size of the screen. In the Window menu and the Command Palette",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<ZoomWindow>(&[], &[])],
     },
     Shortcut {
@@ -541,6 +587,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Bring All to Front",
         notes: "Raises every Shale window. In the Window menu and the Command Palette",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<BringAllToFront>(&[], &[])],
     },
     Shortcut {
@@ -548,6 +595,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         label: "Shale Documentation",
         notes: "Opens the documentation in the browser. In the Help menu and the Command Palette",
         contexts: WORKSPACE,
+        needs_explicit_choice: false,
         actions: &[keys::<OpenDocumentation>(&[], &[])],
     },
 ];
@@ -600,6 +648,13 @@ pub(crate) fn shortcut_label(action: &dyn Action) -> Option<String> {
         .find(|keys| keys.name() == action.name())
         .and_then(|keys| keys.keystrokes(is_mac).first())
         .map(|keystroke| format_keystroke(keystroke, is_mac))
+}
+
+/// Whether the Command Palette must leave `action` unselected until the user moves to it.
+pub(crate) fn needs_explicit_choice(action: &dyn Action) -> bool {
+    SHORTCUTS
+        .iter()
+        .any(|shortcut| shortcut.needs_explicit_choice && shortcut.contains(action.name()))
 }
 
 /// Registers Shale's full keyboard shortcut map with GPUI.
@@ -701,6 +756,23 @@ mod tests {
         }
         assert!(registered.contains("shale::NewChat"));
         assert_eq!(registered, listed);
+    }
+
+    #[test]
+    fn approving_and_deleting_actions_need_an_explicit_choice() {
+        assert!(needs_explicit_choice(&ApprovePendingTool));
+        assert!(needs_explicit_choice(&DenyPendingTool));
+        assert!(!needs_explicit_choice(&NewChat));
+        for action in SHORTCUTS.iter().flat_map(|shortcut| shortcut.actions) {
+            let name = action.name();
+            let consequential = ["Approve", "Allow", "Deny", "Delete", "Remove", "Clear"]
+                .iter()
+                .any(|verb| name.contains(verb));
+            assert!(
+                !consequential || needs_explicit_choice((action.build)().as_ref()),
+                "{name} must set `needs_explicit_choice`"
+            );
+        }
     }
 
     #[test]

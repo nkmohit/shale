@@ -4,6 +4,8 @@ Shale is keyboard-first: every panel, mode, preset, and streaming control has a 
 
 **Discoverability tip:** Press `⌘K` (macOS) or `Ctrl+K` (Windows/Linux) to open the **Command Palette** and fuzzy-search actions with their shortcut badges. Press `⌘/` or `Ctrl+/` for the **keyboard cheat sheet**, or open **Settings → Keybindings** (`⌘,` / `Ctrl+,`) for the same list.
 
+The palette selects the best match, so `Enter` runs it. It never preselects **Approve Tool Call** or **Deny Tool Call**: move to them with `↑` / `↓`, or click them. When they are the only matches, nothing is selected and `Enter` does nothing.
+
 ---
 
 ## Shortcuts
@@ -121,7 +123,11 @@ The chat composer and the Arena composer handle these keys themselves. Slash com
 
 Change the send mode in **Settings → General** or with **Toggle Send-Key Mode** in the Command Palette. In the other mode, `Enter` inserts a newline and only `⌘↵` / `Ctrl+Enter` sends.
 
-**MCP tool approvals:** Pending MCP tool calls pause execution and display an inline approval card with the server name, tool name, and pretty-printed JSON arguments. Click **Approve** (`AppCommand::ApproveToolCall`) or **Deny** (`AppCommand::DenyToolCall`) on the card, or press `⌘↵` / `Ctrl+Enter` to approve and `⌘⌫` / `Ctrl+Backspace` to deny. While a call is pending, these keys do not send the composer or delete text in it. Press `⌘.` / `Ctrl+.` (`StopGeneration`) to cancel the turn.
+**MCP tool approvals:** Pending MCP tool calls pause execution and display an inline approval card with the server name, tool name, and pretty-printed JSON arguments. Click **Approve** (`AppCommand::ApproveToolCall`) or **Deny** (`AppCommand::DenyToolCall`) on the card, or press `⌘↵` / `Ctrl+Enter` to approve and `⌘⌫` / `Ctrl+Backspace` to deny. While a call is pending, these keys do not send the composer or delete text in it.
+
+Other text inputs in Chat, such as the find bar and the sidebar filter, treat the two keys differently. `⌘⌫` / `Ctrl+Backspace` only deletes text there and does not deny the call. `⌘↵` / `Ctrl+Enter` goes to the field, where it jumps to the next match in the find bar, for example, and also approves the pending call. When no call is pending, it sends the composer's prompt instead. Overlays such as the Command Palette, Global Search, and Quick Ask never approve or deny a call with these keys.
+
+Press `⌘.` / `Ctrl+.` (`StopGeneration`) to cancel the turn.
 
 ---
 
@@ -173,9 +179,9 @@ Actions are declared with `gpui_kit::actions!` in `crates/shale-ui/src/actions.r
 
 - **`"Shale"`**: root workspace context that every shortcut is scoped to.
 - **`"Shale && PendingApproval"`**: added while a tool approval is waiting in Chat. It makes the approve and deny keys take precedence over `SendPrompt`.
-- **`"ShaleComposer"`**: wraps the chat composer's text input. The approve and deny keys are also bound at its depth, so they are handled before the input's own editing keys. Other text inputs keep those keys.
+- **`"ShaleComposer"`**: wraps the chat composer's text input. The approve and deny keys are also bound at its depth, so they are handled before the input's own editing keys. Other text inputs keep `⌘⌫` / `Ctrl+Backspace` for editing. They handle `⌘↵` / `Ctrl+Enter` first and then pass it on, so it still reaches the workspace binding and approves the call.
 - **macOS menu bar (`register_app_menus`)**: `crates/shale-ui/src/menus.rs` binds menu items to the same actions. GPUI reads the key equivalents from the keymap, so it runs after `register_keybindings`.
 - **Input subscriptions (`InputEvent::PressEnter`)**: the composer, Arena composer, Quick Ask, Command Palette, Global Search, and In-Chat Find fields handle `Enter`, `Shift+Enter`, and `Cmd/Ctrl+Enter`.
 - **Capture-phase keys (`handle_capture_key_down`)**: plain `Up`, `Down`, `Enter`, and `Esc` inside the Command Palette, Global Search, Quick Ask, In-Chat Find, Edit & Branch mode, and Sidebar thread list.
 
-`register_keybindings` binds the `mac` keys on macOS and the `other` keys on Windows and Linux, so shortcuts follow each platform's conventions. Every new action must be added to `SHORTCUTS` and to the Command Palette (or to the allow-list in its test); tests enforce both.
+`register_keybindings` binds the `mac` keys on macOS and the `other` keys on Windows and Linux, so shortcuts follow each platform's conventions. Every new action must be added to `SHORTCUTS` and to the Command Palette (or to the allow-list in its test); tests enforce both. Set `needs_explicit_choice` in `SHORTCUTS` for an action that approves, allows, denies, or deletes something, so that the palette never preselects it.

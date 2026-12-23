@@ -24,7 +24,7 @@ use crate::actions::{
     ShortcutSection, ShowAll, StopGeneration, ToggleArenaMode, ToggleArtifactPane,
     ToggleContextBudget, ToggleInspector, ToggleKeyboardCheatSheet, TogglePerfChip, ToggleQuickAsk,
     ToggleSidebar, ToggleSystemPromptEditor, ToggleTheme, ZoomIn, ZoomOut, ZoomReset, ZoomWindow,
-    build, platform_keystroke_label, shortcut_label,
+    build, needs_explicit_choice, platform_keystroke_label, shortcut_label,
 };
 use crate::state::{
     AppMode, ModelPickerTarget, SendMode, SettingsTab, relative_time_short, search_hit_has_code,
@@ -41,6 +41,8 @@ pub(crate) struct PaletteEntry {
     pub(crate) label: String,
     pub(crate) subtitle: Option<String>,
     pub(crate) shortcut: Option<String>,
+    /// Never preselected: Return runs this entry only after the user has moved to it.
+    pub(crate) needs_explicit_choice: bool,
     pub(crate) action: PaletteAction,
 }
 
@@ -71,6 +73,27 @@ pub(crate) enum PaletteAction {
     SelectConversation(shale_core::ConversationId),
     SelectModel(shale_core::ProviderKind, String),
     SelectPreset(shale_core::PresetId),
+}
+
+impl PaletteAction {
+    /// Whether both entries do the same thing, so that a selection can follow its entry when the
+    /// list changes around it.
+    fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Dispatch(a), Self::Dispatch(b)) => a().name() == b().name(),
+            (Self::CyclePaneFocus { forward: a }, Self::CyclePaneFocus { forward: b }) => a == b,
+            (Self::OpenSettings(a), Self::OpenSettings(b)) => a == b,
+            (Self::OpenInNewWindow(a), Self::OpenInNewWindow(b))
+            | (Self::SelectConversation(a), Self::SelectConversation(b)) => a == b,
+            (Self::ApplyTheme(a), Self::ApplyTheme(b)) => a == b,
+            (Self::SelectModel(a_kind, a_id), Self::SelectModel(b_kind, b_id)) => {
+                a_kind == b_kind && a_id == b_id
+            }
+            (Self::SelectPreset(a), Self::SelectPreset(b)) => a == b,
+            // The remaining variants carry no data.
+            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
+        }
+    }
 }
 
 /// A fixed Command Palette entry.
@@ -578,8 +601,13 @@ fn rank_and_group_palette_matches(
     // 2) Keep every group contiguous so no section header can ever render twice,
     //    ordering groups by their best match score (then canonical group order),
     //    and entries within each group by match score.
+    //    Entries that are never preselected do not lift their group: the first entry that can be
+    //    preselected must be the one that would come first without them.
     let mut best_group_score = [u8::MAX; PALETTE_GROUP_COUNT];
     for (score, entry) in &matched {
+        if entry.needs_explicit_choice {
+            continue;
+        }
         let rank = palette_group_rank(entry.group) as usize;
         if let Some(slot) = best_group_score.get_mut(rank) {
             *slot = (*slot).min(*score);
@@ -618,13 +646,21 @@ impl ShaleRootView {
             || action.is::<CopyActiveArtifact>()
         {
             in_chat && self.state.artifact_pane.open
-        } else if action.is::<PasteRaw>() {
+        } else if action.is::<PasteRaw>()
+            || action.is::<AttachFile>()
+            || action.is::<CyclePaneNext>()
+            || action.is::<CyclePanePrev>()
+        {
+            // These act on the chat composer and thread, which must be there to receive them.
             in_chat
         } else if action.is::<EditAndBranch>() {
             in_chat && self.state.active_message_count() > 0
         } else if action.is::<StopGeneration>() {
             self.can_stop_generation()
-        } else if action.is::<ToggleInspector>() || action.is::<ToggleContextBudget>() {
+        } else if action.is::<ToggleInspector>()
+            || action.is::<ToggleArtifactPane>()
+            || action.is::<ToggleContextBudget>()
+        {
             // Only Chat renders these. Elsewhere they would silently change hidden state.
             self.state.mode == AppMode::Chat
         } else if SHORTCUTS
@@ -664,6 +700,9 @@ impl ShaleRootView {
                         shortcut: command
                             .gpui_action
                             .and_then(|build| shortcut_label(build().as_ref())),
+                        needs_explicit_choice: command
+                            .gpui_action
+                            .is_some_and(|build| needs_explicit_choice(build().as_ref())),
                         action: command.action.clone(),
                     },
                 ));
@@ -688,6 +727,7 @@ impl ShaleRootView {
                         label: label.into(),
                         subtitle: Some(subtitle.into()),
                         shortcut: None,
+                        needs_explicit_choice: false,
                         action: PaletteAction::OpenInNewWindow(active_id),
                     },
                 ));
@@ -709,6 +749,7 @@ impl ShaleRootView {
                         label: conv.title.clone(),
                         subtitle: Some(relative_time_short(conv.updated_at)),
                         shortcut: None,
+                        needs_explicit_choice: false,
                         action: PaletteAction::SelectConversation(conv.id),
                     },
                 ));
@@ -767,6 +808,7 @@ impl ShaleRootView {
                             label,
                             subtitle: Some(subtitle),
                             shortcut: None,
+                            needs_explicit_choice: false,
                             action: PaletteAction::SelectModel(
                                 model.provider_kind,
                                 model.id.clone(),
@@ -797,6 +839,7 @@ impl ShaleRootView {
                         label,
                         subtitle: Some(preset.description.clone()),
                         shortcut: None,
+                        needs_explicit_choice: false,
                         action: PaletteAction::SelectPreset(preset.id),
                     },
                 ));
@@ -838,6 +881,7 @@ impl ShaleRootView {
                             label,
                             subtitle: Some(subtitle.into()),
                             shortcut: None,
+                            needs_explicit_choice: false,
                             action: PaletteAction::ApplyTheme(theme),
                         },
                     ));
@@ -859,6 +903,7 @@ impl ShaleRootView {
                             label,
                             subtitle: Some("Imported Zed theme".into()),
                             shortcut: None,
+                            needs_explicit_choice: false,
                             action: PaletteAction::ApplyTheme(theme.clone()),
                         },
                     ));
@@ -869,16 +914,52 @@ impl ShaleRootView {
         rank_and_group_palette_matches(matched, is_empty_query, limit)
     }
 
+    /// Index of the highlighted entry, which is the one Return runs.
+    ///
+    /// The list can change while the palette is open, for example when a tool call starts waiting
+    /// for approval. An entry the user moved to therefore stays selected wherever it ends up, and
+    /// nothing takes its place if it goes away. Before the user moves, the best match is selected,
+    /// skipping entries that need an explicit choice.
+    fn selected_palette_index(&self, entries: &[PaletteEntry]) -> Option<usize> {
+        let Some(chosen) = &self.palette_chosen_action else {
+            return entries
+                .iter()
+                .position(|entry| !entry.needs_explicit_choice);
+        };
+        // Check the last known index first, because two rows can share a target.
+        let last = self.state.command_palette_selected;
+        if entries
+            .get(last)
+            .is_some_and(|entry| entry.action.same_target(chosen))
+        {
+            return Some(last);
+        }
+        entries
+            .iter()
+            .position(|entry| entry.action.same_target(chosen))
+    }
+
     pub(crate) fn move_palette_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let len = self.filtered_palette_entries(cx).len();
+        let entries = self.filtered_palette_entries(cx);
+        let len = entries.len();
         if len == 0 {
-            self.state.command_palette_selected = 0;
+            self.reset_palette_selection();
             return;
         }
-        let cur = self.state.command_palette_selected.min(len - 1) as isize;
-        let next = (cur + delta).rem_euclid(len as isize) as usize;
+        let next = match self.selected_palette_index(&entries) {
+            Some(current) => (current as isize + delta).rem_euclid(len as isize) as usize,
+            None if delta < 0 => len - 1,
+            None => 0,
+        };
         self.state.command_palette_selected = next;
+        self.palette_chosen_action = entries.get(next).map(|entry| entry.action.clone());
         cx.notify();
+    }
+
+    /// Returns to the default selection, as if the user had not moved yet.
+    pub(crate) fn reset_palette_selection(&mut self) {
+        self.state.command_palette_selected = 0;
+        self.palette_chosen_action = None;
     }
 
     pub(crate) fn execute_selected_palette_entry(
@@ -897,8 +978,10 @@ impl ShaleRootView {
             return;
         }
         self.state.command_palette_no_match_feedback = false;
-        let idx = self.state.command_palette_selected.min(entries.len() - 1);
-        if let Some(entry) = entries.get(idx) {
+        if let Some(entry) = self
+            .selected_palette_index(&entries)
+            .and_then(|idx| entries.get(idx))
+        {
             self.run_palette_action(entry.action.clone(), window, cx);
         }
     }
@@ -973,11 +1056,7 @@ impl ShaleRootView {
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
         let filtered = self.filtered_palette_entries(cx);
-        let selected_idx = if filtered.is_empty() {
-            0
-        } else {
-            self.state.command_palette_selected.min(filtered.len() - 1)
-        };
+        let selected_idx = self.selected_palette_index(&filtered);
 
         let mut list = v_flex().w_full().py(px(6.));
         let mut last_group: Option<&'static str> = None;
@@ -1069,7 +1148,7 @@ impl ShaleRootView {
                             .child(entry.group),
                     );
                 }
-                let is_selected = idx == selected_idx;
+                let is_selected = selected_idx == Some(idx);
                 let action = entry.action.clone();
                 let row_label = entry.label.clone();
                 list = list.child(
@@ -2500,6 +2579,7 @@ mod tests {
             label: label.into(),
             subtitle: None,
             shortcut: None,
+            needs_explicit_choice: false,
             action: PaletteAction::NewChat,
         }
     }
@@ -2601,6 +2681,28 @@ mod tests {
         assert_eq!(ranked[2].group, "SUGGESTED");
         assert_eq!(ranked[3].group, "CONVERSATIONS");
         assert_eq!(ranked[4].group, "MODELS");
+    }
+
+    #[test]
+    fn entries_that_need_a_choice_do_not_lift_their_group() {
+        let approve = PaletteEntry {
+            needs_explicit_choice: true,
+            ..dummy_entry("ACTIONS", "Approve Tool Call")
+        };
+        let matched = vec![
+            (0, approve),
+            (3, dummy_entry("ACTIONS", "Toggle Control")),
+            (0, dummy_entry("CONVERSATIONS", "Tool comparison")),
+        ];
+        let labels: Vec<String> = rank_and_group_palette_matches(matched, false, 20)
+            .into_iter()
+            .map(|entry| entry.label)
+            .collect();
+        // The weak ACTIONS match must not outrank the chat only because "Approve" matches well.
+        assert_eq!(
+            labels,
+            ["Tool comparison", "Approve Tool Call", "Toggle Control"]
+        );
     }
 
     #[test]

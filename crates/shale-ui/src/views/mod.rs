@@ -134,6 +134,8 @@ pub struct ShaleRootView {
     quick_ask_previous_focus: Option<FocusHandle>,
     /// Focus held when the Command Palette opened, for entries that act relative to it.
     palette_previous_focus: Option<FocusHandle>,
+    /// Palette entry the user moved to with the arrow keys, or `None` while the default applies.
+    palette_chosen_action: Option<overlays::PaletteAction>,
     pub(crate) sidebar_list_focus: FocusHandle,
     pub(crate) thread_focus: FocusHandle,
     pub(crate) inspector_focus: FocusHandle,
@@ -650,7 +652,7 @@ impl ShaleRootView {
             |this, state, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     this.state.command_palette_query = state.read(cx).value().to_string();
-                    this.state.command_palette_selected = 0;
+                    this.reset_palette_selection();
                     this.state.command_palette_no_match_feedback = false;
                     cx.notify();
                 }
@@ -945,6 +947,7 @@ impl ShaleRootView {
             focus_handle,
             quick_ask_previous_focus: None,
             palette_previous_focus: None,
+            palette_chosen_action: None,
             sidebar_list_focus,
             thread_focus,
             inspector_focus,
@@ -4009,7 +4012,7 @@ impl ShaleRootView {
         self.state.keyboard_cheatsheet_open = false;
         self.state.command_palette_open = true;
         self.state.command_palette_query.clear();
-        self.state.command_palette_selected = 0;
+        self.reset_palette_selection();
         self.state.command_palette_no_match_feedback = false;
         self.palette_input.update(cx, |input, cx| {
             if !input.value().is_empty() {
@@ -4024,7 +4027,7 @@ impl ShaleRootView {
     pub(crate) fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.command_palette_open = false;
         self.state.command_palette_query.clear();
-        self.state.command_palette_selected = 0;
+        self.reset_palette_selection();
         self.state.command_palette_no_match_feedback = false;
         self.palette_input.update(cx, |input, cx| {
             if !input.value().is_empty() {
