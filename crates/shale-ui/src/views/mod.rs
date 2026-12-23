@@ -1058,7 +1058,10 @@ impl ShaleRootView {
         if matches!(event, CoreEvent::ArenaStarted { .. }) {
             self.bump_arena_entrance_generation();
         }
-        let effect = self.state.apply_core_event(event);
+        let mut effect = self.state.apply_core_event(event);
+        if let Some(text) = effect.restore_composer_text.take() {
+            self.replace_composer_text(text, window, cx);
+        }
         if let Some(ref edit_id) = self.editing_mcp_server_id
             && !self.state.mcp_servers.iter().any(|(c, _)| c.id == *edit_id)
         {
@@ -1175,15 +1178,9 @@ impl ShaleRootView {
         if let Some(persisted_conv_id) = effect.flush_pending_send
             && let Some(pending) = self.state.pending_send.take()
         {
-            let parent_id = self
-                .state
-                .active_tree
-                .as_ref()
-                .filter(|t| t.conversation().id == persisted_conv_id)
-                .and_then(|t| t.conversation().active_leaf);
             self.emit_command(AppCommand::SendMessage {
                 conversation_id: persisted_conv_id,
-                parent_id,
+                parent_id: None,
                 content: pending.content,
                 attachments: pending.attachments,
                 provider_id: pending.provider_id,
@@ -4811,9 +4808,37 @@ impl ShaleRootView {
     }
 
     pub(crate) fn cancel_edit_and_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.state.editing_message_id = None;
-        self.composer_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        if let Some(draft) = self.state.end_message_edit() {
+            self.replace_composer_text(draft, window, cx);
+        }
+    }
+
+    /// Loads `message_id` into the composer for Edit & Branch, setting any unsent draft aside.
+    pub(crate) fn start_edit_and_branch(
+        &mut self,
+        message_id: MessageId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current_text = self.composer_input.read(cx).value();
+        if let Some(content) = self.state.begin_message_edit(message_id, &current_text) {
+            self.replace_composer_text(content, window, cx);
+            self.composer_input.update(cx, |s, cx| s.focus(window, cx));
+        }
+    }
+
+    /// Shows `text` in the composer after its draft was swapped, with the caret at the end so that
+    /// typing continues it. Focus does not move, because background events also swap drafts.
+    fn replace_composer_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Ok(mut cache) = self.composer_attachment_preview_cache.try_borrow_mut() {
+            cache.clear();
+        }
+        self.composer_input.update(cx, |s, cx| {
+            let end = text.len();
+            s.set_value(text, window, cx);
+            // `set_value` leaves a multi-line caret at 0; `set_cursor_position` would take focus.
+            s.set_selected_range(end..end, cx);
+        });
         cx.notify();
     }
 
@@ -5113,7 +5138,7 @@ impl ShaleRootView {
         self.state.mode = AppMode::Chat;
         self.state.active_tree = None;
         self.state.invalidate_active_path_cache();
-        self.state.editing_message_id = None;
+        self.cancel_edit_and_branch(window, cx);
         self.state.highlighted_message_id = None;
         self.state.pending_send = None;
         self.state.awaiting_new_conversation = true;
@@ -5173,7 +5198,11 @@ impl ShaleRootView {
         let use_knowledge = self.state.knowledge_rag_enabled
             && self.state.knowledge_folders.iter().any(|f| f.enabled);
 
-        if let Some(target_id) = self.state.editing_message_id.take()
+        // The edit is consumed by this send, so hand the composer back to the draft it replaced.
+        let editing_target = self.state.editing_message_id;
+        self.cancel_edit_and_branch(window, cx);
+
+        if let Some(target_id) = editing_target
             && let Some(conv_id) = self.state.active_tree.as_mut().map(|tree| {
                 let conv_id = tree.conversation().id;
                 let _ = tree.edit_and_branch(target_id, content.clone(), attachments.clone());
@@ -5205,10 +5234,11 @@ impl ShaleRootView {
         // Emit CreateConversation first and flush the queued SendMessage once ConversationLoaded arrives.
         if let Some(tree) = &self.state.active_tree {
             let conv_id = tree.conversation().id;
-            let parent_id = tree.conversation().active_leaf;
             self.emit_command(AppCommand::SendMessage {
                 conversation_id: conv_id,
-                parent_id,
+                // Resolve ordinary follow-ups against the engine's current active leaf at
+                // execution time so queued CompactBranch / SwitchBranch commands take effect first.
+                parent_id: None,
                 content,
                 attachments,
                 provider_id: self.state.active_provider_id,
@@ -5754,13 +5784,7 @@ impl Render for ShaleRootView {
                     .find(|m| m.role == shale_core::Role::User)
                 {
                     let id = last_user.id;
-                    let text = last_user.content.clone();
-                    this.state.editing_message_id = Some(id);
-                    this.composer_input.update(cx, |s, cx| {
-                        s.set_value(text, window, cx);
-                        s.focus(window, cx);
-                    });
-                    cx.notify();
+                    this.start_edit_and_branch(id, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &StopGeneration, _, cx| {
