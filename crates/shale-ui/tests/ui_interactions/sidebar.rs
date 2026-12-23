@@ -986,3 +986,50 @@ fn sidebar_empty_state_does_not_rewrap_while_the_sidebar_animates_open(cx: &mut 
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn superseded_selection_is_not_revived_by_another_windows_load(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.multi_window_scoped = true;
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let active_id = view.read(cx).state().active_conversation_id();
+        let visible = view.read(cx).state().visible_sidebar_conversation_ids();
+        let row = visible
+            .iter()
+            .position(|id| Some(*id) != active_id)
+            .expect("an inactive thread");
+        let target_id = visible[row];
+
+        // Opening a thread with the keyboard awaits its load, exactly like a click.
+        view.update(cx, |v, _| v.state_mut().sidebar_focused_index = Some(row));
+        window.press("enter", cx);
+        assert_eq!(
+            view.read(cx).state().pending_conversation_id,
+            Some(target_id)
+        );
+
+        // Forking from the same window supersedes that selection in the engine.
+        window.hover("sidebar-thread-0", cx);
+        window.click("sidebar-thread-menu-0", cx);
+        window.click("thread-action-fork", cx);
+        assert_eq!(view.read(cx).state().pending_conversation_id, None);
+
+        // Another window loading the same thread must not switch this window to it.
+        let mut conversation = shale_core::Conversation::new("Loaded elsewhere");
+        conversation.id = target_id;
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(shale_core::ConversationTree::new(conversation)),
+                },
+                window,
+                cx,
+            );
+        });
+        assert_eq!(view.read(cx).state().active_conversation_id(), active_id);
+    })
+    .unwrap();
+}

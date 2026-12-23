@@ -1233,7 +1233,6 @@ impl ShaleRootView {
         self.state.mode = AppMode::Chat;
         self.state.highlighted_message_id = Some(msg_id);
         self.state.pending_scroll_message_id = Some(msg_id);
-        self.state.pending_conversation_id = Some(conv_id);
         self.state.pending_create_request_id = None;
         // Rows exist only for the active branch, but search also returns messages on inactive
         // ones. When the conversation is not loaded yet, `ConversationLoaded` settles this.
@@ -2745,7 +2744,6 @@ impl ShaleRootView {
             PaletteAction::SelectConversation(conversation_id) => {
                 self.close_quick_ask_state(cx);
                 self.state.mode = AppMode::Chat;
-                self.state.pending_conversation_id = Some(conversation_id);
                 self.state.pending_create_request_id = None;
                 self.emit_navigation(AppCommand::SelectConversation { conversation_id });
             }

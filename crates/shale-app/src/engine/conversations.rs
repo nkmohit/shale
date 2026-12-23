@@ -13,9 +13,9 @@ use super::*;
 pub(super) async fn handle_select_conversation(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,
-    selection_seq: u64,
+    selection: SelectionToken,
 ) {
-    if state.current_selection_seq() != selection_seq {
+    if !state.is_current_selection(selection) {
         return;
     }
 
@@ -23,7 +23,7 @@ pub(super) async fn handle_select_conversation(
     // switching away never risks losing up to 500 ms of streamed content.
     state.flush_dirty_active_streams().await;
 
-    if state.current_selection_seq() != selection_seq {
+    if !state.is_current_selection(selection) {
         return;
     }
 
@@ -33,7 +33,7 @@ pub(super) async fn handle_select_conversation(
         state.overlay_and_emit_selected_conversation(
             tree,
             conversation_id,
-            selection_seq,
+            selection,
             pre_load_terminal_seq,
         );
         emit_composer_draft(state, conversation_id).await;
@@ -53,16 +53,23 @@ pub(super) async fn handle_select_conversation(
             state.overlay_and_emit_selected_conversation(
                 tree,
                 conversation_id,
-                selection_seq,
+                selection,
                 pre_load_terminal_seq,
             );
             emit_composer_draft(state, conversation_id).await;
             spawn_citation_check(state, conversation_id, cited);
         }
         Ok(Err(shale_store::StoreError::NotFound { .. }))
-            if state.is_conversation_deleted(conversation_id) => {}
+            if state.is_conversation_deleted(conversation_id) =>
+        {
+            report_deleted_selection(state, conversation_id, selection);
+        }
         Ok(Err(err)) => {
-            if state.current_selection_seq() == selection_seq {
+            if state.is_current_selection(selection) {
+                state.emit(CoreEvent::ConversationLoadFailed {
+                    window_id: selection.window_id,
+                    conversation_id,
+                });
                 state.notify(
                     NotificationLevel::Error,
                     "Load Failed",
@@ -70,7 +77,15 @@ pub(super) async fn handle_select_conversation(
                 );
             }
         }
-        Err(err) => tracing::error!(error = %err, "load_tree panicked"),
+        Err(err) => {
+            tracing::error!(error = %err, "load_tree panicked");
+            if state.is_current_selection(selection) {
+                state.emit(CoreEvent::ConversationLoadFailed {
+                    window_id: selection.window_id,
+                    conversation_id,
+                });
+            }
+        }
     }
 }
 
@@ -374,6 +389,24 @@ async fn activate_branch<F>(
     }
 }
 
+/// Answers a window that asked for a chat after it was deleted, or that missed the delete event.
+///
+/// Reporting the delete again ends the wait and closes the chat where it is still open.
+fn report_deleted_selection(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    selection: SelectionToken,
+) {
+    state.emit(CoreEvent::ConversationDeleted { conversation_id });
+    if state.is_current_selection(selection) {
+        state.notify(
+            NotificationLevel::Warning,
+            "Chat Deleted",
+            "This chat was deleted, so it cannot be opened.",
+        );
+    }
+}
+
 /// Shows `message_id`, activating the branch that contains it if it is not on the active path.
 ///
 /// A live stream keeps running, and the tree cache is kept in step with it in the same way as
@@ -382,14 +415,14 @@ pub(super) async fn handle_reveal_message(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,
     message_id: MessageId,
-    selection_seq: u64,
+    selection: SelectionToken,
 ) {
-    if state.current_selection_seq() != selection_seq {
+    if !state.is_current_selection(selection) {
         return;
     }
     // Takes the persist lock itself, so it must run before that lock is held below.
     state.flush_dirty_active_streams().await;
-    if state.current_selection_seq() != selection_seq {
+    if !state.is_current_selection(selection) {
         return;
     }
 
@@ -440,20 +473,37 @@ pub(super) async fn handle_reveal_message(
             state.overlay_and_emit_selected_conversation(
                 tree,
                 conversation_id,
-                selection_seq,
+                selection,
                 pre_load_terminal_seq,
             );
         }
         Ok(Err(shale_store::StoreError::NotFound { .. }))
-            if state.is_conversation_deleted(conversation_id) => {}
+            if state.is_conversation_deleted(conversation_id) =>
+        {
+            report_deleted_selection(state, conversation_id, selection);
+        }
         Ok(Err(err)) => {
+            if state.is_current_selection(selection) {
+                state.emit(CoreEvent::ConversationLoadFailed {
+                    window_id: selection.window_id,
+                    conversation_id,
+                });
+            }
             state.notify(
                 NotificationLevel::Warning,
                 "Could Not Show Message",
                 format!("{err}"),
             );
         }
-        Err(err) => tracing::error!(error = %err, "reveal_message panicked"),
+        Err(err) => {
+            tracing::error!(error = %err, "reveal_message panicked");
+            if state.is_current_selection(selection) {
+                state.emit(CoreEvent::ConversationLoadFailed {
+                    window_id: selection.window_id,
+                    conversation_id,
+                });
+            }
+        }
     }
 }
 
