@@ -57,10 +57,12 @@ In addition to the native cloud backends, `shale-providers` ships first-class cu
 
 | Preset (`id` / aliases) | Base URL | Keychain Account | Env Var Hint | Curated Default Models |
 | --- | --- | --- | --- | --- |
-| **Groq** (`groq`) | `https://api.groq.com/openai/v1` | `provider:groq` | `GROQ_API_KEY` | `llama-3.3-70b-versatile` (128k, tools), `llama-3.1-8b-instant` (128k, tools), `deepseek-r1-distill-llama-70b` (128k, tools, reasoning), `qwen-qwq-32b` (128k, tools, reasoning) |
-| **DeepSeek** (`deepseek`) | `https://api.deepseek.com/v1` | `provider:deepseek` | `DEEPSEEK_API_KEY` | `deepseek-chat` (64k, tools, cached input pricing), `deepseek-reasoner` (64k, reasoning, cached input pricing) |
-| **Together AI** (`together`, `together-ai`, `together_ai`) | `https://api.together.xyz/v1` | `provider:together` | `TOGETHER_API_KEY` | `meta-llama/Llama-3.3-70B-Instruct-Turbo` (131k, tools), `deepseek-ai/DeepSeek-R1` (128k, reasoning), `Qwen/Qwen2.5-Coder-32B-Instruct` (32k, tools) |
-| **Mistral** (`mistral`, `mistral-ai`, `mistral_ai`) | `https://api.mistral.ai/v1` | `provider:mistral` | `MISTRAL_API_KEY` | `mistral-large-latest` (128k, tools), `codestral-latest` (256k, tools), `mistral-small-latest` (128k, vision, tools) |
+| **Groq** (`groq`) | `https://api.groq.com/openai/v1` | `provider:groq` | `GROQ_API_KEY` | `openai/gpt-oss-120b` (131k, tools, reasoning), `openai/gpt-oss-20b` (131k, tools, reasoning) |
+| **DeepSeek** (`deepseek`) | `https://api.deepseek.com/v1` | `provider:deepseek` | `DEEPSEEK_API_KEY` | `deepseek-flash` (1M, vision, tools, reasoning), `deepseek-v4-pro` (1M, tools, reasoning) |
+| **Together AI** (`together`, `together-ai`, `together_ai`) | `https://api.together.xyz/v1` | `provider:together` | `TOGETHER_API_KEY` | `moonshotai/Kimi-K3.1-Pro` (1M, vision, tools, reasoning), `zai-org/GLM-5.3` (1M, tools, reasoning), `deepseek-ai/DeepSeek-V4.1-Flash-1017` (1M, tools, reasoning), `Qwen/Qwen3.5-9B` (262k, vision, tools, reasoning) |
+| **Mistral** (`mistral`, `mistral-ai`, `mistral_ai`) | `https://api.mistral.ai/v1` | `provider:mistral` | `MISTRAL_API_KEY` | `mistral-large-latest` (1M, vision, tools, reasoning), `mistral-small-latest` (256k, vision, tools, reasoning) |
+
+The first model listed is the preset's default. The models, limits, and prices in this table were last verified against each provider's official pages on 2026-12-23. DeepSeek charges half price off-peak; Shale estimates cost at the peak rate. Installing a preset again refreshes its curated list but never changes a model you already chose.
 
 ### Preset Guarantees & Conversion
 

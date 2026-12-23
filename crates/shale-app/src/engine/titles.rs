@@ -3,8 +3,9 @@ use std::time::Duration;
 
 use futures::StreamExt as _;
 use shale_core::{
-    AutoTitleMode, ConversationId, CoreEvent, FALLBACK_CONVERSATION_TITLE, Message, ModelParams,
-    NotificationLevel, ProviderId, ProviderKind, Role,
+    AutoTitleMode, ConversationId, CoreEvent, DEFAULT_ANTHROPIC_FAST_MODEL_ID,
+    DEFAULT_GOOGLE_FAST_MODEL_ID, DEFAULT_OPENAI_FAST_MODEL_ID, FALLBACK_CONVERSATION_TITLE,
+    Message, ModelParams, NotificationLevel, ProviderId, ProviderKind, ReasoningEffort, Role,
 };
 use shale_providers::ChatRequest;
 
@@ -58,13 +59,40 @@ pub(super) fn resolve_fast_utility_model(
     fallback_model_id: &str,
 ) -> String {
     match provider {
-        ProviderKind::Anthropic => "claude-haiku-4-5-20251001".to_owned(),
-        ProviderKind::OpenAi => "gpt-4.1-mini".to_owned(),
-        ProviderKind::Google => "gemini-2.5-flash".to_owned(),
+        ProviderKind::Anthropic => DEFAULT_ANTHROPIC_FAST_MODEL_ID.to_owned(),
+        ProviderKind::OpenAi => DEFAULT_OPENAI_FAST_MODEL_ID.to_owned(),
+        ProviderKind::Google => DEFAULT_GOOGLE_FAST_MODEL_ID.to_owned(),
         ProviderKind::OpenRouter
         | ProviderKind::Ollama
         | ProviderKind::LmStudio
         | ProviderKind::OpenAiCompatible => fallback_model_id.to_owned(),
+    }
+}
+
+/// Output cap for a title request. The title itself needs only a few tokens.
+const TITLE_MAX_TOKENS: u32 = 24;
+
+/// Output cap for a title request to a fast utility model. These models reason by
+/// default and their reasoning counts against the cap, so [`TITLE_MAX_TOKENS`] could
+/// be used up before any title text. Unused headroom is not billed.
+const FAST_MODEL_TITLE_MAX_TOKENS: u32 = 1_024;
+
+/// Request parameters for a title request to the model picked for `mode`.
+pub(super) fn title_request_params(mode: AutoTitleMode, provider: ProviderKind) -> ModelParams {
+    let (max_tokens, reasoning_effort) = match (mode, provider) {
+        (AutoTitleMode::FastModel, ProviderKind::Anthropic | ProviderKind::OpenAi) => {
+            (FAST_MODEL_TITLE_MAX_TOKENS, Some(ReasoningEffort::Low))
+        }
+        // Gemini Flash-Lite defaults to `minimal` thinking, which is below `Low`.
+        (AutoTitleMode::FastModel, ProviderKind::Google) => (FAST_MODEL_TITLE_MAX_TOKENS, None),
+        // Every other case titles with the user's active model.
+        _ => (TITLE_MAX_TOKENS, None),
+    };
+    ModelParams {
+        temperature: Some(0.2),
+        max_tokens: Some(max_tokens),
+        reasoning_effort,
+        ..ModelParams::default()
     }
 }
 
@@ -196,11 +224,7 @@ pub(super) fn maybe_spawn_background_auto_title(
              Return ONLY the plain title with no quotes, markdown, or trailing punctuation.\n\n\
              User: {user_snippet}\n\nAssistant: {assistant_snippet}"
         );
-        let params = ModelParams {
-            temperature: Some(0.2),
-            max_tokens: Some(24),
-            ..ModelParams::default()
-        };
+        let params = title_request_params(mode, provider);
 
         let Some(raw) = collect_provider_completion(
             &state,
@@ -337,11 +361,7 @@ pub(super) async fn handle_regenerate_title(
          Return ONLY the plain title with no quotes, markdown, or trailing punctuation.\n\n\
          User: {user_snippet}\n\nAssistant: {assistant_snippet}"
     );
-    let params = ModelParams {
-        temperature: Some(0.2),
-        max_tokens: Some(24),
-        ..ModelParams::default()
-    };
+    let params = title_request_params(mode, provider);
 
     let new_title = collect_provider_completion(
         state,

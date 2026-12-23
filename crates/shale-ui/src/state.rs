@@ -240,21 +240,21 @@ pub const BUILTIN_PROVIDER_PRESETS: &[ProviderPreset] = &[
         id: "groq",
         name: "Groq",
         base_url: "https://api.groq.com/openai/v1",
-        default_model: "llama-3.3-70b-versatile",
+        default_model: "openai/gpt-oss-120b",
         tagline: "Ultra-low latency LPU inference",
     },
     ProviderPreset {
         id: "deepseek",
         name: "DeepSeek",
         base_url: "https://api.deepseek.com/v1",
-        default_model: "deepseek-reasoner",
+        default_model: "deepseek-flash",
         tagline: "Reasoning & code generation",
     },
     ProviderPreset {
         id: "together",
         name: "Together AI",
         base_url: "https://api.together.xyz/v1",
-        default_model: "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+        default_model: "moonshotai/Kimi-K3.1-Pro",
         tagline: "Open-weights serverless endpoints",
     },
     ProviderPreset {
@@ -262,7 +262,7 @@ pub const BUILTIN_PROVIDER_PRESETS: &[ProviderPreset] = &[
         name: "Mistral",
         base_url: "https://api.mistral.ai/v1",
         default_model: "mistral-large-latest",
-        tagline: "European frontier & Codestral",
+        tagline: "European frontier models",
     },
     ProviderPreset {
         id: "perplexity",
@@ -282,7 +282,7 @@ pub const BUILTIN_PROVIDER_PRESETS: &[ProviderPreset] = &[
         id: "cerebras",
         name: "Cerebras",
         base_url: "https://api.cerebras.ai/v1",
-        default_model: "llama-3.3-70b",
+        default_model: "gpt-oss-120b",
         tagline: "Wafer-scale high-tok/s inference",
     },
     ProviderPreset {
