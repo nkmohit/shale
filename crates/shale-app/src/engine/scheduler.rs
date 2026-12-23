@@ -25,6 +25,7 @@ pub(super) enum LaneKey {
     Mcp,
     Themes,
     Arena,
+    GlobalHotkey,
 }
 
 pub(super) type BoxedTask = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
