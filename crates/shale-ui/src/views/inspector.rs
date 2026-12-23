@@ -1,18 +1,21 @@
 //! Right 320px collapsible Inspector with Model Parameters, Session Usage, Knowledge, MCP Servers, and Branch Map.
 
+use std::ops::Range;
+
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::base::{Disableable as _, TestTextExt as _, spring};
+use gpui_kit::base::{Disableable as _, ScrollBounce, TestTextExt as _, spring};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, Textarea};
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
-    Window, div, prelude::*, px, relative,
+    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    Pixels, ScrollStrategy, SharedString, Styled as _, Window, div, prelude::*, px, relative,
+    uniform_list,
 };
-use shale_core::{AppCommand, McpServerStatus, ReasoningEffort, Role};
+use shale_core::{AppCommand, BranchMapRow, McpServerStatus, ReasoningEffort, Role};
 
 use crate::motion::{INSPECTOR_COLLAPSED_WIDTH, INSPECTOR_EXPANDED_WIDTH, panel_spring};
 use crate::state::{DeleteTarget, ShaleUiState, format_branch_preview};
@@ -69,7 +72,6 @@ impl ShaleRootView {
         let compact = self.state.compact_density;
         let sec_py = if compact { px(6.) } else { px(10.) };
         let sec_gap = if compact { px(4.) } else { px(6.) };
-        let branch_row_h = if compact { px(19.) } else { px(22.) };
 
         let temp = self.state.model_params.temperature.unwrap_or(0.7);
         let top_p = self.state.model_params.top_p.unwrap_or(0.95);
@@ -823,8 +825,7 @@ impl ShaleRootView {
         }
 
         // 5. Branch Tree Map
-        let (subtree_nodes, fork_count) = self.state.cached_branch_map(40);
-        let conv_id = self.state.active_tree.as_ref().map(|t| t.conversation().id);
+        let (branch_rows, fork_count) = self.state.cached_branch_map();
 
         let mut branch_section = v_flex()
             .w_full()
@@ -841,7 +842,7 @@ impl ShaleRootView {
                 }),
             ));
 
-        if subtree_nodes.is_empty() {
+        if branch_rows.is_empty() {
             branch_section = branch_section.child(
                 div()
                     .text_size(px(12.))
@@ -849,112 +850,8 @@ impl ShaleRootView {
                     .child("No messages yet."),
             );
         } else {
-            for (idx, node) in subtree_nodes.iter().take(40).enumerate() {
-                let node_id = node.message_id;
-                let indent = (node.depth.min(6) as f32) * 14.0;
-                let is_active = node.is_on_active_path;
-                let is_leaf = node.is_active_leaf;
-                let is_user = node.role == Role::User;
-                let preview = format_branch_preview(&node.preview, 64);
-                let branch_tag = if node.sibling_count > 1 {
-                    Some(format!("{}/{}", node.sibling_index + 1, node.sibling_count))
-                } else {
-                    None
-                };
-
-                branch_section = branch_section.child(
-                    div()
-                        .id(("branch-map-node", idx))
-                        .relative()
-                        .cursor_pointer()
-                        .h(branch_row_h)
-                        .pl(px(indent))
-                        .pr(px(4.))
-                        .rounded(px(5.))
-                        .hover(|s| s.bg(p.sidebar_hover))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .when(node.depth > 0, |this| {
-                            this.child(
-                                div()
-                                    .absolute()
-                                    .left(px((indent - 9.0).max(2.0)))
-                                    .top(px(0.))
-                                    .bottom(px(0.))
-                                    .w(px(1.))
-                                    .bg(if is_active {
-                                        p.primary.opacity(0.55)
-                                    } else {
-                                        p.border
-                                    }),
-                            )
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(cid) = conv_id {
-                                this.select_branch_node(cid, node_id, cx);
-                            }
-                        }))
-                        .child(
-                            div()
-                                .w(px(12.))
-                                .h(px(12.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .flex_shrink_0()
-                                .when(is_leaf, |this| this.bg(p.primary.opacity(0.25)))
-                                .child(
-                                    div()
-                                        .w(px(7.))
-                                        .h(px(7.))
-                                        .rounded_full()
-                                        .when(is_user, |this| {
-                                            this.border_1().border_color(if is_active {
-                                                p.primary
-                                            } else {
-                                                p.muted_foreground
-                                            })
-                                        })
-                                        .when(!is_user, |this| {
-                                            this.bg(if is_active {
-                                                p.primary
-                                            } else {
-                                                p.muted_foreground
-                                            })
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(11.5))
-                                .text_color(if is_active {
-                                    p.foreground
-                                } else {
-                                    p.muted_foreground
-                                })
-                                .when(is_leaf, |this| this.font_weight(FontWeight::MEDIUM))
-                                .child(preview),
-                        )
-                        .when_some(branch_tag, |this, tag| {
-                            this.child(
-                                div()
-                                    .text_size(px(11.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .font_family(mono.clone())
-                                    .font_features(tabular_mono_features())
-                                    .text_color(if is_active { p.primary } else { p.tertiary })
-                                    .whitespace_nowrap()
-                                    .flex_shrink_0()
-                                    .child(tag),
-                            )
-                        }),
-                );
-            }
+            branch_section =
+                branch_section.child(self.render_branch_map_list(branch_rows.len(), p, mono, cx));
         }
 
         use crate::theme::ShaleFocusRingExt as _;
@@ -1039,6 +936,245 @@ impl ShaleRootView {
             .overflow_hidden()
             .child(panel)
             .into_any_element()
+    }
+}
+
+/// Rows shown at once in the branch map. Longer maps scroll inside this viewport, so the
+/// number of laid-out rows is bounded no matter how many messages the tree holds.
+const BRANCH_MAP_VISIBLE_ROWS: usize = 14;
+
+/// Vertical space between two branch map rows.
+const BRANCH_MAP_ROW_GAP: f32 = 2.0;
+
+/// Space between a branch map row's content and its right edge.
+const BRANCH_MAP_ROW_PADDING: Pixels = px(4.);
+
+impl ShaleRootView {
+    /// Centers the branch map on the active leaf when the leaf changed since the last frame.
+    ///
+    /// Runs only on a change, so it never fights a user who scrolled away to look at an
+    /// older fork. A leaf that is already visible does not move the list.
+    ///
+    /// A new leaf can arrive before the tree that contains it: the engine sends
+    /// `ConversationUpdated` and then `ConversationLoaded`. Such a leaf has no row yet, so it is
+    /// not recorded as handled, and the frame that has its row scrolls to it.
+    fn sync_branch_map_scroll(&self) {
+        let leaf = self
+            .state
+            .active_tree
+            .as_ref()
+            .and_then(|tree| tree.conversation().active_leaf);
+        // Row height follows density, so a density change also invalidates the old offset.
+        let anchor = leaf.map(|leaf| (leaf, self.state.compact_density));
+        if self.branch_map_scroll_anchor.get() == anchor {
+            return;
+        }
+        let leaf_row = self.state.branch_map_active_leaf_row();
+        if let Some(row_ix) = leaf_row {
+            self.branch_map_scroll
+                .scroll_to_item(row_ix, ScrollStrategy::Center);
+        }
+        if leaf_row.is_some() || anchor.is_none() {
+            self.branch_map_scroll_anchor.set(anchor);
+        }
+    }
+
+    /// Virtualized branch map covering every message of the active tree.
+    fn render_branch_map_list(
+        &self,
+        row_count: usize,
+        p: ShalePalette,
+        mono: SharedString,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        self.sync_branch_map_scroll();
+
+        let row_h = if self.state.compact_density {
+            px(19.)
+        } else {
+            px(22.)
+        };
+        let row_pitch = row_h + px(BRANCH_MAP_ROW_GAP);
+        let overflows = row_count > BRANCH_MAP_VISIBLE_ROWS;
+        // The scrollbar lies over the right edge of the rows and takes every press on its track,
+        // so the clickable branch tags must end before it.
+        let row_pr = if overflows {
+            Scrollbar::width() + BRANCH_MAP_ROW_PADDING
+        } else {
+            BRANCH_MAP_ROW_PADDING
+        };
+        let list = uniform_list(
+            "branch-map-rows",
+            row_count,
+            cx.processor(move |this, range: Range<usize>, _, cx| {
+                let (rows, _) = this.state.cached_branch_map();
+                range
+                    .filter_map(|row_ix| {
+                        let row = rows.get(row_ix)?;
+                        this.render_branch_map_row(
+                            row_ix,
+                            row,
+                            (row_h, row_pr),
+                            p,
+                            mono.clone(),
+                            cx,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.branch_map_scroll)
+        .size_full();
+
+        div()
+            .id("branch-map")
+            .test_support()
+            .relative()
+            .w_full()
+            .h(row_pitch * row_count.min(BRANCH_MAP_VISIBLE_ROWS))
+            .flex_shrink_0()
+            // Plain GPUI scrolls every hovered scroll container at once. `ScrollBounce` gives a
+            // wheel gesture to the map while it can move and to the Inspector at either end.
+            .child(ScrollBounce::new(
+                "branch-map-bounce",
+                &self.branch_map_scroll,
+                list,
+            ))
+            .when(overflows, |this| {
+                this.child(
+                    div().absolute().inset_0().child(
+                        Scrollbar::vertical(&self.branch_map_scroll).id("branch-map-scrollbar"),
+                    ),
+                )
+            })
+    }
+
+    fn render_branch_map_row(
+        &self,
+        row_ix: usize,
+        row: &BranchMapRow,
+        (row_h, row_pr): (Pixels, Pixels),
+        p: ShalePalette,
+        mono: SharedString,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let tree = self.state.active_tree.as_ref()?;
+        let message = tree.get(row.message_id)?;
+        let conversation_id = tree.conversation().id;
+        let node_id = row.message_id;
+        let indent = (row.depth.min(6) as f32) * 14.0;
+        let is_active = row.is_on_active_path;
+        let is_leaf = row.is_active_leaf;
+        let is_user = message.role == Role::User;
+        let preview = format_branch_preview(&message.preview_line(64), 64);
+        let branch_tag = (row.sibling_count > 1)
+            .then(|| format!("{}/{}", row.sibling_index + 1, row.sibling_count));
+        let aria_label = match &branch_tag {
+            Some(tag) => format!("{}: {preview} (branch {tag})", message.role),
+            None => format!("{}: {preview}", message.role),
+        };
+
+        let node = div()
+            .id(("branch-map-node", row_ix))
+            .test_support()
+            .aria_label(aria_label)
+            .relative()
+            .cursor_pointer()
+            .h(row_h)
+            .pl(px(indent))
+            .pr(row_pr)
+            .rounded(px(5.))
+            .hover(|s| s.bg(p.sidebar_hover))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .when(row.depth > 0, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left(px((indent - 9.0).max(2.0)))
+                        .top(px(0.))
+                        .bottom(px(0.))
+                        .w(px(1.))
+                        .bg(if is_active {
+                            p.primary.opacity(0.55)
+                        } else {
+                            p.border
+                        }),
+                )
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.select_branch_node(conversation_id, node_id, cx);
+            }))
+            .child(
+                div()
+                    .w(px(12.))
+                    .h(px(12.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .when(is_leaf, |this| this.bg(p.primary.opacity(0.25)))
+                    .child(
+                        div()
+                            .w(px(7.))
+                            .h(px(7.))
+                            .rounded_full()
+                            .when(is_user, |this| {
+                                this.border_1().border_color(if is_active {
+                                    p.primary
+                                } else {
+                                    p.muted_foreground
+                                })
+                            })
+                            .when(!is_user, |this| {
+                                this.bg(if is_active {
+                                    p.primary
+                                } else {
+                                    p.muted_foreground
+                                })
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.5))
+                    .text_color(if is_active {
+                        p.foreground
+                    } else {
+                        p.muted_foreground
+                    })
+                    .when(is_leaf, |this| this.font_weight(FontWeight::MEDIUM))
+                    .child(preview),
+            )
+            .when_some(branch_tag, |this, tag| {
+                this.child(
+                    div()
+                        .id(("branch-map-tag", row_ix))
+                        .test_support()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .font_family(mono)
+                        .font_features(tabular_mono_features())
+                        .text_color(if is_active { p.primary } else { p.tertiary })
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .child(tag),
+                )
+            });
+
+        // The list positions rows by the measured height of row 0, so the gap is part of the row.
+        Some(
+            div()
+                .w_full()
+                .h(row_h + px(BRANCH_MAP_ROW_GAP))
+                .child(node)
+                .into_any_element(),
+        )
     }
 }
 

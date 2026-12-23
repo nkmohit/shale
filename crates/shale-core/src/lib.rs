@@ -132,8 +132,8 @@ pub use tokens::{
     estimate_message_tokens, estimate_next_turn_budget, estimate_tokens, estimate_turn_cost_usd,
 };
 pub use tree::{
-    Attachment, AttachmentKind, Conversation, ConversationTree, Folder, InChatMatch, Message,
-    MessageStatus, Role, StopReason, SubtreeNode, turn_request_count,
+    Attachment, AttachmentKind, BranchMapRow, Conversation, ConversationTree, Folder, InChatMatch,
+    Message, MessageStatus, Role, StopReason, SubtreeNode, turn_request_count,
 };
 pub use web_search::{
     BUILTIN_WEB_SERVER_ID, WEB_FETCH_TOOL, WEB_SEARCH_TOOL, WebSearchBackend, WebSearchConfig,
