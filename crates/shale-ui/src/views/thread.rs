@@ -13,7 +13,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    App, ClipboardItem, Context, ElementId, Entity, FontWeight, HighlightStyle, Hsla,
+    App, ClipboardItem, Context, Div, ElementId, Entity, FontWeight, HighlightStyle, Hsla,
     InteractiveElement as _, IntoElement, Overflow, ParentElement as _, PathBuilder, SharedString,
     StyleRefinement, Styled as _, StyledText, Window, canvas, div, point, prelude::*, px,
 };
@@ -27,7 +27,9 @@ use crate::motion::{
     INSPECTOR_EXPANDED_WIDTH, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH,
     render_streaming_caret,
 };
-use crate::state::{AppMode, InChatFindField, estimate_tokens, strip_markdown_plain, word_count};
+use crate::state::{
+    AppMode, InChatFindField, KnowledgeCitation, estimate_tokens, strip_markdown_plain, word_count,
+};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut,
     popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features,
@@ -1327,14 +1329,12 @@ fn render_message_row(
                             .child(format!("[{cite_idx}]")),
                     )
                     .child(
-                        div()
+                        render_citation_location(cite)
                             .text_size(px(11.))
                             .font_weight(FontWeight::MEDIUM)
                             .font_family(mono.clone())
                             .text_color(p.muted_foreground)
-                            .max_w(px(180.))
-                            .truncate()
-                            .child(cite.location()),
+                            .max_w(px(180.)),
                     ),
             );
         }
@@ -1383,22 +1383,18 @@ fn render_message_row(
                                         .child(format!("[{}]", cite.index)),
                                 )
                                 .child(
-                                    div()
+                                    render_citation_location(cite)
                                         .text_size(px(11.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .font_family(mono.clone())
                                         .font_features(tabular_mono_features())
-                                        .text_color(p.foreground)
-                                        .truncate()
-                                        .child(cite.location()),
+                                        .text_color(p.foreground),
                                 )
                                 // Tells apart equal relative paths in different folders.
                                 .child(
                                     div()
                                         .text_size(px(11.))
                                         .text_color(p.muted_foreground)
-                                        .max_w(px(180.))
-                                        .flex_shrink_0()
                                         .truncate()
                                         .child(cite.folder_name.clone()),
                                 ),
@@ -1487,6 +1483,28 @@ fn render_message_row(
         .bg(row_bg)
         .child(inner)
         .into_any_element()
+}
+
+/// Path and line range of a citation. When space is short, the path loses its start, so
+/// the file name and the whole line range stay visible.
+fn render_citation_location(cite: &KnowledgeCitation) -> Div {
+    h_flex()
+        .min_w_0()
+        .whitespace_nowrap()
+        .child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .text_ellipsis_start()
+                .child(cite.path.clone()),
+        )
+        .child(
+            div()
+                .id(("citation-lines", cite.index))
+                .test_support()
+                .flex_shrink_0()
+                .child(cite.line_suffix()),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]

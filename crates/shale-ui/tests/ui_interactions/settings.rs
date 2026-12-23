@@ -164,6 +164,47 @@ fn provider_url_sync_preset_sliders_ollama_detection_and_theme_bootstrap(cx: &mu
 }
 
 #[gpui_kit::test]
+fn long_citation_paths_and_folder_names_keep_the_line_range_visible(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    for cite in state.message_citations.values_mut().flatten() {
+        cite.path = format!("{}/thread.rs", "deeply-nested-directory/".repeat(8));
+        cite.folder_name = format!("{}/docs", "long-project-name-".repeat(8));
+    }
+    // Narrow, but tall enough to show the whole cited message.
+    let (handle, view, _commands) = mount_window_with_size(cx, state, size(px(900.), px(2000.)));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let scroller = view.read(cx).scroller().clone();
+        scroller.update(cx, |s, cx| {
+            s.scroll_to_offset(
+                gpui_kit::ListOffset {
+                    item_ix: 1,
+                    offset_in_item: px(0.),
+                },
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        window.click("citation-pill-1", cx);
+
+        for container_id in ["citation-pill-1", "sources-drawer-panel"] {
+            let container = window.find(container_id).bounds();
+            let lines = window
+                .within(container_id)
+                .find(("citation-lines", 1_usize))
+                .bounds();
+            assert!(
+                lines.size.width > px(0.)
+                    && lines.left() >= container.left()
+                    && lines.right() <= container.right(),
+                "{container_id}: line range {lines:?} is cut off by {container:?}"
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn knowledge_sources_drawer_provider_presets_update_check_and_copy_plain(cx: &mut TestAppContext) {
     // Plain-text Markdown stripper verification
     let plain = shale_ui::strip_markdown_plain("### Heading\n> **Bold** `code` text");

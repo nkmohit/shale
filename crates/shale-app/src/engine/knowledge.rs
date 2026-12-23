@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::{Component, Path};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -27,10 +28,80 @@ pub(super) fn knowledge_folder_to_summary(
     }
 }
 
-/// Maps knowledge folder ids to display names. Performs a blocking SQLite read.
+/// Path components used to tell folders apart. The home directory becomes `~`, so a
+/// label never shows the full home path.
+fn folder_label_components(root_path: &str, home: Option<&Path>) -> Vec<String> {
+    let path = Path::new(root_path);
+    let (prefix, rest) = match home.and_then(|home| path.strip_prefix(home).ok()) {
+        Some(rest) => (Some("~".to_owned()), rest),
+        None => (None, path),
+    };
+    prefix
+        .into_iter()
+        .chain(rest.components().filter_map(|part| match part {
+            // Windows canonical paths start with `\\?\`, which means nothing to a reader.
+            Component::Prefix(drive) => {
+                let drive = drive.as_os_str().to_string_lossy();
+                Some(drive.trim_start_matches(r"\\?\").to_owned())
+            }
+            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        }))
+        .collect()
+}
+
+/// Maps folder ids to display names. Folders that share a name get as many parent
+/// directories as it takes to tell them apart, for example `project-a/docs`.
+fn distinct_folder_names(
+    folders: Vec<shale_store::KnowledgeFolder>,
+    home: Option<&Path>,
+) -> HashMap<String, String> {
+    let mut same_name: HashMap<String, Vec<(String, Vec<String>)>> = HashMap::new();
+    for folder in folders {
+        let components = folder_label_components(&folder.root_path, home);
+        same_name
+            .entry(folder.name)
+            .or_default()
+            .push((folder.id, components));
+    }
+
+    let tail = |parts: &[String], depth: usize| parts[parts.len().saturating_sub(depth)..].to_vec();
+    let mut names = HashMap::new();
+    for (name, group) in same_name {
+        for (id, parts) in &group {
+            if group.len() == 1 {
+                names.insert(id.clone(), name.clone());
+                continue;
+            }
+            let depth = (1..=parts.len())
+                .find(|&depth| {
+                    let own = tail(parts, depth);
+                    group
+                        .iter()
+                        .all(|(other_id, other)| other_id == id || tail(other, depth) != own)
+                })
+                .unwrap_or(parts.len());
+            let location = tail(parts, depth).join("/");
+            // A name that is not the directory name was chosen by the user, so keep it.
+            let label = if parts.last() == Some(&name) {
+                location
+            } else {
+                format!("{name} ({location})")
+            };
+            names.insert(id.clone(), label);
+        }
+    }
+    names
+}
+
+/// Maps knowledge folder ids to distinct display names. Performs a blocking SQLite read.
 fn knowledge_folder_names(store: &shale_store::Store) -> HashMap<String, String> {
     match store.list_knowledge_folders() {
-        Ok(folders) => folders.into_iter().map(|f| (f.id, f.name)).collect(),
+        Ok(folders) => {
+            // Stored folder paths are canonical, so the home directory must be too.
+            let home = dirs::home_dir().map(|home| home.canonicalize().unwrap_or(home));
+            distinct_folder_names(folders, home.as_deref())
+        }
         Err(err) => {
             tracing::warn!(error = %err, "could not read knowledge folder names");
             HashMap::new()
@@ -541,4 +612,65 @@ pub(super) async fn inject_knowledge_context(
     }
 
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder_labels(folders: &[(&str, &str)]) -> Vec<String> {
+        let stored = folders
+            .iter()
+            .enumerate()
+            .map(|(ix, (name, root_path))| shale_store::KnowledgeFolder {
+                id: ix.to_string(),
+                name: (*name).into(),
+                root_path: (*root_path).into(),
+                enabled: true,
+                doc_count: 0,
+                chunk_count: 0,
+                last_indexed_at: None,
+            })
+            .collect();
+        let names = distinct_folder_names(stored, Some(Path::new("/Users/sam")));
+        (0..folders.len())
+            .map(|ix| names[&ix.to_string()].clone())
+            .collect()
+    }
+
+    #[test]
+    fn folders_with_the_same_name_get_only_the_parents_they_need() {
+        assert_eq!(
+            folder_labels(&[
+                ("docs", "/Users/sam/project-a/docs"),
+                ("docs", "/Users/sam/project-b/docs"),
+                ("notes", "/Users/sam/notes"),
+            ]),
+            ["project-a/docs", "project-b/docs", "notes"]
+        );
+        assert_eq!(
+            folder_labels(&[
+                ("docs", "/Users/sam/a/app/docs"),
+                ("docs", "/Users/sam/b/app/docs"),
+                ("docs", "/Users/sam/site/docs"),
+            ]),
+            ["a/app/docs", "b/app/docs", "site/docs"]
+        );
+    }
+
+    #[test]
+    fn folder_labels_never_show_the_home_path() {
+        assert_eq!(
+            folder_labels(&[("docs", "/Users/sam/docs"), ("docs", "/Volumes/sam/docs")]),
+            ["~/docs", "sam/docs"]
+        );
+    }
+
+    #[test]
+    fn folders_with_the_same_custom_name_keep_it() {
+        assert_eq!(
+            folder_labels(&[("Manuals", "/data/printer"), ("Manuals", "/data/router")]),
+            ["Manuals (printer)", "Manuals (router)"]
+        );
+    }
 }

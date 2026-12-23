@@ -322,10 +322,16 @@ impl KnowledgeCitation {
     /// Formats the path and line range as `path:12` or `path:12-48`.
     #[must_use]
     pub fn location(&self) -> String {
+        format!("{}{}", self.path, self.line_suffix())
+    }
+
+    /// Formats only the line range, as `:12` or `:12-48`.
+    #[must_use]
+    pub fn line_suffix(&self) -> String {
         if self.start_line == self.end_line {
-            format!("{}:{}", self.path, self.start_line)
+            format!(":{}", self.start_line)
         } else {
-            format!("{}:{}-{}", self.path, self.start_line, self.end_line)
+            format!(":{}-{}", self.start_line, self.end_line)
         }
     }
 }
