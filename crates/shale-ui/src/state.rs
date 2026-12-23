@@ -309,9 +309,31 @@ pub struct KnowledgeFolder {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnowledgeCitation {
     pub index: usize,
+    /// Display name of the knowledge folder that `path` is relative to.
+    pub folder_name: String,
     pub path: String,
-    pub line: usize,
+    /// 1-indexed inclusive line range covered by `excerpt`.
+    pub start_line: usize,
+    pub end_line: usize,
     pub excerpt: String,
+}
+
+impl KnowledgeCitation {
+    /// Formats the path and line range as `path:12` or `path:12-48`.
+    #[must_use]
+    pub fn location(&self) -> String {
+        format!("{}{}", self.path, self.line_suffix())
+    }
+
+    /// Formats only the line range, as `:12` or `:12-48`.
+    #[must_use]
+    pub fn line_suffix(&self) -> String {
+        if self.start_line == self.end_line {
+            format!(":{}", self.start_line)
+        } else {
+            format!(":{}-{}", self.start_line, self.end_line)
+        }
+    }
 }
 
 /// Auto-computed semantic winner badges for a single Arena comparison column.
@@ -3339,8 +3361,10 @@ impl ShaleUiState {
                     .into_iter()
                     .map(|c| KnowledgeCitation {
                         index: c.citation_index,
+                        folder_name: c.folder_name,
                         path: c.relative_path,
-                        line: c.start_line,
+                        start_line: c.start_line,
+                        end_line: c.end_line,
                         excerpt: c.excerpt,
                     })
                     .collect();
@@ -6642,14 +6666,18 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
     let demo_citations = vec![
         KnowledgeCitation {
             index: 1,
+            folder_name: "shale".into(),
             path: "crates/shale-ui/src/views/thread.rs".into(),
-            line: 44,
+            start_line: 44,
+            end_line: 78,
             excerpt: "MessageScroller::new(\"shale-message-scroller\", self.scroller.clone(), ...) with native SumTree variable-height measurement.".into(),
         },
         KnowledgeCitation {
             index: 2,
-            path: "docs/architecture.md".into(),
-            line: 112,
+            folder_name: "docs".into(),
+            path: "architecture.md".into(),
+            start_line: 112,
+            end_line: 126,
             excerpt: "Coalesce streaming deltas every 8 ms and call remeasure_items(ix..ix+1) so 10,000-message threads hold 120 FPS.".into(),
         },
     ];
@@ -9991,12 +10019,44 @@ mod tests {
         shale_core::KnowledgeCitation {
             citation_index: 1,
             folder_id: "docs".into(),
+            folder_name: "docs".into(),
             relative_path: format!("notes/{tag}.md"),
             start_line: 10,
             end_line: 24,
             excerpt: format!("Retrieved RAG excerpt for {tag}."),
             score: 0.92,
         }
+    }
+
+    #[test]
+    fn citations_keep_line_range_and_folder_name() {
+        let (tree, msgs) = build_rag_tree("Cited Thread", 1);
+        let conversation_id = tree.conversation().id;
+        let mut state = ShaleUiState {
+            active_tree: Some(tree),
+            ..ShaleUiState::default()
+        };
+        let mut single_line = test_core_citation("beta");
+        single_line.citation_index = 2;
+        single_line.folder_name = "archive".into();
+        single_line.end_line = single_line.start_line;
+        state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+            conversation_id,
+            message_id: msgs[0],
+            citations: vec![test_core_citation("alpha"), single_line],
+        });
+
+        let shown: Vec<(String, &str)> = state.message_citations[&msgs[0]]
+            .iter()
+            .map(|c| (c.location(), c.folder_name.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("notes/alpha.md:10-24".to_owned(), "docs"),
+                ("notes/beta.md:10".to_owned(), "archive"),
+            ]
+        );
     }
 
     fn build_rag_tree(title: &str, assistant_count: usize) -> (ConversationTree, Vec<MessageId>) {
@@ -10097,8 +10157,10 @@ mod tests {
             msgs_c[0],
             vec![KnowledgeCitation {
                 index: 1,
+                folder_name: "docs".into(),
                 path: "README.md".into(),
-                line: 1,
+                start_line: 1,
+                end_line: 1,
                 excerpt: "Direct entry".into(),
             }],
         );
