@@ -43,6 +43,7 @@ use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut,
     popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features, text_tooltip,
 };
+use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::artifact_pane::compute_artifact_pane_effective_width;
 use crate::views::generated_image::ImageOwner;
 use crate::views::model_markdown::{describe_destination, follow_link, model_markdown};
@@ -70,7 +71,7 @@ pub(crate) fn render_ended_early_notice(
     h_flex()
         .id(id)
         .test_support()
-        .aria_label(notice.clone())
+        .a11y_static_text(notice.clone())
         .w_full()
         .px(px(12.))
         .py(px(8.))
@@ -207,6 +208,7 @@ impl ShaleRootView {
 
         v_flex()
             .id("shale-thread-pane")
+            .role(AccessRole::Region)
             .test_support()
             .aria_label("Chat thread")
             .track_focus(&self.thread_focus)
@@ -278,6 +280,7 @@ impl ShaleRootView {
 
         h_flex()
             .id("shale-in-chat-find")
+            .role(AccessRole::Search)
             .test_support()
             .aria_label("In-chat find bar")
             .absolute()
@@ -311,7 +314,7 @@ impl ShaleRootView {
                     div()
                         .id("in-chat-find-counter")
                         .test_support()
-                        .aria_label(counter_label.clone())
+                        .a11y_static_text(counter_label.clone())
                         .px(px(4.))
                         .text_size(px(11.))
                         .font_weight(FontWeight::MEDIUM)
@@ -688,7 +691,7 @@ fn render_message_row(
             div()
                 .id(SharedString::from(format!("msg-stopped-badge-{ix}")))
                 .test_support()
-                .aria_label("Stopped")
+                .a11y_static_text("Stopped")
                 .flex_shrink_0()
                 .child(
                     Tag::custom(
@@ -735,7 +738,7 @@ fn render_message_row(
                 h_flex()
                     .id(SharedString::from(format!("streaming-tps-badge-{ix}")))
                     .test_support()
-                    .aria_label(if reduced_motion {
+                    .a11y_static_text(if reduced_motion {
                         format!("Streaming rate {streaming_label} (reduced motion)")
                     } else {
                         format!("Streaming rate {streaming_label}")
@@ -784,7 +787,7 @@ fn render_message_row(
                     div()
                         .id(SharedString::from(format!("msg-telemetry-{ix}")))
                         .test_support()
-                        .aria_label(telemetry_text.clone())
+                        .a11y_static_text(telemetry_text.clone())
                         .text_size(px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .font_family(mono.clone())
@@ -860,7 +863,7 @@ fn render_message_row(
                 div()
                     .id(SharedString::from(format!("msg-timestamp-{ix}")))
                     .test_support()
-                    .aria_label(timestamp.clone())
+                    .a11y_static_text(timestamp.clone())
                     .text_size(px(11.))
                     .font_weight(FontWeight::MEDIUM)
                     .font_family(mono.clone())
@@ -886,6 +889,8 @@ fn render_message_row(
                     .child(role_glyph)
                     .child(
                         div()
+                            .id(("msg-author", ix))
+                            .a11y_static_text(role_name.clone())
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.muted_foreground)
@@ -978,6 +983,8 @@ fn render_message_row(
                 pills = pills.child(
                     h_flex()
                         .id(pill_id)
+                        .role(AccessRole::Button)
+                        .aria_label(format!("Open artifact {}", art.title))
                         .test_support()
                         .tab_index(0)
                         .shale_focus_ring(p)
@@ -1090,6 +1097,7 @@ fn render_message_row(
                                 div()
                                     .id(("message-error-text", ix))
                                     .test_support()
+                                    .a11y_static_text(err.clone())
                                     // Without this the item cannot shrink below its
                                     // unwrapped text, and the end of the error is cut off.
                                     .flex_1()
@@ -1159,7 +1167,7 @@ fn render_message_row(
             h_flex()
                 .id(("msg-unsaved", ix))
                 .test_support()
-                .aria_label(text)
+                .a11y_static_text(text)
                 .w_full()
                 .px(px(12.))
                 .py(px(8.))
@@ -1275,7 +1283,7 @@ fn render_message_row(
                             ("branch-counter", ix).into()
                         })
                         .test_support()
-                        .aria_label(format!("{}/{}", sib_idx + 1, sib_total))
+                        .a11y_static_text(format!("{}/{}", sib_idx + 1, sib_total))
                         .px(px(4.))
                         .text_size(px(11.))
                         .font_weight(FontWeight::MEDIUM)
@@ -1303,7 +1311,7 @@ fn render_message_row(
                         div()
                             .id("branch-generating")
                             .test_support()
-                            .aria_label(label)
+                            .a11y_static_text(label)
                             .px(px(4.))
                             .text_size(px(11.))
                             .font_weight(FontWeight::MEDIUM)
@@ -1582,7 +1590,7 @@ fn render_message_row(
             div()
                 .id(SharedString::from(format!("msg-word-token-badge-{ix}")))
                 .test_support()
-                .aria_label(label.clone())
+                .a11y_static_text(label.clone())
                 .px(px(6.))
                 .py(px(2.))
                 .rounded(px(4.))
@@ -1736,6 +1744,8 @@ fn render_message_row(
             .child(
                 div()
                     .id(("reasoning-toggle", ix))
+                    .role(AccessRole::Button)
+                    .aria_expanded(info.open)
                     .test_support()
                     .aria_label(info.tok_hint.clone())
                     .track_focus(&reasoning_focus)
@@ -1778,7 +1788,11 @@ fn render_message_row(
             )
             .when(info.open, |this| {
                 let reasoning_body = if info.find_matches.is_empty() {
-                    div().child(info.text).into_any_element()
+                    div()
+                        .id(("msg-reasoning-body", ix))
+                        .a11y_static_text(info.text.clone())
+                        .child(info.text)
+                        .into_any_element()
                 } else {
                     let highlights = build_in_chat_highlight_styles(
                         &info.find_matches,
@@ -1790,6 +1804,8 @@ fn render_message_row(
                         .id(SharedString::from(format!(
                             "msg-reasoning-find-highlights-{ix}"
                         )))
+                        .role(AccessRole::Label)
+                        .aria_value(info.text.clone())
                         .test_support()
                         .aria_label(format!(
                             "{} reasoning matches highlighted",
@@ -1824,6 +1840,8 @@ fn render_message_row(
                 } else {
                     ("sources-drawer-toggle", ix).into()
                 })
+                .role(AccessRole::Button)
+                .aria_expanded(sources_open)
                 .test_support()
                 .aria_label(format!("Sources ({count})"))
                 .track_focus(&sources_focus)
@@ -1909,6 +1927,7 @@ fn render_message_row(
                     } else {
                         ("citation-pill", ix * CITATION_IDS_PER_ROW + cite_idx).into()
                     })
+                    .role(AccessRole::Button)
                     .test_support()
                     .aria_label(cite_label)
                     .track_focus(cite_focus)
@@ -1965,6 +1984,7 @@ fn render_message_row(
                 } else {
                     ("sources-drawer-panel", ix).into()
                 })
+                .role(AccessRole::Group)
                 .test_support()
                 .aria_label("Cited sources")
                 .w_full()
@@ -2023,7 +2043,7 @@ fn render_message_row(
                                 div()
                                     .id(("citation-status", ix * CITATION_IDS_PER_ROW + c_ix))
                                     .test_support()
-                                    .aria_label(notice)
+                                    .a11y_static_text(notice)
                                     .text_size(px(11.))
                                     .text_color(p.warning_on_tint)
                                     .child(notice),
@@ -2040,6 +2060,7 @@ fn render_message_row(
                                     div()
                                         .id(("citation-link", ix * CITATION_IDS_PER_ROW + c_ix))
                                         .test_support()
+                                        .role(AccessRole::Link)
                                         .aria_label(format!("Open {destination}"))
                                         .tooltip(text_tooltip(destination.clone()))
                                         .track_focus(link_focus)
@@ -2281,6 +2302,12 @@ fn render_tool_call_card(
             ToolApprovalState::Approved | ToolApprovalState::Cancelled { .. }
         );
 
+    let state_label = match &approval {
+        ToolApprovalState::Pending => "Pending approval",
+        ToolApprovalState::Approved => "Approved",
+        ToolApprovalState::Denied { .. } => "Denied",
+        ToolApprovalState::Cancelled { .. } => "Cancelled",
+    };
     let state_tag = match &approval {
         ToolApprovalState::Pending => Tag::custom(
             p.warning_tint(0.14),
@@ -2294,7 +2321,7 @@ fn render_tool_call_card(
                 .text_size(px(11.))
                 .font_weight(FontWeight::MEDIUM)
                 .whitespace_nowrap()
-                .child("Pending approval"),
+                .child(state_label),
         ),
         ToolApprovalState::Approved => {
             Tag::custom(p.success.opacity(0.14), p.success, p.success.opacity(0.45))
@@ -2305,7 +2332,7 @@ fn render_tool_call_card(
                         .text_size(px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .whitespace_nowrap()
-                        .child("Approved"),
+                        .child(state_label),
                 )
         }
         ToolApprovalState::Denied { .. } => {
@@ -2317,7 +2344,7 @@ fn render_tool_call_card(
                         .text_size(px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .whitespace_nowrap()
-                        .child("Denied"),
+                        .child(state_label),
                 )
         }
         ToolApprovalState::Cancelled { .. } => Tag::custom(
@@ -2332,7 +2359,7 @@ fn render_tool_call_card(
                 .text_size(px(11.))
                 .font_weight(FontWeight::MEDIUM)
                 .whitespace_nowrap()
-                .child("Cancelled"),
+                .child(state_label),
         ),
     };
 
@@ -2442,6 +2469,8 @@ fn render_tool_call_card(
                         ))
                         .child(
                             div()
+                                .id(("mcp-server-name", row_ix * 16 + tc_idx))
+                                .a11y_static_text(server_label.clone())
                                 .text_size(px(12.))
                                 .text_color(p.muted_foreground)
                                 .whitespace_nowrap()
@@ -2457,7 +2486,7 @@ fn render_tool_call_card(
                             div()
                                 .id(tool_name_id)
                                 .test_support()
-                                .aria_label(tool_label.clone())
+                                .a11y_static_text(tool_label.clone())
                                 .text_size(px(12.5))
                                 .font_family(mono.clone())
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -2476,7 +2505,7 @@ fn render_tool_call_card(
                                 div()
                                     .id(("mcp-auto-approved", row_ix * 16 + tc_idx))
                                     .test_support()
-                                    .aria_label("Auto-approved by an Always allow grant")
+                                    .a11y_static_text("Auto-approved by an Always allow grant")
                                     .child(
                                         Tag::custom(p.elevated, p.muted_foreground, p.border)
                                             .outline()
@@ -2511,7 +2540,13 @@ fn render_tool_call_card(
                                     }),
                             )
                         })
-                        .child(state_tag),
+                        .child(
+                            div()
+                                .id(("mcp-approval-state", row_ix * 16 + tc_idx))
+                                .a11y_static_text(state_label)
+                                .flex_shrink_0()
+                                .child(state_tag),
+                        ),
                 ),
         )
         .when(tool_title.is_some() || !tool_hints.is_empty(), |this| {
@@ -2586,7 +2621,7 @@ fn render_tool_call_card(
                     div()
                         .id(("mcp-destination", row_ix * 16 + tc_idx))
                         .test_support()
-                        .aria_label(text.clone())
+                        .a11y_static_text(text.clone())
                         .w_full()
                         .min_w_0()
                         .text_size(px(11.5))
@@ -2730,7 +2765,7 @@ fn render_tool_call_card(
                             .text_size(px(11.))
                             .text_color(p.tertiary)
                             .when(draft_blocks_shortcuts, |this| {
-                                this.aria_label(SHORTCUTS_OFF_NOTE)
+                                this.a11y_static_text(SHORTCUTS_OFF_NOTE)
                                     .tooltip(text_tooltip(SHORTCUTS_OFF_NOTE))
                                     .child(SHORTCUTS_OFF_NOTE)
                             }),
@@ -2811,6 +2846,8 @@ fn render_tool_call_card(
                     .child(
                         div()
                             .id(("mcp-out-toggle", row_ix * 16 + tc_idx))
+                            .role(AccessRole::Button)
+                            .aria_expanded(output_open)
                             .test_support()
                             .aria_label(duration_label.clone())
                             .track_focus(out_toggle_focus)
@@ -2866,7 +2903,7 @@ fn render_tool_call_card(
                             div()
                                 .id(("mcp-out-hidden-images", row_ix * 16 + tc_idx))
                                 .test_support()
-                                .aria_label(note.clone())
+                                .a11y_static_text(note.clone())
                                 .text_size(px(11.5))
                                 .text_color(p.muted_foreground)
                                 .child(note),
@@ -2880,7 +2917,7 @@ fn render_tool_call_card(
                         let out_box = div()
                             .id(("mcp-out-scroll", row_ix * 16 + tc_idx))
                             .test_support()
-                            .aria_label(preview_text.clone())
+                            .a11y_static_text(preview_text.clone())
                             .w_full()
                             .overflow_x_scroll()
                             .px(px(10.))
@@ -3158,7 +3195,7 @@ pub(super) fn render_tool_hints(
     h_flex()
         .id(id)
         .test_support()
-        .aria_label(aria)
+        .a11y_static_text(aria)
         .w_full()
         .min_w_0()
         .flex_wrap()
@@ -3215,8 +3252,8 @@ fn approval_note(
     let text = text.into();
     div()
         .id(id)
+        .a11y_static_text(text.clone())
         .test_support()
-        .aria_label(text.clone())
         .w_full()
         .min_w_0()
         .px(px(8.))
@@ -3297,7 +3334,7 @@ pub(super) fn render_syntax_json_box(
     let mut box_el = v_flex()
         .id(id)
         .test_support()
-        .aria_label(aria_label)
+        .a11y_static_text(aria_label)
         .w_full()
         .min_w_0()
         .px(px(12.))
@@ -3664,6 +3701,8 @@ fn render_highlighted_message_body(
         let highlights = build_in_chat_highlight_styles(matches, active_match_ix, content, p);
         return div()
             .id(SharedString::from(format!("msg-find-highlights-{row_ix}")))
+            .role(AccessRole::Label)
+            .aria_value(content.to_owned())
             .test_support()
             .aria_label(format!("{} matches highlighted", matches.len()))
             .w_full()
@@ -3873,6 +3912,7 @@ fn render_highlighted_message_body(
 
     v_flex()
         .id(SharedString::from(format!("msg-find-highlights-{row_ix}")))
+        .role(AccessRole::Group)
         .test_support()
         .aria_label(format!("{} matches highlighted", matches.len()))
         .w_full()

@@ -4,6 +4,7 @@
 //! Nothing here touches audio or the network. Views send [`AppCommand`]s and
 //! follow the session states the engine reports back.
 
+use crate::views::a11y::AccessRole;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -427,6 +428,7 @@ impl ShaleRootView {
         v_flex()
             .id("settings-voice-card")
             .test_support()
+            .role(AccessRole::Group)
             .aria_label("Voice")
             .p(px(14.))
             .gap(px(10.))

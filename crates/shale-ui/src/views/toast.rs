@@ -15,6 +15,7 @@ use shale_core::NotificationLevel;
 
 use crate::state::{AppMode, ModelPickerTarget};
 use crate::theme::{ShalePalette, TEXT_TINT_MAX_OPACITY, popover_shadow, tabular_mono_features};
+use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::provider_setup::PROVIDER_NOTICE_TOAST_INSET;
 use crate::views::{MIN_POINTER_TARGET, ShaleRootView};
 
@@ -162,6 +163,7 @@ impl ShaleRootView {
 
         let mut stack = v_flex()
             .id("shale-toast-stack")
+            .role(AccessRole::Group)
             .test_support()
             .aria_label("Notifications")
             .absolute()
@@ -191,11 +193,6 @@ impl ShaleRootView {
             let message = toast.message.clone();
             let missing_key_provider = self.state.provider_named_in_missing_key_error(&message);
             let opens = toast.opens.zip(toast.open_label());
-            let a11y_label = if count > 1 {
-                format!("{title} (×{count}): {message}")
-            } else {
-                format!("{title}: {message}")
-            };
 
             let pill = div()
                 .id(SharedString::from(format!("shale-toast-hover-{toast_id}")))
@@ -208,8 +205,9 @@ impl ShaleRootView {
                 .child(
                     h_flex()
                         .id(SharedString::from(format!("shale-toast-{idx}")))
+                        .role(AccessRole::Group)
                         .test_support()
-                        .aria_label(a11y_label)
+                        .aria_label(title.clone())
                         .relative()
                         .w_full()
                         .pl(px(14.))
@@ -272,7 +270,7 @@ impl ShaleRootView {
                                                                 "shale-toast-count-{idx}"
                                                             )))
                                                             .test_support()
-                                                            .aria_label(format!(
+                                                            .a11y_static_text(format!(
                                                                 "{count} occurrences"
                                                             ))
                                                             .px(px(5.))
@@ -301,6 +299,7 @@ impl ShaleRootView {
                                                 )))
                                                 .max_h(px(MAX_TOAST_MESSAGE_HEIGHT))
                                                 .overflow_y_scroll()
+                                                .a11y_static_text(message.clone())
                                                 .text_size(px(11.5))
                                                 .line_height(px(16.))
                                                 .text_color(p.muted_foreground)
@@ -396,7 +395,7 @@ impl ShaleRootView {
                                 .min_h(MIN_POINTER_TARGET)
                                 .icon(IconName::Close)
                                 .when_some(focus_handle, |this, handle| this.track_focus(&handle))
-                                .accessibility_label(format!("Dismiss notification {idx}"))
+                                .accessibility_label(format!("Dismiss: {}", toast.title))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(command) = this.state.dismiss_notification(toast_id)
                                     {

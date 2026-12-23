@@ -1,6 +1,7 @@
 //! Shared guidance for a model whose provider cannot take requests yet: the notice above the
 //! Chat and Arena composers, and the deep link to one provider's card in Settings.
 
+use crate::views::a11y::AccessRole;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, h_flex};
@@ -222,6 +223,7 @@ fn notice_strip(
     h_flex()
         .id(id)
         .test_support()
+        .role(AccessRole::Group)
         .aria_label(message.clone())
         .px(px(12.))
         .py(px(6.))

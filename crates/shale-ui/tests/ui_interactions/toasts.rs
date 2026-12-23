@@ -899,7 +899,7 @@ fn recent_notifications_open_from_the_palette_and_list_expired_errors(cx: &mut T
             .expect("entry has an accessible name")
             .to_owned();
         assert!(
-            label.starts_with("Error, Model Refresh Failed: Invalid base URL"),
+            label.starts_with("Error, Model Refresh Failed, "),
             "{label}"
         );
 

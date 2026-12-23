@@ -1,5 +1,6 @@
 //! Folder settings dialog, and the line that shows what a chat has from its folder.
 
+use crate::views::a11y::AccessRole;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -282,6 +283,7 @@ impl ShaleRootView {
         let mut line = h_flex()
             .id(id)
             .test_support()
+            .role(AccessRole::Group)
             .aria_label(text.clone())
             .w_full()
             .min_w_0()
@@ -372,6 +374,7 @@ impl ShaleRootView {
                     div()
                         .id("inspector-folder-instructions")
                         .test_support()
+                        .role(AccessRole::Group)
                         .aria_label(if is_used {
                             "Folder instructions used by this chat"
                         } else {
@@ -441,6 +444,7 @@ impl ShaleRootView {
         div()
             .id("shale-folder-editor")
             .test_support()
+            .role(AccessRole::Dialog)
             .aria_label(format!("Settings of folder {name}"))
             .absolute()
             .inset_0()
@@ -498,6 +502,7 @@ impl ShaleRootView {
                             h_flex()
                                 .id("folder-editor-discard-question")
                                 .test_support()
+                                .role(AccessRole::Group)
                                 .aria_label("Discard your changes?")
                                 .gap(px(6.))
                                 .items_center()
@@ -532,6 +537,7 @@ impl ShaleRootView {
                             h_flex()
                                 .id("folder-editor-changed-elsewhere")
                                 .test_support()
+                                .role(AccessRole::Group)
                                 .aria_label(text)
                                 .gap(px(6.))
                                 .items_center()
@@ -602,6 +608,7 @@ pub(crate) fn render_folder_row_buttons(
         div()
             .id(id)
             .test_support()
+            .role(AccessRole::Button)
             .aria_label(label.clone())
             .tooltip(text_tooltip(label))
             .track_focus(&focus)

@@ -1,5 +1,6 @@
 //! Built-in web search controls: composer toggle, settings card, and their handlers.
 
+use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
@@ -73,7 +74,9 @@ impl ShaleRootView {
         div()
             .id("composer-web-toggle")
             .test_support()
-            .aria_label(hint.clone())
+            .a11y_toggle_button(enabled)
+            .aria_label(label)
+            .aria_description(web_toggle_hint(provider_search))
             .tooltip(text_tooltip(hint))
             .track_focus(&focus)
             .tab_index(0)
@@ -239,6 +242,7 @@ impl ShaleRootView {
         v_flex()
             .id("settings-web-search-card")
             .test_support()
+            .role(AccessRole::Group)
             .aria_label("Web search settings")
             .w_full()
             .p(px(14.))
@@ -323,7 +327,7 @@ impl ShaleRootView {
                     div()
                         .id("settings-web-search-key-storage")
                         .test_support()
-                        .aria_label(hint)
+                        .a11y_static_text(hint)
                         .text_size(px(11.5))
                         .text_color(if session_only {
                             p.warning

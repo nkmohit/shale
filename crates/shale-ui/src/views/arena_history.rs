@@ -1,5 +1,6 @@
 //! Arena history: a list of runs. Past ones can be reopened or deleted, live ones stopped.
 
+use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{
@@ -101,6 +102,7 @@ impl ShaleRootView {
         let panel = v_flex()
             .id("arena-history")
             .test_support()
+            .role(AccessRole::List)
             .aria_label("Past Arena runs")
             .size_full()
             .rounded(px(8.))
@@ -110,6 +112,8 @@ impl ShaleRootView {
             .overflow_hidden();
         let message = |text: &'static str| {
             div()
+                .id("arena-history-message")
+                .a11y_static_text(text)
                 .flex_1()
                 .flex()
                 .items_center()
@@ -188,6 +192,8 @@ impl ShaleRootView {
         } else {
             summary.prompt_preview.clone().into()
         };
+        // The visible prompt is longer than a name that is read on every focus change should be.
+        let name: String = title.chars().take(64).collect();
         let models = summary
             .model_ids
             .iter()
@@ -214,7 +220,7 @@ impl ShaleRootView {
                     .outline()
                     .xsmall()
                     .label("Stop")
-                    .accessibility_label(format!("Stop Arena run: {title}"))
+                    .accessibility_label(format!("Stop Arena run: {name}"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.emit_command(AppCommand::StopArena { session_id });
                         cx.notify();
@@ -227,6 +233,8 @@ impl ShaleRootView {
                 .flex_shrink_0()
                 .child(
                     div()
+                        .id(("arena-history-delete-question", ix))
+                        .a11y_static_text("Delete this run? Its cost stays in your totals.")
                         .text_size(px(11.5))
                         .text_color(p.danger)
                         .whitespace_nowrap()
@@ -265,7 +273,7 @@ impl ShaleRootView {
                         .outline()
                         .xsmall()
                         .label("Reopen")
-                        .accessibility_label(format!("Reopen Arena run: {title}"))
+                        .accessibility_label(format!("Reopen Arena run: {name}"))
                         .disabled(self.state.is_arena_streaming())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.request_arena_reopen(session_id, cx);
@@ -276,7 +284,7 @@ impl ShaleRootView {
                         .ghost()
                         .xsmall()
                         .icon(IconName::Delete)
-                        .accessibility_label(format!("Delete Arena run: {title}"))
+                        .accessibility_label(format!("Delete Arena run: {name}"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.state.arena_history.confirm_delete = Some(session_id);
                             cx.notify();
@@ -288,7 +296,8 @@ impl ShaleRootView {
             h_flex()
                 .id(SharedString::from(format!("arena-history-row-{ix}")))
                 .test_support()
-                .aria_label(format!("{title}, {details}"))
+                .role(AccessRole::ListItem)
+                .aria_label(format!("{name}, {details}"))
                 .h(px(HISTORY_ROW_HEIGHT_PX))
                 .w_full()
                 .px(px(14.))

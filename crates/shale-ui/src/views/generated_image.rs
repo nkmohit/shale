@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 use std::io::Cursor;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::views::a11y::AccessRole;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::{
@@ -240,6 +241,7 @@ impl ShaleRootView {
                 v_flex()
                     .id(SharedString::from(format!("generated-image-{id}")))
                     .test_support()
+                    .role(AccessRole::Image)
                     .aria_label(format!("Generated image {}", att.name))
                     .w_full()
                     .max_w(px(IMAGE_BOX_WIDTH))

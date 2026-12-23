@@ -35,6 +35,7 @@ use shale_core::{
 
 use crate::actions::{ApprovePendingTool, DenyPendingTool, SendPrompt};
 use crate::theme::{ShaleFocusRingExt as _, ShalePalette};
+use crate::views::a11y::AccessRole;
 use crate::views::answer_guard::{ANSWER_DELAY, ActivationKeys, ShownElicitation};
 use crate::views::approval_keys::{ApprovalKeyGuard, platform_reports_repeat};
 use crate::views::{ShaleRootView, approval_args};
@@ -225,6 +226,8 @@ impl ShaleRootView {
     ) -> impl IntoElement + use<> {
         div()
             .id("elicitation-ended")
+            .role(AccessRole::Group)
+            .aria_label("The form has ended")
             .test_support()
             .track_focus(&self.ended_elicitation_focus)
             .absolute()

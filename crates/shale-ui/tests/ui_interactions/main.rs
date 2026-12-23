@@ -31,6 +31,7 @@ use shale_ui::{
     benchmark_10k_state, demo_showcase_state, register_keybindings,
 };
 
+mod accessible_roles;
 mod activity;
 mod approvals;
 mod arena;

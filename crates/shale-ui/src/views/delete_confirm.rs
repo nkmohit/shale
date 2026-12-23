@@ -4,6 +4,7 @@
 //! records a [`PendingDelete`]. UI state changes and the matching [`AppCommand`] are deferred to
 //! [`ShaleRootView::confirm_pending_delete`].
 
+use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -273,6 +274,8 @@ impl ShaleRootView {
 
         let card = v_flex()
             .id("delete-confirm-card")
+            .role(AccessRole::AlertDialog)
+            .aria_label(title)
             .w_full()
             .max_w(px(420.))
             .mx(px(16.))
@@ -307,7 +310,7 @@ impl ShaleRootView {
                 div()
                     .id("delete-confirm-message")
                     .test_support()
-                    .aria_label(message.clone())
+                    .a11y_static_text(message.clone())
                     .text_size(px(12.5))
                     .text_color(p.muted_foreground)
                     .child(message.clone()),
@@ -349,7 +352,6 @@ impl ShaleRootView {
         div()
             .id("shale-delete-confirm")
             .test_support()
-            .aria_label(format!("{title} {message}"))
             .absolute()
             .inset_0()
             .occlude()

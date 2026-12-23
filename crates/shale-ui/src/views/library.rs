@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::path::PathBuf;
 
+use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::switch::Switch;
@@ -379,7 +380,7 @@ impl ShaleRootView {
             v_flex()
                 .id(id)
                 .test_support()
-                .aria_label(lines.join("\n"))
+                .a11y_static_text(lines.join("\n"))
                 .w_full()
                 .gap(px(3.))
                 .children(lines.into_iter().map(|line| text(line.into(), color)))
@@ -389,6 +390,7 @@ impl ShaleRootView {
         let card = v_flex()
             .id("settings-library-card")
             .test_support()
+            .role(AccessRole::Group)
             .aria_label("Export and import the library")
             .w_full()
             .p(px(16.))
@@ -443,7 +445,7 @@ impl ShaleRootView {
                         div()
                             .id("settings-library-working")
                             .test_support()
-                            .aria_label(*what)
+                            .a11y_static_text(*what)
                             .text_size(px(12.))
                             .text_color(p.foreground)
                             .child(*what),

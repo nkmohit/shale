@@ -404,13 +404,47 @@ fn arena_failed_columns_show_inline_errors_disable_actions_and_skip_badges(
         assert!(window.try_find("arena-col-partial-1").is_some());
         assert_eq!(
             window.find("arena-col-partial-1").label(),
-            Some(partial_text)
+            Some("Column 2 partial reply")
+        );
+        assert_eq!(
+            view.read(cx)
+                .state()
+                .arena_session
+                .as_ref()
+                .unwrap()
+                .columns[1]
+                .content,
+            partial_text
         );
         assert!(window.try_find("arena-col-error-1").is_some());
         assert_eq!(
             window.find("arena-col-error-msg-1").label(),
             Some(timeout_error)
         );
+
+        // The error text is read once: the card around it is named after its heading.
+        assert_eq!(
+            window.find("arena-col-error-1").label(),
+            Some("Request failed")
+        );
+
+        // Telemetry reads as one text, with only the values that are known.
+        let telemetry = |idx: usize| {
+            window
+                .find(format!("arena-col-telemetry-{idx}"))
+                .label()
+                .map(str::to_owned)
+                .expect("the telemetry strip exposes its values")
+        };
+        assert!(telemetry(0).starts_with("Column 1: TTFT 10ms, "));
+        assert_eq!(telemetry(1), "Column 2: failed, no telemetry");
+        let complete = telemetry(2);
+        assert!(
+            complete.starts_with("Column 3: TTFT 180ms, ")
+                && complete.contains("240 tokens, cost $"),
+            "{complete}"
+        );
+        assert_eq!(telemetry(3), "Column 4: no telemetry");
 
         // Completed column renders normally without an error card.
         assert!(window.try_find("arena-col-error-2").is_none());
@@ -765,7 +799,10 @@ fn arena_four_way_narrow_900x600_and_1024x700_keeps_identities_badges_and_contro
 
             let label_id = gpui_kit::SharedString::from(format!("arena-col-model-label-{idx}"));
             let label_snap = window.find(label_id.clone());
-            assert_eq!(label_snap.label(), Some(*expected_model));
+            assert_eq!(
+                window.find(format!("arena-col-model-{idx}")).label(),
+                Some(format!("Choose model for column {}: {expected_model}", idx + 1).as_str())
+            );
             let label_b = label_snap.bounds();
             assert!(
                 f32::from(label_b.size.width) >= min_label_w,

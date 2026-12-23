@@ -17,6 +17,7 @@ use gpui_kit::{
 use crate::state::{AppMode, SettingsTab, short_preset_label};
 use crate::theme::{ShalePalette, platform_shortcut, shale_strata_mark, text_tooltip};
 use crate::views::ShaleRootView;
+use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 
 type CardClickHandler = Box<dyn Fn(&mut ShaleRootView, &mut Window, &mut Context<ShaleRootView>)>;
 
@@ -67,6 +68,7 @@ impl ShaleRootView {
             };
             h_flex()
                 .id(id)
+                .role(AccessRole::Button)
                 .test_support()
                 .aria_label(title)
                 .cursor_pointer()
@@ -122,7 +124,7 @@ impl ShaleRootView {
                                         div()
                                             .id(gpui_kit::SharedString::from(format!("{id}-dot")))
                                             .test_support()
-                                            .aria_label("Online")
+                                            .a11y_static_text("Online")
                                             .size(px(6.))
                                             .rounded_full()
                                             .bg(p.success)
@@ -134,7 +136,7 @@ impl ShaleRootView {
                             div()
                                 .id(gpui_kit::SharedString::from(format!("{id}-desc")))
                                 .test_support()
-                                .aria_label(desc.clone())
+                                .a11y_static_text(desc.clone())
                                 .text_size(px(12.))
                                 .text_color(p.muted_foreground)
                                 .line_height(px(16.))
@@ -206,6 +208,8 @@ impl ShaleRootView {
             preset_row = preset_row.child(
                 div()
                     .id(("empty-preset", preset_id.as_uuid().as_u128() as usize))
+                    .a11y_toggle_button(is_active)
+                    .aria_label(format!("Use preset {name}"))
                     .test_support()
                     .cursor_pointer()
                     .tab_index(0)
@@ -266,6 +270,7 @@ impl ShaleRootView {
 
         v_flex()
             .id("shale-empty-state")
+            .role(AccessRole::Region)
             .test_support()
             .aria_label("New chat welcome")
             .flex_1()
@@ -360,7 +365,7 @@ impl ShaleRootView {
                                                                         div()
                                                                             .id("empty-state-description")
                                                                             .test_support()
-                                                                            .aria_label(empty_desc)
+                                                                            .a11y_static_text(empty_desc)
                                                                             .child(empty_desc),
                                                                     )
                                                             }),

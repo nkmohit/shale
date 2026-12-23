@@ -1,5 +1,6 @@
 //! Model management section on the Ollama and LM Studio cards in Settings → Providers.
 
+use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use gpui_kit::base::Progress;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -52,6 +53,7 @@ impl ShaleRootView {
         let mut section = v_flex()
             .id(SharedString::from(format!("local-models-{id_slug}")))
             .test_support()
+            .role(AccessRole::Group)
             .aria_label(format!("{} model management", config.display_name))
             .w_full()
             .min_w_0()
@@ -206,7 +208,7 @@ fn notice(id: String, text: String, color: gpui_kit::Hsla) -> impl IntoElement {
     div()
         .id(SharedString::from(id))
         .test_support()
-        .aria_label(text.clone())
+        .a11y_static_text(text.clone())
         .w_full()
         .min_w_0()
         .text_size(px(11.5))
@@ -323,6 +325,7 @@ fn render_installed(
                     "local-models-row-{id_slug}-{index}"
                 )))
                 .test_support()
+                .role(AccessRole::Group)
                 .aria_label(format!("{name}, {detail}"))
                 .w_full()
                 .flex_shrink_0()

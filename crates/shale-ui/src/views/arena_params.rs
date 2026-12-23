@@ -1,6 +1,8 @@
 //! Per-column Arena parameters: the header summary row and the override editor.
 
+use crate::views::a11y::AccessRole;
 use gpui_kit::TestSupportExt as _;
+use gpui_kit::base::A11yDisabledExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::{Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex};
@@ -12,8 +14,8 @@ use gpui_kit::{
 use shale_core::{ArenaTarget, ModelParams, NotificationLevel, ReasoningEffort};
 
 use crate::state::describe_model_params;
-use crate::theme::ShalePalette;
-use crate::views::ShaleRootView;
+use crate::theme::{ShaleFocusRingExt as _, ShalePalette};
+use crate::views::{ShaleRootView, keyed_focus_handle};
 
 /// Inputs backing the single Arena parameter editor. The column being edited is
 /// `ShaleUiState::arena_param_editor`.
@@ -220,6 +222,7 @@ impl ShaleRootView {
         params: &ModelParams,
         ran_with: Option<&ModelParams>,
         p: ShalePalette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_custom = self.state.arena_param_override(idx).is_some();
@@ -228,9 +231,16 @@ impl ShaleRootView {
         if ran_with.is_some_and(|used| used != params) {
             label = format!("Next run: {label}");
         }
+        let focus = keyed_focus_handle(("focus-arena-col-params", idx), window, cx);
         h_flex()
             .id(SharedString::from(format!("arena-col-params-{idx}")))
             .test_support()
+            .track_focus(&focus)
+            .tab_index(0)
+            .tab_stop(true)
+            .shale_focus_ring(p)
+            .role(AccessRole::Button)
+            .aria_expanded(self.state.arena_param_editor == Some(idx))
             .aria_label(format!("Parameters for column {}: {label}", idx + 1))
             .h(px(26.))
             .w_full()
@@ -270,6 +280,7 @@ impl ShaleRootView {
                     })
                     .child(label),
             )
+            .a11y_disabled(is_streaming)
             .into_any_element()
     }
 
@@ -338,6 +349,7 @@ impl ShaleRootView {
             v_flex()
                 .id("arena-param-editor")
                 .test_support()
+                .role(AccessRole::Group)
                 .aria_label(format!("Edit parameters for column {}", idx + 1))
                 .flex_shrink_0()
                 .w_full()

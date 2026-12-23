@@ -6,6 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use gpui_kit::TestSupportExt as _;
+use gpui_kit::base::A11yDisabledExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -32,6 +33,7 @@ use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, platform_shortcut,
     provider_dot, tabular_mono_features,
 };
+use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::generated_image::ImageOwner;
 use crate::views::model_markdown::model_markdown;
 use crate::views::provider_setup::ProviderSetupTarget;
@@ -290,6 +292,7 @@ impl ShaleRootView {
         let top_bar = h_flex()
             .id("arena-top-bar")
             .test_support()
+            .role(AccessRole::Group)
             .aria_label("Arena toolbar")
             .w_full()
             .min_h(px(40.))
@@ -469,6 +472,7 @@ impl ShaleRootView {
                 h_flex()
                     .id("arena-column-nav")
                     .test_support()
+                    .role(AccessRole::Group)
                     .aria_label("Arena columns navigation")
                     .w_full()
                     .min_w_0()
@@ -485,7 +489,6 @@ impl ShaleRootView {
         let mut cols_row = div()
             .id("arena-columns-track")
             .test_support()
-            .aria_label("Arena columns track")
             .flex()
             .flex_row()
             .items_stretch()
@@ -676,6 +679,7 @@ impl ShaleRootView {
                             h_flex()
                                 .id(SharedString::from(format!("arena-col-nav-{idx}")))
                                 .test_support()
+                                .role(AccessRole::Button)
                                 .aria_label(format!(
                                     "Jump to column {}: {}",
                                     idx + 1,
@@ -759,12 +763,34 @@ impl ShaleRootView {
                     None if col.usage.is_some() => "cost unknown".into(),
                     None => "—".into(),
                 };
+                // The strip is painted from separate plain strings, so it is exposed as one text.
+                // Metrics without a value are left out instead of being read as a dash.
+                let known_metrics: Vec<String> = [
+                    col.latency.map(|l| format!("TTFT {}ms", l.ttft_ms)),
+                    col.latency
+                        .map(|l| format!("{:.0} tok/s", l.tokens_per_sec)),
+                    col.usage
+                        .map(|u| format!("{} tokens", format_number(u.total_tokens()))),
+                    match col.cost_usd {
+                        Some(cost) => Some(format!("cost {}", format_usd(cost))),
+                        None => col.usage.map(|_| "cost unknown".to_owned()),
+                    },
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                let telemetry_text = if known_metrics.is_empty() {
+                    format!("Column {}: no telemetry", idx + 1)
+                } else {
+                    format!("Column {}: {}", idx + 1, known_metrics.join(", "))
+                };
 
                 let model_chip_focus =
                     keyed_focus_handle(("focus-arena-col-model", idx), window, cx);
                 let col_el = v_flex()
                     .id(SharedString::from(format!("arena-col-{idx}")))
                     .test_support()
+                    .role(AccessRole::Group)
                     .aria_label(format!("Arena column {}: {}", idx + 1, col_model_label))
                     .track_focus(&column_focus[idx])
                     .when(layout.horizontal_scroll, |this| {
@@ -798,11 +824,11 @@ impl ShaleRootView {
                             .child(
                                 h_flex()
                                     .id(SharedString::from(format!("arena-col-model-{idx}")))
+                                    .role(AccessRole::Button)
                                     .test_support()
                                     .aria_label(format!(
-                                        "Choose model for column {}: {}",
-                                        idx + 1,
-                                        col_model_label
+                                        "Choose model for column {}: {col_model_label}",
+                                        idx + 1
                                     ))
                                     .track_focus(&model_chip_focus)
                                     .tab_index(0)
@@ -838,7 +864,6 @@ impl ShaleRootView {
                                                 "arena-col-model-label-{idx}"
                                             )))
                                             .test_support()
-                                            .aria_label(col_model_label.clone())
                                             .flex_1()
                                             .min_w_0()
                                             .text_size(px(12.5))
@@ -851,7 +876,8 @@ impl ShaleRootView {
                                         Icon::new(IconName::ChevronDown)
                                             .xsmall()
                                             .text_color(p.tertiary),
-                                    ),
+                                    )
+                                    .a11y_disabled(is_arena_streaming),
                             )
                             .child(
                                 h_flex()
@@ -900,6 +926,7 @@ impl ShaleRootView {
                             &target.params,
                             Some(&col.params),
                             p,
+                            window,
                             cx,
                         ))
                     })
@@ -907,6 +934,7 @@ impl ShaleRootView {
                         let mut strip = h_flex()
                             .id(SharedString::from(format!("arena-col-badges-{idx}")))
                             .test_support()
+                            .role(AccessRole::Group)
                             .aria_label(format!("Column {} badges", idx + 1))
                             .w_full()
                             .min_w_0()
@@ -925,7 +953,7 @@ impl ShaleRootView {
                                 div()
                                     .id(SharedString::from(format!("arena-badge-fastest-{idx}")))
                                     .test_support()
-                                    .aria_label("Fastest TTFT")
+                                    .a11y_static_text("Fastest TTFT")
                                     .px(px(6.))
                                     .py(px(1.))
                                     .rounded(px(4.))
@@ -946,7 +974,7 @@ impl ShaleRootView {
                                 div()
                                     .id(SharedString::from(format!("arena-badge-cheapest-{idx}")))
                                     .test_support()
-                                    .aria_label("Lowest Cost")
+                                    .a11y_static_text("Lowest Cost")
                                     .px(px(6.))
                                     .py(px(1.))
                                     .rounded(px(4.))
@@ -967,7 +995,7 @@ impl ShaleRootView {
                                 div()
                                     .id(SharedString::from(format!("arena-badge-tps-{idx}")))
                                     .test_support()
-                                    .aria_label("Highest tok/s")
+                                    .a11y_static_text("Highest tok/s")
                                     .px(px(6.))
                                     .py(px(1.))
                                     .rounded(px(4.))
@@ -988,7 +1016,7 @@ impl ShaleRootView {
                                 div()
                                     .id(SharedString::from(format!("arena-badge-winner-{idx}")))
                                     .test_support()
-                                    .aria_label("Selected Winner")
+                                    .a11y_static_text("Selected Winner")
                                     .px(px(6.))
                                     .py(px(1.))
                                     .rounded(px(4.))
@@ -1020,6 +1048,7 @@ impl ShaleRootView {
                                 v_flex()
                                     .id(SharedString::from(format!("arena-col-body-{idx}")))
                                     .test_support()
+                                    .role(AccessRole::Group)
                                     .aria_label(format!("Column {} response body", idx + 1))
                                     .size_full()
                                     .min_w_0()
@@ -1049,8 +1078,9 @@ impl ShaleRootView {
                                             .id(SharedString::from(format!(
                                                 "arena-col-error-{idx}"
                                             )))
+                                            .role(AccessRole::Group)
                                             .test_support()
-                                            .aria_label(format!("Error: {display_err}"))
+                                            .aria_label("Request failed")
                                             .w_full()
                                             .p(px(12.))
                                             .gap(px(8.))
@@ -1081,7 +1111,7 @@ impl ShaleRootView {
                                                         "arena-col-error-msg-{idx}"
                                                     )))
                                                     .test_support()
-                                                    .aria_label(display_err.clone())
+                                                    .a11y_static_text(display_err.clone())
                                                     .text_size(px(12.))
                                                     .line_height(px(18.))
                                                     .text_color(p.foreground)
@@ -1147,8 +1177,12 @@ impl ShaleRootView {
                                                 .id(SharedString::from(format!(
                                                     "arena-col-partial-{idx}"
                                                 )))
+                                                .role(AccessRole::Group)
                                                 .test_support()
-                                                .aria_label(partial_content.clone())
+                                                .aria_label(format!(
+                                                    "Column {} partial reply",
+                                                    idx + 1
+                                                ))
                                                 .w_full()
                                                 .gap(px(12.))
                                                 .child(
@@ -1170,6 +1204,7 @@ impl ShaleRootView {
                                                 .id(SharedString::from(format!(
                                                     "arena-diff-baseline-{idx}"
                                                 )))
+                                                .role(AccessRole::Group)
                                                 .test_support()
                                                 .aria_label("Diff baseline column")
                                                 .w_full()
@@ -1291,7 +1326,10 @@ impl ShaleRootView {
                             h_flex()
                                 .id(SharedString::from(format!("arena-col-telemetry-{idx}")))
                                 .test_support()
-                                .aria_label(format!("Column {} telemetry", idx + 1))
+                                .a11y_static_text(format!(
+                                    "Column {}: failed, no telemetry",
+                                    idx + 1
+                                ))
                                 .w_full()
                                 .min_w_0()
                                 .min_h(px(32.))
@@ -1314,7 +1352,7 @@ impl ShaleRootView {
                             h_flex()
                                 .id(SharedString::from(format!("arena-col-telemetry-{idx}")))
                                 .test_support()
-                                .aria_label(format!("Column {} telemetry", idx + 1))
+                                .a11y_static_text(telemetry_text)
                                 .w_full()
                                 .min_w_0()
                                 .min_h(px(32.))
@@ -1358,7 +1396,7 @@ impl ShaleRootView {
                                         })
                                         .id(("arena-col-tps", idx))
                                         .test_support()
-                                        .aria_label(format!("Throughput {tps_str}"))
+                                        .a11y_static_text(format!("Throughput {tps_str}"))
                                         .child(tps_str),
                                 )
                                 .when(!layout.compact_telemetry, |this| {
@@ -1389,6 +1427,7 @@ impl ShaleRootView {
                         h_flex()
                             .id(SharedString::from(format!("arena-col-footer-{idx}")))
                             .test_support()
+                            .role(AccessRole::Group)
                             .aria_label(format!("Column {} actions", idx + 1))
                             .w_full()
                             .min_w_0()
@@ -1543,6 +1582,7 @@ impl ShaleRootView {
                             h_flex()
                                 .id(SharedString::from(format!("arena-col-nav-{idx}")))
                                 .test_support()
+                                .role(AccessRole::Button)
                                 .aria_label(format!("Jump to column {}: {model_label}", idx + 1))
                                 .track_focus(&nav_focus)
                                 .cursor_pointer()
@@ -1594,6 +1634,7 @@ impl ShaleRootView {
                 let empty_col = v_flex()
                     .id(SharedString::from(format!("arena-col-{idx}")))
                     .test_support()
+                    .role(AccessRole::Group)
                     .aria_label(format!("Arena slot {}: {model_label}", idx + 1))
                     .track_focus(&column_focus[idx])
                     .when(layout.horizontal_scroll, |this| {
@@ -1621,6 +1662,7 @@ impl ShaleRootView {
                             .child(
                                 h_flex()
                                     .id(SharedString::from(format!("arena-col-model-{idx}")))
+                                    .role(AccessRole::Button)
                                     .test_support()
                                     .aria_label(format!(
                                         "Choose model for slot {}: {model_label}",
@@ -1656,7 +1698,6 @@ impl ShaleRootView {
                                                 "arena-col-model-label-{idx}"
                                             )))
                                             .test_support()
-                                            .aria_label(model_label.clone())
                                             .flex_1()
                                             .min_w_0()
                                             .text_size(px(12.5))
@@ -1692,7 +1733,7 @@ impl ShaleRootView {
                                     })),
                             ),
                     )
-                    .child(self.render_arena_params_row(idx, &slot.params, None, p, cx))
+                    .child(self.render_arena_params_row(idx, &slot.params, None, p, window, cx))
                     .child(
                         v_flex()
                             .flex_1()
@@ -1840,6 +1881,7 @@ impl ShaleRootView {
                 h_flex()
                     .id("arena-context-bar")
                     .test_support()
+                    .role(AccessRole::Group)
                     .aria_label(format!(
                         "Continuing {} with {} messages of context",
                         point.title, point.message_count
@@ -1968,7 +2010,8 @@ impl ShaleRootView {
         let cols_viewport = div()
             .id("arena-columns-viewport")
             .test_support()
-            .aria_label("Arena columns viewport")
+            .role(AccessRole::Group)
+            .aria_label("Arena columns")
             .relative()
             .flex_1()
             .h_full()
@@ -1987,6 +2030,7 @@ impl ShaleRootView {
 
         v_flex()
             .id("shale-arena-view")
+            .role(AccessRole::Region)
             .test_support()
             .aria_label("Arena comparison mode")
             .flex_1()
@@ -2277,6 +2321,7 @@ fn render_arena_myers_diff(
 
     v_flex()
         .id(SharedString::from(format!("arena-diff-view-{col_idx}")))
+        .role(AccessRole::Group)
         .test_support()
         .aria_label(format!(
             "Myers diff vs {baseline_label}: +{added} -{removed} ({aligned_row_count} aligned rows)"

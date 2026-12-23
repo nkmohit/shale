@@ -35,6 +35,7 @@ use shale_core::{
 
 use crate::state::{ArtifactPaneState, ArtifactViewMode};
 use crate::theme::{ShaleFocusRingExt as _, ShalePalette, TintedRowColors, tabular_mono_features};
+use crate::views::a11y::{AccessRole, AccessibleElementExt as _, Orientation};
 use crate::views::model_markdown::model_markdown;
 use crate::views::rich_blocks::{
     BlockProgress, BoundedGenCache, render_mermaid_diagram_card_with_id_suffix,
@@ -448,6 +449,8 @@ impl ShaleRootView {
 
         let mut pane = h_flex()
             .id("shale-artifact-pane")
+            .role(AccessRole::Region)
+            .aria_label("Artifact pane")
             .test_support()
             .w(px(effective_w))
             .min_w(px(300.))
@@ -463,6 +466,10 @@ impl ShaleRootView {
         // Left-edge drag handle for resizing (360px–680px).
         let drag_handle = div()
             .id("artifact-pane-resize-handle")
+            .role(AccessRole::Splitter)
+            .aria_label("Resize artifact pane")
+            .aria_orientation(Orientation::Vertical)
+            .aria_numeric_value(f64::from(effective_w))
             .w(px(5.))
             .h_full()
             .flex_shrink_0()
@@ -713,6 +720,8 @@ impl ShaleRootView {
         left = left.child(
             div()
                 .id("artifact-pane-selector")
+                .role(AccessRole::Button)
+                .aria_expanded(self.state.artifact_pane.dropdown_open)
                 .test_support()
                 .aria_label(format!("Choose artifact, current: {title}"))
                 .track_focus(selector_focus)
@@ -760,6 +769,8 @@ impl ShaleRootView {
             left = left.child(
                 h_flex()
                     .id("artifact-pane-version-pill")
+                    .role(AccessRole::Group)
+                    .aria_label(format!("Version {current_version} of {version_count}"))
                     .test_support()
                     .gap(px(2.))
                     .items_center()
@@ -850,6 +861,8 @@ impl ShaleRootView {
     ) -> impl IntoElement {
         let mut list = v_flex()
             .id("artifact-pane-dropdown")
+            .role(AccessRole::ListBox)
+            .aria_label("Artifacts")
             .test_support()
             .w_full()
             .max_h(px(200.))
@@ -885,8 +898,10 @@ impl ShaleRootView {
                 list = list.child(
                     h_flex()
                         .id(SharedString::from(format!("artifact-dropdown-item-{idx}")))
-                        .test_support()
+                        .role(AccessRole::ListBoxOption)
                         .aria_label(history.title.clone())
+                        .aria_selected(is_selected)
+                        .test_support()
                         .track_focus(&row_focus)
                         .tab_index(0)
                         .tab_stop(true)
@@ -985,6 +1000,9 @@ impl ShaleRootView {
             .gap(px(6.));
 
         let mut modes = h_flex()
+            .id("artifact-view-modes")
+            .role(AccessRole::RadioGroup)
+            .aria_label("Artifact view")
             .gap(px(2.))
             .p(px(2.))
             .rounded(px(6.))
@@ -1178,6 +1196,7 @@ impl ShaleRootView {
         let row_style = CodeRowStyle {
             wrap,
             gutter_width: px(if total >= 1000 { 46.0 } else { 36.0 }),
+            shown,
             selected_range,
             selected_colors: selected_range.map(|_| SelectedLineColors::derive(p)),
             palette: p,
@@ -1198,7 +1217,7 @@ impl ShaleRootView {
                         .unwrap_or("");
                     let styled =
                         highlight_code_line(text, lang.as_ref(), p, row_style.line_colors(idx + 1));
-                    row_style.render(idx + 1, styled, cx)
+                    row_style.render(idx + 1, text, styled, cx)
                 }),
             )
             .size_full()
@@ -1229,7 +1248,7 @@ impl ShaleRootView {
                             } else {
                                 highlight_code_line(text, lang.as_ref(), p, colors)
                             };
-                            Some(row_style.render(idx + 1, styled, cx))
+                            Some(row_style.render(idx + 1, text, styled, cx))
                         })
                         .collect::<Vec<_>>()
                 }),
@@ -1250,6 +1269,8 @@ impl ShaleRootView {
 
         let scroll_area = div()
             .id("artifact-code-list")
+            .role(AccessRole::ListBox)
+            .aria_label("Source lines")
             .test_support()
             .key_context("ArtifactCode")
             .track_focus(&self.artifact_code_focus)
@@ -1354,6 +1375,7 @@ impl ShaleRootView {
                     .id(SharedString::from(format!(
                         "artifact-hunk-header-{hunk_idx}"
                     )))
+                    .a11y_static_text(hunk.header())
                     .test_support()
                     .w_full()
                     .px(px(10.))
@@ -1768,8 +1790,11 @@ fn mode_segment_button(
     p: ShalePalette,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let label = label.into();
     div()
         .id(id)
+        .a11y_radio(active)
+        .aria_label(label.clone())
         .test_support()
         .px(px(8.))
         .py(px(3.))
@@ -1796,7 +1821,7 @@ fn mode_segment_button(
         .whitespace_nowrap()
         .hover(|s| s.text_color(p.foreground))
         .on_click(on_click)
-        .child(label.into())
+        .child(label)
 }
 
 fn default_view_mode_for_revision(rev: &ArtifactRevision) -> ArtifactViewMode {
@@ -2447,6 +2472,8 @@ fn sync_text_list_state(list_state: &ListState, line_count: usize) {
 struct CodeRowStyle {
     wrap: bool,
     gutter_width: Pixels,
+    /// Number of rows that can be scrolled to.
+    shown: usize,
     selected_range: Option<(usize, usize)>,
     selected_colors: Option<SelectedLineColors>,
     palette: ShalePalette,
@@ -2464,6 +2491,7 @@ impl CodeRowStyle {
     fn render(
         &self,
         line_no: usize,
+        text: &str,
         styled: StyledText,
         cx: &mut Context<ShaleRootView>,
     ) -> AnyElement {
@@ -2473,6 +2501,12 @@ impl CodeRowStyle {
 
         h_flex()
             .id(SharedString::from(format!("artifact-line-{line_no}")))
+            .role(AccessRole::ListBoxOption)
+            .aria_label(format!("Line {line_no}"))
+            .aria_selected(is_selected)
+            // Rows off screen do not exist, so assistive technology cannot count them itself.
+            .aria_position_in_set(line_no)
+            .aria_size_of_set(self.shown)
             .test_support()
             .map(|row| {
                 if self.wrap {
@@ -2522,6 +2556,7 @@ impl CodeRowStyle {
             .child(
                 div()
                     .id(SharedString::from(format!("artifact-line-code-{line_no}")))
+                    .a11y_static_text(text.to_owned())
                     .test_support()
                     .map(|cell| {
                         if self.wrap {

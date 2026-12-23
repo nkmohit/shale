@@ -1,5 +1,6 @@
 //! The index status of a knowledge folder row, shared by Settings and the Inspector.
 
+use crate::views::a11y::AccessibleElementExt as _;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
@@ -60,7 +61,7 @@ impl ShaleRootView {
                                 div()
                                     .id(SharedString::from(format!("{id_prefix}-state-{idx}")))
                                     .test_support()
-                                    .aria_label(badge)
+                                    .a11y_static_text(badge)
                                     .text_color(badge_color)
                                     .child(badge),
                             )

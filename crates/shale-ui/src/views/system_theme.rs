@@ -1,5 +1,6 @@
 //! The "Match system" theme choice: one light and one dark theme that follow the system.
 
+use crate::views::a11y::AccessRole;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
@@ -99,6 +100,7 @@ impl ShaleRootView {
         h_flex()
             .id("settings-match-system-card")
             .test_support()
+            .role(AccessRole::Group)
             .aria_label("Match system appearance")
             .p(px(14.))
             .rounded(px(8.))
