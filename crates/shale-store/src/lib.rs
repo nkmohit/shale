@@ -13,6 +13,7 @@
 pub mod db;
 pub mod error;
 pub mod export;
+mod fts_text;
 pub mod import_chatgpt;
 pub mod importers;
 pub mod integrity;
@@ -48,7 +49,7 @@ pub use knowledge::{
     encode_semantic_vector, extract_pdf_text, format_cited_context, normalize_f32_vector,
     quantize_embedding,
 };
-pub use search::{SNIPPET_CLOSE, SNIPPET_OPEN};
+pub use search::{ReindexBatch, SNIPPET_CLOSE, SNIPPET_OPEN};
 pub use secrets::{MemorySecretStore, default_secret_store};
 
 #[cfg(feature = "system-keyring")]

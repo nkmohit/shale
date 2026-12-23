@@ -1218,6 +1218,10 @@ impl ShaleRootView {
                 use_knowledge: pending.use_knowledge,
             });
         }
+        if effect.repeat_global_search {
+            let cmd = self.state.repeat_global_search(50);
+            self.emit_command(cmd);
+        }
         if effect.open_quick_ask {
             cx.activate(true);
             window.activate_window();
