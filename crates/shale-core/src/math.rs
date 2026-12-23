@@ -12,7 +12,9 @@
 //!   (`\alpha`..`\Omega`), calculus/logic/set operators (`\sum`, `\int`, `\prod`,
 //!   `\infty`, `\approx`, `\le`, `\ge`, `\ne`, `\rightarrow`, `\forall`, `\exists`,
 //!   `\in`, `\partial`, `\nabla`, and more), accents, delimiters (`\left...\right`),
-//!   styled text (`\mathbb`, `\text`, `\mathrm`), and matrices
+//!   boxed results (`\boxed`), labels stacked over or under a base (`\overset`,
+//!   `\underbrace`, `\xrightarrow`), equation tags (`\tag`), styled text (`\mathbb`,
+//!   `\text`, `\mathrm`), and matrices
 //!   (`\begin{pmatrix}...\end{pmatrix}`, `bmatrix`, `Bmatrix`, `vmatrix`, `Vmatrix`,
 //!   `matrix`, `cases`, `aligned`).
 //! - Strict input, token, nesting-depth, and matrix-cell bounds with zero panics on
@@ -59,6 +61,10 @@ pub enum AccentKind {
     Dot,
     Ddot,
     Underline,
+    /// Horizontal brace above the expression (`\overbrace`).
+    Overbrace,
+    /// Horizontal brace below the expression (`\underbrace`).
+    Underbrace,
 }
 
 /// Surrounding delimiter style for matrix and alignment environments.
@@ -151,6 +157,17 @@ pub enum MathNode {
         style: MathStyle,
         body: Box<MathNode>,
     },
+    /// Framed expression (`\boxed{x}`).
+    Boxed(Box<MathNode>),
+    /// Base with labels centered above and/or below it (`\overset`, `\stackrel`,
+    /// `\underset`, `\xrightarrow[under]{over}`, `\underbrace{base}_{under}`).
+    Stacked {
+        base: Box<MathNode>,
+        over: Option<Box<MathNode>>,
+        under: Option<Box<MathNode>>,
+    },
+    /// Equation tag as displayed, parentheses included (`\tag{1}` is stored as `(1)`).
+    Tag(String),
     /// Unrecognized command or degraded malformed fragment preserved losslessly.
     RawFallback(String),
 }
@@ -432,6 +449,7 @@ impl MathNode {
             | Self::Identifier(s)
             | Self::Operator(s)
             | Self::Text(s)
+            | Self::Tag(s)
             | Self::RawFallback(s) => s.is_empty(),
             Self::Space(_) => false,
             Self::Superscript { base, sup } => base.is_empty() && sup.is_empty(),
@@ -447,7 +465,14 @@ impl MathNode {
             Self::Delimited { left, right, body } => {
                 left.is_empty() && right.is_empty() && body.is_empty()
             }
-            Self::Accent { body, .. } | Self::Styled { body, .. } => body.is_empty(),
+            Self::Accent { body, .. } | Self::Styled { body, .. } | Self::Boxed(body) => {
+                body.is_empty()
+            }
+            Self::Stacked { base, over, under } => {
+                base.is_empty()
+                    && over.as_ref().is_none_or(|label| label.is_empty())
+                    && under.as_ref().is_none_or(|label| label.is_empty())
+            }
             Self::Matrix { rows, .. } => rows.is_empty(),
         }
     }
@@ -462,6 +487,7 @@ impl MathNode {
             | Self::Operator(_)
             | Self::Text(_)
             | Self::Space(_)
+            | Self::Tag(_)
             | Self::RawFallback(_) => 1,
             Self::Superscript { base, sup } => 1 + base.node_count() + sup.node_count(),
             Self::Subscript { base, sub } => 1 + base.node_count() + sub.node_count(),
@@ -477,7 +503,13 @@ impl MathNode {
             }
             Self::Delimited { body, .. }
             | Self::Accent { body, .. }
-            | Self::Styled { body, .. } => 1 + body.node_count(),
+            | Self::Styled { body, .. }
+            | Self::Boxed(body) => 1 + body.node_count(),
+            Self::Stacked { base, over, under } => {
+                1 + base.node_count()
+                    + over.as_ref().map_or(0, |label| label.node_count())
+                    + under.as_ref().map_or(0, |label| label.node_count())
+            }
             Self::Matrix { rows, .. } => {
                 1 + rows
                     .iter()
@@ -486,6 +518,13 @@ impl MathNode {
                     .sum::<usize>()
             }
         }
+    }
+
+    /// Returns `true` for relations, arrows, and binary operators that are set with space on
+    /// both sides. Lets native layouts pad the same operators as [`Self::render_unicode`].
+    #[must_use]
+    pub fn is_spaced_operator(&self) -> bool {
+        spacing_operator(self).is_some_and(is_spaced_binary_operator)
     }
 
     /// Renders this AST into crisp Unicode/ASCII pretty-text suitable for inline fallbacks,
@@ -515,8 +554,37 @@ impl MathNode {
                     item.write_unicode(out);
                 }
             }
-            Self::Number(s) | Self::Identifier(s) | Self::Text(s) | Self::RawFallback(s) => {
+            Self::Number(s)
+            | Self::Identifier(s)
+            | Self::Text(s)
+            | Self::Tag(s)
+            | Self::RawFallback(s) => {
                 out.push_str(s);
+            }
+            // Plain text has no frame, so only the framed content is written.
+            Self::Boxed(body) => body.write_unicode(out),
+            Self::Stacked { base, over, under } => {
+                let base_text = base.render_unicode();
+                // Braced bases already group themselves; see the brace accents below.
+                let is_grouped = matches!(
+                    base.as_ref(),
+                    Self::Delimited { .. }
+                        | Self::Accent {
+                            kind: AccentKind::Overbrace | AccentKind::Underbrace,
+                            ..
+                        }
+                );
+                if is_grouped {
+                    out.push_str(&base_text);
+                } else {
+                    write_grouped(&base_text, out);
+                }
+                if let Some(label) = under {
+                    write_subscript(label, out);
+                }
+                if let Some(label) = over {
+                    write_superscript(label, out);
+                }
             }
             Self::Operator(op) => {
                 out.push_str(op);
@@ -592,7 +660,10 @@ impl MathNode {
             }
             Self::Accent { kind, body } => {
                 let inner = body.render_unicode();
-                if inner.chars().count() == 1 {
+                if matches!(kind, AccentKind::Overbrace | AccentKind::Underbrace) {
+                    // Parentheses keep the extent of the brace visible: `(x + y)ₙ`.
+                    write_grouped(&inner, out);
+                } else if inner.chars().count() == 1 {
                     out.push_str(&inner);
                     out.push(accent_combining_char(*kind));
                 } else {
@@ -632,6 +703,8 @@ impl MathNode {
                             out.push_str(&inner);
                             out.push(')');
                         }
+                        // Written by the brace branch above.
+                        AccentKind::Overbrace | AccentKind::Underbrace => {}
                     }
                 }
             }
@@ -682,6 +755,8 @@ fn accent_combining_char(kind: AccentKind) -> char {
         AccentKind::Dot => '\u{0307}',
         AccentKind::Ddot => '\u{0308}',
         AccentKind::Underline => '\u{0332}',
+        AccentKind::Overbrace => '\u{23DE}',
+        AccentKind::Underbrace => '\u{23DF}',
     }
 }
 
@@ -839,6 +914,17 @@ fn write_subscript(sub: &MathNode, out: &mut String) {
     }
 }
 
+/// Writes `text`, wrapped in parentheses when it consists of several spaced terms.
+fn write_grouped(text: &str, out: &mut String) {
+    if text.contains(' ') {
+        out.push('(');
+        out.push_str(text);
+        out.push(')');
+    } else {
+        out.push_str(text);
+    }
+}
+
 fn needs_frac_parens(node: &MathNode, rendered: &str) -> bool {
     if rendered.is_empty() {
         return false;
@@ -866,6 +952,8 @@ fn needs_radical_parens(node: &MathNode, rendered: &str) -> bool {
 }
 
 fn is_spaced_binary_operator(op: &str) -> bool {
+    // A negated operator is spaced like the operator that it negates.
+    let op = op.strip_suffix(COMBINING_SLASH).unwrap_or(op);
     matches!(
         op,
         "+" | "-"
@@ -912,6 +1000,109 @@ fn is_spaced_binary_operator(op: &str) -> bool {
             | "≪"
             | "≫"
             | "∖"
+            | "∣"
+            | "∤"
+            | "∦"
+            | "≜"
+            | "≔"
+            | "≕"
+            | "≐"
+            | "≍"
+            | "≊"
+            | "∽"
+            | "≦"
+            | "≧"
+            | "≨"
+            | "≩"
+            | "⪇"
+            | "⪈"
+            | "≮"
+            | "≯"
+            | "≰"
+            | "≱"
+            | "≲"
+            | "≳"
+            | "≶"
+            | "≷"
+            | "≺"
+            | "≻"
+            | "⪯"
+            | "⪰"
+            | "⊀"
+            | "⊁"
+            | "≁"
+            | "≄"
+            | "≇"
+            | "≉"
+            | "≢"
+            | "∌"
+            | "⊄"
+            | "⊅"
+            | "⊈"
+            | "⊉"
+            | "⊊"
+            | "⊋"
+            | "⊏"
+            | "⊐"
+            | "⊑"
+            | "⊒"
+            | "⊣"
+            | "⊩"
+            | "⊬"
+            | "⊭"
+            | "⊲"
+            | "⊳"
+            | "⊴"
+            | "⊵"
+            | "⋈"
+            | "⟶"
+            | "⟵"
+            | "⟷"
+            | "⟹"
+            | "⟸"
+            | "⟺"
+            | "⟼"
+            | "↩"
+            | "↪"
+            | "↠"
+            | "↞"
+            | "↣"
+            | "↢"
+            | "⇝"
+            | "⇀"
+            | "⇁"
+            | "↼"
+            | "↽"
+            | "⇌"
+            | "⇋"
+            | "⇄"
+            | "⇆"
+            | "⇉"
+            | "⇇"
+            | "↮"
+            | "↛"
+            | "↚"
+            | "⇏"
+            | "⇍"
+            | "⇎"
+            | "⇛"
+            | "⇚"
+            | "⋄"
+            | "†"
+            | "‡"
+            | "⊖"
+            | "⊘"
+            | "⊎"
+            | "⊔"
+            | "⊓"
+            | "⨿"
+            | "≀"
+            | "⋉"
+            | "⋊"
+            | "⊞"
+            | "⊟"
+            | "⊠"
+            | "⊡"
     )
 }
 
@@ -927,6 +1118,13 @@ fn is_prefix_big_operator(node: &MathNode) -> bool {
                 | "∐"
                 | "⋃"
                 | "⋂"
+                | "⨁"
+                | "⨂"
+                | "⨀"
+                | "⨄"
+                | "⨆"
+                | "⋁"
+                | "⋀"
                 | "lim"
                 | "limsup"
                 | "liminf"
@@ -953,7 +1151,30 @@ fn is_prefix_big_operator(node: &MathNode) -> bool {
         ),
         MathNode::Subscript { base, .. }
         | MathNode::Superscript { base, .. }
-        | MathNode::SubSuperscript { base, .. } => is_prefix_big_operator(base),
+        | MathNode::SubSuperscript { base, .. }
+        | MathNode::Stacked { base, .. } => is_prefix_big_operator(base),
+        _ => false,
+    }
+}
+
+/// Returns the operator that decides the spacing around `node`, looking through labels stacked
+/// on it so that `\overset{def}{=}` and `\xrightarrow{f}` are spaced like `=` and `→`.
+fn spacing_operator(node: &MathNode) -> Option<&str> {
+    match node {
+        MathNode::Operator(op) => Some(op),
+        MathNode::Stacked { base, .. } => spacing_operator(base),
+        _ => None,
+    }
+}
+
+/// Returns `true` for nodes that must not run into their neighbors. The lexer drops source
+/// whitespace, so an unknown command would otherwise read as `A\cmdB`.
+fn is_isolated_atom(node: &MathNode) -> bool {
+    match node {
+        MathNode::RawFallback(_) | MathNode::Boxed(_) | MathNode::Tag(_) => true,
+        MathNode::Subscript { base, .. }
+        | MathNode::Superscript { base, .. }
+        | MathNode::SubSuperscript { base, .. } => is_isolated_atom(base),
         _ => false,
     }
 }
@@ -977,21 +1198,24 @@ fn needs_space_between(prev_prev: Option<&MathNode>, prev: &MathNode, next: &Mat
     if is_open_punct(prev) || is_close_or_punct(next) {
         return false;
     }
-    if let MathNode::Operator(op) = prev {
+    if (is_isolated_atom(prev) && !is_open_punct(next)) || is_isolated_atom(next) {
+        // `\text{Answer: }` carries its own space verbatim.
+        let already_spaced = matches!(prev, MathNode::Text(t) if t.ends_with(char::is_whitespace))
+            || matches!(next, MathNode::Text(t) if t.starts_with(char::is_whitespace));
+        return !already_spaced;
+    }
+    if let Some(op) = spacing_operator(prev) {
         if op == "," || op == ";" {
             return true;
         }
         // Unary sign (at start of row or right after another operator / opening delimiter)
         // attaches directly to its operand: `-x`, `= -1`, `(-x)`.
         if is_unary_sign(op) {
-            let preceded_by_operator_or_open = match prev_prev {
-                None => true,
-                Some(MathNode::Operator(p)) => {
-                    is_spaced_binary_operator(p)
-                        || matches!(p.as_str(), "(" | "[" | "{" | "," | ";" | ":")
-                }
-                _ => false,
-            };
+            let preceded_by_operator_or_open = prev_prev.is_none_or(|node| {
+                spacing_operator(node).is_some_and(|p| {
+                    is_spaced_binary_operator(p) || matches!(p, "(" | "[" | "{" | "," | ";" | ":")
+                })
+            });
             if preceded_by_operator_or_open {
                 return false;
             }
@@ -1000,9 +1224,7 @@ fn needs_space_between(prev_prev: Option<&MathNode>, prev: &MathNode, next: &Mat
             return true;
         }
     }
-    if let MathNode::Operator(op) = next
-        && is_spaced_binary_operator(op)
-    {
+    if next.is_spaced_operator() {
         return true;
     }
     is_prefix_big_operator(prev) && !is_open_punct(next)
@@ -1249,9 +1471,14 @@ fn tokenize(input: &str) -> (Vec<Token>, bool) {
                     let name = input.get(cmd_start..cmd_end).unwrap_or("").to_owned();
                     let is_text_cmd = matches!(
                         name.as_str(),
-                        "text" | "textrm" | "textbf" | "textit" | "operatorname"
+                        "text" | "textrm" | "textbf" | "textit" | "operatorname" | "tag"
                     );
+                    let is_tag = name == "tag";
                     tokens.push(Token::Command(name));
+                    if is_tag && matches!(chars.peek(), Some(&(_, '*'))) {
+                        chars.next();
+                        tokens.push(Token::Operator("*".to_owned()));
+                    }
 
                     // For `\text{...}` preserve spaces verbatim inside the braced argument.
                     if is_text_cmd {
@@ -1263,11 +1490,16 @@ fn tokenize(input: &str) -> (Vec<Token>, bool) {
                             }
                         }
                         if matches!(chars.peek(), Some(&(_, '{'))) {
+                            let group_start = chars.clone();
                             chars.next(); // consume '{'
                             let mut depth = 1usize;
                             let mut buf = String::new();
+                            let mut has_command = false;
                             for (_, tc) in chars.by_ref() {
-                                if tc == '{' {
+                                if is_tag && tc == '\\' {
+                                    has_command = true;
+                                    break;
+                                } else if tc == '{' {
                                     depth += 1;
                                     buf.push(tc);
                                 } else if tc == '}' {
@@ -1280,7 +1512,12 @@ fn tokenize(input: &str) -> (Vec<Token>, bool) {
                                     buf.push(tc);
                                 }
                             }
-                            tokens.push(Token::RawTextArg(buf));
+                            if has_command {
+                                // `\tag{$\ast$}` holds math, so lex the group normally.
+                                chars = group_start;
+                            } else {
+                                tokens.push(Token::RawTextArg(buf));
+                            }
                         }
                     }
                 } else {
@@ -1488,10 +1725,91 @@ impl<'a> Parser<'a> {
                     .push("missing required LaTeX argument".to_owned());
                 MathNode::Row(Vec::new())
             }
-            _ => self
-                .parse_atom()
-                .unwrap_or_else(|| MathNode::Row(Vec::new())),
+            _ => {
+                // Unbraced arguments nest too (`\not\not\not...`), so they count toward the
+                // depth limit; braced ones are counted by `parse_sequence`.
+                self.depth += 1;
+                let atom = self.parse_atom();
+                self.depth = self.depth.saturating_sub(1);
+                atom.unwrap_or_else(|| MathNode::Row(Vec::new()))
+            }
         }
+    }
+
+    /// Parses an optional `[...]` argument of `\cmd`, if one follows.
+    fn parse_optional_arg(&mut self, cmd: &str) -> Option<Box<MathNode>> {
+        if !matches!(self.peek(), Some(Token::LBracket)) {
+            return None;
+        }
+        self.next(); // consume '['
+        let node = self.parse_sequence(&[StopCondition::RBracket]);
+        if matches!(self.peek(), Some(Token::RBracket)) {
+            self.next();
+        } else {
+            self.warnings.push(format!("unclosed '[' in \\{cmd}"));
+        }
+        Some(Box::new(node))
+    }
+
+    /// Consumes a `{...}` argument that is never displayed, such as a label key or color name.
+    fn skip_braced_arg(&mut self) {
+        if matches!(self.peek(), Some(Token::LBrace)) {
+            let _ = self.parse_group_as_plain_string();
+        }
+    }
+
+    /// Consumes the `[model]{name}` arguments of `\color` and `\textcolor`.
+    fn skip_color_spec(&mut self, cmd: &str) {
+        let _ = self.parse_optional_arg(cmd);
+        self.skip_braced_arg();
+    }
+
+    /// Parses `\underbrace{body}_{label}` or `\overbrace{body}^{label}`. Scripts on a brace are
+    /// labels centered on it rather than ordinary sub/superscripts.
+    fn parse_brace(&mut self, kind: AccentKind) -> MathNode {
+        let brace = MathNode::Accent {
+            kind,
+            body: Box::new(self.parse_required_arg()),
+        };
+        match self.parse_scripts(brace) {
+            MathNode::Subscript { base, sub } => MathNode::Stacked {
+                base,
+                over: None,
+                under: Some(sub),
+            },
+            MathNode::Superscript { base, sup } => MathNode::Stacked {
+                base,
+                over: Some(sup),
+                under: None,
+            },
+            MathNode::SubSuperscript { base, sub, sup } => MathNode::Stacked {
+                base,
+                over: Some(sup),
+                under: Some(sub),
+            },
+            unlabeled => unlabeled,
+        }
+    }
+
+    /// Parses the argument of `\tag{...}` (shown in parentheses) or `\tag*{...}` (shown as is).
+    fn parse_tag(&mut self) -> MathNode {
+        let starred = matches!(self.peek(), Some(Token::Operator(op)) if op == "*");
+        if starred {
+            self.next();
+        }
+        let label = if let Some(Token::RawTextArg(raw)) = self.peek() {
+            self.next();
+            raw.clone()
+        } else {
+            self.parse_required_arg().render_unicode()
+        };
+        // Tags are set in text mode, where `$` only switches to math and is not displayed.
+        let label = label.replace('$', "");
+        MathNode::Tag(if starred || label.is_empty() {
+            label
+        } else {
+            format!("({label})")
+        })
     }
 
     fn parse_braced_group(&mut self) -> MathNode {
@@ -1584,18 +1902,7 @@ impl<'a> Parser<'a> {
 
             // Roots
             "sqrt" => {
-                let index = if matches!(self.peek(), Some(Token::LBracket)) {
-                    self.next(); // consume '['
-                    let idx_node = self.parse_sequence(&[StopCondition::RBracket]);
-                    if matches!(self.peek(), Some(Token::RBracket)) {
-                        self.next();
-                    } else {
-                        self.warnings.push("unclosed '[' in \\sqrt".to_owned());
-                    }
-                    Some(Box::new(idx_node))
-                } else {
-                    None
-                };
+                let index = self.parse_optional_arg(cmd);
                 let radicand = Box::new(self.parse_required_arg());
                 Some(MathNode::Radical { index, radicand })
             }
@@ -1712,6 +2019,57 @@ impl<'a> Parser<'a> {
                 body: Box::new(self.parse_required_arg()),
             }),
 
+            // Frames, stacked labels, and braces
+            "boxed" => Some(MathNode::Boxed(Box::new(self.parse_required_arg()))),
+            "overset" | "stackrel" => {
+                let over = Some(Box::new(self.parse_required_arg()));
+                let base = Box::new(self.parse_required_arg());
+                Some(MathNode::Stacked {
+                    base,
+                    over,
+                    under: None,
+                })
+            }
+            "underset" => {
+                let under = Some(Box::new(self.parse_required_arg()));
+                let base = Box::new(self.parse_required_arg());
+                Some(MathNode::Stacked {
+                    base,
+                    over: None,
+                    under,
+                })
+            }
+            "overbrace" => Some(self.parse_brace(AccentKind::Overbrace)),
+            "underbrace" => Some(self.parse_brace(AccentKind::Underbrace)),
+
+            // Negation, applied to the next symbol
+            "not" => Some(negate(self.parse_required_arg())),
+
+            // Strikes and colors have no Unicode equivalent, so the body passes through.
+            "cancel" | "bcancel" | "xcancel" => Some(self.parse_required_arg()),
+            "textcolor" => {
+                self.skip_color_spec(cmd);
+                Some(self.parse_required_arg())
+            }
+            // `\color{red}` switches the color of whatever follows, braced or not.
+            "color" => {
+                self.skip_color_spec(cmd);
+                None
+            }
+
+            // Equation numbering
+            "tag" => Some(self.parse_tag()),
+            "label" => {
+                self.skip_braced_arg();
+                None
+            }
+
+            // Punctuation colon: `f \colon A \to B` reads `f: A → B`.
+            "colon" => Some(MathNode::Row(vec![
+                MathNode::Operator(":".to_owned()),
+                MathNode::Space(MathSpace::Thin),
+            ])),
+
             // Spacing commands
             "!" => Some(MathNode::Space(MathSpace::Negative)),
             "," => Some(MathNode::Space(MathSpace::Thin)),
@@ -1723,7 +2081,8 @@ impl<'a> Parser<'a> {
             // Display/sizing hints (no visual node needed)
             "limits" | "nolimits" | "displaystyle" | "textstyle" | "scriptstyle"
             | "scriptscriptstyle" | "big" | "Big" | "bigg" | "Bigg" | "bigl" | "bigr" | "Bigl"
-            | "Bigr" | "biggl" | "biggr" | "Biggl" | "Biggr" | "notag" | "nonumber" => None,
+            | "Bigr" | "biggl" | "biggr" | "Biggl" | "Biggr" | "bigm" | "Bigm" | "biggm"
+            | "Biggm" | "middle" | "notag" | "nonumber" => None,
 
             // Escaped literal characters
             "$" => Some(MathNode::Text("$".to_owned())),
@@ -1743,6 +2102,14 @@ impl<'a> Parser<'a> {
                     Some(MathNode::Operator(sym.to_owned()))
                 } else if is_named_function(other) {
                     Some(MathNode::Operator(other.to_owned()))
+                } else if let Some(arrow) = lookup_extensible_arrow(other) {
+                    let under = self.parse_optional_arg(other);
+                    let over = Some(Box::new(self.parse_required_arg()));
+                    Some(MathNode::Stacked {
+                        base: Box::new(MathNode::Operator(arrow.to_owned())),
+                        over,
+                        under,
+                    })
                 } else {
                     Some(MathNode::RawFallback(format!("\\{other}")))
                 }
@@ -1761,17 +2128,11 @@ impl<'a> Parser<'a> {
             Token::Ident(s) if s == "." => String::new(),
             Token::Ident(s) => s.clone(),
             Token::Command(c) => match c.as_str() {
-                "{" | "lbrace" => "{".to_owned(),
-                "}" | "rbrace" => "}".to_owned(),
-                "|" | "Vert" => "‖".to_owned(),
-                "vert" => "|".to_owned(),
-                "langle" => "⟨".to_owned(),
-                "rangle" => "⟩".to_owned(),
-                "lfloor" => "⌊".to_owned(),
-                "rfloor" => "⌋".to_owned(),
-                "lceil" => "⌈".to_owned(),
-                "rceil" => "⌉".to_owned(),
-                _ => format!("\\{c}"),
+                "{" => "{".to_owned(),
+                "}" => "}".to_owned(),
+                "|" => "‖".to_owned(),
+                other => lookup_operator_symbol(other)
+                    .map_or_else(|| format!("\\{other}"), str::to_owned),
             },
             other => token_fallback_text(other),
         }
@@ -1911,6 +2272,70 @@ fn combine_scripts(base: MathNode, sub: Option<MathNode>, sup: Option<MathNode>)
     }
 }
 
+/// Combining long solidus overlay, which strikes through the preceding character.
+const COMBINING_SLASH: char = '\u{0338}';
+
+/// Applies `\not` to `node`. As in TeX, only the first symbol of a group is struck.
+fn negate(node: MathNode) -> MathNode {
+    match node {
+        MathNode::Operator(op) => MathNode::Operator(negate_symbol(&op)),
+        MathNode::Identifier(ident) => MathNode::Identifier(negate_symbol(&ident)),
+        MathNode::Number(number) => MathNode::Number(negate_symbol(&number)),
+        MathNode::Text(text) => MathNode::Text(negate_symbol(&text)),
+        MathNode::Row(mut items) => {
+            if let Some(first) = items.first_mut() {
+                let symbol = std::mem::replace(first, MathNode::Row(Vec::new()));
+                *first = negate(symbol);
+            }
+            MathNode::Row(items)
+        }
+        other => other,
+    }
+}
+
+/// Strikes the first character of `symbol`, using the precomposed Unicode character where one
+/// exists because fonts draw it better than a combining overlay.
+fn negate_symbol(symbol: &str) -> String {
+    let mut chars = symbol.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let rest = chars.as_str();
+    let precomposed = match first {
+        '=' => '≠',
+        '<' => '≮',
+        '>' => '≯',
+        '≤' => '≰',
+        '≥' => '≱',
+        '∈' => '∉',
+        '∋' => '∌',
+        '∃' => '∄',
+        '∣' | '|' => '∤',
+        '∥' | '‖' => '∦',
+        '∼' => '≁',
+        '≃' => '≄',
+        '≅' => '≇',
+        '≈' => '≉',
+        '≡' => '≢',
+        '≺' => '⊀',
+        '≻' => '⊁',
+        '⊂' => '⊄',
+        '⊃' => '⊅',
+        '⊆' => '⊈',
+        '⊇' => '⊉',
+        '⊢' => '⊬',
+        '⊨' => '⊭',
+        '→' => '↛',
+        '←' => '↚',
+        '↔' => '↮',
+        '⇒' => '⇏',
+        '⇐' => '⇍',
+        '⇔' => '⇎',
+        _ => return format!("{first}{COMBINING_SLASH}{rest}"),
+    };
+    format!("{precomposed}{rest}")
+}
+
 fn token_fallback_text(tok: &Token) -> String {
     match tok {
         Token::Command(c) => format!("\\{c}"),
@@ -1988,6 +2413,23 @@ fn lookup_greek(cmd: &str) -> Option<&'static str> {
     }
 }
 
+/// Arrows that stretch to fit a label: `\xrightarrow[under]{over}`.
+fn lookup_extensible_arrow(cmd: &str) -> Option<&'static str> {
+    match cmd {
+        "xrightarrow" => Some("→"),
+        "xleftarrow" => Some("←"),
+        "xleftrightarrow" => Some("↔"),
+        "xRightarrow" => Some("⇒"),
+        "xLeftarrow" => Some("⇐"),
+        "xLeftrightarrow" => Some("⇔"),
+        "xmapsto" => Some("↦"),
+        "xhookrightarrow" => Some("↪"),
+        "xhookleftarrow" => Some("↩"),
+        "xrightleftharpoons" => Some("⇌"),
+        _ => None,
+    }
+}
+
 fn lookup_operator_symbol(cmd: &str) -> Option<&'static str> {
     match cmd {
         // Calculus & big operators
@@ -2000,6 +2442,13 @@ fn lookup_operator_symbol(cmd: &str) -> Option<&'static str> {
         "oint" => Some("∮"),
         "bigcup" => Some("⋃"),
         "bigcap" => Some("⋂"),
+        "bigoplus" => Some("⨁"),
+        "bigotimes" => Some("⨂"),
+        "bigodot" => Some("⨀"),
+        "biguplus" => Some("⨄"),
+        "bigsqcup" => Some("⨆"),
+        "bigvee" => Some("⋁"),
+        "bigwedge" => Some("⋀"),
         "partial" => Some("∂"),
         "nabla" => Some("∇"),
         "infty" => Some("∞"),
@@ -2016,6 +2465,41 @@ fn lookup_operator_symbol(cmd: &str) -> Option<&'static str> {
         "ll" => Some("≪"),
         "gg" => Some("≫"),
         "ne" | "neq" => Some("≠"),
+        "lt" => Some("<"),
+        "gt" => Some(">"),
+        "leqq" => Some("≦"),
+        "geqq" => Some("≧"),
+        "lneq" => Some("⪇"),
+        "gneq" => Some("⪈"),
+        "lneqq" => Some("≨"),
+        "gneqq" => Some("≩"),
+        "nless" => Some("≮"),
+        "ngtr" => Some("≯"),
+        "nleq" | "nleqslant" => Some("≰"),
+        "ngeq" | "ngeqslant" => Some("≱"),
+        "lesssim" => Some("≲"),
+        "gtrsim" => Some("≳"),
+        "lessgtr" => Some("≶"),
+        "gtrless" => Some("≷"),
+        "prec" => Some("≺"),
+        "succ" => Some("≻"),
+        "preceq" => Some("⪯"),
+        "succeq" => Some("⪰"),
+        "nprec" => Some("⊀"),
+        "nsucc" => Some("⊁"),
+        "nsim" => Some("≁"),
+        "ncong" => Some("≇"),
+        "approxeq" => Some("≊"),
+        "backsim" => Some("∽"),
+        "asymp" => Some("≍"),
+        "doteq" => Some("≐"),
+        "triangleq" => Some("≜"),
+        "coloneqq" | "coloneq" => Some("≔"),
+        "eqqcolon" | "eqcolon" => Some("≕"),
+        "mid" => Some("∣"),
+        "nmid" => Some("∤"),
+        "nparallel" => Some("∦"),
+        "bowtie" => Some("⋈"),
 
         // Arithmetic & binary operators
         "pm" => Some("±"),
@@ -2034,6 +2518,24 @@ fn lookup_operator_symbol(cmd: &str) -> Option<&'static str> {
         "oplus" => Some("⊕"),
         "otimes" => Some("⊗"),
         "odot" => Some("⊙"),
+        "ominus" => Some("⊖"),
+        "oslash" => Some("⊘"),
+        "boxplus" => Some("⊞"),
+        "boxminus" => Some("⊟"),
+        "boxtimes" => Some("⊠"),
+        "boxdot" => Some("⊡"),
+        "uplus" => Some("⊎"),
+        "sqcup" => Some("⊔"),
+        "sqcap" => Some("⊓"),
+        "amalg" => Some("⨿"),
+        "wr" => Some("≀"),
+        "ltimes" => Some("⋉"),
+        "rtimes" => Some("⋊"),
+        "diamond" => Some("⋄"),
+        "dagger" | "dag" => Some("†"),
+        "ddagger" | "ddag" => Some("‡"),
+        "dotsb" | "dotsm" | "dotsi" => Some("⋯"),
+        "dotsc" | "dotso" => Some("…"),
 
         // Arrows
         "rightarrow" | "to" => Some("→"),
@@ -2049,6 +2551,43 @@ fn lookup_operator_symbol(cmd: &str) -> Option<&'static str> {
         "searrow" => Some("↘"),
         "longrightarrow" => Some("⟶"),
         "longleftarrow" => Some("⟵"),
+        "longleftrightarrow" => Some("⟷"),
+        "Longrightarrow" => Some("⟹"),
+        "Longleftarrow" => Some("⟸"),
+        "Longleftrightarrow" => Some("⟺"),
+        "longmapsto" => Some("⟼"),
+        "impliedby" => Some("⇐"),
+        "updownarrow" => Some("↕"),
+        "Uparrow" => Some("⇑"),
+        "Downarrow" => Some("⇓"),
+        "Updownarrow" => Some("⇕"),
+        "nwarrow" => Some("↖"),
+        "swarrow" => Some("↙"),
+        "hookrightarrow" => Some("↪"),
+        "hookleftarrow" => Some("↩"),
+        "twoheadrightarrow" => Some("↠"),
+        "twoheadleftarrow" => Some("↞"),
+        "rightarrowtail" => Some("↣"),
+        "leftarrowtail" => Some("↢"),
+        "rightsquigarrow" | "leadsto" => Some("⇝"),
+        "rightharpoonup" => Some("⇀"),
+        "rightharpoondown" => Some("⇁"),
+        "leftharpoonup" => Some("↼"),
+        "leftharpoondown" => Some("↽"),
+        "rightleftharpoons" => Some("⇌"),
+        "leftrightharpoons" => Some("⇋"),
+        "rightleftarrows" => Some("⇄"),
+        "leftrightarrows" => Some("⇆"),
+        "rightrightarrows" => Some("⇉"),
+        "leftleftarrows" => Some("⇇"),
+        "nrightarrow" => Some("↛"),
+        "nleftarrow" => Some("↚"),
+        "nleftrightarrow" => Some("↮"),
+        "nRightarrow" => Some("⇏"),
+        "nLeftarrow" => Some("⇍"),
+        "nLeftrightarrow" => Some("⇎"),
+        "Rrightarrow" => Some("⇛"),
+        "Lleftarrow" => Some("⇚"),
 
         // Logic & quantifiers
         "forall" => Some("∀"),
@@ -2060,25 +2599,42 @@ fn lookup_operator_symbol(cmd: &str) -> Option<&'static str> {
         "top" => Some("⊤"),
         "bot" | "perp" => Some("⊥"),
         "vdash" => Some("⊢"),
-        "models" => Some("⊨"),
+        "models" | "vDash" => Some("⊨"),
+        "dashv" => Some("⊣"),
+        "Vdash" => Some("⊩"),
+        "nvdash" => Some("⊬"),
+        "nvDash" => Some("⊭"),
         "therefore" => Some("∴"),
         "because" => Some("∵"),
 
         // Set theory
         "in" => Some("∈"),
         "notin" => Some("∉"),
-        "ni" => Some("∋"),
+        "ni" | "owns" => Some("∋"),
         "subset" => Some("⊂"),
         "supset" => Some("⊃"),
         "subseteq" => Some("⊆"),
         "supseteq" => Some("⊇"),
+        "nsubseteq" => Some("⊈"),
+        "nsupseteq" => Some("⊉"),
+        "subsetneq" => Some("⊊"),
+        "supsetneq" => Some("⊋"),
+        "sqsubset" => Some("⊏"),
+        "sqsupset" => Some("⊐"),
+        "sqsubseteq" => Some("⊑"),
+        "sqsupseteq" => Some("⊒"),
+        "vartriangleleft" => Some("⊲"),
+        "vartriangleright" => Some("⊳"),
+        "trianglelefteq" => Some("⊴"),
+        "trianglerighteq" => Some("⊵"),
+        "complement" => Some("∁"),
         "cup" => Some("∪"),
         "cap" => Some("∩"),
         "emptyset" | "varnothing" => Some("∅"),
-        "setminus" => Some("∖"),
+        "setminus" | "smallsetminus" | "backslash" => Some("∖"),
 
         // Misc math symbols & delimiters
-        "hbar" => Some("ℏ"),
+        "hbar" | "hslash" => Some("ℏ"),
         "ell" => Some("ℓ"),
         "Re" => Some("ℜ"),
         "Im" => Some("ℑ"),
@@ -2086,6 +2642,27 @@ fn lookup_operator_symbol(cmd: &str) -> Option<&'static str> {
         "aleph" => Some("ℵ"),
         "angle" => Some("∠"),
         "triangle" => Some("△"),
+        "triangleleft" => Some("◁"),
+        "triangleright" => Some("▷"),
+        "square" | "Box" => Some("□"),
+        "blacksquare" => Some("■"),
+        "lozenge" => Some("◊"),
+        "checkmark" => Some("✓"),
+        "bigstar" => Some("★"),
+        "clubsuit" => Some("♣"),
+        "diamondsuit" => Some("♢"),
+        "heartsuit" => Some("♡"),
+        "spadesuit" => Some("♠"),
+        "flat" => Some("♭"),
+        "natural" => Some("♮"),
+        "sharp" => Some("♯"),
+        "measuredangle" => Some("∡"),
+        "surd" => Some("√"),
+        "imath" => Some("ı"),
+        "jmath" => Some("ȷ"),
+        "beth" => Some("ℶ"),
+        "gimel" => Some("ℷ"),
+        "mho" => Some("℧"),
         "parallel" => Some("∥"),
         "degree" => Some("°"),
         "prime" => Some("′"),
@@ -2095,8 +2672,12 @@ fn lookup_operator_symbol(cmd: &str) -> Option<&'static str> {
         "rfloor" => Some("⌋"),
         "lceil" => Some("⌈"),
         "rceil" => Some("⌉"),
-        "vert" => Some("|"),
-        "Vert" => Some("‖"),
+        "lbrace" => Some("{"),
+        "rbrace" => Some("}"),
+        "lbrack" => Some("["),
+        "rbrack" => Some("]"),
+        "vert" | "lvert" | "rvert" => Some("|"),
+        "Vert" | "lVert" | "rVert" => Some("‖"),
         _ => None,
     }
 }

@@ -263,6 +263,41 @@ fn hover_revealed_message_actions_and_user_header_edit_branch(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+fn native_math_boxes_stacked_labels_and_tags_render_without_raw_latex(cx: &mut TestAppContext) {
+    let mut state = shale_ui::demo_math_mermaid_state();
+    let conv_id = state.active_tree.as_ref().unwrap().conversation().id;
+    let parent_id = state.active_messages().last().map(|m| m.id);
+    let math = shale_core::Message::assistant(
+        conv_id,
+        parent_id,
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "Bayes:\n\n$$P(A \\mid B) = \\boxed{\\frac{1}{2}} \\tag{1}$$\n\nLabels:\n\n$$\\underbrace{x+y}_{n} \\overset{def}{=} \\overbrace{a+b}^{m} \\xrightarrow[g]{f} \\customcmd z$$",
+        MessageStatus::Complete,
+    );
+    if let Some(tree) = &mut state.active_tree {
+        let _ = tree.insert_message(math);
+    }
+
+    let (handle, view, _) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        let scroller = view.read(cx).scroller().clone();
+        scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        window.render_frame(cx);
+
+        assert_eq!(
+            window.find("math-card-r2-b1").label(),
+            Some("Math: P(A ∣ B) = 1/2 (1)")
+        );
+        assert_eq!(
+            window.find("math-card-r2-b3").label(),
+            Some("Math: (x + y)ₙ =ᵈᵉᶠ (a + b)ᵐ →_gᶠ \\customcmd z")
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn native_mermaid_sequence_and_state_diagrams_render_cleanly(cx: &mut TestAppContext) {
     let mut state = shale_ui::demo_math_mermaid_state();
     let conv_id = state.active_tree.as_ref().unwrap().conversation().id;

@@ -832,31 +832,22 @@ fn render_math_node(
             .child(ident.clone())
             .into_any_element(),
         MathNode::Operator(op) => {
-            let is_big_op = matches!(op.as_str(), "∑" | "∫" | "∏" | "∮" | "∬" | "∭");
-            let is_rel = matches!(
+            let is_big_op = matches!(
                 op.as_str(),
-                "=" | "≠"
-                    | "≈"
-                    | "≡"
-                    | "≤"
-                    | "≥"
-                    | "<"
-                    | ">"
-                    | "→"
-                    | "⇒"
-                    | "↔"
-                    | "⇔"
-                    | "+"
-                    | "−"
-                    | "-"
-                    | "±"
-                    | "×"
-                    | "·"
-                    | "∈"
-                    | "∉"
-                    | "⊂"
-                    | "⊆"
+                "∑" | "∫"
+                    | "∏"
+                    | "∮"
+                    | "∬"
+                    | "∭"
+                    | "⨁"
+                    | "⨂"
+                    | "⨀"
+                    | "⨄"
+                    | "⨆"
+                    | "⋁"
+                    | "⋀"
             );
+            let is_rel = node.is_spaced_operator();
             div()
                 .px(px(if is_rel { 4. } else { 1. }))
                 .text_size(px(if is_big_op { base_px + 5.0 } else { base_px }))
@@ -877,7 +868,51 @@ fn render_math_node(
             .whitespace_nowrap()
             .child(t.clone())
             .into_any_element(),
+        MathNode::Tag(tag) => div()
+            .pl(px(16.))
+            .text_size(px(base_px - 1.5))
+            .text_color(p.muted_foreground)
+            .whitespace_nowrap()
+            .child(tag.clone())
+            .into_any_element(),
+        MathNode::Boxed(body) => div()
+            .flex_shrink_0()
+            .mx(px(4.))
+            .px(px(6.))
+            .py(px(3.))
+            .rounded(px(3.))
+            .border_1()
+            .border_color(p.foreground.opacity(0.75))
+            .child(render_math_node(body, depth + 1, p, mono, compact))
+            .into_any_element(),
+        MathNode::Stacked { base, over, under } => {
+            // Both label slots are always reserved so that the base stays level with the
+            // rest of the row, which is centered vertically.
+            let label_slot = |label: &Option<Box<MathNode>>| {
+                h_flex()
+                    .h(px(script_px + 3.0))
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(script_px))
+                    .line_height(px(script_px + 3.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.muted_foreground)
+                    .whitespace_nowrap()
+                    .when_some(label.as_ref(), |this, label| {
+                        this.child(label.render_unicode())
+                    })
+            };
+            v_flex()
+                .items_center()
+                .flex_shrink_0()
+                .px(px(2.))
+                .child(label_slot(over))
+                .child(render_math_node(base, depth + 1, p, mono, compact))
+                .child(label_slot(under))
+                .into_any_element()
+        }
         MathNode::RawFallback(raw) => div()
+            .px(px(4.))
             .text_size(px(base_px - 2.0))
             .font_family(mono.clone())
             .text_color(p.muted_foreground)
@@ -1044,6 +1079,39 @@ fn render_math_node(
                             .text_color(p.muted_foreground)
                             .child(right.clone()),
                     )
+                })
+                .into_any_element()
+        }
+        MathNode::Accent {
+            kind: kind @ (AccentKind::Overbrace | AccentKind::Underbrace),
+            body,
+        } => {
+            // A flat bracket spans the body at any width. The opposite side reserves the same
+            // height to keep the body level with the rest of the row.
+            let bracket = || {
+                div()
+                    .w_full()
+                    .h(px(5.))
+                    .border_l_1()
+                    .border_r_1()
+                    .border_color(p.foreground.opacity(0.75))
+            };
+            let spacer = || div().h(px(5.));
+            let is_over = *kind == AccentKind::Overbrace;
+            v_flex()
+                .items_center()
+                .flex_shrink_0()
+                .gap(px(2.))
+                .child(if is_over {
+                    bracket().border_t_1()
+                } else {
+                    spacer()
+                })
+                .child(render_math_node(body, depth + 1, p, mono, compact))
+                .child(if is_over {
+                    spacer()
+                } else {
+                    bracket().border_b_1()
                 })
                 .into_any_element()
         }
