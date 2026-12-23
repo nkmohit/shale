@@ -66,6 +66,22 @@ pub const MIN_RESPONSE_HEADER_TIMEOUT_SECS: u32 = 30;
 /// Largest accepted [`AppPreferences::response_header_timeout_secs`].
 pub const MAX_RESPONSE_HEADER_TIMEOUT_SECS: u32 = 3600;
 
+/// Whether conversation search covers every stored message.
+///
+/// After some updates, messages stored earlier have to be converted for the search
+/// index in the background. Until that is done, a search can miss them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchIndexStatus {
+    /// Every message can be found.
+    #[default]
+    Ready,
+    /// Older messages are being converted. `percent` estimates how much is done.
+    Updating { percent: u8 },
+    /// Some messages are not converted yet, and this session does not continue.
+    Paused,
+}
+
 /// Lifecycle state of the native global hotkey daemon surfaced to Settings UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -717,8 +733,16 @@ pub enum AppCommand {
         conversation_id: ConversationId,
         format: ExportFormat,
         destination_path: String,
+        /// Replaces an existing file at `destination_path`. Set this only after the user
+        /// confirmed replacing that exact file, for example in a native save dialog.
+        ///
+        /// Otherwise, and always when the path is not absolute, an existing file is kept
+        /// and the export gets a numbered name such as `name (2).md`.
+        overwrite_existing: bool,
     },
     /// Exports an artifact revision's raw content to a file on disk off the UI thread.
+    ///
+    /// Never replaces an existing file: a taken name gets a number instead.
     ExportArtifact { filename: String, content: String },
     /// Imports a ChatGPT `conversations.json` archive into the local SQLite database.
     ImportChatGpt { source_path: String },
@@ -946,6 +970,11 @@ pub enum CoreEvent {
         hits: Vec<SearchHit>,
         elapsed_ms: u64,
     },
+    /// Conversation search started or stopped covering every stored message.
+    ///
+    /// `SearchResults` that can miss messages always follow a status other than
+    /// [`SearchIndexStatus::Ready`] and are never sent after `Ready`.
+    SearchIndexStatusChanged { status: SearchIndexStatus },
     /// Available model catalog updated for a provider.
     ModelsUpdated {
         #[serde(default, skip_serializing_if = "Option::is_none")]
