@@ -1,6 +1,10 @@
 use std::sync::Arc;
 
-use shale_core::{AppCommand, ArenaContext, Conversation, MessageId, NotificationLevel};
+use shale_core::{
+    AppCommand, ArenaContext, Conversation, ConversationId, MessageId, NotificationLevel,
+};
+
+use crate::hotkey::HotkeyCommand;
 
 use super::EngineState;
 use super::arena::{
@@ -24,7 +28,7 @@ use super::import_export::{
 use super::knowledge::{
     handle_add_knowledge_folder, handle_list_indexed_files, handle_reindex_knowledge_folder,
     handle_remove_knowledge_folder, handle_search_knowledge_preview,
-    handle_toggle_knowledge_folder,
+    handle_test_knowledge_embeddings, handle_toggle_knowledge_folder,
 };
 use super::mcp::{
     dispatch_approve_tool_call, dispatch_deny_tool_call, handle_delete_mcp_server,
@@ -36,14 +40,15 @@ use super::providers::{
     handle_save_api_key, handle_save_provider_config,
 };
 use super::quick_ask::{
-    dispatch_cancel_quick_ask, dispatch_run_quick_ask, handle_promote_quick_ask,
+    PromoteQuickAskRequest, dispatch_cancel_quick_ask, dispatch_run_quick_ask,
+    handle_promote_quick_ask,
 };
 use super::scheduler::{BackgroundTaskKey, LaneKey};
 use super::settings::{
-    dispatch_rebind_global_shortcut, dispatch_refresh_global_hotkey_status,
-    handle_check_for_updates, handle_delete_preset, handle_delete_prompt_template,
-    handle_import_prompt_templates, handle_import_zed_theme, handle_record_prompt_template_use,
-    handle_save_preferences, handle_save_preset, handle_save_prompt_template, handle_select_preset,
+    dispatch_hotkey_command, handle_check_for_updates, handle_delete_preset,
+    handle_delete_prompt_template, handle_import_prompt_templates, handle_import_zed_theme,
+    handle_record_prompt_template_use, handle_save_preferences, handle_save_preset,
+    handle_save_prompt_template, handle_select_preset,
 };
 use super::streaming::dispatch_stop_generation;
 use super::titles::handle_regenerate_title;
@@ -227,6 +232,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             dispatch_cancel_quick_ask(state, request_id);
         }
         AppCommand::PromoteQuickAsk {
+            conversation_id,
             prompt,
             response,
             provider,
@@ -238,14 +244,31 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             // Arena's "Continue →" reuses PromoteQuickAsk; Arena and Quick Ask modes are mutually exclusive.
             dispatch_cancel_quick_ask(state, None);
             state.next_selection_seq();
+            let conv_id = conversation_id.unwrap_or_else(ConversationId::new);
             let s = Arc::clone(state);
-            tokio::spawn(async move {
-                handle_promote_quick_ask(&s, prompt, response, provider, model_id, usage, latency)
-                    .await;
+            state.enqueue_conversation_task(conv_id, async move {
+                handle_promote_quick_ask(
+                    &s,
+                    PromoteQuickAskRequest {
+                        conversation_id: conv_id,
+                        prompt,
+                        response,
+                        provider,
+                        model_id,
+                        usage,
+                        latency,
+                    },
+                )
+                .await;
             });
         }
-        AppCommand::SearchConversations { query, limit } => {
-            state.enqueue_search(query, limit);
+        AppCommand::SearchConversations {
+            window_id,
+            request_seq,
+            query,
+            limit,
+        } => {
+            state.enqueue_search(window_id, request_seq, query, limit);
         }
         AppCommand::SelectConversation { conversation_id } => {
             let selection_seq = state.next_selection_seq();
@@ -443,6 +466,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             conversation_id,
             format,
             destination_path,
+            overwrite_existing,
         } => {
             let s = Arc::clone(state);
             if !state.try_spawn_background_task(
@@ -453,6 +477,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                         conversation_id,
                         format,
                         destination_path,
+                        overwrite_existing,
                         cancel,
                     )
                     .await;
@@ -531,6 +556,13 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Knowledge, async move {
                 handle_reindex_knowledge_folder(&s, folder_id).await;
+            });
+        }
+        AppCommand::TestKnowledgeEmbeddings { config } => {
+            // Not on the Knowledge lane: a long reindex must not delay the result.
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                handle_test_knowledge_embeddings(&s, config).await;
             });
         }
         AppCommand::AttachFiles { paths } => {
@@ -643,10 +675,10 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             state.dispatch_cost_summary(period);
         }
         AppCommand::RebindGlobalShortcut { shortcut } => {
-            dispatch_rebind_global_shortcut(state, shortcut);
+            dispatch_hotkey_command(state, HotkeyCommand::RebindQuickAsk { shortcut });
         }
         AppCommand::RefreshGlobalHotkeyStatus => {
-            dispatch_refresh_global_hotkey_status(state);
+            dispatch_hotkey_command(state, HotkeyCommand::RefreshStatus);
         }
         AppCommand::SyncWindowState => {
             dispatch_sync_window_state(state);

@@ -13,6 +13,8 @@ use super::*;
 
 /// Model whose first request streams one token and then hangs until the client disconnects.
 const STALLS_ONCE: &str = "stalls-once";
+/// Model that streams one token and finishes once [`RecordingServer::release`] is notified.
+const WAITS: &str = "waits-for-release";
 /// Model whose first request is rejected.
 const FAILS_ONCE: &str = "fails-once";
 
@@ -20,6 +22,7 @@ const FAILS_ONCE: &str = "fails-once";
 struct RecordingServer {
     base_url: String,
     requests: Arc<Mutex<Vec<Value>>>,
+    release: Arc<tokio::sync::Notify>,
 }
 
 impl RecordingServer {
@@ -28,12 +31,18 @@ impl RecordingServer {
         let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&requests);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let released = Arc::clone(&release);
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
-                tokio::spawn(answer(socket, Arc::clone(&recorded)));
+                tokio::spawn(answer(socket, Arc::clone(&recorded), Arc::clone(&released)));
             }
         });
-        Self { base_url, requests }
+        Self {
+            base_url,
+            requests,
+            release,
+        }
     }
 
     fn requests(&self) -> Vec<Value> {
@@ -41,7 +50,11 @@ impl RecordingServer {
     }
 }
 
-async fn answer(mut socket: tokio::net::TcpStream, recorded: Arc<Mutex<Vec<Value>>>) {
+async fn answer(
+    mut socket: tokio::net::TcpStream,
+    recorded: Arc<Mutex<Vec<Value>>>,
+    release: Arc<tokio::sync::Notify>,
+) {
     let mut raw = Vec::new();
     let mut chunk = [0u8; 4096];
     let body = loop {
@@ -100,6 +113,9 @@ async fn answer(mut socket: tokio::net::TcpStream, recorded: Arc<Mutex<Vec<Value
         // Returns once the client hangs up.
         let _ = socket.read(&mut chunk).await;
         return;
+    }
+    if model == WAITS {
+        release.notified().await;
     }
     let end = json!({
         "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
@@ -341,6 +357,12 @@ async fn column_finishing_after_the_pick_joins_as_a_branch_without_taking_over()
         })
         .unwrap();
     assert_eq!(h.finished(&[1]).await[&1], MessageStatus::Cancelled);
+    let stopped = h.store.load_arena_session(session_id).unwrap().columns[1].usage;
+    let prompt_only = shale_core::estimate_tokens("follow-up") as u64;
+    assert!(
+        stopped.unwrap().input_tokens > 2 * prompt_only,
+        "a stopped column is billed for the conversation it sent: {stopped:?}"
+    );
     h.handle
         .send(AppCommand::RetryArenaColumn {
             session_id,
@@ -359,6 +381,100 @@ async fn column_finishing_after_the_pick_joins_as_a_branch_without_taking_over()
         3,
         "a retry sends the conversation again"
     );
+    h.handle.shutdown();
+}
+
+/// Picking a winner only changes the viewed branch, so like any other branch switch (#463) it must
+/// not stop a reply that is still streaming elsewhere in the conversation.
+#[tokio::test]
+async fn picking_a_winner_keeps_a_running_reply_in_the_same_chat() {
+    let server = RecordingServer::spawn().await;
+    let mut h = Harness::new(server.base_url.clone()).await;
+    let seeded = seed_conversation(&h.store, 1);
+    let conversation_id = seeded.conversation().id;
+    let leaf_id = seeded.conversation().active_leaf.unwrap();
+    h.handle
+        .send(AppCommand::RunArenaFromConversation {
+            conversation_id,
+            leaf_id,
+            prompt: "follow-up".into(),
+            targets: vec![target("model-a"), target("model-b")],
+            use_knowledge: false,
+        })
+        .unwrap();
+    let session_id = h.started().await;
+    h.finished(&[0, 1]).await;
+
+    h.handle
+        .send(AppCommand::SendMessage {
+            conversation_id,
+            parent_id: None,
+            content: "meanwhile in chat".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: WAITS.into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .unwrap();
+    let reply_id = recv_until(&mut h.rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::StreamDelta { message_id, .. } => Some(message_id),
+        _ => None,
+    })
+    .await;
+
+    h.pick(session_id, 1);
+    let winner = recv_until(&mut h.rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::BranchesAdded { active_leaf, .. } => Some(active_leaf),
+        CoreEvent::StreamFinished { status, .. } => {
+            panic!("the pick must not end the running reply, got {status:?}")
+        }
+        _ => None,
+    })
+    .await;
+    assert!(winner.is_some());
+
+    server.release.notify_one();
+    let status = recv_until(&mut h.rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::StreamFinished {
+            message_id, status, ..
+        } if message_id == reply_id => Some(status),
+        _ => None,
+    })
+    .await;
+    assert_eq!(status, MessageStatus::Complete);
+
+    let tree = h.store.load_tree(conversation_id).unwrap();
+    assert_eq!(
+        tree.conversation().active_leaf,
+        winner,
+        "the finishing reply must not take the branch back from the winner"
+    );
+    assert_eq!(tree.len(), 7);
+    let reply = tree.get(reply_id).unwrap();
+    assert_eq!(reply.status, MessageStatus::Complete);
+    assert_eq!(reply.content, format!("answer from {WAITS}"));
+
+    // The cached tree that serves the next branch switch holds both the reply and the winner.
+    h.handle
+        .send(AppCommand::SelectBranchNode {
+            conversation_id,
+            message_id: reply_id,
+        })
+        .unwrap();
+    let shown = recv_until(&mut h.rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree }
+            if tree.conversation().active_leaf == Some(reply_id) =>
+        {
+            Some(tree)
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(shown.len(), 7);
+    assert_eq!(shown.get(reply_id).unwrap().content, reply.content);
+    assert!(shown.get(winner.unwrap()).is_some());
     h.handle.shutdown();
 }
 

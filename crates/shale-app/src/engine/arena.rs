@@ -6,18 +6,19 @@ use std::time::Instant;
 use futures::StreamExt as _;
 use shale_core::{
     ArenaColumn, ArenaContext, ArenaSession, ArenaSessionId, ArenaTarget, ConversationId,
-    CoreEvent, MAX_ARENA_COLUMNS, Message, MessageId, MessageStatus, NotificationLevel,
-    ResponseLatency, TokenUsage,
+    CoreEvent, MAX_ARENA_COLUMNS, Message, MessageId, MessageStatus, ModelPricing,
+    NotificationLevel, ResponseLatency, TokenUsage, estimate_cost_for_model,
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
-    ChatRequest, CoalesceConfig, CoalescedEvent, ProviderError, coalesce_stream,
+    ChatRequest, CoalesceConfig, CoalescedEvent, PromptReuse, ProviderError, coalesce_stream,
 };
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
 use super::knowledge::inject_knowledge_context;
 use super::scheduler::LaneKey;
+use super::turns::resolve_partial_usage;
 use super::*;
 
 pub(super) struct ArenaRun {
@@ -26,6 +27,8 @@ pub(super) struct ArenaRun {
     /// Child tokens of `cancel`, indexed like the session's columns.
     column_cancels: Vec<CancellationToken>,
     remaining_columns: usize,
+    /// Serializes every SQLite write for this session, so that a column
+    /// snapshot and a winner pick cannot overwrite each other.
     persist_lock: Arc<AsyncMutex<()>>,
 }
 
@@ -385,6 +388,8 @@ pub(super) async fn run_arena_column(
                 usage: None,
                 latency: None,
                 cost_usd: None,
+                pricing: None,
+                input_estimate: None,
                 status: MessageStatus::Cancelled,
             },
             &mut guard,
@@ -412,6 +417,8 @@ pub(super) async fn run_arena_column(
                     usage: None,
                     latency: None,
                     cost_usd: None,
+                    pricing: None,
+                    input_estimate: None,
                     status,
                 },
                 &mut guard,
@@ -444,6 +451,8 @@ pub(super) async fn run_arena_column(
                 usage: None,
                 latency: None,
                 cost_usd: None,
+                pricing: None,
+                input_estimate: None,
                 status: MessageStatus::Cancelled,
             },
             &mut guard,
@@ -462,7 +471,10 @@ pub(super) async fn run_arena_column(
         ))
     });
     apply_tool_output_budget(&mut messages, tool_output_budget);
+    let input_estimate = estimate_input_tokens(&messages, target.params.system_prompt.as_deref());
     let req = ChatRequest::new(target.model_id.clone(), messages, target.params)
+        .with_prompt_reuse(PromptReuse::OneOff)
+        .with_response_header_timeout(state.response_header_timeout())
         .with_discovered_max_output_tokens(state.cached_max_output_tokens(
             Some(resolved_cfg.id),
             target.provider_kind,
@@ -481,6 +493,8 @@ pub(super) async fn run_arena_column(
                     usage: None,
                     latency: None,
                     cost_usd: None,
+                    pricing: None,
+                    input_estimate: None,
                     status: MessageStatus::Cancelled,
                 },
                 &mut guard,
@@ -502,6 +516,8 @@ pub(super) async fn run_arena_column(
                     usage: None,
                     latency: None,
                     cost_usd: None,
+                    pricing: None,
+                    input_estimate: None,
                     status,
                 },
                 &mut guard,
@@ -511,31 +527,35 @@ pub(super) async fn run_arena_column(
         }
     };
 
+    let pricing = state.cached_pricing(
+        Some(resolved_cfg.id),
+        target.provider_kind,
+        &target.model_id,
+    );
     let coalesce_cfg = CoalesceConfig::new(target.provider_kind, &target.model_id)
         .with_window(state.config.coalesce_window)
-        .with_pricing(state.cached_pricing(
-            Some(resolved_cfg.id),
-            target.provider_kind,
-            &target.model_id,
-        ))
+        .with_pricing(pricing)
         .with_started_at(started);
     let mut stream = coalesce_stream(part_stream, coalesce_cfg);
 
     let mut final_usage = None;
     let mut final_latency = None;
     let mut final_cost = None;
+    let mut first_token_ms = None;
 
-    loop {
+    let status = loop {
         let item = tokio::select! {
             biased;
-            _ = cancel.cancelled() => break,
+            _ = cancel.cancelled() => break MessageStatus::Cancelled,
             next_item = stream.next() => match next_item {
                 Some(item) => item,
-                None => break,
+                None if cancel.is_cancelled() => break MessageStatus::Cancelled,
+                None => break MessageStatus::Complete,
             },
         };
         match item {
             Ok(CoalescedEvent::Delta(delta)) => {
+                first_token_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
                 if let Ok(mut arenas) = state.active_arenas.lock()
                     && let Some(run) = arenas.get_mut(&session_id)
                 {
@@ -562,60 +582,28 @@ pub(super) async fn run_arena_column(
                 final_latency = Some(summary.latency);
                 final_cost = summary.cost_usd;
             }
+            // The summary's latency already accounts for it.
+            Ok(CoalescedEvent::OutputStarted) => {}
             Ok(CoalescedEvent::ToolCall { .. }) => {}
-            Err(ProviderError::Cancelled) => {
-                finish_arena_column(
-                    &state,
-                    ArenaColumnCompletion {
-                        session_id,
-                        column_index,
-                        usage: final_usage,
-                        latency: final_latency,
-                        cost_usd: final_cost,
-                        status: MessageStatus::Cancelled,
-                    },
-                    &mut guard,
-                )
-                .await;
-                return;
-            }
-            Err(err) => {
-                let status = if cancel.is_cancelled() {
-                    MessageStatus::Cancelled
-                } else {
-                    MessageStatus::Error(err.to_string())
-                };
-                finish_arena_column(
-                    &state,
-                    ArenaColumnCompletion {
-                        session_id,
-                        column_index,
-                        usage: final_usage,
-                        latency: final_latency,
-                        cost_usd: final_cost,
-                        status,
-                    },
-                    &mut guard,
-                )
-                .await;
-                return;
-            }
+            Err(ProviderError::Cancelled) => break MessageStatus::Cancelled,
+            Err(_) if cancel.is_cancelled() => break MessageStatus::Cancelled,
+            Err(err) => break MessageStatus::Error(err.to_string()),
         }
-    }
-
-    let status = if cancel.is_cancelled() {
-        MessageStatus::Cancelled
-    } else {
-        MessageStatus::Complete
     };
 
-    let latency = final_latency.unwrap_or_else(|| {
+    // A lane that failed before its first token has no latency worth showing.
+    let failed_without_output =
+        matches!(status, MessageStatus::Error(_)) && first_token_ms.is_none();
+    let latency = final_latency.or_else(|| {
+        if failed_without_output {
+            return None;
+        }
         let total_ms = started.elapsed().as_millis() as u64;
-        ResponseLatency::from_metrics(
-            total_ms,
+        Some(ResponseLatency::from_metrics(
+            first_token_ms.unwrap_or(total_ms),
             total_ms,
             final_usage.map_or(0, |u| u.output_tokens),
-        )
+        ))
     });
 
     finish_arena_column(
@@ -624,8 +612,10 @@ pub(super) async fn run_arena_column(
             session_id,
             column_index,
             usage: final_usage,
-            latency: Some(latency),
+            latency,
             cost_usd: final_cost,
+            pricing,
+            input_estimate: Some(input_estimate),
             status,
         },
         &mut guard,
@@ -639,22 +629,77 @@ struct ArenaColumnCompletion {
     usage: Option<TokenUsage>,
     latency: Option<ResponseLatency>,
     cost_usd: Option<f64>,
+    /// Discovered pricing for the column's model, if any. `None` falls back to
+    /// the built-in price table.
+    pricing: Option<ModelPricing>,
+    /// Estimated input tokens of the request, once the provider has accepted it.
+    input_estimate: Option<u64>,
     status: MessageStatus,
+}
+
+/// Estimates what a request bills as input: every message sent plus the system prompt, which
+/// already holds any local knowledge.
+fn estimate_input_tokens(messages: &[Message], system_prompt: Option<&str>) -> u64 {
+    let path: Vec<&Message> = messages.iter().collect();
+    let history = shale_core::estimate_context_usage(&path, 0).used_tokens;
+    history.saturating_add(system_prompt.map_or(0, shale_core::estimate_tokens)) as u64
+}
+
+impl ArenaColumnCompletion {
+    /// Fills in what a stopped or failed stream never reported.
+    ///
+    /// Most providers send usage only at the end of a stream, so a column that
+    /// was cut short is billed but arrives here without usage or cost. Estimate
+    /// the output from the partial text in `column`, as chat does for stopped
+    /// replies, and the input from the request: every column sends the whole
+    /// conversation, so that is often most of its cost.
+    fn account_for_partial_output(&mut self, column: &ArenaColumn) {
+        if matches!(
+            self.status,
+            MessageStatus::Cancelled | MessageStatus::Error(_)
+        ) {
+            let mut resolved =
+                resolve_partial_usage(self.usage, &column.content, column.reasoning.as_deref());
+            // An accepted request is billed for its input even when it is stopped before the first
+            // token. One that fails before any output is usually not billed at all.
+            if resolved.is_none() && matches!(self.status, MessageStatus::Cancelled) {
+                resolved = self.input_estimate.map(|_| TokenUsage::default());
+            }
+            if let (Some(usage), Some(input_tokens)) = (&mut resolved, self.input_estimate)
+                && usage.input_tokens == 0
+                && usage.cached_tokens == 0
+                && usage.cache_creation_tokens == 0
+            {
+                usage.input_tokens = input_tokens;
+            }
+            if resolved != self.usage {
+                self.usage = resolved;
+                // Both were derived from the usage that was just replaced.
+                self.cost_usd = None;
+                let output_tokens = resolved.map_or(0, |u| u.output_tokens);
+                self.latency = self
+                    .latency
+                    .map(|l| ResponseLatency::from_metrics(l.ttft_ms, l.total_ms, output_tokens));
+            }
+        }
+        if self.cost_usd.is_none()
+            && let Some(usage) = self.usage
+        {
+            self.cost_usd = match self.pricing {
+                Some(pricing) => Some(pricing.estimate_cost_usd(&usage)),
+                None => estimate_cost_for_model(column.provider_kind, &column.model_id, &usage),
+            };
+        }
+    }
 }
 
 async fn finish_arena_column(
     state: &Arc<EngineState>,
-    completion: ArenaColumnCompletion,
+    mut completion: ArenaColumnCompletion,
     guard: &mut ArenaColumnGuard,
 ) {
-    let ArenaColumnCompletion {
-        session_id,
-        column_index,
-        usage,
-        latency,
-        cost_usd,
-        status,
-    } = completion;
+    let session_id = completion.session_id;
+    let column_index = completion.column_index;
     let persist_lock = state.arena_persist_lock(session_id);
     let _persist_guard = match persist_lock.as_ref() {
         Some(lock) => Some(lock.lock().await),
@@ -666,24 +711,28 @@ async fn finish_arena_column(
             .active_arenas
             .lock()
             .ok()
-            .map_or((None, false), |mut arenas| {
-                let mut is_last = false;
-                let snap = if let Some(run) = arenas.get_mut(&session_id) {
-                    if let Some(col) = run.session.columns.get_mut(column_index) {
-                        col.usage = usage;
-                        col.latency = latency;
-                        col.cost_usd = cost_usd;
-                        col.status = status.clone();
-                    }
-                    run.remaining_columns = run.remaining_columns.saturating_sub(1);
-                    is_last = run.is_finished();
-                    Some(run.session.clone())
-                } else {
-                    None
-                };
-                (snap, is_last)
+            .and_then(|mut arenas| {
+                let run = arenas.get_mut(&session_id)?;
+                if let Some(col) = run.session.columns.get_mut(column_index) {
+                    completion.account_for_partial_output(col);
+                    col.usage = completion.usage;
+                    col.latency = completion.latency;
+                    col.cost_usd = completion.cost_usd;
+                    col.status = completion.status.clone();
+                }
+                run.remaining_columns = run.remaining_columns.saturating_sub(1);
+                let is_last = run.is_finished();
+                Some((run.session.clone(), is_last))
             })
+            .map_or((None, false), |(session, is_last)| (Some(session), is_last))
     };
+    let ArenaColumnCompletion {
+        usage,
+        latency,
+        cost_usd,
+        status,
+        ..
+    } = completion;
     guard.finished = true;
 
     let mut saved_ok = false;
@@ -703,7 +752,7 @@ async fn finish_arena_column(
         col_cost_meta = sess
             .columns
             .get(column_index)
-            .map(|c| (c.provider_kind, c.model_id.clone()));
+            .map(|c| (c.provider_kind, c.model_id.clone(), sess.created_at));
         let store = Arc::clone(&state.store);
         match tokio::task::spawn_blocking(move || store.save_arena_session(&sess)).await {
             Ok(Ok(())) => {
@@ -740,9 +789,11 @@ async fn finish_arena_column(
     });
 
     if saved_ok {
-        if let (Some(col_usage), Some((provider_kind, model_id))) = (usage, col_cost_meta) {
+        if let (Some(col_usage), Some((provider_kind, model_id, created_at))) =
+            (usage, col_cost_meta)
+        {
             state
-                .record_incremental_cost(provider_kind, &model_id, col_usage, cost_usd)
+                .record_incremental_cost(provider_kind, &model_id, col_usage, cost_usd, created_at)
                 .await;
         } else if is_last_column && session_has_usage {
             state.emit_cost_summary().await;
@@ -755,41 +806,36 @@ pub(super) async fn handle_pick_arena_winner(
     session_id: ArenaSessionId,
     column_index: usize,
 ) {
-    // Held across the write so that a column finishing meanwhile cannot be overwritten by an
-    // older snapshot of the session.
+    // Hold the run's lock across the write, so a finishing column stores its
+    // snapshot either before the pick or with the pick already in it.
     let persist_lock = state.arena_persist_lock(session_id);
     let _persist_guard = match persist_lock.as_ref() {
         Some(lock) => Some(lock.lock().await),
         None => None,
     };
-    let updated = {
-        state.active_arenas.lock().ok().and_then(|mut arenas| {
-            let run = arenas.get_mut(&session_id)?;
-            run.session.pick_winner(column_index).ok()?;
-            Some(run.session.clone())
-        })
-    };
 
+    // Only the winner is written: other columns may still be streaming, and their
+    // stored state belongs to `finish_arena_column`.
     let store = Arc::clone(&state.store);
     let res = tokio::task::spawn_blocking(move || {
-        let mut session = match updated {
-            Some(s) => s,
-            None => {
-                let mut loaded = store.load_arena_session(session_id)?;
-                loaded.pick_winner(column_index)?;
-                loaded
-            }
-        };
-        if session.winner != Some(column_index) {
-            session.pick_winner(column_index)?;
-        }
-        store.save_arena_session(&session)?;
-        Ok::<_, shale_store::StoreError>(session)
+        store.set_arena_winner(session_id, column_index)?;
+        store.load_arena_session(session_id)
     })
     .await;
+    // A live run may hold answers that are not stored yet, so it is preferred over the stored one.
+    let mut live = None;
+    if matches!(res, Ok(Ok(_)))
+        && let Ok(mut arenas) = state.active_arenas.lock()
+        && let Some(run) = arenas.get_mut(&session_id)
+    {
+        run.session.winner = Some(column_index);
+        live = Some(run.session.clone());
+    }
+    drop(_persist_guard);
 
     match res {
-        Ok(Ok(session)) => {
+        Ok(Ok(stored)) => {
+            let session = live.unwrap_or(stored);
             state.emit(CoreEvent::ArenaWinnerPicked {
                 session_id,
                 column_index,
@@ -831,6 +877,10 @@ fn enqueue_arena_branches(
 
 /// Adds the prompt and completed columns of `session` that are not yet in the conversation as
 /// sibling branches, and makes the branch through `activate` the active one if it is not already.
+///
+/// A reply streaming on another branch keeps running, as when the user switches branches: this
+/// runs on the conversation's lane, so only the contents of that reply can change meanwhile, and
+/// neither the store nor the cache update below touches them.
 async fn add_arena_branches(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,
@@ -869,12 +919,6 @@ async fn add_arena_branches(
     if messages.is_empty() && activate.is_none() {
         return;
     }
-    if activate.is_some() {
-        state
-            .cancel_and_drain_conversation_stream(conversation_id, None, false, "branch switched")
-            .await;
-    }
-
     if let Err(err) = tree.insert_branches(messages.clone(), activate) {
         return report(err.to_string());
     }
@@ -918,16 +962,18 @@ impl ArenaRun {
 }
 
 impl EngineState {
-    fn arena_persist_lock(&self, session_id: ArenaSessionId) -> Option<Arc<AsyncMutex<()>>> {
-        self.active_arenas.lock().ok().and_then(|arenas| {
-            arenas
-                .get(&session_id)
-                .map(|run| Arc::clone(&run.persist_lock))
-        })
-    }
-
     pub(super) fn sync_active_arena_count(&self, count: usize) {
         self.active_arena_count.store(count, Ordering::SeqCst);
+    }
+
+    /// Returns the write lock of a live Arena run, or `None` once its final
+    /// snapshot is stored.
+    fn arena_persist_lock(&self, session_id: ArenaSessionId) -> Option<Arc<AsyncMutex<()>>> {
+        self.active_arenas
+            .lock()
+            .ok()?
+            .get(&session_id)
+            .map(|run| Arc::clone(&run.persist_lock))
     }
 
     pub(super) fn cancel_arena_session(&self, session_id: ArenaSessionId) -> bool {
@@ -956,5 +1002,216 @@ impl EngineState {
             }
             self.sync_active_arena_count(arenas.len());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::test_engine_state;
+    use super::*;
+    use shale_core::{ModelParams, ProviderKind};
+
+    /// Stores and registers a live two-column run: column 0 is complete and
+    /// column 1 is streaming, with text that has not reached SQLite yet.
+    fn register_live_run(state: &Arc<EngineState>) -> ArenaSessionId {
+        let column = ArenaColumn::new(ProviderKind::OpenAi, "gpt-4o", ModelParams::default());
+        let mut session = ArenaSession::new("Compare", vec![column.clone(), column]).unwrap();
+        session.append_delta(0, "Fast answer", None).unwrap();
+        session.columns[0].status = MessageStatus::Complete;
+        state.store.save_arena_session(&session).unwrap();
+        session
+            .append_delta(1, "Slow answer, cut short", Some("Some reasoning"))
+            .unwrap();
+
+        let session_id = session.id;
+        state.active_arenas.lock().unwrap().insert(
+            session_id,
+            ArenaRun {
+                session,
+                cancel: CancellationToken::new(),
+                column_cancels: vec![CancellationToken::new(); 2],
+                remaining_columns: 1,
+                persist_lock: Arc::new(AsyncMutex::new(())),
+            },
+        );
+        session_id
+    }
+
+    fn completion(session_id: ArenaSessionId, status: MessageStatus) -> ArenaColumnCompletion {
+        ArenaColumnCompletion {
+            session_id,
+            column_index: 1,
+            usage: None,
+            latency: Some(ResponseLatency::from_metrics(100, 1_100, 0)),
+            cost_usd: None,
+            pricing: None,
+            input_estimate: None,
+            status,
+        }
+    }
+
+    fn column_guard(state: &Arc<EngineState>, session_id: ArenaSessionId) -> ArenaColumnGuard {
+        ArenaColumnGuard {
+            state: Arc::clone(state),
+            session_id,
+            finished: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn winner_pick_does_not_store_columns_that_are_still_streaming() {
+        let (state, _rx) = test_engine_state();
+        let session_id = register_live_run(&state);
+        let before = state.store.load_arena_session(session_id).unwrap();
+
+        handle_pick_arena_winner(&state, session_id, 0).await;
+
+        let after = state.store.load_arena_session(session_id).unwrap();
+        assert_eq!(after.winner, Some(0));
+        assert_eq!(
+            after.columns, before.columns,
+            "a winner pick must not write column snapshots"
+        );
+    }
+
+    /// Runs a pick and the last column's finish with a fixed interleaving: the
+    /// only blocking thread is held, so whichever future is polled first queues
+    /// its SQLite write while the other one arrives.
+    fn race_pick_against_last_finish(pick_first: bool) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (state, _rx) = test_engine_state();
+            let session_id = register_live_run(&state);
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || held.recv());
+
+            let mut guard = column_guard(&state, session_id);
+            let mut finish = Box::pin(finish_arena_column(
+                &state,
+                completion(session_id, MessageStatus::Complete),
+                &mut guard,
+            ));
+            let mut pick = Box::pin(handle_pick_arena_winner(&state, session_id, 0));
+            if pick_first {
+                assert!(futures::poll!(pick.as_mut()).is_pending());
+                assert!(futures::poll!(finish.as_mut()).is_pending());
+            } else {
+                assert!(futures::poll!(finish.as_mut()).is_pending());
+                assert!(futures::poll!(pick.as_mut()).is_pending());
+            }
+            assert!(
+                state
+                    .active_arenas
+                    .lock()
+                    .unwrap()
+                    .contains_key(&session_id),
+                "the run must stay registered until its final snapshot is stored"
+            );
+
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            tokio::join!(finish, pick);
+
+            let saved = state.store.load_arena_session(session_id).unwrap();
+            assert_eq!(saved.winner, Some(0), "pick_first={pick_first}");
+            assert!(
+                saved
+                    .columns
+                    .iter()
+                    .all(|c| c.status == MessageStatus::Complete),
+                "pick_first={pick_first}: {:?}",
+                saved.columns
+            );
+            assert_eq!(saved.columns[1].content, "Slow answer, cut short");
+            assert!(state.active_arenas.lock().unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn winner_and_last_column_both_survive_when_the_pick_comes_first() {
+        race_pick_against_last_finish(true);
+    }
+
+    #[test]
+    fn winner_and_last_column_both_survive_when_the_column_finishes_first() {
+        race_pick_against_last_finish(false);
+    }
+
+    #[tokio::test]
+    async fn stopped_and_failed_columns_are_priced_from_partial_output() {
+        let discovered = ModelPricing::new(1_000.0, 2_000.0);
+        for status in [
+            MessageStatus::Cancelled,
+            MessageStatus::Error("connection reset".into()),
+        ] {
+            for pricing in [None, Some(discovered)] {
+                let (state, _rx) = test_engine_state();
+                let session_id = register_live_run(&state);
+                let mut done = completion(session_id, status.clone());
+                done.pricing = pricing;
+                done.input_estimate = Some(5_000);
+                finish_arena_column(&state, done, &mut column_guard(&state, session_id)).await;
+
+                let saved = state.store.load_arena_session(session_id).unwrap();
+                let column = &saved.columns[1];
+                assert_eq!(column.status, status);
+                let usage = column.usage.expect("estimated usage");
+                assert!(usage.reasoning_tokens > 0);
+                assert!(usage.output_tokens > usage.reasoning_tokens);
+                assert_eq!(
+                    usage.input_tokens, 5_000,
+                    "the request's input is billed too"
+                );
+                let expected_cost = match pricing {
+                    Some(p) => p.estimate_cost_usd(&usage),
+                    None => {
+                        estimate_cost_for_model(ProviderKind::OpenAi, "gpt-4o", &usage).unwrap()
+                    }
+                };
+                assert!(expected_cost > 0.0);
+                assert!((column.cost_usd.unwrap() - expected_cost).abs() < 1e-12);
+                let latency = column.latency.unwrap();
+                assert_eq!(latency.ttft_ms, 100);
+                assert!((latency.tokens_per_sec - usage.output_tokens as f64).abs() < 1e-9);
+
+                let summary = state.store.compute_cost_summary().unwrap();
+                assert_eq!(summary.total_requests, 1);
+                assert!((summary.total_cost_usd - expected_cost).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn column_without_output_or_with_reported_usage_is_not_estimated() {
+        let mut column = ArenaColumn::new(ProviderKind::OpenAi, "gpt-4o", ModelParams::default());
+        let mut done = completion(ArenaSessionId::new(), MessageStatus::Cancelled);
+        done.account_for_partial_output(&column);
+        assert_eq!((done.usage, done.cost_usd), (None, None));
+
+        // Only a stopped request that the provider had accepted is known to cost its input.
+        let mut accepted = completion(ArenaSessionId::new(), MessageStatus::Error("x".into()));
+        accepted.input_estimate = Some(5_000);
+        accepted.account_for_partial_output(&column);
+        assert_eq!(accepted.usage, None);
+        accepted.status = MessageStatus::Cancelled;
+        accepted.account_for_partial_output(&column);
+        assert_eq!(accepted.usage.unwrap().input_tokens, 5_000);
+        assert!(accepted.cost_usd.unwrap() > 0.0);
+
+        column.content = "Partial".into();
+        let reported = TokenUsage {
+            input_tokens: 10,
+            output_tokens: 99,
+            ..TokenUsage::default()
+        };
+        done.usage = Some(reported);
+        done.input_estimate = Some(5_000);
+        done.cost_usd = Some(0.5);
+        done.account_for_partial_output(&column);
+        assert_eq!((done.usage, done.cost_usd), (Some(reported), Some(0.5)));
     }
 }
