@@ -18,7 +18,8 @@ use crate::actions::NewChat;
 use crate::motion::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH, panel_spring};
 use crate::state::{AppMode, SettingsTab, SidebarDisplayRow, SidebarEmptyState};
 use crate::theme::{
-    ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_usd, tabular_mono_features,
+    ShaleFocusRingExt as _, ShalePalette, focus_ring_inset_shadow, format_usd,
+    tabular_mono_features,
 };
 use crate::views::{MIN_POINTER_TARGET, ShaleRootView, SidebarListSyncKey, keyed_focus_handle};
 
@@ -974,7 +975,9 @@ fn render_sidebar_row(
                     } else {
                         gpui_kit::transparent_black()
                     })
-                    .when(is_kbd_focused, |this| this.shadow(focus_ring_shadow(p)))
+                    .when(is_kbd_focused, |this| {
+                        this.shadow(focus_ring_inset_shadow(p))
+                    })
                     .shale_focus_ring(p)
                     .flex()
                     .items_center()

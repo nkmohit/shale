@@ -530,28 +530,52 @@ fn approx_hsla_eq(a: Hsla, b: Hsla) -> bool {
 /// Returns a zero-layout-shift 2px focus ring shadow tinted with the active accent,
 /// automatically using high-visibility contrast when High-Contrast theme or
 /// Always-Visible Focus Rings is enabled on `p`.
+///
+/// Only for elements with an opaque background, see [`focus_ring_shadow_for`].
 #[must_use]
 pub fn focus_ring_shadow(p: ShalePalette) -> Vec<BoxShadow> {
     focus_ring_shadow_for(p, p.high_visibility_focus_ring)
 }
 
-/// Returns a zero-layout-shift 2px focus ring shadow, using high-opacity contrast when
-/// `high_visibility` is enabled (high-contrast themes or Always-Visible Focus Rings).
+/// Returns a zero-layout-shift 2px accent focus ring followed by a faint 2px outer glow.
+///
+/// The ring must reach 3:1 against the surface around it (WCAG 2.2 SC 1.4.11) because some
+/// controls show no other focus indicator, so only the decorative glow uses a low alpha.
+/// The ring is fully opaque when `high_visibility` is enabled (high-contrast themes or
+/// Always-Visible Focus Rings).
+///
+/// Only use this on elements with an opaque background. GPUI paints a drop shadow as a filled
+/// rectangle behind the element, not as an outline, so without an opaque background the accent
+/// shows through behind the content. Other elements need [`focus_ring_inset_shadow`].
 #[must_use]
 pub fn focus_ring_shadow_for(p: ShalePalette, high_visibility: bool) -> Vec<BoxShadow> {
-    let alpha = if high_visibility { 0.90 } else { 0.35 };
-    vec![box_shadow(0., 0., 0., 2., p.primary.opacity(alpha))]
+    let ring_alpha = if high_visibility { 1.0 } else { 0.90 };
+    vec![
+        box_shadow(0., 0., 0., 2., p.primary.opacity(ring_alpha)),
+        box_shadow(0., 0., 0., 4., p.primary.opacity(0.35)),
+    ]
+}
+
+/// Returns a zero-layout-shift solid 2px accent ring drawn just inside the element's edge.
+///
+/// GPUI leaves the middle of an inset shadow clear, so this ring never tints the content and is
+/// safe on elements with no background or a translucent one. It covers a 1px border.
+#[must_use]
+pub fn focus_ring_inset_shadow(p: ShalePalette) -> Vec<BoxShadow> {
+    vec![box_shadow(0., 0., 0., 2., p.primary).inset()]
 }
 
 /// Extension trait applying consistent `:focus-visible` and Always-Visible focus rings
 /// across interactive Shale controls.
 pub trait ShaleFocusRingExt: Sized {
-    /// Applies a 2px accent border + focus ring shadow on `:focus-visible`, and also on
+    /// Applies an accent border and a 2px inset focus ring on `:focus-visible`, and also on
     /// `.focus(...)` (including pointer focus) when `p.always_visible_focus_rings` is enabled.
+    /// Works with any background, including none.
     fn shale_focus_ring(self, p: ShalePalette) -> Self;
 
     /// Applies a 2px focus ring shadow (without overriding border color) on `:focus-visible`,
     /// and also on `.focus(...)` when `p.always_visible_focus_rings` is enabled.
+    /// The element must have an opaque background, see [`focus_ring_shadow_for`].
     fn shale_focus_ring_shadow_only(self, p: ShalePalette) -> Self;
 }
 
@@ -560,13 +584,10 @@ where
     E: gpui_kit::StatefulInteractiveElement,
 {
     fn shale_focus_ring(self, p: ShalePalette) -> Self {
-        let el =
-            self.focus_visible(move |s| s.border_color(p.primary).shadow(focus_ring_shadow(p)));
+        let el = self
+            .focus_visible(move |s| s.border_color(p.primary).shadow(focus_ring_inset_shadow(p)));
         if p.always_visible_focus_rings {
-            el.focus(move |s| {
-                s.border_color(p.primary)
-                    .shadow(focus_ring_shadow_for(p, true))
-            })
+            el.focus(move |s| s.border_color(p.primary).shadow(focus_ring_inset_shadow(p)))
         } else {
             el
         }
@@ -863,6 +884,71 @@ pub fn apply_ui_font_scale(scale: f32, cx: &mut App) {
     apply_typography_settings(14.0, 13.0, scale, cx);
 }
 
+/// Danger-variant button colors derived from a theme's `error` token.
+struct DangerButtonColors {
+    fill: RgbaColor,
+    hover: RgbaColor,
+    active: RgbaColor,
+    label: RgbaColor,
+}
+
+impl DangerButtonColors {
+    /// Tints the fills with `danger` (an opaque color) and keeps the label readable on them.
+    ///
+    /// A label in the raw `error` color loses contrast against a tint of itself, so it is mixed
+    /// toward black or white in small steps, only as far as needed to reach WCAG AA (AAA in
+    /// high-contrast themes) in every button state on every base surface.
+    fn derive(tokens: &ShaleThemeTokens, danger: RgbaColor) -> Self {
+        const MIX_STEPS: u8 = 20;
+
+        let tint = |alpha: u8| RgbaColor::rgba(danger.r, danger.g, danger.b, alpha);
+        // About 12%, 18% and 26% opacity.
+        let (fill, hover, active) = (tint(0x1F), tint(0x2E), tint(0x42));
+
+        let target = if is_high_contrast_theme_name(&tokens.name) {
+            7.0
+        } else {
+            4.5
+        };
+        let backdrops: Vec<RgbaColor> =
+            [tokens.background, tokens.surface, tokens.elevated_surface]
+                .into_iter()
+                .flat_map(|surface| {
+                    let base = surface.composite_over(tokens.background);
+                    [fill, hover, active].map(|state| state.composite_over(base))
+                })
+                .collect();
+        let worst_contrast = |color: RgbaColor| {
+            backdrops
+                .iter()
+                .map(|backdrop| color.contrast_ratio(*backdrop))
+                .fold(f64::INFINITY, f64::min)
+        };
+
+        let black = RgbaColor::rgb(0x00, 0x00, 0x00);
+        let white = RgbaColor::rgb(0xFF, 0xFF, 0xFF);
+        let pole = if worst_contrast(white) >= worst_contrast(black) {
+            white
+        } else {
+            black
+        };
+        let label = (0..=MIX_STEPS)
+            .map(|step| {
+                let alpha = (u16::from(step) * 255 / u16::from(MIX_STEPS)) as u8;
+                RgbaColor::rgba(pole.r, pole.g, pole.b, alpha).composite_over(danger)
+            })
+            .find(|candidate| worst_contrast(*candidate) >= target)
+            .unwrap_or(pole);
+
+        Self {
+            fill,
+            hover,
+            active,
+            label,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AppliedShaleTheme {
     name: String,
@@ -1001,7 +1087,14 @@ pub fn apply_shale_theme_with_typography(
     let selection = core_rgba_to_hsla(tokens.selection);
     let success = core_rgba_to_hsla(tokens.success);
     let warning = core_rgba_to_hsla(tokens.warning);
-    let danger = core_rgba_to_hsla(tokens.error);
+    // Imported themes may use a translucent `error`; flatten it so tints and ink are predictable.
+    let danger_rgba = tokens.error.composite_over(tokens.background);
+    let danger = core_rgba_to_hsla(danger_rgba);
+    let danger_fg = core_rgba_to_hsla(contrasting_accent_foreground(
+        danger_rgba,
+        tokens.background,
+    ));
+    let danger_button = DangerButtonColors::derive(tokens, danger_rgba);
     let info_rgba = if is_dark {
         RgbaColor::rgb(0x5A, 0xB8, 0xE8)
     } else if is_high_contrast {
@@ -1119,6 +1212,10 @@ pub fn apply_shale_theme_with_typography(
     colors.button_secondary_foreground = fg;
     colors.button_secondary_hover = sidebar_hover;
     colors.button_secondary_active = elevated;
+    colors.button_danger = core_rgba_to_hsla(danger_button.fill);
+    colors.button_danger_foreground = core_rgba_to_hsla(danger_button.label);
+    colors.button_danger_hover = core_rgba_to_hsla(danger_button.hover);
+    colors.button_danger_active = core_rgba_to_hsla(danger_button.active);
 
     colors.link = accent_hover;
     colors.link_hover = accent;
@@ -1157,10 +1254,10 @@ pub fn apply_shale_theme_with_typography(
         tokens.background,
     ));
     colors.danger = danger;
-    colors.danger_foreground = core_rgba_to_hsla(contrasting_accent_foreground(
-        tokens.error,
-        tokens.background,
-    ));
+    colors.danger_foreground = danger_fg;
+    // gpui-kit pairs these with `danger_foreground` too, so they must follow the theme as well.
+    colors.danger_hover = bg.blend(danger.opacity(0.9));
+    colors.danger_active = danger;
     colors.info = info;
     colors.info_foreground =
         core_rgba_to_hsla(contrasting_accent_foreground(info_rgba, tokens.background));

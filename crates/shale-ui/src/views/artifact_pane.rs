@@ -1538,7 +1538,7 @@ fn mode_segment_button(
         })
         .cursor_pointer()
         .tab_index(0)
-        .shale_focus_ring_shadow_only(p)
+        .shale_focus_ring(p)
         .whitespace_nowrap()
         .hover(|s| s.text_color(p.foreground))
         .on_click(on_click)

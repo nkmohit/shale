@@ -323,7 +323,7 @@ impl ShaleRootView {
                             .aria_label(format!("{} · {}", opt.display_name, opt.provider_label))
                             .cursor_pointer()
                             .tab_index(0)
-                            .shale_focus_ring_shadow_only(p)
+                            .shale_focus_ring(p)
                             .h(px(34.))
                             .mx(px(8.))
                             .px(px(10.))
