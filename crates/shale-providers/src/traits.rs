@@ -203,7 +203,8 @@ pub trait LlmProvider: Send + Sync {
     /// Fingerprint of the provider card and endpoint behind this client, stored as
     /// [`Message::reasoning_origin`] on the replies it writes.
     ///
-    /// `None` for providers that do not compare origins before replaying state.
+    /// Stored reasoning is sent back only to the origin that wrote it. `None` means
+    /// that the client has no origin, so its replies count as unknown.
     fn reasoning_origin(&self) -> Option<String> {
         None
     }

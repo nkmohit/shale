@@ -266,10 +266,14 @@ pub struct Message {
     pub reasoning: Option<String>,
     /// Opaque fingerprint of the provider card and endpoint that wrote
     /// [`reasoning`](Self::reasoning) and the reasoning in
-    /// [`ToolCallRecord::provider_state`]. Providers that replay reasoning send it
+    /// [`ToolCallRecord::provider_state`]. Every provider sends stored reasoning
     /// only to the same origin. `None` means unknown (older or imported
     /// messages), and such reasoning is never sent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ///
+    /// Never part of an exported or imported file: the value could reveal the
+    /// endpoint, and a file must not choose where reasoning goes. SQLite stores it
+    /// in its own column.
+    #[serde(skip)]
     pub reasoning_origin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,

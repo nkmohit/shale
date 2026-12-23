@@ -20,9 +20,9 @@ use crate::catalog::{
 };
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, args_object, assistant_has_payload,
-    assistant_replay_rounds, attachment_text, bare_model, call_id, inline_image,
-    next_synthetic_call_id, object_schema, parse_tool_arguments, system_text, tool_replay_state,
-    tool_result,
+    assistant_replay_rounds, attachment_text, bare_model, call_id, has_origin, inline_image,
+    next_synthetic_call_id, object_schema, parse_tool_arguments, reasoning_origin, system_text,
+    tool_replay_state, tool_result,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -43,6 +43,8 @@ const MAX_ACTIVE_BLOCKS: usize = 256;
 
 /// Client for the Anthropic Messages API.
 pub struct AnthropicProvider {
+    /// See [`LlmProvider::reasoning_origin`].
+    reasoning_origin: String,
     base_url: BaseUrl,
     api_key: Option<SecretKey>,
     stream_client: HardenedClient,
@@ -122,6 +124,7 @@ impl AnthropicProvider {
             (_, resolver) => build_provider_clients(bypass_proxy, None, dns_policy, resolver)?,
         };
         Ok(Self {
+            reasoning_origin: reasoning_origin(config, &base_url),
             base_url,
             api_key,
             stream_client,
@@ -269,7 +272,7 @@ impl AnthropicProvider {
             body.insert("system".into(), Value::String(sys));
         }
 
-        let serialized = serialize_messages(req, opts)?;
+        let serialized = serialize_messages(req, opts, &self.reasoning_origin)?;
         body.insert("messages".into(), Value::Array(serialized.messages));
 
         let thinking_active = thinking_payload.is_some();
@@ -434,9 +437,12 @@ fn is_thinking_block_replay_error(lower: &str) -> bool {
 }
 
 /// Converts conversation history into Anthropic's strict alternating user/assistant messages.
+///
+/// Only thinking blocks written by `origin` are replayed.
 fn serialize_messages(
     req: &ChatRequest,
     opts: RequestOptions,
+    origin: &str,
 ) -> Result<SerializedMessages, ProviderError> {
     struct Turn {
         role: &'static str,
@@ -478,6 +484,7 @@ fn serialize_messages(
                 }
                 let is_prior_turn = last_user_idx.is_some_and(|u| msg_idx < u);
                 let allow_thinking_for_msg = model_supports_thinking
+                    && has_origin(msg, origin)
                     && opts.allow_thinking_blocks
                     && (!is_prior_turn || opts.allow_prior_turn_thinking);
 
@@ -640,6 +647,10 @@ fn build_user_blocks(msg: &Message) -> Result<Vec<Value>, ProviderError> {
 impl LlmProvider for AnthropicProvider {
     fn kind(&self) -> ProviderKind {
         ProviderKind::Anthropic
+    }
+
+    fn reasoning_origin(&self) -> Option<String> {
+        Some(self.reasoning_origin.clone())
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {

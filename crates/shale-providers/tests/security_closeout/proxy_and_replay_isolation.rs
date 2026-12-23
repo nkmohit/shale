@@ -325,6 +325,7 @@ async fn gemini_3_fallback_replay_isolates_and_escapes_untrusted_tool_outputs() 
         "",
         MessageStatus::Complete,
     );
+    asst_signed.reasoning_origin = gem.reasoning_origin();
     let mut tc_signed = ToolCallRecord::pending("fs", "read_file", json!({"path": "Cargo.toml"}));
     tc_signed.provider_call_id = Some("call_sig_1".into());
     tc_signed.approval = ToolApprovalState::Approved;

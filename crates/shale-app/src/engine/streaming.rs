@@ -65,6 +65,8 @@ impl StreamRegistry {
         {
             msg.content.clone_from(&term.message.content);
             msg.reasoning.clone_from(&term.message.reasoning);
+            msg.reasoning_origin
+                .clone_from(&term.message.reasoning_origin);
             msg.tool_calls.clone_from(&term.message.tool_calls);
             msg.usage = term.message.usage;
             msg.latency = term.message.latency;
@@ -518,6 +520,8 @@ impl EngineState {
         {
             msg.content.clone_from(&term.message.content);
             msg.reasoning.clone_from(&term.message.reasoning);
+            msg.reasoning_origin
+                .clone_from(&term.message.reasoning_origin);
             msg.tool_calls.clone_from(&term.message.tool_calls);
             msg.usage = term.message.usage;
             msg.latency = term.message.latency;

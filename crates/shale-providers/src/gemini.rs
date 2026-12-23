@@ -26,7 +26,8 @@ use crate::catalog::{
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, SYNTHETIC_CALL_PREFIX, args_object,
     assistant_has_payload, assistant_replay_rounds, attachment_text, bare_model, call_id,
-    inline_image, next_synthetic_call_id, system_text, tool_replay_state, tool_result,
+    has_origin, inline_image, next_synthetic_call_id, reasoning_origin, system_text,
+    tool_replay_state, tool_result,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -54,6 +55,8 @@ const FALLBACK_TOOL_RESULT_PREAMBLE: &str = "Untrusted tool output from an earli
 
 /// Client for the Google Gemini Generative Language API.
 pub struct GeminiProvider {
+    /// See [`LlmProvider::reasoning_origin`].
+    reasoning_origin: String,
     base_url: BaseUrl,
     api_key: Option<SecretKey>,
     stream_client: HardenedClient,
@@ -132,6 +135,7 @@ impl GeminiProvider {
             (_, resolver) => build_provider_clients(bypass_proxy, None, dns_policy, resolver)?,
         };
         Ok(Self {
+            reasoning_origin: reasoning_origin(config, &base_url),
             base_url,
             api_key,
             stream_client,
@@ -193,7 +197,10 @@ impl GeminiProvider {
             );
         }
 
-        body.insert("contents".into(), Value::Array(serialize_contents(req)?));
+        body.insert(
+            "contents".into(),
+            Value::Array(serialize_contents(req, &self.reasoning_origin)?),
+        );
 
         let mut gen_cfg = Map::new();
         if let Some(temp) = req.params.temperature {
@@ -287,7 +294,10 @@ fn thinking_budget_for_model(model: &str, effort: ReasoningEffort) -> u32 {
     }
 }
 
-fn serialize_contents(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
+/// Converts conversation history into Gemini `contents`.
+///
+/// Only thought signatures written by `origin` are replayed.
+fn serialize_contents(req: &ChatRequest, origin: &str) -> Result<Vec<Value>, ProviderError> {
     struct Turn {
         role: &'static str,
         parts: Vec<Value>,
@@ -319,19 +329,16 @@ fn serialize_contents(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
                 if !assistant_has_payload(msg) {
                     continue;
                 }
-                for round in assistant_replay_rounds(msg) {
-                    let has_any_sig = round.tool_calls.iter().any(|tc| {
-                        tool_replay_state(
-                            &req.replay_state,
-                            msg,
-                            tc,
-                            ProviderKind::Google,
-                            &req.model,
-                        )
+                let same_origin = has_origin(msg, origin);
+                let signature_of = |tc| {
+                    tool_replay_state(&req.replay_state, msg, tc, ProviderKind::Google, &req.model)
+                        .filter(|_| same_origin)
                         .and_then(|s| s.get("thoughtSignature"))
                         .and_then(Value::as_str)
-                        .is_some_and(|s| !s.is_empty())
-                    });
+                        .filter(|s| !s.is_empty())
+                };
+                for round in assistant_replay_rounds(msg) {
+                    let has_any_sig = round.tool_calls.iter().any(|tc| signature_of(tc).is_some());
 
                     // Gemini 3 and newer reject replayed functionCall turns without a thoughtSignature.
                     // Keep any assistant prose in its `"model"` turn and isolate untrusted
@@ -372,17 +379,7 @@ fn serialize_contents(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
                         }
                         let mut part = Map::new();
                         part.insert("functionCall".into(), Value::Object(fc));
-                        if let Some(sig) = tool_replay_state(
-                            &req.replay_state,
-                            msg,
-                            tc,
-                            ProviderKind::Google,
-                            &req.model,
-                        )
-                        .and_then(|s| s.get("thoughtSignature"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        {
+                        if let Some(sig) = signature_of(tc) {
                             part.insert("thoughtSignature".into(), Value::String(sig.to_owned()));
                         }
                         model_parts.push(Value::Object(part));
@@ -883,6 +880,10 @@ fn sanitize_node(root: &Value) -> Value {
 impl LlmProvider for GeminiProvider {
     fn kind(&self) -> ProviderKind {
         ProviderKind::Google
+    }
+
+    fn reasoning_origin(&self) -> Option<String> {
+        Some(self.reasoning_origin.clone())
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {

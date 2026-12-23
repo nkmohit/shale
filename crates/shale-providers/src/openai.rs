@@ -26,9 +26,9 @@ use crate::catalog::{
 };
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, assistant_has_payload,
-    assistant_replay_rounds, attachment_text, call_id, inline_image,
+    assistant_replay_rounds, attachment_text, call_id, has_origin, inline_image,
     message_matches_provider_model, next_synthetic_call_id, object_schema, parse_tool_arguments,
-    system_text, tool_replay_state, tool_result,
+    reasoning_origin, system_text, tool_replay_state, tool_result,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -41,7 +41,6 @@ use crate::sse::{SseEvent, ThinkSegment, ThinkTagSplitter};
 use crate::traits::{
     ChatRequest, FinishReason, LlmProvider, PartStream, StreamPart, finish_reason_for_turn,
 };
-use crate::updater::sha256_hex;
 
 /// Client for OpenAI, OpenRouter, Ollama, LM Studio, and custom OpenAI-compatible servers.
 pub struct OpenAiProvider {
@@ -153,12 +152,9 @@ impl OpenAiProvider {
                 build_provider_clients(bypass_proxy, explicit_proxy, dns_policy, resolver)?
             }
         };
-        // Hashed because messages can be exported and must not reveal endpoints.
-        let endpoint = base_url.url.trim_end_matches('/');
-        let reasoning_origin = sha256_hex(format!("{}\n{endpoint}", config.id).as_bytes());
         Ok(Self {
             kind: config.kind,
-            reasoning_origin,
+            reasoning_origin: reasoning_origin(config, &base_url),
             base_url,
             api_key,
             stream_client,
@@ -377,13 +373,14 @@ enum ReasoningReplay<'a> {
 }
 
 impl ReasoningReplay<'_> {
-    /// Whether the target wrote `msg`. The provider kind and model name are not
-    /// enough, because many servers share one kind and serve the same models.
-    fn may_send(self, msg: &Message) -> bool {
+    /// Whether the target wrote `msg` with `model`. The provider kind and model
+    /// name are not enough, because many servers share one kind and serve the same
+    /// models. The full id counts: a gateway can offer one model from several vendors.
+    fn may_send(self, msg: &Message, model: &str) -> bool {
         match self {
             Self::Off => false,
             Self::ToolRounds { origin } | Self::EveryAssistantMessage { origin } => {
-                msg.reasoning_origin.as_deref() == Some(origin)
+                has_origin(msg, origin) && msg.model_id.as_deref() == Some(model)
             }
         }
     }
@@ -542,7 +539,7 @@ fn serialize_messages(
                             if matches!(
                                 reasoning_replay,
                                 ReasoningReplay::EveryAssistantMessage { .. }
-                            ) && reasoning_replay.may_send(msg)
+                            ) && reasoning_replay.may_send(msg, &req.model)
                                 && let Some(reasoning) = final_answer_reasoning(req, msg, provider)
                             {
                                 assistant["reasoning_content"] = json!(reasoning);
@@ -584,7 +581,7 @@ fn serialize_messages(
                         });
                         // Reasoning belongs to the round, so it is stored on only
                         // one of the round's calls (see `drain_into`).
-                        if reasoning_replay.may_send(msg)
+                        if reasoning_replay.may_send(msg, &req.model)
                             && let Some(state) = round.tool_calls.iter().find_map(|tc| {
                                 tool_replay_state(&req.replay_state, msg, tc, provider, &req.model)
                             })
@@ -1770,6 +1767,19 @@ mod tests {
             provider(&trailing_slash).reasoning_origin(),
             provider(&writer).reasoning_origin()
         );
+
+        // One gateway card can offer the same model from two vendors.
+        let mut history = two_turns(Some(&writer), state.clone());
+        for message in &mut history {
+            message.model_id = message.model_id.take().map(|id| format!("azure/{id}"));
+        }
+        for (model, sent) in [
+            ("azure/deepseek-v4-pro", true),
+            ("groq/deepseek-v4-pro", false),
+        ] {
+            let body = body_for(&writer, model, history.clone(), true).to_string();
+            assert_eq!(body.contains("Need a file."), sent, "{model}");
+        }
 
         for (target, author) in [
             (&second_card, Some(&writer)),

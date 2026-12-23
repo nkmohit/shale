@@ -141,7 +141,7 @@ All user data—conversations, full branch histories, folders, presets, provider
   - **V6 (`perf_sidebar_and_cost_indexes`)**: Sidebar summary columns on `conversations`, `status` and token-count columns on `messages`, and partial indexes for startup recovery and cost aggregation.
   - **V7 (`knowledge_semantic_embeddings`)**: The optional `semantic_vector_blob` and `semantic_model` columns on `knowledge_chunks` described above.
   - **V8 (`prompt_templates`)**: The `prompt_templates` table, which stores the `/` slash-command prompt template library.
-  - **V9 (`message_reasoning_origin`)**: The nullable `messages.reasoning_origin` column, a hash of the provider card and endpoint that wrote the message. OpenAI-compatible providers send saved reasoning back only when it matches. `NULL` means unknown, so that reasoning is never sent.
+  - **V9 (`message_reasoning_origin`)**: The nullable `messages.reasoning_origin` column, a hash of the provider card and endpoint that wrote the message. Every provider sends saved reasoning (including Claude thinking blocks and Gemini thought signatures) back only when it matches. `NULL` means unknown, so that reasoning is never sent. The value is left out of JSON exports and ignored in imported files.
 - User search input is sanitized and quoted before reaching FTS5 so punctuation or operators (`"`, `*`, `-`, `:`, `OR`, `NEAR(`) never trigger `fts5: syntax error`.
 
 ### OS Keychain Secret Isolation
