@@ -22,7 +22,7 @@ async fn anthropic_prefix_mismatch_400_retries_with_prior_thinking_stripped() {
                     // still contains prior-turn thinking/redacted_thinking blocks
                     // (before the latest user text turn).
                     let system_changed = body
-                        .get("system")
+                        .pointer("/system/0/text")
                         .and_then(Value::as_str)
                         .is_some_and(|s| s.contains("RAG citations"));
                     let msgs = body["messages"].as_array().cloned().unwrap_or_default();
