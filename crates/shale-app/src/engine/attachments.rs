@@ -313,8 +313,13 @@ mod tests {
     fn local_attachments_do_not_record_where_the_file_was() {
         let dir = tempfile::tempdir().unwrap();
         let pdf = b"%PDF-1.4\n1 0 obj\n<< /Length 33 >>\nstream\nBT (Quarterly report) Tj ET\nendstream\nendobj\n%%EOF\n";
+        // A readable picture, because damaged images are refused.
+        let mut png = Vec::new();
+        image::DynamicImage::new_rgb8(1, 1)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
         let files: [(&str, &[u8]); 3] = [
-            ("scan.png", b"\x89PNG\r\n\x1a\n"),
+            ("scan.png", &png),
             ("report.pdf", pdf),
             ("notes.md", b"# Notes\n"),
         ];
