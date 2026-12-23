@@ -286,6 +286,8 @@ async fn universal_import_auto_local_discovery_and_external_config_secret_isolat
 
     handle
         .send(AppCommand::SearchConversations {
+            window_id: shale_core::WindowId::new(),
+            request_seq: 1,
             query: "HyperionRingBuffer".into(),
             limit: 10,
         })

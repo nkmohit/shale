@@ -8,16 +8,16 @@ Switching from a browser tab, Electron wrapper, or IDE chat panel to Shale takes
 
 | Migrating From | Chat History | Providers & Keys | MCP Servers | Prompts / Personas | Local Docs / Code | Themes |
 | --- | --- | --- | --- | --- | --- | --- |
-| **ChatGPT** | **Settings → Data → Universal Chat Import** (`conversations.json`, branches preserved) | OpenAI key (`OPENAI_API_KEY` / Keychain) | — | Assistant Presets (`⌘1`–`⌘5`) | **Settings → Data → Local Knowledge Base (RAG)** | 6 built-in + Zed JSON |
-| **Claude (claude.ai)** | **Settings → Data → Universal Chat Import** (`conversations.json` / Markdown) | Anthropic key (`ANTHROPIC_API_KEY` / Keychain) | — | Projects & Custom Instructions → Presets | Project files → Local Knowledge Base | 6 built-in + Zed JSON |
-| **Cherry Studio** | **Settings → Data → Universal Chat Import** (Cherry Studio JSON / Markdown) | Native + Built-in Presets (Groq, DeepSeek, Together, Mistral, …) | `McpServerConfig` (**Settings → MCP Servers**) | Assistants → `AssistantPreset` | Folders → Local Knowledge Base | 6 built-in + Zed JSON |
-| **Chatbox** | **Settings → Data → Universal Chat Import** (Chatbox JSON / Markdown) | Native + OpenAI-Compatible + local runtime auto-detect | `McpServerConfig` (**Settings → MCP Servers**) | Copilots → `AssistantPreset` | Folders → Local Knowledge Base | 6 built-in + Zed JSON |
-| **Open WebUI** | **Settings → Data → Universal Chat Import** (branching JSON / Markdown) | Same Ollama `:11434` / vLLM / LiteLLM + Cloud keys | Streamable HTTP / stdio MCP | Modelfiles / Prompts → `AssistantPreset` | Collections → Local Knowledge Base | 6 built-in + Zed JSON |
-| **Claude Desktop** | — | Anthropic key (`ANTHROPIC_API_KEY` / Keychain) | **Settings → MCP Servers → Claude Desktop** (one-click) or **Settings → Data → Import External IDE / App Config** (`claude_desktop_config.json`) | Custom prompts → `AssistantPreset` | Local Knowledge Base | 6 built-in + Zed JSON |
-| **Cursor** | — | OpenAI / Anthropic / Gemini / OpenRouter / Presets | **Settings → MCP Servers → Cursor** (one-click) or **Settings → Data** (`.cursor/mcp.json`) | `.cursorrules` → `AssistantPreset` | Repo folder → Knowledge Base (`[1]` file:line) | 6 built-in + Zed JSON |
-| **VS Code (Copilot / Cline / Roo)** | — | Same provider keys (moved to OS Keychain) | **Settings → MCP Servers → VS Code** (one-click) or **Settings → Data** (`.vscode/mcp.json`) | Custom instructions → `AssistantPreset` | Repo folder → Knowledge Base | 6 built-in + Zed JSON |
+| **ChatGPT** | **Settings → Data → Universal Chat Import** (`conversations.json`, branches preserved) | OpenAI key (`OPENAI_API_KEY` / Keychain) | — | Assistant Presets (`⌘1`–`⌘9`) | **Settings → Data → Local Knowledge Base (RAG)** | 8 built-in + Zed JSON |
+| **Claude (claude.ai)** | **Settings → Data → Universal Chat Import** (`conversations.json` / Markdown) | Anthropic key (`ANTHROPIC_API_KEY` / Keychain) | — | Projects & Custom Instructions → Presets | Project files → Local Knowledge Base | 8 built-in + Zed JSON |
+| **Cherry Studio** | **Settings → Data → Universal Chat Import** (Cherry Studio JSON / Markdown) | Native + Built-in Presets (Groq, DeepSeek, Together, Mistral, …) | `McpServerConfig` (**Settings → MCP Servers**) | Assistants → `AssistantPreset` | Folders → Local Knowledge Base | 8 built-in + Zed JSON |
+| **Chatbox** | **Settings → Data → Universal Chat Import** (Chatbox JSON / Markdown) | Native + OpenAI-Compatible + local runtime auto-detect | `McpServerConfig` (**Settings → MCP Servers**) | Copilots → `AssistantPreset` | Folders → Local Knowledge Base | 8 built-in + Zed JSON |
+| **Open WebUI** | **Settings → Data → Universal Chat Import** (branching JSON / Markdown) | Same Ollama `:11434` / vLLM / LiteLLM + Cloud keys | Streamable HTTP / stdio MCP | Modelfiles / Prompts → `AssistantPreset` | Collections → Local Knowledge Base | 8 built-in + Zed JSON |
+| **Claude Desktop** | — | Anthropic key (`ANTHROPIC_API_KEY` / Keychain) | **Settings → MCP Servers → Claude Desktop** (one-click) or **Settings → Data → Import External IDE / App Config** (`claude_desktop_config.json`) | Custom prompts → `AssistantPreset` | Local Knowledge Base | 8 built-in + Zed JSON |
+| **Cursor** | — | OpenAI / Anthropic / Gemini / OpenRouter / Presets | **Settings → MCP Servers → Cursor** (one-click) or **Settings → Data** (`.cursor/mcp.json`) | `.cursorrules` → `AssistantPreset` | Repo folder → Knowledge Base (`[1]` file:line) | 8 built-in + Zed JSON |
+| **VS Code (Copilot / Cline / Roo)** | — | Same provider keys (moved to OS Keychain) | **Settings → MCP Servers → VS Code** (one-click) or **Settings → Data** (`.vscode/mcp.json`) | Custom instructions → `AssistantPreset` | Repo folder → Knowledge Base | 8 built-in + Zed JSON |
 | **Zed** | — | **Settings → MCP Servers → Zed** or **Settings → Data** (`settings.json` providers) + env vars | **Settings → MCP Servers → Zed** (one-click) or **Settings → Data** (`context_servers`) | Assistant profiles → `AssistantPreset` | Repo folder → Knowledge Base | **Direct Zed Theme JSON import** |
-| **Continue** | — | **Settings → Data → Import External IDE / App Config** (`~/.continue/config.json` JSON) | Manual `McpServerConfig` in **Settings → MCP Servers** | Rules / slash prompts → `AssistantPreset` | `@codebase`/`@folder` → Knowledge Base | 6 built-in + Zed JSON |
+| **Continue** | — | **Settings → Data → Import External IDE / App Config** (`~/.continue/config.json` JSON) | Manual `McpServerConfig` in **Settings → MCP Servers** | Rules / slash prompts → `AssistantPreset` | `@codebase`/`@folder` → Knowledge Base | 8 built-in + Zed JSON |
 
 ---
 
@@ -46,7 +46,7 @@ Shale's **Universal Chat Import** (`shale_store::import_auto_file` / `AppCommand
    - Export your Claude data archive from **claude.ai → Settings → Privacy → Export Data** and unzip `conversations.json`.
    - Open **Settings → Data** (`⌘,` / `Ctrl+,` → **Data**), click **Browse…** under **Universal Chat Import (8 Formats)** and choose your Claude `conversations.json` or Markdown export (or paste its path), then click **Import** (`AppCommand::ImportAuto`).
 3. **Move Claude Projects to Shale**:
-   - **Project Instructions** → Create an `AssistantPreset` in **Settings → Presets** with your system prompt, default Claude model (for example `claude-sonnet-5-5`), temperature, and `ReasoningEffort`. Bind it to a quick-switch slot (`⌘1`–`⌘5` / `Ctrl+1`–`Ctrl+5`).
+   - **Project Instructions** → Create an `AssistantPreset` in **Settings → Presets** with your system prompt, default Claude model (for example `claude-sonnet-5-5`), temperature, and `ReasoningEffort`. Bind it to a quick-switch slot (`⌘1`–`⌘9` / `Ctrl+1`–`Ctrl+9`).
    - **Project Knowledge Files** → Open **Settings → Data → Local Knowledge Base (RAG)**, enter your project directory path, and click **Add folder** (see [Local Folder Knowledge Base](KNOWLEDGE.md)). Queries run 100% locally with hybrid BM25 + 256-dim `i8` retrieval and inject exact `[1]` file:line citations.
 
 ---
@@ -61,7 +61,7 @@ Cherry Studio users rely on multi-provider routing, local knowledge folders, MCP
    - For **Groq**, **DeepSeek**, **Together AI**, **Mistral**, and 17 other cloud providers and gateways, use Shale's curated [Built-In Provider Presets](PROVIDERS.md#built-in-provider-presets), which list the base URL and environment variable for each one.
    - Local **Ollama** (`:11434`) and **LM Studio** (`:1234`) are auto-detected on startup with a `300 ms` loopback probe. Click **Discover local models** in **Settings → Providers** to find [6 more local runtimes](PROVIDERS.md#local-runtime-discovery-8-runtimes-on-demand).
 3. **Knowledge Bases**: Add your local document folders under **Settings → Data → Local Knowledge Base (RAG)** (see [Local Folder Knowledge Base](KNOWLEDGE.md))—no separate embedding model download or external vector DB required.
-4. **Assistants → Presets**: Copy your Cherry Studio assistant system prompts and temperature/model settings into Shale's `AssistantPreset` profiles (`⌘1`–`⌘5` / `Ctrl+1`–`Ctrl+5`).
+4. **Assistants → Presets**: Copy your Cherry Studio assistant system prompts and temperature/model settings into Shale's `AssistantPreset` profiles (`⌘1`–`⌘9` / `Ctrl+1`–`Ctrl+9`).
 5. **MCP Servers**: Transfer stdio and HTTP MCP definitions into **Settings → MCP Servers** (see [MCP Guide](MCP.md)). Every secret `env` value or HTTP header is automatically stripped from SQLite and stored in your OS Keychain.
 6. **Multi-Model Comparison**: Replace split chats with Shale's **4-Model Arena** (`⌘⇧A` / `Ctrl+Shift+A`) to race up to 4 providers side-by-side with live TTFT, `tok/s`, and USD cost telemetry.
 
@@ -74,7 +74,7 @@ Cherry Studio users rely on multi-provider routing, local knowledge folders, MCP
    - Enter your OpenAI, Anthropic, Gemini, or OpenRouter keys in **Settings → Providers** (or reuse existing `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` / `OPENROUTER_API_KEY` environment variables).
    - If you use **Ollama** or **LM Studio** in Chatbox, start the local server as usual—Shale auto-detects `127.0.0.1:11434` and `127.0.0.1:1234` with zero configuration and bills local runs at `$0.00`.
    - For **Fireworks**, use its one-click card in **Settings → Providers**. For **vLLM** and `llama-server`, click **Discover local models** there. For LiteLLM and other custom endpoints, fill in the **OpenAI-Compatible** card (see [Providers Guide](PROVIDERS.md#custom-openai-compatible-endpoints)).
-3. **Copilots → Assistant Presets**: Move your Chatbox Copilot system prompts into **Settings → Presets** so you can switch personas instantaneously with `⌘1`–`⌘5` / `Ctrl+1`–`Ctrl+5`.
+3. **Copilots → Assistant Presets**: Move your Chatbox Copilot system prompts into **Settings → Presets** so you can switch personas instantaneously with `⌘1`–`⌘9` / `Ctrl+1`–`Ctrl+9`.
 4. **MCP Tools**: Migrate Chatbox MCP server entries into **Settings → MCP Servers** (`stdio` or Streamable `http`) and benefit from Shale's deny-by-default approval gate and `.env_clear()` subprocess isolation.
 5. **Quick Access**: Replace tray popups with Shale's floating **Quick Ask** (`⌘⇧Space` / `Ctrl+Shift+Space`, or bind your OS launcher to `shale --quick-ask`).
 
@@ -184,7 +184,7 @@ Many developers keep Cursor for inline editor edits while moving deep architectu
    ```
 
 2. **Reuse Cline / Roo Code Provider Keys**: If you already use OpenRouter, Anthropic, OpenAI, Google Gemini, DeepSeek, Groq, or Ollama in Cline or Roo Code, configure the same provider (or [Built-In Preset](PROVIDERS.md#built-in-provider-presets)) in **Settings → Providers**—Shale tracks real-time USD cost per model and cached-token savings in **Settings → Usage & Cost**.
-3. **Custom Instructions → Assistant Presets**: Copy your `.github/copilot-instructions.md` or Cline custom instructions into an `AssistantPreset` bound to a hotkey slot (`⌘1`–`⌘5` / `Ctrl+1`–`Ctrl+5`).
+3. **Custom Instructions → Assistant Presets**: Copy your `.github/copilot-instructions.md` or Cline custom instructions into an `AssistantPreset` bound to a hotkey slot (`⌘1`–`⌘9` / `Ctrl+1`–`Ctrl+9`).
 4. **Workspace Docs → Local Knowledge Base**: Index your repository folder in **Settings → Data → Local Knowledge Base (RAG)** (24 code/doc extensions + PDF text extraction, `2 MiB` file cap) without loading a separate extension host.
 
 ---
@@ -196,7 +196,7 @@ Shale is built on GPUI (`gpui = "=0.3.0"` via `gpui-kit`), so Zed users will fee
 1. **Bring Your Exact Zed Theme**:
    - Copy the JSON contents of any theme from `~/.config/zed/themes/` (or the Zed theme gallery).
    - Open **Settings → Appearance** (`⌘,` / `Ctrl+,` → **Appearance**), paste the JSON into **Import Zed Theme JSON**, and click **Apply Zed Theme** (`shale_core::theme::import_zed_theme_json`).
-   - Prefer a popular built-in? **Catppuccin Mocha**, **Gruvbox Dark**, **Tokyo Night**, and **Rosé Pine Dawn** already ship built into Shale alongside **Shale Dark** and **Shale Light** (see [Themes Guide](THEMES.md)).
+   - Prefer a popular built-in? **Catppuccin Mocha**, **Gruvbox Dark**, **Tokyo Night**, and **Rosé Pine Dawn** already ship built into Shale alongside **Shale Dark**, **Shale Light**, **Shale High-Contrast Dark**, and **Shale High-Contrast Light** (see [Themes Guide](THEMES.md)).
 2. **Import Zed `context_servers` & Providers (`~/.config/zed/settings.json`)**:
    - Open **Settings → MCP Servers** and click **Zed** for one-click import from `~/.config/zed/settings.json`, or enter a custom path in **Settings → Data → Import External IDE / App Config → Import config** (`AppCommand::ImportExternalConfig`). Shale imports both `"context_servers"` (MCP stdio servers) and supported provider/model definitions automatically.
    ```json
@@ -222,7 +222,7 @@ Shale is built on GPUI (`gpui = "=0.3.0"` via `gpui-kit`), so Zed users will fee
    - If you use Continue's newer YAML format (`~/.continue/config.yaml`), configure providers manually in **Settings → Providers** (native OpenAI/Anthropic/Gemini/OpenRouter, [Built-In Provider Presets](PROVIDERS.md#built-in-provider-presets), auto-detected Ollama/LM Studio, or **OpenAI-Compatible** for custom `apiBase` endpoints).
 2. **Continue `mcpServers` → Shale `McpServerConfig`**:
    Add MCP server entries (`stdio` or Streamable `http`) in **Settings → MCP Servers**.
-3. **Continue Rules & Custom Prompts → Assistant Presets**: Move your `.continue/rules/*.md` or custom system prompts into `AssistantPreset` profiles (`⌘1`–`⌘5` / `Ctrl+1`–`Ctrl+5`).
+3. **Continue Rules & Custom Prompts → Assistant Presets**: Move your `.continue/rules/*.md` or custom system prompts into `AssistantPreset` profiles (`⌘1`–`⌘9` / `Ctrl+1`–`Ctrl+9`).
 4. **`@codebase` / `@folder` → Local Folder Knowledge Base**: Register your repository directory in **Settings → Data → Local Knowledge Base (RAG)** (see [Local Folder Knowledge Base](KNOWLEDGE.md)) to replace Continue's local embedding index with Shale's zero-dependency 256-dim `i8` + SQLite FTS5 hybrid search and `[1]` inline citations.
 
 ---
@@ -235,5 +235,5 @@ After moving your keys, history, MCP servers, and folders into Shale, run throug
 2. **Test instant global search**: Open global search from the sidebar search button or the Command Palette (there is no shortcut) and query your imported chat archive across all threads via SQLite FTS5 (`< 50 ms` p50 even at 100k messages).
 3. **Verify branch preservation**: Open an imported thread that had edited prompts or regenerated replies and confirm the `< 2/3 >` branch controls and Inspector **Branch Map** (`⌘I` / `Ctrl+I`) display every fork.
 4. **Test an MCP approval card**: Enable one server in **Settings → MCP Servers**, ask a question that triggers a tool call, and verify the inline **Pending** approval card displays the full JSON arguments before execution.
-5. **Confirm portable backups**: Open **Settings → Data → Export Active Thread** to export any thread as clean **Markdown** (**Export Markdown**, active branch with branch labels) or lossless **JSON** (**Export JSON**, `shale.conversation` v1 preserving the entire branch tree), with an optional custom destination path (type it or click **Browse…**; a destination chosen with **Browse…** is used for one export and then cleared).
+5. **Confirm portable backups**: Open **Settings → Data → Export Active Thread** to export any thread as clean **Markdown** (**Export Markdown**, active branch with branch labels; hidden `<!-- shale:… -->` comments mark where each message starts and ends, so keep them if you plan to import the file again) or lossless **JSON** (**Export JSON**, `shale.conversation` v1 preserving the entire branch tree), with an optional custom destination path (type it or click **Browse…**; a destination chosen with **Browse…** is used for one export and then cleared).
 6. **Optional isolated profiles**: Launch Shale against a separate database file at any time with `shale --db /path/to/work.db` (or `shale --db :memory:` for ephemeral testing).
