@@ -1,4 +1,4 @@
--- Frozen Shale schema version 9, as added by pull request #819.
+-- Frozen Shale schema version 9, as shipped by pull request #735.
 -- Never edit this file: it stands for databases that already exist on disk.
 
 CREATE TABLE schema_migrations (
@@ -175,7 +175,7 @@ CREATE TRIGGER messages_fts_insert AFTER INSERT ON messages
 WHEN COALESCE(json_extract(new.status_json, '$.status'), '') NOT IN ('pending', 'streaming')
 BEGIN
     INSERT INTO messages_fts(rowid, content, conversation_id, message_id)
-    VALUES (new.seq, new.content, new.conversation_id, new.id);
+    VALUES (new.seq, shale_fts_text(new.content), new.conversation_id, new.id);
 END;
 
 CREATE TRIGGER messages_fts_update AFTER UPDATE OF content, conversation_id, status_json ON messages
@@ -188,7 +188,7 @@ WHEN COALESCE(json_extract(new.status_json, '$.status'), '') NOT IN ('pending', 
 BEGIN
     DELETE FROM messages_fts WHERE rowid = old.seq;
     INSERT INTO messages_fts(rowid, content, conversation_id, message_id)
-    VALUES (new.seq, new.content, new.conversation_id, new.id);
+    VALUES (new.seq, shale_fts_text(new.content), new.conversation_id, new.id);
 END;
 
 CREATE TRIGGER messages_fts_update_to_in_progress AFTER UPDATE OF status_json ON messages
@@ -270,33 +270,6 @@ CREATE TABLE prompt_templates (
 
 CREATE INDEX idx_prompt_templates_usage ON prompt_templates(use_count DESC, slug ASC);
 
-CREATE TABLE fts_purge_queue (
-    fts_table TEXT PRIMARY KEY NOT NULL
-) WITHOUT ROWID;
-
-CREATE TRIGGER messages_fts_purge_after_delete AFTER DELETE ON messages BEGIN
-    INSERT OR IGNORE INTO fts_purge_queue(fts_table) VALUES ('messages_fts');
-END;
-
-CREATE TRIGGER messages_fts_purge_after_update AFTER UPDATE OF content, status_json ON messages
-WHEN COALESCE(json_extract(old.status_json, '$.status'), '') NOT IN ('pending', 'streaming')
- AND (
-    new.content != old.content
-    OR COALESCE(json_extract(new.status_json, '$.status'), '') IN ('pending', 'streaming')
- )
-BEGIN
-    INSERT OR IGNORE INTO fts_purge_queue(fts_table) VALUES ('messages_fts');
-END;
-
-CREATE TRIGGER knowledge_fts_purge_after_delete AFTER DELETE ON knowledge_chunks BEGIN
-    INSERT OR IGNORE INTO fts_purge_queue(fts_table) VALUES ('knowledge_chunks_fts');
-END;
-
-CREATE TRIGGER knowledge_fts_purge_after_update
-AFTER UPDATE OF content, relative_path ON knowledge_chunks BEGIN
-    INSERT OR IGNORE INTO fts_purge_queue(fts_table) VALUES ('knowledge_chunks_fts');
-END;
-
 INSERT INTO schema_migrations (version, name, applied_at) VALUES
     (1, 'initial_schema', 0),
     (2, 'local_knowledge_base', 0),
@@ -306,4 +279,4 @@ INSERT INTO schema_migrations (version, name, applied_at) VALUES
     (6, 'perf_sidebar_and_cost_indexes', 0),
     (7, 'knowledge_semantic_embeddings', 0),
     (8, 'prompt_templates', 0),
-    (9, 'fts_purge_queue', 0);
+    (9, 'fts_unspaced_scripts', 0);

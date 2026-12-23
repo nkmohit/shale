@@ -632,7 +632,7 @@ mod tests {
     use crate::secrets::MemorySecretStore;
 
     /// Opens a store on a database that was created without auto-vacuum, as
-    /// every Shale version before schema V9 did.
+    /// every Shale version before schema V10 did.
     fn open_store_without_auto_vacuum() -> (TempDir, Arc<Store>) {
         let dir = tempdir().expect("create tempdir");
         let path = dir.path().join("legacy.db");
