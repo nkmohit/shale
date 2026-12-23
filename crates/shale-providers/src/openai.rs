@@ -14,8 +14,8 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use shale_core::provider::{
-    ModelInfo, ModelPricing, ProviderConfig, ProviderKind, SecretKey, TokenUsage,
-    default_model_pricing,
+    LongContextPricing, ModelInfo, ModelPricing, ProviderConfig, ProviderKind, SecretKey,
+    TokenUsage, default_model_pricing,
 };
 use shale_core::tree::{Message, Role};
 use tokio_util::sync::CancellationToken;
@@ -639,6 +639,8 @@ struct WireUsage {
     #[serde(default)]
     completion_tokens: Option<u64>,
     #[serde(default)]
+    total_tokens: Option<u64>,
+    #[serde(default)]
     prompt_cache_hit_tokens: Option<u64>,
     #[serde(default)]
     cache_creation_input_tokens: Option<u64>,
@@ -975,13 +977,22 @@ impl SseDecoder for OpenAiSseDecoder {
                 .or(usage.cache_creation_input_tokens.filter(|&n| n > 0))
                 .or(usage.cache_write_tokens.filter(|&n| n > 0))
                 .unwrap_or(0);
+            let reasoning_tokens = usage
+                .completion_tokens_details
+                .and_then(|d| d.reasoning_tokens)
+                .unwrap_or(0);
+            let input_tokens = usage.prompt_tokens.unwrap_or(0);
+            let mut output_tokens = usage.completion_tokens.unwrap_or(0);
+            // xAI reports reasoning tokens next to `completion_tokens`, while OpenAI and
+            // OpenRouter include them. Only the total shows which of the two a server does.
+            let with_reasoning = output_tokens.saturating_add(reasoning_tokens);
+            if usage.total_tokens == Some(input_tokens.saturating_add(with_reasoning)) {
+                output_tokens = with_reasoning;
+            }
             self.last_usage = Some(TokenUsage {
-                input_tokens: usage.prompt_tokens.unwrap_or(0),
-                output_tokens: usage.completion_tokens.unwrap_or(0),
-                reasoning_tokens: usage
-                    .completion_tokens_details
-                    .and_then(|d| d.reasoning_tokens)
-                    .unwrap_or(0),
+                input_tokens,
+                output_tokens,
+                reasoning_tokens,
                 cached_tokens,
                 cache_creation_tokens,
             });
@@ -1158,8 +1169,8 @@ fn parse_openrouter_models(json: &Value) -> Vec<ModelInfo> {
 /// Converts OpenRouter per-token USD pricing strings into per-million-token [`ModelPricing`].
 fn parse_openrouter_pricing(pricing: Option<&Value>) -> Option<ModelPricing> {
     let obj = pricing?.as_object()?;
-    let parse_per_million = |field: &str| -> Option<f64> {
-        let val = obj.get(field)?;
+    let parse_per_million = |rates: &Map<String, Value>, field: &str| -> Option<f64> {
+        let val = rates.get(field)?;
         let per_token = match val {
             Value::String(s) => s.trim().parse::<f64>().ok()?,
             Value::Number(n) => n.as_f64()?,
@@ -1170,15 +1181,45 @@ fn parse_openrouter_pricing(pricing: Option<&Value>) -> Option<ModelPricing> {
         }
         Some(per_token * 1_000_000.0)
     };
-    let input = parse_per_million("prompt")?;
-    let output = parse_per_million("completion")?;
-    let cached = parse_per_million("input_cache_read");
-    let cache_write = parse_per_million("input_cache_write");
+    let input = parse_per_million(obj, "prompt")?;
+    let output = parse_per_million(obj, "completion")?;
+    let cached = parse_per_million(obj, "input_cache_read");
+    let cache_write = parse_per_million(obj, "input_cache_write");
+    // Prompt-length tiers are `overrides` entries whose only condition is
+    // `min_prompt_tokens` (an exclusive bound); omitted rates inherit the base ones.
+    // OpenRouter asks clients to skip entries with conditions they do not recognize.
+    // Prices in an entry use the keys of the base object, so any other key is such a
+    // condition, for example a time-of-day window. `ModelPricing` holds one tier, so of
+    // several the lowest threshold is kept.
+    let long_context = obj
+        .get("overrides")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .filter(|entry| {
+            entry
+                .keys()
+                .all(|key| key == "min_prompt_tokens" || obj.contains_key(key))
+        })
+        .filter_map(|entry| {
+            Some(LongContextPricing {
+                above_prompt_tokens: entry.get("min_prompt_tokens")?.as_u64()?,
+                input_per_million_usd: parse_per_million(entry, "prompt").unwrap_or(input),
+                output_per_million_usd: parse_per_million(entry, "completion").unwrap_or(output),
+                cached_input_per_million_usd: parse_per_million(entry, "input_cache_read")
+                    .or(cached),
+                cache_write_input_per_million_usd: parse_per_million(entry, "input_cache_write")
+                    .or(cache_write),
+            })
+        })
+        .min_by_key(|tier| tier.above_prompt_tokens);
     Some(ModelPricing {
         input_per_million_usd: input,
         output_per_million_usd: output,
         cached_input_per_million_usd: cached,
         cache_write_input_per_million_usd: cache_write,
+        long_context,
     })
 }
 
@@ -1402,6 +1443,124 @@ mod tests {
                 "OpenRouter must allow inline <think> for {model}"
             );
         }
+    }
+
+    #[test]
+    fn openrouter_long_context_tier_survives_prices_shale_does_not_use() {
+        // `pricing` objects copied from the live listing on 2026-12-24. Their overrides
+        // also carry one-hour cache write and audio prices.
+        let listing = json!({
+            "data": [
+                {
+                    "id": "anthropic/claude-haiku-5.5",
+                    "pricing": {
+                        "prompt": "0.0000001",
+                        "completion": "0.0000005",
+                        "web_search": "0.01",
+                        "input_cache_read": "0.00000001",
+                        "input_cache_write": "0.000000125",
+                        "input_cache_write_1h": "0.0000002",
+                        "overrides": [{
+                            "min_prompt_tokens": 100000,
+                            "prompt": "0.0000005",
+                            "completion": "0.0000025",
+                            "input_cache_read": "0.00000005",
+                            "input_cache_write": "0.000000625",
+                            "input_cache_write_1h": "0.000001"
+                        }]
+                    }
+                },
+                {
+                    "id": "google/gemini-3.1-pro-preview",
+                    "pricing": {
+                        "prompt": "0.000002",
+                        "completion": "0.000012",
+                        "image": "0.000002",
+                        "audio": "0.000002",
+                        "input_audio_cache": "0.0000002",
+                        "web_search": "0.014",
+                        "internal_reasoning": "0.000012",
+                        "input_cache_read": "0.0000002",
+                        "input_cache_write": "0.000000375",
+                        "overrides": [{
+                            "min_prompt_tokens": 200000,
+                            "prompt": "0.000004",
+                            "completion": "0.000018",
+                            "audio": "0.000004",
+                            "input_audio_cache": "0.0000004",
+                            "input_cache_read": "0.0000004"
+                        }]
+                    }
+                }
+            ]
+        });
+        let models = parse_openrouter_models(&listing);
+        assert_eq!(models.len(), 2);
+
+        // (threshold, input, output, cache read, cache write), per million tokens. Gemini's
+        // override has no cache write price, so the base one stays.
+        for (model, (threshold, input, output, cache_read, cache_write)) in models.iter().zip([
+            (100_000, 0.50, 2.50, 0.05, 0.625),
+            (200_000, 4.00, 18.00, 0.40, 0.375),
+        ]) {
+            let id = &model.id;
+            let pricing = model.pricing.expect("pricing");
+            let tier = pricing.long_context.expect(id);
+            assert_eq!(tier.above_prompt_tokens, threshold, "{id}");
+            for (actual, expected) in [
+                (Some(tier.input_per_million_usd), input),
+                (Some(tier.output_per_million_usd), output),
+                (tier.cached_input_per_million_usd, cache_read),
+                (tier.cache_write_input_per_million_usd, cache_write),
+            ] {
+                let actual = actual.expect("rate");
+                assert!((actual - expected).abs() < 1e-9, "{id}: {actual}");
+            }
+        }
+
+        // The Arena records this amount for a 500,000-token prompt on Haiku 5.5.
+        let usage = TokenUsage {
+            input_tokens: 500_000,
+            output_tokens: 2_000,
+            ..TokenUsage::default()
+        };
+        let cost = models[0]
+            .pricing
+            .expect("pricing")
+            .estimate_cost_usd(&usage);
+        assert!((cost - 0.255).abs() < 1e-9, "got {cost}");
+    }
+
+    #[test]
+    fn openrouter_prompt_length_overrides_become_the_long_context_tier() {
+        let pricing = parse_openrouter_pricing(Some(&json!({
+            "prompt": "0.000002",
+            "completion": "0.000012",
+            "input_cache_read": "0.0000002",
+            "overrides": [
+                { "utc_start": 0, "utc_end": 800, "min_prompt_tokens": 1000, "prompt": "0.000001" },
+                { "utc_start": 800, "utc_end": 1600, "completion": "0.000006" },
+                { "min_prompt_tokens": 200000, "prompt": "0.000004", "completion": "0.000018" }
+            ]
+        })))
+        .expect("pricing");
+        let tier = pricing.long_context.expect("tier");
+        assert_eq!(tier.above_prompt_tokens, 200_000);
+        assert!((tier.input_per_million_usd - 4.0).abs() < 1e-9);
+        assert!((tier.output_per_million_usd - 18.0).abs() < 1e-9);
+        // Rates missing from the override inherit the base ones.
+        assert_eq!(
+            tier.cached_input_per_million_usd,
+            pricing.cached_input_per_million_usd
+        );
+        assert_eq!(tier.cache_write_input_per_million_usd, None);
+
+        let flat = parse_openrouter_pricing(Some(&json!({
+            "prompt": "0.000002",
+            "completion": "0.000012"
+        })))
+        .expect("pricing");
+        assert_eq!(flat.long_context, None);
     }
 
     #[test]
