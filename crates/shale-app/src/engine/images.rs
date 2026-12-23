@@ -32,8 +32,13 @@ struct ReencodedImage {
 ///
 /// Opaque images become JPEG, which usually fits at full resolution. Images with
 /// transparency stay PNG. Only the first frame of an animation survives.
+///
+/// Content that is not a supported image format is an error at any size, because
+/// providers reject it.
 fn shrink_to_limits(bytes: &[u8], limits: ImageLimits) -> Result<Option<ReencodedImage>, String> {
-    let format = sniff_image_mime(bytes).and_then(ImageFormat::from_mime_type);
+    let format = sniff_image_mime(bytes)
+        .and_then(ImageFormat::from_mime_type)
+        .ok_or("its content is not a PNG, JPEG, WebP, or GIF image")?;
     let reader = |format| ImageReader::with_format(Cursor::new(bytes), format);
     let exceeds_dimension = |(width, height): (u32, u32)| {
         limits
@@ -41,15 +46,14 @@ fn shrink_to_limits(bytes: &[u8], limits: ImageLimits) -> Result<Option<Reencode
             .is_some_and(|max| width.max(height) > max)
     };
     // An unreadable header says nothing about the limits, so such images pass through.
-    let too_many_pixels = format
-        .and_then(|format| reader(format).into_dimensions().ok())
-        .is_some_and(exceeds_dimension);
+    let too_many_pixels = reader(format)
+        .into_dimensions()
+        .is_ok_and(exceeds_dimension);
     if bytes.len() <= limits.max_bytes && !too_many_pixels {
         return Ok(None);
     }
 
     let unreadable = |err: image::ImageError| format!("it could not be resized: {err}");
-    let format = format.ok_or("it could not be resized: unrecognized image format")?;
     let mut decoder = reader(format).into_decoder().map_err(unreadable)?;
     if decoder.total_bytes() > MAX_DECODED_IMAGE_BYTES {
         return Err("it has too many pixels to resize".into());
@@ -111,8 +115,8 @@ fn shrink_to_limits(bytes: &[u8], limits: ImageLimits) -> Result<Option<Reencode
 /// the actual bytes. Attachments without inline image data are left alone.
 ///
 /// # Errors
-/// Returns the reason when the image is over a limit and cannot be shrunk. The
-/// attachment is unchanged in that case.
+/// Returns the reason when the content is not a supported image format, or when the
+/// image is over a limit and cannot be shrunk. The attachment is unchanged then.
 pub(super) fn fit_image_attachment(
     attachment: &mut Attachment,
     limits: ImageLimits,
@@ -289,6 +293,30 @@ mod tests {
         fit_image_attachment(&mut att, LIMITS).expect("fits");
         assert_eq!(decoded(&att), png);
         assert_eq!(att.mime_type, "image/png");
+    }
+
+    /// Older builds stored any bytes that had an image extension.
+    #[test]
+    fn history_drops_small_images_of_an_unrecognized_format() {
+        let heic = b"\0\0\0\x18ftypheic\0\0\0\0mif1heic";
+        assert!(heic.len() < LIMITS.max_bytes);
+        let mut message = Message::user(ConversationId::new(), None, "look");
+        message.attachments = vec![
+            attachment("photo.jpg", "image/jpeg", heic),
+            attachment("small.png", "image/png", &noise_png(20, 20, 255)),
+        ];
+        let mut history = [message];
+
+        let omitted = fit_history_images(&mut history, LIMITS);
+
+        assert_eq!(omitted.len(), 1);
+        assert_eq!(history[0].attachments.len(), 1);
+        assert_eq!(history[0].attachments[0].name, "small.png");
+        assert_eq!(
+            history[0].content,
+            "look\n\n[Image `photo.jpg` was not sent: \
+             its content is not a PNG, JPEG, WebP, or GIF image]"
+        );
     }
 
     #[test]

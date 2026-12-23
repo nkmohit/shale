@@ -99,6 +99,8 @@ async fn follow_up_succeeds_in_a_conversation_with_rejected_images() {
         image("retina.png", "image/png", &oversized_png),
         image("corrupt.png", "image/png", &corrupt_png),
         image("photo.jpg", "image/jpeg", b"RIFF\x04\0\0\0WEBPVP8 "),
+        // A HEIC renamed to `.jpg`: under every limit, but no provider accepts it.
+        image("iphone.jpg", "image/jpeg", b"\0\0\0\x18ftypheic"),
     ];
     store.insert_message(&stuck).expect("message");
     store
@@ -159,8 +161,10 @@ async fn follow_up_succeeds_in_a_conversation_with_rejected_images() {
     .expect("turn completes");
 
     assert!(
-        warning.is_some_and(|message| message.contains("corrupt.png")),
-        "the user is told which image was left out"
+        warning.is_some_and(
+            |message| message.contains("corrupt.png") && message.contains("iphone.jpg")
+        ),
+        "the user is told which images were left out"
     );
     let blocks: Vec<&serde_json::Value> = body["messages"]
         .as_array()
@@ -177,12 +181,15 @@ async fn follow_up_succeeds_in_a_conversation_with_rejected_images() {
             .expect("valid base64");
         assert!(decoded.len() <= limits.max_bytes);
     }
-    assert!(
-        blocks.iter().any(|b| b["text"]
-            .as_str()
-            .is_some_and(|text| text.contains("[Image `corrupt.png` was not sent"))),
-        "the model is told that an image is missing"
-    );
+    for name in ["corrupt.png", "iphone.jpg"] {
+        let note = format!("[Image `{name}` was not sent");
+        assert!(
+            blocks
+                .iter()
+                .any(|b| b["text"].as_str().is_some_and(|text| text.contains(&note))),
+            "the model is told that {name} is missing"
+        );
+    }
 
     // Only the request is adjusted; the stored message keeps the original images.
     let stored = store.load_tree(conversation.id).expect("tree");
