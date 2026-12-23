@@ -54,6 +54,79 @@ fn settings_tab_switching_and_masked_api_key_save_clears_plaintext(cx: &mut Test
 }
 
 #[gpui_kit::test]
+fn second_card_of_a_built_in_kind_saves_its_own_key_and_can_be_removed(cx: &mut TestAppContext) {
+    for kind in [
+        ProviderKind::OpenAi,
+        ProviderKind::Anthropic,
+        ProviderKind::Google,
+        ProviderKind::OpenRouter,
+    ] {
+        let mut state = shale_ui::ShaleUiState::default();
+        let imported = shale_core::ProviderConfig {
+            id: shale_core::ProviderId::new(),
+            kind,
+            display_name: "Gateway".into(),
+            base_url: "https://llm.example.com/v1".into(),
+            enabled: true,
+            keychain_account: "endpoint:imported".into(),
+        };
+        let index = state.providers.len();
+        state.providers.push(imported.clone());
+        // Only the built-in provider of this kind has a key.
+        state.configured_keys = vec![kind];
+        // Tall enough to show every card.
+        let (handle, view, commands) =
+            mount_window_with_size(cx, state, size(px(1440.), px(3000.)));
+        let id =
+            |part: &str| gpui_kit::SharedString::from(format!("provider-{part}-Gateway-{index}"));
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("sidebar-settings", cx);
+            window.click("settings-nav-Providers", cx);
+            assert!(!view.read(cx).state().is_provider_configured(&imported));
+            // The user can see where the key will be sent.
+            assert!(window.try_find(id("url")).is_some());
+            let built_in_url = format!("provider-url-{}", kind.display_name());
+            assert!(
+                window
+                    .try_find(gpui_kit::SharedString::from(built_in_url))
+                    .is_none()
+            );
+
+            let key_input = view
+                .read(cx)
+                .provider_key_input_by_id(imported.id)
+                .expect("key input")
+                .clone();
+            key_input.update(cx, |s, cx| s.set_value("gateway-key", window, cx));
+            window.render_frame(cx);
+            window.click(id("save"), cx);
+            assert!(view.read(cx).state().is_provider_configured(&imported));
+            window.click(id("delete-config"), cx);
+        })
+        .unwrap();
+
+        let commands = commands.lock().unwrap();
+        assert!(
+            commands.iter().any(|command| matches!(
+                command,
+                AppCommand::SaveApiKey { provider_id, account, .. }
+                    if *provider_id == Some(imported.id) && *account == imported.keychain_account
+            )),
+            "{kind:?}"
+        );
+        assert!(
+            commands.iter().any(|command| matches!(
+                command,
+                AppCommand::DeleteProviderConfig { provider_id } if *provider_id == imported.id
+            )),
+            "{kind:?}"
+        );
+    }
+}
+
+#[gpui_kit::test]
 fn provider_url_sync_preset_sliders_ollama_detection_and_theme_bootstrap(cx: &mut TestAppContext) {
     let (handle, view, _) = mount_window(cx, shale_ui::ShaleUiState::default());
 

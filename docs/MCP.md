@@ -10,7 +10,25 @@ Shale includes a native Rust MCP client (`shale-mcp`) supporting both **stdio** 
 
 Manage servers from **Settings → MCP Servers** or toggle enabled servers per session from the right **Inspector** (`⌘I` / `Ctrl+I`). You can also import existing MCP server configurations directly in **Settings → MCP Servers** via one-click buttons for **Claude Desktop**, **Cursor**, **VS Code**, and **Zed**, or by entering a custom JSON path (**Import file** / **Settings → Data → Import External IDE / App Config**). Servers can also be bound to an [Assistant Preset](KEYBINDINGS.md#assistant-presets) via `AssistantPreset.enabled_mcp_servers`.
 
-Importing never replaces a server you already have. If an imported server's id is taken, it is added under the next free id (`github` becomes `github-2`) and a warning names it. Imported servers never reuse stored secrets or saved **Always allow** approvals: an empty `env` or `headers` value means no secret. Importing an unchanged definition again adds nothing.
+An import reads each entry on its own and ends with a notification that lists what needs your attention:
+
+| Source entry | Result |
+| --- | --- |
+| Invalid or unsupported entry, or a Zed extension server (`settings` only) | Skipped with a warning; the other entries are imported. If no entry can be imported, the import fails with the reasons |
+| `"type": "sse"` (legacy HTTP+SSE transport) | Imported disabled with a warning, because Shale supports only Streamable HTTP |
+| Env var or header containing `${input:…}`, `${env:…}`, or any other `${…}` | Left unset with a warning that names it; enter the real value in Shale |
+| `args` containing `${NAME}`, where the entry's own `env` defines `NAME` | Kept as is and imported enabled: the server expands it from its environment, as `mcp-remote` does for `--header "Authorization: Bearer ${AUTH_TOKEN}"` |
+| `args` containing any other `${…}`, such as `${workspaceFolder}` or `${PORT:-80}`, or `command` containing any `${…}` | Imported disabled with a warning that names it. If a shell in this command expands it, you can enable the server as it is. Otherwise correct paths before enabling, and put secrets in env vars: `args` are stored in plain text |
+| `url` containing `${…}` | Skipped with a warning |
+| Env var set to `null` | Left unset with a warning |
+| `envFile` or `cwd` | Ignored with a warning |
+| Zed or Continue provider API key containing `${…}` | Not saved, with a warning; a key already stored in Shale is kept |
+| Zed or Continue provider API key, while Shale already stores a different one for that address | The stored key is kept, and a warning names the provider. To use the key from the file, enter it in Shale |
+| Zed or Continue provider with its own base URL | Imported as a separate provider with its own key, unless a provider in Shale currently has that address. It never uses a key that you saved for another address, or one from an environment variable such as `OPENAI_API_KEY`; if the file has no usable key, enter one in Shale |
+| Zed or Continue provider whose base URL contains `${…}`, or a provider without a base URL that is unknown or needs your own address (Azure OpenAI, Cloudflare AI Gateway) | Skipped with a warning; the other entries are imported |
+| Entry that the OS keychain refuses to store | Reported in a warning; the other entries are imported |
+
+Importing never replaces a server you already have. If an imported server's id is taken, it is added under the next free id (`github` becomes `github-2`) and a warning names it. Imported servers never reuse stored secrets or saved **Always allow** approvals: an empty `env` or `headers` value means no secret. Importing an unchanged definition again adds nothing, also after you entered a value that the import had left unset. If you changed the server in another way, for example its `args`, the next import adds the original next to it.
 
 Each server is represented by `shale_core::mcp::McpServerConfig`:
 

@@ -277,6 +277,18 @@ pub enum McpServerImport {
     AlreadyPresent(McpServerConfig),
 }
 
+/// Copy of `transport` without the env vars or headers called one of `names`.
+fn without_names(transport: &McpTransport, names: &[String]) -> McpTransport {
+    let mut transport = transport.clone();
+    match &mut transport {
+        McpTransport::Stdio { env, .. } => env.retain(|key, _| !names.contains(key)),
+        McpTransport::Http { headers, .. } => {
+            headers.retain(|key, _| !names.iter().any(|name| name.eq_ignore_ascii_case(key)));
+        }
+    }
+    transport
+}
+
 /// Whether two transports of server `server_id` would be persisted identically,
 /// including their secret values.
 fn same_stored_transport(
@@ -438,7 +450,15 @@ impl Store {
     ///
     /// Importing the same definition again returns
     /// [`McpServerImport::AlreadyPresent`] instead of accumulating copies.
-    pub fn import_mcp_server(&self, server: &McpServerConfig) -> StoreResult<McpServerImport> {
+    ///
+    /// `unset_names` are env vars or headers that the file names without a usable
+    /// value. They are ignored in that comparison, so a value the user has since
+    /// entered for one does not make the next import add a second server.
+    pub fn import_mcp_server(
+        &self,
+        server: &McpServerConfig,
+        unset_names: &[String],
+    ) -> StoreResult<McpServerImport> {
         let mut candidate = server.clone();
         let mut suffix = 2usize;
         loop {
@@ -447,7 +467,7 @@ impl Store {
                     if existing.name == candidate.name
                         && same_stored_transport(
                             &existing.id,
-                            &existing.transport,
+                            &without_names(&existing.transport, unset_names),
                             &candidate.transport,
                         )?
                     {
@@ -458,9 +478,13 @@ impl Store {
                     // The insert re-checks the id inside its transaction, so a row
                     // created since the lookup is skipped rather than replaced.
                     if self.write_mcp_server(&candidate, false)? {
-                        return self
-                            .get_mcp_server(&candidate.id)
-                            .map(McpServerImport::Added);
+                        // The row is stored, so a failed read-back must not make the
+                        // caller treat this server as not imported.
+                        let added = self.get_mcp_server(&candidate.id).unwrap_or_else(|err| {
+                            tracing::warn!(error = %err, "could not read back an imported MCP server");
+                            candidate
+                        });
+                        return Ok(McpServerImport::Added(added));
                     }
                 }
                 Err(err) => return Err(err),
