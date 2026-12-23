@@ -100,7 +100,8 @@ pub enum StreamPart {
     /// empty buffer cut off by the output limit is a [`Value::String`] holding
     /// the raw text so the engine can return a tool-error result instead of
     /// executing. `provider_state` carries opaque
-    /// replay metadata (Anthropic thinking blocks, Gemini `thoughtSignature`).
+    /// replay metadata (Anthropic thinking blocks, Gemini `thoughtSignature`,
+    /// OpenAI-compatible `reasoning_content` / `reasoning_details`).
     ToolCall {
         provider_call_id: String,
         name: String,
@@ -161,7 +162,8 @@ pub struct ChatRequest {
     /// Opaque replay metadata keyed by `provider_call_id`, as previously
     /// returned in [`StreamPart::ToolCall::provider_state`] or
     /// [`StreamPart::ReplayState`]. Used to replay Anthropic thinking and web
-    /// search blocks and Gemini thought signatures within a tool loop.
+    /// search blocks, Gemini thought signatures, and OpenAI-compatible reasoning
+    /// fields within a tool loop.
     pub replay_state: HashMap<String, Value>,
     /// Optional discovered per-model output token ceiling from model discovery
     /// (`ModelInfo.max_output_tokens`). Providers that must send an explicit
@@ -268,6 +270,15 @@ pub trait LlmProvider: Send + Sync {
     /// Whether this endpoint can run its own web search for `model`.
     fn supports_native_web_search(&self, _model: &str) -> bool {
         false
+    }
+
+    /// Fingerprint of the provider card and endpoint behind this client, stored as
+    /// [`Message::reasoning_origin`] on the replies it writes.
+    ///
+    /// Stored reasoning is sent back only to the origin that wrote it. `None` means
+    /// that the client has no origin, so its replies count as unknown.
+    fn reasoning_origin(&self) -> Option<String> {
+        None
     }
 
     /// Lists models available from this provider.

@@ -527,6 +527,12 @@ pub(crate) fn usage_ledger_backfill() -> &'static str {
     &V10_USAGE_LEDGER[start..]
 }
 
+/// Schema version 11: which provider card and endpoint wrote a message's
+/// reasoning. Existing rows stay `NULL` (unknown), so theirs is never replayed.
+const V11_MESSAGE_REASONING_ORIGIN: &str = r#"
+ALTER TABLE messages ADD COLUMN reasoning_origin TEXT;
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -578,6 +584,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 10,
         name: "usage_ledger",
         sql: V10_USAGE_LEDGER,
+    },
+    Migration {
+        version: 11,
+        name: "message_reasoning_origin",
+        sql: V11_MESSAGE_REASONING_ORIGIN,
     },
 ];
 

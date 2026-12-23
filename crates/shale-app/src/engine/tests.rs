@@ -1758,6 +1758,7 @@ async fn reconnecting_a_server_during_its_edit_does_not_restore_its_grant() {
 
 const PARTIAL_REPLY: &str = "PARTIAL-";
 const FULL_REPLY: &str = "PARTIAL-REST-OF-ANSWER";
+const REPLY_ORIGIN: &str = "origin-of-the-reply";
 
 /// A conversation whose reply is still streaming: SQLite and the stream registry hold
 /// only [`PARTIAL_REPLY`], and the tree is not cached.
@@ -1820,6 +1821,7 @@ impl StreamingReply {
         let mut finished = self.streaming;
         finished.content = FULL_REPLY.into();
         finished.status = MessageStatus::Complete;
+        finished.reasoning_origin = Some(REPLY_ORIGIN.into());
         self.state
             .store
             .update_message(&finished)
@@ -1850,6 +1852,11 @@ fn assert_reply_complete(message: Option<&Message>, context: &str) {
     let message = message.expect("reply present");
     assert_eq!(message.status, MessageStatus::Complete, "{context}");
     assert_eq!(message.content, FULL_REPLY, "{context}");
+    assert_eq!(
+        message.reasoning_origin.as_deref(),
+        Some(REPLY_ORIGIN),
+        "{context}"
+    );
 }
 
 /// Points the default OpenAI-compatible provider at a loopback server and returns the raw

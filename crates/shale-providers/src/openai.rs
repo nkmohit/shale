@@ -27,8 +27,9 @@ use crate::catalog::{
 };
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, assistant_has_payload,
-    assistant_replay_rounds, attachment_text, call_id, inline_image, next_synthetic_call_id,
-    object_schema, parse_tool_arguments, system_text, tool_result,
+    assistant_replay_rounds, attachment_text, call_id, has_origin, inline_image,
+    message_matches_provider_model, next_synthetic_call_id, object_schema, parse_tool_arguments,
+    reasoning_origin, system_text, tool_replay_state, tool_result,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -45,6 +46,8 @@ use crate::traits::{
 /// Client for OpenAI, OpenRouter, Ollama, LM Studio, and custom OpenAI-compatible servers.
 pub struct OpenAiProvider {
     kind: ProviderKind,
+    /// See [`LlmProvider::reasoning_origin`].
+    reasoning_origin: String,
     base_url: BaseUrl,
     api_key: Option<SecretKey>,
     stream_client: HardenedClient,
@@ -152,6 +155,7 @@ impl OpenAiProvider {
         };
         Ok(Self {
             kind: config.kind,
+            reasoning_origin: reasoning_origin(config, &base_url),
             base_url,
             api_key,
             stream_client,
@@ -179,6 +183,15 @@ impl OpenAiProvider {
         } else {
             base.to_owned()
         }
+    }
+
+    /// Whether requests go to DeepSeek's own API rather than to another host
+    /// that serves DeepSeek models.
+    fn is_deepseek_api(&self) -> bool {
+        reqwest::Url::parse(&self.base_url.url).is_ok_and(|url| {
+            url.host_str()
+                .is_some_and(|host| host == "deepseek.com" || host.ends_with(".deepseek.com"))
+        })
     }
 
     /// Ollama native root URL (strips trailing `/v1` if configured).
@@ -240,7 +253,15 @@ impl OpenAiProvider {
             body.insert("stream_options".into(), json!({ "include_usage": true }));
         }
 
-        let messages = serialize_messages(req, self.kind)?;
+        let origin = self.reasoning_origin.as_str();
+        let reasoning_replay = if !opts.include_reasoning_replay {
+            ReasoningReplay::Off
+        } else if self.is_deepseek_api() && !req.tools.is_empty() {
+            ReasoningReplay::EveryAssistantMessage { origin }
+        } else {
+            ReasoningReplay::ToolRounds { origin }
+        };
+        let messages = serialize_messages(req, self.kind, reasoning_replay)?;
         body.insert("messages".into(), Value::Array(messages));
 
         let is_reasoning_family =
@@ -306,6 +327,8 @@ struct OpenAiRequestOptions {
     include_reasoning_effort: bool,
     include_temperature: bool,
     include_top_p: bool,
+    /// Whether assistant messages carry the reasoning captured from the model.
+    include_reasoning_replay: bool,
 }
 
 impl Default for OpenAiRequestOptions {
@@ -315,13 +338,182 @@ impl Default for OpenAiRequestOptions {
             include_reasoning_effort: true,
             include_temperature: true,
             include_top_p: true,
+            include_reasoning_replay: true,
         }
     }
+}
+
+/// Assistant-message fields that OpenAI-compatible servers use for reasoning.
+///
+/// The names are shared by the wire format and by `provider_state`, so each
+/// field is sent back under exactly the name the server streamed it with.
+const REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_details"];
+
+/// Sent to DeepSeek as `reasoning_content` when a message has none of its own.
+///
+/// The guide does not say what to send for replies of other models. Reports say
+/// that V4 Pro rejects an empty string but accepts a space, which LiteLLM sends
+/// too: <https://github.com/NousResearch/hermes-agent/pull/18263>.
+const NO_REASONING_PLACEHOLDER: &str = " ";
+
+/// Which assistant messages carry captured reasoning in a request.
+///
+/// `origin` is the target's [`LlmProvider::reasoning_origin`]. Only reasoning
+/// written by the same origin and model is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReasoningReplay<'a> {
+    /// None: the server rejected the fields.
+    Off,
+    /// Only messages with tool calls.
+    ToolRounds { origin: &'a str },
+    /// Every message, with [`NO_REASONING_PLACEHOLDER`] where there is nothing to
+    /// send. DeepSeek answers 400 to a request with `tools` unless all earlier
+    /// turns have `reasoning_content`:
+    /// <https://api-docs.deepseek.com/guides/thinking_mode>.
+    EveryAssistantMessage { origin: &'a str },
+}
+
+impl ReasoningReplay<'_> {
+    /// Whether the target wrote `msg` with `model`. The provider kind and model
+    /// name are not enough, because many servers share one kind and serve the same
+    /// models. The full id counts: a gateway can offer one model from several vendors.
+    fn may_send(self, msg: &Message, model: &str) -> bool {
+        match self {
+            Self::Off => false,
+            Self::ToolRounds { origin } | Self::EveryAssistantMessage { origin } => {
+                has_origin(msg, origin) && msg.model_id.as_deref() == Some(model)
+            }
+        }
+    }
+
+    /// Fills in `reasoning_content` if the target needs it on every message.
+    fn fill_missing(self, assistant: &mut Value) {
+        if matches!(self, Self::EveryAssistantMessage { .. })
+            && assistant
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+        {
+            assistant["reasoning_content"] = json!(NO_REASONING_PLACEHOLDER);
+        }
+    }
+}
+
+/// Returns the reasoning that belongs to the text after the last tool round of
+/// `msg`, or to the whole message if it has no tool calls.
+///
+/// [`Message::reasoning`] joins the reasoning of all rounds without a separator,
+/// so the parts already replayed on tool rounds are removed from its start. A
+/// round without captured reasoning removes nothing. Returns `None` if the
+/// captured parts do not match, because the rest cannot be attributed then.
+fn final_answer_reasoning<'a>(
+    req: &ChatRequest,
+    msg: &'a Message,
+    provider: ProviderKind,
+) -> Option<&'a str> {
+    if !message_matches_provider_model(msg, provider, &req.model) {
+        return None;
+    }
+    let mut rest = msg.reasoning.as_deref().unwrap_or_default();
+    for tc in &msg.tool_calls {
+        let captured = tool_replay_state(&req.replay_state, msg, tc, provider, &req.model)
+            .and_then(|state| state.get("reasoning_content"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        rest = rest.strip_prefix(captured)?;
+    }
+    Some(rest)
+}
+
+/// Returns `true` when `error_message` (lowercase) says that a reasoning field
+/// is absent. Sending less reasoning cannot fix such a request.
+fn asks_for_reasoning(error_message: &str) -> bool {
+    let plain = error_message
+        .replace(['`', '"', '\''], "")
+        .replace(": ", ":");
+    plain.contains("must be passed back")
+        || reports_missing_reasoning_field(error_message)
+        || REASONING_FIELDS.iter().any(|field| {
+            [
+                format!("{field} is missing"),
+                format!("{field} is required"),
+                format!("missing {field}"),
+                format!("missing field {field}"),
+            ]
+            .iter()
+            .any(|phrase| plain.contains(phrase))
+        })
+}
+
+/// Returns `true` when a FastAPI validation error in `error_message` (lowercase)
+/// has type `missing` and its own `loc` ends in a reasoning field.
+///
+/// One reply can list several errors, so a `missing` entry for another field says
+/// nothing about reasoning. The text is searched instead of parsed because long
+/// bodies are cut off.
+fn reports_missing_reasoning_field(error_message: &str) -> bool {
+    let compact: String = error_message
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '"')
+        .collect();
+    let is_reasoning_loc = |loc: &str| {
+        loc.split_once(']')
+            .and_then(|(path, _)| path.rsplit(',').next())
+            .is_some_and(|field| REASONING_FIELDS.contains(&field))
+    };
+    compact.match_indices("type:missing").any(|(start, entry)| {
+        let after = &compact[start + entry.len()..];
+        if let Some(loc) = after.strip_prefix(",loc:[") {
+            return is_reasoning_loc(loc);
+        }
+        // Keys in alphabetical order put `loc` first. A brace in between means
+        // that the `loc` belongs to another entry.
+        after.starts_with([',', '}'])
+            && compact[..start]
+                .rsplit_once("loc:[")
+                .is_some_and(|(_, loc)| !loc.contains(['{', '}']) && is_reasoning_loc(loc))
+    })
+}
+
+/// Explains a rejection caused by earlier replies without usable reasoning, or
+/// returns `None` if `error_message` (lowercase) is about something else.
+fn missing_history_reasoning_help(error_message: &str, body: &Value) -> Option<&'static str> {
+    let names_field = error_message.contains("reasoning_content")
+        || error_message.contains("reasoning_details")
+        || error_message.contains("must be passed back");
+    let has_earlier_reply = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|messages| messages.iter().any(|m| m["role"] == "assistant"));
+    (names_field && has_earlier_reply && asks_for_reasoning(error_message)).then_some(
+        "This model needs its own reasoning for every earlier reply, and some replies in this \
+         chat have none that it accepts. This can happen after a switch from another model or \
+         provider, or in a chat from an older version of Shale. To continue, turn off MCP tools, \
+         compact the branch, start a new chat, or go back to the model you used before.",
+    )
+}
+
+/// Returns `true` when `error_message` (lowercase) names a reasoning field that
+/// `body` replays on one of its messages, unless it asks for more reasoning.
+fn rejects_replayed_reasoning(error_message: &str, body: &Value) -> bool {
+    let sent = |field: &str| {
+        body.get("messages")
+            .and_then(Value::as_array)
+            .is_some_and(|messages| messages.iter().any(|m| m.get(field).is_some()))
+    };
+    if asks_for_reasoning(error_message) {
+        return false;
+    }
+    // Compare whole identifiers so `reasoning` does not match `reasoning_effort`.
+    error_message
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|word| REASONING_FIELDS.contains(&word) && sent(word))
 }
 
 fn serialize_messages(
     req: &ChatRequest,
     provider: ProviderKind,
+    reasoning_replay: ReasoningReplay<'_>,
 ) -> Result<Vec<Value>, ProviderError> {
     let mut out = Vec::new();
     if let Some(sys) = system_text(&req.params, &req.messages) {
@@ -341,10 +533,20 @@ fn serialize_messages(
                 for round in assistant_replay_rounds(msg) {
                     if round.tool_calls.is_empty() {
                         if !round.text.trim().is_empty() {
-                            out.push(json!({
+                            let mut assistant = json!({
                                 "role": "assistant",
                                 "content": round.text,
-                            }));
+                            });
+                            if matches!(
+                                reasoning_replay,
+                                ReasoningReplay::EveryAssistantMessage { .. }
+                            ) && reasoning_replay.may_send(msg, &req.model)
+                                && let Some(reasoning) = final_answer_reasoning(req, msg, provider)
+                            {
+                                assistant["reasoning_content"] = json!(reasoning);
+                            }
+                            reasoning_replay.fill_missing(&mut assistant);
+                            out.push(assistant);
                         }
                     } else {
                         let calls: Vec<Value> = round
@@ -373,11 +575,26 @@ fn serialize_messages(
                         } else {
                             Value::String(round.text.to_owned())
                         };
-                        out.push(json!({
+                        let mut assistant = json!({
                             "role": "assistant",
                             "content": content_val,
                             "tool_calls": calls,
-                        }));
+                        });
+                        // Reasoning belongs to the round, so it is stored on only
+                        // one of the round's calls (see `drain_into`).
+                        if reasoning_replay.may_send(msg, &req.model)
+                            && let Some(state) = round.tool_calls.iter().find_map(|tc| {
+                                tool_replay_state(&req.replay_state, msg, tc, provider, &req.model)
+                            })
+                        {
+                            for field in REASONING_FIELDS {
+                                if let Some(value) = state.get(field) {
+                                    assistant[field] = value.clone();
+                                }
+                            }
+                        }
+                        reasoning_replay.fill_missing(&mut assistant);
+                        out.push(assistant);
                         for tc in round.tool_calls {
                             let (result_text, _is_err) = tool_result(tc);
                             out.push(json!({
@@ -432,6 +649,10 @@ fn serialize_user_message(msg: &Message, provider: ProviderKind) -> Result<Value
 impl LlmProvider for OpenAiProvider {
     fn kind(&self) -> ProviderKind {
         self.kind
+    }
+
+    fn reasoning_origin(&self) -> Option<String> {
+        Some(self.reasoning_origin.clone())
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
@@ -539,6 +760,15 @@ impl LlmProvider for OpenAiProvider {
                             changed = true;
                         }
                     }
+                    // Some strict servers reject message fields they do not know.
+                    // Losing reasoning continuity is better than failing the turn.
+                    if !changed
+                        && opts.include_reasoning_replay
+                        && rejects_replayed_reasoning(&lower, &body)
+                    {
+                        opts.include_reasoning_replay = false;
+                        changed = true;
+                    }
                     if changed {
                         tracing::debug!(
                             provider = self.label(),
@@ -547,9 +777,22 @@ impl LlmProvider for OpenAiProvider {
                             include_reasoning_effort = opts.include_reasoning_effort,
                             include_temperature = opts.include_temperature,
                             include_top_p = opts.include_top_p,
+                            include_reasoning_replay = opts.include_reasoning_replay,
                             "retrying OpenAI-compatible request without unsupported parameters"
                         );
                         continue;
+                    }
+                    if let Some(help) = missing_history_reasoning_help(&lower, &body) {
+                        tracing::warn!(
+                            provider = self.label(),
+                            status,
+                            error = %message,
+                            "server rejected a history without its own reasoning"
+                        );
+                        return Err(ProviderError::Http {
+                            status,
+                            message: format!("{}: {help}", self.label()),
+                        });
                     }
                     return Err(ProviderError::Http {
                         status,
@@ -614,6 +857,10 @@ struct ChunkDelta {
     reasoning_content: Option<String>,
     #[serde(default)]
     reasoning: Option<String>,
+    /// Structured reasoning blocks (OpenRouter). Kept as raw JSON because the
+    /// blocks must be sent back as received, including unknown keys.
+    #[serde(default)]
+    reasoning_details: Option<Value>,
     #[serde(default)]
     tool_calls: Option<Vec<WireToolCallDelta>>,
 }
@@ -700,6 +947,103 @@ struct PromptTokensDetails {
 struct CompletionTokensDetails {
     #[serde(default)]
     reasoning_tokens: Option<u64>,
+}
+
+/// Collects the reasoning fields of one streamed response so that a tool-call
+/// round can send them back to the server.
+#[derive(Default)]
+struct ReasoningCapture {
+    /// `None` until the server sends the field. An empty string is kept because
+    /// servers that require `reasoning_content` require it even when empty.
+    reasoning_content: Option<String>,
+    reasoning: String,
+    reasoning_details: Vec<Value>,
+}
+
+impl ReasoningCapture {
+    fn push_details(&mut self, details: Value) {
+        let Value::Array(details) = details else {
+            return;
+        };
+        for detail in details {
+            let merged = self
+                .reasoning_details
+                .last_mut()
+                .is_some_and(|last| merge_reasoning_detail(last, &detail));
+            if !merged {
+                self.reasoning_details.push(detail);
+            }
+        }
+    }
+
+    /// Takes the captured fields as `provider_state`, or `None` if there are none.
+    fn take_state(&mut self) -> Option<Value> {
+        let captured = std::mem::take(self);
+        let mut state = Map::new();
+        if let Some(text) = captured.reasoning_content
+            && (!text.is_empty() || captured.reasoning.is_empty())
+        {
+            state.insert("reasoning_content".into(), Value::String(text));
+        }
+        if !captured.reasoning.is_empty() {
+            state.insert("reasoning".into(), Value::String(captured.reasoning));
+        }
+        if !captured.reasoning_details.is_empty() {
+            state.insert(
+                "reasoning_details".into(),
+                Value::Array(captured.reasoning_details),
+            );
+        }
+        (!state.is_empty()).then_some(Value::Object(state))
+    }
+}
+
+/// Appends a streamed `reasoning_details` fragment to `last` when both belong to
+/// the same block, and returns whether it did.
+///
+/// Text and summary blocks arrive as many fragments, with the signature in the
+/// final one. The signature covers the whole block, so the fragments are joined
+/// again before replay. Encrypted and unknown blocks are never joined.
+fn merge_reasoning_detail(last: &mut Value, fragment: &Value) -> bool {
+    let (Some(last), Some(fragment)) = (last.as_object_mut(), fragment.as_object()) else {
+        return false;
+    };
+    let kind = fragment.get("type").and_then(Value::as_str);
+    let text_key = match kind {
+        Some("reasoning.text") => "text",
+        Some("reasoning.summary") => "summary",
+        _ => return false,
+    };
+    if last.get("type").and_then(Value::as_str) != kind {
+        return false;
+    }
+    let is_other_block = ["index", "id"].iter().any(|key| {
+        matches!(
+            (last.get(*key), fragment.get(*key)),
+            (Some(a), Some(b)) if !a.is_null() && !b.is_null() && a != b
+        )
+    });
+    // A signature closes its block, even if the server omits `index` and `id`.
+    let is_signed = last
+        .get("signature")
+        .and_then(Value::as_str)
+        .is_some_and(|signature| !signature.is_empty());
+    if is_other_block || is_signed {
+        return false;
+    }
+    for (key, value) in fragment {
+        if value.is_null() {
+            continue;
+        }
+        if key == text_key
+            && let (Some(Value::String(text)), Value::String(more)) = (last.get_mut(key), value)
+        {
+            text.push_str(more);
+        } else {
+            last.insert(key.clone(), value.clone());
+        }
+    }
+    true
 }
 
 struct PendingToolCall {
@@ -801,7 +1145,14 @@ impl ToolCallAccumulator {
         Ok(())
     }
 
-    fn drain_into(&mut self, out: &mut VecDeque<StreamPart>, truncated: bool) -> bool {
+    /// Emits every accumulated call. `round_state` is replay metadata for the
+    /// whole round, so only the first call carries it.
+    fn drain_into(
+        &mut self,
+        out: &mut VecDeque<StreamPart>,
+        truncated: bool,
+        mut round_state: Option<Value>,
+    ) -> bool {
         let mut emitted = false;
         for call in self.calls.drain(..) {
             if call.name.is_empty() && call.args.is_empty() {
@@ -817,7 +1168,7 @@ impl ToolCallAccumulator {
                 provider_call_id,
                 name: call.name,
                 arguments,
-                provider_state: None,
+                provider_state: round_state.take(),
             });
             emitted = true;
         }
@@ -881,6 +1232,7 @@ struct OpenAiSseDecoder {
     /// Whether [`StreamPart::OutputStarted`] was sent for held-back text.
     reported_held_output: bool,
     tool_calls: ToolCallAccumulator,
+    reasoning: ReasoningCapture,
     last_usage: Option<TokenUsage>,
     finish_reason: Option<FinishReason>,
     finished: bool,
@@ -898,6 +1250,7 @@ impl OpenAiSseDecoder {
             think,
             reported_held_output: false,
             tool_calls: ToolCallAccumulator::default(),
+            reasoning: ReasoningCapture::default(),
             last_usage: None,
             finish_reason: None,
             finished: false,
@@ -932,7 +1285,9 @@ impl OpenAiSseDecoder {
         self.finish_inline_think(out);
 
         let truncated = matches!(self.finish_reason, Some(FinishReason::Length));
-        let had_tools = self.tool_calls.drain_into(out, truncated);
+        let had_tools = self
+            .tool_calls
+            .drain_into(out, truncated, self.reasoning.take_state());
         if let Some(usage) = self.last_usage.take() {
             out.push_back(StreamPart::Usage(usage));
         }
@@ -1022,10 +1377,24 @@ impl SseDecoder for OpenAiSseDecoder {
 
         if let Some(choice) = chunk.choices.into_iter().next() {
             if let Some(delta) = choice.delta {
-                let explicit_reasoning = delta
-                    .reasoning_content
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| delta.reasoning.filter(|s| !s.is_empty()));
+                if let Some(details) = delta.reasoning_details {
+                    self.reasoning.push_details(details);
+                }
+                if let Some(text) = &delta.reasoning_content {
+                    self.reasoning
+                        .reasoning_content
+                        .get_or_insert_default()
+                        .push_str(text);
+                }
+                let explicit_reasoning =
+                    delta
+                        .reasoning_content
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            let text = delta.reasoning.filter(|s| !s.is_empty())?;
+                            self.reasoning.reasoning.push_str(&text);
+                            Some(text)
+                        });
                 if let Some(r) = explicit_reasoning {
                     self.finish_inline_think(out);
                     out.push_back(StreamPart::Reasoning(r));
@@ -1352,6 +1721,271 @@ fn parse_compat_models(kind: ProviderKind, json: &Value) -> Vec<ModelInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shale_core::{
+        ConversationId, McpToolSpec, MessageStatus, ModelParams, ToolCallOutput, ToolCallRecord,
+    };
+
+    fn card(base_url: &str) -> ProviderConfig {
+        let mut config = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+        config.base_url = base_url.into();
+        config
+    }
+
+    fn provider(config: &ProviderConfig) -> OpenAiProvider {
+        OpenAiProvider::new(config, Some(SecretKey::new("sk-test"))).expect("provider")
+    }
+
+    /// A turn with one tool round and an answer, and a turn without tool calls,
+    /// both written by `deepseek-v4-pro` on `writer` (`None`: a row from before
+    /// origins were stored).
+    fn two_turns(writer: Option<&ProviderConfig>, round_state: Option<Value>) -> Vec<Message> {
+        let conv = ConversationId::new();
+        let answer = |text: &str, reasoning: &str| {
+            let mut msg = Message::assistant(
+                conv,
+                None,
+                ProviderKind::OpenAiCompatible,
+                "deepseek-v4-pro",
+                text,
+                MessageStatus::Complete,
+            );
+            msg.reasoning = Some(reasoning.into());
+            msg.reasoning_origin = writer.and_then(|config| provider(config).reasoning_origin());
+            msg
+        };
+        let mut tool_turn = answer("Reading.\n\nDone.", "Need a file.Now answer.");
+        let mut call = ToolCallRecord::pending("fs", "read", json!({}));
+        call.provider_state = round_state;
+        call.round_index = Some(0);
+        call.round_content_start = Some(0);
+        call.round_content_end = Some("Reading.".len());
+        call.output = Some(ToolCallOutput {
+            content: "ok".into(),
+            is_error: false,
+            structured_content: None,
+        });
+        tool_turn.tool_calls.push(call);
+        vec![
+            Message::user(conv, None, "read"),
+            tool_turn,
+            Message::user(conv, None, "thanks"),
+            answer("Welcome.", "Be polite."),
+            Message::user(conv, None, "again"),
+        ]
+    }
+
+    fn need_a_file() -> Option<Value> {
+        Some(json!({ "reasoning_content": "Need a file." }))
+    }
+
+    /// Body of a request to `target`. No request is sent.
+    fn body_for(
+        target: &ProviderConfig,
+        model: &str,
+        messages: Vec<Message>,
+        with_tools: bool,
+    ) -> Value {
+        let mut req = ChatRequest::new(model, messages, ModelParams::default());
+        if with_tools {
+            req = req.with_tools(vec![McpToolSpec {
+                server_id: "fs".into(),
+                name: "read".into(),
+                description: String::new(),
+                input_schema: json!({ "type": "object" }),
+            }]);
+        }
+        provider(target)
+            .build_request_body(&req, OpenAiRequestOptions::default())
+            .expect("body")
+    }
+
+    fn sent_reasoning(body: &Value) -> Vec<Option<&str>> {
+        body["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .filter(|m| m["role"] == "assistant")
+            .map(|m| m.get("reasoning_content").and_then(Value::as_str))
+            .collect()
+    }
+
+    const DEEPSEEK: &str = "https://api.deepseek.com/v1";
+    const MODEL: &str = "deepseek-v4-pro";
+
+    #[test]
+    fn deepseek_api_gets_its_reasoning_back_on_every_message() {
+        let deepseek = card(DEEPSEEK);
+        let history = || two_turns(Some(&deepseek), need_a_file());
+        // Each message carries only its own part of the turn's reasoning.
+        assert_eq!(
+            sent_reasoning(&body_for(&deepseek, MODEL, history(), true)),
+            [
+                Some("Need a file."),
+                Some("Now answer."),
+                Some("Be polite.")
+            ]
+        );
+        // DeepSeek ignores the field when the request has no tools.
+        assert_eq!(
+            sent_reasoning(&body_for(&deepseek, MODEL, history(), false)),
+            [Some("Need a file."), None, None]
+        );
+        // Other hosts get reasoning on tool rounds only, whatever the model.
+        for url in [
+            "https://api.together.xyz/v1",
+            "https://api.deepseek.com.example.org/v1",
+        ] {
+            let other = card(url);
+            let history = two_turns(Some(&other), need_a_file());
+            assert_eq!(
+                sent_reasoning(&body_for(&other, MODEL, history, true)),
+                [Some("Need a file."), None, None]
+            );
+        }
+    }
+
+    #[test]
+    fn reasoning_never_reaches_another_card_or_endpoint() {
+        let writer = card("https://api.groq.com/openai/v1");
+        let second_card = card(&writer.base_url);
+        let mut edited_url = writer.clone();
+        edited_url.base_url = "https://api.cerebras.ai/v1".into();
+        let state = Some(json!({
+            "reasoning": "Need a file.",
+            "reasoning_details": [{ "type": "reasoning.text", "text": "Need a file." }],
+        }));
+
+        let same = body_for(
+            &writer,
+            MODEL,
+            two_turns(Some(&writer), state.clone()),
+            true,
+        );
+        assert!(same.to_string().contains("Need a file."));
+        let mut trailing_slash = writer.clone();
+        trailing_slash.base_url.push('/');
+        assert_eq!(
+            provider(&trailing_slash).reasoning_origin(),
+            provider(&writer).reasoning_origin()
+        );
+
+        // One gateway card can offer the same model from two vendors.
+        let mut history = two_turns(Some(&writer), state.clone());
+        for message in &mut history {
+            message.model_id = message.model_id.take().map(|id| format!("azure/{id}"));
+        }
+        for (model, sent) in [
+            ("azure/deepseek-v4-pro", true),
+            ("groq/deepseek-v4-pro", false),
+        ] {
+            let body = body_for(&writer, model, history.clone(), true).to_string();
+            assert_eq!(body.contains("Need a file."), sent, "{model}");
+        }
+
+        for (target, author) in [
+            (&second_card, Some(&writer)),
+            (&edited_url, Some(&writer)),
+            // A row without a stored origin is unknown, even on the same card.
+            (&writer, None),
+        ] {
+            for with_tools in [true, false] {
+                let history = two_turns(author, state.clone());
+                let body = body_for(target, MODEL, history, with_tools);
+                for message in body["messages"].as_array().expect("messages") {
+                    for field in REASONING_FIELDS {
+                        assert!(message.get(field).is_none(), "{field}: {message}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn deepseek_gets_a_placeholder_where_it_has_no_reasoning_of_its_own() {
+        let deepseek = card(DEEPSEEK);
+        let other = card("https://api.together.xyz/v1");
+        let blank = Some(NO_REASONING_PLACEHOLDER);
+
+        // Another provider, and rows without a stored origin.
+        for author in [Some(&other), None] {
+            let history = two_turns(author, need_a_file());
+            assert_eq!(
+                sent_reasoning(&body_for(&deepseek, MODEL, history, true)),
+                [blank, blank, blank]
+            );
+        }
+        // Another DeepSeek model on the same card.
+        let history = two_turns(Some(&deepseek), need_a_file());
+        assert_eq!(
+            sent_reasoning(&body_for(&deepseek, "deepseek-flash", history, true)),
+            [blank, blank, blank]
+        );
+        // DeepSeek's own tool round with an empty or absent field.
+        for state in [Some(json!({ "reasoning_content": "" })), None] {
+            let mut history = two_turns(Some(&deepseek), state);
+            history[1].reasoning = Some("Now answer.".into());
+            assert_eq!(
+                sent_reasoning(&body_for(&deepseek, MODEL, history, true)),
+                [blank, Some("Now answer."), Some("Be polite.")]
+            );
+        }
+        // A chat that mixes Claude, another host and DeepSeek.
+        let mut history = two_turns(Some(&deepseek), need_a_file());
+        let mut claude = Message::assistant(
+            history[0].conversation_id,
+            None,
+            ProviderKind::Anthropic,
+            "claude-sonnet-4",
+            "Hi.",
+            MessageStatus::Complete,
+        );
+        claude.reasoning = Some("Claude thought.".into());
+        history.insert(0, claude);
+        history.extend(two_turns(Some(&other), need_a_file()));
+        assert_eq!(
+            sent_reasoning(&body_for(&deepseek, MODEL, history, true)),
+            [
+                blank,
+                Some("Need a file."),
+                Some("Now answer."),
+                Some("Be polite."),
+                blank,
+                blank,
+                blank
+            ]
+        );
+    }
+
+    #[test]
+    fn errors_that_ask_for_reasoning_are_not_rejections() {
+        let body = json!({ "messages": [{ "role": "assistant", "reasoning_content": "x" }] });
+        for asks in [
+            "the `reasoning_content` in the thinking mode must be passed back to the api.",
+            "thinking is enabled but reasoning_content is missing in assistant message 3",
+            r#"[{"type": "missing","loc":["messages",3,"reasoning_content"],"msg":"field required"}]"#,
+            r#"[{"loc": ["messages",3,"reasoning_content"],"msg":"field required","type":"missing"}]"#,
+        ] {
+            assert!(!rejects_replayed_reasoning(asks, &body), "{asks}");
+            assert!(
+                missing_history_reasoning_help(asks, &body).is_some(),
+                "{asks}"
+            );
+        }
+        for rejects in [
+            "property 'reasoning_content' is unsupported",
+            // The echoed input must not be read as part of the complaint.
+            r#"[{"type":"extra_forbidden","loc":["messages",3,"reasoning_content"],"msg":"extra inputs are not permitted","input":"a file is missing"}]"#,
+            // `missing` belongs to an unrelated field of another schema.
+            r#"[{"type":"extra_forbidden","loc":["messages",3,"assistant","reasoning_content"],"msg":"extra inputs are not permitted"},{"type":"missing","loc":["messages",3,"tool","tool_call_id"],"msg":"field required","input":{"reasoning_content":"x"}}]"#,
+            r#"[{"loc":["messages",3,"reasoning_content"],"type":"extra_forbidden"},{"loc":["messages",3,"tool_call_id"],"type":"missing"}]"#,
+        ] {
+            assert!(rejects_replayed_reasoning(rejects, &body), "{rejects}");
+            assert!(
+                missing_history_reasoning_help(rejects, &body).is_none(),
+                "{rejects}"
+            );
+        }
+    }
 
     #[test]
     fn output_tokens_include_reasoning_for_every_reporting_style() {

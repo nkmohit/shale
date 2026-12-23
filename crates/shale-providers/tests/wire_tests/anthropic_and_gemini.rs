@@ -206,6 +206,7 @@ async fn anthropic_full_sse_thinking_signature_tool_use_cache_accounting_and_rep
         "Reading now.",
         MessageStatus::Complete,
     );
+    asst.reasoning_origin = provider.reasoning_origin();
     let mut rec = ToolCallRecord::pending("fs", "read", json!({"path": "a.rs"}));
     rec.provider_call_id = Some(cid.clone());
     rec.approval = ToolApprovalState::Approved;
@@ -466,6 +467,7 @@ async fn fallback_catalogs_for_missing_keys_and_gemini_signature_replay() {
         "",
         MessageStatus::Complete,
     );
+    asst.reasoning_origin = gem.reasoning_origin();
     let mut tc = ToolCallRecord::pending("wx", "get_weather", json!({"city": "Paris"}));
     tc.provider_call_id = Some("call_g1".into());
     tc.approval = ToolApprovalState::Approved;

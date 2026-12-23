@@ -49,6 +49,7 @@ use tokio_util::sync::CancellationToken;
 
 mod anthropic_and_gemini;
 mod openai;
+mod openai_reasoning_replay;
 mod streaming_and_billing;
 
 async fn spawn_mock(app: Router) -> String {

@@ -214,6 +214,7 @@ async fn synthetic_call_ids_are_unique_across_turns_and_preserve_gemini3_thought
         "",
         MessageStatus::Complete,
     );
+    asst1.reasoning_origin = gem.reasoning_origin();
     let mut rec1 = ToolCallRecord::pending("fs", "read", json!({"path": "a.rs"}));
     rec1.provider_call_id = Some(cid1.clone());
     rec1.approval = ToolApprovalState::Approved;
@@ -267,6 +268,7 @@ async fn synthetic_call_ids_are_unique_across_turns_and_preserve_gemini3_thought
         "",
         MessageStatus::Complete,
     );
+    asst2.reasoning_origin = gem.reasoning_origin();
     let mut rec2 = ToolCallRecord::pending("fs", "read", json!({"path": "b.rs"}));
     rec2.provider_call_id = Some(cid2.clone());
     rec2.approval = ToolApprovalState::Approved;

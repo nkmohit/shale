@@ -361,6 +361,8 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             .filter(|prompt| !prompt.trim().is_empty())
             .map_or(0, |prompt| prompt.len());
 
+        // Recorded before the first delta so partial replies keep it too.
+        assistant_msg.reasoning_origin = client.reasoning_origin();
         let web = WebTurn::prepare(
             &state,
             client.as_ref(),
@@ -961,6 +963,9 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             if !round_reasoning.is_empty() {
                 round_msg.reasoning = Some(round_reasoning);
             }
+            round_msg
+                .reasoning_origin
+                .clone_from(&assistant_msg.reasoning_origin);
             round_msg.tool_calls = round_records;
             history.push(round_msg);
         }
