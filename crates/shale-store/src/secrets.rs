@@ -196,14 +196,6 @@ impl SecretStore for KeyringSecretStore {
 ))]
 const DEFAULT_KEYRING_TARGET: &str = "default";
 
-/// Upper bound for one D-Bus method reply, the same as `oo7::dbus::Service::new`.
-/// Waiting for the user to answer an unlock prompt is not covered by it.
-#[cfg(all(
-    feature = "system-keyring",
-    any(target_os = "linux", target_os = "freebsd")
-))]
-const SECRET_SERVICE_CALL_TIMEOUT: Duration = Duration::from_secs(30);
-
 #[cfg(all(
     feature = "system-keyring",
     any(target_os = "linux", target_os = "freebsd")
@@ -239,9 +231,13 @@ impl SecretServiceClient {
     /// installations (Flatpak/Snap) to a separate portal-backed file keyring and
     /// would make credentials written by earlier `keyring`-backed releases
     /// appear lost.
+    ///
+    /// It also avoids the 30 second reply limit of `oo7::dbus::Service::new()`.
+    /// KeePassXC answers a search only after the user has unlocked the database,
+    /// so with a limit a slow unlock would make saved keys look missing. The
+    /// startup probe has its own limit in [`DeferredSecretStore`].
     async fn connect_session() -> CoreResult<Self> {
         let connection = oo7::zbus::connection::Builder::session()
-            .method_timeout(SECRET_SERVICE_CALL_TIMEOUT)
             .build()
             .await
             .map_err(keychain_error)?;
@@ -403,11 +399,18 @@ impl SecretServiceClient {
 
         // A new item is needed. This is the only place that may create the
         // default collection or unlock it without a matching item.
-        let collection = self
-            .service
-            .default_collection()
-            .await
-            .map_err(keychain_error)?;
+        let collection = match self.service.default_collection().await {
+            Ok(collection) => collection,
+            // Only creating the collection can prompt here, not looking it up.
+            // GNOME Keyring also answers this when it cannot show a prompt.
+            Err(oo7::dbus::Error::Dismissed) => {
+                return Err(CoreError::SecretStorageDeclined(
+                    "there is no default keyring, and the prompt to create one was dismissed"
+                        .to_owned(),
+                ));
+            }
+            Err(error) => return Err(keychain_error(error)),
+        };
         if collection.is_locked().await.map_err(keychain_error)? {
             collection.unlock(None).await.map_err(keychain_error)?;
             // Unlocking can reveal a targetless item that the service hid while
@@ -655,7 +658,8 @@ struct ProbeInner {
     /// Changes made while the keychain was unavailable: `Some` is a stored
     /// credential and `None` a deletion. Deletions are recorded so that a key the
     /// user removed does not come back when a late probe exposes the keychain.
-    /// After an upgrade this holds only changes that the keychain rejected.
+    /// While the keychain is in use this holds only changes that it rejected in an
+    /// upgrade, and secrets that the user declined to create a keyring for.
     session_changes: Mutex<HashMap<String, Option<SecretKey>>>,
     /// Held shared by `set`, `delete` and [`SessionTransaction`], and exclusively
     /// while `session_changes` are moved to the keychain, so no write can slip
@@ -1018,7 +1022,21 @@ impl DeferredSecretStore {
             return Ok(());
         };
         match change {
-            Some(secret) => keychain.set(account, secret)?,
+            Some(secret) => match keychain.set(account, secret) {
+                // The keychain has no entry for this account, so keeping the secret
+                // in memory hides nothing. Other accounts still use the keychain.
+                Err(CoreError::SecretStorageDeclined(reason)) => {
+                    tracing::warn!(
+                        account,
+                        reason,
+                        "keeping a credential for this session only"
+                    );
+                    lock_ignoring_poison(&self.inner.session_changes)
+                        .insert(account.to_owned(), Some(secret.clone()));
+                    return Ok(());
+                }
+                result => result?,
+            },
             None => keychain.delete(account)?,
         }
         // The keychain is now authoritative for an account it rejected earlier.
@@ -1085,12 +1103,24 @@ impl SecretStore for DeferredSecretStore {
             .get(account)
             .cloned();
         match &change {
-            Some(Some(secret)) => keychain.set(account, secret)?,
+            Some(Some(secret)) => match keychain.set(account, secret) {
+                // Declined again: it stays in memory, as `is_session_only` reports.
+                Err(CoreError::SecretStorageDeclined(_)) => return Ok(()),
+                result => result?,
+            },
             Some(None) => keychain.delete(account)?,
             None => return Ok(()),
         }
         lock_ignoring_poison(&self.inner.session_changes).remove(account);
         Ok(())
+    }
+
+    fn is_session_only(&self, account: &str) -> bool {
+        self.inner.keychain().is_some()
+            && matches!(
+                lock_ignoring_poison(&self.inner.session_changes).get(account),
+                Some(Some(_))
+            )
     }
 
     fn begin_transaction(&self) -> Option<Box<dyn SecretTransaction + '_>> {
@@ -1182,8 +1212,11 @@ mod oo7_tests {
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader};
     use std::process::{Child, Command, Stdio};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
 
+    use futures::channel::oneshot;
+    use oo7::zbus::object_server::SignalEmitter;
     use oo7::zbus::{self, OwnedObjectPath, OwnedVariant, Variant};
     use shale_core::{CoreError, SecretKey, SecretStore};
 
@@ -1198,6 +1231,7 @@ mod oo7_tests {
     const DEFAULT_COLLECTION_PATH: &str = "/org/freedesktop/secrets/collection/default";
     const SECOND_COLLECTION_PATH: &str = "/org/freedesktop/secrets/collection/second";
     const PENDING_PROMPT_PATH: &str = "/org/freedesktop/secrets/prompt/p1";
+    const DISMISSED_PROMPT_PATH: &str = "/org/freedesktop/secrets/prompt/p2";
     const NO_PROMPT_PATH: &str = "/";
     const CHILD_MODE_ENV: &str = "SHALE_OO7_PRODUCTION_CHILD_MODE";
 
@@ -1255,6 +1289,14 @@ mod oo7_tests {
         /// `Unlock` returns a prompt that is never completed, like a password
         /// dialog that nobody answers.
         unlock_waits_for_user: bool,
+        /// `Unlock` and `CreateCollection` return a prompt that the user cancels.
+        user_dismisses_prompts: bool,
+        /// Every `SearchItems` call fails.
+        search_fails: bool,
+        /// The next `SearchItems` call replies only after `AnswerSearch`, like
+        /// KeePassXC, which first waits for the user to unlock the database.
+        search_gate: Option<oneshot::Receiver<()>>,
+        answer_search: Option<oneshot::Sender<()>>,
         /// Collection searches leave out locked items instead of returning them.
         hide_locked_items: bool,
         /// Locked items report no attributes when read directly.
@@ -1350,14 +1392,32 @@ mod oo7_tests {
                 .collect()
         }
 
-        fn search_items(
+        async fn search_items(
             &self,
             attributes: HashMap<String, String>,
-        ) -> (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) {
-            self.state
+        ) -> Result<(Vec<OwnedObjectPath>, Vec<OwnedObjectPath>), zbus::fdo::Error> {
+            let gate = self
+                .state
                 .lock()
                 .expect("lock mock secret service")
-                .search(None, &attributes)
+                .search_gate
+                .take();
+            if let Some(gate) = gate {
+                let _ = gate.await;
+            }
+            let guard = self.state.lock().expect("lock mock secret service");
+            if guard.search_fails {
+                return Err(zbus::fdo::Error::Failed("keyring is broken".to_owned()));
+            }
+            Ok(guard.search(None, &attributes))
+        }
+
+        /// Not part of the Secret Service API: lets the waiting search reply.
+        fn answer_search(&self) {
+            let mut guard = self.state.lock().expect("lock mock secret service");
+            if let Some(answer) = guard.answer_search.take() {
+                let _ = answer.send(());
+            }
         }
 
         async fn create_collection(
@@ -1369,6 +1429,12 @@ mod oo7_tests {
             {
                 let mut guard = self.state.lock().expect("lock mock secret service");
                 guard.create_collection_calls += 1;
+                if guard.user_dismisses_prompts {
+                    return Ok((
+                        object_path(NO_PROMPT_PATH)?,
+                        object_path(DISMISSED_PROMPT_PATH)?,
+                    ));
+                }
                 guard
                     .collections
                     .insert(DEFAULT_COLLECTION_PATH.to_owned(), false);
@@ -1401,6 +1467,9 @@ mod oo7_tests {
             if guard.unlock_waits_for_user {
                 return Ok((Vec::new(), object_path(PENDING_PROMPT_PATH)?));
             }
+            if guard.user_dismisses_prompts {
+                return Ok((Vec::new(), object_path(DISMISSED_PROMPT_PATH)?));
+            }
             for path in &objects {
                 // Unlocking an item unlocks its collection, as GNOME Keyring does.
                 for (collection, locked) in &mut guard.collections {
@@ -1424,6 +1493,29 @@ mod oo7_tests {
     #[oo7::zbus::interface(name = "org.freedesktop.Secret.Prompt", crate = "oo7::zbus")]
     impl PendingPrompt {
         fn prompt(&self, _window_id: String) {}
+    }
+
+    /// A prompt that the user cancels as soon as it is shown.
+    struct DismissedPrompt;
+
+    #[oo7::zbus::interface(name = "org.freedesktop.Secret.Prompt", crate = "oo7::zbus")]
+    impl DismissedPrompt {
+        async fn prompt(
+            &self,
+            #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+            _window_id: String,
+        ) -> Result<(), zbus::fdo::Error> {
+            Self::completed(&emitter, true, Variant::from(""))
+                .await
+                .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
+        }
+
+        #[zbus(signal)]
+        async fn completed(
+            emitter: &SignalEmitter<'_>,
+            dismissed: bool,
+            result: Variant<'_>,
+        ) -> zbus::Result<()>;
     }
 
     struct MockSession;
@@ -1664,7 +1756,8 @@ mod oo7_tests {
                     },
                 )
                 .serve_at(SESSION_PATH, MockSession)
-                .serve_at(PENDING_PROMPT_PATH, PendingPrompt);
+                .serve_at(PENDING_PROMPT_PATH, PendingPrompt)
+                .serve_at(DISMISSED_PROMPT_PATH, DismissedPrompt);
             for path in paths {
                 builder = builder.serve_at(
                     path,
@@ -2492,6 +2585,166 @@ mod oo7_tests {
         });
     }
 
+    fn assert_unavailable_without_secret<T: std::fmt::Debug>(
+        result: Result<T, CoreError>,
+        secret: &str,
+    ) {
+        let err = result.expect_err("the failure must be reported");
+        assert!(
+            matches!(err, CoreError::SecretStoreUnavailable(_)),
+            "expected an unavailable error, got {err:?}"
+        );
+        assert!(!format!("{err} {err:?}").contains(secret));
+    }
+
+    #[test]
+    fn oo7_dismissed_unlock_is_an_error_and_changes_nothing() {
+        futures::executor::block_on(async {
+            let harness = MockSecretServiceHarness::start().await;
+            harness.inspect(|state| state.user_dismisses_prompts = true);
+            harness
+                .seed_item(
+                    "Existing keyring v3 item",
+                    &keyring_v3_attributes("provider:openai"),
+                    "sk-behind-the-lock",
+                    false,
+                )
+                .await;
+            let before = harness.snapshot_items();
+            let client = harness.open_client().await;
+            let typed = SecretKey::new("sk-typed");
+
+            assert_unavailable_without_secret(
+                client.get(KEYCHAIN_SERVICE, "provider:openai").await,
+                "sk-behind-the-lock",
+            );
+            assert_unavailable_without_secret(
+                client
+                    .set(KEYCHAIN_SERVICE, "provider:openai", &typed)
+                    .await,
+                typed.expose(),
+            );
+            assert_unavailable_without_secret(
+                client.delete(KEYCHAIN_SERVICE, "provider:openai").await,
+                "sk-behind-the-lock",
+            );
+            // A new item needs the locked default collection. That one exists, so
+            // this is a refused unlock and not a refusal to create a keyring.
+            assert_unavailable_without_secret(
+                client
+                    .set(KEYCHAIN_SERVICE, "provider:anthropic", &typed)
+                    .await,
+                typed.expose(),
+            );
+
+            assert_eq!(harness.inspect(|state| state.unlock_calls), 4);
+            assert_eq!(harness.snapshot_items(), before);
+        });
+    }
+
+    #[test]
+    fn oo7_declining_to_create_a_keyring_keeps_the_new_key_for_the_session() {
+        futures::executor::block_on(async {
+            // An older collection still holds a key, but no collection is the default.
+            let harness = MockSecretServiceHarness::start_with(SecretServiceState {
+                default_alias: None,
+                user_dismisses_prompts: true,
+                ..state_after_alias_switch(false)
+            })
+            .await;
+            harness
+                .seed_item_in(
+                    SECOND_COLLECTION_PATH,
+                    "Saved before the alias was removed",
+                    &keyring_v3_attributes("provider:openai"),
+                    "sk-saved",
+                    false,
+                )
+                .await;
+            let before = harness.snapshot_items();
+            harness.run_child("declined_keyring");
+            assert_eq!(harness.inspect(|state| state.create_collection_calls), 2);
+            assert_eq!(harness.snapshot_items(), before);
+        });
+    }
+
+    #[test]
+    fn oo7_slow_unlock_during_a_search_saves_keys_entered_meanwhile() {
+        futures::executor::block_on(async {
+            let (answer_search, search_gate) = oneshot::channel();
+            let harness = MockSecretServiceHarness::start_with(SecretServiceState {
+                search_gate: Some(search_gate),
+                answer_search: Some(answer_search),
+                ..state_after_alias_switch(false)
+            })
+            .await;
+            harness.run_child("slow_search");
+            let items = harness.snapshot_items();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].1, "sk-typed-while-waiting");
+        });
+    }
+
+    /// The Linux counterpart of
+    /// `platform_failures_are_unavailable_errors_that_never_echo_the_secret` in
+    /// `tests/keyring_secret_store_533.rs`.
+    #[test]
+    fn oo7_service_failures_are_errors_that_never_echo_the_secret() {
+        futures::executor::block_on(async {
+            let harness =
+                MockSecretServiceHarness::start_with(state_after_alias_switch(false)).await;
+            let client = harness.open_client().await;
+            let secret = SecretKey::new("sk-never-echoed");
+            client.set(KEYCHAIN_SERVICE, "key", &secret).await.unwrap();
+
+            harness.inspect(|state| state.search_fails = true);
+            assert_unavailable_without_secret(
+                client.get(KEYCHAIN_SERVICE, "key").await,
+                secret.expose(),
+            );
+            assert_unavailable_without_secret(
+                client.set(KEYCHAIN_SERVICE, "key", &secret).await,
+                secret.expose(),
+            );
+            assert_unavailable_without_secret(
+                client.delete(KEYCHAIN_SERVICE, "key").await,
+                secret.expose(),
+            );
+
+            harness.inspect(|state| state.search_fails = false);
+            assert_eq!(
+                client.get(KEYCHAIN_SERVICE, "key").await.unwrap(),
+                Some(secret),
+                "failed calls must not change the entry"
+            );
+        });
+    }
+
+    #[test]
+    fn oo7_undecodable_entry_is_an_error_that_never_echoes_its_bytes() {
+        futures::executor::block_on(async {
+            let harness =
+                MockSecretServiceHarness::start_with(state_after_alias_switch(false)).await;
+            harness
+                .seed_item(
+                    "Undecodable item",
+                    &keyring_v3_attributes("key"),
+                    "sk-never-echoed",
+                    false,
+                )
+                .await;
+            harness.inspect(|state| state.items[0].secret.push(0xff));
+            assert_unavailable_without_secret(
+                harness
+                    .open_client()
+                    .await
+                    .get(KEYCHAIN_SERVICE, "key")
+                    .await,
+                "sk-never-echoed",
+            );
+        });
+    }
+
     /// Runs [`production_backend_selection_child_probe`] in `mode` in a child
     /// process, because the session bus address is process-wide.
     fn run_child_on_bus(bus_address: &str, mode: &str) {
@@ -2562,6 +2815,66 @@ mod oo7_tests {
                 probe
                     .delete("provider:absent")
                     .expect("delete absent credential");
+            }
+            "declined_keyring" => {
+                let store = DeferredSecretStore::spawn_probe();
+                assert_eq!(store.wait_status(), SecretBackendStatus::Keychain);
+                let read = |account: &str| {
+                    store
+                        .get(account)
+                        .expect("read credential")
+                        .map(|secret| secret.expose().to_owned())
+                };
+                let typed = SecretKey::new("sk-typed");
+                let direct = KeyringSecretStore::new().set("provider:anthropic", &typed);
+                assert!(
+                    matches!(direct, Err(CoreError::SecretStorageDeclined(_))),
+                    "got {direct:?}"
+                );
+                store
+                    .set("provider:anthropic", &typed)
+                    .expect("the key is kept for this session");
+                assert!(store.is_session_only("provider:anthropic"));
+                assert_eq!(read("provider:anthropic").as_deref(), Some("sk-typed"));
+                // Keys in other collections must not disappear behind the fallback.
+                assert_eq!(store.try_status(), Some(SecretBackendStatus::Keychain));
+                assert_eq!(read("provider:openai").as_deref(), Some("sk-saved"));
+                assert!(!store.is_session_only("provider:openai"));
+            }
+            "slow_search" => {
+                let client = futures::executor::block_on(SecretServiceClient::connect_session())
+                    .expect("connect to the session bus");
+                assert_eq!(
+                    client.connection.method_timeout(),
+                    None,
+                    "a search can wait for the user to unlock a database"
+                );
+
+                let store =
+                    DeferredSecretStore::spawn_probe_with_timeout(Duration::from_millis(50));
+                let (report_tx, reports) = mpsc::channel();
+                store.on_late_probe(move |report| {
+                    let _ = report_tx.send(report);
+                });
+                assert!(store.wait_status().is_volatile());
+                store
+                    .set("provider:openai", &SecretKey::new("sk-typed-while-waiting"))
+                    .expect("keep the key while the search waits");
+
+                futures::executor::block_on(client.connection.call_method(
+                    Some(SECRET_SERVICE_NAME),
+                    SERVICE_PATH,
+                    Some("org.freedesktop.Secret.Service"),
+                    "AnswerSearch",
+                    &(),
+                ))
+                .expect("unlock the database");
+                let report = reports
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("the late answer must be used");
+                assert_eq!(report.status, SecretBackendStatus::Keychain);
+                assert_eq!(report.saved_keys, 1);
+                assert!(report.unsaved_accounts.is_empty());
             }
             "without_secret_service" => {
                 let err = default_secret_store()

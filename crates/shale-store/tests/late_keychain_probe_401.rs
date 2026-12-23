@@ -2,7 +2,7 @@
 //! timeout must upgrade the session to the keychain instead of being discarded.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -155,6 +155,74 @@ fn rejected_session_changes_are_reported_and_stay_in_effect_for_the_session() {
     deferred.set("key", &SecretKey::new("sk-final")).unwrap();
     assert_eq!(value(&*deferred, "key").as_deref(), Some("sk-final"));
     assert_eq!(value(&*keychain, "key").as_deref(), Some("sk-final"));
+}
+
+/// Keychain without a default keyring: existing entries work, but the user
+/// declines to create a place for new ones while `declining` is set.
+struct NoDefaultKeyring {
+    inner: MemorySecretStore,
+    declining: AtomicBool,
+}
+
+impl SecretStore for NoDefaultKeyring {
+    fn get(&self, account: &str) -> CoreResult<Option<SecretKey>> {
+        self.inner.get(account)
+    }
+
+    fn set(&self, account: &str, secret: &SecretKey) -> CoreResult<()> {
+        if self.declining.load(Ordering::SeqCst) && self.inner.get(account)?.is_none() {
+            return Err(CoreError::SecretStorageDeclined("prompt dismissed".into()));
+        }
+        self.inner.set(account, secret)
+    }
+
+    fn delete(&self, account: &str) -> CoreResult<()> {
+        self.inner.delete(account)
+    }
+}
+
+#[test]
+fn declining_to_create_a_keyring_keeps_only_the_new_secrets_in_memory() {
+    let keychain = Arc::new(NoDefaultKeyring {
+        inner: MemorySecretStore::new(),
+        declining: AtomicBool::new(true),
+    });
+    keychain.inner.set("saved", &SecretKey::new("old")).unwrap();
+    let probed = Arc::clone(&keychain);
+    let deferred = DeferredSecretStore::from_probe_fn(TEST_DEADLINE, move || Ok(probed as _));
+
+    deferred.set("new", &SecretKey::new("typed")).unwrap();
+    assert!(deferred.is_session_only("new"));
+    assert_eq!(value(&*deferred, "new").as_deref(), Some("typed"));
+    assert_eq!(value(&*keychain, "new"), None);
+    // Everything that already is in the keychain keeps using it.
+    assert_eq!(deferred.try_status(), Some(SecretBackendStatus::Keychain));
+    deferred.set("saved", &SecretKey::new("rotated")).unwrap();
+    assert!(!deferred.is_session_only("saved"));
+    assert_eq!(value(&*keychain, "saved").as_deref(), Some("rotated"));
+
+    // A server with a header can be saved, and saved again with a blank field.
+    let store = Store::open_in_memory(Arc::clone(&deferred) as _).unwrap();
+    let mut server = docs_server(&[("A", "typed-a")]);
+    let account = mcp_header_account("docs", "A");
+    for _ in 0..2 {
+        store.upsert_mcp_server(&server).unwrap();
+        assert!(store.mcp_server_has_session_only_secrets(&server));
+        assert_eq!(value(&*deferred, &account).as_deref(), Some("typed-a"));
+        assert_eq!(value(&*keychain, &account), None);
+        server = server.redacted_for_ui();
+    }
+
+    // The user can remove a session-only secret.
+    deferred.delete("new").unwrap();
+    assert!(!deferred.is_session_only("new"));
+    assert_eq!(value(&*deferred, "new"), None);
+
+    // Saving again after agreeing to a keyring stores the secret for good.
+    keychain.declining.store(false, Ordering::SeqCst);
+    store.upsert_mcp_server(&server).unwrap();
+    assert!(!store.mcp_server_has_session_only_secrets(&server));
+    assert_eq!(value(&*keychain, &account).as_deref(), Some("typed-a"));
 }
 
 #[test]

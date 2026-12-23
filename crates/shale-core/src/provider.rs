@@ -245,9 +245,20 @@ pub trait SecretStore: Send + Sync {
     ///
     /// Saving a form that keeps an existing secret calls this, so that a value
     /// the user never typed again is not reported as saved while it is still only
-    /// in memory.
+    /// in memory. The one exception is a user who declines to create a place to
+    /// save it: that succeeds, and [`Self::is_session_only`] stays `true`.
     fn persist_session_change(&self, _account: &str) -> CoreResult<()> {
         Ok(())
+    }
+
+    /// Returns `true` if persistent storage is in use, but the secret under
+    /// `account` is held in memory only and will be lost on exit.
+    ///
+    /// Check this after a successful write, so that the secret is not reported as
+    /// saved for good. It is `false` while the whole store is volatile, which is
+    /// reported separately.
+    fn is_session_only(&self, _account: &str) -> bool {
+        false
     }
 
     /// Starts a group of changes that may need to be undone, for stores that

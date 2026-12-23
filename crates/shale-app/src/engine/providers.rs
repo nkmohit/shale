@@ -11,6 +11,7 @@ use shale_providers::{
 use shale_store::Store;
 use tokio::sync::watch;
 
+use super::secret_upgrade::SESSION_ONLY_NOTICE;
 use super::*;
 
 /// Cache lookup key for a resolved provider client.
@@ -158,7 +159,10 @@ pub(super) async fn handle_save_provider_config(
         store.upsert_provider_config(&config)?;
         // The form keeps an existing key without showing it. If the keychain
         // rejected that key earlier, it must be written now or reported.
-        Ok::<_, shale_store::StoreError>(secrets.persist_session_change(&config.keychain_account))
+        let kept_key = secrets
+            .persist_session_change(&config.keychain_account)
+            .map(|()| secrets.is_session_only(&config.keychain_account));
+        Ok::<_, shale_store::StoreError>(kept_key)
     })
     .await
     {
@@ -166,10 +170,15 @@ pub(super) async fn handle_save_provider_config(
             state.invalidate_provider_cache();
             state.emit_providers_updated().await;
             match kept_key {
-                Ok(()) => state.notify(
+                Ok(false) => state.notify(
                     NotificationLevel::Success,
                     "Provider Saved",
                     format!("Updated {name} settings."),
+                ),
+                Ok(true) => state.notify(
+                    NotificationLevel::Warning,
+                    "Provider Saved (Session-Only Key)",
+                    format!("Updated {name} settings. {SESSION_ONLY_NOTICE}"),
                 ),
                 Err(err) => state.notify(
                     NotificationLevel::Error,
@@ -204,18 +213,26 @@ pub(super) async fn handle_save_api_key(
         let (resolved_account, label) =
             resolve_api_key_target(&store, provider_id, provider, account);
         secrets.set(&resolved_account, &api_key)?;
-        Ok::<_, shale_core::CoreError>(label)
+        Ok::<_, shale_core::CoreError>((label, secrets.is_session_only(&resolved_account)))
     })
     .await
     {
-        Ok(Ok(label)) => {
+        Ok(Ok((label, session_only))) => {
             state.invalidate_provider_cache();
             state.emit_providers_updated().await;
-            state.notify(
-                NotificationLevel::Success,
-                "API Key Saved",
-                format!("Stored credential for {label} in secret store."),
-            );
+            if session_only {
+                state.notify(
+                    NotificationLevel::Warning,
+                    "API Key Saved (Session Only)",
+                    format!("Credential for {label}: {SESSION_ONLY_NOTICE}"),
+                );
+            } else {
+                state.notify(
+                    NotificationLevel::Success,
+                    "API Key Saved",
+                    format!("Stored credential for {label} in secret store."),
+                );
+            }
         }
         Ok(Err(err)) => {
             state.notify(

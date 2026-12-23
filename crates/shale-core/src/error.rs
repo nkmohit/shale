@@ -65,6 +65,11 @@ pub enum CoreError {
     #[error("secret store unavailable: {0}")]
     SecretStoreUnavailable(String),
 
+    /// There is no place to save a new secret, and the user declined to create
+    /// one. Nothing was stored or changed.
+    #[error("secret not saved: {0}")]
+    SecretStorageDeclined(String),
+
     /// Requested secret account was not found.
     #[error("secret not found for account: {0}")]
     SecretNotFound(String),

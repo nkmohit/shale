@@ -14,6 +14,7 @@ use shale_store::{
 };
 
 use super::scheduler::BackgroundTaskCancel;
+use super::secret_upgrade::SESSION_ONLY_NOTICE;
 use super::*;
 
 pub(super) async fn handle_export_conversation(
@@ -358,6 +359,7 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
 
         let source_app = imported.source.display_name().to_owned();
         let mut rehydrated_servers = Vec::with_capacity(imported.mcp_servers.len());
+        let mut session_only = false;
 
         for srv in imported.mcp_servers {
             let mut full_cfg = srv.to_mcp_server_config();
@@ -377,6 +379,7 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
                 }
             }
             store.upsert_mcp_server(&full_cfg)?;
+            session_only |= store.mcp_server_has_session_only_secrets(&full_cfg);
             let rehydrated = store.get_mcp_server(&full_cfg.id)?;
             rehydrated_servers.push(rehydrated);
         }
@@ -392,6 +395,7 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
                     && !api_key.is_empty()
                 {
                     secrets.set(&pcfg.keychain_account, api_key)?;
+                    session_only |= secrets.is_session_only(&pcfg.keychain_account);
                 }
                 if let Some(matched) = existing.iter().find(|c| {
                     c.kind == pcfg.kind
@@ -407,12 +411,17 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
             }
         }
 
-        Ok::<_, shale_store::StoreError>((source_app, rehydrated_servers, providers_imported))
+        Ok::<_, shale_store::StoreError>((
+            source_app,
+            rehydrated_servers,
+            providers_imported,
+            session_only,
+        ))
     })
     .await;
 
     match res {
-        Ok(Ok((source_app, rehydrated_servers, providers_imported))) => {
+        Ok(Ok((source_app, rehydrated_servers, providers_imported, session_only))) => {
             let mcp_servers_imported = rehydrated_servers.len();
             for srv in rehydrated_servers {
                 state.mcp.upsert_server(srv).await;
@@ -429,15 +438,19 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
                 mcp_servers_imported,
                 providers_imported,
             });
-            state.notify(
-                NotificationLevel::Success,
-                format!("Imported {source_app} Config"),
-                format!(
-                    "Imported {mcp_servers_imported} MCP server{} and {providers_imported} provider{}.",
-                    if mcp_servers_imported == 1 { "" } else { "s" },
-                    if providers_imported == 1 { "" } else { "s" },
-                ),
+            let mut message = format!(
+                "Imported {mcp_servers_imported} MCP server{} and {providers_imported} provider{}.",
+                if mcp_servers_imported == 1 { "" } else { "s" },
+                if providers_imported == 1 { "" } else { "s" },
             );
+            let level = if session_only {
+                message.push(' ');
+                message.push_str(SESSION_ONLY_NOTICE);
+                NotificationLevel::Warning
+            } else {
+                NotificationLevel::Success
+            };
+            state.notify(level, format!("Imported {source_app} Config"), message);
         }
         Ok(Err(err)) => {
             state.invalidate_provider_cache();

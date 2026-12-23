@@ -15,6 +15,7 @@ use shale_providers::ChatRequest;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
+use super::secret_upgrade::SESSION_ONLY_NOTICE;
 use super::*;
 
 pub(super) fn upsert_tool_call_record(list: &mut Vec<ToolCallRecord>, record: ToolCallRecord) {
@@ -605,20 +606,29 @@ pub(super) async fn handle_save_mcp_server(state: &Arc<EngineState>, config: Mcp
     let cfg_for_store = config;
     match tokio::task::spawn_blocking(move || {
         store.upsert_mcp_server(&cfg_for_store)?;
-        store.get_mcp_server(&cfg_for_store.id)
+        let session_only = store.mcp_server_has_session_only_secrets(&cfg_for_store);
+        Ok::<_, shale_store::StoreError>((store.get_mcp_server(&cfg_for_store.id)?, session_only))
     })
     .await
     {
-        Ok(Ok(rehydrated)) => {
+        Ok(Ok((rehydrated, session_only))) => {
             let should_connect = rehydrated.enabled;
             state.mcp.upsert_server(rehydrated).await;
             prune_saved_always_allow_for_server(state, &server_id).await;
             state.emit_mcp_snapshot();
-            state.notify(
-                NotificationLevel::Success,
-                "MCP Server Saved",
-                format!("Saved MCP server \"{name}\"."),
-            );
+            if session_only {
+                state.notify(
+                    NotificationLevel::Warning,
+                    "MCP Server Saved (Session-Only Secrets)",
+                    format!("Saved MCP server \"{name}\". {SESSION_ONLY_NOTICE}"),
+                );
+            } else {
+                state.notify(
+                    NotificationLevel::Success,
+                    "MCP Server Saved",
+                    format!("Saved MCP server \"{name}\"."),
+                );
+            }
 
             if should_connect {
                 let s = Arc::clone(state);

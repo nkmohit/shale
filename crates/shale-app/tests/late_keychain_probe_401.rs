@@ -345,3 +345,103 @@ async fn saving_again_reports_success_only_once_the_keychain_has_the_secret() {
 
     handle.shutdown_and_wait().await;
 }
+
+/// Keychain without a default keyring, whose user declines to create one.
+#[derive(Default)]
+struct DeclinedKeychain(MemorySecretStore);
+
+impl SecretStore for DeclinedKeychain {
+    fn get(&self, account: &str) -> CoreResult<Option<SecretKey>> {
+        self.0.get(account)
+    }
+
+    fn set(&self, _account: &str, _secret: &SecretKey) -> CoreResult<()> {
+        Err(CoreError::SecretStorageDeclined("prompt dismissed".into()))
+    }
+
+    fn delete(&self, account: &str) -> CoreResult<()> {
+        self.0.delete(account)
+    }
+}
+
+/// A secret that is only in memory must never be announced as simply "saved".
+#[tokio::test(flavor = "multi_thread")]
+async fn secrets_kept_for_the_session_are_announced_as_such() {
+    let secrets = DeferredSecretStore::from_probe_fn(TEST_DEADLINE, || {
+        Ok(Arc::new(DeclinedKeychain::default()) as Arc<dyn SecretStore>)
+    }) as Arc<dyn SecretStore>;
+    let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).unwrap());
+    let mut provider = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    provider.display_name = "Declined Provider".to_owned();
+    provider.base_url = "http://127.0.0.1:9/v1".to_owned();
+    provider.keychain_account = "provider:declined".to_owned();
+    store.upsert_provider_config(&provider).unwrap();
+
+    let (handle, mut events) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        Arc::clone(&secrets),
+        EngineConfig {
+            auto_detect_local: false,
+            ..EngineConfig::default()
+        },
+    );
+    let commands = [
+        (
+            AppCommand::SaveApiKey {
+                provider_id: Some(provider.id),
+                provider: provider.kind,
+                account: provider.keychain_account.clone(),
+                api_key: SecretKey::new("sk-typed"),
+            },
+            ["API Key Saved", "API Key Saved (Session Only)"],
+        ),
+        (
+            AppCommand::SaveProviderConfig {
+                config: provider.clone(),
+            },
+            ["Provider Saved", "Provider Saved (Session-Only Key)"],
+        ),
+        (
+            AppCommand::SaveMcpServer {
+                config: McpServerConfig {
+                    id: "docs".to_owned(),
+                    name: "Docs".to_owned(),
+                    transport: McpTransport::Http {
+                        url: "http://127.0.0.1:9/mcp".to_owned(),
+                        headers: BTreeMap::from([(
+                            "X-Docs-Token".to_owned(),
+                            "typed-token".to_owned(),
+                        )]),
+                    },
+                    enabled: false,
+                    tool_timeout_secs: None,
+                },
+            },
+            [
+                "MCP Server Saved",
+                "MCP Server Saved (Session-Only Secrets)",
+            ],
+        ),
+    ];
+    for (command, titles) in commands {
+        handle.send(command).unwrap();
+        let (level, title, message) = next_notification(&mut events, &titles).await;
+        assert_eq!(
+            (level, title.as_str()),
+            (NotificationLevel::Warning, titles[1])
+        );
+        assert!(message.contains("lost on restart"), "{message}");
+        assert!(!message.contains("typed"), "{message}");
+    }
+    assert_eq!(
+        secrets
+            .get(&provider.keychain_account)
+            .unwrap()
+            .as_ref()
+            .map(SecretKey::expose),
+        Some("sk-typed")
+    );
+
+    handle.shutdown_and_wait().await;
+}

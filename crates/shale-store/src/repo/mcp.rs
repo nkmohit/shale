@@ -395,7 +395,8 @@ impl Store {
     ///
     /// A preserved secret that the OS keychain rejected earlier in this session
     /// is written again, so success means that no secret is left behind in memory
-    /// while the keychain is in use.
+    /// while the keychain is in use, unless the user declined to create a keyring.
+    /// [`Self::mcp_server_has_session_only_secrets`] tells those cases apart.
     ///
     /// If either SQLite or the secret store fails, the changes to both are rolled
     /// back so they cannot diverge.
@@ -447,6 +448,15 @@ impl Store {
             Ok(())
         })?;
         Ok(())
+    }
+
+    /// Returns `true` if a secret of `server` is held in memory only although the
+    /// OS keychain is in use. See [`SecretStore::is_session_only`].
+    #[must_use]
+    pub fn mcp_server_has_session_only_secrets(&self, server: &McpServerConfig) -> bool {
+        transport_accounts(&server.id, &server.transport)
+            .iter()
+            .any(|account| self.secrets().is_session_only(account))
     }
 
     /// Changes the secrets and then the row of MCP server `id`, or neither.
