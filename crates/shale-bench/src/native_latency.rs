@@ -25,9 +25,10 @@
 //!   too few samples affect only their own part), a limit was changed (not a budget run), the
 //!   system held back frames (background window, Low Power Mode, heat), or the display refresh rate
 //!   is unknown.
-//! - **Never `PASS`, but still `FAIL` when a full-size run is too slow:** input used a fallback
-//!   instead of GPUI dispatch, the thread did not scroll, inputs were sent on the display tick, or
-//!   the display is too slow for the target. On such a display only the app's own share can fail.
+//! - **Never `PASS`, but still `FAIL` when a full-size run is too slow or an input never reached a
+//!   frame:** input used a fallback instead of GPUI dispatch, the thread did not scroll, inputs were
+//!   sent on the display tick, or the display is too slow for the target. On such a display only the
+//!   app's own share can fail.
 //! - **`FAIL` in every run:** typed text that comes out wrong, because no missing data explains it.
 
 use std::fmt::Write as _;
@@ -88,7 +89,7 @@ const SCROLL_P50_TOLERANCE: f64 = 0.02;
 pub const SCROLL_P50_LIMIT_EXPLANATION: &str = "a perfect 120 Hz display shows a frame every 8.333 ms, and 2% is added for timer jitter. A dropped frame takes about 16.7 ms, so this cannot hide one.";
 
 /// When a run that can never be a `PASS` is still a `FAIL`, for the report and `--help`.
-pub const SLOW_RUN_FAILS_EXPLANATION: &str = "In four cases a run is never a PASS, but at full size it is still a FAIL when it is too slow: input used a fallback, the thread did not scroll, inputs were sent on the display tick, or the display is too slow and the app's own share is over the limit.";
+pub const SLOW_RUN_FAILS_EXPLANATION: &str = "In four cases a run is never a PASS, but at full size it is still a FAIL when it is too slow or when an input never reached a frame: input used a fallback, the thread did not scroll, inputs were sent on the display tick, or the display is too slow and the app's own share is over the limit.";
 
 /// Highest median frame interval accepted as meeting `budget_ms`.
 ///
@@ -1182,7 +1183,7 @@ pub fn format_native_latency_markdown(report: &NativeLatencyReport) -> String {
     );
     let _ = writeln!(
         md,
-        "\nA `PASS` or a missed target needs at least {MIN_THREAD_MESSAGES} messages, {MIN_KEYSTROKE_SAMPLES} keystrokes, {MIN_DISCRETE_SCROLL_SAMPLES} one-page scrolls, {MIN_CONTINUOUS_SCROLL_FRAMES} scroll frames and unchanged limits. Anything else is `INCOMPLETE`. {SLOW_RUN_FAILS_EXPLANATION} Only typed text that comes out wrong is a `FAIL` in every run."
+        "\nBelow {MIN_THREAD_MESSAGES} messages or with a changed limit the whole run is `INCOMPLETE`. Fewer than {MIN_KEYSTROKE_SAMPLES} keystrokes, {MIN_DISCRETE_SCROLL_SAMPLES} one-page scrolls or {MIN_CONTINUOUS_SCROLL_FRAMES} scroll frames make only that part `INCOMPLETE`; another part can still be a `FAIL`. {SLOW_RUN_FAILS_EXPLANATION} Only typed text that comes out wrong is a `FAIL` in every run."
     );
 
     md.push_str("\n### Correlation & Verification Checks\n\n");
@@ -1787,7 +1788,13 @@ mod tests {
         }
 
         // Changes, verdict, then the checks: p95 within budget, text in order, all correlated.
-        let keystroke_states: [(&str, &[Change], NativeLatencyVerdict, [Option<bool>; 3]); 14] = [
+        type KeystrokeState<'a> = (
+            &'a str,
+            &'a [Change],
+            NativeLatencyVerdict,
+            [Option<bool>; 3],
+        );
+        let keystroke_states: [KeystrokeState<'_>; 14] = [
             ("measured", &[], Pass, [YES, YES, YES]),
             ("slow", &[slow_keys], Fail, [NO, YES, YES]),
             ("lost", &[lose_key], Fail, [None, YES, NO]),

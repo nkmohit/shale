@@ -1109,9 +1109,11 @@ OPTIONS:
     --fail-on-budget            Exit non-zero unless the verdict is PASS (FAIL and INCOMPLETE both fail)
 
 VERDICT:
-    INCOMPLETE below {MIN_THREAD_MESSAGES} messages, {MIN_KEYSTROKE_SAMPLES} keystrokes, {MIN_DISCRETE_SCROLL_SAMPLES} one-page scrolls or {MIN_CONTINUOUS_SCROLL_FRAMES} scroll frames,
-    when a limit was changed (not a budget run), when the display refresh rate is unknown, and when
-    the system held back frames (window in the background, Low Power Mode, heat).
+    INCOMPLETE below {MIN_THREAD_MESSAGES} messages, when a limit was changed (not a budget run), when the display
+    refresh rate is unknown, and when the system held back frames (window in the background, Low
+    Power Mode, heat).
+    Fewer than {MIN_KEYSTROKE_SAMPLES} keystrokes, {MIN_DISCRETE_SCROLL_SAMPLES} one-page scrolls or {MIN_CONTINUOUS_SCROLL_FRAMES} scroll frames make only that part
+    INCOMPLETE; another part can still be a FAIL.
     {SLOW_RUN_FAILS_EXPLANATION}
     Typed text that comes out wrong is a FAIL in every run.
     The scroll median may be up to 8.5 ms for the 8.3 ms target:
