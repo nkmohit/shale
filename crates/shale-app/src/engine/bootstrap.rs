@@ -614,9 +614,7 @@ pub(super) fn spawn_bootstrap(
                     detected_server: Some(display_name.to_owned()),
                 });
             }
-            detect_state.emit(CoreEvent::LocalRuntimesDiscovered {
-                runtimes: online_runtimes.clone(),
-            });
+            detect_state.publish_runtime_scan(online_runtimes.clone());
             for runtime in online_runtimes {
                 detect_state
                     .size_scanned_models(runtime.kind, &runtime.base_url, runtime.models)
@@ -903,6 +901,7 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
         }
 
         s.emit_tool_refusals();
+        s.resend_runtime_scan();
 
         // Emit providers, knowledge folders, MCP servers, and cost summary.
         s.emit_providers_updated().await;

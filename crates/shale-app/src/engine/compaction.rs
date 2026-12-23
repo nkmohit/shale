@@ -588,12 +588,25 @@ async fn run_branch_compaction(
         Err(_) => return,
     };
 
+    // An offline summary would hide that the chosen model was never asked.
+    let provider_id = match state.choose_provider(req.provider_id, req.provider).await {
+        Ok(id) => id,
+        Err(reason) => {
+            run.fail(CompactionFailure::with_notice(
+                NotificationLevel::Warning,
+                "Choose a Provider",
+                format!("{}: {reason}", req.model_id),
+            ));
+            return;
+        }
+    };
+
     let image_rule = ImageTokenRule::for_model(req.provider, &req.model_id);
     let tokens_before = path_tokens(&snapshot.path, image_rule);
     let compacted_count = snapshot.path.len();
     let budget = state.config.tool_output_budget.unwrap_or_else(|| {
         ToolOutputBudget::for_context_window(state.cached_context_window(
-            req.provider_id,
+            provider_id,
             req.provider,
             &req.model_id,
         ))
@@ -613,7 +626,7 @@ async fn run_branch_compaction(
         &state,
         CompletionRequest {
             source: UsageSource::Compaction,
-            provider_id: req.provider_id,
+            provider_id,
             provider: req.provider,
             model_id: req.model_id,
             prompt: compaction_prompt,

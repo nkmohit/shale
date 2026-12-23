@@ -648,6 +648,13 @@ async fn run_title_regeneration(
     let Ok(Some(source)) = source.await else {
         return;
     };
+    let provider_id = match state.choose_provider(provider_id, provider).await {
+        Ok(id) => id,
+        Err(reason) => {
+            state.ask_for_provider(format!("{model_id}: {reason}"));
+            return;
+        }
+    };
 
     let mode = state.current_preferences().auto_title_mode;
     let target_model = mode.title_model_id(provider, &model_id);

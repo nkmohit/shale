@@ -404,6 +404,10 @@ pub struct AppPreferences {
     pub always_allow_schema_fingerprints: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_provider_id: Option<ProviderId>,
+    /// Address of the scanned local server that the model was picked from, if the server had no
+    /// provider card. The selection stays undecided until a card with this address exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_scanned_url: Option<String>,
     pub active_provider: ProviderKind,
     pub active_model_id: String,
     pub model_params: ModelParams,
@@ -449,6 +453,7 @@ impl Default for AppPreferences {
             always_allow_tools: Vec::new(),
             always_allow_schema_fingerprints: BTreeMap::new(),
             active_provider_id: None,
+            active_scanned_url: None,
             active_provider: ProviderKind::Anthropic,
             active_model_id: DEFAULT_MODEL_ID.into(),
             model_params: ModelParams::default(),
@@ -2135,30 +2140,16 @@ pub enum TokenMeasurement {
     },
 }
 
-impl AppCommand {
-    /// Whether issuing this command supersedes the issuing window's in-flight
-    /// [`AppCommand::SelectConversation`].
-    ///
-    /// Shared by the engine (which drops the superseded load) and the UI (which
-    /// forgets the conversation it was waiting for) so the two cannot disagree.
-    /// Never applies across windows: one window's command must not cancel
-    /// another window's selection.
-    #[must_use]
-    pub const fn supersedes_selection(&self) -> bool {
-        matches!(
-            self,
-            Self::SelectConversation { .. }
-                | Self::CreateConversation { .. }
-                | Self::StartConversation { .. }
-                | Self::EditAndBranch { .. }
-                | Self::Regenerate { .. }
-                | Self::SwitchBranch { .. }
-                | Self::SelectBranchNode { .. }
-                | Self::RevealMessage { .. }
-                | Self::ForkConversation { .. }
-                | Self::PromoteQuickAsk { .. }
-        )
-    }
+/// Where a prompt in [`CoreEvent::PromptReturned`] was submitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReturnedPromptSource {
+    /// The chat composer, with the message that was being edited, if any.
+    Chat {
+        conversation_id: ConversationId,
+        editing_message_id: Option<MessageId>,
+    },
+    /// The Arena composer.
+    Arena,
 }
 
 /// Events emitted by the background engine and consumed by the UI thread.
@@ -2305,6 +2296,16 @@ pub enum CoreEvent {
         window_id: WindowId,
         session: Box<ArenaSession>,
     },
+    /// A prompt was not sent because it is unclear which provider card it is meant for.
+    ///
+    /// Nothing was stored or sent. The window that submitted it puts the text back.
+    PromptReturned {
+        source: ReturnedPromptSource,
+        content: String,
+        attachments: Vec<Attachment>,
+    },
+    /// A new multi-model arena session has started.
+    ArenaStarted { session: Box<ArenaSession> },
     /// Incremental streamed delta for one column in an arena session.
     ArenaDelta {
         session_id: ArenaSessionId,

@@ -6,8 +6,9 @@ use std::time::Instant;
 use shale_core::{
     ArenaColumn, ArenaContext, ArenaSession, ArenaSessionId, ArenaTarget, ConversationId,
     CoreEvent, GenerationMeter, ImageTokenRule, MAX_ARENA_COLUMNS, Message, MessageId,
-    MessageStatus, ModelPricing, NotificationLevel, ProviderConfig, RequestLimits, ResponseLatency,
-    TokenUsage, clean_imported_messages, estimate_cost_with_images,
+    MessageStatus, ModelPricing, NotificationLevel, ProviderConfig, ProviderId, RequestLimits,
+    ResponseLatency, ReturnedPromptSource, TokenUsage, clean_imported_messages,
+    estimate_cost_with_images,
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
@@ -202,7 +203,7 @@ pub(super) async fn handle_run_arena(
     state: &Arc<EngineState>,
     window_id: WindowId,
     prompt: String,
-    targets: Vec<ArenaTarget>,
+    mut targets: Vec<ArenaTarget>,
     context: Option<ArenaContext>,
 ) {
     if targets.is_empty() || targets.len() > MAX_ARENA_COLUMNS {
@@ -214,9 +215,42 @@ pub(super) async fn handle_run_arena(
         return;
     }
 
+    // An unclear column holds back only itself: it keeps its ID, is refused again when it starts
+    // and shows the reason. If no column has a card, nothing runs and the prompt goes back.
+    let mut refused = Vec::new();
+    for (index, target) in targets.iter_mut().enumerate() {
+        match state
+            .choose_provider(target.provider_id, target.provider_kind)
+            .await
+        {
+            Ok(id) => target.provider_id = id,
+            Err(reason) => {
+                // Without this, a card added in the meantime could take a column that named none.
+                target.provider_id.get_or_insert(ProviderId::UNRESOLVED);
+                refused.push(format!(
+                    "Column {} ({}): {reason}",
+                    index + 1,
+                    target.model_id
+                ));
+            }
+        }
+    }
+    if refused.len() == targets.len() {
+        state.emit(CoreEvent::PromptReturned {
+            source: ReturnedPromptSource::Arena,
+            content: prompt,
+            attachments: Vec::new(),
+        });
+        state.ask_for_provider(refused.join("\n"));
+        return;
+    }
+
     let columns: Vec<ArenaColumn> = targets
         .iter()
-        .map(|t| ArenaColumn::new(t.provider_kind, t.model_id.clone(), t.params.clone()))
+        .map(|t| ArenaColumn {
+            provider_id: t.provider_id,
+            ..ArenaColumn::new(t.provider_kind, t.model_id.clone(), t.params.clone())
+        })
         .collect();
 
     let session = match ArenaSession::new(prompt, columns) {
@@ -301,8 +335,19 @@ pub(super) async fn handle_retry_arena_column(
     window_id: WindowId,
     session_id: ArenaSessionId,
     column_index: usize,
-    target: ArenaTarget,
+    mut target: ArenaTarget,
 ) {
+    // Checked first, so that a column whose provider is unclear keeps its answer.
+    target.provider_id = match state
+        .choose_provider(target.provider_id, target.provider_kind)
+        .await
+    {
+        Ok(id) => id,
+        Err(reason) => {
+            state.ask_for_provider(format!("{}: {reason}", target.model_id));
+            return;
+        }
+    };
     // Waiting for a column that is just finishing guarantees that a run missing from
     // `active_arenas` has its final snapshot in the store.
     let persist_lock = state.arena_persist_lock(session_id);
@@ -377,6 +422,7 @@ pub(super) async fn handle_retry_arena_column(
         );
         match restart {
             Ok(()) => {
+                run.session.columns[column_index].provider_id = target.provider_id;
                 if run.cancel.is_cancelled() {
                     // The whole run was stopped and other columns are still winding down.
                     run.cancel = state.shutdown.child_token();

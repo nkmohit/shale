@@ -1804,7 +1804,10 @@ impl ShaleRootView {
                 let is_highlighted = idx == selected_idx;
                 let is_active = opt.provider == current_provider
                     && opt.model_id == current_model_id
-                    && (opt.provider_id == current_pid || current_pid.is_none());
+                    && (opt.provider_id == current_pid
+                        || current_pid.is_none()
+                        || (opt.provider_id.is_none()
+                            && current_pid == Some(ProviderId::UNRESOLVED)));
                 let opt_cloned = opt.clone();
                 let show_raw_id = opt.display_name != opt.model_id;
                 let has_vision = opt.supports_vision == Some(true);
@@ -2842,11 +2845,13 @@ impl ShaleRootView {
             PaletteAction::RegenerateTitle => self.regenerate_active_title(window, cx),
             PaletteAction::ToggleContextBudget => self.toggle_context_budget_popover(cx),
             PaletteAction::UnloadActiveModel => {
-                self.emit_command(AppCommand::UnloadLocalModels {
-                    provider_id: self.state.active_provider_id,
-                    provider: self.state.active_provider,
-                    model_id: Some(self.state.active_model_id.clone()),
-                });
+                if let Ok(provider_id) = self.chat_request_provider(cx) {
+                    self.emit_command(AppCommand::UnloadLocalModels {
+                        provider_id,
+                        provider: self.state.active_provider,
+                        model_id: Some(self.state.active_model_id.clone()),
+                    });
+                }
             }
             PaletteAction::ApplyTheme(tokens) => self.apply_named_theme(tokens, cx),
             PaletteAction::MatchSystemTheme => self.set_theme_follows_system(true, cx),

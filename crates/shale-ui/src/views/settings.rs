@@ -522,7 +522,7 @@ impl ShaleRootView {
                 let has_key = self.state.is_provider_configured(cfg);
                 let key_is_session_only = self.state.is_provider_key_session_only(cfg);
                 let is_active = if kind.is_local() {
-                    self.state.is_local_provider_online(kind)
+                    self.state.is_local_card_online(cfg)
                 } else {
                     has_key
                 };

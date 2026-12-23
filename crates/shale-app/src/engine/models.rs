@@ -95,6 +95,9 @@ pub(super) async fn handle_refresh_models(
                         cat.insert(cfg.kind, models.clone());
                         state.set_shared_list_card(cfg.kind, Some(cfg.id));
                     }
+                    if cfg.kind.is_local() {
+                        state.update_last_runtime_scan(&cfg, &models);
+                    }
                     state.emit(CoreEvent::ModelsUpdated {
                         provider_id: Some(cfg.id),
                         provider: cfg.kind,
@@ -133,9 +136,7 @@ pub(super) async fn handle_discover_local_runtimes(state: &Arc<EngineState>) {
                         "Local Runtime Discovery Failed",
                         err.to_string(),
                     );
-                    state.emit(CoreEvent::LocalRuntimesDiscovered {
-                        runtimes: Vec::new(),
-                    });
+                    state.publish_runtime_scan(Vec::new());
                     return;
                 }
             }
@@ -170,9 +171,7 @@ pub(super) async fn handle_discover_local_runtimes(state: &Arc<EngineState>) {
     }
 
     let count = summaries.len();
-    state.emit(CoreEvent::LocalRuntimesDiscovered {
-        runtimes: summaries.clone(),
-    });
+    state.publish_runtime_scan(summaries.clone());
     state.notify(
         NotificationLevel::Info,
         "Local Runtime Scan Complete",
@@ -383,6 +382,48 @@ impl EngineState {
                     models,
                 });
             }
+        }
+    }
+
+    /// Reports a finished scan for local servers and keeps it for windows that open later.
+    pub(super) fn publish_runtime_scan(&self, runtimes: Vec<DiscoveredRuntimeSummary>) {
+        // Emitting under the lock keeps a resend from overtaking a newer result.
+        let mut last = self
+            .last_runtime_scan
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *last = Some(runtimes.clone());
+        self.emit(CoreEvent::LocalRuntimesDiscovered { runtimes });
+    }
+
+    /// Puts the current models of `card` into the kept scan. Otherwise a window that opens later
+    /// would show models that were deleted since the scan.
+    pub(super) fn update_last_runtime_scan(&self, card: &ProviderConfig, models: &[ModelInfo]) {
+        let address = shale_core::server_address(card.effective_base_url());
+        let mut last = self
+            .last_runtime_scan
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for runtime in last.iter_mut().flatten() {
+            let scanned = match runtime.base_url.trim() {
+                "" => runtime.kind.default_base_url(),
+                url => url,
+            };
+            if runtime.kind == card.kind && shale_core::server_address(scanned) == address {
+                runtime.models = models.to_vec();
+            }
+        }
+    }
+
+    /// Repeats the last scan result for a new window. Without the addresses, it could not tell
+    /// the models of a local server from those of a hosted card of the same kind.
+    pub(super) fn resend_runtime_scan(&self) {
+        let last = self
+            .last_runtime_scan
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(runtimes) = last.clone() {
+            self.emit(CoreEvent::LocalRuntimesDiscovered { runtimes });
         }
     }
 

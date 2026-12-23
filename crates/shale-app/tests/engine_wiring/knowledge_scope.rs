@@ -12,6 +12,7 @@ const QUESTION: &str = "What does SHARED_TOKEN mean?";
 
 struct Workspace {
     store: Arc<Store>,
+    provider_id: shale_core::ProviderId,
     alpha: String,
     beta: String,
     handle: EngineHandle,
@@ -50,6 +51,7 @@ async fn workspace(root: &Path, base_url: String) -> Workspace {
     );
     wait_bootstrap(&mut rx).await;
     Workspace {
+        provider_id: cfg.id,
         store,
         alpha: ids[0].clone(),
         beta: ids[1].clone(),
@@ -89,7 +91,7 @@ impl Workspace {
                 parent_id: None,
                 content: QUESTION.into(),
                 attachments: vec![],
-                provider_id: None,
+                provider_id: Some(self.provider_id),
                 provider: ProviderKind::OpenAiCompatible,
                 model_id: "scope-model".into(),
                 params: ModelParams::default(),
