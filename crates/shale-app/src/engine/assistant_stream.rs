@@ -16,6 +16,7 @@ use shale_providers::{
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
+use super::image_metadata::clean_history_images;
 use super::knowledge::inject_knowledge_context;
 use super::mcp::{
     PendingWireToolCall, RefusedToolCallParams, ToolRoundContext, execute_round_tool_calls,
@@ -226,6 +227,38 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             )
             .await;
             return;
+        }
+
+        // Images are replayed on every turn, and those stored by older versions or imported
+        // still hold their metadata. The request and the cached tree get the cleaned image, the
+        // stored message does not change. An image that cannot be cleaned is replaced by a note.
+        if history.iter().any(|msg| !msg.attachments.is_empty()) {
+            let task_state = Arc::clone(&state);
+            let cleaned = tokio::task::spawn_blocking(move || {
+                let omitted = clean_history_images(&mut history);
+                task_state.cache_cleaned_images(conversation_id, &history);
+                (history, omitted)
+            })
+            .await;
+            match cleaned {
+                Ok((cleaned_history, omitted)) => {
+                    history = cleaned_history;
+                    if !suppress_events.load(Ordering::SeqCst) {
+                        state.notify_images_not_sent(&omitted);
+                    }
+                }
+                Err(err) => {
+                    persist_and_emit_stream_error(
+                        &state,
+                        &mut assistant_msg,
+                        format!("Could not remove image metadata: {err}"),
+                        &suppress_events,
+                        &persist_lock,
+                    )
+                    .await;
+                    return;
+                }
+            }
         }
 
         // Retrieved passages are appended to the system prompt for this turn only.

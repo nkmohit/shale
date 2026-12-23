@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use shale_core::{Attachment, CoreEvent, NotificationLevel};
 
+use super::image_metadata::strip_image_metadata;
 use super::knowledge::handle_add_knowledge_folder;
 use super::*;
 
@@ -120,6 +121,12 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
         if bytes.is_empty() {
             return Err("image file is empty".into());
         }
+        // Phone photos carry GPS position, camera serial and capture time.
+        let stripped = strip_image_metadata(&bytes)?;
+        let (bytes, image_mime) = (
+            stripped.bytes,
+            stripped.reencoded_mime.unwrap_or(image_mime),
+        );
         let size_bytes = bytes.len() as u64;
         let data_base64 = shale_core::encode_base64(&bytes);
         return Ok(Attachment {
@@ -307,8 +314,13 @@ mod tests {
     fn local_attachments_do_not_record_where_the_file_was() {
         let dir = tempfile::tempdir().unwrap();
         let pdf = b"%PDF-1.4\n1 0 obj\n<< /Length 33 >>\nstream\nBT (Quarterly report) Tj ET\nendstream\nendobj\n%%EOF\n";
+        // A complete picture, because a damaged one is refused.
+        let mut png = Vec::new();
+        image::GrayImage::new(1, 1)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
         let files: [(&str, &[u8]); 3] = [
-            ("scan.png", b"\x89PNG\r\n\x1a\n"),
+            ("scan.png", &png),
             ("report.pdf", pdf),
             ("notes.md", b"# Notes\n"),
         ];

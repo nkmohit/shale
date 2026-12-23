@@ -13,6 +13,7 @@ mod compaction;
 mod conversations;
 mod costs;
 mod dispatch;
+mod image_metadata;
 mod import_export;
 mod knowledge;
 mod mcp;
@@ -577,6 +578,17 @@ impl EngineState {
             title: title.into(),
             message: message.into(),
         });
+    }
+
+    /// Warns about images that were left out of a message. Does nothing if there are none.
+    fn notify_images_not_sent(&self, omitted: &[String]) {
+        if !omitted.is_empty() {
+            self.notify(
+                NotificationLevel::Warning,
+                "Image Not Sent",
+                omitted.join("\n"),
+            );
+        }
     }
 
     fn report_persistence_error(&self, context: &str, err: impl std::fmt::Display) {
