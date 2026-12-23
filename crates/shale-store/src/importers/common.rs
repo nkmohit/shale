@@ -79,6 +79,9 @@ pub(super) struct ParsedConversation {
 
 pub(super) enum ParsedBody {
     Linear(Vec<ParsedMessage>),
+    /// Turns read from explicit Shale export delimiters. Blank ones are real
+    /// messages (for example only reasoning or a tool call), so they are kept.
+    DelimitedLinear(Vec<ParsedMessage>),
     Graph {
         nodes: Vec<ParsedGraphNode>,
         active_leaf_source_id: Option<String>,
