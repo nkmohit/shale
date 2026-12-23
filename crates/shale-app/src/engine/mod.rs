@@ -25,6 +25,7 @@ mod streaming;
 mod titles;
 mod tree_cache;
 mod turns;
+mod web_tools;
 
 #[cfg(test)]
 mod tests;
@@ -140,6 +141,9 @@ pub struct EngineConfig {
     /// When `None`, derived from the active model's context window (falling back
     /// to [`ToolOutputBudget::default`]).
     pub tool_output_budget: Option<ToolOutputBudget>,
+    /// Optional base URL replacing the selected web search backend's endpoint
+    /// (used in tests against local loopback mock servers).
+    pub web_search_endpoint_override: Option<String>,
 }
 
 impl Default for EngineConfig {
@@ -155,6 +159,7 @@ impl Default for EngineConfig {
             export_dir_override: None,
             quick_ask_mode: false,
             tool_output_budget: None,
+            web_search_endpoint_override: None,
         }
     }
 }
@@ -457,7 +462,9 @@ impl ShaleEngine {
         let state = Arc::new(EngineState {
             store,
             secrets,
-            mcp: Arc::new(McpManager::new()),
+            mcp: Arc::new(McpManager::with_builtin_tools(
+                self::web_tools::builtin_web_tool_specs(),
+            )),
             event_tx,
             event_broadcast_tx: event_broadcast_tx.clone(),
             config,

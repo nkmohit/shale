@@ -7,14 +7,15 @@ use chrono::Utc;
 use serde_json::Value;
 use shale_core::mcp::{parse_scoped_tool_key, scoped_tool_key};
 use shale_core::{
-    AppPreferences, ConversationId, CoreEvent, McpServerConfig, Message, MessageId,
-    NotificationLevel, ToolApprovalState, ToolCallOutput, ToolCallRecord,
+    AppPreferences, BUILTIN_WEB_SERVER_ID, ConversationId, CoreEvent, McpServerConfig, Message,
+    MessageId, NotificationLevel, ToolApprovalState, ToolCallId, ToolCallOutput, ToolCallRecord,
 };
-use shale_mcp::DEFAULT_CALL_TIMEOUT;
+use shale_mcp::{ApprovalError, DEFAULT_CALL_TIMEOUT};
 use shale_providers::ChatRequest;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
+use super::web_tools::WebTurn;
 use super::*;
 
 pub(super) fn upsert_tool_call_record(list: &mut Vec<ToolCallRecord>, record: ToolCallRecord) {
@@ -158,12 +159,40 @@ pub(super) struct ToolRoundContext<'a> {
     pub(super) message_id: MessageId,
     pub(super) round_span: (u32, usize, usize),
     pub(super) chat_req: &'a ChatRequest,
+    /// Built-in web tools for this turn, when the web search toggle is on.
+    pub(super) web: Option<&'a WebTurn>,
     pub(super) cancel: &'a CancellationToken,
     pub(super) suppress_events: &'a AtomicBool,
     pub(super) persist_lock: &'a AsyncMutex<()>,
 }
 
-/// Executes requested MCP tool calls for one assistant round behind the
+/// Waits for approval, then runs the call on its MCP server or, for a built-in
+/// web tool, in-process.
+async fn await_and_execute_tool(
+    state: &EngineState,
+    ctx: &ToolRoundContext<'_>,
+    tool_call_id: ToolCallId,
+    builtin_web: Option<&WebTurn>,
+) -> Result<ToolCallRecord, ApprovalError> {
+    match builtin_web {
+        Some(web) => {
+            state
+                .mcp
+                .await_and_execute_builtin(tool_call_id, DEFAULT_CALL_TIMEOUT, |record| {
+                    web.execute(state, record, ctx.suppress_events)
+                })
+                .await
+        }
+        None => {
+            state
+                .mcp
+                .await_and_execute(tool_call_id, DEFAULT_CALL_TIMEOUT)
+                .await
+        }
+    }
+}
+
+/// Executes requested MCP and built-in tool calls for one assistant round behind the
 /// explicit Pending -> Approved/Denied approval gate.
 pub(super) async fn execute_round_tool_calls(
     state: &Arc<EngineState>,
@@ -243,6 +272,9 @@ pub(super) async fn execute_round_tool_calls(
             continue;
         };
 
+        let builtin_web = ctx
+            .web
+            .filter(|_| tool_ref.server_id == BUILTIN_WEB_SERVER_ID);
         let mut record = ToolCallRecord::pending(
             tool_ref.server_id.clone(),
             tool_ref.tool_name.clone(),
@@ -328,7 +360,7 @@ pub(super) async fn execute_round_tool_calls(
                             generation_stopped_record(&assistant_msg.tool_calls[idx])
                         }
                     }
-                    res = state.mcp.await_and_execute(tc_id, DEFAULT_CALL_TIMEOUT) => {
+                    res = await_and_execute_tool(state, ctx, tc_id, builtin_web) => {
                         match res {
                             Ok(finished) => finished,
                             Err(err) => {

@@ -48,6 +48,7 @@ use super::turns::{
     EditAndBranchParams, RegenerateParams, SendMessageParams, handle_edit_and_branch,
     handle_regenerate, handle_send_message,
 };
+use super::web_tools::handle_set_web_search_key;
 
 /// Dispatches an [`AppCommand`] without ever awaiting I/O inside `run_engine_loop`.
 ///
@@ -530,7 +531,22 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 handle_check_for_updates(&s).await;
             });
         }
+        AppCommand::SaveWebSearchKey { backend, api_key } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Secrets, async move {
+                handle_set_web_search_key(&s, backend, Some(api_key)).await;
+            });
+        }
+        AppCommand::DeleteWebSearchKey { backend } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Secrets, async move {
+                handle_set_web_search_key(&s, backend, None).await;
+            });
+        }
         AppCommand::SavePreferences { preferences } => {
+            // Applied before the save is queued so a message sent right after
+            // flipping the web search toggle already sees the new value.
+            state.apply_web_search_preference(&preferences);
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Preferences, async move {
                 handle_save_preferences(&s, preferences).await;

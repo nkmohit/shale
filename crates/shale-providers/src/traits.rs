@@ -10,6 +10,7 @@ use serde_json::Value;
 use shale_core::mcp::McpToolSpec;
 use shale_core::provider::{ModelInfo, ModelParams, ProviderKind, TokenUsage};
 use shale_core::tree::Message;
+use shale_core::web_search::WebSearchResult;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::ProviderError;
@@ -17,6 +18,10 @@ use crate::tool_names::{ToolNameMap, ToolRef};
 
 /// Boxed stream of provider parts returned by [`LlmProvider::stream_chat`].
 pub type PartStream = Pin<Box<dyn Stream<Item = Result<StreamPart, ProviderError>> + Send>>;
+
+/// [`FinishReason::Other`] value for a turn the provider paused while running
+/// its own server-side tools. The answer so far is valid but may be incomplete.
+pub const PAUSED_TURN_REASON: &str = "pause_turn";
 
 /// Why the model stopped generating.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -92,6 +97,8 @@ pub enum StreamPart {
         arguments: Value,
         provider_state: Option<Value>,
     },
+    /// A web page cited by the provider's own server-side search.
+    WebCitation(WebSearchResult),
     /// Final (cumulative) token usage.
     Usage(TokenUsage),
     /// End of the response.
@@ -120,6 +127,9 @@ pub struct ChatRequest {
     /// `max_tokens` field on every wire request (such as Anthropic) prefer this
     /// over hardcoded family heuristics when `params.max_tokens` is unset.
     pub discovered_max_output_tokens: Option<u32>,
+    /// Ask the provider to run its own server-side web search. Only set this
+    /// when [`LlmProvider::supports_native_web_search`] returns `true`.
+    pub native_web_search: bool,
 }
 
 impl ChatRequest {
@@ -134,6 +144,7 @@ impl ChatRequest {
             tool_names: ToolNameMap::default(),
             replay_state: HashMap::new(),
             discovered_max_output_tokens: None,
+            native_web_search: false,
         }
     }
 
@@ -163,6 +174,13 @@ impl ChatRequest {
         self
     }
 
+    /// Enables or disables the provider's server-side web search.
+    #[must_use]
+    pub const fn with_native_web_search(mut self, enabled: bool) -> Self {
+        self.native_web_search = enabled;
+        self
+    }
+
     /// Resolves a model-returned tool wire name back to its MCP tool.
     #[must_use]
     pub fn resolve_tool(&self, wire_name: &str) -> Option<&ToolRef> {
@@ -182,6 +200,11 @@ impl ChatRequest {
 pub trait LlmProvider: Send + Sync {
     /// Provider family implemented by this client.
     fn kind(&self) -> ProviderKind;
+
+    /// Whether this endpoint can run its own web search for `model`.
+    fn supports_native_web_search(&self, _model: &str) -> bool {
+        false
+    }
 
     /// Lists models available from this provider.
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError>;

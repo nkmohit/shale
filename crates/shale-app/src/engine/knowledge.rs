@@ -36,6 +36,7 @@ pub(super) fn cited_passage_to_citation(p: shale_store::CitedPassage) -> Knowled
         end_line: p.end_line,
         excerpt: p.excerpt,
         score: p.score,
+        url: None,
     }
 }
 
@@ -383,8 +384,9 @@ impl EngineState {
 /// Performs optional Local Knowledge RAG retrieval for a streaming turn.
 ///
 /// Injects prompt-injection-hardened `<retrieved_document>` citations into
-/// `params.system_prompt` and emits `KnowledgeCitationsLoaded`. Returns
-/// `false` if `cancel` fired while waiting for semantic query embeddings.
+/// `params.system_prompt`, emits `KnowledgeCitationsLoaded`, and returns those
+/// citations. Returns `None` if `cancel` fired while waiting for semantic query
+/// embeddings.
 pub(super) async fn inject_knowledge_context(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,
@@ -393,17 +395,17 @@ pub(super) async fn inject_knowledge_context(
     params: &mut ModelParams,
     cancel: &CancellationToken,
     suppress_events: &AtomicBool,
-) -> bool {
+) -> Option<Vec<KnowledgeCitation>> {
     let Some(query_text) = history
         .iter()
         .rev()
         .find(|m| m.role == Role::User)
         .map(|m| m.content.clone())
     else {
-        return true;
+        return Some(Vec::new());
     };
     if query_text.trim().is_empty() {
-        return true;
+        return Some(Vec::new());
     }
 
     let store_check = Arc::clone(&state.store);
@@ -415,7 +417,7 @@ pub(super) async fn inject_knowledge_context(
             .unwrap_or(false);
 
     if !has_enabled_chunks {
-        return true;
+        return Some(Vec::new());
     }
 
     let semantic_query: Option<(String, Vec<f32>)> = if let Some(client) =
@@ -439,7 +441,7 @@ pub(super) async fn inject_knowledge_context(
                 res = client.embed(&query_slice) => Some(res),
             };
             if cancel.is_cancelled() {
-                return false;
+                return None;
             }
             match embed_outcome {
                 Some(Ok(mut vecs)) if vecs.len() == 1 => {
@@ -497,20 +499,21 @@ pub(super) async fn inject_knowledge_context(
                     }
                 }
             }
+            let citations: Vec<KnowledgeCitation> = search_res
+                .passages
+                .into_iter()
+                .map(cited_passage_to_citation)
+                .collect();
             if !suppress_events.load(Ordering::SeqCst)
                 && !state.is_conversation_deleted(conversation_id)
             {
-                let citations: Vec<KnowledgeCitation> = search_res
-                    .passages
-                    .into_iter()
-                    .map(cited_passage_to_citation)
-                    .collect();
                 state.emit(CoreEvent::KnowledgeCitationsLoaded {
                     conversation_id,
                     message_id,
-                    citations,
+                    citations: citations.clone(),
                 });
             }
+            return Some(citations);
         }
         Ok(Ok(_)) => {}
         Ok(Err(err)) => {
@@ -521,5 +524,5 @@ pub(super) async fn inject_knowledge_context(
         }
     }
 
-    true
+    Some(Vec::new())
 }

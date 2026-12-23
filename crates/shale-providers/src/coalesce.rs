@@ -15,6 +15,7 @@ use serde_json::Value;
 use shale_core::provider::{
     ModelPricing, ProviderKind, ResponseLatency, TokenUsage, estimate_cost_for_model,
 };
+use shale_core::web_search::WebSearchResult;
 
 use crate::error::ProviderError;
 use crate::traits::{FinishReason, PartStream, StreamPart};
@@ -103,6 +104,8 @@ pub enum CoalescedEvent {
         arguments: Value,
         provider_state: Option<Value>,
     },
+    /// A web page cited by the provider's own server-side search.
+    WebCitation(WebSearchResult),
     /// Token usage update (flushed immediately after any preceding text).
     Usage(TokenUsage),
     /// Stream completion with final usage, latency, and estimated USD cost.
@@ -208,6 +211,11 @@ impl CoalesceState {
                     arguments,
                     provider_state,
                 }));
+            }
+            Some(Ok(StreamPart::WebCitation(citation))) => {
+                self.flush_pending();
+                self.ready
+                    .push_back(Ok(CoalescedEvent::WebCitation(citation)));
             }
             Some(Ok(StreamPart::Usage(usage))) => {
                 self.flush_pending();

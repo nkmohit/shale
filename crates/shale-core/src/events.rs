@@ -23,6 +23,7 @@ use crate::provider::{
 };
 use crate::theme::ShaleThemeTokens;
 use crate::tree::{Attachment, Conversation, ConversationTree, Folder, Message, MessageStatus};
+use crate::web_search::{WebSearchBackend, WebSearchConfig};
 
 /// Supported conversation export file formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -197,6 +198,8 @@ pub struct AppPreferences {
     pub keep_in_tray: bool,
     #[serde(default)]
     pub knowledge_embeddings: KnowledgeEmbeddingConfig,
+    /// Built-in web search toggle and backend selection (never contains API keys).
+    pub web_search: WebSearchConfig,
     /// Canonical server-scoped `"{server_id}::{tool_name}"` allowlist keys.
     /// Bare tool names without a server scope are rejected by [`Self::sanitize`].
     pub always_allow_tools: Vec<String>,
@@ -231,6 +234,7 @@ impl Default for AppPreferences {
             global_quick_ask_shortcut: DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
             keep_in_tray: false,
             knowledge_embeddings: KnowledgeEmbeddingConfig::default(),
+            web_search: WebSearchConfig::default(),
             always_allow_tools: Vec::new(),
             active_provider_id: None,
             active_provider: ProviderKind::Anthropic,
@@ -293,6 +297,7 @@ impl AppPreferences {
             self.global_quick_ask_shortcut = trimmed_shortcut.to_owned();
         }
         self.knowledge_embeddings.sanitize();
+        self.web_search.sanitize();
 
         let mut deduped = Vec::with_capacity(self.always_allow_tools.len());
         for raw in std::mem::take(&mut self.always_allow_tools) {
@@ -320,14 +325,15 @@ pub struct KnowledgeFolderSummary {
     pub last_indexed_at: Option<DateTime<Utc>>,
 }
 
-/// Single retrieved knowledge passage citation attached to an assistant turn.
+/// Single knowledge passage or web page citation attached to an assistant turn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KnowledgeCitation {
     /// 1-indexed citation number (`[1]`, `[2]`, …).
     pub citation_index: usize,
     /// Owning knowledge folder identifier.
     pub folder_id: String,
-    /// Forward-slash-normalized path relative to the knowledge folder root.
+    /// Forward-slash-normalized path relative to the knowledge folder root, or
+    /// the page title for web citations.
     pub relative_path: String,
     /// 1-indexed inclusive starting line number.
     pub start_line: usize,
@@ -337,6 +343,9 @@ pub struct KnowledgeCitation {
     pub excerpt: String,
     /// Combined hybrid retrieval score (higher is more relevant).
     pub score: f32,
+    /// Source page for web citations; `None` for local knowledge passages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 /// Outcome of a manual opt-in release update check.
@@ -627,6 +636,13 @@ pub enum AppCommand {
         provider: ProviderKind,
         account: String,
     },
+    /// Stores a web search backend API key in the OS keychain.
+    SaveWebSearchKey {
+        backend: WebSearchBackend,
+        api_key: SecretKey,
+    },
+    /// Removes a web search backend API key from the OS keychain.
+    DeleteWebSearchKey { backend: WebSearchBackend },
     /// Exports a conversation to Markdown or JSON on disk.
     ExportConversation {
         conversation_id: ConversationId,
@@ -873,7 +889,10 @@ pub enum CoreEvent {
         chunks_indexed: usize,
         elapsed_ms: u64,
     },
-    /// Retrieved local knowledge citations attached to an assistant message.
+    /// Search backends that currently have an API key in the keychain.
+    WebSearchKeysUpdated { configured: Vec<WebSearchBackend> },
+    /// Complete list of knowledge and web citations for an assistant message,
+    /// replacing any list sent earlier for the same message.
     KnowledgeCitationsLoaded {
         conversation_id: ConversationId,
         message_id: MessageId,

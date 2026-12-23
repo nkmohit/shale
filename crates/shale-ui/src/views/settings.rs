@@ -1521,6 +1521,7 @@ impl ShaleRootView {
                 "Connect local stdio or remote HTTP tool servers. Every tool call asks your permission before running.",
                 p,
             ))
+            .child(self.render_web_search_settings_card(cx))
             .child(servers_section)
             .child(add_card)
             .child(import_card)

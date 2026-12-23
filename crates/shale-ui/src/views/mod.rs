@@ -15,6 +15,7 @@ pub mod thread;
 mod titlebar;
 mod toast;
 pub mod tool_output_preview;
+mod web_search;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -164,6 +165,8 @@ pub struct ShaleRootView {
     pub(crate) knowledge_folder_input: Entity<InputState>,
     pub(crate) knowledge_embed_endpoint_input: Entity<InputState>,
     pub(crate) knowledge_embed_model_input: Entity<InputState>,
+    pub(crate) web_search_url_input: Entity<InputState>,
+    pub(crate) web_search_key_input: Entity<InputState>,
     pub(crate) import_path_input: Entity<InputState>,
     pub(crate) external_config_path_input: Entity<InputState>,
     pub(crate) export_path_input: Entity<InputState>,
@@ -408,6 +411,16 @@ impl ShaleRootView {
                 input.set_value(state.knowledge_embeddings.model.clone(), window, cx);
             }
             input
+        });
+        let web_search_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("http://127.0.0.1:8888")
+                .default_value(state.web_search.searxng_url.clone())
+        });
+        let web_search_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Enter API key (stored in OS keychain)")
+                .masked(true)
         });
         let import_path_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(
@@ -966,6 +979,8 @@ impl ShaleRootView {
             knowledge_folder_input,
             knowledge_embed_endpoint_input,
             knowledge_embed_model_input,
+            web_search_url_input,
+            web_search_key_input,
             import_path_input,
             external_config_path_input,
             export_path_input,
@@ -1147,6 +1162,13 @@ impl ShaleRootView {
             if self.knowledge_embed_model_input.read(cx).value().as_ref() != model.as_str() {
                 self.knowledge_embed_model_input
                     .update(cx, |s, cx| s.set_value(model, window, cx));
+            }
+        }
+        if effect.sync_web_search {
+            let url = self.state.web_search.searxng_url.clone();
+            if self.web_search_url_input.read(cx).value().as_ref() != url.as_str() {
+                self.web_search_url_input
+                    .update(cx, |s, cx| s.set_value(url, window, cx));
             }
         }
         if effect.sync_provider_urls {
@@ -4859,6 +4881,12 @@ impl ShaleRootView {
     #[must_use]
     pub fn new_preset_prompt_input(&self) -> &Entity<TextareaState> {
         &self.new_preset_prompt_input
+    }
+
+    /// Returns the web search API key [`InputState`] entity.
+    #[must_use]
+    pub fn web_search_key_input(&self) -> &Entity<InputState> {
+        &self.web_search_key_input
     }
 
     /// Returns the new MCP server name [`InputState`] entity.

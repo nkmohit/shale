@@ -32,6 +32,9 @@ use crate::theme::{
 use crate::views::rich_blocks::uuid_element_key;
 use crate::views::{ShaleRootView, approval_args, keyed_focus_handle, tool_output_preview};
 
+/// Element id range reserved per message row for its citations.
+const CITATION_IDS_PER_ROW: usize = 1024;
+
 impl ShaleRootView {
     pub(crate) fn render_thread(
         &self,
@@ -1245,17 +1248,20 @@ fn render_message_row(
         for cite in &citations {
             let cite_idx = cite.index;
             let view_pill = view.clone();
-            let cite_focus =
-                keyed_focus_handle(("focus-citation-pill", ix * 32 + cite_idx), window, cx);
+            let cite_focus = keyed_focus_handle(
+                ("focus-citation-pill", ix * CITATION_IDS_PER_ROW + cite_idx),
+                window,
+                cx,
+            );
             pill_row = pill_row.child(
                 div()
                     .id(if ix == 1 && cite_idx == 1 {
                         gpui_kit::ElementId::from("citation-pill-1")
                     } else {
-                        ("citation-pill", ix * 32 + cite_idx).into()
+                        ("citation-pill", ix * CITATION_IDS_PER_ROW + cite_idx).into()
                     })
                     .test_support()
-                    .aria_label(format!("Citation [{cite_idx}] {}", cite.path))
+                    .aria_label(format!("Citation [{cite_idx}] {}", cite.label()))
                     .track_focus(&cite_focus)
                     .tab_index(0)
                     .tab_stop(true)
@@ -1299,7 +1305,7 @@ fn render_message_row(
                             .text_color(p.muted_foreground)
                             .max_w(px(180.))
                             .truncate()
-                            .child(format!("{}:{}", cite.path, cite.line)),
+                            .child(cite.label()),
                     ),
             );
         }
@@ -1355,9 +1361,43 @@ fn render_message_row(
                                         .font_features(tabular_mono_features())
                                         .text_color(p.foreground)
                                         .truncate()
-                                        .child(format!("{}:{}", cite.path, cite.line)),
+                                        .child(cite.label()),
                                 ),
                         )
+                        .when_some(cite.url.clone(), |row, url| {
+                            let link_focus = keyed_focus_handle(
+                                ("focus-citation-link", ix * CITATION_IDS_PER_ROW + c_ix),
+                                window,
+                                cx,
+                            );
+                            row.child(
+                                div()
+                                    .id(("citation-link", ix * CITATION_IDS_PER_ROW + c_ix))
+                                    .test_support()
+                                    .aria_label(format!("Open {url}"))
+                                    .track_focus(&link_focus)
+                                    .tab_index(0)
+                                    .tab_stop(true)
+                                    .cursor_pointer()
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(gpui_kit::transparent_black())
+                                    .text_size(px(11.5))
+                                    .font_family(mono.clone())
+                                    .text_color(p.primary)
+                                    .truncate()
+                                    .shale_focus_ring(p)
+                                    .child(url.clone())
+                                    .on_click(move |_, _, cx| {
+                                        // Citation URLs come from search services and
+                                        // providers, so never hand other schemes to the OS.
+                                        if url.starts_with("https://") || url.starts_with("http://")
+                                        {
+                                            cx.open_url(&url);
+                                        }
+                                    }),
+                            )
+                        })
                         .child(
                             div()
                                 .text_size(px(12.))

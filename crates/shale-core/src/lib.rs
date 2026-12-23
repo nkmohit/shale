@@ -23,6 +23,7 @@ pub mod proxy_env;
 pub mod theme;
 pub mod tokens;
 pub mod tree;
+pub mod web_search;
 
 pub use analytics::{CostPeriod, CostSummary, ModelCostBreakdown, SearchHit};
 pub use arena::{ArenaColumn, ArenaSession, MAX_ARENA_COLUMNS};
@@ -110,6 +111,10 @@ pub use tokens::{
 pub use tree::{
     Attachment, AttachmentKind, Conversation, ConversationTree, Folder, InChatMatch, Message,
     MessageStatus, Role, SubtreeNode,
+};
+pub use web_search::{
+    BUILTIN_WEB_SERVER_ID, WEB_FETCH_TOOL, WEB_SEARCH_TOOL, WebSearchBackend, WebSearchConfig,
+    WebSearchResult,
 };
 
 #[cfg(test)]

@@ -356,6 +356,14 @@ pub fn anthropic_context_window(id: &str) -> u32 {
     }
 }
 
+/// Whether Anthropic's server-side `web_search` tool accepts this model
+/// (Claude 4.5 and later).
+#[must_use]
+pub(crate) fn anthropic_supports_web_search(id: &str) -> bool {
+    let id = bare_model(id);
+    is_claude_5_family(&id) || claude_4_minor_version(&id).is_some_and(|minor| minor >= 5)
+}
+
 fn is_claude_5_family(id: &str) -> bool {
     id.starts_with("claude-fable")
         || id.starts_with("claude-opus-5")

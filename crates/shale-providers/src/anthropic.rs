@@ -12,11 +12,13 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use shale_core::provider::{ModelInfo, ProviderConfig, ProviderKind, SecretKey, TokenUsage};
 use shale_core::tree::{Message, Role};
+use shale_core::web_search::WebSearchResult;
 use tokio_util::sync::CancellationToken;
 
 use crate::catalog::{
     AnthropicThinkingMode, anthropic_capabilities, anthropic_fallback_catalog,
     anthropic_max_output, anthropic_model, anthropic_supports_thinking,
+    anthropic_supports_web_search,
 };
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, args_object, assistant_has_payload,
@@ -32,7 +34,8 @@ use crate::http::{
 };
 use crate::sse::SseEvent;
 use crate::traits::{
-    ChatRequest, FinishReason, LlmProvider, PartStream, StreamPart, finish_reason_for_turn,
+    ChatRequest, FinishReason, LlmProvider, PAUSED_TURN_REASON, PartStream, StreamPart,
+    finish_reason_for_turn,
 };
 
 /// Anthropic API version header value.
@@ -40,6 +43,9 @@ pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 const MAX_MODEL_PAGES: usize = 20;
 const MAX_ACTIVE_BLOCKS: usize = 256;
+
+/// Searches Claude may run per turn. Each one is billed by Anthropic.
+const MAX_NATIVE_WEB_SEARCHES: u32 = 5;
 
 /// Client for the Anthropic Messages API.
 pub struct AnthropicProvider {
@@ -295,8 +301,8 @@ impl AnthropicProvider {
             }
         }
 
-        if !req.tools.is_empty() {
-            let tools: Vec<Value> = req
+        if !req.tools.is_empty() || req.native_web_search {
+            let mut tools: Vec<Value> = req
                 .wire_tools()
                 .map(|(wire_name, spec)| {
                     json!({
@@ -306,6 +312,15 @@ impl AnthropicProvider {
                     })
                 })
                 .collect();
+            if req.native_web_search {
+                // The basic tool version calls search directly. Later versions
+                // run it inside code execution, which needs container handling.
+                tools.push(json!({
+                    "type": "web_search_20250305",
+                    "name": "web_search",
+                    "max_uses": MAX_NATIVE_WEB_SEARCHES,
+                }));
+            }
             body.insert("tools".into(), Value::Array(tools));
         }
 
@@ -640,6 +655,14 @@ fn build_user_blocks(msg: &Message) -> Result<Vec<Value>, ProviderError> {
 impl LlmProvider for AnthropicProvider {
     fn kind(&self) -> ProviderKind {
         ProviderKind::Anthropic
+    }
+
+    fn supports_native_web_search(&self, model: &str) -> bool {
+        // Anthropic-compatible proxies often reject or ignore server tools, so
+        // only the official API is trusted to run them.
+        url::Url::parse(&self.base_url.url)
+            .is_ok_and(|url| url.host_str() == Some("api.anthropic.com"))
+            && anthropic_supports_web_search(model)
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
@@ -1017,7 +1040,8 @@ impl AnthropicSseDecoder {
 
     fn map_stop_reason(reason: &str) -> FinishReason {
         match reason {
-            "end_turn" | "stop_sequence" | "pause_turn" => FinishReason::Stop,
+            "end_turn" | "stop_sequence" => FinishReason::Stop,
+            "pause_turn" => FinishReason::Other(PAUSED_TURN_REASON.to_owned()),
             "max_tokens" | "model_context_window_exceeded" => FinishReason::Length,
             "tool_use" => FinishReason::ToolCalls,
             "refusal" => FinishReason::ContentFilter,
@@ -1219,6 +1243,24 @@ impl SseDecoder for AnthropicSseDecoder {
                             && !t.is_empty()
                         {
                             out.push_back(StreamPart::Text(t.to_owned()));
+                        }
+                    }
+                    "citations_delta" => {
+                        if let Some(citation) = delta.get("citation")
+                            && let Some(url) = citation.get("url").and_then(Value::as_str)
+                        {
+                            let field = |name: &str| {
+                                citation
+                                    .get(name)
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned()
+                            };
+                            out.push_back(StreamPart::WebCitation(WebSearchResult {
+                                title: field("title"),
+                                url: url.to_owned(),
+                                snippet: field("cited_text"),
+                            }));
                         }
                     }
                     "thinking_delta" => {

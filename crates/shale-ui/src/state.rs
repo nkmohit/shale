@@ -312,6 +312,20 @@ pub struct KnowledgeCitation {
     pub path: String,
     pub line: usize,
     pub excerpt: String,
+    /// Source page for web citations; `None` for local knowledge passages.
+    pub url: Option<String>,
+}
+
+impl KnowledgeCitation {
+    /// Short source name: `path:line` for local files, the page title for web pages.
+    #[must_use]
+    pub fn label(&self) -> String {
+        if self.url.is_some() {
+            self.path.clone()
+        } else {
+            format!("{}:{}", self.path, self.line)
+        }
+    }
 }
 
 /// Auto-computed semantic winner badges for a single Arena comparison column.
@@ -739,6 +753,7 @@ pub struct CoreEventEffect {
     pub sync_send_mode: Option<SendMode>,
     pub sync_monthly_budget: Option<f64>,
     pub sync_knowledge_embeddings: bool,
+    pub sync_web_search: bool,
     pub sync_provider_urls: bool,
     pub sync_model_params: bool,
     pub auto_approve_tool_call: Option<(ConversationId, MessageId, ToolCallId)>,
@@ -1649,6 +1664,9 @@ pub struct ShaleUiState {
     pub expanded_sources: HashSet<MessageId>,
     pub knowledge_rag_enabled: bool,
     pub knowledge_embeddings: shale_core::KnowledgeEmbeddingConfig,
+    pub web_search: shale_core::WebSearchConfig,
+    /// Search backends with an API key in the keychain.
+    pub web_search_keys: Vec<shale_core::WebSearchBackend>,
     pub knowledge_folders: Vec<KnowledgeFolder>,
     pub message_citations: HashMap<MessageId, Vec<KnowledgeCitation>>,
     /// Owning conversation for each cached citation entry so `ConversationDeleted` can prune
@@ -1805,6 +1823,8 @@ impl Default for ShaleUiState {
             expanded_sources: HashSet::new(),
             knowledge_rag_enabled: true,
             knowledge_embeddings: shale_core::KnowledgeEmbeddingConfig::default(),
+            web_search: shale_core::WebSearchConfig::default(),
+            web_search_keys: Vec::new(),
             knowledge_folders: Vec::new(),
             message_citations: HashMap::new(),
             message_citation_conversations: HashMap::new(),
@@ -3123,6 +3143,7 @@ impl ShaleUiState {
                 self.global_hotkey_status.shortcut =
                     format_global_shortcut_display(&self.global_quick_ask_shortcut);
                 self.knowledge_embeddings = preferences.knowledge_embeddings;
+                self.web_search = preferences.web_search;
                 self.always_allow_tools = preferences
                     .always_allow_tools
                     .into_iter()
@@ -3142,7 +3163,11 @@ impl ShaleUiState {
                 effect.sync_send_mode = Some(self.send_mode);
                 effect.sync_monthly_budget = Some(self.monthly_budget_usd);
                 effect.sync_knowledge_embeddings = true;
+                effect.sync_web_search = true;
                 effect.sync_model_params = true;
+            }
+            CoreEvent::WebSearchKeysUpdated { configured } => {
+                self.web_search_keys = configured;
             }
             CoreEvent::KnowledgeFoldersUpdated { folders } => {
                 self.knowledge_folders = folders
@@ -3189,6 +3214,7 @@ impl ShaleUiState {
                         path: c.relative_path,
                         line: c.start_line,
                         excerpt: c.excerpt,
+                        url: c.url,
                     })
                     .collect();
                 let evicted_active =
@@ -4159,6 +4185,7 @@ impl ShaleUiState {
             global_quick_ask_shortcut: self.global_quick_ask_shortcut.clone(),
             keep_in_tray: self.keep_in_tray,
             knowledge_embeddings: self.knowledge_embeddings.clone(),
+            web_search: self.web_search.clone(),
             always_allow_tools: always_allow,
             active_provider_id: self.active_provider_id,
             active_provider: self.active_provider,
@@ -6445,12 +6472,14 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
             path: "crates/shale-ui/src/views/thread.rs".into(),
             line: 44,
             excerpt: "MessageScroller::new(\"shale-message-scroller\", self.scroller.clone(), ...) with native SumTree variable-height measurement.".into(),
+            url: None,
         },
         KnowledgeCitation {
             index: 2,
             path: "docs/architecture.md".into(),
             line: 112,
             excerpt: "Coalesce streaming deltas every 8 ms and call remeasure_items(ix..ix+1) so 10,000-message threads hold 120 FPS.".into(),
+            url: None,
         },
     ];
 
@@ -9330,6 +9359,7 @@ mod tests {
             end_line: 24,
             excerpt: format!("Retrieved RAG excerpt for {tag}."),
             score: 0.92,
+            url: None,
         }
     }
 
@@ -9434,6 +9464,7 @@ mod tests {
                 path: "README.md".into(),
                 line: 1,
                 excerpt: "Direct entry".into(),
+                url: None,
             }],
         );
         state.apply_core_event(CoreEvent::ConversationDeleted {

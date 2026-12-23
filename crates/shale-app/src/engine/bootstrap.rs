@@ -252,6 +252,7 @@ pub(super) fn spawn_bootstrap(
                 return;
             }
             provider_state.emit_providers_updated().await;
+            provider_state.emit_web_search_keys().await;
         });
     }
 
@@ -559,6 +560,7 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
 
         // Emit providers, knowledge folders, MCP servers, and cost summary.
         s.emit_providers_updated().await;
+        s.emit_web_search_keys().await;
         if s.shutdown.is_cancelled() {
             return;
         }
