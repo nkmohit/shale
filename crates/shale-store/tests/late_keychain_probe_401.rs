@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use shale_core::{CoreError, CoreResult, McpServerConfig, McpTransport, SecretKey, SecretStore};
-use shale_store::repo::mcp_header_account;
+use shale_store::repo::{mcp_env_account, mcp_header_account, mcp_url_query_account};
 use shale_store::secrets::{DeferredSecretStore, LateProbeReport, SecretBackendStatus};
 use shale_store::{MemorySecretStore, Store, StoreError, StoreResult};
 
@@ -332,4 +332,227 @@ fn late_probe_waits_for_an_open_transaction_that_may_roll_back() {
         deferred.begin_transaction().is_none(),
         "the keychain shows prior values, so callers undo changes themselves"
     );
+}
+
+fn server(id: &str, transport: McpTransport) -> McpServerConfig {
+    McpServerConfig {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        transport,
+        enabled: true,
+        tool_timeout_secs: None,
+    }
+}
+
+fn remote_server(url: &str) -> McpServerConfig {
+    let headers = BTreeMap::from([("Authorization".to_owned(), "saved-header".to_owned())]);
+    let url = url.to_owned();
+    server("remote", McpTransport::Http { url, headers })
+}
+
+/// A session whose probe timed out, with one server per transport saved earlier.
+/// Between them they use every kind of MCP secret: URL query, header, and env.
+struct SavedSecretsSession {
+    _dir: tempfile::TempDir,
+    db_path: std::path::PathBuf,
+    keychain: Arc<MemorySecretStore>,
+    deferred: Arc<DeferredSecretStore>,
+    answer: Sender<ProbeResult>,
+    store: Store,
+}
+
+impl SavedSecretsSession {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("shale.db");
+        let keychain = Arc::new(MemorySecretStore::new());
+        let earlier = Store::open(&db_path, Arc::clone(&keychain) as _).unwrap();
+        earlier
+            .upsert_mcp_server(&remote_server("https://x.example/mcp?token=saved"))
+            .unwrap();
+        earlier
+            .upsert_mcp_server(&server(
+                "local",
+                McpTransport::Stdio {
+                    command: "mcp-local".to_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::from([("API_KEY".to_owned(), "saved-env".to_owned())]),
+                },
+            ))
+            .unwrap();
+        drop(earlier);
+        let (deferred, answer) = timed_out_store();
+        let store = Store::open(&db_path, Arc::clone(&deferred) as _).unwrap();
+        Self {
+            _dir: dir,
+            db_path,
+            keychain,
+            deferred,
+            answer,
+            store,
+        }
+    }
+
+    /// The configs that the edit forms are filled from.
+    fn open_forms(&self) -> Vec<McpServerConfig> {
+        let servers = self.store.list_mcp_servers().unwrap();
+        assert_eq!(servers.len(), 2);
+        servers
+            .iter()
+            .map(McpServerConfig::redacted_for_ui)
+            .collect()
+    }
+
+    /// Saves the forms after changing only fields that hold no secret.
+    fn save_forms(&self, forms: &[McpServerConfig]) {
+        for form in forms {
+            let mut edited = form.clone();
+            edited.name.push_str(" renamed");
+            edited.tool_timeout_secs = Some(120);
+            self.store.upsert_mcp_server(&edited).unwrap();
+        }
+    }
+
+    fn upgrade(&self) {
+        let reports = late_reports(&self.deferred);
+        self.answer
+            .send(Ok(Arc::clone(&self.keychain) as _))
+            .unwrap();
+        let report = reports.recv_timeout(TEST_DEADLINE).unwrap();
+        assert_eq!(report.status, SecretBackendStatus::Keychain);
+        assert!(report.unsaved_accounts.is_empty());
+    }
+
+    /// Keychain values of the URL query, the header, and the env variable.
+    fn keychain_values(&self) -> [Option<String>; 3] {
+        [
+            mcp_url_query_account("remote"),
+            mcp_header_account("remote", "Authorization"),
+            mcp_env_account("local", "API_KEY"),
+        ]
+        .map(|account| value(&*self.keychain, &account))
+    }
+
+    fn assert_nothing_lost(&self) {
+        assert_eq!(
+            self.keychain_values(),
+            ["token=saved", "saved-header", "saved-env"].map(|v| Some(v.to_owned()))
+        );
+        let remote = self.store.get_mcp_server("remote").unwrap();
+        assert_eq!(remote.name, "remote renamed");
+        assert_eq!(
+            remote.transport,
+            remote_server("https://x.example/mcp?token=saved").transport
+        );
+        let local = self.store.get_mcp_server("local").unwrap();
+        assert!(matches!(
+            local.transport,
+            McpTransport::Stdio { env, .. } if env["API_KEY"] == "saved-env"
+        ));
+    }
+}
+
+#[test]
+fn forms_saved_before_the_upgrade_keep_secrets_that_could_not_be_read() {
+    let session = SavedSecretsSession::new();
+    session.save_forms(&session.open_forms());
+    // Saving twice must not lose what the first save kept.
+    let mut again = session.open_forms();
+    for form in &mut again {
+        form.name = form.id.clone();
+    }
+    session.save_forms(&again);
+    session.upgrade();
+    session.assert_nothing_lost();
+}
+
+#[test]
+fn forms_opened_before_and_saved_after_the_upgrade_keep_secrets() {
+    let session = SavedSecretsSession::new();
+    let forms = session.open_forms();
+    session.upgrade();
+    session.save_forms(&forms);
+    session.assert_nothing_lost();
+}
+
+#[test]
+fn explicit_changes_to_unreadable_secrets_still_apply() {
+    for save_after_upgrade in [false, true] {
+        let session = SavedSecretsSession::new();
+        let mut forms = session.open_forms();
+        for form in &mut forms {
+            match &mut form.transport {
+                // The user deletes the query and types a new header value.
+                McpTransport::Http { url, headers } => {
+                    assert_eq!(url, "https://x.example/mcp?[REDACTED]");
+                    *url = "https://x.example/mcp".to_owned();
+                    headers.insert("Authorization".to_owned(), "new-header".to_owned());
+                }
+                // The user removes the variable.
+                McpTransport::Stdio { env, .. } => env.clear(),
+            }
+        }
+        if save_after_upgrade {
+            session.upgrade();
+            session.save_forms(&forms);
+        } else {
+            session.save_forms(&forms);
+            session.upgrade();
+        }
+        assert_eq!(
+            session.keychain_values(),
+            [None, Some("new-header".to_owned()), None],
+            "save_after_upgrade: {save_after_upgrade}"
+        );
+    }
+}
+
+#[test]
+fn query_typed_while_the_saved_one_is_unreadable_replaces_it() {
+    let session = SavedSecretsSession::new();
+    let mut form = session
+        .store
+        .get_mcp_server("remote")
+        .unwrap()
+        .redacted_for_ui();
+    if let McpTransport::Http { url, .. } = &mut form.transport {
+        *url = "https://x.example/mcp?token=new".to_owned();
+    }
+    session.store.upsert_mcp_server(&form).unwrap();
+    session.upgrade();
+    assert_eq!(session.keychain_values()[0].as_deref(), Some("token=new"));
+}
+
+/// Rows as earlier versions wrote them, including one that lost its marker
+/// because it was edited in a session without the keychain.
+#[test]
+fn rows_from_earlier_versions_never_lose_saved_secrets_on_save() {
+    for stored_url in ["https://x.example/mcp?[REDACTED]", "https://x.example/mcp"] {
+        for save_after_upgrade in [false, true] {
+            let session = SavedSecretsSession::new();
+            let row = format!(
+                r#"{{"type":"http","url":"{stored_url}","headers":{{"Authorization":""}}}}"#
+            );
+            rusqlite::Connection::open(&session.db_path)
+                .unwrap()
+                .execute(
+                    "UPDATE mcp_servers SET transport_json = ?1 WHERE id = 'remote'",
+                    [row],
+                )
+                .unwrap();
+            let forms = session.open_forms();
+            if save_after_upgrade {
+                session.upgrade();
+                session.save_forms(&forms);
+            } else {
+                session.save_forms(&forms);
+                session.upgrade();
+            }
+            assert_eq!(
+                session.keychain_values(),
+                ["token=saved", "saved-header", "saved-env"].map(|v| Some(v.to_owned())),
+                "{stored_url}, save_after_upgrade: {save_after_upgrade}"
+            );
+        }
+    }
 }

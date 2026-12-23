@@ -3,7 +3,10 @@
 use std::collections::BTreeMap;
 
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
-use shale_core::mcp::{MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, REDACTED_PLACEHOLDER};
+use shale_core::mcp::{
+    MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, REDACTED_PLACEHOLDER,
+    strip_redacted_query,
+};
 use shale_core::{
     CoreError, McpServerConfig, McpTransport, SecretKey, SecretStore, SecretTransaction,
 };
@@ -258,6 +261,11 @@ fn rollback_secret_ops(secrets: &dyn SecretStore, rollback: Vec<(String, Option<
 /// in `command`, `args`, or the URL.
 impl Store {
     /// Lists MCP servers with secret values rehydrated from the secret store.
+    ///
+    /// A secret that the store does not hold (for example because the session
+    /// runs without the OS keychain) stays recognizable: env and header keys keep
+    /// an empty value, and a URL keeps its `?[REDACTED]` marker. Passing the
+    /// config back to [`Self::upsert_mcp_server`] leaves that secret alone.
     pub fn list_mcp_servers(&self) -> StoreResult<Vec<McpServerConfig>> {
         let rows = self.with_read_conn(|conn| {
             let mut stmt = conn.prepare(
@@ -332,13 +340,12 @@ impl Store {
                 for (k, v) in headers.iter_mut() {
                     *v = fetch(mcp_header_account(&id, k))?;
                 }
-                let redacted_suffix = format!("?{REDACTED_PLACEHOLDER}");
-                if let Some(base) = url.strip_suffix(&redacted_suffix) {
+                if let Some(base) = strip_redacted_query(url) {
                     let query = fetch(mcp_url_query_account(&id))?;
+                    // Otherwise keep the marker. Without it, saving the server
+                    // again would look like the user removed the query.
                     if !query.is_empty() {
                         *url = format!("{base}?{query}");
-                    } else {
-                        *url = base.to_owned();
                     }
                 }
             }

@@ -81,7 +81,7 @@ async fn late_keychain_probe_reloads_provider_and_mcp_credentials() {
                 id: "docs".to_owned(),
                 name: "Docs".to_owned(),
                 transport: McpTransport::Http {
-                    url: mcp_url,
+                    url: format!("{mcp_url}?key=saved-mcp-query"),
                     headers: BTreeMap::from([(
                         "X-Docs-Token".to_owned(),
                         "saved-mcp-token".to_owned(),
@@ -130,6 +130,10 @@ async fn late_keychain_probe_reloads_provider_and_mcp_credentials() {
         .unwrap()
         .unwrap();
     assert!(!first_request.contains("saved-mcp-token"));
+    assert!(
+        first_request.starts_with("POST /mcp HTTP/1.1"),
+        "the marker of an unreadable query must not be sent: {first_request}"
+    );
 
     answer.send(()).unwrap();
 
@@ -145,12 +149,16 @@ async fn late_keychain_probe_reloads_provider_and_mcp_credentials() {
     .await;
     recv_until(&mut events, |event| is_configured(event) == Some(true)).await;
     tokio::time::timeout(TEST_DEADLINE, async {
-        while !mcp_requests
-            .recv()
-            .await
-            .expect("endpoint is running")
-            .contains("saved-mcp-token")
-        {}
+        loop {
+            let request = mcp_requests.recv().await.expect("endpoint is running");
+            if request.contains("saved-mcp-token") {
+                assert!(
+                    request.starts_with("POST /mcp?key=saved-mcp-query HTTP/1.1"),
+                    "{request}"
+                );
+                break;
+            }
+        }
     })
     .await
     .expect("the MCP server must reconnect with its saved credentials");
