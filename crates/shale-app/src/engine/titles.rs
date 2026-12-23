@@ -5,6 +5,7 @@ use futures::StreamExt as _;
 use shale_core::{
     AutoTitleMode, ConversationId, ConversationTree, CoreEvent, FALLBACK_CONVERSATION_TITLE,
     Message, MessageId, ModelParams, NotificationLevel, ProviderId, ProviderKind, Role,
+    truncate_conversation_title,
 };
 use shale_providers::{ChatRequest, PromptReuse};
 use shale_store::repo::TitleOrigin;
@@ -47,8 +48,11 @@ pub(super) fn automatic_title_sources(
             tree.all_messages()
                 .filter(|m| m.role == Role::User)
                 .filter(|m| {
-                    derive_conversation_title(&m.content).as_deref() == Some(title)
-                        || shale_core::generate_auto_title(&m.content) == title
+                    let derived = clean_title_line(&m.content).is_some_and(|line| {
+                        truncate_conversation_title(&line) == title
+                            || shorten_title_like_older_versions(&line) == title
+                    });
+                    derived || shale_core::generate_auto_title(&m.content) == title
                 })
                 .map(|m| m.id)
                 .collect()
@@ -83,7 +87,24 @@ pub(super) fn title_from_remaining_messages(
     (UNTITLED_CONVERSATION.to_owned(), None)
 }
 
+/// Shortens a derived title the way versions without a recorded title origin stored it: 60
+/// characters followed by three dots.
+fn shorten_title_like_older_versions(line: &str) -> String {
+    let mut chars = line.chars();
+    let head: String = chars.by_ref().take(60).collect();
+    if chars.next().is_some() {
+        format!("{}...", head.trim_end())
+    } else {
+        head
+    }
+}
+
 pub(super) fn derive_conversation_title(content: &str) -> Option<String> {
+    clean_title_line(content).map(|line| truncate_conversation_title(&line))
+}
+
+/// Returns the first line of prose in `content` without Markdown decoration, at full length.
+fn clean_title_line(content: &str) -> Option<String> {
     let mut in_fence = false;
     let mut first_line = None;
     for raw in content.lines() {
@@ -116,13 +137,7 @@ pub(super) fn derive_conversation_title(content: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let mut chars = trimmed.chars();
-    let head: String = chars.by_ref().take(60).collect();
-    if chars.next().is_some() {
-        Some(format!("{}...", head.trim_end()))
-    } else {
-        Some(head)
-    }
+    Some(trimmed.to_owned())
 }
 
 /// Resolves a fast/cheap utility model ID when `AutoTitleMode::FastModel` is active.
@@ -142,7 +157,8 @@ pub(super) fn resolve_fast_utility_model(
 }
 
 /// Sanitizes an LLM-returned conversation title: takes the first non-empty line,
-/// strips surrounding quotes/markdown formatting, and caps length at 60 chars.
+/// strips surrounding quotes/markdown formatting, and caps the length like every other
+/// derived title.
 pub(super) fn sanitize_llm_title(raw: &str) -> Option<String> {
     let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
     let stripped = line
@@ -153,16 +169,7 @@ pub(super) fn sanitize_llm_title(raw: &str) -> Option<String> {
     if stripped.is_empty() {
         return None;
     }
-    let mut out = String::new();
-    for ch in stripped.chars().take(60) {
-        out.push(ch);
-    }
-    let cleaned = out.trim().to_owned();
-    if cleaned.is_empty() {
-        None
-    } else {
-        Some(cleaned)
-    }
+    Some(truncate_conversation_title(stripped))
 }
 
 /// Runs a lightweight non-streaming text collection against a resolved provider client
@@ -498,5 +505,44 @@ pub(super) async fn handle_regenerate_title(
             );
         }
         Err(err) => tracing::error!(error = %err, "regenerate title persist panicked"),
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+
+    #[test]
+    fn long_titles_stored_by_older_versions_are_traced_to_their_prompt() {
+        let prompt =
+            "Please rotate the staging key sk-zebra1234567890 before the release on Friday";
+        let older = "Please rotate the staging key sk-zebra1234567890 before the...";
+        let sources = |title: &str| {
+            let mut tree = ConversationTree::new(shale_core::Conversation::new(title));
+            let message = Message::user(tree.conversation().id, None, prompt);
+            let id = tree.insert_message(message).expect("insert prompt");
+            let sources = automatic_title_sources(&tree, TitleOrigin::Unknown);
+            assert!(sources.is_empty() || sources == [id]);
+            !sources.is_empty()
+        };
+        assert!(sources(older));
+        assert!(sources(&derive_conversation_title(prompt).expect("title")));
+        assert!(sources(&shale_core::generate_auto_title(prompt)));
+        // Similar wording is not enough: the user may have typed it.
+        assert!(!sources("Please rotate the staging key"));
+    }
+
+    #[test]
+    fn derived_and_llm_titles_keep_whole_graphemes_and_share_one_shape() {
+        for cluster in ["👨\u{200d}👩\u{200d}👧\u{200d}👦", "🇯🇵", "e\u{301}"] {
+            let long = cluster.repeat(80);
+            let expected = Some(format!("{}…", cluster.repeat(51)));
+            assert_eq!(derive_conversation_title(&long), expected);
+            assert_eq!(sanitize_llm_title(&long), expected);
+        }
+        assert_eq!(
+            sanitize_llm_title("\"Short title\"").as_deref(),
+            Some("Short title")
+        );
     }
 }
