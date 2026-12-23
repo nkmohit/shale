@@ -1,6 +1,8 @@
 //! Floating toast notification stack (bounded to max 3 visible pills, auto-dismissing with
 //! hover pause, coalesced count badges, and non-blocking placement above Arena/Chat controls).
 
+use std::time::Instant;
+
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::live_region::LiveRegion;
@@ -52,7 +54,10 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> [LiveRegion; 2] {
-        if self.state.speak_announcements() {
+        if self
+            .state
+            .speak_announcements(window.is_a11y_active(), Instant::now())
+        {
             cx.on_next_frame(window, |_, _, cx| cx.notify());
         }
         [

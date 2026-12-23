@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::status::{AnnouncementQueue, NotificationLogEntry};
+use crate::status::{AnnouncedAction, AnnouncementQueue, NotificationLogEntry};
 use chrono::{DateTime, Duration, FixedOffset, Local, TimeZone, Utc};
 use serde_json::json;
 use shale_core::mcp::parse_scoped_tool_key;
@@ -1910,6 +1910,8 @@ pub struct ShaleUiState {
     pub assertive_announcements: AnnouncementQueue,
     /// Replies in any conversation whose start was announced and that have not ended yet.
     pub(crate) announced_reply_ids: HashSet<MessageId>,
+    /// Whether a screen reader was running when the last frame was drawn.
+    pub(crate) screen_reader_was_active: bool,
     /// Set while applying an event that every window receives, if another window announces the
     /// toast it shows.
     pub(crate) toasts_announced_elsewhere: bool,
@@ -2080,6 +2082,7 @@ impl Default for ShaleUiState {
             polite_announcements: AnnouncementQueue::default(),
             assertive_announcements: AnnouncementQueue::default(),
             announced_reply_ids: HashSet::new(),
+            screen_reader_was_active: false,
             toasts_announced_elsewhere: false,
             standalone_quick_ask: false,
             local_ollama_detected: false,
@@ -3241,10 +3244,10 @@ impl ShaleUiState {
                         })
                         .collect();
                 }
-                self.announce(format!(
-                    "Arena started: {} models responding",
-                    session.columns.len()
-                ));
+                self.announce_start(
+                    AnnouncedAction::Arena(session.id),
+                    format!("Arena started: {} models responding", session.columns.len()),
+                );
                 self.arena_session = Some(*session);
                 self.invalidate_arena_text_cache();
                 self.mode = AppMode::Arena;
@@ -4026,7 +4029,12 @@ impl ShaleUiState {
         let title = title.into();
         let message = message.into();
         let duration_ms = duration_ms.and_then(|ms| self.notification_duration.apply(ms));
-        self.announce_toast(level, &title, &message);
+        if !self.toasts_announced_elsewhere {
+            self.announce_start(
+                AnnouncedAction::Progress(key.clone()),
+                format!("{title}: {message}"),
+            );
+        }
         if let Some(idx) = self
             .notifications
             .iter()
@@ -4079,8 +4087,9 @@ impl ShaleUiState {
         let duration = self.toast_duration_ms(level);
         let title = title.into();
         let message = message.into();
-        self.record_notification(level, &title, &message);
         let mut resolved = self.notifications.remove(idx);
+        // After the progress toast is gone, so that its waiting announcement is dropped.
+        self.record_notification(level, &title, &message);
         resolved.key = None;
         resolved.level = level;
         resolved.title = title;

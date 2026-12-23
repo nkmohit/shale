@@ -60,6 +60,7 @@ use crate::state::{
     ModelPickerOption, ModelPickerTarget, PendingSend, ProviderPreset, SendMode, SettingsTab,
     ShaleUiState, SlashMenuItem,
 };
+use crate::status::AnnouncedAction;
 use crate::theme::{
     ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_typography,
     apply_typography_settings, builtin_all_themes, is_high_contrast_theme_name,
@@ -3940,7 +3941,10 @@ impl ShaleRootView {
         self.state.quick_ask.is_streaming = true;
         self.state.quick_ask.active_request_id = Some(request_id);
         let model = self.state.quick_ask_model_short_name();
-        self.state.announce(format!("Response started — {model}"));
+        self.state.announce_start(
+            AnnouncedAction::QuickAsk(request_id),
+            format!("Response started — {model}"),
+        );
 
         self.emit_command(AppCommand::RunQuickAsk {
             request_id,

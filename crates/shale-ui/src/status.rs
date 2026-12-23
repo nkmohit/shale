@@ -8,11 +8,15 @@
 //!
 //! Many events can arrive between two frames, and only the text of a drawn frame is spoken. Each
 //! queue therefore collects texts until its region is next drawn, then speaks them together.
+//!
+//! A text saying that an action started is only spoken while the action runs. The errors have their
+//! own region and go first, so "Response started" would otherwise follow the error that ended it.
 
 use std::cmp::Reverse;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use shale_core::{MessageId, MessageStatus, NotificationLevel};
+use shale_core::{ArenaSessionId, MessageId, MessageStatus, NotificationLevel};
 
 use crate::state::ShaleUiState;
 
@@ -23,39 +27,103 @@ pub const MAX_NOTIFICATION_LOG_ENTRIES: usize = 50;
 /// listening to stale news, so the rest is only counted. Toasts stay in the notification log.
 const MAX_QUEUED_ANNOUNCEMENTS: usize = 5;
 
+/// A screen reader that starts later than this after an announcement was queued does not read it.
+const MAX_ANNOUNCEMENT_WAIT: Duration = Duration::from_secs(10);
+
 /// What an announcement is about, from least to most important.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum AnnouncementKind {
     /// A position that is out of date as soon as the next one arrives, such as the find counter.
     Counter,
     Status,
-    /// A warning or an error.
-    Problem,
+    Warning,
+    Error,
+}
+
+/// An action whose start is announced, and later its outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AnnouncedAction {
+    Reply(MessageId),
+    /// A Quick Ask request id.
+    QuickAsk(u64),
+    Arena(ArenaSessionId),
+    /// The key of a progress toast.
+    Progress(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Announcement {
+    kind: AnnouncementKind,
+    text: String,
+    /// Set if the text says that this action started.
+    start_of: Option<AnnouncedAction>,
+    queued_at: Instant,
+    /// Whether a frame has shown this error while no screen reader was running.
+    seen_on_screen: bool,
 }
 
 /// Texts waiting for, and the text shown in, one screen reader live region.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AnnouncementQueue {
     /// Oldest first.
-    waiting: Vec<(AnnouncementKind, String)>,
+    waiting: Vec<Announcement>,
     /// Number of texts dropped from `waiting` because of the limit.
     skipped: usize,
     region_text: String,
 }
 
 impl AnnouncementQueue {
-    fn push(&mut self, kind: AnnouncementKind, text: String) {
+    fn push(&mut self, kind: AnnouncementKind, text: String, start_of: Option<AnnouncedAction>) {
         // Saying the same thing twice in one breath, or an outdated counter, helps nobody.
-        self.waiting.retain(|(waiting_kind, waiting_text)| {
-            *waiting_text != text && !(kind == AnnouncementKind::Counter && *waiting_kind == kind)
+        self.waiting.retain(|waiting| {
+            waiting.text != text && !(kind == AnnouncementKind::Counter && waiting.kind == kind)
         });
-        self.waiting.push((kind, text));
+        self.waiting.push(Announcement {
+            kind,
+            text,
+            start_of,
+            queued_at: Instant::now(),
+            seen_on_screen: false,
+        });
         if self.waiting.len() > MAX_QUEUED_ANNOUNCEMENTS
-            && let Some(ix) = (0..self.waiting.len()).min_by_key(|ix| self.waiting[*ix].0)
+            && let Some(ix) = (0..self.waiting.len())
+                .min_by_key(|ix| (self.waiting[*ix].kind, !self.waiting[*ix].seen_on_screen))
         {
             // `min_by_key` returns the first minimum: the oldest of the least important texts.
-            self.waiting.remove(ix);
-            self.skipped += 1;
+            let dropped = self.waiting.remove(ix);
+            // A start is not worth counting: its action may be over when the count is spoken.
+            if dropped.start_of.is_none() {
+                self.skipped += 1;
+            }
+        }
+    }
+
+    /// Drops texts that are too old for a screen reader that was not running when they were
+    /// queued, except errors that the user has not seen on screen either.
+    fn drop_stale(&mut self, now: Instant) {
+        self.waiting.retain(|waiting| {
+            let is_unseen_error =
+                waiting.kind == AnnouncementKind::Error && !waiting.seen_on_screen;
+            is_unseen_error
+                || now.saturating_duration_since(waiting.queued_at) <= MAX_ANNOUNCEMENT_WAIT
+        });
+        if self.waiting.is_empty() {
+            self.skipped = 0;
+        }
+    }
+
+    /// Accounts for a frame drawn while no screen reader is running. `on_screen` tells whether the
+    /// frame shows the error with the given text.
+    fn draw_unheard(&mut self, on_screen: impl Fn(&str) -> bool) {
+        // A screen reader reads the text that a region has when it starts, however old it is.
+        self.region_text.clear();
+        for waiting in &mut self.waiting {
+            waiting.seen_on_screen |= on_screen(&waiting.text);
+        }
+        let is_unseen_error =
+            |a: &Announcement| a.kind == AnnouncementKind::Error && !a.seen_on_screen;
+        if !self.waiting.iter().any(is_unseen_error) {
+            self.skipped = 0;
         }
     }
 
@@ -66,8 +134,8 @@ impl AnnouncementQueue {
             return false;
         }
         let mut waiting = std::mem::take(&mut self.waiting);
-        waiting.sort_by_key(|(kind, _)| Reverse(*kind));
-        let mut parts: Vec<String> = waiting.into_iter().map(|(_, part)| part).collect();
+        waiting.sort_by_key(|waiting| Reverse(waiting.kind));
+        let mut parts: Vec<String> = waiting.into_iter().map(|waiting| waiting.text).collect();
         let skipped = std::mem::take(&mut self.skipped);
         if skipped > 0 {
             parts.push(format!("And {skipped} more"));
@@ -112,24 +180,86 @@ pub struct NotificationLogEntry {
     pub at: DateTime<Utc>,
 }
 
+fn toast_announcement(title: &str, message: &str) -> String {
+    format!("{title}: {message}")
+}
+
 impl ShaleUiState {
     /// Announces `text` once the screen reader finishes what it is currently saying.
     pub fn announce(&mut self, text: impl Into<String>) {
-        self.polite_announcements
-            .push(AnnouncementKind::Status, text.into());
+        self.push_polite(AnnouncementKind::Status, text.into(), None);
+    }
+
+    /// Announces that `action` started. The text is dropped if the action ends before the text is
+    /// spoken, so `action` must already count as running when the next frame is drawn.
+    pub(crate) fn announce_start(&mut self, action: AnnouncedAction, text: String) {
+        self.push_polite(AnnouncementKind::Status, text, Some(action));
     }
 
     /// Announces `text` immediately, interrupting current speech. Reserved for errors.
     pub fn announce_error(&mut self, text: impl Into<String>) {
         self.assertive_announcements
-            .push(AnnouncementKind::Problem, text.into());
+            .push(AnnouncementKind::Error, text.into(), None);
+    }
+
+    fn push_polite(
+        &mut self,
+        kind: AnnouncementKind,
+        text: String,
+        start_of: Option<AnnouncedAction>,
+    ) {
+        // Otherwise a start that will not be spoken could push out another text.
+        self.drop_starts_of_ended_actions();
+        self.polite_announcements.push(kind, text, start_of);
+    }
+
+    fn drop_starts_of_ended_actions(&mut self) {
+        let mut waiting = std::mem::take(&mut self.polite_announcements.waiting);
+        waiting.retain(|a| {
+            a.start_of
+                .as_ref()
+                .is_none_or(|action| self.is_running(action))
+        });
+        self.polite_announcements.waiting = waiting;
+    }
+
+    fn is_running(&self, action: &AnnouncedAction) -> bool {
+        match action {
+            AnnouncedAction::Reply(id) => self.announced_reply_ids.contains(id),
+            AnnouncedAction::QuickAsk(id) => self.quick_ask.active_request_id == Some(*id),
+            AnnouncedAction::Arena(id) => self.arena_session.as_ref().is_some_and(|session| {
+                session.id == *id && session.columns.iter().any(|c| c.status.is_in_progress())
+            }),
+            AnnouncedAction::Progress(key) => self
+                .notifications
+                .iter()
+                .any(|toast| toast.key.as_deref() == Some(key)),
+        }
     }
 
     /// Hands waiting announcements to the live regions. Call once per frame, before drawing them.
     ///
     /// An error interrupts current speech, so polite texts wait for the frame after it instead of
     /// being cut off. Returns `true` if they do, and another frame is needed.
-    pub(crate) fn speak_announcements(&mut self) -> bool {
+    ///
+    /// While no screen reader is running, texts keep waiting for a short time. One that has just
+    /// started then reads what is new, but not everything that happened before.
+    pub(crate) fn speak_announcements(&mut self, screen_reader_active: bool, now: Instant) -> bool {
+        self.drop_starts_of_ended_actions();
+        // With a screen reader running, old texts come from a covered window that drew no frames.
+        // The user has not heard them yet, so they are kept.
+        if !(screen_reader_active && self.screen_reader_was_active) {
+            self.polite_announcements.drop_stale(now);
+            self.assertive_announcements.drop_stale(now);
+        }
+        self.screen_reader_was_active = screen_reader_active;
+        if !screen_reader_active {
+            let mut errors = std::mem::take(&mut self.assertive_announcements);
+            errors.draw_unheard(|text| self.is_error_on_screen(text));
+            self.assertive_announcements = errors;
+            self.polite_announcements.draw_unheard(|_| false);
+            return false;
+        }
         if self.assertive_announcements.speak() {
             return !self.polite_announcements.waiting.is_empty();
         }
@@ -137,17 +267,32 @@ impl ShaleUiState {
         false
     }
 
+    /// Whether the error announced as `text` is visible in this window. More errors than the toast
+    /// stack holds may arrive before a frame, and the Quick Ask window has no toast stack.
+    fn is_error_on_screen(&self, text: &str) -> bool {
+        let in_toast = !self.standalone_quick_ask
+            && self
+                .notifications
+                .iter()
+                .any(|toast| toast_announcement(&toast.title, &toast.message) == text);
+        let in_quick_ask = self.quick_ask_open
+            && self
+                .quick_ask
+                .error
+                .as_ref()
+                .is_some_and(|error| text.ends_with(error.as_str()));
+        in_toast || in_quick_ask
+    }
+
     /// Announces a toast, unless another window speaks for this one.
     pub(crate) fn announce_toast(&mut self, level: NotificationLevel, title: &str, message: &str) {
         if self.toasts_announced_elsewhere {
             return;
         }
-        let spoken = format!("{title}: {message}");
+        let spoken = toast_announcement(title, message);
         match level {
             NotificationLevel::Error => self.announce_error(spoken),
-            NotificationLevel::Warning => self
-                .polite_announcements
-                .push(AnnouncementKind::Problem, spoken),
+            NotificationLevel::Warning => self.push_polite(AnnouncementKind::Warning, spoken, None),
             NotificationLevel::Info | NotificationLevel::Success => self.announce(spoken),
         }
     }
@@ -192,7 +337,10 @@ impl ShaleUiState {
             return;
         }
         let model = self.message_model_label(message_id);
-        self.announce(format!("Response started — {model}"));
+        self.announce_start(
+            AnnouncedAction::Reply(message_id),
+            format!("Response started — {model}"),
+        );
     }
 
     /// Announces how a reply in the active conversation ended.
@@ -263,8 +411,7 @@ impl ShaleUiState {
             let current = self.in_chat_find_current.min(total - 1) + 1;
             format!("Match {current} of {total}")
         };
-        self.polite_announcements
-            .push(AnnouncementKind::Counter, text);
+        self.push_polite(AnnouncementKind::Counter, text, None);
     }
 
     fn message_model_label(&self, message_id: MessageId) -> String {
@@ -317,7 +464,7 @@ mod tests {
 
     /// Draws a frame and returns the texts of the polite and the assertive region.
     fn draw(state: &mut ShaleUiState) -> (String, String) {
-        state.speak_announcements();
+        state.speak_announcements(true, Instant::now());
         (
             state.polite_announcements.region_text().to_owned(),
             state.assertive_announcements.region_text().to_owned(),
@@ -444,6 +591,234 @@ mod tests {
     }
 
     #[test]
+    fn reply_that_fails_before_the_next_frame_announces_only_the_error() {
+        let (mut state, conversation_id, message_id) = state_with_streaming_reply();
+        let _ = state.apply_core_event(CoreEvent::StreamError {
+            conversation_id,
+            message_id,
+            error: "API key is not configured".into(),
+        });
+        let expected = (
+            String::new(),
+            "Stream error: API key is not configured".to_owned(),
+        );
+        assert_eq!(draw(&mut state), expected);
+        // Polite texts follow an error one frame later.
+        assert_eq!(draw(&mut state), expected);
+    }
+
+    #[test]
+    fn start_waiting_behind_another_error_is_dropped_when_the_reply_fails() {
+        let (mut state, conversation_id, message_id) = state_with_streaming_reply();
+        state.announce_error("Disk full");
+        assert_eq!(draw(&mut state), (String::new(), "Disk full".to_owned()));
+        let _ = state.apply_core_event(CoreEvent::StreamError {
+            conversation_id,
+            message_id,
+            error: "HTTP 500".into(),
+        });
+        draw(&mut state);
+        assert_eq!(draw(&mut state).0, "");
+    }
+
+    #[test]
+    fn reply_that_completes_before_the_next_frame_announces_only_the_end() {
+        let (mut state, conversation_id, message_id) = state_with_streaming_reply();
+        delta(&mut state, conversation_id, message_id, "hi");
+        finish(
+            &mut state,
+            conversation_id,
+            message_id,
+            MessageStatus::Complete,
+        );
+        for _ in 0..2 {
+            assert_eq!(draw(&mut state).0, "Response complete — test-model");
+        }
+    }
+
+    #[test]
+    fn quick_ask_outcome_drops_its_waiting_start() {
+        let started = || {
+            let mut state = ShaleUiState::default();
+            state.quick_ask.active_request_id = Some(7);
+            state.announce_start(AnnouncedAction::QuickAsk(7), "Response started".into());
+            state
+        };
+        let mut state = started();
+        let _ = state.apply_core_event(CoreEvent::QuickAskError {
+            request_id: 7,
+            error: "Connection refused".into(),
+        });
+        for _ in 0..2 {
+            assert_eq!(
+                draw(&mut state),
+                (
+                    String::new(),
+                    "Quick Ask error: Connection refused".to_owned()
+                )
+            );
+        }
+
+        let mut state = started();
+        let _ = state.apply_core_event(CoreEvent::QuickAskCompleted {
+            request_id: 7,
+            usage: None,
+            latency: None,
+            status: MessageStatus::Complete,
+        });
+        assert!(draw(&mut state).0.starts_with("Response complete — "));
+    }
+
+    #[test]
+    fn model_refresh_outcome_drops_its_waiting_progress() {
+        let mut refreshing = ShaleUiState::default();
+        let provider = refreshing
+            .providers
+            .iter()
+            .find(|p| p.kind == ProviderKind::Ollama)
+            .expect("default Ollama provider");
+        let provider_id = provider.id;
+        let name = provider.display_name.clone();
+        refreshing.upsert_keyed_notification(
+            ShaleUiState::refresh_models_toast_key(provider_id),
+            NotificationLevel::Info,
+            "Refreshing models",
+            format!("Querying {name} catalog"),
+            Some(1_000),
+        );
+        assert_eq!(
+            draw(&mut refreshing.clone()).0,
+            format!("Refreshing models: Querying {name} catalog")
+        );
+
+        for level in [NotificationLevel::Warning, NotificationLevel::Error] {
+            let mut state = refreshing.clone();
+            let title = format!("{name} Model Refresh Failed");
+            let _ = state.apply_core_event(CoreEvent::Notification {
+                level,
+                title: title.clone(),
+                message: "Connection refused".into(),
+            });
+            let failure = format!("{title}: Connection refused");
+            let expected = if level == NotificationLevel::Error {
+                (String::new(), failure)
+            } else {
+                (failure, String::new())
+            };
+            for _ in 0..2 {
+                assert_eq!(draw(&mut state), expected);
+            }
+        }
+
+        let mut state = refreshing;
+        let _ = state.apply_core_event(CoreEvent::ModelsUpdated {
+            provider_id: Some(provider_id),
+            provider: ProviderKind::Ollama,
+            models: Vec::new(),
+        });
+        let spoken = draw(&mut state).0;
+        assert!(spoken.starts_with("Models refreshed: "), "{spoken}");
+        assert!(!spoken.contains("Querying"), "{spoken}");
+    }
+
+    #[test]
+    fn screen_reader_started_later_does_not_read_old_messages() {
+        let mut state = ShaleUiState::default();
+        let start = Instant::now();
+        state.announce("Copied");
+        assert_eq!(draw(&mut state).0, "Copied");
+        state.push_notification(NotificationLevel::Error, "Export failed", "Disk full");
+        state.push_notification(NotificationLevel::Warning, "Budget", "80% used");
+        assert!(!state.speak_announcements(false, start));
+        assert_eq!(
+            state.polite_announcements.region_text(),
+            "",
+            "a region must not keep text for a screen reader to find"
+        );
+
+        let mut just_started = state.clone();
+        assert_eq!(draw(&mut just_started).1, "Export failed: Disk full");
+        assert_eq!(draw(&mut just_started).0, "Budget: 80% used");
+
+        let later = Instant::now() + MAX_ANNOUNCEMENT_WAIT * 2;
+        assert!(!state.speak_announcements(true, later));
+        assert_eq!(state.assertive_announcements.region_text(), "");
+        assert_eq!(state.polite_announcements.region_text(), "");
+    }
+
+    #[test]
+    fn errors_that_were_never_on_screen_wait_for_a_screen_reader() {
+        // The toast stack holds three, so the first of these is never drawn.
+        let mut state = ShaleUiState::default();
+        for ix in 0..4 {
+            state.push_notification(NotificationLevel::Error, "Export failed", format!("#{ix}"));
+        }
+        state.speak_announcements(false, Instant::now());
+        let later = Instant::now() + MAX_ANNOUNCEMENT_WAIT * 2;
+        state.speak_announcements(true, later);
+        assert_eq!(
+            state.assertive_announcements.region_text(),
+            "Export failed: #0"
+        );
+
+        // The Quick Ask window draws no toasts at all.
+        let mut state = ShaleUiState::default();
+        state.standalone_quick_ask = true;
+        state.push_notification(NotificationLevel::Error, "Database", "Needs attention");
+        state.speak_announcements(false, Instant::now());
+        state.speak_announcements(true, later);
+        assert_eq!(
+            state.assertive_announcements.region_text(),
+            "Database: Needs attention"
+        );
+    }
+
+    #[test]
+    fn running_screen_reader_still_hears_what_happened_while_the_window_was_covered() {
+        let mut state = ShaleUiState::default();
+        draw(&mut state);
+        state.announce("Response complete");
+        state.speak_announcements(true, Instant::now() + MAX_ANNOUNCEMENT_WAIT * 2);
+        assert_eq!(
+            state.polite_announcements.region_text(),
+            "Response complete"
+        );
+    }
+
+    #[test]
+    fn arena_that_ends_before_the_next_frame_announces_only_the_result() {
+        let columns = (0..2)
+            .map(|ix| {
+                ArenaColumn::new(
+                    ProviderKind::Ollama,
+                    format!("model-{ix}"),
+                    ModelParams::default(),
+                )
+            })
+            .collect();
+        let session = ArenaSession::new("Compare", columns).expect("valid session");
+        let session_id = session.id;
+        let mut state = ShaleUiState::default();
+        let _ = state.apply_core_event(CoreEvent::ArenaStarted {
+            session: Box::new(session),
+        });
+        for column_index in 0..2 {
+            let _ = state.apply_core_event(CoreEvent::ArenaColumnFinished {
+                session_id,
+                column_index,
+                usage: None,
+                latency: None,
+                cost_usd: None,
+                status: MessageStatus::Error("Connection refused".into()),
+            });
+        }
+        assert_eq!(
+            draw(&mut state).0,
+            "Arena: 0 of 2 columns finished, 2 failed"
+        );
+    }
+
+    #[test]
     fn arena_announces_only_after_the_last_column() {
         let columns = (0..4)
             .map(|ix| {
@@ -532,10 +907,13 @@ mod tests {
         let mut state = ShaleUiState::default();
         state.announce("Copied");
         state.announce_error("Disk full");
-        assert!(state.speak_announcements(), "another frame is needed");
+        assert!(
+            state.speak_announcements(true, Instant::now()),
+            "another frame is needed"
+        );
         assert_eq!(state.assertive_announcements.region_text(), "Disk full");
         assert_eq!(state.polite_announcements.region_text(), "");
-        assert!(!state.speak_announcements());
+        assert!(!state.speak_announcements(true, Instant::now()));
         assert_eq!(state.polite_announcements.region_text(), "Copied");
     }
 
@@ -565,9 +943,7 @@ mod tests {
         state.announce("Copied");
         state.in_chat_find_query = "word".into();
         state.announce_in_chat_find_counter();
-        state
-            .polite_announcements
-            .push(AnnouncementKind::Counter, "Match 1 of 2".into());
+        state.push_polite(AnnouncementKind::Counter, "Match 1 of 2".into(), None);
         assert_eq!(draw(&mut state).0, "Copied. Match 1 of 2");
     }
 

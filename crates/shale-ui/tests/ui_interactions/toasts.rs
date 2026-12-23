@@ -856,6 +856,8 @@ fn only_the_active_window_announces_a_toast_shown_in_every_window(cx: &mut TestA
     for handle in [first, second] {
         cx.update_window(handle.into(), |_, window, _| window.activate_window())
             .unwrap();
+        gpui_kit::VisualTestContext::from_window(handle.into(), cx)
+            .simulate_accessibility_activation();
         cx.run_until_parked();
     }
 
@@ -902,8 +904,29 @@ fn only_the_active_window_announces_a_toast_shown_in_every_window(cx: &mut TestA
 #[gpui_kit::test]
 fn live_regions_expose_status_changes_to_the_accessibility_tree(cx: &mut TestAppContext) {
     let (handle, view, _) = mount_window(cx, demo_showcase_state());
+    // Without a screen reader the regions stay empty, so one that starts later finds no old text.
+    cx.update_window(handle.into(), |_, window, cx| {
+        notify(
+            &view,
+            NotificationLevel::Success,
+            "Saved",
+            "Done",
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    assert_eq!(
+        region_texts(handle.into(), &view, cx),
+        (String::new(), String::new())
+    );
     gpui_kit::VisualTestContext::from_window(handle.into(), cx).simulate_accessibility_activation();
     cx.run_until_parked();
+    assert_eq!(
+        region_texts(handle.into(), &view, cx).0,
+        "Saved: Done",
+        "it does hear what happened just before"
+    );
 
     // Returns the text of the `Status` node rendered for a region.
     let region = |id: &str, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
