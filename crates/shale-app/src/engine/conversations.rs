@@ -165,6 +165,29 @@ pub(super) async fn handle_delete_conversation(
     }
 }
 
+pub(super) async fn handle_count_conversation_branches(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || store.count_conversation_branches(conversation_id))
+        .await
+    {
+        Ok(Ok(branch_count)) => state.emit(CoreEvent::ConversationBranchesCounted {
+            conversation_id,
+            branch_count,
+        }),
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Warning,
+                "Branch Count Failed",
+                format!("Could not count the branches of this conversation: {err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "count conversation branches panicked"),
+    }
+}
+
 pub(super) async fn handle_pin_conversation(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,

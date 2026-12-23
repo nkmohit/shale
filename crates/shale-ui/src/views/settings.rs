@@ -23,8 +23,8 @@ use shale_core::{
 };
 
 use crate::state::{
-    BUILTIN_PROVIDER_PRESETS, SendMode, SettingsTab, ShaleUiState, TOAST_PROGRESS_DURATION_MS,
-    format_global_shortcut_display, sanitized_export_filename,
+    BUILTIN_PROVIDER_PRESETS, DeleteTarget, SendMode, SettingsTab, ShaleUiState,
+    TOAST_PROGRESS_DURATION_MS, format_global_shortcut_display, sanitized_export_filename,
 };
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, apply_zed_theme_json, builtin_all_themes,
@@ -677,6 +677,7 @@ impl ShaleRootView {
                                     .when(kind.requires_api_key() && has_key, |el| {
                                         let acct = keychain_account_del.clone();
                                         let slug = id_slug.clone();
+                                        let name = cfg.display_name.clone();
                                         el.child(
                                             Button::new(SharedString::from(format!(
                                                 "provider-delete-key-{slug}"
@@ -689,20 +690,23 @@ impl ShaleRootView {
                                                 "Delete API key for {}",
                                                 cfg.display_name
                                             ))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                // The keychain can refuse, so the card shows
-                                                // the key until the engine reports the result.
-                                                this.emit_command(AppCommand::DeleteApiKey {
-                                                    provider_id: Some(provider_id),
-                                                    provider: kind,
-                                                    account: acct.clone(),
-                                                });
-                                                cx.notify();
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.request_delete(
+                                                    DeleteTarget::ApiKey {
+                                                        provider_id,
+                                                        provider: kind,
+                                                        account: acct.clone(),
+                                                    },
+                                                    name.clone(),
+                                                    window,
+                                                    cx,
+                                                );
                                             })),
                                         )
                                     })
                                     .when(is_additional_card, |el| {
                                         let slug = id_slug.clone();
+                                        let name = cfg.display_name.clone();
                                         el.child(
                                             Button::new(SharedString::from(format!(
                                                 "provider-delete-config-{slug}"
@@ -716,16 +720,12 @@ impl ShaleRootView {
                                                 cfg.display_name
                                             ))
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.state
-                                                    .providers
-                                                    .retain(|c| c.id != provider_id);
-                                                this.sync_provider_url_widgets(window, cx);
-                                                this.emit_command(
-                                                    AppCommand::DeleteProviderConfig {
-                                                        provider_id,
-                                                    },
+                                                this.request_delete(
+                                                    DeleteTarget::ProviderConfig { provider_id },
+                                                    name.clone(),
+                                                    window,
+                                                    cx,
                                                 );
-                                                cx.notify();
                                             })),
                                         )
                                     }),
@@ -973,6 +973,7 @@ impl ShaleRootView {
                 let server_id = cfg.id.clone();
                 let server_id_edit = cfg.id.clone();
                 let server_id_del = cfg.id.clone();
+                let server_name_del = cfg.name.clone();
                 let enabled = cfg.enabled;
                 let timeout_badge = cfg.tool_timeout_secs.map(|s| format!("{s}s"));
                 let row_is_editing = editing_id.as_deref() == Some(cfg.id.as_str());
@@ -1114,7 +1115,14 @@ impl ShaleRootView {
                                     .icon(IconName::Delete)
                                     .accessibility_label(format!("Delete MCP server {name}"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.delete_mcp_server(&server_id_del, window, cx);
+                                        this.request_delete(
+                                            DeleteTarget::McpServer {
+                                                server_id: server_id_del.clone(),
+                                            },
+                                            server_name_del.clone(),
+                                            window,
+                                            cx,
+                                        );
                                     })),
                                 ),
                         ),
@@ -2789,6 +2797,7 @@ impl ShaleRootView {
         let mut list = v_flex().w_full().min_w_0().gap(px(10.));
         for (idx, preset) in self.state.presets.iter().enumerate() {
             let pid = preset.id;
+            let preset_name_for_delete = preset.name.clone();
             let selected = active_id == Some(pid);
             let is_builtin = builtin_ids.contains(&pid);
             let preset_for_activate = preset.clone();
@@ -2976,19 +2985,13 @@ impl ShaleRootView {
                                 .icon(IconName::Delete)
                                 .accessibility_label(format!("Delete preset {}", preset.name))
                                 .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.state.presets.retain(|pr| pr.id != pid);
-                                        if this.state.active_preset_id == Some(pid) {
-                                            this.state.active_preset_id =
-                                                this.state.presets.first().map(|pr| pr.id);
-                                        }
-                                        if this.editing_preset_id == Some(pid) {
-                                            this.editing_preset_id = None;
-                                        }
-                                        this.emit_command(AppCommand::DeletePreset {
-                                            preset_id: pid,
-                                        });
-                                        cx.notify();
+                                    move |this, _, window, cx| {
+                                        this.request_delete(
+                                            DeleteTarget::Preset { preset_id: pid },
+                                            preset_name_for_delete.clone(),
+                                            window,
+                                            cx,
+                                        );
                                     },
                                 )),
                             ),
@@ -3640,16 +3643,15 @@ impl ShaleRootView {
                                 .accessibility_label(format!("Delete prompt {}", tpl.command))
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {
-                                        this.state.prompt_library.remove(&cmd_for_delete);
-                                        if this.editing_prompt_id.as_deref()
-                                            == Some(id_for_delete.as_str())
-                                        {
-                                            this.reset_prompt_editor(window, cx);
-                                        }
-                                        this.emit_command(AppCommand::DeletePromptTemplate {
-                                            command: cmd_for_delete.clone(),
-                                        });
-                                        cx.notify();
+                                        this.request_delete(
+                                            DeleteTarget::PromptTemplate {
+                                                template_id: id_for_delete.clone(),
+                                                command: cmd_for_delete.clone(),
+                                            },
+                                            cmd_for_delete.clone(),
+                                            window,
+                                            cx,
+                                        );
                                     },
                                 )),
                             ),
@@ -5047,6 +5049,7 @@ impl ShaleRootView {
                 let fid_toggle = folder.id.clone();
                 let fid_reindex = folder.id.clone();
                 let fid_remove = folder.id.clone();
+                let folder_name = folder.name.clone();
                 let enabled = folder.enabled;
                 let stats = if folder.chunk_count > 0 {
                     format!(
@@ -5159,12 +5162,15 @@ impl ShaleRootView {
                                     .xsmall()
                                     .icon(IconName::Delete)
                                     .accessibility_label(format!("Remove knowledge folder {name}"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.state.knowledge_folders.retain(|f| f.id != fid_remove);
-                                        this.emit_command(AppCommand::RemoveKnowledgeFolder {
-                                            folder_id: fid_remove.clone(),
-                                        });
-                                        cx.notify();
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.request_delete(
+                                            DeleteTarget::KnowledgeFolder {
+                                                folder_id: fid_remove.clone(),
+                                            },
+                                            folder_name.clone(),
+                                            window,
+                                            cx,
+                                        );
                                     })),
                                 ),
                         ),

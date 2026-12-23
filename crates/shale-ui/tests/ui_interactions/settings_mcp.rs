@@ -19,6 +19,7 @@ fn settings_mcp_and_presets_crud_emits_typed_commands(cx: &mut TestAppContext) {
         window.render_frame(cx);
         window.click("settings-add-mcp-btn", cx);
         window.click("settings-mcp-delete-0", cx);
+        window.click("delete-confirm-accept", cx);
 
         // Presets Save & Delete
         window.click("settings-nav-Presets", cx);
@@ -31,6 +32,7 @@ fn settings_mcp_and_presets_crud_emits_typed_commands(cx: &mut TestAppContext) {
         window.render_frame(cx);
         window.click("settings-save-preset-btn", cx);
         window.click("settings-delete-preset-0", cx);
+        window.click("delete-confirm-accept", cx);
     })
     .unwrap();
 
@@ -278,6 +280,7 @@ fn settings_mcp_empty_state_add_edit_secrets_delete_and_import_flow(cx: &mut Tes
         window.render_frame(cx);
         assert_eq!(view.read(cx).editing_mcp_server_id(), Some("filesystem"));
         window.click("settings-mcp-delete-0", cx);
+        window.click("delete-confirm-accept", cx);
         window.render_frame(cx);
         assert_eq!(view.read(cx).editing_mcp_server_id(), None);
         assert!(view.read(cx).state().mcp_servers.is_empty());

@@ -1201,24 +1201,7 @@ fn render_sidebar_row(
                         .label("Delete")
                         .on_click(move |_, window, cx| {
                             view_delete.update(cx, |this, cx| {
-                                this.state.conversations.retain(|c| c.id != conv_id);
-                                this.state.bump_sidebar_generation();
-                                if this
-                                    .state
-                                    .active_tree
-                                    .as_ref()
-                                    .is_some_and(|t| t.conversation().id == conv_id)
-                                {
-                                    this.state.active_tree = None;
-                                    this.state.invalidate_active_path_cache();
-                                    this.cancel_edit_and_branch(window, cx);
-                                    this.scroller.update(cx, |s, cx| s.reset(0, cx));
-                                }
-                                this.state.active_thread_menu_id = None;
-                                this.emit_command(AppCommand::DeleteConversation {
-                                    conversation_id: conv_id,
-                                });
-                                cx.notify();
+                                this.request_delete_conversation(conv_id, window, cx);
                             });
                         }),
                 );

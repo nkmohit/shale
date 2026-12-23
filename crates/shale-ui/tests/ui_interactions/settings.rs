@@ -104,6 +104,7 @@ fn second_card_of_a_built_in_kind_saves_its_own_key_and_can_be_removed(cx: &mut 
             window.click(id("save"), cx);
             assert!(view.read(cx).state().is_provider_configured(&imported));
             window.click(id("delete-config"), cx);
+            window.click("delete-confirm-accept", cx);
         })
         .unwrap();
 
@@ -550,6 +551,7 @@ fn multi_instance_provider_presets_local_discovery_and_provider_crud(cx: &mut Te
             gpui_kit::SharedString::from(format!("provider-delete-key-Groq-{groq_idx}")),
             cx,
         );
+        window.click("delete-confirm-accept", cx);
         // Delete DeepSeek provider config -> emits DeleteProviderConfig
         let ds_idx = view
             .read(cx)
@@ -562,6 +564,7 @@ fn multi_instance_provider_presets_local_discovery_and_provider_crud(cx: &mut Te
             gpui_kit::SharedString::from(format!("provider-delete-config-DeepSeek-{ds_idx}")),
             cx,
         );
+        window.click("delete-confirm-accept", cx);
 
         // Trigger Local Runtime Auto-Discovery and receive discovered runtimes
         window.click("discover-local-runtimes-btn", cx);
@@ -648,6 +651,7 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
         window.click("settings-knowledge-add-btn", cx);
         window.click("settings-knowledge-reindex-0", cx);
         window.click("settings-knowledge-remove-0", cx);
+        window.click("delete-confirm-accept", cx);
 
         // 2. Universal Auto-Import (8 formats)
         let import_input = view.read(cx).import_path_input().clone();
@@ -1550,6 +1554,7 @@ fn clearing_a_key_shows_it_until_the_engine_confirms_the_removal(cx: &mut TestAp
         assert_ne!(before, "Not configured");
 
         window.click("provider-delete-key-OpenAI", cx);
+        window.click("delete-confirm-accept", cx);
         window.render_frame(cx);
         assert!(
             commands

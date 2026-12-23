@@ -35,6 +35,46 @@ use crate::distinct_names::distinct_names;
 
 pub use shale_core::SendMode;
 
+/// Item that a [`PendingDelete`] removes once the user confirms it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DeleteTarget {
+    Conversation {
+        conversation_id: ConversationId,
+        message_count: usize,
+        /// `None` until the engine has counted the branches of a thread that is not open.
+        branch_count: Option<usize>,
+    },
+    ApiKey {
+        provider_id: ProviderId,
+        provider: ProviderKind,
+        account: String,
+    },
+    ProviderConfig {
+        provider_id: ProviderId,
+    },
+    Preset {
+        preset_id: PresetId,
+    },
+    PromptTemplate {
+        template_id: String,
+        command: String,
+    },
+    KnowledgeFolder {
+        folder_id: String,
+    },
+    McpServer {
+        server_id: String,
+    },
+}
+
+/// Delete request awaiting confirmation. Nothing is removed and no command is emitted until then.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingDelete {
+    pub target: DeleteTarget,
+    /// User-visible name of the item, shown in the dialog.
+    pub name: String,
+}
+
 /// Callback invoked by the UI whenever user interaction emits a [`shale_core::AppCommand`].
 pub type CommandCallback = Arc<dyn Fn(AppCommand) + Send + Sync>;
 
@@ -1799,6 +1839,8 @@ pub struct ShaleUiState {
     pub global_search_selected: usize,
     pub keyboard_cheatsheet_open: bool,
     pub quick_ask_open: bool,
+    /// Destructive action waiting for the user's answer in the confirmation dialog.
+    pub pending_delete: Option<PendingDelete>,
     pub slash_menu_open: bool,
     pub slash_menu_selected: usize,
     pub mention_menu_open: bool,
@@ -2002,6 +2044,7 @@ impl Default for ShaleUiState {
             global_search_selected: 0,
             keyboard_cheatsheet_open: false,
             quick_ask_open: false,
+            pending_delete: None,
             slash_menu_open: false,
             slash_menu_selected: 0,
             mention_menu_open: false,
@@ -2769,6 +2812,7 @@ impl ShaleUiState {
             && !self.command_palette_open
             && !self.global_search_open
             && !self.keyboard_cheatsheet_open
+            && self.pending_delete.is_none()
             && self.model_picker_target.is_none()
             && self.first_pending_tool_call().is_some()
     }
@@ -3102,6 +3146,16 @@ impl ShaleUiState {
             }
             CoreEvent::ConversationDeleted { conversation_id } => {
                 self.prune_conversation_citations(conversation_id);
+                // Another window may delete the thread while this one still asks about it.
+                if matches!(
+                    &self.pending_delete,
+                    Some(PendingDelete {
+                        target: DeleteTarget::Conversation { conversation_id: id, .. },
+                        ..
+                    }) if *id == conversation_id
+                ) {
+                    self.pending_delete = None;
+                }
                 self.conversations.retain(|c| c.id != conversation_id);
                 self.bump_sidebar_generation();
                 if self.compacting_conversation_id == Some(conversation_id) {
@@ -3120,6 +3174,24 @@ impl ShaleUiState {
                     effect.reset_scroller = Some(0);
                 }
                 self.sync_compaction_in_progress();
+            }
+            CoreEvent::ConversationBranchesCounted {
+                conversation_id,
+                branch_count: counted,
+            } => {
+                if let Some(PendingDelete {
+                    target:
+                        DeleteTarget::Conversation {
+                            conversation_id: id,
+                            branch_count,
+                            ..
+                        },
+                    ..
+                }) = &mut self.pending_delete
+                    && *id == conversation_id
+                {
+                    *branch_count = Some(counted);
+                }
             }
             CoreEvent::MessageAdded {
                 conversation_id,

@@ -246,6 +246,22 @@ async fn single_conversation_turns_and_mutations_emit_incremental_sidebar_and_co
     .await;
     assert!(pinned.pinned);
 
+    // The delete confirmation can ask for the branch count of a stored conversation.
+    handle
+        .send(AppCommand::CountConversationBranches {
+            conversation_id: conv_id,
+        })
+        .unwrap();
+    let branch_count = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationBranchesCounted {
+            conversation_id,
+            branch_count,
+        } if conversation_id == conv_id => Some(branch_count),
+        _ => None,
+    })
+    .await;
+    assert_eq!(branch_count, 1);
+
     // 4. DeleteConversation -> emits ConversationDeleted + incremental CostSummaryUpdated (back to 0),
     //    ZERO ConversationsLoaded.
     handle
