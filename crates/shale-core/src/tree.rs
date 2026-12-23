@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
@@ -490,6 +490,10 @@ impl Message {
     /// `provider_id`, `model_id`, and `usage`, which sums every request of a
     /// tool-calling turn, at the rates in effect when it was created.
     ///
+    /// `created_at` can lie in the future: after a clock jump,
+    /// [`ConversationTree::insert_new_message`] stamps messages later than the latest one
+    /// in the conversation. Such a message gets today's rates, not announced later ones.
+    ///
     /// Returns `None` when token usage, provider/model metadata, or model
     /// pricing is unavailable.
     #[must_use]
@@ -503,7 +507,8 @@ impl Message {
             .map(|call| call.round_index.unwrap_or(0))
             .max();
         let requests = turn_request_count(last_tool_round, self.status == MessageStatus::Complete);
-        crate::provider::pricing_for_model_at(provider, model_id, self.created_at)
+        let priced_at = self.created_at.min(Utc::now());
+        crate::provider::pricing_for_model_at(provider, model_id, priced_at)
             .map(|pricing| pricing.estimate_turn_cost_usd(usage, requests))
     }
 }
@@ -577,6 +582,19 @@ pub struct ConversationTree {
     messages: IdMap<MessageId, Message>,
     children: IdMap<Option<MessageId>, Vec<MessageId>>,
     preferred_child: IdMap<MessageId, MessageId>,
+}
+
+/// Returns `proposed`, or one microsecond after `latest` if `proposed` is not later.
+///
+/// Compares whole microseconds because that is the precision storage keeps: two
+/// timestamps that differ only below it would become a tie after a reload.
+fn stamp_after(proposed: DateTime<Utc>, latest: Option<DateTime<Utc>>) -> DateTime<Utc> {
+    match latest.map(|at| at.timestamp_micros()) {
+        Some(latest) if proposed.timestamp_micros() <= latest => {
+            DateTime::from_timestamp_micros(latest.saturating_add(1)).unwrap_or(proposed)
+        }
+        _ => proposed,
+    }
 }
 
 impl ConversationTree {
@@ -780,6 +798,11 @@ impl ConversationTree {
 
     /// Inserts a message into the tree, updating sibling order, preferred path,
     /// and setting it as the conversation's `active_leaf`.
+    ///
+    /// `created_at` is trusted, so siblings sort the same way as in
+    /// [`from_messages`](Self::from_messages). Use this for messages that already
+    /// have a place in history, and [`insert_new_message`](Self::insert_new_message)
+    /// for messages that are being written now.
     pub fn insert_message(&mut self, message: Message) -> CoreResult<MessageId> {
         if message.conversation_id != self.conversation.id {
             return Err(CoreError::ConversationMismatch {
@@ -841,6 +864,58 @@ impl ConversationTree {
             self.conversation.updated_at = created_at;
         }
         Ok(id)
+    }
+
+    /// Inserts a message that is being written now, and returns it as stored in the tree.
+    ///
+    /// Sibling order and the sidebar preview both derive from `created_at`, but the
+    /// system clock can move backwards (a corrected clock, dual boot, a bad NTP
+    /// source). If `created_at` is not later than every message already in the
+    /// conversation, it is moved to just after the latest one, so the newest message
+    /// always sorts last. Callers must persist the returned message, not the one they
+    /// passed in, or the order would change on reload.
+    ///
+    /// `updated_at` keeps the unadjusted time: it ranks this conversation against
+    /// others, so an old message stamped in the future must not hold it at the top. The
+    /// store knows those others and may choose a later time, which the caller takes over.
+    ///
+    /// Reads every message of the conversation to find the latest one: `O(N)`.
+    pub fn insert_new_message(&mut self, mut message: Message) -> CoreResult<Message> {
+        let written_at = message.created_at;
+        let latest = self.messages.values().map(|m| m.created_at).max();
+        message.created_at = stamp_after(written_at, latest);
+        self.insert_message(message.clone())?;
+        self.conversation.updated_at = written_at;
+        Ok(message)
+    }
+
+    /// Moves timestamps later than `now` back to `now` or just before it, keeping the
+    /// relative order of all messages.
+    ///
+    /// For imported conversations, whose timestamps come from another machine's clock.
+    /// Without this, every later message would have to be stamped in the future too.
+    pub fn clamp_future_timestamps(&mut self, now: DateTime<Utc>) {
+        self.conversation.created_at = self.conversation.created_at.min(now);
+        self.conversation.updated_at = self.conversation.updated_at.min(now);
+
+        let mut newest_first: Vec<(DateTime<Utc>, MessageId)> = self
+            .messages
+            .values()
+            .map(|m| (m.created_at, m.id))
+            .collect();
+        newest_first.sort_unstable_by(|a, b| b.cmp(a));
+
+        let mut ceiling = now;
+        for (created_at, id) in newest_first {
+            // Everything after this in the list is older still.
+            if created_at <= ceiling {
+                break;
+            }
+            if let Some(message) = self.messages.get_mut(&id) {
+                message.created_at = ceiling;
+            }
+            ceiling -= Duration::microseconds(1);
+        }
     }
 
     /// Computes the ordered root-to-`leaf` message path in `O(depth)` time.
@@ -913,7 +988,8 @@ impl ConversationTree {
     }
 
     /// Non-destructively edits `target_id` by creating a new sibling branch sharing
-    /// the same parent and role, making the new message the active leaf.
+    /// the same parent and role, making the new message the active leaf. `O(N)`, like
+    /// [`insert_new_message`](Self::insert_new_message).
     pub fn edit_and_branch(
         &mut self,
         target_id: MessageId,
@@ -942,7 +1018,7 @@ impl ConversationTree {
             status: MessageStatus::Complete,
         };
 
-        self.insert_message(branched)
+        Ok(self.insert_new_message(branched)?.id)
     }
 
     /// Forks a brand-new independent [`ConversationTree`] containing a clean copy of
@@ -972,7 +1048,9 @@ impl ConversationTree {
             preferred_child: IdMap::default(),
         };
 
+        let forked_at = forked.conversation.updated_at;
         let mut new_parent: Option<MessageId> = None;
+        let mut latest: Option<DateTime<Utc>> = None;
         for orig in path {
             let mut cloned = orig.clone();
             cloned.id = MessageId::new();
@@ -980,9 +1058,14 @@ impl ConversationTree {
             cloned.parent_id = new_parent;
             cloned.usage = None;
             cloned.latency = None;
+            // The source path may contain a clock jump; keep the copy in path order so
+            // that its preview shows the last message.
+            cloned.created_at = stamp_after(cloned.created_at, latest);
+            latest = Some(cloned.created_at);
             let inserted_id = forked.insert_message(cloned)?;
             new_parent = Some(inserted_id);
         }
+        forked.conversation.updated_at = forked_at;
 
         Ok(forked)
     }

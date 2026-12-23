@@ -1,6 +1,6 @@
 //! Message CRUD, streaming checkpoints, usage updates, and crash recovery.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -193,8 +193,13 @@ fn insert_message_row(conn: &Connection, m: &Message) -> StoreResult<()> {
 
 /// Messages.
 impl Store {
-    /// Inserts one message and bumps the conversation's `updated_at`.
-    pub fn insert_message(&self, message: &Message) -> StoreResult<()> {
+    /// Inserts one message, marks the conversation as active now, and returns its new
+    /// `updated_at`.
+    ///
+    /// That is the current time, or slightly more than the next conversation in the
+    /// sidebar if the clock moved back. A caller that keeps the conversation in memory
+    /// must take over the returned value, or the two would sort differently.
+    pub fn insert_message(&self, message: &Message) -> StoreResult<DateTime<Utc>> {
         self.with_tx(|tx| {
             if let Some(parent_id) = message.parent_id {
                 validate_parent_in_conversation(
@@ -205,28 +210,26 @@ impl Store {
                 )?;
             }
             insert_message_tx(tx, message)?;
-            bump_updated_at(tx, message.conversation_id, message.created_at)
+            bump_updated_at(tx, message.conversation_id)
         })
     }
 
-    /// Inserts many messages atomically (parents may appear after children).
+    /// Inserts many messages atomically (parents may appear after children) and marks
+    /// each affected conversation as active now.
     pub fn insert_messages(&self, messages: &[Message]) -> StoreResult<()> {
         self.with_tx(|tx| {
-            let mut latest: HashMap<ConversationId, DateTime<Utc>> = HashMap::new();
+            let mut touched: HashSet<ConversationId> = HashSet::new();
             for m in messages {
                 insert_message_tx(tx, m)?;
-                latest
-                    .entry(m.conversation_id)
-                    .and_modify(|t| *t = (*t).max(m.created_at))
-                    .or_insert(m.created_at);
+                touched.insert(m.conversation_id);
             }
             for m in messages {
                 if let Some(parent_id) = m.parent_id {
                     validate_parent_in_conversation(tx, m.conversation_id, m.id, parent_id)?;
                 }
             }
-            for (id, at) in latest {
-                bump_updated_at(tx, id, at)?;
+            for id in touched {
+                bump_updated_at(tx, id)?;
             }
             Ok(())
         })

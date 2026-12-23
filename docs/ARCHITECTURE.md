@@ -146,8 +146,9 @@ Raw SSE streams from fast models—or 4 concurrent Arena columns running at `80 
 Every conversation is stored as a rooted tree (`shale_core::tree::ConversationTree`) rather than a flat list:
 
 - **Indexed structure**: Messages live in `HashMap<MessageId, Message>`, paired with chronologically ordered `children: HashMap<Option<MessageId>, Vec<MessageId>>` and `preferred_child: HashMap<MessageId, MessageId>` for remembering the last visited leaf under every fork.
+- **Order survives clock changes**: Siblings sort by `created_at`. `insert_new_message` stamps each new message later than every message already in the conversation, even if the system clock moved backwards, and imports clamp future timestamps to the import time. `Conversation::updated_at` is the wall-clock time of the last write. Only if the clock moved back can it be later: writing to a conversation never moves it below one that it was above in the sidebar. Usage dated in the future is priced at today's rates.
 - **`O(N)` load validation**: `ConversationTree::from_messages` validates every `parent_id`, rejects duplicate `MessageId`s, and checks for cycles in linear time using 3-state (`Unvisited` / `Visiting` / `Verified`) memoized traversal—loading 10,000 messages in `< 10 ms`.
-- **Sub-millisecond branch navigation**: `active_path`, `siblings`, `switch_sibling`, `switch_to_branch`, and non-destructive `edit_and_branch` walk only the active root-to-leaf path in `O(depth)` (`< 1 ms` even at depth 1,000). `branch_map_rows` projects the whole tree into heap-free rows for the Inspector's Branch Map, which virtualizes them and scrolls to the active leaf.
+- **Sub-millisecond branch navigation**: `active_path`, `siblings`, `switch_sibling`, and `switch_to_branch` walk only the active root-to-leaf path in `O(depth)` (`< 1 ms` even at depth 1,000). Non-destructive `edit_and_branch` is `O(N)`: it reads the timestamp of every message in the conversation to stamp the new one later. `branch_map_rows` projects the whole tree into heap-free rows for the Inspector's Branch Map, which virtualizes them and scrolls to the active leaf.
 
 ---
 

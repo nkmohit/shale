@@ -320,7 +320,8 @@ impl EngineState {
     /// Incrementally applies a single newly finished request's usage to the
     /// in-memory [`CostSummaryCache`] and emits [`CoreEvent::CostSummaryUpdated`]
     /// without acquiring the SQLite store lock. `requested_at` selects the periods the
-    /// request belongs to, and its rates when `explicit_cost_usd` is absent.
+    /// request belongs to, and its rates when `explicit_cost_usd` is absent; a time in the future selects
+    /// today's.
     pub(super) async fn record_incremental_cost(
         self: &Arc<Self>,
         provider_kind: ProviderKind,
@@ -337,9 +338,10 @@ impl EngineState {
             .lock()
             .map(|guard| *guard)
             .unwrap_or_default();
+        let priced_at = requested_at.min(Utc::now());
         let resolved_cost = explicit_cost_usd
             .filter(|usd| usd.is_finite() && *usd >= 0.0)
-            .or_else(|| estimate_cost_for_model_at(provider_kind, model_id, &usage, requested_at));
+            .or_else(|| estimate_cost_for_model_at(provider_kind, model_id, &usage, priced_at));
 
         let cached_event = self.cost_cache.lock().ok().and_then(|mut guard| {
             let cache = guard.as_mut()?;

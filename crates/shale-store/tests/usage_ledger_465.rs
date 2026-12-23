@@ -357,17 +357,17 @@ fn v10_migration_seeds_the_ledger_from_messages_and_arena_sessions() {
     assert_spend(&store, 3, 4.25);
 }
 
-/// Gemini 3.8 Flash input goes from $0.75 to $1.50 per million tokens on 2027-01-01.
+/// Gemini 2.5 Pro input goes from $1.25 to $0.75 per million tokens on 2026-12-01.
 /// Each entry keeps the rate of its own date, also once its chat is gone, and a
 /// recorded cost is never priced again.
 #[test]
 fn spend_across_a_price_change_is_the_same_after_deleting_the_chat() {
-    const MODEL: &str = "gemini-3.8-flash";
+    const MODEL: &str = "gemini-2.5-pro";
     let store = mem_store();
-    let change = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
+    let change = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
     let before = change - Duration::microseconds(1);
 
-    let conv = Conversation::new("Around New Year");
+    let conv = Conversation::new("Around the price change");
     let conv_id = conv.id;
     let mut tree = ConversationTree::new(conv);
     let mut parent = None;
@@ -401,12 +401,12 @@ fn spend_across_a_price_change_is_the_same_after_deleting_the_chat() {
     }
 
     let assert_totals = |context: &str| {
-        let january = change + Duration::days(9);
+        let later = change + Duration::days(9);
         let expected: [(CostPeriod, DateTime<Utc>, u64, f64); 4] = [
-            (CostPeriod::ThisMonth, before, 4, 32.25),
-            (CostPeriod::ThisMonth, january, 2, 21.50),
-            (CostPeriod::Last30Days, january, 4, 32.25),
-            (CostPeriod::AllTime, january, 4, 32.25),
+            (CostPeriod::ThisMonth, before, 4, 32.50),
+            (CostPeriod::ThisMonth, later, 2, 20.75),
+            (CostPeriod::Last30Days, later, 4, 32.00),
+            (CostPeriod::AllTime, later, 4, 32.00),
         ];
         for (period, now, requests, cost_usd) in expected {
             let summary = store.compute_cost_summary_for_period(period, now).unwrap();

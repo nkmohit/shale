@@ -569,9 +569,9 @@ async fn persist_summary(
             None => task_state.load_tree_blocking(conversation_id)?,
         };
         let current_leaf = tree.conversation().active_leaf;
-        let summary_msg = Message::system(conversation_id, None, text);
-        let summary_id = tree.insert_message(summary_msg.clone())?;
-        store.insert_message(&summary_msg)?;
+        let summary_msg = tree.insert_new_message(Message::system(conversation_id, None, text))?;
+        let summary_id = summary_msg.id;
+        tree.conversation_mut().updated_at = store.insert_message(&summary_msg)?;
         // The user may have opened another branch during the provider call. That choice is newer
         // than the compaction, so the summary is saved without being activated.
         let activated = current_leaf == leaf_at_start;
