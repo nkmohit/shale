@@ -1,8 +1,8 @@
-//! Regression coverage for release tag gates (issue 138).
+//! Regression coverage for release tag gates (issues 138 and 417).
 //!
 //! A `v*` push must fail when Apple or Windows signing secrets are missing,
 //! must reject a tag that does not match the cargo metadata workspace version,
-//! and must not publish until tests and the performance gate succeed.
+//! and must not publish until the tests, performance gate and render check succeed.
 //! `workflow_dispatch` keeps the unsigned dry-run path and never publishes.
 
 use std::fs;
@@ -208,6 +208,20 @@ fn job_block(workflow: &str, job: &str) -> String {
     }
     assert!(found, "release workflow missing job {job}");
     block.join("\n")
+}
+
+/// Returns the shell command in `block` that starts with `prefix`, with backslash
+/// continuation lines joined and whitespace collapsed.
+fn shell_command(block: &str, prefix: &str) -> String {
+    let joined = block.replace("\\\n", " ");
+    joined
+        .lines()
+        .map(|line| line.trim().trim_start_matches("run: "))
+        .find(|line| line.starts_with(prefix))
+        .unwrap_or_else(|| panic!("missing command `{prefix}` in:\n{block}"))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn needs(block: &str) -> Vec<String> {

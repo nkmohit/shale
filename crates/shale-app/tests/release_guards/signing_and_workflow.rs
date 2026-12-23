@@ -213,6 +213,7 @@ fn publish_waits_for_version_tests_perf_gate_and_builds() {
             "verify-tag-version",
             "test",
             "perf-gate",
+            "render-screenshots",
             "build-macos",
             "build-linux",
             "build-windows",
@@ -240,12 +241,12 @@ fn release_jobs_enforce_version_tests_and_perf_gate() {
 
     let perf = job_block(RELEASE_WORKFLOW, "perf-gate");
     assert!(perf.contains("shale-bench"));
-    assert!(perf.contains("ci --fail-on-budget"));
     assert!(perf.contains("30000000"));
 
     for job in [
         "test",
         "perf-gate",
+        "render-screenshots",
         "build-macos",
         "build-linux",
         "build-windows",
@@ -255,6 +256,65 @@ fn release_jobs_enforce_version_tests_and_perf_gate() {
             deps.iter().any(|dep| dep == "verify-tag-version"),
             "{job} must wait for the tag version check, needs={deps:?}"
         );
+    }
+}
+
+/// Regression for issue #417. ci.yml does not run on tags, so release.yml has to
+/// enforce the same tests, runtime budgets and render check before publishing.
+#[test]
+fn release_gates_are_as_strict_as_ci() {
+    let ci_workflow = read_repo_normalized(".github/workflows/ci.yml");
+    let release_workflow = read_repo_normalized(".github/workflows/release.yml");
+
+    let test_job = job_block(&release_workflow, "test");
+    assert!(
+        test_job.contains("os: [ubuntu-latest, macos-latest, windows-latest]"),
+        "a release must be tested on every platform it ships"
+    );
+    assert!(test_job.contains("runs-on: ${{ matrix.os }}"));
+    assert!(
+        test_job.contains("shell: bash"),
+        "pwsh on Windows would hide a failure of the first test command"
+    );
+
+    // Compare whole commands with ci.yml so that neither side can drift alone.
+    for (release_job, ci_job, command_prefix) in [
+        (
+            "perf-gate",
+            "perf-and-size-gates",
+            "xvfb-run -a cargo run --release -p shale-bench --locked -- ci",
+        ),
+        (
+            "perf-gate",
+            "perf-and-size-gates",
+            "cargo run --release -p shale-bench --locked -- soak",
+        ),
+        (
+            "render-screenshots",
+            "render-screenshots",
+            "xvfb-run -a cargo test -p shale-ui --test render_screenshots",
+        ),
+    ] {
+        let released = shell_command(&job_block(&release_workflow, release_job), command_prefix);
+        let checked = shell_command(&job_block(&ci_workflow, ci_job), command_prefix);
+        assert_eq!(
+            released, checked,
+            "release.yml {release_job} drifted from ci.yml {ci_job}"
+        );
+    }
+
+    let bench = shell_command(
+        &job_block(&release_workflow, "perf-gate"),
+        "xvfb-run -a cargo run --release -p shale-bench",
+    );
+    for flag in [
+        "--binary target/release/shale",
+        "--require-binary",
+        "--app-gates",
+        "--require-app-gates",
+        "--fail-on-budget",
+    ] {
+        assert!(bench.contains(flag), "perf-gate is missing {flag}: {bench}");
     }
 }
 
