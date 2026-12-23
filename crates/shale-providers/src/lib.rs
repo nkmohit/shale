@@ -19,6 +19,7 @@ mod http;
 pub mod local_detect;
 pub mod openai;
 pub mod presets;
+mod release_signature;
 pub mod sse;
 pub mod tool_names;
 pub mod traits;
@@ -67,6 +68,7 @@ pub use presets::{
     find_provider_preset_by_url, presets_by_category, read_api_key_from_env, read_api_key_with,
     validate_loopback_probe_url,
 };
+pub use release_signature::release_trusted_comment;
 pub use shale_net::{
     DnsPolicy, ValidatingDnsResolver, is_blocked_ip, is_loopback_ip, is_private_ip,
 };
