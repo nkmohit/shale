@@ -151,6 +151,11 @@ pub struct ShaleRootView {
     /// Whether the composer held a draft at any time since the last modifier key change. See
     /// [`Self::approval_shortcut_applies`].
     composer_had_draft_since_modifier_change: bool,
+    /// Whether an approve or deny key was pressed since the shortcut modifier went down. See
+    /// [`Self::track_approval_key_press`].
+    approval_key_used_since_modifier_press: bool,
+    /// Whether the key press being handled repeats an earlier one with the modifier still down.
+    approval_key_press_is_repeat: bool,
     /// Focus target for the parts of the composer that are not focusable themselves, so that
     /// clicking one does not count as leaving the composer.
     pub(crate) composer_area_focus: FocusHandle,
@@ -940,6 +945,25 @@ impl ShaleRootView {
             cx.notify();
         }));
 
+        // Interceptors see every key press before any handler, including presses that a text input
+        // or an overlay consumes.
+        let root_view = cx.weak_entity();
+        let root_window = window.window_handle();
+        subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() == root_window {
+                let _ = root_view.update(cx, |this, cx| {
+                    this.track_approval_key_press(&event.keystroke, cx);
+                });
+            }
+        }));
+        // The modifier can be released while another window is active, which this window never
+        // hears about.
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            if !window.modifiers().secondary(cx) {
+                this.rearm_approval_keys();
+            }
+        }));
+
         focus_handle.focus(window, cx);
 
         let sidebar_list_state = ListState::new(0, ListAlignment::Top, px(240.));
@@ -965,6 +989,8 @@ impl ShaleRootView {
             rename_input,
             composer_input,
             composer_had_draft_since_modifier_change: false,
+            approval_key_used_since_modifier_press: false,
+            approval_key_press_is_repeat: false,
             composer_area_focus: cx.focus_handle(),
             approval_hints_visible: false,
             active_prompt_vars: None,
@@ -5532,7 +5558,7 @@ impl ShaleRootView {
 
     /// Returns `true` when the composer holds something the user is preparing to send: text,
     /// attachments, a URL that is still being fetched, or a send held back by the budget check.
-    fn composer_holds_draft(&self, cx: &App) -> bool {
+    pub(crate) fn composer_holds_draft(&self, cx: &App) -> bool {
         !self.composer_input.read(cx).value().is_empty()
             || !self.state.composer_attachments.is_empty()
             || !self.state.pending_url_fetches.is_empty()
@@ -5547,6 +5573,9 @@ impl ShaleRootView {
     /// A composer that was emptied while the modifier key is still down does not count yet.
     /// Otherwise holding or repeating Ctrl+Backspace to clear a draft would go on to deny the
     /// tool call, and repeating Cmd/Ctrl+Enter after a send would approve it.
+    ///
+    /// A draft also blocks the shortcuts while focus is outside the composer: the user may mean
+    /// to send it, and an approval cannot be taken back.
     fn approval_shortcut_applies(&self, window: &Window, cx: &App) -> bool {
         self.approval_shortcut_allowed_by_focus(window, cx)
             && !(self.composer_had_draft_since_modifier_change
@@ -5561,7 +5590,7 @@ impl ShaleRootView {
     }
 
     fn approval_shortcut_allowed_by_focus(&self, window: &Window, cx: &App) -> bool {
-        if self.is_composer_area_focused(window) && self.composer_holds_draft(cx) {
+        if self.composer_holds_draft(cx) {
             return false;
         }
         let composer_focus = self.composer_input.read(cx).focus_handle(cx);
@@ -5570,6 +5599,43 @@ impl ShaleRootView {
                 .context_stack()
                 .iter()
                 .any(|context| context.contains("Input"))
+    }
+
+    /// Records a press of an approve or deny key, whatever that press goes on to do.
+    ///
+    /// Only the first press after the shortcut modifier goes down may answer a tool call. A key
+    /// that is held or tapped again could otherwise answer a call that appeared after the press
+    /// began, for example the next call in the same reply, or a call that waited under an overlay
+    /// that this press closed. `KeyDownEvent::is_held` cannot tell, because it is always `false`
+    /// on X11.
+    fn track_approval_key_press(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) {
+        let is_approval_key = keystroke.modifiers.secondary(cx)
+            && matches!(keystroke.key.as_str(), "enter" | "backspace");
+        self.approval_key_press_is_repeat =
+            is_approval_key && self.approval_key_used_since_modifier_press;
+        if is_approval_key && !self.approval_key_used_since_modifier_press {
+            self.approval_key_used_since_modifier_press = true;
+            // The hints on the approval card depend on this flag.
+            cx.notify();
+        }
+    }
+
+    fn rearm_approval_keys(&mut self) {
+        self.approval_key_used_since_modifier_press = false;
+        self.approval_key_press_is_repeat = false;
+    }
+
+    /// Returns `true` when the approve or deny key that is being handled may answer the pending
+    /// tool call. Otherwise the key goes on to its usual command.
+    fn approval_key_answers(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        if !self.approval_key_press_is_repeat && self.approval_shortcut_applies(window, cx) {
+            return true;
+        }
+        // The composer may consume this key and end up empty without a text change event, for
+        // example when it runs a slash command.
+        self.composer_had_draft_since_modifier_change |= self.composer_holds_draft(cx);
+        cx.propagate();
+        false
     }
 
     /// Returns `true` when pressing the approve and deny shortcuts now would answer the pending
@@ -5581,8 +5647,11 @@ impl ShaleRootView {
             return false;
         }
         // With no modifier held, the shortcut starts with a modifier press, which resets the
-        // flag. Only a modifier that is already down keeps the keys blocked.
-        if window.modifiers().modified() && !self.approval_shortcut_applies(window, cx) {
+        // flags. Only a modifier that is already down keeps the keys blocked.
+        if window.modifiers().modified()
+            && (self.approval_key_used_since_modifier_press
+                || !self.approval_shortcut_applies(window, cx))
+        {
             return false;
         }
         let context_stack = window.context_stack();
@@ -5739,7 +5808,11 @@ impl Render for ShaleRootView {
             .text_color(p.foreground)
             .font_family(sans)
             .capture_key_down(cx.listener(Self::handle_capture_key_down))
-            .on_modifiers_changed(cx.listener(|this, _: &ModifiersChangedEvent, _, cx| {
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
+                // Other modifiers may change while the key itself is still held down.
+                if !event.modifiers.secondary(cx) {
+                    this.rearm_approval_keys();
+                }
                 this.composer_had_draft_since_modifier_change = this.composer_holds_draft(cx);
                 if this.state.has_active_pending_approval() {
                     cx.notify();
@@ -5761,23 +5834,13 @@ impl Render for ShaleRootView {
                 this.create_new_chat(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ApprovePendingTool, window, cx| {
-                if this.approval_shortcut_applies(window, cx) {
+                if this.approval_key_answers(window, cx) {
                     this.approve_first_pending_tool_call(cx);
-                } else {
-                    // The composer may consume this key and end up empty without a text change
-                    // event, for example when it runs a slash command.
-                    this.composer_had_draft_since_modifier_change |= this.composer_holds_draft(cx);
-                    cx.propagate();
                 }
             }))
             .on_action(cx.listener(|this, _: &DenyPendingTool, window, cx| {
-                if this.approval_shortcut_applies(window, cx) {
+                if this.approval_key_answers(window, cx) {
                     this.deny_first_pending_tool_call(cx);
-                } else {
-                    // The composer may consume this key and end up empty without a text change
-                    // event, for example when it runs a slash command.
-                    this.composer_had_draft_since_modifier_change |= this.composer_holds_draft(cx);
-                    cx.propagate();
                 }
             }))
             .on_action(cx.listener(|this, _: &SendPrompt, window, cx| {
@@ -5785,9 +5848,13 @@ impl Render for ShaleRootView {
                     this.promote_quick_ask(window, cx);
                 } else if this.state.mode == AppMode::Arena {
                     this.submit_arena(window, cx);
-                } else {
+                } else if this.state.first_pending_tool_call().is_none()
+                    || this.is_composer_area_focused(window)
+                {
                     this.submit_composer(window, cx);
                 }
+                // While a tool call waits, a send ends its turn and denies it, so only the
+                // composer itself may send the draft.
             }))
             .on_action(cx.listener(|this, _: &ToggleArenaMode, window, cx| {
                 if this.state.quick_ask_open {

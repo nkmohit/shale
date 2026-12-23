@@ -765,8 +765,19 @@ fn approval_shortcuts_work_from_root_focus_and_advance_multiple_pending_cards(
             AppCommand::ApproveToolCall { tool_call_id, .. } if *tool_call_id == tc1_id
         )));
 
-        // Next Cmd/Ctrl+Backspace denies the second pending tool call.
+        // While the modifier stays down, neither key answers the second call. The user may not
+        // have seen its card yet.
         cmds.lock().unwrap().clear();
+        for key in ["enter", "enter", "backspace"] {
+            window.press(&mod_shortcut(key), cx);
+            window.render_frame(cx);
+        }
+        assert!(!answered_tool_call(&cmds));
+        assert!(view.read(cx).state().first_pending_tool_call().is_some());
+
+        // After a release, Cmd/Ctrl+Backspace denies the second pending tool call.
+        set_shortcut_modifier(false, window, cx);
+        set_shortcut_modifier(true, window, cx);
         window.press(&mod_shortcut("backspace"), cx);
         window.render_frame(cx);
         {
@@ -827,4 +838,196 @@ fn approval_shortcuts_do_not_intercept_quick_ask_mode(cx: &mut TestAppContext) {
         );
     })
     .unwrap();
+}
+
+/// Presses Cmd/Ctrl+Enter in its own window update, so that input events are delivered before the
+/// next press, and draws a frame.
+fn press_mod_enter(handle: gpui_kit::AnyWindowHandle, cx: &mut TestAppContext) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press(&mod_shortcut("enter"), cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+}
+
+fn press_or_release_modifier(
+    held: bool,
+    handle: gpui_kit::AnyWindowHandle,
+    cx: &mut TestAppContext,
+) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        set_shortcut_modifier(held, window, cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn repeating_a_send_from_outside_the_composer_does_not_approve_a_new_call(cx: &mut TestAppContext) {
+    let (handle, view, cmds) = mount_window(cx, shale_ui::ShaleUiState::default());
+    let composer = view.read_with(cx, |view, _| view.composer_input().clone());
+    // Focus stays on the window root, as it does after an overlay closes.
+    cx.update_window(handle.into(), |_, window, cx| {
+        composer.update(cx, |input, cx| input.set_value("Hello", window, cx));
+    })
+    .unwrap();
+    press_or_release_modifier(true, handle.into(), cx);
+    press_mod_enter(handle.into(), cx);
+    composer.read_with(cx, |input, _| assert_eq!(input.value().as_ref(), ""));
+
+    // The reply asks for a tool call while the modifier is still down.
+    view.update(cx, |view, cx| {
+        let state = view.state_mut();
+        state.active_tree = pending_approval_state(json!({"cmd": "ls -la"})).active_tree;
+        state.invalidate_active_path_cache();
+        assert!(state.has_active_pending_approval());
+        cx.notify();
+    });
+    press_mod_enter(handle.into(), cx);
+    press_mod_enter(handle.into(), cx);
+    assert!(!answered_tool_call(&cmds));
+
+    // Another modifier going up or down does not start a new press.
+    cx.update_window(handle.into(), |_, window, cx| {
+        let mut modifiers = gpui_kit::Modifiers::secondary_key(cx);
+        modifiers.shift = true;
+        window.dispatch_event(
+            gpui_kit::PlatformInput::ModifiersChanged(gpui_kit::ModifiersChangedEvent {
+                modifiers,
+                ..Default::default()
+            }),
+            cx,
+        );
+        set_shortcut_modifier(true, window, cx);
+    })
+    .unwrap();
+    press_mod_enter(handle.into(), cx);
+    assert!(!answered_tool_call(&cmds));
+
+    press_or_release_modifier(false, handle.into(), cx);
+    press_or_release_modifier(true, handle.into(), cx);
+    press_mod_enter(handle.into(), cx);
+    assert!(answered_tool_call(&cmds));
+}
+
+#[gpui_kit::test]
+fn repeating_the_key_that_ran_an_overlay_entry_does_not_approve_the_call_underneath(
+    cx: &mut TestAppContext,
+) {
+    for overlay in ["palette", "search", "model picker"] {
+        let mut state = demo_showcase_state();
+        state.composer_attachments.clear();
+        let (handle, view, cmds) = mount_window(cx, state);
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |view, cx| {
+                let composer = view.composer_input().clone();
+                composer.update(cx, |input, cx| input.set_value("", window, cx));
+                match overlay {
+                    "palette" => {
+                        view.open_command_palette(window, cx);
+                        let input = view.palette_input().clone();
+                        input.update(cx, |input, cx| {
+                            input.set_value("Toggle Performance Chip", window, cx);
+                        });
+                        view.state_mut().command_palette_query = "Toggle Performance Chip".into();
+                    }
+                    "search" => view.open_global_search(window, cx),
+                    _ => {
+                        view.open_model_picker(shale_ui::ModelPickerTarget::ActiveChat, window, cx)
+                    }
+                }
+                assert!(!view.state().has_active_pending_approval());
+            });
+        })
+        .unwrap();
+
+        press_or_release_modifier(true, handle.into(), cx);
+        press_mod_enter(handle.into(), cx);
+        view.read_with(cx, |view, _| {
+            assert!(
+                view.state().has_active_pending_approval(),
+                "the {overlay} must be closed and the call still waiting"
+            );
+        });
+        press_mod_enter(handle.into(), cx);
+        press_mod_enter(handle.into(), cx);
+        assert!(!answered_tool_call(&cmds), "{overlay}");
+
+        press_or_release_modifier(false, handle.into(), cx);
+        press_or_release_modifier(true, handle.into(), cx);
+        press_mod_enter(handle.into(), cx);
+        assert!(answered_tool_call(&cmds), "{overlay}");
+    }
+}
+
+#[gpui_kit::test]
+fn unsent_draft_turns_the_shortcuts_off_outside_the_composer(cx: &mut TestAppContext) {
+    let (handle, view, cmds) = mount_window(cx, pending_approval_state(json!({"cmd": "ls -la"})));
+    let (composer, find_input) = view.read_with(cx, |view, _| {
+        (
+            view.composer_input().clone(),
+            view.in_chat_find_input().clone(),
+        )
+    });
+    let note = |cx: &mut TestAppContext| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let note = window.find("mcp-shortcuts-off-note");
+            note.label().map(str::to_owned)
+        })
+        .unwrap()
+    };
+    let sent_or_answered = || {
+        answered_tool_call(&cmds)
+            || cmds
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::SendMessage { .. }))
+    };
+    assert_eq!(note(cx), None);
+
+    // Focus is on the window root, then in the find bar.
+    cx.update_window(handle.into(), |_, window, cx| {
+        composer.update(cx, |input, cx| input.set_value("Draft", window, cx));
+    })
+    .unwrap();
+    for focus_find_bar in [false, true] {
+        cx.update_window(handle.into(), |_, window, cx| {
+            if focus_find_bar {
+                view.update(cx, |view, cx| view.open_in_chat_find(window, cx));
+                find_input.update(cx, |input, cx| input.focus(window, cx));
+            }
+        })
+        .unwrap();
+        assert_eq!(note(cx).as_deref(), Some("Shortcuts off: unsent draft"));
+        for key in ["enter", "backspace"] {
+            press_or_release_modifier(false, handle.into(), cx);
+            press_or_release_modifier(true, handle.into(), cx);
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert!(!window.find("mcp-approve-shortcut").visible());
+                window.press(&mod_shortcut(key), cx);
+            })
+            .unwrap();
+            assert!(!sent_or_answered(), "{key}, find bar: {focus_find_bar}");
+        }
+    }
+    composer.read_with(cx, |input, _| assert_eq!(input.value().as_ref(), "Draft"));
+
+    // Without the draft, a new press answers the call again.
+    cx.update_window(handle.into(), |_, window, cx| {
+        composer.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+    })
+    .unwrap();
+    press_or_release_modifier(false, handle.into(), cx);
+    assert_eq!(note(cx), None);
+    press_or_release_modifier(true, handle.into(), cx);
+    press_mod_enter(handle.into(), cx);
+    assert!(answered_tool_call(&cmds));
 }
