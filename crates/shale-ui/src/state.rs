@@ -1783,6 +1783,11 @@ pub struct ShaleUiState {
     pub last_applied_search_seq: u64,
     pub highlighted_message_id: Option<MessageId>,
     pub pending_scroll_message_id: Option<MessageId>,
+    /// Whether the reload may activate another branch to show `pending_scroll_message_id`.
+    ///
+    /// False when the message was on the active branch as the jump started. If it is not there
+    /// any more, the branch changed since (for example by a compaction) and that change stands.
+    pub pending_scroll_may_switch_branch: bool,
     pub is_dark: bool,
     pub active_theme_name: String,
     pub custom_themes: Vec<ShaleThemeTokens>,
@@ -1965,6 +1970,7 @@ impl Default for ShaleUiState {
             last_applied_search_seq: 0,
             highlighted_message_id: None,
             pending_scroll_message_id: None,
+            pending_scroll_may_switch_branch: false,
             is_dark: true,
             active_theme_name: "Shale Dark".into(),
             custom_themes: Vec::new(),
@@ -2927,6 +2933,7 @@ impl ShaleUiState {
                 self.rebuild_active_path_cache();
                 let scroll_target = self.pending_scroll_message_id.take();
                 if let Some(target_id) = scroll_target
+                    && self.pending_scroll_may_switch_branch
                     && self.active_row_index(target_id).is_none()
                 {
                     // Search covers every branch, so the target can be on an inactive one. Show

@@ -255,6 +255,65 @@ fn global_search_hit_on_active_branch_keeps_its_highlight_after_reload(cx: &mut 
     .unwrap();
 }
 
+/// A compaction holds back the reload that a search jump asked for, then starts a new root
+/// branch. A hit that was already on screen must not bring the old branch back.
+#[gpui_kit::test]
+fn global_search_hit_on_active_branch_does_not_undo_a_compaction(cx: &mut TestAppContext) {
+    let (original_id, mut tree) = edited_conversation_tree();
+    tree.switch_to_branch(original_id).unwrap();
+    let mut state = demo_showcase_state();
+    state.active_tree = Some(tree.clone());
+    state.invalidate_active_path_cache();
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        open_only_search_hit(&view, hit_for(&tree, original_id), window, cx);
+
+        // The compaction ends first. It sends no `ConversationLoaded`, so the target stays set.
+        let summary = Message::system(tree.conversation().id, None, "summary of the branch");
+        let summary_id = tree.insert_message(summary.clone()).unwrap();
+        let conversation = tree.conversation().clone();
+        assert_eq!(conversation.active_leaf, Some(summary_id));
+        let events = [
+            CoreEvent::MessageAdded {
+                conversation_id: conversation.id,
+                message: Box::new(summary),
+            },
+            CoreEvent::ConversationUpdated { conversation },
+        ];
+        view.update(cx, |v, cx| {
+            for event in events {
+                v.apply_core_event(event, window, cx);
+            }
+        });
+        assert_eq!(
+            view.read(cx).state().pending_scroll_message_id,
+            Some(original_id)
+        );
+
+        // Then the engine answers the jump with the compacted branch active.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(tree),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let state = view.read(cx).state();
+        let active_tree = state.active_tree.as_ref().expect("tree");
+        assert_eq!(active_tree.conversation().active_leaf, Some(summary_id));
+        assert_eq!(state.active_row_index(original_id), None);
+        assert_eq!(state.highlighted_message_id, None);
+        assert_eq!(state.pending_scroll_message_id, None);
+        assert_eq!(reveals(&commands, original_id), 0);
+    })
+    .unwrap();
+}
+
 /// The reload that a search jump asked for never arrives when the user moves on first. The
 /// leftover target must not pull the view back to the hit's branch.
 #[gpui_kit::test]

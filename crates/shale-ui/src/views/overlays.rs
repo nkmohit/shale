@@ -616,6 +616,7 @@ impl ShaleRootView {
             .filter(|tree| tree.conversation().id == conv_id);
         let known_message = loaded_tree.is_some_and(|tree| tree.get(msg_id).is_some());
         let active_row = loaded_tree.and_then(|_| self.state.active_row_index(msg_id));
+        self.state.pending_scroll_may_switch_branch = active_row.is_none();
         if known_message && active_row.is_none() {
             self.emit_command(AppCommand::RevealMessage {
                 conversation_id: conv_id,
