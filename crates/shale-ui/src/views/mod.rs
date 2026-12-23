@@ -689,9 +689,8 @@ impl ShaleRootView {
             |this, state, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     let query = state.read(cx).value().to_string();
-                    this.state.search_query = query.clone();
-                    this.state.global_search_selected = 0;
-                    this.emit_command(AppCommand::SearchConversations { query, limit: 50 });
+                    let cmd = this.state.begin_global_search(query, 50);
+                    this.emit_command(cmd);
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
@@ -702,8 +701,8 @@ impl ShaleRootView {
                         this.open_selected_global_search_hit(window, cx);
                     } else {
                         let query = state.read(cx).value().to_string();
-                        this.state.search_query = query.clone();
-                        this.emit_command(AppCommand::SearchConversations { query, limit: 50 });
+                        let cmd = this.state.begin_global_search(query, 50);
+                        this.emit_command(cmd);
                         cx.notify();
                     }
                 }
