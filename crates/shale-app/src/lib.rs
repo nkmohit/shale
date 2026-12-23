@@ -1,6 +1,17 @@
 //! Desktop runtime, CLI, process RSS telemetry, demo seeder, and async
 //! background engine for Shale.
 
+/// Reverse-DNS application identifier shared by every Shale window.
+///
+/// Linux shells match a running window to its launcher by this id: GPUI writes it
+/// as the Wayland `xdg_toplevel` app id and as the X11 `WM_CLASS` instance and class.
+/// It must equal the basename and `StartupWMClass` of
+/// `packaging/linux/dev.shale.app.desktop`. On Windows it is the AppUserModelID.
+pub const APP_ID: &str = "dev.shale.app";
+
+/// User-visible application name registered with the operating system.
+pub const APP_NAME: &str = "Shale";
+
 pub mod cli;
 pub mod demo;
 pub mod engine;
