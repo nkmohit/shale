@@ -11,14 +11,15 @@ use crate::convert::bare_model;
 pub(crate) struct ModelMeta {
     pub context_window: u32,
     pub max_output_tokens: u32,
-    pub vision: bool,
+    /// `None` when the id does not reveal whether images are accepted.
+    pub vision: Option<bool>,
     pub reasoning: bool,
 }
 
 const fn meta(
     context_window: u32,
     max_output_tokens: u32,
-    vision: bool,
+    vision: Option<bool>,
     reasoning: bool,
 ) -> ModelMeta {
     ModelMeta {
@@ -44,27 +45,39 @@ pub fn is_openai_reasoning_model(id: &str) -> bool {
 pub(crate) fn openai_meta(id: &str) -> ModelMeta {
     let id = bare_model(id);
     let table: &[(&str, ModelMeta)] = &[
-        ("gpt-6", meta(1_050_000, 128_000, true, true)),
-        ("gpt-5", meta(400_000, 128_000, true, true)),
-        ("gpt-4.1", meta(1_047_576, 32_768, true, false)),
-        ("gpt-4o", meta(128_000, 16_384, true, false)),
-        ("chatgpt-4o", meta(128_000, 16_384, true, false)),
-        ("gpt-4-turbo", meta(128_000, 4_096, true, false)),
-        ("gpt-4", meta(8_192, 8_192, false, false)),
-        ("gpt-3.5", meta(16_385, 4_096, false, false)),
-        ("o1-mini", meta(128_000, 65_536, false, true)),
-        ("o1", meta(200_000, 100_000, true, true)),
-        ("o3", meta(200_000, 100_000, true, true)),
-        ("o4", meta(200_000, 100_000, true, true)),
+        ("gpt-6", meta(1_050_000, 128_000, Some(true), true)),
+        ("gpt-5", meta(400_000, 128_000, Some(true), true)),
+        ("gpt-4.1", meta(1_047_576, 32_768, Some(true), false)),
+        ("gpt-4o", meta(128_000, 16_384, Some(true), false)),
+        ("chatgpt-4o", meta(128_000, 16_384, Some(true), false)),
+        ("gpt-4-turbo", meta(128_000, 4_096, Some(true), false)),
+        ("gpt-4-", meta(8_192, 8_192, Some(false), false)),
+        ("gpt-3.5", meta(16_385, 4_096, Some(false), false)),
+        ("o1-mini", meta(128_000, 65_536, Some(false), true)),
+        ("o1-preview", meta(200_000, 100_000, Some(false), true)),
+        ("o1", meta(200_000, 100_000, Some(true), true)),
+        ("o3-mini", meta(200_000, 100_000, Some(false), true)),
+        ("o3", meta(200_000, 100_000, Some(true), true)),
+        ("o4", meta(200_000, 100_000, Some(true), true)),
     ];
+    // `gpt-4-vision-preview` and `gpt-4-1106-vision-preview` share the text-only `gpt-4-` prefix.
+    if id.starts_with("gpt-4-") && id.contains("vision") {
+        return meta(128_000, 4_096, Some(true), false);
+    }
     for (prefix, m) in table {
         if id.starts_with(prefix) {
             return *m;
         }
     }
+    if id.starts_with("gpt-4") {
+        // Exactly `gpt-4` is text-only. Other undashed variants (`gpt-4.5-preview`) differ in
+        // modality, so their vision support stays unknown.
+        let vision = (id == "gpt-4").then_some(false);
+        return meta(8_192, 8_192, vision, false);
+    }
     let reasoning = is_openai_reasoning_model(&id);
     let max_out = if reasoning { 65_536 } else { 16_384 };
-    meta(128_000, max_out, false, reasoning)
+    meta(128_000, max_out, vision_support_by_name(&id), reasoning)
 }
 
 /// Keeps OpenAI model ids supported by `/v1/chat/completions`.
@@ -149,6 +162,74 @@ pub(crate) fn emits_inline_think(id: &str) -> bool {
     INLINE_THINK_NEEDLES.iter().any(|k| bare.contains(k)) || bare.starts_with("r1-")
 }
 
+/// Infers vision support from a normalized ([`bare_model`]) model id.
+///
+/// Returns `None` for unrecognized ids. `Some(false)` stops images from being sent, so the
+/// text-only list holds only families with no multimodal release under the same name.
+/// Ambiguous names (`llama3.2`, `qwen3`, `mistral-large`) are deliberately left out.
+pub(crate) fn vision_support_by_name(bare: &str) -> Option<bool> {
+    const VISION_NEEDLES: &[&str] = &[
+        "vision",
+        "pixtral",
+        "-vl",
+        "vl-",
+        "llava",
+        "gemma3",
+        "gemma-3",
+        "minicpm-v",
+        "moondream",
+        "llama-4",
+    ];
+    const VISION_PREFIXES: &[&str] = &[
+        "claude-3",
+        "claude-4",
+        "claude-fable",
+        "claude-sonnet-4",
+        "claude-sonnet-5",
+        "claude-opus-4",
+        "claude-opus-5",
+        "claude-haiku-4",
+        "claude-haiku-5",
+        "gemini-",
+    ];
+    const TEXT_ONLY_PREFIXES: &[&str] = &[
+        "claude-2",
+        "claude-instant",
+        "codestral",
+        "command-r",
+        "deepseek-chat",
+        "deepseek-coder",
+        "deepseek-r1",
+        "deepseek-reasoner",
+        "deepseek-v3",
+        "deepseek_v3",
+        "gpt-oss",
+        "llama-3.1",
+        "llama-3.3",
+        "llama-v3p1",
+        "llama-v3p3",
+        "llama3.1",
+        "llama3.3",
+        "llama3:",
+        "meta-llama-3.1",
+        "meta-llama-3.3",
+        "mixtral",
+        "qwen2.5-coder",
+        "qwen-qwq",
+        "qwq",
+    ];
+    // Vision markers win, so a multimodal derivative (`llama-3.1-...-vl`) is not misclassified.
+    if VISION_NEEDLES.iter().any(|k| bare.contains(k))
+        || VISION_PREFIXES.iter().any(|k| bare.starts_with(k))
+    {
+        Some(true)
+    } else if bare == "llama3" || TEXT_ONLY_PREFIXES.iter().any(|k| bare.starts_with(k)) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// Infers metadata for OpenAI-compatible models (Together, Groq, DeepSeek,
 /// Mistral, vLLM, etc.), including non-OpenAI reasoning and vision families.
 pub(crate) fn compat_meta(id: &str) -> ModelMeta {
@@ -160,30 +241,7 @@ pub(crate) fn compat_meta(id: &str) -> ModelMeta {
         return openai_meta(&bare);
     }
 
-    let vision = [
-        "vision",
-        "pixtral",
-        "-vl",
-        "vl-",
-        "llava",
-        "gemma3",
-        "gemma-3",
-        "minicpm-v",
-        "moondream",
-        "llama-4",
-    ]
-    .iter()
-    .any(|k| bare.contains(k))
-        || bare.starts_with("claude-3")
-        || bare.starts_with("claude-4")
-        || bare.starts_with("claude-fable")
-        || bare.starts_with("claude-sonnet-4")
-        || bare.starts_with("claude-sonnet-5")
-        || bare.starts_with("claude-opus-4")
-        || bare.starts_with("claude-opus-5")
-        || bare.starts_with("claude-haiku-4")
-        || bare.starts_with("claude-haiku-5")
-        || bare.starts_with("gemini-");
+    let vision = vision_support_by_name(&bare);
 
     let reasoning = emits_inline_think(&bare)
         || ["magistral", "gpt-oss", "grok-3-mini"]
@@ -416,7 +474,7 @@ pub(crate) fn anthropic_model(id: &str, display_name: &str) -> ModelInfo {
         },
         context_window: anthropic_context_window(id),
         max_output_tokens: anthropic_max_output(id),
-        supports_vision: true,
+        supports_vision: Some(true),
         supports_tools: true,
         supports_reasoning: anthropic_supports_thinking(id),
         pricing: default_model_pricing(id),
@@ -472,18 +530,6 @@ pub fn gemini_fallback_catalog() -> Vec<ModelInfo> {
 /// Heuristic capabilities for local (Ollama / LM Studio) model names.
 pub(crate) fn local_model(kind: ProviderKind, id: &str, context_window: Option<u32>) -> ModelInfo {
     let lower = id.to_ascii_lowercase();
-    let vision = [
-        "llava",
-        "vision",
-        "-vl",
-        "vl-",
-        "gemma3",
-        "minicpm-v",
-        "moondream",
-        "pixtral",
-    ]
-    .iter()
-    .any(|k| lower.contains(k));
     let reasoning = [
         "deepseek-r1",
         "qwq",
@@ -501,7 +547,7 @@ pub(crate) fn local_model(kind: ProviderKind, id: &str, context_window: Option<u
         display_name: id.to_owned(),
         context_window: context_window.unwrap_or(8_192),
         max_output_tokens: 4_096,
-        supports_vision: vision,
+        supports_vision: vision_support_by_name(&bare_model(id)),
         supports_tools: true,
         supports_reasoning: reasoning,
         pricing: Some(ModelPricing::free()),
@@ -517,6 +563,46 @@ mod tests {
         anthropic_max_output, anthropic_supports_thinking, compat_meta, emits_inline_think,
         gemini_fallback_catalog, gemini_supports_thinking, is_openai_chat_model,
     };
+
+    #[test]
+    fn vision_support_is_unknown_unless_the_model_family_is_recognized() {
+        use super::{ProviderKind, compat_meta, local_model, openai_meta};
+
+        for id in [
+            "deepseek-chat",
+            "deepseek-ai/DeepSeek-R1",
+            "meta-llama/Llama-3.3-70B-Instruct",
+            "openai/gpt-oss-120b",
+            "gpt-3.5-turbo",
+        ] {
+            assert_eq!(compat_meta(id).vision, Some(false), "{id}");
+        }
+        for id in [
+            "gpt-4o",
+            "pixtral-large",
+            "nvidia/llama-3.1-nemotron-nano-vl-8b",
+        ] {
+            assert_eq!(compat_meta(id).vision, Some(true), "{id}");
+        }
+        for id in ["my-finetune", "mistral-large-latest", "qwen3-30b", "gpt-9"] {
+            assert_eq!(compat_meta(id).vision, None, "{id}");
+        }
+
+        assert_eq!(openai_meta("gpt-4").vision, Some(false));
+        assert_eq!(openai_meta("gpt-4-0613").vision, Some(false));
+        assert_eq!(openai_meta("gpt-4-vision-preview").vision, Some(true));
+        assert_eq!(openai_meta("gpt-4-1106-vision-preview").vision, Some(true));
+        assert_eq!(openai_meta("gpt-4.5-preview").vision, None);
+        assert_eq!(openai_meta("o3").vision, Some(true));
+        assert_eq!(openai_meta("o3-mini").vision, Some(false));
+
+        let local = |id| local_model(ProviderKind::Ollama, id, None).supports_vision;
+        assert_eq!(local("llama3.3:70b"), Some(false));
+        assert_eq!(local("llama3:latest"), Some(false));
+        assert_eq!(local("llama3.2-vision:11b"), Some(true));
+        assert_eq!(local("llama3.2:latest"), None);
+        assert_eq!(local("my-custom-model:latest"), None);
+    }
 
     #[test]
     fn fallback_catalogs_include_the_default_model_and_are_priced() {

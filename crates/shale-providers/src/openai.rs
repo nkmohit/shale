@@ -1084,10 +1084,11 @@ fn parse_openrouter_models(json: &Value) -> Vec<ModelInfo> {
                 .get("architecture")
                 .and_then(|a| a.get("input_modalities"))
                 .and_then(Value::as_array)
-                .is_some_and(|arr| {
+                .map(|arr| {
                     arr.iter()
                         .any(|m| m.as_str().is_some_and(|s| s.eq_ignore_ascii_case("image")))
-                });
+                })
+                .or(fallback.vision);
             let supported_params = item.get("supported_parameters").and_then(Value::as_array);
             let supports_tools = supported_params
                 .is_none_or(|arr| arr.iter().any(|p| p.as_str().is_some_and(|s| s == "tools")));
@@ -1220,7 +1221,7 @@ fn parse_compat_models(kind: ProviderKind, json: &Value) -> Vec<ModelInfo> {
             let supports_vision = caps
                 .and_then(|c| c.get("vision"))
                 .and_then(Value::as_bool)
-                .unwrap_or(m.vision);
+                .or(m.vision);
             let supports_tools = caps
                 .and_then(|c| c.get("function_calling"))
                 .and_then(Value::as_bool)

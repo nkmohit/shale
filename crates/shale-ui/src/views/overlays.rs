@@ -1052,14 +1052,18 @@ impl ShaleRootView {
                     && (opt.provider_id == current_pid || current_pid.is_none());
                 let opt_cloned = opt.clone();
                 let show_raw_id = opt.display_name != opt.model_id;
+                let has_vision = opt.supports_vision == Some(true);
 
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("model-picker-option-{idx}")))
                         .test_support()
                         .aria_label(format!(
-                            "{} · {} · {}",
-                            opt.display_name, opt.provider_label, opt.status_label
+                            "{} · {} · {}{}",
+                            opt.display_name,
+                            opt.provider_label,
+                            opt.status_label,
+                            if has_vision { " · Vision" } else { "" }
                         ))
                         .cursor_pointer()
                         .h(px(36.))
@@ -1109,12 +1113,35 @@ impl ShaleRootView {
                                     )
                                 }),
                         )
-                        .child(h_flex().gap(px(6.)).items_center().flex_shrink_0().when(
-                            is_active,
-                            |row| {
-                                row.child(Icon::new(IconName::Check).xsmall().text_color(p.primary))
-                            },
-                        )),
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .flex_shrink_0()
+                                .when(has_vision, |row| {
+                                    row.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "model-picker-vision-{idx}"
+                                            )))
+                                            .test_support()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(p.primary.opacity(0.12))
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.primary)
+                                            .whitespace_nowrap()
+                                            .child("Vision"),
+                                    )
+                                })
+                                .when(is_active, |row| {
+                                    row.child(
+                                        Icon::new(IconName::Check).xsmall().text_color(p.primary),
+                                    )
+                                }),
+                        ),
                 );
             }
         }

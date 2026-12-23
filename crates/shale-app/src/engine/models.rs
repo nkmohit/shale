@@ -244,6 +244,36 @@ impl EngineState {
             .and_then(|map| find_window(map.get(&provider)?))
     }
 
+    /// Returns whether a model accepts images, or `None` when the catalogs do not know.
+    pub(super) fn cached_vision_support(
+        &self,
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+        model_id: &str,
+    ) -> Option<bool> {
+        let find = |models: &[ModelInfo]| -> Option<Option<bool>> {
+            models
+                .iter()
+                .find(|m| m.id == model_id)
+                .map(|m| m.supports_vision)
+        };
+        // A listing from the exact provider is final, even when it says "unknown".
+        if let Some(pid) = provider_id
+            && let Some(support) = self
+                .model_catalog_by_provider
+                .lock()
+                .ok()
+                .and_then(|map| find(map.get(&pid)?))
+        {
+            return support;
+        }
+        self.model_catalog
+            .lock()
+            .ok()
+            .and_then(|map| find(map.get(&provider)?))
+            .flatten()
+    }
+
     pub(super) async fn emit_providers_updated(self: &Arc<Self>) {
         let gen_before = self
             .provider_cache

@@ -717,7 +717,7 @@ fn composer_context_gauge_reacts_to_model_switch_and_surfaces_compact_branch_chi
         display_name: "Tiny 8K Local".into(),
         context_window: 8_000,
         max_output_tokens: 2_048,
-        supports_vision: false,
+        supports_vision: Some(false),
         supports_tools: false,
         supports_reasoning: false,
         pricing: Some(shale_core::ModelPricing::free()),
@@ -798,4 +798,140 @@ fn composer_context_gauge_reacts_to_model_switch_and_surfaces_compact_branch_chi
             .any(|cmd| matches!(cmd, AppCommand::CompactBranch { .. })),
         "clicking Compact branch chip must emit AppCommand::CompactBranch"
     );
+}
+
+/// Chat state with one staged PNG and `model-under-test` selected on Ollama, whose catalog
+/// entry reports `supports_vision`. `sees-images` is a vision model to switch to.
+fn state_with_staged_image(supports_vision: Option<bool>) -> shale_ui::ShaleUiState {
+    let model = |id: &str, supports_vision| shale_core::ModelInfo {
+        id: id.into(),
+        provider_kind: ProviderKind::Ollama,
+        display_name: id.into(),
+        context_window: 128_000,
+        max_output_tokens: 4_096,
+        supports_vision,
+        supports_tools: false,
+        supports_reasoning: false,
+        pricing: Some(shale_core::ModelPricing::free()),
+    };
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(shale_core::ConversationTree::new(
+        shale_core::Conversation::new("Images"),
+    ));
+    state.models = vec![
+        model("model-under-test", supports_vision),
+        model("sees-images", Some(true)),
+    ];
+    state.models_by_provider_id.clear();
+    state.select_model(ProviderKind::Ollama, "model-under-test");
+    state.composer_attachments = vec![shale_core::Attachment {
+        id: shale_core::AttachmentId::new(),
+        name: "shot.png".into(),
+        mime_type: "image/png".into(),
+        kind: shale_core::AttachmentKind::Image,
+        size_bytes: 8,
+        path: None,
+        data_base64: Some("iVBORw0KGgo=".into()),
+    }];
+    state
+}
+
+fn sent_attachment_counts(commands: &std::sync::Mutex<Vec<AppCommand>>) -> Vec<usize> {
+    commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|cmd| match cmd {
+            AppCommand::SendMessage { attachments, .. } => Some(attachments.len()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[gpui_kit::test]
+fn text_only_model_holds_send_with_images_until_they_are_dropped(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, state_with_staged_image(Some(false)));
+    cx.update_window(handle.into(), |_, window, cx| {
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| s.set_value("What is this?", window, cx));
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("composer-att-0").label(),
+            Some("shot.png (not supported by this model)")
+        );
+        assert!(
+            window
+                .try_find("composer-text-only-images-banner")
+                .is_none()
+        );
+
+        window.click("composer-send-btn", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("composer-text-only-images-banner")
+                .is_some()
+        );
+        assert!(sent_attachment_counts(&commands).is_empty());
+        assert_eq!(composer.read(cx).value().as_ref(), "What is this?");
+        assert_eq!(view.read(cx).state().composer_attachments.len(), 1);
+
+        window.click("composer-images-drop", cx);
+        window.render_frame(cx);
+        assert_eq!(sent_attachment_counts(&commands), [0]);
+        assert!(view.read(cx).state().composer_attachments.is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn held_image_send_goes_through_after_switching_to_a_vision_model(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, state_with_staged_image(Some(false)));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("composer-send-btn", cx);
+        window.render_frame(cx);
+        window.click("composer-images-switch-model", cx);
+        window.render_frame(cx);
+
+        // Only the vision model carries the badge in the picker.
+        let options = view.read(cx).state().model_picker_options();
+        assert_eq!(options.len(), 2);
+        for (idx, option) in options.iter().enumerate() {
+            assert_eq!(
+                window
+                    .try_find(format!("model-picker-vision-{idx}"))
+                    .is_some(),
+                option.model_id == "sees-images"
+            );
+        }
+        let vision_idx = options
+            .iter()
+            .position(|o| o.model_id == "sees-images")
+            .unwrap();
+        window.click(format!("model-picker-option-{vision_idx}"), cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("composer-text-only-images-banner")
+                .is_none()
+        );
+        assert_eq!(window.find("composer-att-0").label(), Some("shot.png"));
+
+        window.click("composer-send-btn", cx);
+        assert_eq!(sent_attachment_counts(&commands), [1]);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn unknown_vision_support_never_blocks_images(cx: &mut TestAppContext) {
+    let (handle, _view, commands) = mount_window(cx, state_with_staged_image(None));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("composer-att-0").label(), Some("shot.png"));
+        window.click("composer-send-btn", cx);
+        assert_eq!(sent_attachment_counts(&commands), [1]);
+    })
+    .unwrap();
 }

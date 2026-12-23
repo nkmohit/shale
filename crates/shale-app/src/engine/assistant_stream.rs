@@ -6,8 +6,8 @@ use std::time::Instant;
 use futures::StreamExt as _;
 use serde_json::Value;
 use shale_core::{
-    ConversationId, CoreEvent, Message, MessageStatus, ModelParams, NotificationLevel, ProviderId,
-    ProviderKind, ResponseLatency, Role, TokenUsage,
+    AttachmentKind, ConversationId, CoreEvent, Message, MessageStatus, ModelParams,
+    NotificationLevel, ProviderId, ProviderKind, ResponseLatency, Role, TokenUsage,
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
@@ -34,6 +34,36 @@ pub(super) struct AssistantStreamParams {
     pub(super) model_id: String,
     pub(super) params: ModelParams,
     pub(super) use_knowledge: bool,
+}
+
+/// Replaces every image attachment in `history` with a short text note and returns how many
+/// were replaced. Used for text-only models, which reject or silently ignore image parts.
+///
+/// Only the outgoing copy is changed. Stored messages keep their images, so switching back to
+/// a vision model sends them again.
+fn omit_images_for_text_only_model(history: &mut [Message]) -> usize {
+    let mut omitted = 0;
+    for message in history {
+        let mut notes = Vec::new();
+        message.attachments.retain(|attachment| {
+            let is_image = attachment.kind == AttachmentKind::Image;
+            if is_image {
+                notes.push(format!(
+                    "[Image \"{}\" omitted: this model does not accept images.]",
+                    attachment.name
+                ));
+            }
+            !is_image
+        });
+        omitted += notes.len();
+        for note in notes {
+            if !message.content.is_empty() {
+                message.content.push_str("\n\n");
+            }
+            message.content.push_str(&note);
+        }
+    }
+    omitted
 }
 
 async fn checkpoint_stream_progress(
@@ -227,6 +257,23 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         }
 
         let effective_provider_id = Some(resolved_cfg.id);
+        // Images are replayed with the whole branch, so one image from an earlier vision turn
+        // would otherwise make every later turn on a text-only model fail.
+        if state.cached_vision_support(effective_provider_id, provider_kind, &model_id)
+            == Some(false)
+        {
+            let omitted = omit_images_for_text_only_model(&mut history);
+            if omitted > 0 {
+                state.notify(
+                    NotificationLevel::Warning,
+                    "Images Not Sent",
+                    format!(
+                        "{model_id} does not accept images, so {omitted} image(s) in this \
+                         conversation were left out of the request."
+                    ),
+                );
+            }
+        }
         let mut replay_state: HashMap<String, Value> = HashMap::new();
         let mut last_persist = Instant::now();
         let max_rounds = state.config.max_tool_rounds.max(1);

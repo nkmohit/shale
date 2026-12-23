@@ -905,6 +905,79 @@ impl ShaleRootView {
             );
         }
 
+        let images_unsupported = self.state.staged_images_unsupported();
+        if self.state.pending_text_only_images_confirm && images_unsupported {
+            let has_other_content = !self.composer_input.read(cx).value().trim().is_empty()
+                || attachments.iter().any(|a| a.kind != AttachmentKind::Image);
+            card = card.child(
+                h_flex()
+                    .id("composer-text-only-images-banner")
+                    .test_support()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .bg(p.warning.opacity(0.10))
+                    .border_b_1()
+                    .border_color(p.warning.opacity(0.35))
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.warning)
+                            .truncate()
+                            .child(format!(
+                                "{} does not accept images.",
+                                self.state.active_model_short_name()
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .flex_shrink_0()
+                            .child(
+                                Button::new("composer-images-switch-model")
+                                    .outline()
+                                    .xsmall()
+                                    .label("Switch model")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_model_picker(
+                                            crate::state::ModelPickerTarget::ActiveChat,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("composer-images-drop")
+                                    .outline()
+                                    .xsmall()
+                                    .label(if has_other_content {
+                                        "Send without images"
+                                    } else {
+                                        "Remove images"
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.send_without_unsupported_images(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("composer-images-cancel")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.pending_text_only_images_confirm = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+        }
+
         // Context chips: local knowledge folder pills + pending URL pills + attached files
         if !attachments.is_empty() || !knowledge_folders.is_empty() || !pending_urls.is_empty() {
             let mut chip_row = h_flex().px(px(12.)).pt(px(10.)).gap(px(6.)).flex_wrap();
@@ -1013,8 +1086,15 @@ impl ShaleRootView {
                 let is_snippet =
                     att.kind == AttachmentKind::TextSnippet && att.data_base64.is_some();
                 let is_previewed = preview_attachment_id == Some(att_id);
+                let is_unsupported = images_unsupported && att.kind == AttachmentKind::Image;
+                let chip_label = if is_unsupported {
+                    format!("{name} (not supported by this model)")
+                } else {
+                    name.clone()
+                };
                 let kind_icon =
                     match att.kind {
+                        AttachmentKind::Image if is_unsupported => IconName::TriangleAlert,
                         AttachmentKind::Image => IconName::Palette,
                         AttachmentKind::TextSnippet => {
                             if att.path.as_deref().is_some_and(|u| {
@@ -1033,19 +1113,26 @@ impl ShaleRootView {
                     h_flex()
                         .id(SharedString::from(format!("composer-att-{idx}")))
                         .test_support()
-                        .aria_label(name.clone())
+                        .aria_label(chip_label)
+                        .when(is_unsupported, |chip| {
+                            chip.tooltip(text_tooltip("The selected model does not accept images"))
+                        })
                         .cursor_pointer()
                         .h(px(24.))
                         .px(px(8.))
                         .gap(px(6.))
                         .rounded(px(6.))
-                        .bg(if is_previewed {
+                        .bg(if is_unsupported {
+                            p.warning.opacity(0.12)
+                        } else if is_previewed {
                             p.primary.opacity(0.12)
                         } else {
                             p.elevated
                         })
                         .border_1()
-                        .border_color(if is_previewed {
+                        .border_color(if is_unsupported {
+                            p.warning.opacity(0.45)
+                        } else if is_previewed {
                             p.primary.opacity(0.45)
                         } else {
                             p.border_subtle
@@ -1061,7 +1148,9 @@ impl ShaleRootView {
                             }
                             cx.notify();
                         }))
-                        .child(Icon::new(kind_icon).xsmall().text_color(if is_previewed {
+                        .child(Icon::new(kind_icon).xsmall().text_color(if is_unsupported {
+                            p.warning
+                        } else if is_previewed {
                             p.primary
                         } else {
                             p.muted_foreground

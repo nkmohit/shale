@@ -617,6 +617,8 @@ pub struct ModelPickerOption {
     pub display_name: String,
     pub is_configured: bool,
     pub status_label: &'static str,
+    /// Image input support, or `None` when unknown.
+    pub supports_vision: Option<bool>,
 }
 
 /// Ephemeral state for the Spotlight-style Quick Ask overlay or dedicated window.
@@ -1678,6 +1680,8 @@ pub struct ShaleUiState {
     pub confirm_over_budget_send: bool,
     pub context_budget_popover_open: bool,
     pub pending_over_budget_confirm: bool,
+    /// A send was held because the active model is known not to accept the staged images.
+    pub pending_text_only_images_confirm: bool,
     pub pending_arena_over_budget_confirm: bool,
     pub compaction_in_progress: bool,
     pub compacting_conversation_id: Option<ConversationId>,
@@ -1831,6 +1835,7 @@ impl Default for ShaleUiState {
             confirm_over_budget_send: false,
             context_budget_popover_open: false,
             pending_over_budget_confirm: false,
+            pending_text_only_images_confirm: false,
             pending_arena_over_budget_confirm: false,
             compaction_in_progress: false,
             compacting_conversation_id: None,
@@ -2445,6 +2450,34 @@ impl ShaleUiState {
             .or_else(|| self.models.iter().find(|m| m.id == self.active_model_id))
     }
 
+    /// Returns whether the active model accepts images, or `None` when unknown.
+    ///
+    /// Prefers the listing of the exact provider instance, because two OpenAI-compatible
+    /// providers can expose the same model id with different capabilities.
+    #[must_use]
+    pub fn active_model_vision_support(&self) -> Option<bool> {
+        self.active_provider_id
+            .and_then(|pid| self.models_by_provider_id.get(&pid))
+            .and_then(|models| models.iter().find(|m| m.id == self.active_model_id))
+            .or_else(|| {
+                self.models.iter().find(|m| {
+                    m.id == self.active_model_id && m.provider_kind == self.active_provider
+                })
+            })
+            .and_then(|m| m.supports_vision)
+    }
+
+    /// Returns `true` when images are staged and the active model is known to be text-only.
+    /// Models with unknown vision support never count as text-only.
+    #[must_use]
+    pub fn staged_images_unsupported(&self) -> bool {
+        self.active_model_vision_support() == Some(false)
+            && self
+                .composer_attachments
+                .iter()
+                .any(|a| a.kind == AttachmentKind::Image)
+    }
+
     /// Returns a compact display label for the currently selected model.
     #[must_use]
     pub fn active_model_short_name(&self) -> String {
@@ -2542,6 +2575,7 @@ impl ShaleUiState {
         self.active_provider_id = provider_id;
         self.active_provider = provider;
         self.active_model_id = model_id.into();
+        self.pending_text_only_images_confirm = false;
         self.sync_quick_ask_model();
     }
 
@@ -4580,6 +4614,7 @@ impl ShaleUiState {
              provider_label: String,
              model_id: String,
              display_name: String,
+             supports_vision: Option<bool>,
              skip_if_seen_kind: bool,
              readiness_override: Option<(bool, &'static str)>| {
                 if skip_if_seen_kind && seen_kind_model.contains(&(provider, model_id.clone())) {
@@ -4614,6 +4649,7 @@ impl ShaleUiState {
                         display_name,
                         is_configured,
                         status_label,
+                        supports_vision,
                     });
                 }
             };
@@ -4627,6 +4663,7 @@ impl ShaleUiState {
                         cfg.display_name.clone(),
                         model.id.clone(),
                         model.display_name.clone(),
+                        model.supports_vision,
                         false,
                         None,
                     );
@@ -4645,6 +4682,7 @@ impl ShaleUiState {
                             cfg.display_name.clone(),
                             model.id.clone(),
                             model.display_name.clone(),
+                            model.supports_vision,
                             false,
                             Some((true, "Local · Online")),
                         );
@@ -4659,6 +4697,7 @@ impl ShaleUiState {
                         cfg.display_name.clone(),
                         model.id.clone(),
                         model.display_name.clone(),
+                        model.supports_vision,
                         true,
                         None,
                     );
@@ -4690,6 +4729,7 @@ impl ShaleUiState {
                     provider_label.clone(),
                     model.id.clone(),
                     model.display_name.clone(),
+                    model.supports_vision,
                     true,
                     Some((true, "Local · Online")),
                 );
@@ -4712,6 +4752,7 @@ impl ShaleUiState {
                 provider_label,
                 model.id.clone(),
                 model.display_name.clone(),
+                model.supports_vision,
                 true,
                 None,
             );
@@ -6739,7 +6780,7 @@ mod tests {
             provider_kind,
             context_window: 128_000,
             max_output_tokens: 8_192,
-            supports_vision: false,
+            supports_vision: Some(false),
             supports_tools: true,
             supports_reasoning: false,
             pricing: None,
@@ -7059,7 +7100,7 @@ mod tests {
                 provider_kind: ProviderKind::OpenAiCompatible,
                 context_window: 200_000,
                 max_output_tokens: 8_192,
-                supports_vision: true,
+                supports_vision: Some(true),
                 supports_tools: true,
                 supports_reasoning: false,
                 pricing: None,
@@ -7105,7 +7146,7 @@ mod tests {
                 provider_kind: ProviderKind::OpenAiCompatible,
                 context_window: 32_768,
                 max_output_tokens: 4_096,
-                supports_vision: false,
+                supports_vision: Some(false),
                 supports_tools: true,
                 supports_reasoning: false,
                 pricing: None,
@@ -7149,7 +7190,7 @@ mod tests {
             provider_kind: ProviderKind::Ollama,
             context_window: 128_000,
             max_output_tokens: 4_096,
-            supports_vision: false,
+            supports_vision: Some(false),
             supports_tools: true,
             supports_reasoning: false,
             pricing: None,
@@ -7440,7 +7481,7 @@ mod tests {
                 provider_kind: ProviderKind::OpenAi,
                 context_window: 128_000,
                 max_output_tokens: 4_096,
-                supports_vision: false,
+                supports_vision: Some(false),
                 supports_tools: true,
                 supports_reasoning: false,
                 pricing: None,

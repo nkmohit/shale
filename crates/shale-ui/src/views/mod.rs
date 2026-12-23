@@ -5071,6 +5071,22 @@ impl ShaleRootView {
         self.submit_composer_inner(true, window, cx);
     }
 
+    /// Drops the staged images the active text-only model cannot read, then sends the rest.
+    /// With nothing else to send, only the images are removed.
+    pub(crate) fn send_without_unsupported_images(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.pending_text_only_images_confirm = false;
+        self.state
+            .composer_attachments
+            .retain(|a| a.kind != AttachmentKind::Image);
+        self.state.preview_attachment_id = None;
+        self.submit_composer_inner(false, window, cx);
+        cx.notify();
+    }
+
     fn submit_composer_inner(
         &mut self,
         bypass_budget_confirm: bool,
@@ -5081,6 +5097,13 @@ impl ShaleRootView {
         if content.is_empty() && self.state.composer_attachments.is_empty() {
             return;
         }
+        // Checked before the budget so that confirming the budget cannot skip it.
+        if self.state.staged_images_unsupported() {
+            self.state.pending_text_only_images_confirm = true;
+            cx.notify();
+            return;
+        }
+        self.state.pending_text_only_images_confirm = false;
         if !bypass_budget_confirm
             && self.state.confirm_over_budget_send
             && !self.state.active_provider.is_local()
@@ -5801,6 +5824,7 @@ impl Render for ShaleRootView {
                     || this.state.preview_attachment_id.is_some()
                     || this.state.context_budget_popover_open
                     || this.state.pending_over_budget_confirm
+                    || this.state.pending_text_only_images_confirm
                     || this.state.pending_arena_over_budget_confirm
                     || this.state.creating_folder
                     || this.state.renaming_folder_id.is_some()
@@ -5819,6 +5843,7 @@ impl Render for ShaleRootView {
                 this.state.preview_attachment_id = None;
                 this.state.context_budget_popover_open = false;
                 this.state.pending_over_budget_confirm = false;
+                this.state.pending_text_only_images_confirm = false;
                 this.state.pending_arena_over_budget_confirm = false;
                 if !had_modal_overlay && this.active_prompt_vars.is_some() {
                     this.active_prompt_vars = None;
