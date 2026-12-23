@@ -14,6 +14,7 @@ use reqwest::dns::Resolve;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, redirect};
 use serde_json::Value;
+use shale_core::mcp::strip_redacted_query;
 use shale_net::{
     DnsProxyGuard, PreflightError, ProxyCheck, SystemDnsResolver, SystemProxySnapshot,
     authority_has_at, has_control_chars, is_blocked_host, is_loopback_host, proxy_host,
@@ -257,6 +258,8 @@ impl HttpTransport {
             ));
         }
         let trimmed = raw_url.trim();
+        // A saved query that could not be read arrives as a redaction marker.
+        let trimmed = strip_redacted_query(trimmed).unwrap_or(trimmed);
         let url = Url::parse(trimmed)
             .map_err(|_| McpError::InvalidConfig("server URL is not a valid URL".into()))?;
         if !matches!(url.scheme(), "http" | "https") {
