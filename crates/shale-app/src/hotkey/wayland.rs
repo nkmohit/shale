@@ -3,12 +3,10 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-pub use crate::portal_dbus::LinuxDbusPortalTransport;
-
 use super::{
     BackendAvailability, BackendKind, BoundPortalShortcut, GlobalShortcut, HotkeyAction,
-    HotkeyBackend, HotkeyError, HotkeyEvent, HotkeyEventSink, Platform, PortalRequest,
-    RegisteredShortcut, ShortcutBinding, XdgPortalSession,
+    HotkeyBackend, HotkeyError, HotkeyEvent, HotkeyEventSink, LinuxDbusPortalTransport, Platform,
+    PortalRequest, RegisteredShortcut, ShortcutBinding, XdgPortalSession,
 };
 
 // ---------------------------------------------------------------------------
