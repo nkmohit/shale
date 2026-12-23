@@ -17,9 +17,10 @@ use super::retrieval::{
     sanitize_fts_or_query, scan_semantic_vector_candidates, scan_vector_candidates,
 };
 use super::{
-    CitedPassage, KnowledgeEmbedder, KnowledgeRetrievalMode, KnowledgeSearchResult,
-    MAX_EXCERPT_CHARS, MAX_VECTOR_FALLBACK_SCAN, MIN_SEMANTIC_SIMILARITY, MIN_VECTOR_SIMILARITY,
-    RRF_K, VECTOR_FULL_SCAN_THRESHOLD, elapsed_ms, truncate_with_ellipsis,
+    CitedPassage, HASHED_WEIGHT, KnowledgeEmbedder, KnowledgeRetrievalMode, KnowledgeSearchResult,
+    LEXICAL_MODE_FTS_WEIGHT, MAX_EXCERPT_CHARS, MAX_VECTOR_FALLBACK_SCAN, MIN_RANKED_SIMILARITY,
+    MIN_SEMANTIC_SIMILARITY, MIN_VECTOR_SIMILARITY, RRF_K, SEMANTIC_MODE_FTS_WEIGHT,
+    SEMANTIC_WEIGHT, VECTOR_FULL_SCAN_THRESHOLD, elapsed_ms, truncate_with_ellipsis,
 };
 
 impl Store {
@@ -373,56 +374,8 @@ impl Store {
                 }
             }
 
-            // Stage 3: Reciprocal Rank Fusion (BM25 rank + cosine similarity rank).
-            let mut vec_ranked: Vec<(i64, f32)> = candidates
-                .iter()
-                .map(|(&rowid, c)| (rowid, c.cosine_sim))
-                .collect();
-            vec_ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-            let mut vec_rank_map: HashMap<i64, usize> = HashMap::with_capacity(vec_ranked.len());
-            for (idx, (rowid, _)) in vec_ranked.iter().enumerate() {
-                vec_rank_map.insert(*rowid, idx + 1);
-            }
-
-            let use_semantic = active_semantic.is_some();
-            let mut scored: Vec<(f32, CandidateChunk)> = candidates
-                .into_iter()
-                .filter_map(|(rowid, cand)| {
-                    if cand.fts_rank.is_none() {
-                        let min_sim = if cand.is_semantic {
-                            MIN_SEMANTIC_SIMILARITY
-                        } else {
-                            MIN_VECTOR_SIMILARITY
-                        };
-                        if cand.cosine_sim < min_sim {
-                            return None;
-                        }
-                    }
-                    let rrf_fts = cand
-                        .fts_rank
-                        .map_or(0.0_f32, |r| 1.0_f32 / (RRF_K + r as f32));
-                    let rrf_vec = if cand.cosine_sim > 0.05 {
-                        vec_rank_map
-                            .get(&rowid)
-                            .map_or(0.0_f32, |&r| 1.0_f32 / (RRF_K + r as f32))
-                    } else {
-                        0.0
-                    };
-                    let score = if use_semantic {
-                        0.45 * rrf_fts + 0.55 * rrf_vec + 0.05 * cand.cosine_sim.max(0.0_f32)
-                    } else {
-                        0.60 * rrf_fts + 0.40 * rrf_vec + 0.02 * cand.cosine_sim.max(0.0_f32)
-                    };
-                    Some((score, cand))
-                })
-                .collect();
-
-            scored.sort_by(|(sa, ca), (sb, cb)| {
-                sb.total_cmp(sa)
-                    .then_with(|| ca.relative_path.cmp(&cb.relative_path))
-                    .then_with(|| ca.start_line.cmp(&cb.start_line))
-            });
+            // Stage 3: Weighted Reciprocal Rank Fusion.
+            let mut scored = fuse_candidates(candidates, active_semantic.is_some());
             scored.truncate(top_k);
 
             let passages = scored
@@ -455,4 +408,79 @@ impl Store {
             retrieval_mode,
         })
     }
+}
+
+/// Assigns 1-based ranks by descending cosine similarity to the candidates
+/// whose similarity comes from the requested source.
+///
+/// Neural and feature-hashed cosines are on different scales, so each source
+/// needs its own list: a value of 0.4 can be a strong match in one and noise in
+/// the other.
+fn similarity_ranks(
+    candidates: &HashMap<i64, CandidateChunk>,
+    is_semantic: bool,
+) -> HashMap<i64, usize> {
+    let mut ranked: Vec<(i64, f32)> = candidates
+        .iter()
+        .filter(|(_, cand)| {
+            cand.is_semantic == is_semantic && cand.cosine_sim > MIN_RANKED_SIMILARITY
+        })
+        .map(|(&rowid, cand)| (rowid, cand.cosine_sim))
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (rowid, _))| (rowid, idx + 1))
+        .collect()
+}
+
+/// Fuses the BM25, neural and feature-hashed rankings with weighted Reciprocal
+/// Rank Fusion and returns the surviving candidates, best first.
+///
+/// Raw cosine must never be added to the score: neighbouring RRF ranks differ
+/// by less than 0.0003, so even a small multiple of a cosine would decide the
+/// order on its own. It only breaks exact score ties.
+pub(super) fn fuse_candidates(
+    candidates: HashMap<i64, CandidateChunk>,
+    semantic_active: bool,
+) -> Vec<(f32, CandidateChunk)> {
+    let fts_weight = if semantic_active {
+        SEMANTIC_MODE_FTS_WEIGHT
+    } else {
+        LEXICAL_MODE_FTS_WEIGHT
+    };
+    let semantic_ranks = similarity_ranks(&candidates, true);
+    let hashed_ranks = similarity_ranks(&candidates, false);
+    let reciprocal_rank =
+        |rank: Option<usize>| rank.map_or(0.0_f32, |r| 1.0_f32 / (RRF_K + r as f32));
+
+    let mut scored: Vec<(f32, CandidateChunk)> = candidates
+        .into_iter()
+        .filter_map(|(rowid, cand)| {
+            let (min_similarity, similarity_weight, ranks) = if cand.is_semantic {
+                (MIN_SEMANTIC_SIMILARITY, SEMANTIC_WEIGHT, &semantic_ranks)
+            } else {
+                (MIN_VECTOR_SIMILARITY, HASHED_WEIGHT, &hashed_ranks)
+            };
+            if cand.fts_rank.is_none() && cand.cosine_sim < min_similarity {
+                return None;
+            }
+            let score = fts_weight * reciprocal_rank(cand.fts_rank)
+                + similarity_weight * reciprocal_rank(ranks.get(&rowid).copied());
+            Some((score, cand))
+        })
+        .collect();
+
+    scored.sort_by(|(score_a, a), (score_b, b)| {
+        score_b
+            .total_cmp(score_a)
+            // Group by similarity source first: comparing a neural cosine with
+            // a feature-hashed one is meaningless.
+            .then_with(|| b.is_semantic.cmp(&a.is_semantic))
+            .then_with(|| b.cosine_sim.total_cmp(&a.cosine_sim))
+            .then_with(|| a.relative_path.cmp(&b.relative_path))
+            .then_with(|| a.start_line.cmp(&b.start_line))
+    });
+    scored
 }

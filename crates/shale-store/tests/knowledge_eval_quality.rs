@@ -3,7 +3,8 @@
 //! Measures Recall@5, MRR, nDCG@10, citation validity, negative-query
 //! rejection, and p95 latency across 6 query categories:
 //! exact keyword, code identifier, conceptual, paraphrased, multilingual/CJK,
-//! and negative (no relevant document).
+//! and negative (no relevant document). A second corpus measures exact code
+//! identifier lookups against semantically close prose distractors (#458).
 
 use std::fs;
 use std::sync::Arc;
@@ -226,6 +227,56 @@ fn build_eval_corpus(root: &std::path::Path) {
         ),
     ];
 
+    write_corpus(root, &docs);
+}
+
+/// Each definition names the queried identifier but also touches other topics,
+/// so its embedding is diluted. The two prose documents per definition stay on
+/// the identifier's topic without ever containing the identifier itself, so
+/// they have the higher semantic similarity and no exact BM25 match.
+fn build_identifier_corpus(root: &std::path::Path) {
+    let docs: [(&str, &str); 9] = [
+        (
+            "src/tree_ops.rs",
+            "pub fn switch_sibling_branch(node_id: u64) -> Option<u64> {\n    // Runs in one SQLite WAL checkpoint; no credential or secret is zeroized here.\n    Some(node_id)\n}\n",
+        ),
+        (
+            "docs/tree_overview.md",
+            "# Alternate replies\n\nPicking another sibling moves the reader to a different branch.\n",
+        ),
+        (
+            "docs/tree_faq.md",
+            "# Reply navigation\n\nEvery branch keeps its sibling order when the reader steps left or right.\n",
+        ),
+        (
+            "src/grants.rs",
+            "pub fn revoke_schema_permission(tool: &str) {\n    // Streaming chunk frame handling and DNS redirect loopback checks happen elsewhere.\n    drop(tool);\n}\n",
+        ),
+        (
+            "docs/grants_overview.md",
+            "# Grant lifetime\n\nA permission ends as soon as the live schema differs from the stored one.\n",
+        ),
+        (
+            "docs/grants_faq.md",
+            "# Why was I asked again?\n\nThe schema changed, so the earlier permission no longer applies.\n",
+        ),
+        (
+            "src/net_guard.ts",
+            "export function redirectLoopbackGuard(url: string): boolean {\n  // Independent of SQLite WAL checkpoint state and of the keychain secret credential.\n  return url.length > 0;\n}\n",
+        ),
+        (
+            "docs/net_overview.md",
+            "# Outbound requests\n\nA redirect that ends on a loopback address is refused.\n",
+        ),
+        (
+            "docs/net_faq.md",
+            "# Blocked addresses\n\nLoopback targets are rejected even when reached through a redirect.\n",
+        ),
+    ];
+    write_corpus(root, &docs);
+}
+
+fn write_corpus(root: &std::path::Path, docs: &[(&str, &str)]) {
     for (rel, content) in docs {
         let path = root.join(rel);
         if let Some(parent) = path.parent() {
@@ -233,6 +284,20 @@ fn build_eval_corpus(root: &std::path::Path) {
         }
         fs::write(&path, content).expect("write eval doc");
     }
+}
+
+fn identifier_queries() -> Vec<EvalQuery> {
+    let code_query = |query, relevant_docs| EvalQuery {
+        category: QueryCategory::CodeIdentifier,
+        query,
+        relevant_docs,
+    };
+    vec![
+        code_query("switch_sibling_branch", &["src/tree_ops.rs"]),
+        code_query("where is switch_sibling_branch", &["src/tree_ops.rs"]),
+        code_query("revoke_schema_permission", &["src/grants.rs"]),
+        code_query("redirectLoopbackGuard", &["src/net_guard.ts"]),
+    ]
 }
 
 fn eval_queries() -> Vec<EvalQuery> {
@@ -550,4 +615,39 @@ fn labeled_rag_eval_measures_recall_mrr_ndcg_and_semantic_lift() {
         semantic.negative_rejection_rate,
         lexical.negative_rejection_rate
     );
+}
+
+#[test]
+fn exact_identifier_queries_outrank_semantically_close_distractors() {
+    let dir = TempDir::new().expect("tempdir");
+    build_identifier_corpus(dir.path());
+
+    let store = Store::open_in_memory(Arc::new(MemorySecretStore::new())).expect("in-memory store");
+    let folder = store
+        .add_knowledge_folder("Identifier Corpus", dir.path())
+        .expect("add folder");
+    let embedder = ConceptClusterEmbedder;
+    store
+        .index_knowledge_folder_with_embedder(&folder.id, Some(&embedder))
+        .expect("index with embedder");
+
+    let queries = identifier_queries();
+    let lexical = evaluate_mode(&store, &folder.id, &queries, None);
+    let semantic = evaluate_mode(&store, &folder.id, &queries, Some(&embedder));
+    let summaries = [("lexical", &lexical), ("semantic", &semantic)];
+    for (mode, summary) in summaries {
+        println!(
+            "RAG_EVAL identifiers {mode}: Recall@5={:.3} MRR={:.3} nDCG@10={:.3}",
+            summary.recall_at_5, summary.mrr, summary.ndcg_at_10
+        );
+    }
+
+    // MRR is 1.0 only when the definition is the first result for every query.
+    for (mode, summary) in summaries {
+        assert!(
+            (summary.mrr - 1.0).abs() < 1e-9,
+            "{mode} mode ranked a distractor above an exact identifier hit: MRR {:.3}",
+            summary.mrr
+        );
+    }
 }

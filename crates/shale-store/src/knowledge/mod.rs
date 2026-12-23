@@ -92,6 +92,17 @@ const MAX_EXCERPT_CHARS: usize = 4_000;
 
 /// RRF smoothing constant (`1 / (RRF_K + rank)`).
 const RRF_K: f32 = 60.0;
+/// RRF weight of the BM25 list when neural semantic retrieval is active.
+const SEMANTIC_MODE_FTS_WEIGHT: f32 = 0.45;
+/// RRF weight of the BM25 list in the built-in lexical mode.
+const LEXICAL_MODE_FTS_WEIGHT: f32 = 0.60;
+/// RRF weight of the neural semantic similarity list.
+const SEMANTIC_WEIGHT: f32 = 0.55;
+/// RRF weight of the feature-hashed similarity list. In semantic mode this list
+/// only holds chunks that have no vector for the active model yet.
+const HASHED_WEIGHT: f32 = 0.40;
+/// Cosine similarity a candidate must exceed to appear in a similarity list.
+const MIN_RANKED_SIMILARITY: f32 = 0.05;
 /// Minimum cosine similarity required for a pure lexical-vector (non-FTS5) hit.
 const MIN_VECTOR_SIMILARITY: f32 = 0.20;
 /// Minimum cosine similarity required for a pure neural-semantic (non-FTS5) hit.
