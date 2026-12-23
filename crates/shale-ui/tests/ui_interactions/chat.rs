@@ -302,6 +302,333 @@ fn native_mermaid_sequence_and_state_diagrams_render_cleanly(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn issue_355_wide_mermaid_shows_complete_first_node_at_900x600_scrolls_to_end_and_survives_resize(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings(cx);
+    });
+
+    let mut state = shale_ui::demo_math_mermaid_state();
+    state.sidebar_collapsed = false;
+
+    let mut content = None;
+    let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+        let view = cx.new(|cx| ShaleRootView::with_state(state, Arc::new(|_| {}), window, cx));
+        content = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = content.expect("root view mounted");
+    let win: gpui_kit::AnyWindowHandle = handle.into();
+
+    // 1. Initial paint at 900x600 with sidebar open: first node ("User Prompt") must be
+    //    completely visible (never left-cropped), scroll affordance must be shown, and
+    //    the last node ("Cited Context") overflows to the right.
+    let scroll_center = cx
+        .update_window(win, |_, window, cx| {
+            let scroller = view.read(cx).scroller().clone();
+            scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+            window.render_frame(cx);
+
+            assert!(
+                window.try_find("shale-sidebar").is_some(),
+                "sidebar should be open in 900x600 repro"
+            );
+            assert!(
+                window.try_find("mermaid-scroll-hint-r1-b5").is_some(),
+                "overflowing Mermaid diagram at 900x600 should display a horizontal scroll hint"
+            );
+
+            let viewport = window.find("mermaid-scroll-r1-b5").bounds();
+            let first = window.find("mermaid-node-r1-b5-0");
+            let last = window.find("mermaid-node-r1-b5-5");
+            assert_eq!(first.label(), Some("User Prompt"));
+            assert_eq!(last.label(), Some("Cited Context"));
+
+            let first_b = first.bounds();
+            let last_b = last.bounds();
+            assert!(
+                first_b.left() >= viewport.left() && first_b.right() <= viewport.right(),
+                "start node must be 100% visible on initial paint at 900x600 (first={first_b:?}, viewport={viewport:?})"
+            );
+            assert!(
+                last_b.right() > viewport.right(),
+                "wide LR flowchart should overflow to the right at 900x600 before scrolling (last={last_b:?}, viewport={viewport:?})"
+            );
+            viewport.center()
+        })
+        .unwrap();
+
+    // 2. Scroll horizontally to the right -> last node ("Cited Context") becomes 100% visible.
+    {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win, cx);
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: scroll_center,
+            delta: gpui::ScrollDelta::Pixels(point(px(-400.), px(0.))),
+            ..Default::default()
+        });
+    }
+    cx.update_window(win, |_, window, cx| {
+        window.render_frame(cx);
+        let viewport = window.find("mermaid-scroll-r1-b5").bounds();
+        let last_b = window.find("mermaid-node-r1-b5-5").bounds();
+        assert!(
+            last_b.left() >= viewport.left() && last_b.right() <= viewport.right(),
+            "end node must be 100% reachable by horizontal scrolling (last={last_b:?}, viewport={viewport:?})"
+        );
+    })
+    .unwrap();
+
+    // 3. Scroll horizontally back to the left -> first node ("User Prompt") is 100% visible again.
+    {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win, cx);
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: scroll_center,
+            delta: gpui::ScrollDelta::Pixels(point(px(400.), px(0.))),
+            ..Default::default()
+        });
+    }
+    cx.update_window(win, |_, window, cx| {
+        window.render_frame(cx);
+        let viewport = window.find("mermaid-scroll-r1-b5").bounds();
+        let first_b = window.find("mermaid-node-r1-b5-0").bounds();
+        assert!(
+            first_b.left() >= viewport.left() && first_b.right() <= viewport.right(),
+            "scrolling back left must restore the complete start node (first={first_b:?}, viewport={viewport:?})"
+        );
+    })
+    .unwrap();
+
+    // 4. Resize to 1440x900 -> full diagram fits cleanly with both endpoints visible and no hint.
+    cx.simulate_window_resize(win, size(px(1440.), px(900.)));
+    cx.update_window(win, |_, window, cx| {
+        window.render_frame(cx);
+        let viewport = window.find("mermaid-scroll-r1-b5").bounds();
+        let first_b = window.find("mermaid-node-r1-b5-0").bounds();
+        let last_b = window.find("mermaid-node-r1-b5-5").bounds();
+        assert!(
+            first_b.left() >= viewport.left() && first_b.right() <= viewport.right(),
+            "start node must fit at 1440x900 (first={first_b:?}, viewport={viewport:?})"
+        );
+        assert!(
+            last_b.left() >= viewport.left() && last_b.right() <= viewport.right(),
+            "end node must fit at 1440x900 (last={last_b:?}, viewport={viewport:?})"
+        );
+        let left_margin: f32 = (first_b.left() - viewport.left()).into();
+        let right_margin: f32 = (viewport.right() - last_b.right()).into();
+        assert!(
+            (left_margin - right_margin).abs() <= 2.5,
+            "diagram that fits at 1440x900 should remain centered (left_margin={left_margin}, right_margin={right_margin})"
+        );
+        assert!(
+            window.try_find("mermaid-scroll-hint-r1-b5").is_none(),
+            "scroll hint should hide when the full diagram fits at 1440x900"
+        );
+    })
+    .unwrap();
+
+    // 5. Resize back down to 900x600 -> start node remains uncropped and scrolling still reaches end node.
+    cx.simulate_window_resize(win, size(px(900.), px(600.)));
+    let narrow_center_after = cx
+        .update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            let viewport = window.find("mermaid-scroll-r1-b5").bounds();
+            let first_b = window.find("mermaid-node-r1-b5-0").bounds();
+            assert!(
+                first_b.left() >= viewport.left() && first_b.right() <= viewport.right(),
+                "start node must stay uncropped after resizing back to 900x600 (first={first_b:?}, viewport={viewport:?})"
+            );
+            assert!(window.try_find("mermaid-scroll-hint-r1-b5").is_some());
+            viewport.center()
+        })
+        .unwrap();
+
+    {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win, cx);
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: narrow_center_after,
+            delta: gpui::ScrollDelta::Pixels(point(px(-400.), px(0.))),
+            ..Default::default()
+        });
+    }
+    cx.update_window(win, |_, window, cx| {
+        window.render_frame(cx);
+        let viewport = window.find("mermaid-scroll-r1-b5").bounds();
+        let last_b = window.find("mermaid-node-r1-b5-5").bounds();
+        assert!(
+            last_b.left() >= viewport.left() && last_b.right() <= viewport.right(),
+            "end node must remain reachable by scrolling after resizing back to 900x600 (last={last_b:?}, viewport={viewport:?})"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_355_medium_mermaid_scales_to_fit_and_extra_wide_diagram_scrolls_cleanly(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings(cx);
+    });
+
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Chat;
+    state.sidebar_collapsed = false;
+    let conv = Conversation::new("Mermaid Viewport Scaling");
+    let conv_id = conv.id;
+    let user = Message::user(conv_id, None, "Render medium and very wide flowcharts.");
+    let reply = concat!(
+        "Medium flowchart that scales to fit at 900x600:\n\n",
+        "```mermaid\n",
+        "flowchart LR\n",
+        "    In([Input Query]) --> Parse[Parser Step] --> Plan[Query Plan] --> Out([Result Set])\n",
+        "```\n\n",
+        "Very wide pipeline that stays readable and scrolls horizontally:\n\n",
+        "```mermaid\n",
+        "flowchart LR\n",
+        "    S1([Ingest]) --> S2[Tokenize] --> S3[Embed] --> S4[Index] --> S5[Search] --> S6[Rerank] --> S7[Verify] --> S8([Answer])\n",
+        "```"
+    );
+    let asst = Message::assistant(
+        conv_id,
+        Some(user.id),
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        reply,
+        MessageStatus::Complete,
+    );
+    let tree = ConversationTree::from_messages(conv, vec![user, asst]).expect("valid tree");
+    state.active_tree = Some(tree);
+
+    let mut content = None;
+    let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+        let view = cx.new(|cx| ShaleRootView::with_state(state, Arc::new(|_| {}), window, cx));
+        content = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = content.expect("root view mounted");
+    let win: gpui_kit::AnyWindowHandle = handle.into();
+
+    let wide_center = cx
+        .update_window(win, |_, window, cx| {
+            let scroller = view.read(cx).scroller().clone();
+            scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+            window.render_frame(cx);
+
+            // Medium flowchart (block 1): fits cleanly inside 900x600 without scrolling.
+            let med_vp = window.find("mermaid-scroll-r1-b1").bounds();
+            let med_first = window.find("mermaid-node-r1-b1-0").bounds();
+            let med_last = window.find("mermaid-node-r1-b1-3").bounds();
+            assert!(
+                med_first.left() >= med_vp.left() && med_first.right() <= med_vp.right(),
+                "medium diagram start node should fit without cropping (first={med_first:?}, vp={med_vp:?})"
+            );
+            assert!(
+                med_last.left() >= med_vp.left() && med_last.right() <= med_vp.right(),
+                "medium diagram end node should fit at readable scale without scrolling (last={med_last:?}, vp={med_vp:?})"
+            );
+            assert!(
+                window.try_find("mermaid-scroll-hint-r1-b1").is_none(),
+                "medium diagram that fits cleanly should not display a scroll hint"
+            );
+
+            // Extra-wide 8-stage pipeline (block 3): starts left-aligned with S1 completely visible.
+            let wide_vp = window.find("mermaid-scroll-r1-b3").bounds();
+            let wide_first = window.find("mermaid-node-r1-b3-0");
+            let wide_last = window.find("mermaid-node-r1-b3-7");
+            assert_eq!(wide_first.label(), Some("Ingest"));
+            assert_eq!(wide_last.label(), Some("Answer"));
+            let wf = wide_first.bounds();
+            let wl = wide_last.bounds();
+            assert!(
+                wf.left() >= wide_vp.left() && wf.right() <= wide_vp.right(),
+                "extra-wide diagram must show complete start node on first paint (first={wf:?}, vp={wide_vp:?})"
+            );
+            assert!(
+                wl.right() > wide_vp.right(),
+                "extra-wide diagram should overflow to the right before scrolling (last={wl:?}, vp={wide_vp:?})"
+            );
+            assert!(window.try_find("mermaid-scroll-hint-r1-b3").is_some());
+            wide_vp.center()
+        })
+        .unwrap();
+
+    // Scroll all the way right -> final node ("Answer") becomes completely visible.
+    {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win, cx);
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: wide_center,
+            delta: gpui::ScrollDelta::Pixels(point(px(-1500.), px(0.))),
+            ..Default::default()
+        });
+    }
+    cx.update_window(win, |_, window, cx| {
+        window.render_frame(cx);
+        let wide_vp = window.find("mermaid-scroll-r1-b3").bounds();
+        let wl = window.find("mermaid-node-r1-b3-7").bounds();
+        assert!(
+            wl.left() >= wide_vp.left() && wl.right() <= wide_vp.right(),
+            "extra-wide diagram end node must be completely reachable via horizontal scroll (last={wl:?}, vp={wide_vp:?})"
+        );
+    })
+    .unwrap();
+}
+
+/// A `$$` block that never closes holds the rest of the reply as plain text, so its card must
+/// wrap that text to the card width instead of cutting it off at the right edge.
+#[gpui_kit::test]
+fn unclosed_math_card_wraps_long_text_at_900x600(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings(cx);
+    });
+
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Chat;
+    state.sidebar_collapsed = false;
+    let conv = Conversation::new("Unclosed Math");
+    let conv_id = conv.id;
+    let long_line = "alpha beta gamma delta ".repeat(25);
+    let mut messages: Vec<Message> = Vec::new();
+    for body in ["x + y", long_line.trim()] {
+        let user = Message::user(conv_id, messages.last().map(|m| m.id), "Explain.");
+        let reply = Message::assistant(
+            conv_id,
+            Some(user.id),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            format!("Derivation:\n\n$$\n{body}"),
+            MessageStatus::Complete,
+        );
+        messages.extend([user, reply]);
+    }
+    state.active_tree = Some(ConversationTree::from_messages(conv, messages).expect("valid tree"));
+
+    let mut content = None;
+    let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+        let view = cx.new(|cx| ShaleRootView::with_state(state, Arc::new(|_| {}), window, cx));
+        content = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = content.expect("root view mounted");
+    cx.update_window(handle.into(), |_, window, cx| {
+        let scroller = view.read(cx).scroller().clone();
+        scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        window.render_frame(cx);
+
+        let one_line: f32 = window.find("math-card-r1-b1").bounds().size.height.into();
+        let wrapped: f32 = window.find("math-card-r3-b1").bounds().size.height.into();
+        assert!(
+            wrapped > one_line + 60.0,
+            "a long unclosed math line must wrap onto several lines (one_line={one_line}, wrapped={wrapped})"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn mermaid_subgraphs_and_composite_states_render_titled_containers(cx: &mut TestAppContext) {
     let mut state = shale_ui::demo_math_mermaid_state();
     let conv_id = state.active_tree.as_ref().unwrap().conversation().id;
@@ -842,6 +1169,58 @@ fn streaming_caret_appears_during_active_streaming_and_clears_on_complete(cx: &m
 }
 
 #[gpui_kit::test]
+fn composer_followup_during_compaction_defers_parent_resolution_to_engine(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    let conv = shale_core::Conversation::new("Compacting Thread");
+    let conv_id = conv.id;
+    let u1 = shale_core::Message::user(conv_id, None, "Long earlier prompt");
+    let a1 = shale_core::Message::assistant(
+        conv_id,
+        Some(u1.id),
+        shale_core::ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "Long earlier reply",
+        shale_core::MessageStatus::Complete,
+    );
+    let tree = shale_core::ConversationTree::from_messages(conv, vec![u1, a1.clone()])
+        .expect("build conversation tree");
+    state.active_tree = Some(tree);
+    state.rebuild_active_path_cache();
+    state.begin_compaction(conv_id);
+
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| {
+            s.set_value("Follow-up sent while compacting", window, cx);
+        });
+        window.render_frame(cx);
+        commands.lock().unwrap().clear();
+
+        window.click("composer-send-btn", cx);
+        let emitted: Vec<AppCommand> = commands.lock().unwrap().drain(..).collect();
+        assert_eq!(emitted.len(), 1);
+        assert!(
+            matches!(
+                &emitted[0],
+                AppCommand::SendMessage {
+                    conversation_id,
+                    parent_id: None,
+                    content,
+                    ..
+                } if *conversation_id == conv_id && content == "Follow-up sent while compacting"
+            ),
+            "ordinary composer follow-ups must defer parent_id (None) to the engine instead of snapshotting pre-compaction leaf {:?}, got {:?}",
+            a1.id,
+            emitted[0]
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn active_citation_eviction_remeasures_both_evicted_and_incoming_scroller_rows(
     cx: &mut TestAppContext,
 ) {
@@ -887,6 +1266,7 @@ fn active_citation_eviction_remeasures_both_evicted_and_incoming_scroller_rows(
             .map(|c_ix| shale_core::KnowledgeCitation {
                 citation_index: c_ix,
                 folder_id: "docs".into(),
+                folder_name: "docs".into(),
                 relative_path: format!("notes/source-{ix}-{c_ix}.md"),
                 start_line: 10 * c_ix,
                 end_line: 10 * c_ix + 12,
@@ -970,6 +1350,7 @@ fn active_citation_eviction_remeasures_both_evicted_and_incoming_scroller_rows(
                         citations: vec![shale_core::KnowledgeCitation {
                             citation_index: 1,
                             folder_id: "docs".into(),
+                            folder_name: "docs".into(),
                             relative_path: "notes/incoming-257.md".into(),
                             start_line: 1,
                             end_line: 20,
@@ -1045,4 +1426,233 @@ fn active_citation_eviction_remeasures_both_evicted_and_incoming_scroller_rows(
         );
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn message_header_timestamps_render_in_local_timezone_and_preserve_utc(cx: &mut TestAppContext) {
+    use chrono::{FixedOffset, TimeZone as _, Utc};
+
+    let ts_user = Utc.with_ymd_and_hms(2026, 12, 19, 17, 46, 0).unwrap();
+    let ts_complete = Utc.with_ymd_and_hms(2026, 12, 19, 20, 45, 0).unwrap();
+    let ts_streaming = Utc.with_ymd_and_hms(2026, 12, 20, 2, 15, 0).unwrap();
+
+    let build_tree = || {
+        let mut conv = Conversation::new("Timezone check");
+        let conv_id = conv.id;
+
+        let mut u1 = Message::user(conv_id, None, "Hi");
+        u1.created_at = ts_user;
+        let u1_id = u1.id;
+
+        let mut a1 = Message::assistant(
+            conv_id,
+            Some(u1_id),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            "Hello there.",
+            MessageStatus::Complete,
+        );
+        a1.created_at = ts_complete;
+        let a1_id = a1.id;
+
+        let mut a2 = Message::assistant(
+            conv_id,
+            Some(a1_id),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            "Still streaming...",
+            MessageStatus::Streaming,
+        );
+        a2.created_at = ts_streaming;
+        conv.active_leaf = Some(a2.id);
+
+        ConversationTree::from_messages(conv, vec![u1, a1, a2]).expect("valid tree")
+    };
+
+    let ist = FixedOffset::east_opt(5 * 3600 + 30 * 60).expect("UTC+05:30");
+    let nst = FixedOffset::west_opt(3 * 3600 + 30 * 60).expect("UTC-03:30");
+
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(build_tree());
+    state.timestamp_offset = Some(ist);
+
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. Asia/Kolkata (+05:30): fractional-hour offset + forward midnight rollover.
+        assert_eq!(window.find("msg-timestamp-0").label(), Some("23:16"));
+        assert_eq!(window.find("msg-timestamp-1").label(), Some("02:15"));
+        assert_eq!(window.find("msg-timestamp-2").label(), Some("07:45"));
+
+        // Stored timestamps remain untouched UTC instants.
+        let stored: Vec<_> = view
+            .read(cx)
+            .state()
+            .active_messages()
+            .iter()
+            .map(|m| m.created_at)
+            .collect();
+        assert_eq!(stored, vec![ts_user, ts_complete, ts_streaming]);
+
+        // 2. Reopening the conversation via ConversationLoaded preserves UTC storage and
+        //    continues rendering local timestamps.
+        let reopened_tree = build_tree();
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(reopened_tree),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(window.find("msg-timestamp-0").label(), Some("23:16"));
+        assert_eq!(window.find("msg-timestamp-1").label(), Some("02:15"));
+        assert_eq!(window.find("msg-timestamp-2").label(), Some("07:45"));
+
+        // 3. Negative fractional-hour offset (-03:30) crosses midnight backward (02:15 -> 22:45).
+        view.update(cx, |v, cx| {
+            v.state_mut().timestamp_offset = Some(nst);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert_eq!(window.find("msg-timestamp-0").label(), Some("14:16"));
+        assert_eq!(window.find("msg-timestamp-1").label(), Some("17:15"));
+        assert_eq!(window.find("msg-timestamp-2").label(), Some("22:45"));
+
+        // 4. Default production path (timestamp_offset = None) renders chrono::Local.
+        view.update(cx, |v, cx| {
+            v.state_mut().timestamp_offset = None;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("msg-timestamp-0").label(),
+            Some(shale_ui::format_message_timestamp_local(ts_user).as_str())
+        );
+        assert_eq!(
+            window.find("msg-timestamp-1").label(),
+            Some(shale_ui::format_message_timestamp_local(ts_complete).as_str())
+        );
+        assert_eq!(
+            window.find("msg-timestamp-2").label(),
+            Some(shale_ui::format_message_timestamp_local(ts_streaming).as_str())
+        );
+
+        // 5. Hiding timestamps removes all timestamp elements from message headers.
+        view.update(cx, |v, cx| {
+            v.state_mut().show_timestamps = false;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("msg-timestamp-0").is_none());
+        assert!(window.try_find("msg-timestamp-1").is_none());
+        assert!(window.try_find("msg-timestamp-2").is_none());
+    })
+    .unwrap();
+}
+
+/// Builds a prompt with a finished reply (viewed) and a regenerated sibling still streaming.
+fn viewing_old_reply_while_sibling_streams() -> (
+    shale_ui::ShaleUiState,
+    shale_core::ConversationId,
+    shale_core::MessageId,
+    shale_core::MessageId,
+) {
+    let conv = Conversation::new("Compare replies");
+    let conv_id = conv.id;
+    let mut tree = ConversationTree::new(conv);
+    let prompt_id = tree
+        .insert_message(Message::user(conv_id, None, "Explain ownership"))
+        .expect("insert prompt");
+    let mut insert_reply = |text: &str, status| {
+        tree.insert_message(Message::assistant(
+            conv_id,
+            Some(prompt_id),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            text,
+            status,
+        ))
+        .expect("insert reply")
+    };
+    let old_id = insert_reply("Old answer", MessageStatus::Complete);
+    let live_id = insert_reply("New ans", MessageStatus::Streaming);
+    tree.switch_to_branch(old_id).expect("view old reply");
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(tree);
+    (state, conv_id, old_id, live_id)
+}
+
+#[gpui_kit::test]
+fn sibling_counter_marks_reply_generating_on_another_branch(cx: &mut TestAppContext) {
+    let (state, conv_id, _, live_id) = viewing_old_reply_while_sibling_streams();
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("branch-counter").label(), Some("1/2"));
+        assert_eq!(
+            window.find("branch-generating").label(),
+            Some("generating…")
+        );
+        assert_eq!(
+            window.find("composer-stop-btn").label(),
+            Some("Stop generation"),
+            "Stop must stay reachable while another branch generates"
+        );
+
+        // On the streaming branch the message itself shows progress, so the marker goes away.
+        window.click("branch-next", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("branch-counter").label(), Some("2/2"));
+        assert!(window.try_find("branch-generating").is_none());
+
+        window.click("branch-prev", cx);
+        window.render_frame(cx);
+        view.update(cx, |root, cx| {
+            root.apply_core_event(
+                CoreEvent::ToolApprovalRequested {
+                    conversation_id: conv_id,
+                    message_id: live_id,
+                    tool_call: ToolCallRecord::pending("fs", "read", serde_json::json!({})),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("branch-generating").label(),
+            Some("approval needed")
+        );
+
+        window.click("composer-stop-btn", cx);
+        view.update(cx, |root, cx| {
+            root.apply_core_event(
+                CoreEvent::StreamFinished {
+                    conversation_id: conv_id,
+                    message_id: live_id,
+                    usage: None,
+                    latency: None,
+                    status: MessageStatus::Cancelled,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("branch-generating").is_none());
+        assert!(window.try_find("composer-stop-btn").is_none());
+    })
+    .unwrap();
+
+    assert!(commands.lock().unwrap().iter().any(|cmd| matches!(
+        cmd,
+        AppCommand::StopGeneration { conversation_id, message_id }
+            if *conversation_id == conv_id && *message_id == Some(live_id)
+    )));
 }
