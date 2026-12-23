@@ -164,6 +164,47 @@ fn provider_url_sync_preset_sliders_ollama_detection_and_theme_bootstrap(cx: &mu
 }
 
 #[gpui_kit::test]
+fn long_citation_paths_and_folder_names_keep_the_line_range_visible(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    for cite in state.message_citations.values_mut().flatten() {
+        cite.path = format!("{}/thread.rs", "deeply-nested-directory/".repeat(8));
+        cite.folder_name = format!("{}/docs", "long-project-name-".repeat(8));
+    }
+    // Narrow, but tall enough to show the whole cited message.
+    let (handle, view, _commands) = mount_window_with_size(cx, state, size(px(900.), px(2000.)));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let scroller = view.read(cx).scroller().clone();
+        scroller.update(cx, |s, cx| {
+            s.scroll_to_offset(
+                gpui_kit::ListOffset {
+                    item_ix: 1,
+                    offset_in_item: px(0.),
+                },
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        window.click("citation-pill-1", cx);
+
+        for container_id in ["citation-pill-1", "sources-drawer-panel"] {
+            let container = window.find(container_id).bounds();
+            let lines = window
+                .within(container_id)
+                .find(("citation-lines", 1_usize))
+                .bounds();
+            assert!(
+                lines.size.width > px(0.)
+                    && lines.left() >= container.left()
+                    && lines.right() <= container.right(),
+                "{container_id}: line range {lines:?} is cut off by {container:?}"
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn knowledge_sources_drawer_provider_presets_update_check_and_copy_plain(cx: &mut TestAppContext) {
     // Plain-text Markdown stripper verification
     let plain = shale_ui::strip_markdown_plain("### Heading\n> **Bold** `code` text");
@@ -186,6 +227,10 @@ fn knowledge_sources_drawer_provider_presets_update_check_and_copy_plain(cx: &mu
 
         // Clicking `[1]` citation pill expands Sources (2) drawer
         assert!(window.try_find("sources-drawer-panel").is_none());
+        assert_eq!(
+            window.find("citation-pill-1").label(),
+            Some("Citation [1] crates/shale-ui/src/views/thread.rs:44-78, shale")
+        );
         window.click("citation-pill-1", cx);
         assert!(window.try_find("sources-drawer-panel").is_some());
 
@@ -266,6 +311,12 @@ fn persisted_preferences_emit_save_and_hydrate_without_feedback_loop(cx: &mut Te
         window.click("settings-nav-General", cx);
         window.click("font-size-16", cx);
         window.click("send-mode-mod-enter", cx);
+        window.click("general-response-wait-10", cx);
+        assert!(matches!(
+            commands.lock().unwrap().last(),
+            Some(AppCommand::SavePreferences { preferences, .. })
+                if preferences.response_header_timeout_secs == 600
+        ));
         window.click("settings-nav-Usage & Cost", cx);
         let budget_input = view.read(cx).monthly_budget_input().clone();
         budget_input.update(cx, |s, cx| s.set_value("75.00", window, cx));
@@ -291,6 +342,7 @@ fn persisted_preferences_emit_save_and_hydrate_without_feedback_loop(cx: &mut Te
             send_mode: shale_core::SendMode::EnterSends,
             compact_density: true,
             monthly_budget_usd: 120.0,
+            response_header_timeout_secs: 1800,
             knowledge_rag_enabled: false,
             ..Default::default()
         };
@@ -308,6 +360,7 @@ fn persisted_preferences_emit_save_and_hydrate_without_feedback_loop(cx: &mut Te
 
         assert_eq!(view.read(cx).state().active_theme_name, "Tokyo Night");
         assert!(view.read(cx).state().compact_density);
+        assert_eq!(view.read(cx).state().response_header_timeout_secs, 1800);
         assert!(!view.read(cx).state().knowledge_rag_enabled);
         assert_eq!(view.read(cx).state().send_mode, shale_core::SendMode::EnterSends);
         assert!((view.read(cx).state().monthly_budget_usd - 120.0).abs() < 1e-6);
