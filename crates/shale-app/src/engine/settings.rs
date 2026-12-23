@@ -10,9 +10,12 @@ use shale_core::{
 use shale_providers::{UpdateChecker, UpdateStatus};
 
 use crate::cli::APP_VERSION;
+use crate::hotkey::{HotkeyCommand, HotkeyReply};
 
 use super::mcp::reconcile_mcp_always_allow_from_preferences;
-use super::preferences::{ensure_preferences_loaded, read_preferences, write_preferences};
+use super::preferences::{
+    edit_stored_preferences, read_preferences, reject_change_based_on_defaults, write_preferences,
+};
 use super::*;
 
 pub(super) async fn handle_select_preset(state: &Arc<EngineState>, preset_id: PresetId) {
@@ -33,7 +36,11 @@ pub(super) async fn handle_check_for_updates(state: &Arc<EngineState>) {
     let checker_res = match &state.config.update_endpoint_override {
         Some(endpoint) => UpdateChecker::with_endpoint(endpoint),
         None => UpdateChecker::new(),
-    };
+    }
+    .and_then(|checker| match &state.config.update_public_key_override {
+        Some(public_key) => checker.with_release_public_key(public_key),
+        None => Ok(checker),
+    });
     let checker = match checker_res {
         Ok(c) => c,
         Err(err) => {
@@ -105,12 +112,8 @@ pub(super) async fn handle_save_preferences_snapshot(
 ) {
     if based_on_loaded {
         handle_save_preferences(state, preferences).await;
-    } else if ensure_preferences_loaded(state).await {
-        state.notify(
-            NotificationLevel::Warning,
-            "Setting Not Saved",
-            "It was changed before your saved settings were loaded. Please change it again.",
-        );
+    } else {
+        reject_change_based_on_defaults(state).await;
     }
 }
 
@@ -383,6 +386,13 @@ impl EngineState {
             .unwrap_or_default()
     }
 
+    /// How long a chat request may wait for response headers, from preferences.
+    pub(super) fn response_header_timeout(&self) -> Duration {
+        Duration::from_secs(u64::from(
+            self.current_preferences().response_header_timeout_secs,
+        ))
+    }
+
     pub(super) fn set_cached_preferences(&self, prefs: &AppPreferences) {
         if let Ok(mut guard) = self.preferences.lock() {
             *guard = prefs.clone();
@@ -409,73 +419,74 @@ impl EngineState {
     }
 }
 
-pub(super) fn dispatch_rebind_global_shortcut(state: &Arc<EngineState>, shortcut: String) {
-    let s = Arc::clone(state);
-    let daemon = Arc::clone(&state.hotkey_daemon);
-    tokio::spawn(async move {
-        let fallback_shortcut = shortcut.clone();
-        let status = tokio::task::spawn_blocking(move || match daemon.lock() {
-            Ok(mut guard) => guard.apply_quick_ask_shortcut(&shortcut),
-            Err(_) => shale_core::GlobalHotkeyStatus {
-                state: shale_core::GlobalHotkeyState::Error,
-                backend: "Global Hotkey".into(),
-                shortcut,
-                portal_trigger_description: None,
-                diagnostic: Some("Global hotkey daemon lock was poisoned.".into()),
-                fallback_instructions: None,
-            },
-        })
-        .await
-        .unwrap_or_else(|_| shale_core::GlobalHotkeyStatus {
-            state: shale_core::GlobalHotkeyState::Error,
-            backend: "Global Hotkey".into(),
-            shortcut: fallback_shortcut,
-            portal_trigger_description: None,
-            diagnostic: Some("Hotkey rebind task failed.".into()),
-            fallback_instructions: None,
-        });
-        s.emit(CoreEvent::GlobalHotkeyStatusUpdated { status });
+/// Reads the saved Quick Ask accelerator so the hotkey daemon can register it at
+/// startup, falling back to the default when none is saved or it is unreadable.
+#[must_use]
+pub fn persisted_quick_ask_shortcut(store: &Store) -> String {
+    let saved = read_preferences(store).unwrap_or_else(|err| {
+        tracing::warn!(
+            error = %err,
+            "failed to load the saved global Quick Ask shortcut; using the default"
+        );
+        None
     });
+    saved
+        .map(|decoded| decoded.preferences)
+        .unwrap_or_default()
+        .global_quick_ask_shortcut
 }
 
-pub(super) fn dispatch_refresh_global_hotkey_status(state: &Arc<EngineState>) {
+/// Forwards `command` to the app's hotkey daemon and broadcasts the resulting
+/// status. A rebind is saved only once the daemon accepts it, so a rejected
+/// shortcut never replaces the working one at the next start. Runs on its own
+/// FIFO lane so consecutive rebinds apply, and report, in the order the user
+/// made them.
+pub(super) fn dispatch_hotkey_command(state: &Arc<EngineState>, command: HotkeyCommand) {
     let s = Arc::clone(state);
-    let daemon = Arc::clone(&state.hotkey_daemon);
-    tokio::spawn(async move {
-        let store = Arc::clone(&s.store);
-        let status = tokio::task::spawn_blocking(move || {
-            let configured = read_preferences(&store)
-                .ok()
-                .flatten()
-                .map(|decoded| decoded.preferences.global_quick_ask_shortcut)
-                .unwrap_or_else(|| shale_core::DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into());
-            match daemon.lock() {
-                Ok(mut guard) => {
-                    if matches!(guard.state(), crate::hotkey::DaemonState::Idle) {
-                        guard.apply_quick_ask_shortcut(&configured)
-                    } else {
-                        guard.status_snapshot(crate::hotkey::QUICK_ASK_SHORTCUT_ID, &configured)
-                    }
-                }
-                Err(_) => shale_core::GlobalHotkeyStatus {
-                    state: shale_core::GlobalHotkeyState::Error,
-                    backend: "Global Hotkey".into(),
-                    shortcut: configured,
-                    portal_trigger_description: None,
-                    diagnostic: Some("Global hotkey daemon lock was poisoned.".into()),
-                    fallback_instructions: None,
-                },
+    state.enqueue_lane(LaneKey::GlobalHotkey, async move {
+        let (shortcut, is_rebind) = match &command {
+            HotkeyCommand::RebindQuickAsk { shortcut } => (shortcut.clone(), true),
+            HotkeyCommand::RefreshStatus => {
+                (s.current_preferences().global_quick_ask_shortcut, false)
             }
-        })
-        .await
-        .unwrap_or_else(|_| shale_core::GlobalHotkeyStatus {
-            state: shale_core::GlobalHotkeyState::Error,
-            backend: "Global Hotkey".into(),
-            shortcut: shale_core::DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
-            portal_trigger_description: None,
-            diagnostic: Some("Hotkey status task failed.".into()),
-            fallback_instructions: None,
+        };
+        let reply = match &s.config.hotkey_requests {
+            Some(requests) => tokio::select! {
+                biased;
+                // A portal prompt can outlast the app; never delay engine shutdown.
+                () = s.shutdown.cancelled() => return,
+                reply = requests.request(command) => reply,
+            },
+            None => None,
+        };
+        let reply = reply.unwrap_or_else(|| HotkeyReply {
+            status: shale_core::GlobalHotkeyStatus {
+                state: shale_core::GlobalHotkeyState::Inactive,
+                backend: "Global Hotkey".into(),
+                shortcut: shortcut.clone(),
+                portal_trigger_description: None,
+                diagnostic: Some("Global hotkey daemon is not running.".into()),
+                fallback_instructions: None,
+            },
+            // With no daemon configured nothing can reject the choice. A dropped
+            // request has an unknown result, so it is not saved.
+            accepted_rebind: is_rebind && s.config.hotkey_requests.is_none(),
         });
+        if reply.accepted_rebind {
+            // Runs on the preferences lane so it cannot interleave with another
+            // save, and finishes first so the status below is what windows show last.
+            let (saved_tx, saved_rx) = tokio::sync::oneshot::channel::<()>();
+            let saver = Arc::clone(&s);
+            s.enqueue_lane(LaneKey::Preferences, async move {
+                edit_stored_preferences(&saver, |preferences| {
+                    preferences.global_quick_ask_shortcut = shortcut;
+                })
+                .await;
+                let _ = saved_tx.send(());
+            });
+            let _ = saved_rx.await;
+        }
+        let status = reply.status;
         s.emit(CoreEvent::GlobalHotkeyStatusUpdated { status });
     });
 }

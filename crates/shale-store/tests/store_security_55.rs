@@ -1,18 +1,22 @@
 use std::sync::Arc;
 
 use serde_json::json;
+#[cfg(unix)]
 use shale_core::{Conversation, Message};
+#[cfg(unix)]
 use shale_store::db::write_private_file;
 use shale_store::import_chatgpt::{MAX_CONVERSATION_NODES, MAX_JSON_NESTING_DEPTH};
-use shale_store::{
-    MemorySecretStore, Store, StoreError, import_chatgpt_export, import_chatgpt_reader,
-};
+#[cfg(unix)]
+use shale_store::import_chatgpt_export;
+use shale_store::{MemorySecretStore, Store, StoreError, import_chatgpt_reader};
+#[cfg(unix)]
 use tempfile::tempdir;
 
 fn mem_store() -> Store {
     Store::open_in_memory(Arc::new(MemorySecretStore::new())).unwrap()
 }
 
+#[cfg(unix)]
 fn minimal_valid_export_json(conv_id: &str, text: &str) -> Vec<u8> {
     serde_json::to_vec(&json!([{
         "conversation_id": conv_id,

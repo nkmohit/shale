@@ -10,7 +10,7 @@ use crate::analytics::{CostPeriod, CostSummary, SearchHit};
 use crate::arena::ArenaSession;
 use crate::context_budget::SpendScope;
 use crate::ids::{
-    ArenaSessionId, ConversationId, FolderId, MessageId, PresetId, ProviderId, ToolCallId,
+    ArenaSessionId, ConversationId, FolderId, MessageId, PresetId, ProviderId, ToolCallId, WindowId,
 };
 use crate::mcp::{
     McpServerConfig, McpServerStatus, McpToolSpec, ToolCallRecord, parse_scoped_tool_key,
@@ -55,6 +55,16 @@ pub enum SendMode {
 
 /// Default portable accelerator for toggling the system-wide Quick Ask overlay.
 pub const DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT: &str = "CmdOrCtrl+Shift+Space";
+
+/// Default seconds to wait for a model server to send response headers.
+///
+/// Local servers can take minutes to load a model or process a long prompt
+/// before they answer, so this is far longer than a cloud provider needs.
+pub const DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS: u32 = 300;
+/// Smallest accepted [`AppPreferences::response_header_timeout_secs`].
+pub const MIN_RESPONSE_HEADER_TIMEOUT_SECS: u32 = 30;
+/// Largest accepted [`AppPreferences::response_header_timeout_secs`].
+pub const MAX_RESPONSE_HEADER_TIMEOUT_SECS: u32 = 3600;
 
 /// Lifecycle state of the native global hotkey daemon surfaced to Settings UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -199,6 +209,9 @@ pub struct AppPreferences {
     pub global_quick_ask_shortcut: String,
     /// Whether closing the main window keeps Shale resident in the system tray / menu bar.
     pub keep_in_tray: bool,
+    /// Seconds a chat request may wait for response headers before it fails.
+    /// Separate from the idle timeout, which only starts once headers arrive.
+    pub response_header_timeout_secs: u32,
     #[serde(default)]
     pub knowledge_embeddings: KnowledgeEmbeddingConfig,
     /// Canonical server-scoped `"{server_id}::{tool_name}"` allowlist keys.
@@ -234,6 +247,7 @@ impl Default for AppPreferences {
             knowledge_rag_enabled: true,
             global_quick_ask_shortcut: DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
             keep_in_tray: false,
+            response_header_timeout_secs: DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
             knowledge_embeddings: KnowledgeEmbeddingConfig::default(),
             always_allow_tools: Vec::new(),
             active_provider_id: None,
@@ -367,6 +381,68 @@ impl AppPreferences {
         }
     }
 
+    /// Applies the settings that differ between `before` and `after`, keeping all others.
+    ///
+    /// Settings that only make sense together (provider and model, theme and its brightness)
+    /// are taken together. Tool grants are never touched: they change only through
+    /// [`AppCommand::SetToolAlwaysAllow`].
+    pub fn apply_changes(&mut self, before: &Self, after: &Self) {
+        use serde_json::{Value, to_value};
+
+        fn merge_changed(target: &mut Value, before: &Value, after: &Value) {
+            if let (Value::Object(target), Value::Object(before), Value::Object(after)) =
+                (&mut *target, before, after)
+            {
+                for (key, value) in after {
+                    let old = before.get(key).unwrap_or(&Value::Null);
+                    if old != value {
+                        merge_changed(target.entry(key.clone()).or_default(), old, value);
+                    }
+                }
+            } else {
+                *target = after.clone();
+            }
+        }
+
+        if let (Ok(mut merged), Ok(old), Ok(new)) =
+            (to_value(&*self), to_value(before), to_value(after))
+        {
+            merge_changed(&mut merged, &old, &new);
+            match serde_json::from_value::<Self>(merged) {
+                Ok(merged) => {
+                    let grants = std::mem::take(&mut self.always_allow_tools);
+                    *self = Self {
+                        always_allow_tools: grants,
+                        ..merged
+                    };
+                }
+                // Both sides are valid preferences, so every mix of their fields is too.
+                Err(err) => debug_assert!(false, "merged preferences do not decode: {err}"),
+            }
+        }
+
+        let model = |preferences: &Self| {
+            (
+                preferences.active_provider_id,
+                preferences.active_provider,
+                preferences.active_model_id.clone(),
+            )
+        };
+        if model(before) != model(after) {
+            (
+                self.active_provider_id,
+                self.active_provider,
+                self.active_model_id,
+            ) = model(after);
+        }
+        if (before.is_dark, &before.active_theme_name) != (after.is_dark, &after.active_theme_name)
+        {
+            self.is_dark = after.is_dark;
+            self.active_theme_name.clone_from(&after.active_theme_name);
+        }
+        self.sanitize();
+    }
+
     /// Clamps numeric fields to safe ranges and strips any unscoped or duplicate
     /// entries from [`Self::always_allow_tools`].
     pub fn sanitize(&mut self) {
@@ -418,6 +494,10 @@ impl AppPreferences {
         } else if trimmed_shortcut.len() != self.global_quick_ask_shortcut.len() {
             self.global_quick_ask_shortcut = trimmed_shortcut.to_owned();
         }
+        self.response_header_timeout_secs = self.response_header_timeout_secs.clamp(
+            MIN_RESPONSE_HEADER_TIMEOUT_SECS,
+            MAX_RESPONSE_HEADER_TIMEOUT_SECS,
+        );
         self.knowledge_embeddings.sanitize();
 
         let mut deduped = Vec::with_capacity(self.always_allow_tools.len());
@@ -453,6 +533,9 @@ pub struct KnowledgeCitation {
     pub citation_index: usize,
     /// Owning knowledge folder identifier.
     pub folder_id: String,
+    /// Display name of the owning knowledge folder.
+    #[serde(default)]
+    pub folder_name: String,
     /// Forward-slash-normalized path relative to the knowledge folder root.
     pub relative_path: String,
     /// 1-indexed inclusive starting line number.
@@ -592,6 +675,11 @@ pub enum AppCommand {
     /// Appends a user message and initiates streaming assistant generation.
     SendMessage {
         conversation_id: ConversationId,
+        /// Optional explicit parent message to branch or reply from.
+        ///
+        /// When `None`, the engine appends to the conversation's active leaf at execution
+        /// time so queued branch mutations (such as [`AppCommand::CompactBranch`] or
+        /// [`AppCommand::SwitchBranch`]) take effect first.
         parent_id: Option<MessageId>,
         content: String,
         attachments: Vec<Attachment>,
@@ -653,6 +741,10 @@ pub enum AppCommand {
     CancelQuickAsk { request_id: Option<u64> },
     /// Promotes a Quick Ask (or Arena) exchange into a full persisted conversation.
     PromoteQuickAsk {
+        /// Optional pre-allocated conversation ID so the initiating window can
+        /// correlate the resulting `ConversationLoaded` event without hijacking
+        /// other open windows.
+        conversation_id: Option<ConversationId>,
         prompt: String,
         response: String,
         provider: ProviderKind,
@@ -660,8 +752,14 @@ pub enum AppCommand {
         usage: Option<TokenUsage>,
         latency: Option<ResponseLatency>,
     },
-    /// Executes an FTS5 full-text search across stored conversations.
-    SearchConversations { query: String, limit: usize },
+    /// Executes an FTS5 full-text search across stored conversations, scoped
+    /// to the originating window and monotonic per-window request sequence.
+    SearchConversations {
+        window_id: WindowId,
+        request_seq: u64,
+        query: String,
+        limit: usize,
+    },
     /// Loads and selects a conversation tree for display.
     SelectConversation { conversation_id: ConversationId },
     /// Creates a new empty conversation.
@@ -795,6 +893,13 @@ pub enum AppCommand {
     CheckForUpdates,
     /// Persists user workspace preferences under `ui.preferences.v1`.
     SavePreferences { preferences: AppPreferences },
+    /// Saves only what differs between `before` and `after`, on top of the stored preferences.
+    /// Sent by a window that has not received them yet: its other settings are defaults,
+    /// which [`Self::SavePreferences`] would write over the stored ones.
+    SavePreferenceChanges {
+        before: Box<AppPreferences>,
+        after: Box<AppPreferences>,
+    },
     /// Activates an assistant preset for the current workspace context.
     SelectPreset { preset_id: PresetId },
     /// Creates or updates a custom assistant preset.
@@ -959,8 +1064,11 @@ pub enum CoreEvent {
         servers: Vec<(McpServerConfig, McpServerStatus)>,
         tools: Vec<McpToolSpec>,
     },
-    /// Full-text search hits returned along with server-side query latency.
+    /// Full-text search hits returned along with server-side query latency,
+    /// scoped to the originating window and request sequence.
     SearchResults {
+        window_id: WindowId,
+        request_seq: u64,
         query: String,
         hits: Vec<SearchHit>,
         elapsed_ms: u64,

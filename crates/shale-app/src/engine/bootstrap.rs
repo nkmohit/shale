@@ -2,8 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shale_core::{
-    AppCommand, AppPreferences, CoreEvent, DiscoveredRuntimeSummary, ModelInfo, PresetId,
-    ProviderId, ProviderKind,
+    AppCommand, CoreEvent, DiscoveredRuntimeSummary, ModelInfo, PresetId, ProviderId, ProviderKind,
 };
 use shale_providers::detect_local_servers;
 use tokio::sync::{mpsc, watch};
@@ -11,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::conversations::handle_select_conversation;
 use super::dispatch::dispatch_command;
-use super::preferences::{load_preferences, read_preferences};
+use super::preferences::{load_preferences, send_preferences_to_new_window};
 use super::*;
 
 pub(super) async fn run_engine_loop(
@@ -63,9 +62,6 @@ pub(super) async fn shutdown_engine(state: &Arc<EngineState>) {
     }
     state.cancel_and_drain_background_tasks().await;
     state.mcp.cancel_all_pending("application shutting down");
-    if let Ok(mut daemon) = state.hotkey_daemon.lock() {
-        let _ = daemon.shutdown();
-    }
     state.mcp.shutdown().await;
 }
 
@@ -196,12 +192,9 @@ pub(super) fn spawn_bootstrap(
             if !wait_for_bootstrap_signal(&mut ready_rx, &pref_state.shutdown).await {
                 return;
             }
-            if !load_preferences(&pref_state).await {
-                // Show usable defaults. Saving stays blocked until a later load succeeds.
-                pref_state.emit(CoreEvent::PreferencesLoaded {
-                    preferences: AppPreferences::default(),
-                });
-            }
+            // After a failed load the windows keep the defaults they start with. Sending them
+            // defaults as loaded preferences would let them save those over the stored ones.
+            load_preferences(&pref_state).await;
         });
     }
 
@@ -444,26 +437,22 @@ pub(super) fn spawn_bootstrap(
 }
 
 pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
+    // On the Preferences lane, so that a change made in the new window meanwhile cannot be
+    // followed by an event that still shows the older settings.
+    let preference_state = Arc::clone(state);
+    state.enqueue_lane(LaneKey::Preferences, async move {
+        send_preferences_to_new_window(&preference_state).await;
+    });
+
     let s = Arc::clone(state);
     tokio::spawn(async move {
         if s.shutdown.is_cancelled() {
             return;
         }
         let store = Arc::clone(&s.store);
-        let cached_preferences = s.current_preferences();
         let snapshot = tokio::task::spawn_blocking(move || {
             let conversations = store.list_conversations().unwrap_or_default();
             let folders = store.list_folders().unwrap_or_default();
-            let preferences = match read_preferences(&store) {
-                Ok(Some(decoded)) => decoded.preferences,
-                Ok(None) => AppPreferences::default(),
-                Err(err) => {
-                    // The new window saves what it is given, so never hand it bare defaults
-                    // when the engine still holds the loaded preferences.
-                    tracing::warn!(error = %err, "failed to read preferences for a new window");
-                    cached_preferences
-                }
-            };
             let presets = store.list_presets().unwrap_or_default();
             let active_preset_id = store
                 .get_setting(ACTIVE_PRESET_SETTING_KEY)
@@ -475,19 +464,10 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
                 .ok()
                 .flatten()
                 .unwrap_or_default();
-            (
-                conversations,
-                folders,
-                preferences,
-                presets,
-                active_preset_id,
-                themes,
-            )
+            (conversations, folders, presets, active_preset_id, themes)
         })
         .await;
-        if let Ok((conversations, folders, preferences, presets, active_preset_id, themes)) =
-            snapshot
-        {
+        if let Ok((conversations, folders, presets, active_preset_id, themes)) = snapshot {
             if s.shutdown.is_cancelled() {
                 return;
             }
@@ -495,7 +475,6 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
                 conversations,
                 folders,
             });
-            s.emit(CoreEvent::PreferencesLoaded { preferences });
             s.emit(CoreEvent::PresetsUpdated {
                 presets,
                 active_preset_id,

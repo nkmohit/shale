@@ -8,11 +8,10 @@ use shale_core::{
     SpendScope, SpendStatus, TokenUsage, estimate_cost_for_model,
 };
 
-use super::preferences::ensure_preferences_loaded;
+use super::preferences::edit_stored_preferences;
 use super::scheduler::{
     BackgroundTaskCancel, BackgroundTaskGuard, BackgroundTaskKey, TrackedBackgroundTask,
 };
-use super::settings::handle_save_preferences;
 use super::*;
 
 /// Per-month deduplication state for spend guardrail threshold crossings.
@@ -39,25 +38,23 @@ pub(super) struct CostSummaryCache {
     pub(super) summaries: HashMap<CostPeriod, CostSummary>,
 }
 
+/// Changes only the budget fields of the stored preferences.
 pub(super) async fn handle_update_monthly_budget(
     state: &Arc<EngineState>,
     monthly_budget_usd: f64,
     warning_pct: Option<f64>,
     confirm_over_budget: Option<bool>,
 ) {
-    // This edits the cached preferences, which are bare defaults until a load succeeded.
-    if !ensure_preferences_loaded(state).await {
-        return;
-    }
-    let mut prefs = state.current_preferences();
-    prefs.monthly_budget_usd = monthly_budget_usd;
-    if let Some(pct) = warning_pct {
-        prefs.budget_warning_pct = pct;
-    }
-    if let Some(confirm) = confirm_over_budget {
-        prefs.confirm_over_budget_send = confirm;
-    }
-    handle_save_preferences(state, prefs).await;
+    edit_stored_preferences(state, |prefs| {
+        prefs.monthly_budget_usd = monthly_budget_usd;
+        if let Some(pct) = warning_pct {
+            prefs.budget_warning_pct = pct;
+        }
+        if let Some(confirm) = confirm_over_budget {
+            prefs.confirm_over_budget_send = confirm;
+        }
+    })
+    .await;
 }
 
 impl EngineState {

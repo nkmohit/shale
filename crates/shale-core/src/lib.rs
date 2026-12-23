@@ -52,14 +52,15 @@ pub use diff::{
 pub use error::{CoreError, CoreResult};
 pub use events::{
     AppCommand, AppPreferences, ArenaTarget, AutoTitleMode, ConversationSummary, CoreEvent,
-    DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DecodedPreferences, DiscoveredRuntimeSummary, ExportFormat,
-    GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgeCitation,
-    KnowledgeEmbeddingConfig, KnowledgeFolderSummary, KnowledgePreviewHit, NotificationLevel,
-    SendMode, UpdateCheckStatus,
+    DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS, DecodedPreferences,
+    DiscoveredRuntimeSummary, ExportFormat, GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary,
+    IndexedFileEntry, KnowledgeCitation, KnowledgeEmbeddingConfig, KnowledgeFolderSummary,
+    KnowledgePreviewHit, MAX_RESPONSE_HEADER_TIMEOUT_SECS, MIN_RESPONSE_HEADER_TIMEOUT_SECS,
+    NotificationLevel, SendMode, UpdateCheckStatus,
 };
 pub use ids::{
     ArenaSessionId, AttachmentId, ConversationId, FolderId, MessageId, PresetId, ProviderId,
-    ToolCallId,
+    ToolCallId, WindowId,
 };
 pub use markdown::{
     MarkdownBlock, MarkdownBlockKind, RichBlock, split_frozen_and_tail, split_markdown_blocks,
@@ -95,8 +96,8 @@ pub use prompts::{
 pub use provider::{
     DEFAULT_GOOGLE_MODEL_ID, DEFAULT_LOCAL_MODEL_ID, DEFAULT_MODEL_ID, DEFAULT_OPENAI_MODEL_ID,
     DEFAULT_QUICK_ASK_MODEL_ID, ModelInfo, ModelParams, ModelPricing, ProviderConfig, ProviderKind,
-    ReasoningEffort, ResponseLatency, SecretKey, SecretStore, TokenUsage, builtin_model_catalog,
-    default_model_pricing, estimate_cost_for_model,
+    ReasoningEffort, ResponseLatency, SecretKey, SecretStore, SecretTransaction, TokenUsage,
+    builtin_model_catalog, default_model_pricing, estimate_cost_for_model,
 };
 pub use theme::{
     LayoutTokens, RgbaColor, ShaleThemeTokens, SyntaxColors, ThemeAppearance, TypographyTokens,
@@ -104,7 +105,7 @@ pub use theme::{
 };
 pub use tokens::{
     ContextBudget, IMAGE_ATTACHMENT_ESTIMATE_TOKENS, MAX_INLINE_TEXT_ATTACHMENT_BYTES,
-    MESSAGE_OVERHEAD_TOKENS, estimate_attachment_tokens, estimate_context_usage,
+    MESSAGE_OVERHEAD_TOKENS, TokenEstimator, estimate_attachment_tokens, estimate_context_usage,
     estimate_message_tokens, estimate_next_turn_budget, estimate_tokens, estimate_turn_cost_usd,
 };
 pub use tree::{
@@ -147,6 +148,46 @@ mod tests {
         let debug_str = format!("{cmd:?}");
         assert!(!debug_str.contains("sk-live-super-secret"));
         assert!(debug_str.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn promote_quick_ask_preserves_optional_conversation_id() {
+        let conv_id = ConversationId::new();
+        let cmd = AppCommand::PromoteQuickAsk {
+            conversation_id: Some(conv_id),
+            prompt: "What is WAL?".into(),
+            response: "Write-ahead logging.".into(),
+            provider: ProviderKind::OpenAi,
+            model_id: "gpt-4.1".into(),
+            usage: None,
+            latency: None,
+        };
+        assert!(matches!(
+            cmd,
+            AppCommand::PromoteQuickAsk {
+                conversation_id: Some(id),
+                ref prompt,
+                ref response,
+                ..
+            } if id == conv_id && prompt == "What is WAL?" && response == "Write-ahead logging."
+        ));
+
+        let unallocated = AppCommand::PromoteQuickAsk {
+            conversation_id: None,
+            prompt: "Hi".into(),
+            response: "Hello".into(),
+            provider: ProviderKind::OpenAi,
+            model_id: "gpt-4.1".into(),
+            usage: None,
+            latency: None,
+        };
+        assert!(matches!(
+            unallocated,
+            AppCommand::PromoteQuickAsk {
+                conversation_id: None,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -878,7 +919,7 @@ mod tests {
             RgbaColor::from_hex("#E9E9E6").unwrap()
         );
         assert_eq!(light.border, RgbaColor::from_hex("#E3E3DF").unwrap());
-        assert_eq!(light.text, RgbaColor::from_hex("#17181C").unwrap());
+        assert_eq!(light.text, RgbaColor::from_hex("#1B1A17").unwrap());
         assert_eq!(light.accent, RgbaColor::from_hex("#4A55D6").unwrap());
         assert_eq!(
             light.accent_foreground,
@@ -1084,6 +1125,39 @@ mod tests {
     }
 
     #[test]
+    fn apply_changes_keeps_every_setting_that_did_not_change() {
+        let before = AppPreferences::default();
+        let mut after = before.clone();
+        after.reduced_motion = true;
+        after.model_params.temperature = None;
+        after.active_model_id = "another-model".into();
+        after.active_theme_name = "Tokyo Night".into();
+        after.always_allow_tools = vec!["other::tool".into()];
+
+        let mut stored = AppPreferences {
+            monthly_budget_usd: 500.0,
+            is_dark: false,
+            active_provider_id: Some(ProviderId::new()),
+            active_provider: ProviderKind::Ollama,
+            always_allow_tools: vec!["s::t".into()],
+            ..AppPreferences::default()
+        };
+        stored.model_params.system_prompt = Some("Be brief.".into());
+        let mut expected = stored.clone();
+        stored.apply_changes(&before, &after);
+
+        expected.reduced_motion = true;
+        expected.model_params.temperature = None;
+        // The model belongs to its provider, and the theme to its brightness.
+        expected.active_provider_id = before.active_provider_id;
+        expected.active_provider = before.active_provider;
+        expected.active_model_id = "another-model".into();
+        expected.active_theme_name = "Tokyo Night".into();
+        expected.is_dark = before.is_dark;
+        assert_eq!(stored, expected);
+    }
+
+    #[test]
     fn decode_stored_preferences_reports_nothing_for_a_clean_blob() {
         let prefs = AppPreferences {
             monthly_budget_usd: 42.0,
@@ -1153,6 +1227,29 @@ mod tests {
                 "{}: accent_foreground/accent contrast {accent_fg:.2} < 7.0",
                 theme.name
             );
+        }
+    }
+
+    #[test]
+    fn response_header_timeout_defaults_for_old_preferences_and_clamps() {
+        // Preferences saved before the field existed must load the default.
+        let old: AppPreferences = serde_json::from_str("{}").expect("deserialize");
+        assert_eq!(
+            old.response_header_timeout_secs,
+            DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS
+        );
+
+        for (raw, expected) in [
+            (0, MIN_RESPONSE_HEADER_TIMEOUT_SECS),
+            (600, 600),
+            (u32::MAX, MAX_RESPONSE_HEADER_TIMEOUT_SECS),
+        ] {
+            let mut prefs = AppPreferences {
+                response_header_timeout_secs: raw,
+                ..AppPreferences::default()
+            };
+            prefs.sanitize();
+            assert_eq!(prefs.response_header_timeout_secs, expected);
         }
     }
 

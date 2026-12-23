@@ -505,40 +505,40 @@ pub(super) fn reconcile_mcp_always_allow_from_preferences(
 }
 
 pub(super) async fn prune_saved_always_allow_for_server(state: &Arc<EngineState>, server_id: &str) {
-    let changed = state
-        .saved_always_allow
-        .lock()
-        .map(|mut saved| {
-            let before = saved.len();
-            saved.retain(|key| parse_scoped_tool_key(key).is_some_and(|(sid, _)| sid != server_id));
-            saved.len() != before
-        })
-        .unwrap_or(false);
-    if !changed {
+    let belongs_to_server =
+        |key: &str| parse_scoped_tool_key(key).is_none_or(|(sid, _)| sid == server_id);
+    if !state.forget_saved_grants(belongs_to_server) {
         return;
     }
 
-    let store = Arc::clone(&state.store);
+    let writer = Arc::clone(state);
     let sid = server_id.to_owned();
-    if let Ok(Ok(Some(prefs))) = tokio::task::spawn_blocking(move || {
-        let Some(decoded) = read_preferences(&store)? else {
+    let result = tokio::task::spawn_blocking(move || {
+        let Some(decoded) = read_preferences(&writer.store)? else {
             return Ok::<_, shale_store::StoreError>(None);
         };
         let mut prefs = decoded.preferences;
         let before = prefs.always_allow_tools.len();
+        writer.drop_withdrawn_grants(&mut prefs);
         prefs
             .always_allow_tools
             .retain(|key| parse_scoped_tool_key(key).is_some_and(|(s, _)| s != sid));
         if prefs.always_allow_tools.len() != before {
-            write_preferences(&store, &prefs)?;
+            write_preferences(&writer.store, &prefs)?;
             Ok(Some(prefs))
         } else {
             Ok(None)
         }
     })
-    .await
-    {
-        state.emit(CoreEvent::PreferencesLoaded { preferences: prefs });
+    .await;
+    match result {
+        Ok(Ok(Some(prefs))) => {
+            state.set_cached_preferences(&prefs);
+            state.emit(CoreEvent::PreferencesLoaded { preferences: prefs });
+        }
+        Ok(Ok(None)) => {}
+        Ok(Err(err)) => state.report_unsaved_withdrawal(err),
+        Err(err) => tracing::error!(error = %err, "pruning tool grants panicked"),
     }
 }
 
@@ -567,12 +567,18 @@ pub(super) async fn handle_set_tool_always_allow(
         return;
     }
 
-    let store = Arc::clone(&state.store);
+    if !allowed {
+        // Before the write, so that the tool stays revoked even when it cannot be saved.
+        state.forget_saved_grants(|key| key == canonical);
+    }
+
+    let writer = Arc::clone(state);
     let key_clone = canonical.clone();
     match tokio::task::spawn_blocking(move || {
-        let mut prefs = read_preferences(&store)?
+        let mut prefs = read_preferences(&writer.store)?
             .map(|decoded| decoded.preferences)
             .unwrap_or_default();
+        writer.drop_withdrawn_grants(&mut prefs);
         if allowed {
             if !prefs.always_allow_tools.contains(&key_clone) {
                 prefs.always_allow_tools.push(key_clone);
@@ -580,7 +586,7 @@ pub(super) async fn handle_set_tool_always_allow(
         } else {
             prefs.always_allow_tools.retain(|k| k != &key_clone);
         }
-        write_preferences(&store, &prefs)?;
+        write_preferences(&writer.store, &prefs)?;
         Ok::<_, shale_store::StoreError>(prefs)
     })
     .await
@@ -589,11 +595,13 @@ pub(super) async fn handle_set_tool_always_allow(
             if let Ok(mut saved) = state.saved_always_allow.lock() {
                 saved.clone_from(&prefs.always_allow_tools);
             }
+            state.set_cached_preferences(&prefs);
             state.emit(CoreEvent::PreferencesLoaded { preferences: prefs });
         }
-        Ok(Err(err)) => {
+        Ok(Err(err)) if allowed => {
             state.report_persistence_error("Failed to persist always-allow preference", err);
         }
+        Ok(Err(err)) => state.report_unsaved_withdrawal(err),
         Err(err) => tracing::error!(error = %err, "set_tool_always_allow panicked"),
     }
 }
@@ -601,6 +609,7 @@ pub(super) async fn handle_set_tool_always_allow(
 pub(super) async fn handle_save_mcp_server(state: &Arc<EngineState>, config: McpServerConfig) {
     let store = Arc::clone(&state.store);
     let server_id = config.id.clone();
+    let name = config.name.clone();
     let cfg_for_store = config;
     match tokio::task::spawn_blocking(move || {
         store.upsert_mcp_server(&cfg_for_store)?;
@@ -613,6 +622,11 @@ pub(super) async fn handle_save_mcp_server(state: &Arc<EngineState>, config: Mcp
             state.mcp.upsert_server(rehydrated).await;
             prune_saved_always_allow_for_server(state, &server_id).await;
             state.emit_mcp_snapshot();
+            state.notify(
+                NotificationLevel::Success,
+                "MCP Server Saved",
+                format!("Saved MCP server \"{name}\"."),
+            );
 
             if should_connect {
                 let s = Arc::clone(state);
