@@ -25,7 +25,7 @@ Shale is designed as a **local-first** AI desktop client with strict credential 
 
 - **Deny-by-Default Approval Gate & Schema-Bound `Always Allow`:** Every Model Context Protocol (MCP) tool call enters `ToolApprovalState::Pending`. By default, Shale executes a tool only after an explicit user approval (`AppCommand::ApproveToolCall`) matching an active `Pending` call for a tool advertised by an enabled MCP server. Users may optionally grant server-scoped `Always Allow` for a specific `(server_id, tool_name)` pair; every persistent grant is bound to the tool's live `input_schema` (schemaless grants are rejected) and is automatically revoked if the tool schema changes or the server is reconfigured/removed. Replays on already-approved or denied tool call IDs and invocations of unknown tools are rejected.
 - **In-flight Stop:** Pressing Stop after `tools/call` has been dispatched sends `notifications/cancelled` and records the call as cancelled-after-start (`"cancelled after start; may have side effects"`). It is not stored as `Denied`, so a later turn cannot treat a side-effecting call as if it never ran.
-- **Subprocess Environment Isolation (`stdio`) — Not OS Sandboxing:** Local MCP servers are spawned directly via `tokio::process::Command::new` with argument arrays — never through a shell (`sh -c` or `cmd /C`). Child processes are configured with `kill_on_drop(true)` and `env_clear()`, passing only a minimal safe host allowlist (`PATH`, `HOME`, `USER`, `LANG`, `LC_*`, `TERM`, `TMPDIR`, `XDG_*`) plus server-specific configured environment variables so Shale's LLM provider API keys cannot leak into untrusted MCP servers. **Note:** `env_clear()` isolates environment variables only — it is **not** an OS sandbox (`seccomp`, AppArmor, or macOS Sandbox); local MCP servers execute with the current user's OS filesystem and network permissions.
+- **Subprocess Environment Isolation (`stdio`) — Not OS Sandboxing:** Local MCP servers are spawned directly via `tokio::process::Command::new` with argument arrays — never as a shell command line (`sh -c` or `cmd /C`). On Windows, batch files such as `npx.cmd` can only run under `cmd.exe`; the Rust standard library starts it with escaped arguments and rejects arguments it cannot escape safely. Child processes are configured with `kill_on_drop(true)` and `env_clear()`, passing only a minimal safe host allowlist (`PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_*`, `TERM`, `TMPDIR`, `XDG_*`, and on Windows the MCP SDK defaults such as `USERNAME`, `PROGRAMFILES`, and `SYSTEMDRIVE`) plus server-specific configured environment variables so Shale's LLM provider API keys cannot leak into untrusted MCP servers. **Note:** `env_clear()` isolates environment variables only — it is **not** an OS sandbox (`seccomp`, AppArmor, or macOS Sandbox); local MCP servers execute with the current user's OS filesystem and network permissions.
 - **Bounded Framing & Timeouts:** JSON-RPC line frames, tool argument payloads, and tool output contents enforce hard size limits, `stderr` is drained separately into a bounded debug buffer, and `initialize`, `tools/list`, and `tools/call` requests enforce cancellable timeouts.
 - **HTTP MCP Restrictions:** Streamable HTTP MCP transports enforce `http://`/`https://` schemes, disable automatic redirects, and bound response sizes and request timeouts.
 
@@ -41,7 +41,47 @@ All nine parsers that process untrusted bytes (provider SSE streams, Markdown bl
 
 - **Stable corpus replay:** `cargo test --manifest-path fuzz/Cargo.toml --no-default-features`
 - **Coverage-guided fuzzing (nightly):** `cargo +nightly fuzz build` and `cargo +nightly fuzz run <target> -- -max_total_time=60 -rss_limit_mb=2048`
-- **Automated smoke runs:** `.github/workflows/fuzz.yml` runs both the stable corpus replay check and time-bounded nightly `libFuzzer` smoke runs on schedule and on demand. Any crasher discovered by fuzzing is fixed with a dedicated regression test and added to the seed corpus.
+- **Automated smoke runs:** `.github/workflows/fuzz.yml` runs the stable corpus replay check on pull requests that touch the fuzz harness or the parser crates, and runs both the replay and time-bounded nightly `libFuzzer` smoke runs on schedule and on demand. Any crasher discovered by fuzzing is fixed with a dedicated regression test and added to the seed corpus.
+
+### 5. Release Integrity & Provenance
+
+Every tagged release is published by `.github/workflows/release.yml` with:
+
+- **A signed checksum manifest:** `SHA256SUMS.txt` with a detached minisign signature, `SHA256SUMS.txt.minisig`. The public key is committed at `crates/shale-providers/release-signing.pub` and compiled into Shale, and the update checker rejects a manifest that is missing, unsigned, tampered with, or signed for another release. The checker does not download the release itself, so [check the file you download](#checking-a-download-yourself).
+- **Build provenance:** a keyless GitHub attestation for every asset. Verify it with `gh attestation verify <asset> --repo nkmohit/shale`.
+- **An SBOM:** `shale-<version>-sbom.cdx.json` (CycloneDX) lists the Cargo dependencies for all targets and the WiX Toolset version that built the MSI.
+
+A tag cannot be released until the maintainer has configured the signing key. See [Release Signing](CONTRIBUTING.md#release-signing).
+
+#### Checking a download yourself
+
+A valid signature only proves that the manifest is genuine. The downloaded file is genuine only if its hash is also in that manifest, so do both steps.
+
+1. Put the downloaded file, `SHA256SUMS.txt`, and `SHA256SUMS.txt.minisig` from the same release in one folder. Add `release-signing.pub` from `crates/shale-providers/` on the `main` branch of this repository, not from the release page.
+2. Verify the signature on the manifest:
+
+   ```bash
+   minisign -V -p release-signing.pub -m SHA256SUMS.txt -x SHA256SUMS.txt.minisig
+   ```
+
+   It must report that the signature was verified, with the trusted comment `shale release <tag>` for the release you downloaded. Stop if it does not.
+3. Compare the hash of the downloaded file with the verified manifest:
+
+   ```bash
+   # Linux
+   sha256sum --ignore-missing -c SHA256SUMS.txt
+   # macOS
+   shasum -a 256 --ignore-missing -c SHA256SUMS.txt
+   ```
+
+   ```powershell
+   # Windows: prints True only if the manifest lists this exact name and hash
+   $file = "<downloaded file>"
+   $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLower()
+   (Get-Content SHA256SUMS.txt) -ccontains "$hash  $file"
+   ```
+
+   On Linux and macOS, the name of the downloaded file must appear followed by `OK`. Do not rename the file first. Do not run it if the name is missing, the check reports `FAILED`, or PowerShell prints `False`.
 
 ## Reporting a Vulnerability
 
