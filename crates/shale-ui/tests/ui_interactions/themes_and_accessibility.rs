@@ -168,7 +168,12 @@ fn custom_controls_expose_focus_handles_for_keyboard_accessibility(cx: &mut Test
             v.set_mode(AppMode::Settings, window, cx);
         });
         window.render_frame(cx);
-        for id in ["cost-period-7d", "cost-period-30d", "cost-period-All"] {
+        for id in [
+            "cost-period-7d",
+            "cost-period-30d",
+            "cost-period-Month",
+            "cost-period-All",
+        ] {
             let node = window
                 .try_find(id)
                 .unwrap_or_else(|| panic!("expected cost-period chip `{id}` to be painted"));

@@ -4,7 +4,7 @@ use std::time::Duration;
 use futures::StreamExt as _;
 use shale_core::{
     AutoTitleMode, ConversationId, CoreEvent, FALLBACK_CONVERSATION_TITLE, Message, ModelParams,
-    NotificationLevel, ProviderId, ProviderKind, Role,
+    NotificationLevel, ProviderId, ProviderKind, Role, TokenUsage, UsageRecord, UsageSource,
 };
 use shale_providers::ChatRequest;
 
@@ -92,26 +92,42 @@ pub(super) fn sanitize_llm_title(raw: &str) -> Option<String> {
     }
 }
 
+/// Outcome of [`collect_provider_completion`].
+pub(super) struct ProviderCompletion {
+    /// Collected text, or `None` when the request failed, was cancelled, or
+    /// timed out.
+    pub(super) text: Option<String>,
+    /// Usage to record. Present even without text if the provider reported it.
+    pub(super) usage: Option<UsageRecord>,
+}
+
 /// Runs a lightweight non-streaming text collection against a resolved provider client
-/// (used for background auto-titling and branch compaction).
+/// (used for background auto-titling and branch compaction). Callers must pass
+/// the returned usage to [`EngineState::record_ledger_usage`].
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn collect_provider_completion(
     state: &Arc<EngineState>,
+    source: UsageSource,
     provider_id: Option<ProviderId>,
     provider: ProviderKind,
     model_id: &str,
     prompt: String,
     params: ModelParams,
     timeout: Duration,
-) -> Option<String> {
-    let (_cfg, client) = state
-        .resolve_provider_client(provider_id, provider)
-        .await
-        .ok()?;
+) -> ProviderCompletion {
+    let Ok((cfg, client)) = state.resolve_provider_client(provider_id, provider).await else {
+        return ProviderCompletion {
+            text: None,
+            usage: None,
+        };
+    };
     let cancel = state.shutdown.child_token();
     let synthetic_conv = ConversationId::new();
     let user_msg = Message::user(synthetic_conv, None, prompt);
     let chat_req = ChatRequest::new(model_id.to_owned(), vec![user_msg], params);
 
+    // Lives outside the future so a timeout does not lose usage already reported.
+    let mut reported: Option<TokenUsage> = None;
     let fut = async {
         let mut part_stream = client.stream_chat(chat_req, cancel.clone()).await.ok()?;
         let mut collected = String::new();
@@ -119,14 +135,26 @@ pub(super) async fn collect_provider_completion(
             if cancel.is_cancelled() {
                 return None;
             }
-            if let Ok(shale_providers::StreamPart::Text(delta)) = item {
-                collected.push_str(&delta);
+            match item {
+                Ok(shale_providers::StreamPart::Text(delta)) => collected.push_str(&delta),
+                // Usage parts are cumulative, so the last one wins.
+                Ok(shale_providers::StreamPart::Usage(usage)) => reported = Some(usage),
+                _ => {}
             }
         }
         Some(collected)
     };
 
-    tokio::time::timeout(timeout, fut).await.ok().flatten()
+    let text = tokio::time::timeout(timeout, fut).await.ok().flatten();
+    let usage = reported.map(|usage| UsageRecord {
+        source,
+        provider_kind: provider,
+        model_id: model_id.to_owned(),
+        occurred_at: chrono::Utc::now(),
+        usage,
+        cost_usd: state.discovered_cost(cfg.id, provider, model_id, &usage),
+    });
+    ProviderCompletion { text, usage }
 }
 
 /// Spawns a fire-and-forget background task to refine a new conversation's title
@@ -202,8 +230,9 @@ pub(super) fn maybe_spawn_background_auto_title(
             ..ModelParams::default()
         };
 
-        let Some(raw) = collect_provider_completion(
+        let completion = collect_provider_completion(
             &state,
+            UsageSource::Title,
             provider_id,
             provider,
             &target_model,
@@ -211,8 +240,11 @@ pub(super) fn maybe_spawn_background_auto_title(
             params,
             Duration::from_secs(12),
         )
-        .await
-        else {
+        .await;
+        if let Some(usage) = completion.usage {
+            state.record_ledger_usage(usage).await;
+        }
+        let Some(raw) = completion.text else {
             return;
         };
 
@@ -343,8 +375,9 @@ pub(super) async fn handle_regenerate_title(
         ..ModelParams::default()
     };
 
-    let new_title = collect_provider_completion(
+    let completion = collect_provider_completion(
         state,
+        UsageSource::Title,
         provider_id,
         provider,
         &target_model,
@@ -352,10 +385,15 @@ pub(super) async fn handle_regenerate_title(
         params,
         Duration::from_secs(12),
     )
-    .await
-    .and_then(|raw| sanitize_llm_title(&raw))
-    .or_else(|| derive_conversation_title(&first_user))
-    .unwrap_or_else(|| FALLBACK_CONVERSATION_TITLE.to_owned());
+    .await;
+    if let Some(usage) = completion.usage {
+        state.record_ledger_usage(usage).await;
+    }
+    let new_title = completion
+        .text
+        .and_then(|raw| sanitize_llm_title(&raw))
+        .or_else(|| derive_conversation_title(&first_user))
+        .unwrap_or_else(|| FALLBACK_CONVERSATION_TITLE.to_owned());
 
     let store = Arc::clone(&state.store);
     let title_for_db = new_title.clone();

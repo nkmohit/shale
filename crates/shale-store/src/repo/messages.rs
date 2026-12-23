@@ -12,6 +12,7 @@ use shale_core::{
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 
+use super::usage_ledger::sync_message_usage_tx;
 use super::{
     bump_updated_at, enum_from_string, enum_to_string, expect_one, from_micros, opt_to_json,
     parse_id, parse_json, parse_opt_id, parse_opt_json, to_micros, validate_parent_in_conversation,
@@ -114,7 +115,7 @@ fn message_status_kind(status: &MessageStatus) -> &'static str {
     }
 }
 
-type UsageColumns = (
+pub(super) type UsageColumns = (
     Option<i64>,
     Option<i64>,
     Option<i64>,
@@ -122,7 +123,7 @@ type UsageColumns = (
     Option<i64>,
 );
 
-fn usage_columns(usage: Option<&TokenUsage>) -> UsageColumns {
+pub(super) fn usage_columns(usage: Option<&TokenUsage>) -> UsageColumns {
     match usage {
         Some(u) => (
             Some(i64::try_from(u.input_tokens).unwrap_or(i64::MAX)),
@@ -135,7 +136,16 @@ fn usage_columns(usage: Option<&TokenUsage>) -> UsageColumns {
     }
 }
 
+/// Inserts a message and records its usage, if any, in the usage ledger.
 pub(crate) fn insert_message_tx(conn: &Connection, m: &Message) -> StoreResult<()> {
+    insert_message_row(conn, m)?;
+    if m.usage.is_some() {
+        sync_message_usage_tx(conn, m.id)?;
+    }
+    Ok(())
+}
+
+pub(super) fn insert_message_row(conn: &Connection, m: &Message) -> StoreResult<()> {
     let (in_tok, out_tok, reason_tok, cache_tok, cache_create_tok) =
         usage_columns(m.usage.as_ref());
     conn.prepare_cached(
@@ -226,7 +236,7 @@ impl Store {
     /// attachments, tool calls, usage, latency, status) of an existing message.
     /// Identity, parent, role, conversation, and `created_at` never change.
     pub fn update_message(&self, m: &Message) -> StoreResult<()> {
-        self.with_conn(|conn| {
+        self.with_tx(|conn| {
             let (in_tok, out_tok, reason_tok, cache_tok, cache_create_tok) =
                 usage_columns(m.usage.as_ref());
             let n = conn
@@ -257,7 +267,11 @@ impl Store {
                     cache_tok,
                     cache_create_tok,
                 ])?;
-            expect_one(n, "message", m.id)
+            expect_one(n, "message", m.id)?;
+            if m.usage.is_some() {
+                sync_message_usage_tx(conn, m.id)?;
+            }
+            Ok(())
         })
     }
 
@@ -346,7 +360,7 @@ impl Store {
         id: MessageId,
         usage: Option<&TokenUsage>,
     ) -> StoreResult<()> {
-        self.with_conn(|conn| {
+        self.with_tx(|conn| {
             let (in_tok, out_tok, reason_tok, cache_tok, cache_create_tok) = usage_columns(usage);
             let n = conn.execute(
                 "UPDATE messages
@@ -367,7 +381,8 @@ impl Store {
                     cache_create_tok,
                 ],
             )?;
-            expect_one(n, "message", id)
+            expect_one(n, "message", id)?;
+            sync_message_usage_tx(conn, id)
         })
     }
 

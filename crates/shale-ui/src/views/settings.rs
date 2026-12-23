@@ -2530,6 +2530,7 @@ impl ShaleRootView {
                             .flex_shrink_0()
                             .child(period_btn(CostPeriod::Last7Days, window, cx))
                             .child(period_btn(CostPeriod::Last30Days, window, cx))
+                            .child(period_btn(CostPeriod::ThisMonth, window, cx))
                             .child(period_btn(CostPeriod::AllTime, window, cx)),
                     ),
             )

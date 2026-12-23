@@ -5,6 +5,7 @@ use futures::StreamExt as _;
 use shale_core::{
     Conversation, ConversationId, CoreEvent, Message, MessageStatus, ModelParams,
     NotificationLevel, PresetId, ProviderId, ProviderKind, ResponseLatency, TokenUsage,
+    UsageRecord, UsageSource,
 };
 use shale_providers::{
     ChatRequest, CoalesceConfig, CoalescedEvent, ProviderError, coalesce_stream,
@@ -229,13 +230,15 @@ pub(super) async fn run_quick_ask_stream(
     let mut final_usage = None;
     let mut final_latency = None;
 
-    loop {
+    // `Some(error)` when the provider failed, `None` when the stream ended or
+    // was cancelled. Every exit falls through to the recording step below.
+    let failure = loop {
         let item = tokio::select! {
             biased;
-            _ = cancel.cancelled() => break,
+            _ = cancel.cancelled() => break None,
             next_item = stream.next() => match next_item {
                 Some(item) => item,
-                None => break,
+                None => break None,
             },
         };
         match item {
@@ -256,45 +259,41 @@ pub(super) async fn run_quick_ask_stream(
                 final_latency = Some(summary.latency);
             }
             Ok(CoalescedEvent::ToolCall { .. }) => {}
-            Err(ProviderError::Cancelled) => {
-                state.emit(CoreEvent::QuickAskCompleted {
-                    request_id: req.request_id,
-                    usage: final_usage,
-                    latency: final_latency,
-                    status: MessageStatus::Cancelled,
-                });
-                return;
-            }
-            Err(err) => {
-                if cancel.is_cancelled() {
-                    state.emit(CoreEvent::QuickAskCompleted {
-                        request_id: req.request_id,
-                        usage: final_usage,
-                        latency: final_latency,
-                        status: MessageStatus::Cancelled,
-                    });
-                } else {
-                    state.emit(CoreEvent::QuickAskError {
-                        request_id: req.request_id,
-                        error: err.to_string(),
-                    });
-                }
-                return;
-            }
+            Err(err) => break Some(err),
         }
+    };
+
+    let cancelled = cancel.is_cancelled() || matches!(failure, Some(ProviderError::Cancelled));
+    match failure {
+        Some(err) if !cancelled => state.emit(CoreEvent::QuickAskError {
+            request_id: req.request_id,
+            error: err.to_string(),
+        }),
+        _ => state.emit(CoreEvent::QuickAskCompleted {
+            request_id: req.request_id,
+            usage: final_usage,
+            latency: final_latency,
+            status: if cancelled {
+                MessageStatus::Cancelled
+            } else {
+                MessageStatus::Complete
+            },
+        }),
     }
 
-    let status = if cancel.is_cancelled() {
-        MessageStatus::Cancelled
-    } else {
-        MessageStatus::Complete
-    };
-    state.emit(CoreEvent::QuickAskCompleted {
-        request_id: req.request_id,
-        usage: final_usage,
-        latency: final_latency,
-        status,
-    });
+    if let Some(usage) = final_usage {
+        let cost_usd = state.discovered_cost(resolved_cfg.id, req.provider, &req.model_id, &usage);
+        state
+            .record_ledger_usage(UsageRecord {
+                source: UsageSource::QuickAsk,
+                provider_kind: req.provider,
+                model_id: req.model_id,
+                occurred_at: chrono::Utc::now(),
+                usage,
+                cost_usd,
+            })
+            .await;
+    }
 }
 
 pub(super) async fn handle_promote_quick_ask(
@@ -345,7 +344,8 @@ pub(super) async fn handle_promote_quick_ask(
             None
         };
 
-        store.save_tree(&tree)?;
+        // The answer's usage was recorded when the Quick Ask finished.
+        store.save_tree_with_counted_usage(&tree)?;
         Ok::<_, shale_store::StoreError>((tree, stream_payload))
     })
     .await;

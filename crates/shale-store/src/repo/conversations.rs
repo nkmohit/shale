@@ -1,19 +1,19 @@
 //! Conversation CRUD, tree persistence, and sidebar summaries.
 
-use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use shale_core::{
     Conversation, ConversationId, ConversationSummary, ConversationTree, FolderId, Message,
-    MessageId, PresetId, ProviderKind, TokenUsage,
+    MessageId, PresetId,
 };
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 
-use super::messages::{MESSAGE_COLUMNS, MessageRow, insert_message_tx};
+use super::messages::{MESSAGE_COLUMNS, MessageRow, insert_message_row, insert_message_tx};
+use super::usage_ledger::mark_message_usage_counted_tx;
 use super::{
-    enum_from_string, expect_one, from_micros, parse_id, parse_opt_id, to_micros,
-    validate_message_in_conversation, validate_parent_in_conversation,
+    expect_one, from_micros, parse_id, parse_opt_id, to_micros, validate_message_in_conversation,
+    validate_parent_in_conversation,
 };
 
 const CONVERSATION_COLUMNS: &str =
@@ -86,9 +86,6 @@ pub(crate) fn insert_conversation_tx(conn: &Connection, c: &Conversation) -> Sto
     ])?;
     Ok(())
 }
-
-/// Token usage record returned by [`Store::delete_conversation_returning_usage`].
-pub type DeletedUsageEntry = (DateTime<Utc>, ProviderKind, String, TokenUsage);
 
 type RawConversationSummaryRow = (
     String,
@@ -183,13 +180,34 @@ impl Store {
     ///
     /// Useful for forks produced by [`ConversationTree::fork_from`].
     pub fn save_tree(&self, tree: &ConversationTree) -> StoreResult<()> {
+        self.save_tree_with(tree, insert_message_tx)
+    }
+
+    /// Like [`Self::save_tree`], for a tree whose message usage is already in
+    /// the usage ledger (a promoted Quick Ask answer). The usage stays visible
+    /// on the messages but is not counted again.
+    pub fn save_tree_with_counted_usage(&self, tree: &ConversationTree) -> StoreResult<()> {
+        self.save_tree_with(tree, |conn, m| {
+            insert_message_row(conn, m)?;
+            if m.usage.is_some() {
+                mark_message_usage_counted_tx(conn, m.id)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn save_tree_with(
+        &self,
+        tree: &ConversationTree,
+        insert: impl Fn(&Connection, &Message) -> StoreResult<()>,
+    ) -> StoreResult<()> {
         let mut messages: Vec<&Message> = tree.all_messages().collect();
         messages.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
         self.with_tx(|tx| {
             let conv = tree.conversation();
             insert_conversation_tx(tx, conv)?;
             for m in &messages {
-                insert_message_tx(tx, m)?;
+                insert(tx, m)?;
             }
             for m in &messages {
                 if let Some(parent_id) = m.parent_id {
@@ -332,7 +350,8 @@ impl Store {
         })
     }
 
-    /// Deletes a conversation; messages and their FTS rows cascade away.
+    /// Deletes a conversation; messages and their FTS rows cascade away. Spend
+    /// stays in the usage ledger, which holds no link back to the conversation.
     /// Returns `false` if it did not exist.
     pub fn delete_conversation(&self, id: ConversationId) -> StoreResult<bool> {
         self.with_conn(|conn| {
@@ -340,61 +359,6 @@ impl Store {
                 "DELETE FROM conversations WHERE id = ?1",
                 params![id.to_string()],
             )? > 0)
-        })
-    }
-
-    /// Deletes a conversation atomically and returns the token-usage entries
-    /// that belonged to it so callers can update cached cost summaries
-    /// incrementally without rescanning the full `messages` table.
-    pub fn delete_conversation_returning_usage(
-        &self,
-        id: ConversationId,
-    ) -> StoreResult<(bool, Vec<DeletedUsageEntry>)> {
-        self.with_tx(|tx| {
-            let mut stmt = tx.prepare_cached(
-                "SELECT created_at, provider_id, model_id,
-                        usage_input_tokens, usage_output_tokens,
-                        usage_reasoning_tokens, usage_cached_tokens,
-                        usage_cache_creation_tokens
-                 FROM messages
-                 WHERE conversation_id = ?1
-                   AND usage_input_tokens IS NOT NULL
-                   AND provider_id IS NOT NULL
-                   AND model_id IS NOT NULL",
-            )?;
-            let mut rows = stmt.query(params![id.to_string()])?;
-            let mut removed = Vec::new();
-            while let Some(row) = rows.next()? {
-                let created_micros: i64 = row.get(0)?;
-                let provider: String = row.get(1)?;
-                let model: String = row.get(2)?;
-                let Ok(kind) = enum_from_string::<ProviderKind>("message provider", &provider)
-                else {
-                    continue;
-                };
-                let created_at = from_micros("message created_at", created_micros)?;
-                let usage = TokenUsage {
-                    input_tokens: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
-                    output_tokens: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
-                    reasoning_tokens: u64::try_from(row.get::<_, Option<i64>>(5)?.unwrap_or(0))
-                        .unwrap_or(0),
-                    cached_tokens: u64::try_from(row.get::<_, Option<i64>>(6)?.unwrap_or(0))
-                        .unwrap_or(0),
-                    cache_creation_tokens: u64::try_from(
-                        row.get::<_, Option<i64>>(7)?.unwrap_or(0),
-                    )
-                    .unwrap_or(0),
-                };
-                removed.push((created_at, kind, model, usage));
-            }
-            drop(rows);
-            drop(stmt);
-
-            let deleted = tx.execute(
-                "DELETE FROM conversations WHERE id = ?1",
-                params![id.to_string()],
-            )? > 0;
-            Ok((deleted, removed))
         })
     }
 }
