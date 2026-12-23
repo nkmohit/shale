@@ -3571,7 +3571,6 @@ impl ShaleRootView {
     ) -> bool {
         const LARGE_PASTE_MAX_LINES: usize = 20;
         const LARGE_PASTE_MAX_CHARS: usize = 2_000;
-        const MAX_IMAGE_PASTE_BYTES: usize = 20 * 1024 * 1024;
 
         let mut handled_non_text = false;
         let mut dropped_paths = Vec::new();
@@ -3583,11 +3582,14 @@ impl ShaleRootView {
                     if img.bytes.is_empty() {
                         continue;
                     }
-                    if img.bytes.len() > MAX_IMAGE_PASTE_BYTES {
+                    if img.bytes.len() > shale_core::MAX_IMAGE_BYTES {
                         self.state.push_notification(
                             NotificationLevel::Warning,
                             "Image Too Large",
-                            "Pasted image exceeds the 20 MiB vision limit.",
+                            format!(
+                                "Pasted image exceeds the {} MiB limit.",
+                                shale_core::MAX_IMAGE_BYTES / (1024 * 1024)
+                            ),
                         );
                         continue;
                     }

@@ -15,6 +15,7 @@ use shale_providers::{
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
+use super::images::fit_history_images;
 use super::knowledge::inject_knowledge_context;
 use super::mcp::{
     PendingWireToolCall, RefusedToolCallParams, ToolRoundContext, execute_round_tool_calls,
@@ -224,6 +225,40 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             )
             .await;
             return;
+        }
+
+        // Images are replayed on every turn, and this turn may use another provider than
+        // the one they were attached for. Fit them once, before the tool rounds.
+        if history.iter().any(|msg| !msg.attachments.is_empty()) {
+            let limits = shale_providers::image_limits(resolved_cfg.kind);
+            let fitted = tokio::task::spawn_blocking(move || {
+                let omitted = fit_history_images(&mut history, limits);
+                (history, omitted)
+            })
+            .await;
+            match fitted {
+                Ok((fitted_history, omitted)) => {
+                    history = fitted_history;
+                    if !omitted.is_empty() && !suppress_events.load(Ordering::SeqCst) {
+                        state.notify(
+                            NotificationLevel::Warning,
+                            "Image Not Sent",
+                            omitted.join("\n"),
+                        );
+                    }
+                }
+                Err(err) => {
+                    persist_and_emit_stream_error(
+                        &state,
+                        &mut assistant_msg,
+                        format!("Could not prepare image attachments: {err}"),
+                        &suppress_events,
+                        &persist_lock,
+                    )
+                    .await;
+                    return;
+                }
+            }
         }
 
         let effective_provider_id = Some(resolved_cfg.id);

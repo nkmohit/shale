@@ -608,7 +608,7 @@ const EMPTY_USER_MESSAGE_PLACEHOLDER: &str = "[empty message]";
 fn build_user_blocks(msg: &Message) -> Result<Vec<Value>, ProviderError> {
     let mut blocks = Vec::new();
     for att in &msg.attachments {
-        if let Some(img) = inline_image(att)? {
+        if let Some(img) = inline_image(att, ProviderKind::Anthropic)? {
             blocks.push(json!({
                 "type": "image",
                 "source": {

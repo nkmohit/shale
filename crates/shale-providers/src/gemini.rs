@@ -457,7 +457,7 @@ fn build_user_parts(msg: &Message) -> Result<Vec<Value>, ProviderError> {
         parts.push(json!({ "text": text }));
     }
     for att in &msg.attachments {
-        if let Some(img) = inline_image(att)? {
+        if let Some(img) = inline_image(att, ProviderKind::Google)? {
             parts.push(json!({
                 "inlineData": {
                     "mimeType": img.mime_type,
