@@ -113,14 +113,28 @@ fn answer_without_thinking(output: &CollectedOutput) -> Option<String> {
     text_after_thinking(&output.reasoning).map(str::to_owned)
 }
 
+/// Returns what follows the tag that ends the thinking, or `None` when `text` has no such tag.
+///
+/// An answer may be about these tags, so a tag in quotes or backticks is not a boundary. Neither
+/// is a closing tag whose opening tag comes later than the start of the text.
 fn text_after_thinking(text: &str) -> Option<&str> {
-    let (thinking, answer) = text.split_once("</think>")?;
-    // A summary may quote the tag, for example as `</think>`. That is not the end of thinking.
-    if thinking.ends_with('`') {
+    let text = text.trim();
+    let (thinking, answer) = split_at_unquoted(text, "</think>")?;
+    let opened_later =
+        split_at_unquoted(thinking, "<think>").is_some_and(|(before, _)| !before.trim().is_empty());
+    if opened_later {
         return None;
     }
     let answer = answer.trim();
     (!answer.is_empty()).then_some(answer)
+}
+
+/// Splits `text` at the first `tag` that has no quotation mark or backtick next to it.
+fn split_at_unquoted<'a>(text: &'a str, tag: &str) -> Option<(&'a str, &'a str)> {
+    const QUOTES: [char; 7] = ['`', '"', '\'', '“', '”', '‘', '’'];
+    text.match_indices(tag)
+        .map(|(start, _)| (&text[..start], &text[start + tag.len()..]))
+        .find(|(before, after)| !before.ends_with(QUOTES) && !after.starts_with(QUOTES))
 }
 
 #[cfg(test)]
@@ -150,7 +164,26 @@ mod tests {
             Some("B-tree splits")
         );
         assert_eq!(answer("", "The user asks..."), None);
-        let quoted = "Split replies at `</think>` tags.";
-        assert_eq!(answer(quoted, "").as_deref(), Some(quoted));
+        assert_eq!(
+            answer("<think>The user asks...</think>B-tree splits", "").as_deref(),
+            Some("B-tree splits")
+        );
+        assert_eq!(
+            answer("It mentions `</think>`.\n</think>\nTag handling", "").as_deref(),
+            Some("Tag handling")
+        );
+    }
+
+    #[test]
+    fn answer_that_mentions_the_thinking_tags_is_kept_whole() {
+        for text in [
+            "Split replies at `</think>` tags.",
+            "Split replies at \"</think>\" tags.",
+            "- Fix titles\n- Remove `<think>...</think>` from titles",
+            "- Fix titles\n- Remove <think>...</think> from titles",
+            "Example:\n```\n<think>plan</think>\nanswer\n```\nDone",
+        ] {
+            assert_eq!(answer(text, "").as_deref(), Some(text));
+        }
     }
 }

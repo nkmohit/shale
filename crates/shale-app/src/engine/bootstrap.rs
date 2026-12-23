@@ -554,6 +554,8 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
             });
         }
 
+        s.emit_tool_refusals();
+
         // Emit providers, knowledge folders, MCP servers, and cost summary.
         s.emit_providers_updated().await;
         if s.shutdown.is_cancelled() {

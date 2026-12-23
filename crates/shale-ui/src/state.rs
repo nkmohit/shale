@@ -24,7 +24,7 @@ use shale_core::{
     ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary, PromptTemplate,
     ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit,
     ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator, TokenUsage,
-    ToolCallId, ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog,
+    ToolCallId, ToolCallRecord, ToolRefusal, UpdateCheckStatus, WindowId, builtin_model_catalog,
     builtin_presets, calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
     estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
     extract_tree_artifacts,
@@ -1825,6 +1825,8 @@ pub struct ShaleUiState {
     pub model_params: ModelParams,
     pub models: Vec<ModelInfo>,
     pub models_by_provider_id: HashMap<ProviderId, Vec<ModelInfo>>,
+    /// Models whose server refused tools. They may be in no loaded list.
+    pub tool_refusals: Vec<ToolRefusal>,
     pub providers: Vec<ProviderConfig>,
     pub configured_keys: Vec<ProviderKind>,
     pub configured_provider_ids: Vec<ProviderId>,
@@ -1991,6 +1993,7 @@ impl Default for ShaleUiState {
             model_params: ModelParams::default(),
             models: builtin_model_catalog(),
             models_by_provider_id: HashMap::new(),
+            tool_refusals: Vec::new(),
             providers: ProviderConfig::default_configs(),
             configured_keys: Vec::new(),
             configured_provider_ids: Vec::new(),
@@ -2698,14 +2701,55 @@ impl ShaleUiState {
         if !self.model_params.tools_enabled {
             return Some(format!("Tools are off; {count} MCP {tools} not sent"));
         }
-        // The listing of the selected provider knows best what its server supports.
-        let model = self
+        self.active_model_lacks_tools().then(|| {
+            format!(
+                "This model can't use tools; {count} MCP {tools} not sent. \
+                 If you updated the model, refresh the provider's models in Settings."
+            )
+        })
+    }
+
+    /// Whether the engine leaves tools out for the selected model: its server refused them, or
+    /// its listing says no. Mirrors the engine's `model_lacks_tools`.
+    fn active_model_lacks_tools(&self) -> bool {
+        let provider_id = self
             .active_provider_id
+            .or_else(|| self.default_provider_id(self.active_provider));
+        let refused = self.tool_refusals.iter().any(|refusal| {
+            refusal.model_id == self.active_model_id
+                && provider_id.map_or(refusal.provider == self.active_provider, |id| {
+                    refusal.provider_id == id
+                })
+        });
+        if refused {
+            return true;
+        }
+        let own = provider_id
             .and_then(|id| self.models_by_provider_id.get(&id))
-            .and_then(|models| models.iter().find(|m| m.id == self.active_model_id))
-            .or_else(|| self.active_model_info())?;
-        (!model.supports_tools)
-            .then(|| format!("This model can't use tools; {count} MCP {tools} not sent"))
+            .and_then(|models| models.iter().find(|m| m.id == self.active_model_id));
+        // Custom endpoints are different servers, so another one's listing says nothing.
+        own.or_else(|| {
+            self.models.iter().find(|m| {
+                m.id == self.active_model_id
+                    && m.provider_kind == self.active_provider
+                    && m.provider_kind != ProviderKind::OpenAiCompatible
+            })
+        })
+        .is_some_and(|model| !model.supports_tools)
+    }
+
+    /// The provider the engine uses for a request that names only a kind. Mirrors its
+    /// `select_provider_config`.
+    fn default_provider_id(&self, kind: ProviderKind) -> Option<ProviderId> {
+        // `max_by_key` returns the last of several equal candidates, as the engine does.
+        self.providers
+            .iter()
+            .filter(|c| c.kind == kind)
+            .max_by_key(|c| {
+                let has_url = !c.base_url.trim().is_empty();
+                (has_url, has_url && c.enabled)
+            })
+            .map(|c| c.id)
     }
 
     /// Returns a compact display label for the currently selected model.
@@ -3414,6 +3458,7 @@ impl ShaleUiState {
                 self.resolve_refresh_models_toast_on_update(provider_id, provider, model_count);
                 self.sync_default_arena_slots();
             }
+            CoreEvent::ToolRefusalsUpdated { refusals } => self.tool_refusals = refusals,
             CoreEvent::ProvidersUpdated {
                 providers,
                 configured_keys,

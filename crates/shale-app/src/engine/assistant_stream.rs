@@ -7,7 +7,7 @@ use futures::StreamExt as _;
 use serde_json::Value;
 use shale_core::{
     ConversationId, CoreEvent, Message, MessageStatus, ModelParams, NotificationLevel, ProviderId,
-    ProviderKind, ResponseLatency, Role, TokenUsage,
+    ProviderKind, ResponseLatency, Role, TokenUsage, ToolRefusal,
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
@@ -311,7 +311,11 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             let stream_result = client.stream_chat(chat_req.clone(), cancel.clone()).await;
             if chat_req.tools_were_rejected() {
                 offer_tools = false;
-                state.mark_model_tool_less(resolved_cfg.id, provider_kind, &model_id);
+                state.remember_tool_refusal(ToolRefusal {
+                    provider_id: resolved_cfg.id,
+                    provider: provider_kind,
+                    model_id: model_id.clone(),
+                });
                 let tools = match chat_req.tools.len() {
                     1 => "1 MCP tool was".to_owned(),
                     count => format!("{count} MCP tools were"),

@@ -763,6 +763,16 @@ pub enum AppCommand {
     },
 }
 
+/// A model whose server refused a request because it offered tools.
+///
+/// Kept apart from [`ModelInfo::supports_tools`], because the model may be in no loaded list.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ToolRefusal {
+    pub provider_id: ProviderId,
+    pub provider: ProviderKind,
+    pub model_id: String,
+}
+
 /// Events emitted by the background engine and consumed by the UI thread.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CoreEvent {
@@ -885,6 +895,8 @@ pub enum CoreEvent {
         provider: ProviderKind,
         models: Vec<ModelInfo>,
     },
+    /// Every model whose server is currently known to refuse tools. Replaces the previous list.
+    ToolRefusalsUpdated { refusals: Vec<ToolRefusal> },
     /// Configured providers and which providers have a saved keychain or env credential.
     ProvidersUpdated {
         providers: Vec<ProviderConfig>,

@@ -41,8 +41,11 @@ fn tool_spec() -> McpToolSpec {
 }
 
 async fn send(kind: ProviderKind, base: &str, req: ChatRequest) -> Result<(), ProviderError> {
-    let provider =
-        build_provider(&provider_cfg(kind, format!("{base}/v1")), None).expect("build provider");
+    let provider = build_provider(
+        &provider_cfg(kind, format!("{base}/v1")),
+        Some(SecretKey::new("test-key")),
+    )
+    .expect("build provider");
     provider
         .stream_chat(req, CancellationToken::new())
         .await
@@ -71,6 +74,35 @@ async fn refused_tools_are_dropped_and_reported() {
     assert_eq!(bodies.len(), 2);
     assert!(bodies[0].get("tools").is_some());
     assert!(bodies[1].get("tools").is_none());
+}
+
+#[tokio::test]
+async fn hosted_tool_refusals_are_recognized() {
+    async fn assert_recognized(refusal: fn(&Value) -> Option<&'static str>) {
+        let (base, bodies) = spawn_chat_mock(refusal).await;
+        let req = request("some-model").with_tools(vec![tool_spec()]);
+        send(ProviderKind::OpenAiCompatible, &base, req.clone())
+            .await
+            .expect("the retry without tools succeeds");
+        assert!(req.tools_were_rejected());
+        assert_eq!(bodies.lock().await.len(), 2);
+    }
+    // Perplexity, Groq and SiliconFlow.
+    assert_recognized(|body| {
+        body.get("tools")
+            .map(|_| "Tool calling is not supported for this model")
+    })
+    .await;
+    assert_recognized(|body| {
+        body.get("tools")
+            .map(|_| "`tool calling` is not supported with this model")
+    })
+    .await;
+    assert_recognized(|body| {
+        body.get("tools")
+            .map(|_| "Function call is not supported for this model.")
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -113,22 +145,32 @@ async fn minimized_reasoning_uses_the_lowest_level_the_server_accepts() {
             [Value::Null]
         );
     }
-    assert_eq!(
-        efforts(
-            ProviderKind::OpenAiCompatible,
-            minimized("deepseek-r1"),
-            |_| None
-        )
-        .await,
-        ["low"]
-    );
-    // Ollama releases that predate "none".
+    // Hosted APIs too: "low" would turn thinking on where it is off by default.
+    for kind in [ProviderKind::OpenAiCompatible, ProviderKind::OpenRouter] {
+        assert_eq!(
+            efforts(kind, minimized("deepseek-v3.2"), |_| None).await,
+            ["none"]
+        );
+        // The answer of OpenRouter for a model that always reasons.
+        assert_eq!(
+            efforts(kind, minimized("deepseek-r1"), |body| {
+                (body["reasoning_effort"] == "none")
+                    .then_some("Reasoning is mandatory for this endpoint and cannot be disabled.")
+            })
+            .await,
+            ["none", "low"]
+        );
+    }
+    // Ollama before 0.12.4 accepts no level for most models and does not name the parameter.
     assert_eq!(
         efforts(ProviderKind::Ollama, minimized("qwen3"), |body| {
-            (body["reasoning_effort"] == "none").then_some("invalid reasoning value: 'none'")
+            match body["reasoning_effort"].as_str()? {
+                "none" => Some("think value \"none\" is not supported for this model"),
+                _ => Some("think value \"low\" is not supported for this model"),
+            }
         })
         .await,
-        [json!("none"), json!("low")]
+        [json!("none"), json!("low"), Value::Null]
     );
     assert_eq!(
         efforts(ProviderKind::Ollama, minimized("qwen3"), |body| {
@@ -220,7 +262,8 @@ const OLLAMA_FLAGS: [(&str, bool, bool, bool); 3] = [
 
 const LM_STUDIO_FLAGS: [(&str, bool, bool, bool); 3] = [
     ("not-in-v0", true, false, false),
-    ("some-vlm", false, true, false),
+    // No `tool_use` mark: LM Studio still offers tools to it through a generic prompt.
+    ("some-vlm", true, true, false),
     ("tool-llm", true, false, false),
 ];
 

@@ -110,7 +110,7 @@ pub(super) async fn collect_provider_completion(
 ) -> Result<String, String> {
     let (cfg, client) = state.resolve_provider_client(provider_id, provider).await?;
     let is_reasoning_model = state
-        .cached_model_info(Some(cfg.id), provider, model_id)
+        .cached_model_info(cfg.id, provider, model_id)
         .is_some_and(|model| model.supports_reasoning);
     let timeout = if is_reasoning_model {
         timeout * 2

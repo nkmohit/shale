@@ -3,7 +3,10 @@
 use std::sync::Mutex;
 
 use serde_json::{Value, json};
-use shale_core::{AppPreferences, AutoTitleMode, Conversation, ConversationId, Message};
+use shale_core::{
+    AppPreferences, AutoTitleMode, Conversation, ConversationId, Message, ToolRefusal,
+};
+use shale_providers::{LocalProbeKind, LocalRuntimeTarget};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::helpers::*;
@@ -96,6 +99,8 @@ struct TestEngine {
     handle: shale_app::EngineHandle,
     rx: mpsc::UnboundedReceiver<CoreEvent>,
     store: Arc<Store>,
+    /// The latest [`CoreEvent::ToolRefusalsUpdated`] seen by [`Self::send`].
+    refused_models: Vec<String>,
     // Holds the crash flag of the mock MCP server.
     tmp: tempfile::TempDir,
 }
@@ -108,7 +113,13 @@ impl TestEngine {
             &tokio::runtime::Handle::current(),
             Arc::clone(&store),
             secrets,
-            test_engine_config(),
+            test_engine_config().with_local_discovery_targets(vec![LocalRuntimeTarget {
+                preset_id: "ollama".into(),
+                display_name: "Ollama".into(),
+                kind: ProviderKind::Ollama,
+                base_url: base_url.clone(),
+                probe_kind: LocalProbeKind::OllamaTags,
+            }]),
         );
         wait_bootstrap(&mut rx).await;
         configure_openai_compat_provider(&handle, &mut rx, base_url, ProviderKind::Ollama).await;
@@ -116,6 +127,7 @@ impl TestEngine {
             handle,
             rx,
             store,
+            refused_models: Vec::new(),
             tmp: tempfile::tempdir().unwrap(),
         }
     }
@@ -168,6 +180,7 @@ impl TestEngine {
             })
             .unwrap();
         let mut warnings = Vec::new();
+        let refused_models = &mut self.refused_models;
         recv_until(&mut self.rx, Duration::from_secs(5), |ev| match ev {
             CoreEvent::StreamFinished { .. } => Some(()),
             CoreEvent::StreamError { error, .. } => panic!("the turn failed: {error}"),
@@ -179,10 +192,23 @@ impl TestEngine {
                 warnings.push(message);
                 None
             }
+            CoreEvent::ToolRefusalsUpdated { refusals } => {
+                *refused_models = model_ids(refusals);
+                None
+            }
             _ => None,
         })
         .await;
         warnings
+    }
+
+    /// Waits until the engine reports which models refuse tools.
+    async fn next_refused_models(&mut self) -> Vec<String> {
+        recv_until(&mut self.rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::ToolRefusalsUpdated { refusals } => Some(model_ids(refusals)),
+            _ => None,
+        })
+        .await
     }
 
     /// Stores a finished exchange and returns its conversation.
@@ -261,6 +287,21 @@ impl TestEngine {
     }
 }
 
+fn model_ids(refusals: Vec<ToolRefusal>) -> Vec<String> {
+    refusals
+        .into_iter()
+        .map(|refusal| refusal.model_id)
+        .collect()
+}
+
+fn offered_tools(bodies: &ChatBodies) -> Vec<bool> {
+    let bodies = bodies.lock().unwrap();
+    bodies
+        .iter()
+        .map(|body| body.get("tools").is_some())
+        .collect()
+}
+
 fn ok_answer(_: &Value) -> (u16, String) {
     (200, sse(json!({ "content": "hello" }), "stop"))
 }
@@ -320,13 +361,87 @@ async fn refused_tools_are_retried_once_and_remembered() {
             .is_empty()
     );
 
-    let offered: Vec<bool> = bodies
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|body| body.get("tools").is_some())
-        .collect();
-    assert_eq!(offered, [true, false, false]);
+    assert_eq!(offered_tools(&bodies), [true, false, false]);
+    engine.handle.shutdown();
+}
+
+/// Without a loaded model list nothing but this event tells the UI why tools are missing.
+#[tokio::test]
+async fn a_refusal_by_an_unlisted_model_is_reported_to_the_ui() {
+    let (base_url, bodies) = spawn_mock_ollama(false, refuse_tools).await;
+    let mut engine = TestEngine::spawn(base_url).await;
+    engine.connect_mcp_tools().await;
+
+    engine.send(PLAIN_MODEL, ModelParams::default()).await;
+    assert_eq!(engine.refused_models, [PLAIN_MODEL]);
+    engine.send(PLAIN_MODEL, ModelParams::default()).await;
+
+    assert_eq!(offered_tools(&bodies), [true, false, false]);
+    engine.handle.shutdown();
+}
+
+#[tokio::test]
+async fn discovery_and_a_new_server_forget_a_refusal() {
+    let (base_url, bodies) = spawn_mock_ollama(false, refuse_tools).await;
+    let mut engine = TestEngine::spawn(base_url).await;
+    engine.connect_mcp_tools().await;
+    engine.send(PLAIN_MODEL, ModelParams::default()).await;
+    assert_eq!(engine.refused_models, [PLAIN_MODEL]);
+
+    // The model may have been updated, so "Discover local models" lets the server decide again.
+    engine
+        .handle
+        .send(AppCommand::DiscoverLocalRuntimes)
+        .unwrap();
+    assert!(engine.next_refused_models().await.is_empty());
+    engine.send(PLAIN_MODEL, ModelParams::default()).await;
+    assert_eq!(offered_tools(&bodies), [true, false, true, false]);
+    assert_eq!(engine.refused_models, [PLAIN_MODEL]);
+
+    // Another server says nothing about tools yet, so they are offered to it.
+    let (new_url, new_bodies) = spawn_mock_ollama(false, ok_answer).await;
+    let mut config = ProviderConfig::for_kind(ProviderKind::Ollama);
+    config.base_url = new_url;
+    config.enabled = true;
+    engine
+        .handle
+        .send(AppCommand::SaveProviderConfig { config })
+        .unwrap();
+    assert!(engine.next_refused_models().await.is_empty());
+    let warnings = engine.send(PLAIN_MODEL, ModelParams::default()).await;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(offered_tools(&new_bodies), [true]);
+    engine.handle.shutdown();
+}
+
+/// The listing of the old server said no, which must not count for the new one.
+#[tokio::test]
+async fn a_new_server_is_not_judged_by_the_old_listing() {
+    let (base_url, _) = spawn_mock_ollama(true, refuse_tools).await;
+    let mut engine = TestEngine::spawn(base_url).await;
+    engine.connect_mcp_tools().await;
+    let models = engine.refresh_models().await;
+    assert!(models.iter().all(|model| !model.supports_tools));
+
+    let (new_url, new_bodies) = spawn_mock_ollama(false, ok_answer).await;
+    let mut config = ProviderConfig::for_kind(ProviderKind::Ollama);
+    config.base_url = new_url;
+    config.enabled = true;
+    engine
+        .handle
+        .send(AppCommand::SaveProviderConfig { config })
+        .unwrap();
+    recv_until(&mut engine.rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ModelsUpdated {
+            provider_id: Some(_),
+            models,
+            ..
+        } if models.iter().all(|model| model.supports_tools) => Some(()),
+        _ => None,
+    })
+    .await;
+    engine.send(PLAIN_MODEL, ModelParams::default()).await;
+    assert_eq!(offered_tools(&new_bodies), [true]);
     engine.handle.shutdown();
 }
 

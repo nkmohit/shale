@@ -155,15 +155,23 @@ pub(super) async fn handle_save_provider_config(
         {
             config.id = matched.id;
         }
+        let server_changed = existing
+            .iter()
+            .any(|c| c.id == config.id && (c.base_url != config.base_url || c.kind != config.kind));
         store.upsert_provider_config(&config)?;
         // The form keeps an existing key without showing it. If the keychain
         // rejected that key earlier, it must be written now or reported.
-        Ok::<_, shale_store::StoreError>(secrets.persist_session_change(&config.keychain_account))
+        let kept_key = secrets.persist_session_change(&config.keychain_account);
+        let changed_server = server_changed.then_some((config.id, config.kind));
+        Ok::<_, shale_store::StoreError>((kept_key, changed_server))
     })
     .await
     {
-        Ok(Ok(kept_key)) => {
+        Ok(Ok((kept_key, changed_server))) => {
             state.invalidate_provider_cache();
+            if let Some((provider_id, kind)) = changed_server {
+                state.reset_tool_support(provider_id, kind);
+            }
             state.emit_providers_updated().await;
             match kept_key {
                 Ok(()) => state.notify(
@@ -302,6 +310,7 @@ pub(super) async fn handle_delete_provider_config(
             if let Ok(mut by_id) = state.model_catalog_by_provider.lock() {
                 by_id.remove(&provider_id);
             }
+            state.forget_tool_refusals(&[provider_id]);
             state.invalidate_provider_cache();
             state.emit_providers_updated().await;
         }
@@ -345,6 +354,7 @@ pub(super) async fn handle_install_provider_preset(state: &Arc<EngineState>, pre
     .await
     {
         Ok(Ok(saved_cfg)) => {
+            state.forget_tool_refusals(&[saved_cfg.id]);
             if !preset_models.is_empty() {
                 if let Ok(mut by_id) = state.model_catalog_by_provider.lock() {
                     by_id.insert(saved_cfg.id, preset_models.clone());

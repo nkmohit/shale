@@ -340,6 +340,10 @@ fn ollama_capabilities(json: &Value) -> ReportedCapabilities {
 /// Reads capabilities by model id from an LM Studio `GET /api/v0/models` answer.
 ///
 /// Vision comes from the model `type`. The endpoint says nothing about reasoning.
+///
+/// `tool_use` marks models trained for tools. The others can use tools as well, through a
+/// generic prompt that LM Studio adds, so a missing mark leaves tool support unknown
+/// (<https://lmstudio.ai/docs/developer/openai-compat/tools>).
 fn lm_studio_capabilities(json: &Value) -> HashMap<&str, ReportedCapabilities> {
     let Some(items) = json.get("data").and_then(Value::as_array) else {
         return HashMap::new();
@@ -351,7 +355,8 @@ fn lm_studio_capabilities(json: &Value) -> HashMap<&str, ReportedCapabilities> {
             let tools = item
                 .get("capabilities")
                 .and_then(Value::as_array)
-                .map(|names| names.iter().any(|name| name.as_str() == Some("tool_use")));
+                .is_some_and(|names| names.iter().any(|name| name.as_str() == Some("tool_use")))
+                .then_some(true);
             let vision = match item.get("type").and_then(Value::as_str) {
                 Some("vlm") => Some(true),
                 Some("llm") => Some(false),

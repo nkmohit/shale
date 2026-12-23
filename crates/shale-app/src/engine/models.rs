@@ -4,7 +4,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use shale_core::{
     CoreEvent, DiscoveredRuntimeSummary, ModelInfo, ModelPricing, NotificationLevel, ProviderId,
-    ProviderKind, builtin_model_catalog, scheduled_model_pricing_at,
+    ProviderKind, ToolRefusal, builtin_model_catalog, scheduled_model_pricing_at,
 };
 use shale_providers::{discover_local_runtimes, discover_local_runtimes_at};
 
@@ -52,9 +52,7 @@ pub(super) async fn handle_refresh_models(
                         by_id.insert(cfg.id, models.clone());
                     }
                     // The fresh listing decides again, because a model may have been replaced.
-                    if let Ok(mut tool_less) = state.tool_less_models.lock() {
-                        tool_less.retain(|(provider_id, _)| *provider_id != cfg.id);
-                    }
+                    state.forget_tool_refusals(&[cfg.id]);
                     if (provider_id.is_none() || cfg.kind != ProviderKind::OpenAiCompatible)
                         && let Ok(mut cat) = state.model_catalog.lock()
                     {
@@ -131,6 +129,7 @@ pub(super) async fn handle_discover_local_runtimes(state: &Arc<EngineState>) {
                 provider: rt.kind,
                 models: rt.models.clone(),
             });
+            update_providers_of_runtime(state, rt).await;
         }
     }
 
@@ -150,6 +149,60 @@ pub(super) async fn handle_discover_local_runtimes(state: &Arc<EngineState>) {
             )
         },
     );
+}
+
+/// Applies a fresh listing of a local server to the configured providers that use this server.
+/// Without this, their older listing and remembered tool refusals would win over it.
+async fn update_providers_of_runtime(state: &Arc<EngineState>, runtime: &DiscoveredRuntimeSummary) {
+    let store = Arc::clone(&state.store);
+    let configs = match tokio::task::spawn_blocking(move || store.list_provider_configs()).await {
+        Ok(Ok(configs)) => configs,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "could not match local runtimes to providers");
+            return;
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "list providers task panicked");
+            return;
+        }
+    };
+    let server = local_server_key(&runtime.base_url);
+    let same_server: Vec<_> = configs
+        .into_iter()
+        .filter(|cfg| local_server_key(&cfg.base_url) == server)
+        .collect();
+    let ids: Vec<ProviderId> = same_server.iter().map(|cfg| cfg.id).collect();
+    state.forget_tool_refusals(&ids);
+    for cfg in same_server.iter().filter(|cfg| cfg.kind == runtime.kind) {
+        let had_listing = state
+            .model_catalog_by_provider
+            .lock()
+            .ok()
+            .and_then(|mut by_id| {
+                by_id
+                    .get_mut(&cfg.id)
+                    .map(|models| models.clone_from(&runtime.models))
+            })
+            .is_some();
+        if had_listing {
+            state.emit(CoreEvent::ModelsUpdated {
+                provider_id: Some(cfg.id),
+                provider: cfg.kind,
+                models: runtime.models.clone(),
+            });
+        }
+    }
+}
+
+/// Identifies a local server, whichever way its base URL is written.
+fn local_server_key(base_url: &str) -> String {
+    base_url
+        .trim()
+        .trim_end_matches('/')
+        .trim_end_matches("/v1")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+        .replace("//localhost", "//127.0.0.1")
 }
 
 /// Brings rates from a cached listing up to date for a request made at `at`.
@@ -172,88 +225,116 @@ fn listed_rates_at(
 impl EngineState {
     /// Looks up a model by its exact id. The listing of the exact provider wins over the
     /// listing shared by all providers of the same kind.
+    ///
+    /// Custom endpoints of the same kind are different servers, so their shared listing says
+    /// nothing about a model of this provider.
     pub(super) fn cached_model_info(
         &self,
-        provider_id: Option<ProviderId>,
+        provider_id: ProviderId,
         provider: ProviderKind,
         model_id: &str,
     ) -> Option<ModelInfo> {
         let find = |models: &Vec<ModelInfo>| -> Option<ModelInfo> {
             models.iter().find(|m| m.id == model_id).cloned()
         };
-        provider_id
-            .and_then(|pid| {
-                self.model_catalog_by_provider
-                    .lock()
-                    .ok()
-                    .and_then(|map| find(map.get(&pid)?))
-            })
-            .or_else(|| {
-                self.model_catalog
-                    .lock()
-                    .ok()
-                    .and_then(|map| find(map.get(&provider)?))
-            })
+        let own = self
+            .model_catalog_by_provider
+            .lock()
+            .ok()
+            .and_then(|map| find(map.get(&provider_id)?));
+        if own.is_some() || provider == ProviderKind::OpenAiCompatible {
+            return own;
+        }
+        self.model_catalog
+            .lock()
+            .ok()
+            .and_then(|map| find(map.get(&provider)?))
     }
 
     /// Whether a model is known not to accept tools. Unknown models are assumed to accept them.
+    /// The composer chip (`unsent_mcp_tools_notice`) must decide the same way.
     pub(super) fn model_lacks_tools(
         &self,
         provider_id: ProviderId,
         provider: ProviderKind,
         model_id: &str,
     ) -> bool {
-        let refused_before = self.tool_less_models.lock().is_ok_and(|models| {
-            models
+        let refused_before = self.tool_refusals.lock().is_ok_and(|refusals| {
+            refusals
                 .iter()
-                .any(|(pid, id)| *pid == provider_id && id == model_id)
+                .any(|refusal| refusal.provider_id == provider_id && refusal.model_id == model_id)
         });
         refused_before
             || self
-                .cached_model_info(Some(provider_id), provider, model_id)
+                .cached_model_info(provider_id, provider, model_id)
                 .is_some_and(|model| !model.supports_tools)
     }
 
     /// Remembers that a server refused tools for a model, so that later turns do not offer them,
-    /// and updates the listings the UI shows.
-    pub(super) fn mark_model_tool_less(
-        &self,
-        provider_id: ProviderId,
-        provider: ProviderKind,
-        model_id: &str,
-    ) {
-        if let Ok(mut models) = self.tool_less_models.lock() {
-            models.insert((provider_id, model_id.to_owned()));
+    /// and tells the UI, which may have no listing with this model.
+    pub(super) fn remember_tool_refusal(&self, refusal: ToolRefusal) {
+        if let Ok(mut refusals) = self.tool_refusals.lock() {
+            refusals.insert(refusal);
         }
-        let clear_flag = |models: &mut Vec<ModelInfo>| -> Option<Vec<ModelInfo>> {
-            let model = models.iter_mut().find(|m| m.id == model_id)?;
-            model.supports_tools = false;
-            Some(models.clone())
+        self.emit_tool_refusals();
+    }
+
+    /// Offers tools again to the models of `provider_ids`, because their server was asked again
+    /// or replaced.
+    pub(super) fn forget_tool_refusals(&self, provider_ids: &[ProviderId]) {
+        let changed = self.tool_refusals.lock().is_ok_and(|mut refusals| {
+            let before = refusals.len();
+            refusals.retain(|refusal| !provider_ids.contains(&refusal.provider_id));
+            refusals.len() != before
+        });
+        if changed {
+            self.emit_tool_refusals();
+        }
+    }
+
+    pub(super) fn emit_tool_refusals(&self) {
+        let refusals = self
+            .tool_refusals
+            .lock()
+            .map(|refusals| refusals.iter().cloned().collect())
+            .unwrap_or_default();
+        self.emit(CoreEvent::ToolRefusalsUpdated { refusals });
+    }
+
+    /// Drops what the previous server of a provider said about tool support. The new server has
+    /// not been asked yet, so tools are offered until it answers otherwise.
+    pub(super) fn reset_tool_support(&self, provider_id: ProviderId, provider: ProviderKind) {
+        self.forget_tool_refusals(&[provider_id]);
+        let assume_tools = |models: &mut Vec<ModelInfo>| -> Option<Vec<ModelInfo>> {
+            let mut changed = false;
+            for model in models.iter_mut().filter(|model| !model.supports_tools) {
+                model.supports_tools = true;
+                changed = true;
+            }
+            changed.then(|| models.clone())
         };
         let own_listing = self
             .model_catalog_by_provider
             .lock()
             .ok()
-            .and_then(|mut map| clear_flag(map.get_mut(&provider_id)?));
-        // Custom endpoints of the same kind are different servers, so their shared listing
-        // must not change because one of them refused tools.
+            .and_then(|mut map| assume_tools(map.get_mut(&provider_id)?));
         let kind_listing = if provider == ProviderKind::OpenAiCompatible {
             None
         } else {
             self.model_catalog
                 .lock()
                 .ok()
-                .and_then(|mut map| clear_flag(map.get_mut(&provider)?))
+                .and_then(|mut map| assume_tools(map.get_mut(&provider)?))
         };
-        let update = own_listing
-            .map(|models| (Some(provider_id), models))
-            .or_else(|| kind_listing.map(|models| (None, models)));
-        if let Some((provider_id, models)) = update {
-            self.emit(CoreEvent::ModelsUpdated {
-                provider_id,
-                provider,
-                models,
-            });
+        // The listing of the provider comes last, because the UI keeps the latest per kind.
+        for (provider_id, models) in [(None, kind_listing), (Some(provider_id), own_listing)] {
+            if let Some(models) = models {
+                self.emit(CoreEvent::ModelsUpdated {
+                    provider_id,
+                    provider,
+                    models,
+                });
+            }
         }
     }
 

@@ -728,6 +728,19 @@ impl ShaleRootView {
                             })),
                     ),
             );
+            // The switch is on, but the selected model gets no tools anyway.
+            if self.state.model_params.tools_enabled
+                && let Some(notice) = self.state.unsent_mcp_tools_notice()
+            {
+                mcp_section = mcp_section.child(
+                    div()
+                        .id("inspector-tools-not-sent")
+                        .test_support()
+                        .text_size(px(11.))
+                        .text_color(p.warning)
+                        .child(notice),
+                );
+            }
         }
 
         for (idx, (cfg, status)) in self.state.mcp_servers.iter().enumerate() {

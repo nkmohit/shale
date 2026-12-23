@@ -313,11 +313,10 @@ impl OpenAiProvider {
         if !req.minimize_reasoning {
             return None;
         }
-        // Local runtimes turn thinking off with "none". gpt-oss always reasons and only knows
-        // low, medium and high, and hosted APIs do not agree on "none", so those get "low".
-        let can_turn_off = self.kind.is_local()
-            && opts.allow_effort_none
-            && !req.model.to_ascii_lowercase().contains("gpt-oss");
+        // "none" comes first everywhere: on a model that does not think by default, "low" would
+        // turn thinking on. gpt-oss always reasons and only knows low, medium and high.
+        let can_turn_off =
+            opts.allow_effort_none && !req.model.to_ascii_lowercase().contains("gpt-oss");
         Some(if can_turn_off { "none" } else { "low" }.to_owned())
     }
 
@@ -355,13 +354,21 @@ impl OpenAiProvider {
     }
 }
 
-/// Whether a rejected request can be explained by the thinking level Shale chose itself.
-/// `lower` is the lowercased server message.
-///
-/// Ollama answers `invalid reasoning value: 'none'` (releases that predate "none") or
-/// `"<model>" does not support thinking`, neither of which names the parameter.
-fn rejects_minimized_reasoning(lower: &str) -> bool {
-    lower.contains("reasoning") || lower.contains("does not support thinking")
+/// Whether the server refused the request because the model cannot use tools. `lower` is the
+/// lowercased server message.
+fn refuses_tools(lower: &str) -> bool {
+    [
+        // Ollama, `server/images.go`.
+        "does not support tools",
+        // Perplexity `sonar`.
+        "tool calling is not supported for this model",
+        // Groq.
+        "`tool calling` is not supported with this model",
+        // SiliconFlow, code 20037.
+        "function call is not supported for this model",
+    ]
+    .iter()
+    .any(|refusal| lower.contains(refusal))
 }
 
 #[derive(Clone, Copy)]
@@ -565,23 +572,14 @@ impl LlmProvider for OpenAiProvider {
                         opts.include_stream_options = false;
                         changed = true;
                     }
-                    // Ollama refuses the whole request when the model has no tool support.
-                    if sent_tools && lower.contains("does not support tools") {
+                    // Some servers refuse the whole request when the model has no tool support.
+                    if sent_tools && refuses_tools(&lower) {
                         req.mark_tools_rejected();
                         opts.include_tools = false;
                         changed = true;
                     }
-                    if sent_reasoning_effort && req.params.reasoning_effort.is_none() {
-                        // Shale picked this level, so step down: "none", then "low", then unset.
-                        if rejects_minimized_reasoning(&lower) {
-                            if body["reasoning_effort"] == "none" {
-                                opts.allow_effort_none = false;
-                            } else {
-                                opts.include_reasoning_effort = false;
-                            }
-                            changed = true;
-                        }
-                    } else if sent_reasoning_effort
+                    if sent_reasoning_effort
+                        && req.params.reasoning_effort.is_some()
                         && opts.include_reasoning_effort
                         && (lower.contains("reasoning_effort")
                             || lower.contains("reasoning effort"))
@@ -605,6 +603,18 @@ impl LlmProvider for OpenAiProvider {
                             opts.include_top_p = false;
                             changed = true;
                         }
+                    }
+                    // Shale picked this level itself, so it must not make the request fail.
+                    // Servers word this refusal differently, and some do not name the parameter
+                    // (Ollama 0.12.3: `think value "none" is not supported for this model`), so
+                    // any refusal without another explanation steps down: "none", "low", unset.
+                    if !changed && sent_reasoning_effort && req.params.reasoning_effort.is_none() {
+                        if body["reasoning_effort"] == "none" {
+                            opts.allow_effort_none = false;
+                        } else {
+                            opts.include_reasoning_effort = false;
+                        }
+                        changed = true;
                     }
                     if changed {
                         tracing::debug!(
