@@ -555,11 +555,12 @@ async fn persist_summary(
     let stamp = state.tree_cache_stamp(conversation_id);
     let cached = state.cached_tree_clone(conversation_id);
     let store = Arc::clone(&state.store);
+    let task_state = Arc::clone(&state);
 
     let persisted = tokio::task::spawn_blocking(move || {
         let mut tree = match cached {
             Some(tree) => tree,
-            None => store.load_tree(conversation_id)?,
+            None => task_state.load_tree_blocking(conversation_id)?,
         };
         let current_leaf = tree.conversation().active_leaf;
         let summary_msg = Message::system(conversation_id, None, text);

@@ -2538,6 +2538,104 @@ fn active_citation_eviction_remeasures_both_evicted_and_incoming_scroller_rows(
 }
 
 #[gpui_kit::test]
+fn conversation_switch_clears_view_preview_caches_and_resets_scroller(cx: &mut TestAppContext) {
+    use shale_core::{ToolApprovalState, ToolCallOutput, ToolCallRecord};
+
+    let conv_a = Conversation::new("Chat A with Tools");
+    let cid_a = conv_a.id;
+    let mut tree_a = ConversationTree::new(conv_a);
+    let u_a = Message::user(cid_a, None, "Inspect logs");
+    let u_a_id = u_a.id;
+    tree_a.insert_message(u_a).unwrap();
+
+    let mut tc_done = ToolCallRecord::pending(
+        "local-fs",
+        "read_log",
+        serde_json::json!({"path": "/var/log/app.log"}),
+    );
+    let tc_done_id = tc_done.id;
+    tc_done.approval = ToolApprovalState::Approved;
+    tc_done.output = Some(ToolCallOutput {
+        content: "log line\n".repeat(400),
+        is_error: false,
+        structured_content: None,
+    });
+    let tc_pending = ToolCallRecord::pending(
+        "local-fs",
+        "write_patch",
+        serde_json::json!({"diff": "a".repeat(2048)}),
+    );
+    let mut a_a = Message::assistant(
+        cid_a,
+        Some(u_a_id),
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "Running tool calls",
+        MessageStatus::Complete,
+    );
+    a_a.tool_calls = vec![tc_done, tc_pending];
+    tree_a.insert_message(a_a).unwrap();
+
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(tree_a);
+    state.expanded_tool_outputs.insert(tc_done_id);
+
+    let (handle, view, _) = mount_window(cx, state);
+
+    // Render Chat A so both tool_output_preview_cache and approval_preview_cache populate.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let root = view.read(cx);
+        assert!(
+            root.cached_tool_output_preview_count() > 0,
+            "expanded tool output on Chat A must populate tool_output_preview_cache"
+        );
+        assert!(
+            root.cached_approval_preview_count() > 0,
+            "pending approval card on Chat A must populate approval_preview_cache"
+        );
+        assert_eq!(root.scroller().read(cx).item_count(), 2);
+    })
+    .unwrap();
+
+    // Switch to Chat B (1 message) and verify per-conversation preview caches are cleared
+    // and MessageScroller resets cleanly to the new thread length.
+    let conv_b = Conversation::new("Chat B Clean");
+    let cid_b = conv_b.id;
+    let mut tree_b = ConversationTree::new(conv_b);
+    tree_b
+        .insert_message(Message::user(cid_b, None, "Fresh thread"))
+        .unwrap();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(tree_b),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let root = view.read(cx);
+        assert_eq!(
+            root.cached_tool_output_preview_count(),
+            0,
+            "switching chats must clear tool_output_preview_cache"
+        );
+        assert_eq!(
+            root.cached_approval_preview_count(),
+            0,
+            "switching chats must clear approval_preview_cache"
+        );
+        assert!(root.state().expanded_tool_outputs.is_empty());
+        assert_eq!(root.scroller().read(cx).item_count(), 1);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn message_header_timestamps_render_in_local_timezone_and_preserve_utc(cx: &mut TestAppContext) {
     use chrono::{FixedOffset, TimeZone as _, Utc};
 

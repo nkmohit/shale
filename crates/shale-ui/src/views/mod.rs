@@ -1070,6 +1070,27 @@ impl ShaleRootView {
             .map_or(0, |cache| cache.len())
     }
 
+    /// Number of tool-argument approval previews currently cached on this view.
+    #[must_use]
+    pub fn cached_approval_preview_count(&self) -> usize {
+        self.approval_preview_cache
+            .try_borrow()
+            .map_or(0, |cache| cache.len())
+    }
+
+    /// Releases per-conversation view and thread-local render caches when switching
+    /// away from or closing a conversation.
+    fn clear_conversation_view_caches(&self) {
+        if let Ok(mut cache) = self.approval_preview_cache.try_borrow_mut() {
+            cache.clear();
+        }
+        if let Ok(mut cache) = self.tool_output_preview_cache.try_borrow_mut() {
+            cache.clear();
+        }
+        rich_blocks::clear_rich_block_caches();
+        artifact_pane::clear_highlight_cache();
+    }
+
     /// Creates a standalone borderless Quick Ask window view (for `--quick-ask`).
     #[must_use]
     pub fn quick_ask_window(
@@ -1104,6 +1125,9 @@ impl ShaleRootView {
             // Without a rendered focus target the workspace shortcuts would stop working.
             self.delete_confirm_previous_focus = None;
             self.focus_handle.focus(window, cx);
+        }
+        if effect.conversation_changed {
+            self.clear_conversation_view_caches();
         }
         if let Some(text) = effect.restore_composer_text.take() {
             self.replace_composer_text(text, window, cx);

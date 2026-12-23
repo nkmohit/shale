@@ -926,6 +926,9 @@ struct ComposerDraft {
 #[derive(Debug, Default)]
 pub struct CoreEventEffect {
     pub reset_scroller: Option<usize>,
+    /// True when the active conversation changed to a different thread or was closed/deleted,
+    /// signaling the view layer to clear per-conversation render and preview caches.
+    pub conversation_changed: bool,
     pub remeasure_row: Option<usize>,
     /// Additional active-timeline row indices to remeasure alongside [`Self::remeasure_row`]
     /// (for example when bounded citation eviction removes an earlier active row's citations
@@ -1261,6 +1264,14 @@ impl ActivePathCache {
             }
         }
 
+        let target_cap = self.nodes.len().max(64);
+        if self.nodes.capacity() > target_cap.saturating_mul(4) {
+            self.nodes.shrink_to(target_cap);
+        }
+        if self.row_index_by_id.capacity() > target_cap.saturating_mul(4) {
+            self.row_index_by_id.shrink_to(target_cap);
+        }
+
         self.valid = true;
         self.rebuild_count = self.rebuild_count.saturating_add(1);
     }
@@ -1376,7 +1387,9 @@ impl MessageTextCache {
     fn clear(&mut self) {
         self.conversation_id = None;
         self.entries.clear();
+        self.entries.shrink_to_fit();
         self.order.clear();
+        self.order.shrink_to_fit();
     }
 
     fn sync_conversation(&mut self, conv_id: Option<ConversationId>) {
@@ -1712,6 +1725,15 @@ struct BranchMapCache {
 }
 
 impl BranchMapCache {
+    fn clear(&mut self) {
+        self.valid = false;
+        self.conversation_id = None;
+        self.active_leaf = None;
+        self.tree_len = 0;
+        self.nodes = Arc::new(Vec::new());
+        self.fork_count = 0;
+    }
+
     fn is_fresh_for(&self, state: &ShaleUiState, limit: usize) -> bool {
         if !self.valid || self.generation != state.branch_map_generation || self.limit != limit {
             return false;
@@ -2551,6 +2573,33 @@ impl ShaleUiState {
         self.branch_map_cache.get_mut().valid = false;
     }
 
+    /// Drops the cached inspector branch-map nodes immediately (used when switching or
+    /// closing conversations so old `SubtreeNode` allocations are not retained while the
+    /// inspector is closed).
+    pub fn clear_branch_map_cache(&mut self) {
+        self.branch_map_generation = self.branch_map_generation.saturating_add(1);
+        self.branch_map_cache.get_mut().clear();
+    }
+
+    /// Clears per-conversation disclosure sets, stale in-chat find match buffers, and
+    /// cached branch-map nodes when switching away from or closing a conversation.
+    fn clear_per_conversation_ephemeral_state(&mut self) {
+        self.expanded_reasoning.clear();
+        self.expanded_tool_outputs.clear();
+        self.expanded_tool_args.clear();
+        self.in_chat_find_auto_expanded_reasoning.clear();
+        if !self.in_chat_find_open {
+            self.in_chat_find_matches.clear();
+            self.in_chat_find_matches.shrink_to_fit();
+            self.in_chat_find_matches_by_message.clear();
+            self.in_chat_find_matches_by_message.shrink_to_fit();
+            self.in_chat_find_matched_rows.clear();
+            self.in_chat_find_matched_rows.shrink_to_fit();
+            self.in_chat_find_current = 0;
+        }
+        self.clear_branch_map_cache();
+    }
+
     /// Returns the monotonic generation counter for inspector branch-map topology.
     #[must_use]
     pub const fn branch_map_generation(&self) -> u64 {
@@ -3199,6 +3248,8 @@ impl ShaleUiState {
         if switched_conversation {
             let _ = self.enforce_message_citations_cap();
             self.artifact_pane.reset_for_conversation_change();
+            self.clear_per_conversation_ephemeral_state();
+            effect.conversation_changed = true;
         } else {
             self.reconcile_artifact_pane_for_active_branch();
         }
@@ -3489,8 +3540,17 @@ impl ShaleUiState {
                     self.active_tree = None;
                     effect.restore_composer_text = self.end_message_edit();
                     self.invalidate_message_text_cache();
-                    self.invalidate_active_path_cache();
+                    self.rebuild_active_path_cache();
                     self.artifact_pane.reset_for_conversation_change();
+                    self.clear_per_conversation_ephemeral_state();
+                    self.in_chat_find_matches.clear();
+                    self.in_chat_find_matches.shrink_to_fit();
+                    self.in_chat_find_matches_by_message.clear();
+                    self.in_chat_find_matches_by_message.shrink_to_fit();
+                    self.in_chat_find_matched_rows.clear();
+                    self.in_chat_find_matched_rows.shrink_to_fit();
+                    self.in_chat_find_current = 0;
+                    effect.conversation_changed = true;
                     effect.reset_scroller = Some(0);
                 }
                 self.sync_compaction_in_progress();
@@ -12531,6 +12591,64 @@ mod tests {
         assert_eq!(requester.composer_attachments.len(), 1);
         assert_eq!(other.pending_url_fetches, vec![url]);
         assert!(other.composer_attachments.is_empty());
+    }
+
+    #[test]
+    fn switching_conversations_prunes_per_conversation_caches_and_disclosure_state() {
+        let mut state = ShaleUiState::default();
+
+        let conv_a = Conversation::new("Chat A");
+        let cid_a = conv_a.id;
+        let mut tree_a = ConversationTree::new(conv_a);
+        let u_a = Message::user(cid_a, None, "Question A");
+        let u_a_id = u_a.id;
+        tree_a.insert_message(u_a).unwrap();
+        let a_a = Message::assistant(
+            cid_a,
+            Some(u_a_id),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            "Answer A",
+            MessageStatus::Complete,
+        );
+        let a_a_id = a_a.id;
+        tree_a.insert_message(a_a).unwrap();
+
+        let eff_a = state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree_a),
+        });
+        assert!(eff_a.conversation_changed);
+
+        // Populate per-conversation caches and disclosure sets on Chat A.
+        let _ = state.message_content_shared(a_a_id, "Answer A");
+        let (branch_nodes, _) = state.cached_branch_map(64);
+        assert_eq!(branch_nodes.len(), 2);
+        state.expanded_reasoning.insert(a_a_id);
+        state.expanded_tool_outputs.insert(ToolCallId::new());
+        state.expanded_tool_args.insert(ToolCallId::new());
+        assert!(!state.message_text_cache.borrow().entries.is_empty());
+        assert!(!state.branch_map_cache.borrow().nodes.is_empty());
+
+        // Switching to Chat B clears Chat A's disclosure state, branch_map_cache, and message_text_cache.
+        let conv_b = Conversation::new("Chat B");
+        let cid_b = conv_b.id;
+        let mut tree_b = ConversationTree::new(conv_b);
+        let u_b = Message::user(cid_b, None, "Question B");
+        tree_b.insert_message(u_b).unwrap();
+
+        let eff_b = state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree_b),
+        });
+        assert!(eff_b.conversation_changed);
+        assert_eq!(eff_b.reset_scroller, Some(1));
+        assert!(state.expanded_reasoning.is_empty());
+        assert!(state.expanded_tool_outputs.is_empty());
+        assert!(state.expanded_tool_args.is_empty());
+        assert!(state.message_text_cache.borrow().entries.is_empty());
+        assert!(
+            state.branch_map_cache.borrow().nodes.is_empty(),
+            "switching conversations must drop old branch_map_cache nodes immediately"
+        );
     }
 
     #[test]
