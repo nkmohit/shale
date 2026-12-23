@@ -147,6 +147,30 @@ impl KnowledgeEmbeddingConfig {
         self.enabled && !self.endpoint_url.trim().is_empty() && !self.model.trim().is_empty()
     }
 
+    /// Host (and port) that indexed text is sent to, or `None` when embeddings are
+    /// not configured. For display only: the path, query and any credentials
+    /// embedded in the URL are left out.
+    #[must_use]
+    pub fn endpoint_host(&self) -> Option<&str> {
+        if !self.is_configured() {
+            return None;
+        }
+        let url = self.endpoint_url.trim();
+        let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
+        let authority = after_scheme
+            .split(['/', '\\', '?', '#'])
+            .next()
+            .unwrap_or_default();
+        let host = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        Some(if host.is_empty() {
+            "the configured endpoint"
+        } else {
+            host
+        })
+    }
+
     /// Trims whitespace and strips ASCII control characters from configured fields.
     pub fn sanitize(&mut self) {
         self.endpoint_url = self
@@ -318,6 +342,20 @@ pub struct KnowledgeFolderSummary {
     pub chunk_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_indexed_at: Option<DateTime<Utc>>,
+}
+
+/// A folder the user dropped or pasted, waiting for them to confirm that it may
+/// be registered as a knowledge source and indexed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeFolderProposal {
+    /// Canonical folder path to pass to [`AppCommand::AddKnowledgeFolder`].
+    pub path: String,
+    pub name: String,
+    /// Upper bound on the files that indexing would cover.
+    pub file_count: usize,
+    /// `true` when the folder reached the per-folder file limit, so any further
+    /// files would be left out.
+    pub file_limit_reached: bool,
 }
 
 /// Single retrieved knowledge passage citation attached to an assistant turn.
@@ -651,8 +689,10 @@ pub enum AppCommand {
     ToggleKnowledgeFolder { folder_id: String, enabled: bool },
     /// Incrementally re-indexes an existing knowledge folder.
     ReindexKnowledgeFolder { folder_id: String },
-    /// Ingests local files (text, code, Markdown, PDF, images) or indexes dropped
-    /// folders off-thread, emitting [`CoreEvent::ContextAttachmentReady`].
+    /// Ingests local files (text, code, Markdown, PDF, images) off-thread, emitting
+    /// [`CoreEvent::ContextAttachmentReady`]. A folder is only inspected and
+    /// proposed through [`CoreEvent::KnowledgeFolderProposed`]; it is registered
+    /// and indexed only by a later [`AppCommand::AddKnowledgeFolder`].
     AttachFiles { paths: Vec<String> },
     /// Fetches and extracts readable text from a public URL off-thread with SSRF
     /// validation and a 512 KiB cap, emitting [`CoreEvent::ContextAttachmentReady`].
@@ -866,6 +906,9 @@ pub enum CoreEvent {
     KnowledgeFoldersUpdated {
         folders: Vec<KnowledgeFolderSummary>,
     },
+    /// A dropped or pasted folder needs the user's confirmation. Nothing has been
+    /// registered or indexed yet.
+    KnowledgeFolderProposed { proposal: KnowledgeFolderProposal },
     /// A knowledge folder finished incremental indexing.
     KnowledgeFolderIndexed {
         folder_id: String,

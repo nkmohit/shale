@@ -1,5 +1,5 @@
 //! End-to-end engine tests for Issue #42:
-//! - Off-thread `AttachFiles` (text, PNG image, binary rejection, folder indexing)
+//! - Off-thread `AttachFiles` (text, PNG image, binary rejection, folder consent)
 //! - SSRF-hardened `FetchUrlContext`
 //! - Live `SearchKnowledgePreview` & `ListIndexedFiles`
 //! - `@folder` RAG grounding injecting `[1]` cited passages into outgoing `ChatRequest`
@@ -66,13 +66,13 @@ fn base_test_config() -> EngineConfig {
 }
 
 #[tokio::test]
-async fn attach_files_ingests_text_png_folder_and_rejects_binary() {
+async fn attach_files_ingests_text_and_png_rejects_binary_and_asks_before_adding_a_folder() {
     let dir = tempdir().expect("tempdir");
     let secrets: Arc<dyn shale_core::SecretStore> = Arc::new(MemorySecretStore::new());
     let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).expect("store"));
     let (engine, mut rx) = ShaleEngine::spawn_on(
         &tokio::runtime::Handle::current(),
-        store,
+        Arc::clone(&store),
         secrets,
         base_test_config(),
     );
@@ -143,7 +143,7 @@ async fn attach_files_ingests_text_png_folder_and_rejects_binary() {
         "unexpected error: {fail_err}"
     );
 
-    // 4. Dropped directory indexes locally as a knowledge folder and emits IndexedFilesLoaded
+    // 4. A dropped directory is only proposed. It is registered and indexed after confirmation.
     let kb_dir = dir.path().join("docs");
     std::fs::create_dir_all(&kb_dir).expect("mkdir docs");
     std::fs::write(
@@ -157,6 +157,37 @@ async fn attach_files_ingests_text_png_folder_and_rejects_binary() {
             paths: vec![kb_dir.to_string_lossy().into_owned()],
         })
         .expect("send attach folder");
+    let proposal = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::KnowledgeFolderProposed { proposal } => Some(proposal),
+        CoreEvent::KnowledgeFolderIndexed { .. } => {
+            panic!("a dropped folder must not be indexed before confirmation")
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(proposal.name, "docs");
+    assert_eq!(proposal.file_count, 1);
+    assert!(!proposal.file_limit_reached);
+    assert!(
+        store
+            .list_knowledge_folders()
+            .expect("list folders")
+            .is_empty(),
+        "a dropped folder must not be registered before confirmation"
+    );
+    assert!(
+        store
+            .list_indexed_files("", 10)
+            .expect("list files")
+            .is_empty()
+    );
+
+    // The UI sends this once the user confirms the proposal.
+    engine
+        .send(AppCommand::AddKnowledgeFolder {
+            path: proposal.path,
+        })
+        .expect("send confirmed folder");
     let files = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
         CoreEvent::IndexedFilesLoaded { files } if !files.is_empty() => Some(files),
         _ => None,
@@ -186,6 +217,54 @@ async fn attach_files_ingests_text_png_folder_and_rejects_binary() {
         hits.iter().any(|h| h.relative_path == "architecture.md"),
         "expected architecture.md hit, got {hits:?}"
     );
+}
+
+#[tokio::test]
+async fn dropped_folders_that_cannot_be_added_explain_why_and_change_nothing() {
+    let dir = tempdir().expect("tempdir");
+    let secrets: Arc<dyn shale_core::SecretStore> = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).expect("store"));
+    let (engine, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        Arc::clone(&store),
+        secrets,
+        base_test_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    let empty = dir.path().join("empty");
+    std::fs::create_dir_all(&empty).expect("mkdir empty");
+    let registered = dir.path().join("registered");
+    std::fs::create_dir_all(&registered).expect("mkdir registered");
+    std::fs::write(registered.join("notes.md"), "# Notes\n").expect("write notes");
+    store
+        .add_knowledge_folder("", &registered)
+        .expect("register folder");
+    let filesystem_root = dir.path().ancestors().last().expect("filesystem root");
+
+    for (folder, expected_title) in [
+        (filesystem_root, "Folder Not Added"),
+        (empty.as_path(), "Folder Not Added"),
+        (registered.as_path(), "Already a Knowledge Source"),
+    ] {
+        engine
+            .send(AppCommand::AttachFiles {
+                paths: vec![folder.to_string_lossy().into_owned()],
+            })
+            .expect("send attach folder");
+        recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::Notification { title, .. } if title == expected_title => Some(()),
+            CoreEvent::KnowledgeFolderProposed { proposal } => {
+                panic!("unexpected proposal for {}", proposal.path)
+            }
+            _ => None,
+        })
+        .await;
+    }
+
+    let folders = store.list_knowledge_folders().expect("list folders");
+    assert_eq!(folders.len(), 1);
+    assert_eq!(folders[0].doc_count, 0, "a drop must not reindex either");
 }
 
 #[tokio::test]

@@ -1650,6 +1650,8 @@ pub struct ShaleUiState {
     pub knowledge_rag_enabled: bool,
     pub knowledge_embeddings: shale_core::KnowledgeEmbeddingConfig,
     pub knowledge_folders: Vec<KnowledgeFolder>,
+    /// Dropped folders waiting for the user to confirm them, oldest first.
+    pub pending_folder_proposals: Vec<shale_core::KnowledgeFolderProposal>,
     pub message_citations: HashMap<MessageId, Vec<KnowledgeCitation>>,
     /// Owning conversation for each cached citation entry so `ConversationDeleted` can prune
     /// inactive conversations' citations without loading their message trees.
@@ -1806,6 +1808,7 @@ impl Default for ShaleUiState {
             knowledge_rag_enabled: true,
             knowledge_embeddings: shale_core::KnowledgeEmbeddingConfig::default(),
             knowledge_folders: Vec::new(),
+            pending_folder_proposals: Vec::new(),
             message_citations: HashMap::new(),
             message_citation_conversations: HashMap::new(),
             message_citation_order: VecDeque::new(),
@@ -3156,6 +3159,20 @@ impl ShaleUiState {
                         enabled: f.enabled,
                     })
                     .collect();
+                // Confirmed in another window or added from Settings meanwhile.
+                let registered = &self.knowledge_folders;
+                self.pending_folder_proposals
+                    .retain(|proposal| !registered.iter().any(|f| f.path == proposal.path));
+            }
+            CoreEvent::KnowledgeFolderProposed { proposal } => {
+                match self
+                    .pending_folder_proposals
+                    .iter_mut()
+                    .find(|pending| pending.path == proposal.path)
+                {
+                    Some(pending) => *pending = proposal,
+                    None => self.pending_folder_proposals.push(proposal),
+                }
             }
             CoreEvent::KnowledgeFolderIndexed {
                 folder_id,

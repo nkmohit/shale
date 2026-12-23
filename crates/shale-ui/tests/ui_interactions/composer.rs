@@ -550,6 +550,85 @@ fn composer_dropped_png_path_attaches_image_chip_and_submits_with_attachment(
 }
 
 #[gpui_kit::test]
+fn dropped_folder_is_added_only_after_the_user_confirms_it(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.knowledge_embeddings = shale_core::KnowledgeEmbeddingConfig {
+        enabled: true,
+        endpoint_url: "https://user:hunter2@embed.example.com/v1".into(),
+        model: "embed-model".into(),
+    };
+    let (handle, view, commands) = mount_window(cx, state);
+    let proposal = |name: &str, file_count| CoreEvent::KnowledgeFolderProposed {
+        proposal: shale_core::KnowledgeFolderProposal {
+            path: format!("/tmp/{name}"),
+            name: name.into(),
+            file_count,
+            file_limit_reached: false,
+        },
+    };
+    let added = || -> Vec<String> {
+        commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|cmd| match cmd {
+                AppCommand::AddKnowledgeFolder { path } => Some(path.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.handle_dropped_paths(vec!["/tmp/Declined".into(), "/tmp/Accepted".into()], cx);
+            v.apply_core_event(proposal("Declined", 1), window, cx);
+            v.apply_core_event(proposal("Accepted", 1234), window, cx);
+            // A second drop of the same folder must not queue a second prompt.
+            v.apply_core_event(proposal("Accepted", 1234), window, cx);
+        });
+        window.render_frame(cx);
+        assert!(added().is_empty(), "nothing may be added before an answer");
+
+        // Declining the first folder shows the second one and adds nothing.
+        let label = window
+            .find("composer-folder-proposal")
+            .label()
+            .expect("prompt label")
+            .to_owned();
+        assert!(label.contains("\"Declined\"") && label.contains("1 file will be indexed"));
+        window.click("composer-folder-proposal-cancel", cx);
+        window.render_frame(cx);
+        assert!(added().is_empty());
+
+        let label = window
+            .find("composer-folder-proposal")
+            .label()
+            .expect("prompt label")
+            .to_owned();
+        assert!(label.contains("\"Accepted\"") && label.contains("1,234 files"));
+        assert!(label.contains("sent to embed.example.com for embeddings"));
+        assert!(!label.contains("hunter2"));
+
+        window.click("composer-folder-proposal-confirm", cx);
+        window.render_frame(cx);
+        assert_eq!(added(), ["/tmp/Accepted"]);
+        assert!(window.try_find("composer-folder-proposal").is_none());
+
+        // Escape declines a waiting prompt.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(proposal("Escaped", 2), window, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("composer-folder-proposal").is_some());
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("composer-folder-proposal").is_none());
+        assert_eq!(added(), ["/tmp/Accepted"]);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn composer_mid_sentence_at_mention_preserves_trailing_text_and_cursor(cx: &mut TestAppContext) {
     let mut state = demo_showcase_state();
     state.composer_attachments.clear();

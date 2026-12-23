@@ -2,10 +2,12 @@ use std::sync::Arc;
 
 use shale_core::{Attachment, CoreEvent, NotificationLevel};
 
-use super::knowledge::handle_add_knowledge_folder;
+use super::knowledge::propose_knowledge_folder;
 use super::*;
 
 pub(super) async fn handle_attach_files(state: &Arc<EngineState>, paths: Vec<String>) {
+    // Counting a large folder can take a while, so files dropped with it go first.
+    let mut folders = Vec::new();
     for raw_path in paths {
         let trimmed = raw_path.trim().to_owned();
         if trimmed.is_empty() {
@@ -18,7 +20,7 @@ pub(super) async fn handle_attach_files(state: &Arc<EngineState>, paths: Vec<Str
 
         match is_dir {
             Ok(Ok(true)) => {
-                handle_add_knowledge_folder(state, trimmed).await;
+                folders.push(trimmed);
                 continue;
             }
             Ok(Err(err)) => {
@@ -68,6 +70,10 @@ pub(super) async fn handle_attach_files(state: &Arc<EngineState>, paths: Vec<Str
             }
             Err(err) => tracing::error!(error = %err, "attach_files ingestion task panicked"),
         }
+    }
+
+    for folder in folders {
+        propose_knowledge_folder(state, folder).await;
     }
 }
 

@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use shale_core::{
-    AppPreferences, ConversationId, CoreEvent, KnowledgeCitation, KnowledgeFolderSummary, Message,
-    MessageId, ModelParams, NotificationLevel, Role,
+    AppPreferences, ConversationId, CoreEvent, KnowledgeCitation, KnowledgeFolderProposal,
+    KnowledgeFolderSummary, Message, MessageId, ModelParams, NotificationLevel, Role,
 };
 use shale_providers::OpenAiEmbeddingClient;
 use shale_store::{KnowledgeEmbedder, format_cited_context};
@@ -138,6 +138,81 @@ pub(super) async fn resolve_knowledge_embedder(
             );
             None
         }
+    }
+}
+
+/// What to do with a folder that was dropped or pasted into the chat.
+enum DroppedFolder {
+    /// Home folder, drive root or similar: never offered for indexing.
+    TooBroad,
+    AlreadyRegistered(String),
+    Eligible(shale_store::KnowledgeFolderPreview),
+}
+
+/// Inspects a dropped or pasted folder and asks the UI to confirm it.
+///
+/// This must stay free of side effects on the store and the embedding endpoint:
+/// dropping a folder is not consent to search it in every chat or to upload it.
+/// Only [`handle_add_knowledge_folder`], sent once the user confirms, does that.
+pub(super) async fn propose_knowledge_folder(state: &Arc<EngineState>, path: String) {
+    let store = Arc::clone(&state.store);
+    let label = std::path::Path::new(&path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.clone());
+    let inspected = tokio::task::spawn_blocking(move || {
+        let canonical = std::fs::canonicalize(&path)?;
+        // Checked before counting, so that a whole disk is never walked.
+        if shale_store::is_broad_root(&canonical, dirs::home_dir().as_deref()) {
+            return Ok(DroppedFolder::TooBroad);
+        }
+        let canonical_str = canonical.to_string_lossy();
+        if let Some(existing) = store
+            .list_knowledge_folders()?
+            .into_iter()
+            .find(|folder| folder.root_path == canonical_str)
+        {
+            return Ok(DroppedFolder::AlreadyRegistered(existing.name));
+        }
+        shale_store::preview_knowledge_folder(&canonical).map(DroppedFolder::Eligible)
+    })
+    .await;
+
+    match inspected {
+        Ok(Ok(DroppedFolder::TooBroad)) => state.notify(
+            NotificationLevel::Warning,
+            "Folder Not Added",
+            format!(
+                "`{label}` is a home folder, a drive, or contains your home folder. \
+                 Drop a more specific folder instead."
+            ),
+        ),
+        Ok(Ok(DroppedFolder::AlreadyRegistered(name))) => state.notify(
+            NotificationLevel::Info,
+            "Already a Knowledge Source",
+            format!("Use Reindex in Settings > Data to pick up changes in `{name}`."),
+        ),
+        Ok(Ok(DroppedFolder::Eligible(preview))) if preview.file_count == 0 => state.notify(
+            NotificationLevel::Warning,
+            "Folder Not Added",
+            format!("`{label}` contains no files that Shale can index."),
+        ),
+        Ok(Ok(DroppedFolder::Eligible(preview))) => {
+            state.emit(CoreEvent::KnowledgeFolderProposed {
+                proposal: KnowledgeFolderProposal {
+                    path: preview.root_path,
+                    name: preview.name,
+                    file_count: preview.file_count,
+                    file_limit_reached: preview.file_limit_reached,
+                },
+            });
+        }
+        Ok(Err(err)) => state.notify(
+            NotificationLevel::Error,
+            "Knowledge Folder Error",
+            format!("Could not read `{label}`: {err}"),
+        ),
+        Err(err) => tracing::error!(error = %err, "propose_knowledge_folder panicked"),
     }
 }
 

@@ -3540,6 +3540,7 @@ impl ShaleRootView {
     /// Handles external file/folder paths dropped onto the thread/composer or chosen via picker.
     ///
     /// Emits [`AppCommand::AttachFiles`] so all disk I/O runs off-thread on `ShaleEngine`.
+    /// Folders come back as a proposal that the user must confirm in the composer.
     pub fn handle_dropped_paths(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
         let path_strings: Vec<String> = paths
             .into_iter()
@@ -3553,6 +3554,36 @@ impl ShaleRootView {
         self.emit_command(AppCommand::AttachFiles {
             paths: path_strings,
         });
+        cx.notify();
+    }
+
+    /// Answers the folder prompt for `path`. Only a confirmed folder is sent to the
+    /// engine for registration and indexing.
+    pub(crate) fn resolve_folder_proposal(
+        &mut self,
+        path: &str,
+        confirmed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self
+            .state
+            .pending_folder_proposals
+            .iter()
+            .position(|proposal| proposal.path == path)
+        else {
+            return;
+        };
+        let proposal = self.state.pending_folder_proposals.remove(ix);
+        if confirmed {
+            self.state.push_notification(
+                NotificationLevel::Info,
+                "Indexing knowledge folder",
+                format!("Queued {} for local knowledge indexing.", proposal.path),
+            );
+            self.emit_command(AppCommand::AddKnowledgeFolder {
+                path: proposal.path,
+            });
+        }
         cx.notify();
     }
 
@@ -5802,6 +5833,7 @@ impl Render for ShaleRootView {
                     || this.state.context_budget_popover_open
                     || this.state.pending_over_budget_confirm
                     || this.state.pending_arena_over_budget_confirm
+                    || !this.state.pending_folder_proposals.is_empty()
                     || this.state.creating_folder
                     || this.state.renaming_folder_id.is_some()
                     || this.state.renaming_conversation_id.is_some()
@@ -5820,6 +5852,7 @@ impl Render for ShaleRootView {
                 this.state.context_budget_popover_open = false;
                 this.state.pending_over_budget_confirm = false;
                 this.state.pending_arena_over_budget_confirm = false;
+                this.state.pending_folder_proposals.clear();
                 if !had_modal_overlay && this.active_prompt_vars.is_some() {
                     this.active_prompt_vars = None;
                 }
