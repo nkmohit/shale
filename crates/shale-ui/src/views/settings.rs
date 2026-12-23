@@ -3469,148 +3469,137 @@ impl ShaleRootView {
             let id_for_delete = tpl.id.clone();
             let vars = tpl.variables();
 
-            list = list.child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .p(px(12.))
-                    .rounded(px(8.))
-                    .bg(p.surface)
-                    .border_1()
-                    .border_color(
-                        if self.editing_prompt_id.as_deref() == Some(tpl.id.as_str()) {
-                            p.primary
-                        } else {
-                            p.border
-                        },
-                    )
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.))
-                    .flex_wrap()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w(px(200.))
-                            .max_w_full()
-                            .gap(px(4.))
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .min_w_0()
-                                    .gap(px(6.))
-                                    .items_center()
-                                    .flex_wrap()
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .text_size(px(13.))
-                                            .font_family(mono.clone())
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.primary)
-                                            .child(tpl.command.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .text_size(px(13.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.foreground)
-                                            .child(tpl.title.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .px(px(5.))
-                                            .py(px(1.))
-                                            .rounded(px(4.))
-                                            .bg(p.muted)
-                                            .text_size(px(10.5))
-                                            .text_color(p.tertiary)
-                                            .child(tpl.category.label()),
-                                    )
-                                    .child(
-                                        div()
-                                            .px(px(5.))
-                                            .py(px(1.))
-                                            .rounded(px(4.))
-                                            .bg(p.muted)
-                                            .text_size(px(10.5))
-                                            .text_color(p.muted_foreground)
-                                            .child(if tpl.is_global { "Global" } else { "Scoped" }),
-                                    )
-                                    .when(tpl.use_count > 0, |this| {
-                                        this.child(
+            list =
+                list.child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .p(px(12.))
+                        .rounded(px(8.))
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(
+                            if self.editing_prompt_id.as_deref() == Some(tpl.id.as_str()) {
+                                p.primary
+                            } else {
+                                p.border
+                            },
+                        )
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .flex_wrap()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w(px(200.))
+                                .max_w_full()
+                                .gap(px(4.))
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .gap(px(6.))
+                                        .items_center()
+                                        .flex_wrap()
+                                        .child(
                                             div()
+                                                .min_w_0()
+                                                .text_size(px(13.))
+                                                .font_family(mono.clone())
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.primary)
+                                                .child(tpl.command.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.foreground)
+                                                .child(tpl.title.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(p.muted)
+                                                .text_size(px(10.5))
+                                                .text_color(p.tertiary)
+                                                .child(tpl.category.label()),
+                                        )
+                                        .when(tpl.use_count > 0, |this| {
+                                            this.child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .font_family(mono.clone())
+                                                    .text_color(p.tertiary)
+                                                    .child(format!("{}× used", tpl.use_count)),
+                                            )
+                                        }),
+                                )
+                                .when(!tpl.description.is_empty(), |this| {
+                                    this.child(
+                                        div()
+                                            .min_w_0()
+                                            .text_size(px(12.))
+                                            .text_color(p.muted_foreground)
+                                            .truncate()
+                                            .child(tpl.description.clone()),
+                                    )
+                                })
+                                .when(!vars.is_empty(), |this| {
+                                    let mut chips =
+                                        h_flex().w_full().min_w_0().gap(px(4.)).flex_wrap();
+                                    for v in &vars {
+                                        let label = match &v.default_value {
+                                            Some(def) => format!("{{{{{}|{def}}}}}", v.name),
+                                            None => format!("{{{{{}}}}}", v.name),
+                                        };
+                                        chips = chips.child(
+                                            div()
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(p.primary.opacity(0.12))
                                                 .text_size(px(10.5))
                                                 .font_family(mono.clone())
-                                                .text_color(p.tertiary)
-                                                .child(format!("{}× used", tpl.use_count)),
-                                        )
-                                    }),
-                            )
-                            .when(!tpl.description.is_empty(), |this| {
-                                this.child(
-                                    div()
-                                        .min_w_0()
-                                        .text_size(px(12.))
-                                        .text_color(p.muted_foreground)
-                                        .truncate()
-                                        .child(tpl.description.clone()),
-                                )
-                            })
-                            .when(!vars.is_empty(), |this| {
-                                let mut chips = h_flex().w_full().min_w_0().gap(px(4.)).flex_wrap();
-                                for v in &vars {
-                                    let label = match &v.default_value {
-                                        Some(def) => format!("{{{{{}|{def}}}}}", v.name),
-                                        None => format!("{{{{{}}}}}", v.name),
-                                    };
-                                    chips = chips.child(
-                                        div()
-                                            .px(px(5.))
-                                            .py(px(1.))
-                                            .rounded(px(4.))
-                                            .bg(p.primary.opacity(0.12))
-                                            .text_size(px(10.5))
-                                            .font_family(mono.clone())
-                                            .text_color(p.primary)
-                                            .child(label),
-                                    );
-                                }
-                                this.child(chips)
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .min_w_0()
-                            .max_w_full()
-                            .gap(px(4.))
-                            .items_center()
-                            .flex_wrap()
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "settings-edit-prompt-{idx}"
-                                )))
-                                .ghost()
-                                .xsmall()
-                                .label("Edit")
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
+                                                .text_color(p.primary)
+                                                .child(label),
+                                        );
+                                    }
+                                    this.child(chips)
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .max_w_full()
+                                .gap(px(4.))
+                                .items_center()
+                                .flex_wrap()
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "settings-edit-prompt-{idx}"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Edit")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         this.start_edit_prompt(&tpl_for_edit, window, cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "settings-delete-prompt-{idx}"
-                                )))
-                                .ghost()
-                                .danger()
-                                .xsmall()
-                                .icon(IconName::Delete)
-                                .accessibility_label(format!("Delete prompt {}", tpl.command))
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
+                                    })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "settings-delete-prompt-{idx}"
+                                    )))
+                                    .ghost()
+                                    .danger()
+                                    .xsmall()
+                                    .icon(IconName::Delete)
+                                    .accessibility_label(format!("Delete prompt {}", tpl.command))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         this.state.prompt_library.remove(&cmd_for_delete);
                                         if this.editing_prompt_id.as_deref()
                                             == Some(id_for_delete.as_str())
@@ -3621,11 +3610,10 @@ impl ShaleRootView {
                                             command: cmd_for_delete.clone(),
                                         });
                                         cx.notify();
-                                    },
-                                )),
-                            ),
-                    ),
-            );
+                                    })),
+                                ),
+                        ),
+                );
         }
 
         // Live variable preview for the prompt body being edited
@@ -3840,18 +3828,7 @@ impl ShaleRootView {
                     );
                 }
                 this.child(row)
-            })
-            .child(
-                div().w_full().min_w_0().child(
-                    Switch::new("settings-prompt-global-switch")
-                        .checked(self.prompt_editor_is_global)
-                        .label("Available globally across all presets")
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            this.prompt_editor_is_global = *checked;
-                            cx.notify();
-                        })),
-                ),
-            );
+            });
 
         let json_io_card = v_flex()
             .id("settings-prompt-json-io")

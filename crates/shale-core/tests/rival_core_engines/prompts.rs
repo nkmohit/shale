@@ -364,3 +364,38 @@ fn prompt_fuzzy_search_scales_smoothly_across_1000_templates() {
         "1,000-template fuzzy search took too long: {elapsed:?}"
     );
 }
+
+#[test]
+fn slash_argument_keeps_first_line_indentation() {
+    assert_eq!(
+        parse_slash_invocation("/explain\n    if x:\n        y()\n"),
+        Some(("/explain".into(), "    if x:\n        y()"))
+    );
+}
+
+#[test]
+fn variables_to_ask_adds_builtins_without_value_or_default() {
+    let tpl = PromptTemplate::new(
+        "/tr",
+        "Translate",
+        "{{selection}} {{clipboard|none}} {{model}} {{lang|French}} {{date}}",
+    );
+    let builtins = PromptBuiltinContext {
+        date: Some("2026-12-20".into()),
+        ..PromptBuiltinContext::default()
+    };
+    let names: Vec<_> = tpl
+        .variables_to_ask(&builtins)
+        .into_iter()
+        .map(|v| v.name)
+        .collect();
+    assert_eq!(names, ["selection", "model", "lang"]);
+}
+
+#[test]
+fn default_on_a_later_occurrence_fills_earlier_ones() {
+    let tpl = PromptTemplate::new("/d", "Default", "{{lang}} and {{lang|Rust}}");
+    let rendered = tpl.render(&BTreeMap::new());
+    assert_eq!(rendered.text, "Rust and Rust");
+    assert!(rendered.is_complete());
+}

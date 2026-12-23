@@ -206,7 +206,9 @@ pub struct PromptTemplate {
     /// Searchable keyword tags.
     #[serde(default)]
     pub tags: Vec<String>,
-    /// Whether the template is available globally across all assistant presets.
+    /// Kept only so that stored libraries and JSON exports keep their value.
+    ///
+    /// Templates are offered under every preset; nothing filters by this flag.
     #[serde(default = "default_true")]
     pub is_global: bool,
     /// Whether this template ships as a curated built-in default.
@@ -285,6 +287,18 @@ impl PromptTemplate {
         self.variables()
             .into_iter()
             .filter(|v| !v.is_builtin)
+            .collect()
+    }
+
+    /// Returns the variables the user has to be asked for, in template order: every
+    /// non-builtin variable, and each built-in with neither a value in `builtins` nor a default.
+    #[must_use]
+    pub fn variables_to_ask(&self, builtins: &PromptBuiltinContext) -> Vec<PromptVariable> {
+        self.variables()
+            .into_iter()
+            .filter(|v| {
+                !v.is_builtin || (v.default_value.is_none() && builtins.get(&v.name).is_none())
+            })
             .collect()
     }
 
@@ -616,6 +630,9 @@ impl PromptLibrary {
 
 /// Parses a composer slash-command invocation like `"/review focus on async"` into
 /// `(normalized_command, trailing_argument)`.
+///
+/// An argument that starts on its own line keeps the indentation of its first line, because it
+/// is often pasted code.
 #[must_use]
 pub fn parse_slash_invocation(input: &str) -> Option<(String, &str)> {
     let trimmed = input.trim_start();
@@ -628,8 +645,16 @@ pub fn parse_slash_invocation(input: &str) -> Option<(String, &str)> {
     if !is_valid_slug(slug) {
         return None;
     }
-    let tail = rest.get(split_idx..).unwrap_or("").trim();
-    Some((normalize_command(slug), tail))
+    let tail = rest.get(split_idx..).unwrap_or("").trim_end();
+    let blank_len = tail.len() - tail.trim_start().len();
+    let argument_start = tail
+        .get(..blank_len)
+        .and_then(|blank| blank.rfind('\n'))
+        .map_or(blank_len, |newline| newline + 1);
+    Some((
+        normalize_command(slug),
+        tail.get(argument_start..).unwrap_or(""),
+    ))
 }
 
 /// Returns the curated built-in developer prompt templates.
@@ -784,7 +809,8 @@ pub fn discover_template_variables(template: &str) -> Vec<PromptVariable> {
 /// Renders `template` in a single non-recursive pass using `resolver` to supply variable values.
 ///
 /// Escaped `\{{...}}` sequences render as literal `{{...}}`. Unclosed or malformed `{{`
-/// sequences are preserved verbatim without panicking.
+/// sequences are preserved verbatim without panicking. A default declared on one occurrence of a
+/// variable applies to its other occurrences too, as in [`discover_template_variables`].
 #[must_use]
 pub fn render_template_with<'a, F>(template: &str, resolver: F) -> RenderedPrompt
 where
@@ -798,7 +824,20 @@ where
     let mut unresolved = Vec::new();
     let mut unresolved_seen = HashSet::new();
 
-    for token in scan_template_tokens(template) {
+    let tokens = scan_template_tokens(template);
+    let mut declared_defaults: BTreeMap<&str, &str> = BTreeMap::new();
+    for token in &tokens {
+        if let TemplateToken::Placeholder {
+            name,
+            default_value: Some(default_value),
+            ..
+        } = token
+        {
+            declared_defaults.entry(name).or_insert(default_value);
+        }
+    }
+
+    for token in tokens {
         match token {
             TemplateToken::Literal(text) => out.push_str(text),
             TemplateToken::Placeholder {
@@ -811,7 +850,9 @@ where
                     if resolved_seen.insert(name) {
                         resolved.push(name.to_owned());
                     }
-                } else if let Some(def) = default_value {
+                } else if let Some(def) =
+                    default_value.or_else(|| declared_defaults.get(name).copied())
+                {
                     out.push_str(def);
                     if defaults_seen.insert(name) {
                         defaults.push(name.to_owned());

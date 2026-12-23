@@ -10,7 +10,7 @@ use std::hash::{Hash, Hasher};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, Textarea};
+use gpui_kit::component::input::Textarea;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
@@ -332,11 +332,10 @@ impl ShaleRootView {
         } else {
             Vec::new()
         };
-        let slash_selected = if slash_items.is_empty() {
-            0
-        } else {
-            self.state.slash_menu_selected.min(slash_items.len() - 1)
-        };
+        // Highlighted only when Enter would run it.
+        let slash_selected = (!slash_items.is_empty()
+            && self.state.slash_menu_enter_applies(&text_value))
+        .then(|| self.state.slash_menu_selected.min(slash_items.len() - 1));
 
         let slash_menu = (!slash_items.is_empty()).then(|| {
             let mut list = v_flex()
@@ -348,7 +347,7 @@ impl ShaleRootView {
             let mut rendered_commands_hdr = false;
 
             for (idx, item) in slash_items.iter().enumerate() {
-                let is_sel = idx == slash_selected;
+                let is_sel = slash_selected == Some(idx);
                 let is_prompt = matches!(item, SlashMenuItem::Prompt(_));
                 if is_prompt && !rendered_prompts_hdr {
                     rendered_prompts_hdr = true;
@@ -1227,12 +1226,19 @@ impl ShaleRootView {
                                 .child(format!("{}:", var.name)),
                         )
                         .child(
-                            div().w(px(140.)).child(
-                                Input::new(input_entity)
-                                    .id(SharedString::from(format!("prompt-var-input-{idx}")))
-                                    .small()
-                                    .aria_label(format!("Template variable {}", var.name)),
-                            ),
+                            // Fields without a default usually take code or other long text.
+                            div()
+                                .id(SharedString::from(format!("prompt-var-input-{idx}")))
+                                .w(px(if var.default_value.is_some() {
+                                    140.
+                                } else {
+                                    280.
+                                }))
+                                .child(
+                                    Textarea::new(input_entity)
+                                        .small()
+                                        .aria_label(format!("Template variable {}", var.name)),
+                                ),
                         ),
                 );
             }
