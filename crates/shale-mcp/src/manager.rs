@@ -28,7 +28,8 @@ pub const MAX_CALL_TIMEOUT: Duration = Duration::from_secs(MAX_MCP_TOOL_TIMEOUT_
 /// Default per-call timeout.
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(DEFAULT_MCP_TOOL_TIMEOUT_SECS);
 /// Consecutive transport/protocol failures allowed before automatically
-/// disconnecting an unhealthy MCP server.
+/// disconnecting an unhealthy MCP server. Failures to reach the server do not
+/// count, so that it can be used again after an outage.
 pub const MAX_CONSECUTIVE_FAILURES: u32 = 5;
 
 /// Scrubs configured secret env values, HTTP header values, and URL query /
@@ -528,6 +529,10 @@ impl McpManager {
                     entry.consecutive_failures = 0;
                     None
                 }
+                CallHealth::Unavailable(reason) => {
+                    tracing::debug!(server = %server_id, %reason, "mcp server unavailable");
+                    None
+                }
                 CallHealth::FatalFailure(reason) => {
                     entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
                     entry.last_error = Some(reason);
@@ -578,14 +583,8 @@ impl McpManager {
                 Ok(tools)
             }
             Err(err) => {
-                let health = match &err {
-                    McpError::Closed(_)
-                    | McpError::Unauthorized
-                    | McpError::UnsupportedVersion(_)
-                    | McpError::SessionExpired => CallHealth::FatalFailure(err.to_string()),
-                    _ => CallHealth::TransientFailure(err.to_string()),
-                };
-                self.record_health(server_id, health).await;
+                self.record_health(server_id, CallHealth::of_error(&err))
+                    .await;
                 Err(err)
             }
         }

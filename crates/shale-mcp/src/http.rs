@@ -18,6 +18,7 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, redirect};
 use serde_json::Value;
+use tokio::sync::watch;
 
 use crate::error::{McpError, McpResult};
 use crate::http_stream::ServerStreamSlot;
@@ -418,7 +419,15 @@ impl SseParser {
 struct SessionState {
     session_id: Option<String>,
     protocol_version: Option<String>,
+    /// The server answered `initialize`, but `notifications/initialized` has
+    /// not been delivered yet. It stays set if the handshake fails or is
+    /// abandoned in between, so that such a session is never used.
+    handshake_incomplete: bool,
 }
+
+/// First protocol revision without sessions, `GET` streams and `Last-Event-ID`.
+/// Revisions are dates, so they compare as strings.
+const FIRST_STATELESS_REVISION: &str = "2026-07-28";
 
 /// Limits how many server-initiated requests are answered.
 #[derive(Default)]
@@ -457,6 +466,8 @@ pub struct HttpTransport {
     state: Mutex<SessionState>,
     pub(crate) events: TransportEventSender,
     server_stream: Mutex<ServerStreamSlot>,
+    /// Turns `true` once, on shutdown. Everything that reconnects stops then.
+    pub(crate) closed: watch::Sender<bool>,
 }
 
 impl fmt::Debug for HttpTransport {
@@ -620,6 +631,7 @@ impl HttpTransport {
             state: Mutex::new(SessionState::default()),
             events,
             server_stream: Mutex::new(ServerStreamSlot::default()),
+            closed: watch::Sender::new(false),
         })
     }
 
@@ -639,6 +651,22 @@ impl HttpTransport {
     #[must_use]
     pub fn session_id(&self) -> Option<String> {
         lock(&self.state).session_id.clone()
+    }
+
+    /// Whether this connection follows the legacy, session-based revisions.
+    ///
+    /// The one check that decides whether event streams are resumed with `GET`
+    /// and whether the standalone server stream exists. Before a version is
+    /// negotiated only `initialize` can be in flight, which is legacy too.
+    pub(crate) fn has_legacy_session(&self) -> bool {
+        lock(&self.state)
+            .protocol_version
+            .as_deref()
+            .is_none_or(|version| version < FIRST_STATELESS_REVISION)
+    }
+
+    pub(crate) fn handshake_incomplete(&self) -> bool {
+        lock(&self.state).handshake_incomplete
     }
 
     fn scrub_secrets(&self, text: &str) -> String {
@@ -888,25 +916,33 @@ async fn read_snippet(response: Response) -> String {
 #[async_trait]
 impl Transport for HttpTransport {
     async fn request(&self, id: u64, method: &str, params: Option<Value>) -> McpResult<Value> {
-        let is_initialize = method == "initialize";
-        if is_initialize {
-            // A fresh handshake always starts a fresh session.
-            *lock(&self.state) = SessionState::default();
+        if *self.closed.borrow() {
+            return Err(McpError::NotConnected("disconnected".into()));
         }
+        let is_initialize = method == "initialize";
+        if !is_initialize && self.handshake_incomplete() {
+            // Nothing was sent, so the client may re-initialize and try again.
+            return Err(McpError::SessionExpired);
+        }
+        let resumable = is_initialize || self.has_legacy_session();
         let body = serde_json::to_string(&jsonrpc::request(id, method, params))?;
         let mut session = self.session_id();
         let response = self.post(body, !is_initialize, None).await?;
-        if is_initialize
-            && let Some(session) = response
+        if is_initialize {
+            // Only an accepted `initialize` replaces the previous session. If
+            // the server is down, the old id is kept: the server answers it
+            // with `404` once it is back, which starts the next attempt.
+            session = response
                 .headers()
                 .get(SESSION_HEADER)
                 .and_then(|v| v.to_str().ok())
                 .filter(|v| !v.is_empty() && v.bytes().all(|b| (0x21..=0x7e).contains(&b)))
-        {
-            lock(&self.state).session_id = Some(session.to_owned());
-        }
-        if is_initialize {
-            session = self.session_id();
+                .map(str::to_owned);
+            *lock(&self.state) = SessionState {
+                session_id: session.clone(),
+                protocol_version: None,
+                handshake_incomplete: true,
+            };
         }
         if response.status() == StatusCode::ACCEPTED {
             return Err(McpError::Protocol(
@@ -922,7 +958,8 @@ impl Transport for HttpTransport {
         if content_type.starts_with("application/json") {
             self.read_json_response(response, id).await
         } else if content_type.starts_with("text/event-stream") {
-            self.read_sse_response(response, id, session).await
+            self.read_sse_response(response, id, session, resumable)
+                .await
         } else {
             Err(McpError::Protocol(format!(
                 "unexpected response content type `{content_type}`"
@@ -934,8 +971,11 @@ impl Transport for HttpTransport {
         let body = serde_json::to_string(&jsonrpc::notification(method, params))?;
         tokio::time::timeout(NOTIFY_TIMEOUT, self.post(body, true, Some(NOTIFY_TIMEOUT)))
             .await
-            .map_err(|_| McpError::Timeout(NOTIFY_TIMEOUT))?
-            .map(|_| ())
+            .map_err(|_| McpError::Timeout(NOTIFY_TIMEOUT))??;
+        if method == "notifications/initialized" {
+            lock(&self.state).handshake_incomplete = false;
+        }
+        Ok(())
     }
 
     fn set_protocol_version(&self, version: &str) {
@@ -944,6 +984,10 @@ impl Transport for HttpTransport {
 
     fn open_server_stream(self: Arc<Self>) {
         self.spawn_server_stream();
+    }
+
+    fn stop_server_stream(&self) {
+        self.abort_server_stream();
     }
 
     async fn shutdown(&self) {
@@ -1042,6 +1086,20 @@ mod tests {
         p2.push(&oversized).unwrap();
         p2.push(b"\n\n").unwrap();
         assert!(p2.last_event_id_header().is_none());
+    }
+
+    #[test]
+    fn only_session_based_revisions_are_legacy() {
+        let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
+        let transport = HttpTransport::new("https://example.com/mcp", &BTreeMap::new(), tx);
+        let transport = transport.unwrap();
+        assert!(transport.has_legacy_session(), "nothing negotiated yet");
+        for version in crate::client::SUPPORTED_PROTOCOL_VERSIONS {
+            transport.set_protocol_version(version);
+            assert!(transport.has_legacy_session(), "{version}");
+        }
+        transport.set_protocol_version("2026-07-28");
+        assert!(!transport.has_legacy_session());
     }
 
     #[test]

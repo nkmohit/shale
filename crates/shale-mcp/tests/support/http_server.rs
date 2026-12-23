@@ -5,7 +5,9 @@
 //! * `tools/call` → `text/event-stream` with an embedded notification, a
 //!   server `ping` request, and finally the response
 //! * notifications / client responses → `202 Accepted`
-//! * unknown or expired sessions → `404`
+//! * unknown or expired sessions → `404`; no session id, or a session whose
+//!   handshake was not completed → `400`
+//! * everything during [`TestHttpServer::begin_outage`] → the chosen status
 //! * `GET` with `Last-Event-ID` → the rest of a `tools/call` stream that one of
 //!   the `drop_*` tools closed early
 //! * `GET` without it → the standalone server stream when
@@ -18,7 +20,7 @@ use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,6 +38,12 @@ use super::tools;
 
 pub struct ServerState {
     sessions: Mutex<HashSet<String>>,
+    /// Sessions for which `notifications/initialized` has not arrived.
+    uninitialized: Mutex<HashSet<String>>,
+    /// Answers the next `notifications/initialized` with `503`.
+    pub refuse_next_initialized: AtomicBool,
+    /// Status given to every request while the server is "down", or 0.
+    outage_status: AtomicU16,
     session_counter: AtomicUsize,
     pub init_count: AtomicUsize,
     pub tool_calls: AtomicUsize,
@@ -84,6 +92,9 @@ impl TestHttpServer {
     pub async fn start(root: PathBuf, required_auth: Option<&str>) -> Self {
         let state = Arc::new(ServerState {
             sessions: Mutex::new(HashSet::new()),
+            uninitialized: Mutex::new(HashSet::new()),
+            refuse_next_initialized: AtomicBool::new(false),
+            outage_status: AtomicU16::new(0),
             session_counter: AtomicUsize::new(0),
             init_count: AtomicUsize::new(0),
             tool_calls: AtomicUsize::new(0),
@@ -138,6 +149,19 @@ impl TestHttpServer {
 
     pub fn add_tool(&self, name: &str) {
         *self.state.added_tool.lock().unwrap() = Some(name.to_owned());
+    }
+
+    /// Closes the server stream and answers everything with `status`, like a
+    /// proxy whose backend is gone.
+    pub fn begin_outage(&self, status: StatusCode) {
+        self.state
+            .outage_status
+            .store(status.as_u16(), Ordering::SeqCst);
+        self.end_server_stream();
+    }
+
+    pub fn end_outage(&self) {
+        self.state.outage_status.store(0, Ordering::SeqCst);
     }
 
     /// Forgets every session so the next request gets `404`.
@@ -269,6 +293,12 @@ fn dropped_call_response(state: &ServerState, name: &str, id: &Value, reply: Val
             }));
             event_stream(Body::from_stream(chunks))
         }
+        "drop_into_outage" => {
+            state
+                .outage_status
+                .store(StatusCode::SERVICE_UNAVAILABLE.as_u16(), Ordering::SeqCst);
+            event_stream(Body::from(format!("id: start-{id}\nretry: 10\ndata:\n\n")))
+        }
         "drop_without_event_id" => event_stream(Body::from("retry: 10\ndata:\n\n")),
         "drop_without_get" => {
             event_stream(Body::from(format!("id: no-get-{id}\nretry: 10\ndata:\n\n")))
@@ -291,6 +321,12 @@ async fn mcp_endpoint(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Ok(status) = StatusCode::from_u16(state.outage_status.load(Ordering::SeqCst)) {
+        let message = serde_json::from_slice::<Value>(&body).unwrap_or_default();
+        let rpc_method = message.get("method").and_then(Value::as_str);
+        state.record(format!("outage {method} {}", rpc_method.unwrap_or("-")));
+        return status.into_response();
+    }
     if let Some(expected) = &state.required_auth
         && header_str(&headers, "authorization") != Some(expected.as_str())
     {
@@ -348,6 +384,13 @@ async fn handle_post(
         .to_owned();
 
     if method.as_deref() != Some("initialize") {
+        if session.is_none() {
+            state.record(format!(
+                "{} rejected: no session id",
+                method.clone().unwrap_or_default()
+            ));
+            return StatusCode::BAD_REQUEST.into_response();
+        }
         let known = session.as_ref().is_some_and(|s| {
             state
                 .sessions
@@ -361,6 +404,17 @@ async fn handle_post(
                 method.clone().unwrap_or_default()
             ));
             return StatusCode::NOT_FOUND.into_response();
+        }
+        let mut uninitialized = state.uninitialized.lock().unwrap();
+        let session = session.as_deref().unwrap_or_default();
+        if method.as_deref() == Some("notifications/initialized") {
+            if state.refuse_next_initialized.swap(false, Ordering::SeqCst) {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            uninitialized.remove(session);
+        } else if id.is_some() && uninitialized.contains(session) {
+            state.record("rejected: session not initialized".into());
+            return StatusCode::BAD_REQUEST.into_response();
         }
     }
 
@@ -403,6 +457,7 @@ async fn handle_request(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .insert(session.clone());
+            state.uninitialized.lock().unwrap().insert(session.clone());
             let list_changed = state.offer_server_stream.load(Ordering::SeqCst)
                 || state.advertise_list_changed.load(Ordering::SeqCst);
             let tools = if list_changed {
@@ -438,6 +493,7 @@ async fn handle_request(
                 "drop_without_event_id",
                 "drop_without_get",
                 "drop_and_expire_session",
+                "drop_into_outage",
             ];
             let added = state.added_tool.lock().unwrap().clone();
             for name in dropping.into_iter().map(str::to_owned).chain(added) {

@@ -1,5 +1,6 @@
 //! Resuming dropped response streams (#475) and the standalone server stream
-//! that carries `notifications/tools/list_changed` (#476).
+//! that carries `notifications/tools/list_changed` (#476), including how both
+//! and the session itself survive a server outage.
 
 mod support;
 
@@ -8,9 +9,12 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use axum::http::StatusCode;
 use serde_json::json;
 use shale_core::{ToolCallOutput, ToolCallRecord};
-use shale_mcp::McpManager;
+use shale_mcp::http::HttpTransport;
+use shale_mcp::transport::{Transport, transport_event_channel};
+use shale_mcp::{MAX_CONSECUTIVE_FAILURES, McpError, McpManager};
 use support::http_server::TestHttpServer;
 use support::{StdioFixture, eventually, http_config};
 
@@ -231,4 +235,172 @@ async fn server_without_a_stream_is_asked_once_and_keeps_working() {
     assert_eq!(count_lines(&server, "GET "), 1);
     assert!(!call(&manager, "read_file").await.content.is_empty());
     manager.shutdown().await;
+}
+
+/// Takes an idle server down behind a proxy that answers `404`, and waits
+/// until the client has failed to start a new session in the meantime.
+async fn idle_outage(server: &TestHttpServer) {
+    assert!(eventually(WAIT, || count_lines(server, "GET ") == 1).await);
+    server.begin_outage(StatusCode::NOT_FOUND);
+    assert!(eventually(WAIT, || count_lines(server, "outage POST initialize") > 0).await);
+    server.expire_sessions();
+}
+
+#[tokio::test]
+async fn next_call_succeeds_after_an_outage_while_idle() {
+    let fx = StdioFixture::new();
+    let server = TestHttpServer::start(fx.root.clone(), None).await;
+    server
+        .state
+        .offer_server_stream
+        .store(true, Ordering::SeqCst);
+    let manager = connect(&server).await;
+    idle_outage(&server).await;
+    server.end_outage();
+
+    let output = call(&manager, "drop_stream").await;
+    assert!(!output.is_error, "{output:?}");
+    assert_eq!(server.state.tool_calls.load(Ordering::SeqCst), 1);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn idle_connection_recovers_from_an_outage_by_itself() {
+    let fx = StdioFixture::new();
+    let server = TestHttpServer::start(fx.root.clone(), None).await;
+    server
+        .state
+        .offer_server_stream
+        .store(true, Ordering::SeqCst);
+    let manager = connect(&server).await;
+    idle_outage(&server).await;
+    server.add_tool("added_by_redeploy");
+    server.end_outage();
+
+    assert!(eventually(WAIT, || has_tool(&manager, "added_by_redeploy")).await);
+    // The new session has a server stream of its own.
+    assert!(eventually(WAIT, || count_lines(&server, "GET session=sess-2") == 1).await);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_calls_during_an_outage_never_disconnect_the_server() {
+    for status in [StatusCode::NOT_FOUND, StatusCode::BAD_GATEWAY] {
+        let fx = StdioFixture::new();
+        let server = TestHttpServer::start(fx.root.clone(), None).await;
+        let manager = connect(&server).await;
+        server.begin_outage(status);
+        for _ in 0..=MAX_CONSECUTIVE_FAILURES {
+            assert!(call(&manager, "drop_stream").await.is_error);
+        }
+        server.expire_sessions();
+        server.end_outage();
+
+        let output = call(&manager, "drop_stream").await;
+        assert!(!output.is_error, "{status}: {output:?}");
+        assert_eq!(server.state.tool_calls.load(Ordering::SeqCst), 1);
+        manager.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn half_finished_handshake_is_repeated_by_the_next_call() {
+    let fx = StdioFixture::new();
+    let server = TestHttpServer::start(fx.root.clone(), None).await;
+    let manager = connect(&server).await;
+    server.expire_sessions();
+    server
+        .state
+        .refuse_next_initialized
+        .store(true, Ordering::SeqCst);
+
+    let output = call(&manager, "drop_stream").await;
+    assert!(output.is_error);
+    assert!(output.content.contains("was not carried out"), "{output:?}");
+    assert_eq!(server.state.tool_calls.load(Ordering::SeqCst), 0);
+
+    let output = call(&manager, "drop_stream").await;
+    assert!(!output.is_error, "{output:?}");
+    assert_eq!(server.state.tool_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(server.state.init_count.load(Ordering::SeqCst), 3);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_replaced_by_a_tool_call_refreshes_tools() {
+    let fx = StdioFixture::new();
+    let server = TestHttpServer::start(fx.root.clone(), None).await;
+    let manager = connect(&server).await;
+    server.add_tool("added_by_redeploy");
+    server.expire_sessions();
+
+    // No server stream exists, so only the call can notice the new session.
+    assert!(!call(&manager, "drop_stream").await.is_error);
+    assert!(eventually(WAIT, || has_tool(&manager, "added_by_redeploy")).await);
+    assert_eq!(server.state.tool_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(server.state.init_count.load(Ordering::SeqCst), 2);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn running_call_survives_an_outage_and_runs_once() {
+    let fx = StdioFixture::new();
+    let server = TestHttpServer::start(fx.root.clone(), None).await;
+    let manager = connect(&server).await;
+
+    let outage = async {
+        assert!(eventually(WAIT, || count_lines(&server, "outage GET") >= 5).await);
+        server.end_outage();
+    };
+    let (output, ()) = tokio::join!(call(&manager, "drop_into_outage"), outage);
+    assert!(!output.is_error, "{output:?}");
+    assert_eq!(output.content, "finished after the drop");
+    assert_eq!(server.state.tool_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(server.state.init_count.load(Ordering::SeqCst), 1);
+    assert!(!server.state.log_contains("notifications/cancelled"));
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn turning_the_server_off_stops_resuming() {
+    let fx = StdioFixture::new();
+    let server = TestHttpServer::start(fx.root.clone(), None).await;
+    let manager = connect(&server).await;
+
+    let turn_off = async {
+        assert!(eventually(WAIT, || count_lines(&server, "outage GET") >= 4).await);
+        manager.disconnect("srv").await;
+    };
+    let (output, ()) = tokio::join!(call(&manager, "drop_into_outage"), turn_off);
+    assert!(output.content.contains("was disconnected"), "{output:?}");
+
+    // Longer than the pause that was running.
+    let resumes = count_lines(&server, "outage GET");
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(count_lines(&server, "outage GET"), resumes);
+}
+
+#[tokio::test]
+async fn only_legacy_sessions_use_get_streams() {
+    let fx = StdioFixture::new();
+    let server = TestHttpServer::start(fx.root.clone(), None).await;
+    let (events, _receiver) = transport_event_channel(8);
+    let transport = Arc::new(HttpTransport::new(&server.url(), &BTreeMap::new(), events).unwrap());
+    transport
+        .request(1, "initialize", Some(json!({})))
+        .await
+        .unwrap();
+    transport.set_protocol_version("2026-07-28");
+    transport
+        .notify("notifications/initialized", None)
+        .await
+        .unwrap();
+    Arc::clone(&transport).open_server_stream();
+
+    let lost = transport
+        .request(2, "tools/call", Some(json!({"name": "drop_stream"})))
+        .await;
+    assert!(matches!(lost, Err(McpError::ResponseLost(_))), "{lost:?}");
+    assert_eq!(count_lines(&server, "GET "), 0);
+    transport.shutdown().await;
 }

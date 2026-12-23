@@ -336,6 +336,11 @@ pub trait Transport: Send + Sync + 'static {
     /// Only Streamable HTTP needs this; other transports are always listening.
     fn open_server_stream(self: Arc<Self>) {}
 
+    /// Stops what [`Self::open_server_stream`] started. Unlike after a
+    /// shutdown, the stream can be opened again. Called after each handshake
+    /// in which the server did not advertise `listChanged`.
+    fn stop_server_stream(&self) {}
+
     /// Gracefully terminates the connection. Idempotent.
     async fn shutdown(&self);
 

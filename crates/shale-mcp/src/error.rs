@@ -45,8 +45,16 @@ pub enum McpError {
     #[error("unsupported MCP version: server answered with `{0}`")]
     UnsupportedVersion(String),
 
+    /// The server no longer knows the session, or its handshake was never
+    /// completed. The request was not carried out, so it may be sent again.
     #[error("MCP session expired")]
     SessionExpired,
+
+    /// The session expired and a new one could not be started, for example
+    /// during a server outage. The request was not carried out, and the next
+    /// one tries to start a session again.
+    #[error("the request was not carried out: could not start a new MCP session: {0}")]
+    SessionUnavailable(String),
 
     #[error("server requires authentication — add an Authorization header")]
     Unauthorized,
