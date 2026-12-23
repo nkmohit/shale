@@ -195,181 +195,261 @@ impl SecretStore for KeyringSecretStore {
 ))]
 const DEFAULT_KEYRING_TARGET: &str = "default";
 
+/// Upper bound for one D-Bus method reply, the same as `oo7::dbus::Service::new`.
+/// Waiting for the user to answer an unlock prompt is not covered by it.
 #[cfg(all(
     feature = "system-keyring",
     any(target_os = "linux", target_os = "freebsd")
 ))]
-async fn oo7_open_default_collection() -> CoreResult<oo7::dbus::Collection> {
-    // Always connect directly to the session D-Bus Secret Service rather than
-    // calling `oo7::Keyring::new()`, which switches sandboxed installations
-    // (Flatpak/Snap) to a separate portal-backed file keyring and would make
-    // credentials written by earlier `keyring`-backed releases appear lost.
-    let service = oo7::dbus::Service::new()
-        .await
-        .map_err(|e| unavailable(format!("keychain error: {e}")))?;
-    oo7_unlock_default_collection(&service).await
+const SECRET_SERVICE_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[cfg(all(
+    feature = "system-keyring",
+    any(target_os = "linux", target_os = "freebsd")
+))]
+fn keychain_error(error: impl std::fmt::Display) -> CoreError {
+    unavailable(format!("keychain error: {error}"))
+}
+
+/// One connection to the D-Bus Secret Service.
+///
+/// Lookups never unlock or create a collection, so the startup availability
+/// probe cannot open a password prompt. Only a matched item is unlocked, and
+/// only [`Self::set`] unlocks or creates the default collection, when it has to
+/// store a new item.
+#[cfg(all(
+    feature = "system-keyring",
+    any(target_os = "linux", target_os = "freebsd")
+))]
+struct SecretServiceClient {
+    /// Kept beside `service` because `oo7` has no public service-wide search.
+    connection: oo7::zbus::Connection,
+    service: oo7::dbus::Service,
 }
 
 #[cfg(all(
     feature = "system-keyring",
     any(target_os = "linux", target_os = "freebsd")
 ))]
-async fn oo7_unlock_default_collection(
-    service: &oo7::dbus::Service,
-) -> CoreResult<oo7::dbus::Collection> {
-    let collection = service
-        .default_collection()
-        .await
-        .map_err(|e| unavailable(format!("keychain error: {e}")))?;
-    collection
-        .unlock(None)
-        .await
-        .map_err(|e| unavailable(format!("keychain error: {e}")))?;
-    Ok(collection)
-}
-
-#[cfg(all(
-    feature = "system-keyring",
-    any(target_os = "linux", target_os = "freebsd")
-))]
-async fn oo7_resolve_item(
-    collection: &oo7::dbus::Collection,
-    service: &str,
-    account: &str,
-) -> CoreResult<Option<oo7::dbus::Item>> {
-    // Primary lookup: exact `(service, username, target = "default")`, matching
-    // `keyring` v3's default target so credentials stored under another target
-    // in the default collection are never selected, overwritten, or deleted.
-    let default_attrs = [
-        ("service", service),
-        ("username", account),
-        ("target", DEFAULT_KEYRING_TARGET),
-    ];
-    let mut default_items = collection
-        .search_items(&default_attrs)
-        .await
-        .map_err(|e| unavailable(format!("keychain error: {e}")))?;
-    match default_items.len() {
-        1 => return Ok(default_items.pop()),
-        n if n > 1 => {
-            return Err(unavailable(format!(
-                "keychain error: ambiguous credential match ({n} items for service '{service}', account '{account}', target '{DEFAULT_KEYRING_TARGET}')"
-            )));
-        }
-        _ => {}
-    }
-
-    // Legacy fallback: an unambiguous targetless item (`keyring` v1 or
-    // third-party Secret Service item stored in the default collection without
-    // a `target` attribute). Items with an explicit non-default `target` are
-    // ignored and left untouched.
-    let legacy_attrs = [("service", service), ("username", account)];
-    let candidates = collection
-        .search_items(&legacy_attrs)
-        .await
-        .map_err(|e| unavailable(format!("keychain error: {e}")))?;
-    let mut targetless = Vec::new();
-    for item in candidates {
-        let attrs = item
-            .attributes()
+impl SecretServiceClient {
+    /// Connects to the Secret Service on the session bus.
+    ///
+    /// This deliberately avoids `oo7::Keyring::new()`, which switches sandboxed
+    /// installations (Flatpak/Snap) to a separate portal-backed file keyring and
+    /// would make credentials written by earlier `keyring`-backed releases
+    /// appear lost.
+    async fn connect_session() -> CoreResult<Self> {
+        let connection = oo7::zbus::connection::Builder::session()
+            .method_timeout(SECRET_SERVICE_CALL_TIMEOUT)
+            .build()
             .await
-            .map_err(|e| unavailable(format!("keychain error: {e}")))?;
-        if !attrs.contains_key("target") {
-            targetless.push(item);
+            .map_err(keychain_error)?;
+        Self::with_connection(connection).await
+    }
+
+    async fn with_connection(connection: oo7::zbus::Connection) -> CoreResult<Self> {
+        let service = oo7::dbus::Service::new_with_connection(&connection)
+            .await
+            .map_err(keychain_error)?;
+        Ok(Self {
+            connection,
+            service,
+        })
+    }
+
+    /// Searches every collection for `attributes` and returns the paths of all
+    /// matches, locked and unlocked, without unlocking anything.
+    async fn search_service(
+        &self,
+        attributes: &HashMap<&str, &str>,
+    ) -> CoreResult<Vec<oo7::zbus::OwnedObjectPath>> {
+        let reply = self
+            .connection
+            .call_method(
+                Some("org.freedesktop.secrets"),
+                "/org/freedesktop/secrets",
+                Some("org.freedesktop.Secret.Service"),
+                "SearchItems",
+                attributes,
+            )
+            .await
+            .map_err(keychain_error)?;
+        let (mut matches, locked): (
+            Vec<oo7::zbus::OwnedObjectPath>,
+            Vec<oo7::zbus::OwnedObjectPath>,
+        ) = reply.body().deserialize().map_err(keychain_error)?;
+        matches.extend(locked);
+        Ok(matches)
+    }
+
+    /// Turns a path returned by [`Self::search_service`] into an `oo7` item,
+    /// which `oo7` only hands out through the owning collection.
+    async fn item_at_path(
+        &self,
+        path: &oo7::zbus::OwnedObjectPath,
+        attributes: &HashMap<&str, &str>,
+    ) -> CoreResult<oo7::dbus::Item> {
+        let vanished = || unavailable("keychain error: matching item is no longer available");
+        let owner = self
+            .service
+            .collections()
+            .await
+            .map_err(keychain_error)?
+            .into_iter()
+            .find(|collection| {
+                path.as_str()
+                    .strip_prefix(collection.path().as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })
+            .ok_or_else(vanished)?;
+        let find_in_owner = async || -> CoreResult<Option<oo7::dbus::Item>> {
+            Ok(owner
+                .search_items(attributes)
+                .await
+                .map_err(keychain_error)?
+                .into_iter()
+                .find(|item| item.path().as_str() == path.as_str()))
+        };
+        if let Some(item) = find_in_owner().await? {
+            return Ok(item);
+        }
+        // Some services hide the items of a locked collection from a search
+        // inside that collection. A match exists, so unlocking is justified.
+        owner.unlock(None).await.map_err(keychain_error)?;
+        find_in_owner().await?.ok_or_else(vanished)
+    }
+
+    /// Finds the single item for `(service, account)`, following `keyring`
+    /// 3.6.3 so that credentials written by earlier releases stay reachable.
+    async fn resolve_item(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> CoreResult<Option<oo7::dbus::Item>> {
+        // Primary lookup: exact `(service, username, target = "default")` in
+        // every collection. The target names no collection here: an item stays
+        // where it was created when the user later changes the default one.
+        // Items stored under another target are never selected.
+        let default_attrs = HashMap::from([
+            ("service", service),
+            ("username", account),
+            ("target", DEFAULT_KEYRING_TARGET),
+        ]);
+        let matches = self.search_service(&default_attrs).await?;
+        match matches.as_slice() {
+            [] => {}
+            [path] => return self.item_at_path(path, &default_attrs).await.map(Some),
+            _ => {
+                return Err(unavailable(format!(
+                    "keychain error: ambiguous credential match ({} items for service '{service}', account '{account}', target '{DEFAULT_KEYRING_TARGET}')",
+                    matches.len()
+                )));
+            }
+        }
+
+        // Legacy fallback: an unambiguous targetless item (`keyring` v1 or a
+        // third-party tool). Those were only ever looked up in the default
+        // collection, which may not exist yet.
+        let Some(default_collection) = self
+            .service
+            .with_alias(oo7::dbus::Service::DEFAULT_COLLECTION)
+            .await
+            .map_err(keychain_error)?
+        else {
+            return Ok(None);
+        };
+        let legacy_attrs = HashMap::from([("service", service), ("username", account)]);
+        let candidates = default_collection
+            .search_items(&legacy_attrs)
+            .await
+            .map_err(keychain_error)?;
+        let mut targetless = Vec::new();
+        for item in candidates {
+            // A locked item may not report its real attributes, which would make
+            // an item with another target look targetless. Unlock it before the
+            // first property read, because the proxy caches properties.
+            item.unlock(None).await.map_err(keychain_error)?;
+            let attrs = item.attributes().await.map_err(keychain_error)?;
+            if !attrs.contains_key("target") {
+                targetless.push(item);
+            }
+        }
+        match targetless.len() {
+            0 => Ok(None),
+            1 => Ok(targetless.pop()),
+            n => Err(unavailable(format!(
+                "keychain error: ambiguous legacy credential match ({n} targetless items for service '{service}', account '{account}')"
+            ))),
         }
     }
-    match targetless.len() {
-        0 => Ok(None),
-        1 => Ok(targetless.pop()),
-        n => Err(unavailable(format!(
-            "keychain error: ambiguous legacy credential match ({n} targetless items for service '{service}', account '{account}')"
-        ))),
+
+    async fn get(&self, service: &str, account: &str) -> CoreResult<Option<SecretKey>> {
+        let Some(item) = self.resolve_item(service, account).await? else {
+            return Ok(None);
+        };
+        item.unlock(None).await.map_err(keychain_error)?;
+        let secret = item.secret().await.map_err(keychain_error)?;
+        let text = secret
+            .as_str()
+            .ok_or_else(|| unavailable("keychain error: stored secret is not valid UTF-8"))?;
+        Ok(Some(SecretKey::new(text.to_owned())))
     }
-}
 
-#[cfg(all(
-    feature = "system-keyring",
-    any(target_os = "linux", target_os = "freebsd")
-))]
-async fn oo7_get(
-    collection: &oo7::dbus::Collection,
-    service: &str,
-    account: &str,
-) -> CoreResult<Option<SecretKey>> {
-    let Some(item) = oo7_resolve_item(collection, service, account).await? else {
-        return Ok(None);
-    };
-    item.unlock(None)
-        .await
-        .map_err(|e| unavailable(format!("keychain error: {e}")))?;
-    let secret = item
-        .secret()
-        .await
-        .map_err(|e| unavailable(format!("keychain error: {e}")))?;
-    let text = secret
-        .as_str()
-        .ok_or_else(|| unavailable("keychain error: stored secret is not valid UTF-8"))?;
-    Ok(Some(SecretKey::new(text.to_owned())))
-}
+    async fn set(&self, service: &str, account: &str, secret: &SecretKey) -> CoreResult<()> {
+        if let Some(item) = self.resolve_item(service, account).await? {
+            return Self::overwrite(&item, secret).await;
+        }
 
-#[cfg(all(
-    feature = "system-keyring",
-    any(target_os = "linux", target_os = "freebsd")
-))]
-async fn oo7_set(
-    collection: &oo7::dbus::Collection,
-    service: &str,
-    account: &str,
-    secret: &SecretKey,
-) -> CoreResult<()> {
-    if let Some(item) = oo7_resolve_item(collection, service, account).await? {
-        item.unlock(None)
+        // A new item is needed. This is the only place that may create the
+        // default collection or unlock it without a matching item.
+        let collection = self
+            .service
+            .default_collection()
             .await
-            .map_err(|e| unavailable(format!("keychain error: {e}")))?;
+            .map_err(keychain_error)?;
+        if collection.is_locked().await.map_err(keychain_error)? {
+            collection.unlock(None).await.map_err(keychain_error)?;
+            // Unlocking can reveal a targetless item that the service hid while
+            // the collection was locked. Update it instead of adding a second.
+            if let Some(item) = self.resolve_item(service, account).await? {
+                return Self::overwrite(&item, secret).await;
+            }
+        }
+
+        let label = format!("Password for '{account}' on '{service}'");
+        let create_attrs = [
+            ("service", service),
+            ("username", account),
+            ("target", DEFAULT_KEYRING_TARGET),
+            ("application", "shale"),
+        ];
+        collection
+            .create_item(
+                &label,
+                &create_attrs,
+                oo7::Secret::text(secret.expose()),
+                true,
+                None,
+            )
+            .await
+            .map_err(keychain_error)?;
+        Ok(())
+    }
+
+    async fn overwrite(item: &oo7::dbus::Item, secret: &SecretKey) -> CoreResult<()> {
+        item.unlock(None).await.map_err(keychain_error)?;
         item.set_secret(oo7::Secret::text(secret.expose()))
             .await
-            .map_err(|e| unavailable(format!("keychain error: {e}")))?;
-        return Ok(());
+            .map_err(keychain_error)
     }
 
-    let label = format!("Password for '{account}' on '{service}'");
-    let create_attrs = [
-        ("service", service),
-        ("username", account),
-        ("target", DEFAULT_KEYRING_TARGET),
-        ("application", "shale"),
-    ];
-    collection
-        .create_item(
-            &label,
-            &create_attrs,
-            oo7::Secret::text(secret.expose()),
-            true,
-            None,
-        )
-        .await
-        .map_err(|e| unavailable(format!("keychain error: {e}")))?;
-    Ok(())
-}
-
-#[cfg(all(
-    feature = "system-keyring",
-    any(target_os = "linux", target_os = "freebsd")
-))]
-async fn oo7_delete(
-    collection: &oo7::dbus::Collection,
-    service: &str,
-    account: &str,
-) -> CoreResult<()> {
-    let Some(item) = oo7_resolve_item(collection, service, account).await? else {
-        return Ok(());
-    };
-    item.unlock(None)
-        .await
-        .map_err(|e| unavailable(format!("keychain error: {e}")))?;
-    item.delete(None)
-        .await
-        .map_err(|e| unavailable(format!("keychain error: {e}")))
+    async fn delete(&self, service: &str, account: &str) -> CoreResult<()> {
+        let Some(item) = self.resolve_item(service, account).await? else {
+            return Ok(());
+        };
+        item.unlock(None).await.map_err(keychain_error)?;
+        item.delete(None).await.map_err(keychain_error)
+    }
 }
 
 #[cfg(all(
@@ -379,22 +459,22 @@ async fn oo7_delete(
 impl SecretStore for KeyringSecretStore {
     fn get(&self, account: &str) -> CoreResult<Option<SecretKey>> {
         futures::executor::block_on(async {
-            let collection = oo7_open_default_collection().await?;
-            oo7_get(&collection, &self.service, account).await
+            let client = SecretServiceClient::connect_session().await?;
+            client.get(&self.service, account).await
         })
     }
 
     fn set(&self, account: &str, secret: &SecretKey) -> CoreResult<()> {
         futures::executor::block_on(async {
-            let collection = oo7_open_default_collection().await?;
-            oo7_set(&collection, &self.service, account, secret).await
+            let client = SecretServiceClient::connect_session().await?;
+            client.set(&self.service, account, secret).await
         })
     }
 
     fn delete(&self, account: &str) -> CoreResult<()> {
         futures::executor::block_on(async {
-            let collection = oo7_open_default_collection().await?;
-            oo7_delete(&collection, &self.service, account).await
+            let client = SecretServiceClient::connect_session().await?;
+            client.delete(&self.service, account).await
         })
     }
 }
@@ -832,14 +912,16 @@ mod oo7_tests {
     use shale_core::{CoreError, SecretKey, SecretStore};
 
     use super::{
-        DEFAULT_KEYRING_TARGET, KEYCHAIN_SERVICE, KeyringSecretStore, default_secret_store,
-        oo7_delete, oo7_get, oo7_set, oo7_unlock_default_collection,
+        DEFAULT_KEYRING_TARGET, DeferredSecretStore, KEYCHAIN_SERVICE, KeyringSecretStore,
+        SecretBackendStatus, SecretServiceClient, default_secret_store,
     };
 
     const SECRET_SERVICE_NAME: &str = "org.freedesktop.secrets";
     const SERVICE_PATH: &str = "/org/freedesktop/secrets";
     const SESSION_PATH: &str = "/org/freedesktop/secrets/session/s1";
     const DEFAULT_COLLECTION_PATH: &str = "/org/freedesktop/secrets/collection/default";
+    const SECOND_COLLECTION_PATH: &str = "/org/freedesktop/secrets/collection/second";
+    const PENDING_PROMPT_PATH: &str = "/org/freedesktop/secrets/prompt/p1";
     const NO_PROMPT_PATH: &str = "/";
     const CHILD_MODE_ENV: &str = "SHALE_OO7_PRODUCTION_CHILD_MODE";
 
@@ -891,9 +973,60 @@ mod oo7_tests {
     #[derive(Default)]
     struct SecretServiceState {
         next_id: u64,
-        collection_locked: bool,
+        /// Every served collection and whether it is locked.
+        collections: HashMap<String, bool>,
+        default_alias: Option<String>,
+        /// `Unlock` returns a prompt that is never completed, like a password
+        /// dialog that nobody answers.
+        unlock_waits_for_user: bool,
+        /// Collection searches leave out locked items instead of returning them.
+        hide_locked_items: bool,
+        /// Locked items report no attributes when read directly.
+        withhold_locked_attributes: bool,
         open_session_calls: usize,
+        unlock_calls: usize,
+        create_collection_calls: usize,
         items: Vec<StoredItem>,
+    }
+
+    impl SecretServiceState {
+        fn is_locked(&self, item: &StoredItem) -> bool {
+            item.locked
+                || self
+                    .collections
+                    .iter()
+                    .any(|(path, locked)| *locked && in_collection(&item.path, path))
+        }
+
+        /// Paths of matching items under `collection`, split as unlocked and locked.
+        fn search(
+            &self,
+            collection: Option<&str>,
+            attributes: &HashMap<String, String>,
+        ) -> (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) {
+            let (locked, unlocked): (Vec<_>, Vec<_>) = self
+                .items
+                .iter()
+                .filter(|item| collection.is_none_or(|path| in_collection(&item.path, path)))
+                .filter(|item| {
+                    attributes
+                        .iter()
+                        .all(|(k, v)| item.attributes.get(k) == Some(v))
+                })
+                .partition(|item| self.is_locked(item));
+            let paths = |items: Vec<&StoredItem>| items.iter().map(|i| i.path.clone()).collect();
+            (paths(unlocked), paths(locked))
+        }
+    }
+
+    fn in_collection(item: &OwnedObjectPath, collection: &str) -> bool {
+        item.as_str()
+            .strip_prefix(collection)
+            .is_some_and(|rest| rest.starts_with('/'))
+    }
+
+    fn object_path(path: &str) -> Result<OwnedObjectPath, zbus::fdo::Error> {
+        OwnedObjectPath::try_from(path).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
     }
 
     type SharedState = Arc<Mutex<SecretServiceState>>;
@@ -924,12 +1057,63 @@ mod oo7_tests {
         }
 
         fn read_alias(&self, name: String) -> Result<OwnedObjectPath, zbus::fdo::Error> {
-            let path = if name == "default" {
-                DEFAULT_COLLECTION_PATH
-            } else {
-                NO_PROMPT_PATH
-            };
-            OwnedObjectPath::try_from(path).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
+            let guard = self.state.lock().expect("lock mock secret service");
+            match &guard.default_alias {
+                Some(path) if name == "default" => object_path(path),
+                _ => object_path(NO_PROMPT_PATH),
+            }
+        }
+
+        #[zbus(property)]
+        fn collections(&self) -> Vec<OwnedObjectPath> {
+            let guard = self.state.lock().expect("lock mock secret service");
+            guard
+                .collections
+                .keys()
+                .map(|path| object_path(path).expect("valid collection path"))
+                .collect()
+        }
+
+        fn search_items(
+            &self,
+            attributes: HashMap<String, String>,
+        ) -> (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) {
+            self.state
+                .lock()
+                .expect("lock mock secret service")
+                .search(None, &attributes)
+        }
+
+        async fn create_collection(
+            &self,
+            #[zbus(object_server)] server: &zbus::ObjectServer,
+            _properties: HashMap<String, OwnedVariant>,
+            alias: String,
+        ) -> Result<(OwnedObjectPath, OwnedObjectPath), zbus::fdo::Error> {
+            {
+                let mut guard = self.state.lock().expect("lock mock secret service");
+                guard.create_collection_calls += 1;
+                guard
+                    .collections
+                    .insert(DEFAULT_COLLECTION_PATH.to_owned(), false);
+                if alias == "default" {
+                    guard.default_alias = Some(DEFAULT_COLLECTION_PATH.to_owned());
+                }
+            }
+            server
+                .at(
+                    DEFAULT_COLLECTION_PATH,
+                    MockCollection {
+                        path: DEFAULT_COLLECTION_PATH,
+                        state: Arc::clone(&self.state),
+                    },
+                )
+                .await
+                .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+            Ok((
+                object_path(DEFAULT_COLLECTION_PATH)?,
+                object_path(NO_PROMPT_PATH)?,
+            ))
         }
 
         fn unlock(
@@ -937,9 +1121,16 @@ mod oo7_tests {
             objects: Vec<OwnedObjectPath>,
         ) -> Result<(Vec<OwnedObjectPath>, OwnedObjectPath), zbus::fdo::Error> {
             let mut guard = self.state.lock().expect("lock mock secret service");
+            guard.unlock_calls += 1;
+            if guard.unlock_waits_for_user {
+                return Ok((Vec::new(), object_path(PENDING_PROMPT_PATH)?));
+            }
             for path in &objects {
-                if path.as_str() == DEFAULT_COLLECTION_PATH {
-                    guard.collection_locked = false;
+                // Unlocking an item unlocks its collection, as GNOME Keyring does.
+                for (collection, locked) in &mut guard.collections {
+                    if path.as_str() == collection || in_collection(path, collection) {
+                        *locked = false;
+                    }
                 }
                 for item in &mut guard.items {
                     if item.path == *path {
@@ -947,10 +1138,16 @@ mod oo7_tests {
                     }
                 }
             }
-            let prompt = OwnedObjectPath::try_from(NO_PROMPT_PATH)
-                .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
-            Ok((objects, prompt))
+            Ok((objects, object_path(NO_PROMPT_PATH)?))
         }
+    }
+
+    /// A prompt that is shown but never sends `Completed`.
+    struct PendingPrompt;
+
+    #[oo7::zbus::interface(name = "org.freedesktop.Secret.Prompt", crate = "oo7::zbus")]
+    impl PendingPrompt {
+        fn prompt(&self, _window_id: String) {}
     }
 
     struct MockSession;
@@ -961,6 +1158,7 @@ mod oo7_tests {
     }
 
     struct MockCollection {
+        path: &'static str,
         state: SharedState,
     }
 
@@ -971,33 +1169,16 @@ mod oo7_tests {
             self.state
                 .lock()
                 .expect("lock mock secret service")
-                .collection_locked
-        }
-
-        #[zbus(property)]
-        fn items(&self) -> Vec<OwnedObjectPath> {
-            let guard = self.state.lock().expect("lock mock secret service");
-            if guard.collection_locked {
-                return Vec::new();
-            }
-            guard.items.iter().map(|i| i.path.clone()).collect()
+                .collections[self.path]
         }
 
         fn search_items(&self, attributes: HashMap<String, String>) -> Vec<OwnedObjectPath> {
             let guard = self.state.lock().expect("lock mock secret service");
-            if guard.collection_locked {
-                return Vec::new();
+            let (mut found, locked) = guard.search(Some(self.path), &attributes);
+            if !guard.hide_locked_items {
+                found.extend(locked);
             }
-            guard
-                .items
-                .iter()
-                .filter(|item| {
-                    attributes
-                        .iter()
-                        .all(|(k, v)| item.attributes.get(k) == Some(v))
-                })
-                .map(|item| item.path.clone())
-                .collect()
+            found
         }
 
         async fn create_item(
@@ -1026,11 +1207,13 @@ mod oo7_tests {
 
             let (item_path, newly_created) = {
                 let mut guard = self.state.lock().expect("lock mock secret service");
+                if guard.collections[self.path] {
+                    return Err(zbus::fdo::Error::Failed("collection is locked".to_owned()));
+                }
                 if replace
-                    && let Some(existing) = guard
-                        .items
-                        .iter_mut()
-                        .find(|item| item.attributes == attributes)
+                    && let Some(existing) = guard.items.iter_mut().find(|item| {
+                        in_collection(&item.path, self.path) && item.attributes == attributes
+                    })
                 {
                     existing.label = label;
                     existing.secret = secret.2;
@@ -1039,11 +1222,9 @@ mod oo7_tests {
                     (existing.path.clone(), false)
                 } else {
                     guard.next_id += 1;
-                    let path = OwnedObjectPath::try_from(format!(
-                        "{DEFAULT_COLLECTION_PATH}/item_{}",
-                        guard.next_id
-                    ))
-                    .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+                    let path =
+                        OwnedObjectPath::try_from(format!("{}/item_{}", self.path, guard.next_id))
+                            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
                     guard.items.push(StoredItem {
                         path: path.clone(),
                         label,
@@ -1087,6 +1268,7 @@ mod oo7_tests {
                 .items
                 .iter()
                 .find(|item| item.path == self.path)
+                .filter(|item| !(guard.withhold_locked_attributes && guard.is_locked(item)))
                 .map(|item| item.attributes.clone())
                 .unwrap_or_default()
         }
@@ -1109,7 +1291,7 @@ mod oo7_tests {
                 .items
                 .iter()
                 .find(|item| item.path == self.path)
-                .is_some_and(|item| item.locked)
+                .is_some_and(|item| guard.is_locked(item))
         }
 
         fn get_secret(
@@ -1122,7 +1304,7 @@ mod oo7_tests {
                 .iter()
                 .find(|item| item.path == self.path)
                 .ok_or_else(|| zbus::fdo::Error::UnknownObject("item deleted".to_owned()))?;
-            if item.locked {
+            if guard.is_locked(item) {
                 return Err(zbus::fdo::Error::Failed("item is locked".to_owned()));
             }
             Ok((
@@ -1138,14 +1320,15 @@ mod oo7_tests {
             secret: (OwnedObjectPath, Vec<u8>, Vec<u8>, String),
         ) -> Result<(), zbus::fdo::Error> {
             let mut guard = self.state.lock().expect("lock mock secret service");
-            let item = guard
+            let index = guard
                 .items
-                .iter_mut()
-                .find(|item| item.path == self.path)
+                .iter()
+                .position(|item| item.path == self.path)
                 .ok_or_else(|| zbus::fdo::Error::UnknownObject("item deleted".to_owned()))?;
-            if item.locked {
+            if guard.is_locked(&guard.items[index]) {
                 return Err(zbus::fdo::Error::Failed("item is locked".to_owned()));
             }
+            let item = &mut guard.items[index];
             item.secret = secret.2;
             item.content_type = secret.3;
             Ok(())
@@ -1157,6 +1340,13 @@ mod oo7_tests {
         ) -> Result<OwnedObjectPath, zbus::fdo::Error> {
             {
                 let mut guard = self.state.lock().expect("lock mock secret service");
+                if guard
+                    .items
+                    .iter()
+                    .any(|item| item.path == self.path && guard.is_locked(item))
+                {
+                    return Err(zbus::fdo::Error::Failed("item is locked".to_owned()));
+                }
                 guard.items.retain(|item| item.path != self.path);
             }
             let _ = server.remove::<Self, _>(&self.path).await;
@@ -1172,15 +1362,24 @@ mod oo7_tests {
     }
 
     impl MockSecretServiceHarness {
+        /// Starts the service with one locked collection that is the default.
         async fn start() -> Self {
+            Self::start_with(SecretServiceState {
+                collections: HashMap::from([(DEFAULT_COLLECTION_PATH.to_owned(), true)]),
+                default_alias: Some(DEFAULT_COLLECTION_PATH.to_owned()),
+                ..SecretServiceState::default()
+            })
+            .await
+        }
+
+        async fn start_with(state: SecretServiceState) -> Self {
             let bus = PrivateSessionBus::start();
-            let state = Arc::new(Mutex::new(SecretServiceState {
-                next_id: 0,
-                collection_locked: true,
-                open_session_calls: 0,
-                items: Vec::new(),
-            }));
-            let server_conn = zbus::connection::Builder::address(bus.address.as_str())
+            let paths: Vec<&'static str> = [DEFAULT_COLLECTION_PATH, SECOND_COLLECTION_PATH]
+                .into_iter()
+                .filter(|path| state.collections.contains_key(*path))
+                .collect();
+            let state = Arc::new(Mutex::new(state));
+            let mut builder = zbus::connection::Builder::address(bus.address.as_str())
                 .name(SECRET_SERVICE_NAME)
                 .serve_at(
                     SERVICE_PATH,
@@ -1189,12 +1388,17 @@ mod oo7_tests {
                     },
                 )
                 .serve_at(SESSION_PATH, MockSession)
-                .serve_at(
-                    DEFAULT_COLLECTION_PATH,
+                .serve_at(PENDING_PROMPT_PATH, PendingPrompt);
+            for path in paths {
+                builder = builder.serve_at(
+                    path,
                     MockCollection {
+                        path,
                         state: Arc::clone(&state),
                     },
-                )
+                );
+            }
+            let server_conn = builder
                 .build()
                 .await
                 .expect("start mock org.freedesktop.secrets service");
@@ -1205,28 +1409,35 @@ mod oo7_tests {
             }
         }
 
-        async fn open_collection(&self) -> oo7::dbus::Collection {
-            let client_conn = zbus::connection::Builder::address(self.bus.address.as_str())
+        async fn open_client(&self) -> SecretServiceClient {
+            let connection = zbus::connection::Builder::address(self.bus.address.as_str())
                 .build()
                 .await
                 .expect("connect test client to private D-Bus session");
-            let service = oo7::dbus::Service::new_with_connection(&client_conn)
+            SecretServiceClient::with_connection(connection)
                 .await
-                .expect("open oo7 D-Bus Secret Service");
-            oo7_unlock_default_collection(&service)
-                .await
-                .expect("unlock default collection")
+                .expect("open oo7 D-Bus Secret Service")
         }
 
         async fn seed_item(&self, label: &str, attrs: &[(&str, &str)], secret: &str, locked: bool) {
+            self.seed_item_in(DEFAULT_COLLECTION_PATH, label, attrs, secret, locked)
+                .await;
+        }
+
+        async fn seed_item_in(
+            &self,
+            collection: &str,
+            label: &str,
+            attrs: &[(&str, &str)],
+            secret: &str,
+            locked: bool,
+        ) {
             let path = {
                 let mut guard = self.state.lock().expect("lock mock secret service");
                 guard.next_id += 1;
-                let path = OwnedObjectPath::try_from(format!(
-                    "{DEFAULT_COLLECTION_PATH}/item_{}",
-                    guard.next_id
-                ))
-                .expect("valid item path");
+                let path =
+                    OwnedObjectPath::try_from(format!("{collection}/item_{}", guard.next_id))
+                        .expect("valid item path");
                 guard.items.push(StoredItem {
                     path: path.clone(),
                     label: label.to_owned(),
@@ -1267,11 +1478,13 @@ mod oo7_tests {
                 .collect()
         }
 
-        fn open_session_calls(&self) -> usize {
-            self.state
-                .lock()
-                .expect("lock mock secret service")
-                .open_session_calls
+        /// Runs `read` on the current service state.
+        fn inspect<T>(&self, read: impl FnOnce(&mut SecretServiceState) -> T) -> T {
+            read(&mut self.state.lock().expect("lock mock secret service"))
+        }
+
+        fn run_child(&self, mode: &str) {
+            run_child_on_bus(&self.bus.address, mode);
         }
     }
 
@@ -1279,16 +1492,18 @@ mod oo7_tests {
     fn oo7_roundtrip_updates_legacy_keyring_items_and_deletes_cleanly() {
         futures::executor::block_on(async {
             let harness = MockSecretServiceHarness::start().await;
-            let collection = harness.open_collection().await;
+            let client = harness.open_client().await;
 
             // Absent entry returns Ok(None), deleting absent entry is a no-op.
             assert_eq!(
-                oo7_get(&collection, KEYCHAIN_SERVICE, "provider:openai")
+                client
+                    .get(KEYCHAIN_SERVICE, "provider:openai")
                     .await
                     .unwrap(),
                 None
             );
-            oo7_delete(&collection, KEYCHAIN_SERVICE, "provider:openai")
+            client
+                .delete(KEYCHAIN_SERVICE, "provider:openai")
                 .await
                 .unwrap();
 
@@ -1308,43 +1523,46 @@ mod oo7_tests {
                 )
                 .await;
 
-            let loaded = oo7_get(&collection, KEYCHAIN_SERVICE, "provider:openai")
+            let loaded = client
+                .get(KEYCHAIN_SERVICE, "provider:openai")
                 .await
                 .unwrap()
                 .expect("legacy item must remain readable");
             assert_eq!(loaded.expose(), "sk-legacy-123");
 
             // Updating must overwrite in place rather than leaving a stale duplicate.
-            oo7_set(
-                &collection,
-                KEYCHAIN_SERVICE,
-                "provider:openai",
-                &SecretKey::new("sk-updated-456"),
-            )
-            .await
-            .unwrap();
+            client
+                .set(
+                    KEYCHAIN_SERVICE,
+                    "provider:openai",
+                    &SecretKey::new("sk-updated-456"),
+                )
+                .await
+                .unwrap();
             assert_eq!(
                 harness.snapshot_items().len(),
                 1,
                 "in-place update must not create a duplicate item"
             );
-            let updated = oo7_get(&collection, KEYCHAIN_SERVICE, "provider:openai")
+            let updated = client
+                .get(KEYCHAIN_SERVICE, "provider:openai")
                 .await
                 .unwrap()
                 .expect("updated item must exist");
             assert_eq!(updated.expose(), "sk-updated-456");
 
             // Creating a brand-new item works and isolates by account name.
-            oo7_set(
-                &collection,
-                KEYCHAIN_SERVICE,
-                "provider:anthropic",
-                &SecretKey::new("sk-ant-789"),
-            )
-            .await
-            .unwrap();
+            client
+                .set(
+                    KEYCHAIN_SERVICE,
+                    "provider:anthropic",
+                    &SecretKey::new("sk-ant-789"),
+                )
+                .await
+                .unwrap();
             assert_eq!(
-                oo7_get(&collection, KEYCHAIN_SERVICE, "provider:anthropic")
+                client
+                    .get(KEYCHAIN_SERVICE, "provider:anthropic")
                     .await
                     .unwrap()
                     .expect("anthropic item")
@@ -1353,17 +1571,20 @@ mod oo7_tests {
             );
 
             // Deleting one account leaves others intact.
-            oo7_delete(&collection, KEYCHAIN_SERVICE, "provider:openai")
+            client
+                .delete(KEYCHAIN_SERVICE, "provider:openai")
                 .await
                 .unwrap();
             assert_eq!(
-                oo7_get(&collection, KEYCHAIN_SERVICE, "provider:openai")
+                client
+                    .get(KEYCHAIN_SERVICE, "provider:openai")
                     .await
                     .unwrap(),
                 None
             );
             assert_eq!(
-                oo7_get(&collection, KEYCHAIN_SERVICE, "provider:anthropic")
+                client
+                    .get(KEYCHAIN_SERVICE, "provider:anthropic")
                     .await
                     .unwrap()
                     .expect("anthropic item still present")
@@ -1377,7 +1598,7 @@ mod oo7_tests {
     fn oo7_multiple_targets_update_and_delete_preserve_other_targets() {
         futures::executor::block_on(async {
             let harness = MockSecretServiceHarness::start().await;
-            let collection = harness.open_collection().await;
+            let client = harness.open_client().await;
 
             // Insert the non-default target FIRST so a naive targetless lookup
             // would wrongly select or delete it before the default-target item.
@@ -1409,7 +1630,8 @@ mod oo7_tests {
                 .await;
 
             assert_eq!(
-                oo7_get(&collection, KEYCHAIN_SERVICE, "provider:openai")
+                client
+                    .get(KEYCHAIN_SERVICE, "provider:openai")
                     .await
                     .unwrap()
                     .expect("default target must be selected")
@@ -1418,14 +1640,14 @@ mod oo7_tests {
             );
 
             // Updating the default entry leaves the second target untouched.
-            oo7_set(
-                &collection,
-                KEYCHAIN_SERVICE,
-                "provider:openai",
-                &SecretKey::new("sk-default-v2"),
-            )
-            .await
-            .unwrap();
+            client
+                .set(
+                    KEYCHAIN_SERVICE,
+                    "provider:openai",
+                    &SecretKey::new("sk-default-v2"),
+                )
+                .await
+                .unwrap();
             let snapshot = harness.snapshot_items();
             assert_eq!(snapshot.len(), 2);
             assert!(snapshot.iter().any(|(attrs, secret)| {
@@ -1438,7 +1660,8 @@ mod oo7_tests {
             }));
 
             // Deleting the default entry removes ONLY that single item.
-            oo7_delete(&collection, KEYCHAIN_SERVICE, "provider:openai")
+            client
+                .delete(KEYCHAIN_SERVICE, "provider:openai")
                 .await
                 .unwrap();
             let after_delete = harness.snapshot_items();
@@ -1453,24 +1676,26 @@ mod oo7_tests {
             // delete is a no-op, and set creates a fresh default-target item
             // without touching the non-default target.
             assert_eq!(
-                oo7_get(&collection, KEYCHAIN_SERVICE, "provider:openai")
+                client
+                    .get(KEYCHAIN_SERVICE, "provider:openai")
                     .await
                     .unwrap(),
                 None
             );
-            oo7_delete(&collection, KEYCHAIN_SERVICE, "provider:openai")
+            client
+                .delete(KEYCHAIN_SERVICE, "provider:openai")
                 .await
                 .unwrap();
             assert_eq!(harness.snapshot_items().len(), 1);
 
-            oo7_set(
-                &collection,
-                KEYCHAIN_SERVICE,
-                "provider:openai",
-                &SecretKey::new("sk-default-v3"),
-            )
-            .await
-            .unwrap();
+            client
+                .set(
+                    KEYCHAIN_SERVICE,
+                    "provider:openai",
+                    &SecretKey::new("sk-default-v3"),
+                )
+                .await
+                .unwrap();
             let recreated = harness.snapshot_items();
             assert_eq!(recreated.len(), 2);
             assert!(recreated.iter().any(|(attrs, secret)| {
@@ -1488,7 +1713,7 @@ mod oo7_tests {
     fn oo7_targetless_legacy_fallback_preserves_other_targets() {
         futures::executor::block_on(async {
             let harness = MockSecretServiceHarness::start().await;
-            let collection = harness.open_collection().await;
+            let client = harness.open_client().await;
 
             harness
                 .seed_item(
@@ -1517,7 +1742,8 @@ mod oo7_tests {
                 .await;
 
             assert_eq!(
-                oo7_get(&collection, KEYCHAIN_SERVICE, "provider:openai")
+                client
+                    .get(KEYCHAIN_SERVICE, "provider:openai")
                     .await
                     .unwrap()
                     .expect("unambiguous targetless legacy item must be readable")
@@ -1525,14 +1751,14 @@ mod oo7_tests {
                 "sk-legacy-targetless-v1"
             );
 
-            oo7_set(
-                &collection,
-                KEYCHAIN_SERVICE,
-                "provider:openai",
-                &SecretKey::new("sk-legacy-targetless-v2"),
-            )
-            .await
-            .unwrap();
+            client
+                .set(
+                    KEYCHAIN_SERVICE,
+                    "provider:openai",
+                    &SecretKey::new("sk-legacy-targetless-v2"),
+                )
+                .await
+                .unwrap();
             let after_update = harness.snapshot_items();
             assert_eq!(after_update.len(), 2);
             assert!(after_update.iter().any(|(attrs, secret)| {
@@ -1544,7 +1770,8 @@ mod oo7_tests {
             }));
 
             // Deleting removes ONLY the targetless legacy item and keeps `secondary`.
-            oo7_delete(&collection, KEYCHAIN_SERVICE, "provider:openai")
+            client
+                .delete(KEYCHAIN_SERVICE, "provider:openai")
                 .await
                 .unwrap();
             let after_delete = harness.snapshot_items();
@@ -1555,7 +1782,8 @@ mod oo7_tests {
             );
             assert_eq!(after_delete[0].1, "sk-secondary-keep");
             assert_eq!(
-                oo7_get(&collection, KEYCHAIN_SERVICE, "provider:openai")
+                client
+                    .get(KEYCHAIN_SERVICE, "provider:openai")
                     .await
                     .unwrap(),
                 None
@@ -1568,7 +1796,7 @@ mod oo7_tests {
         futures::executor::block_on(async {
             // Case 1: Two items with `target = "default"` must fail safely on get/set/delete.
             let default_harness = MockSecretServiceHarness::start().await;
-            let default_collection = default_harness.open_collection().await;
+            let default_client = default_harness.open_client().await;
 
             default_harness
                 .seed_item(
@@ -1598,18 +1826,20 @@ mod oo7_tests {
                 .await;
 
             for err in [
-                oo7_get(&default_collection, KEYCHAIN_SERVICE, "provider:openai")
+                default_client
+                    .get(KEYCHAIN_SERVICE, "provider:openai")
                     .await
                     .expect_err("ambiguous default get must fail"),
-                oo7_set(
-                    &default_collection,
-                    KEYCHAIN_SERVICE,
-                    "provider:openai",
-                    &SecretKey::new("sk-should-not-write"),
-                )
-                .await
-                .expect_err("ambiguous default set must fail"),
-                oo7_delete(&default_collection, KEYCHAIN_SERVICE, "provider:openai")
+                default_client
+                    .set(
+                        KEYCHAIN_SERVICE,
+                        "provider:openai",
+                        &SecretKey::new("sk-should-not-write"),
+                    )
+                    .await
+                    .expect_err("ambiguous default set must fail"),
+                default_client
+                    .delete(KEYCHAIN_SERVICE, "provider:openai")
                     .await
                     .expect_err("ambiguous default delete must fail"),
             ] {
@@ -1626,7 +1856,7 @@ mod oo7_tests {
             // Case 2: Two targetless legacy items (no `target = "default"` item) must
             // fail safely without touching either legacy item or a sibling target.
             let legacy_harness = MockSecretServiceHarness::start().await;
-            let legacy_collection = legacy_harness.open_collection().await;
+            let legacy_client = legacy_harness.open_client().await;
 
             legacy_harness
                 .seed_item(
@@ -1666,18 +1896,20 @@ mod oo7_tests {
                 .await;
 
             for err in [
-                oo7_get(&legacy_collection, KEYCHAIN_SERVICE, "provider:openai")
+                legacy_client
+                    .get(KEYCHAIN_SERVICE, "provider:openai")
                     .await
                     .expect_err("ambiguous legacy get must fail"),
-                oo7_set(
-                    &legacy_collection,
-                    KEYCHAIN_SERVICE,
-                    "provider:openai",
-                    &SecretKey::new("sk-should-not-write"),
-                )
-                .await
-                .expect_err("ambiguous legacy set must fail"),
-                oo7_delete(&legacy_collection, KEYCHAIN_SERVICE, "provider:openai")
+                legacy_client
+                    .set(
+                        KEYCHAIN_SERVICE,
+                        "provider:openai",
+                        &SecretKey::new("sk-should-not-write"),
+                    )
+                    .await
+                    .expect_err("ambiguous legacy set must fail"),
+                legacy_client
+                    .delete(KEYCHAIN_SERVICE, "provider:openai")
                     .await
                     .expect_err("ambiguous legacy delete must fail"),
             ] {
@@ -1696,8 +1928,6 @@ mod oo7_tests {
 
     #[test]
     fn oo7_production_backend_selection_uses_session_dbus_secret_service() {
-        let current_exe = std::env::current_exe().expect("resolve current test binary");
-
         // 1. With a session D-Bus Secret Service running (and NO portal service),
         // the production `default_secret_store()` and `KeyringSecretStore` path
         // connects directly to `org.freedesktop.secrets`, preserves pre-existing
@@ -1731,27 +1961,11 @@ mod oo7_tests {
                 )
                 .await;
 
-            let output = Command::new(&current_exe)
-                .args([
-                    "--exact",
-                    "secrets::oo7_tests::production_backend_selection_child_probe",
-                    "--ignored",
-                    "--nocapture",
-                ])
-                .env("DBUS_SESSION_BUS_ADDRESS", &harness.bus.address)
-                .env(CHILD_MODE_ENV, "with_secret_service")
-                .output()
-                .expect("run production backend selection child with mock Secret Service");
+            harness.run_child("with_secret_service");
             assert!(
-                output.status.success(),
-                "production Secret Service child failed:\nstdout:\n{}\nstderr:\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr),
-            );
-            assert!(
-                harness.open_session_calls() >= 4,
+                harness.inspect(|state| state.open_session_calls) >= 4,
                 "expected production KeyringSecretStore/default_secret_store to call D-Bus Secret Service directly, got {} sessions",
-                harness.open_session_calls()
+                harness.inspect(|state| state.open_session_calls)
             );
             let remaining = harness.snapshot_items();
             assert_eq!(remaining.len(), 1);
@@ -1766,27 +1980,266 @@ mod oo7_tests {
         // `default_secret_store()` fails cleanly instead of silently opening a
         // separate file-backed store.
         let empty_bus = PrivateSessionBus::start();
-        let output = Command::new(&current_exe)
+        run_child_on_bus(&empty_bus.address, "without_secret_service");
+    }
+
+    /// Attributes that `keyring` 3.6.3 wrote for an account.
+    fn keyring_v3_attributes(account: &str) -> [(&str, &str); 4] {
+        [
+            ("service", KEYCHAIN_SERVICE),
+            ("username", account),
+            ("target", DEFAULT_KEYRING_TARGET),
+            ("application", "rust-keyring"),
+        ]
+    }
+
+    /// Two collections: the default one, and an unlocked or locked older one that
+    /// used to be the default when its items were written.
+    fn state_after_alias_switch(older_collection_locked: bool) -> SecretServiceState {
+        SecretServiceState {
+            collections: HashMap::from([
+                (DEFAULT_COLLECTION_PATH.to_owned(), false),
+                (SECOND_COLLECTION_PATH.to_owned(), older_collection_locked),
+            ]),
+            default_alias: Some(DEFAULT_COLLECTION_PATH.to_owned()),
+            ..SecretServiceState::default()
+        }
+    }
+
+    #[test]
+    fn oo7_finds_items_left_in_a_former_default_collection() {
+        futures::executor::block_on(async {
+            for (locked, hide_locked_items) in [(false, false), (true, false), (true, true)] {
+                let harness = MockSecretServiceHarness::start_with(SecretServiceState {
+                    hide_locked_items,
+                    ..state_after_alias_switch(locked)
+                })
+                .await;
+                harness
+                    .seed_item_in(
+                        SECOND_COLLECTION_PATH,
+                        "Saved before the alias moved",
+                        &keyring_v3_attributes("provider:openai"),
+                        "sk-former-default",
+                        false,
+                    )
+                    .await;
+                let client = harness.open_client().await;
+
+                let loaded = client
+                    .get(KEYCHAIN_SERVICE, "provider:openai")
+                    .await
+                    .unwrap()
+                    .expect("item in the former default collection must be found");
+                assert_eq!(loaded.expose(), "sk-former-default");
+
+                client
+                    .set(
+                        KEYCHAIN_SERVICE,
+                        "provider:openai",
+                        &SecretKey::new("sk-rotated"),
+                    )
+                    .await
+                    .unwrap();
+                let items = harness.snapshot_items();
+                assert_eq!(items.len(), 1, "set must not add a second copy");
+                assert_eq!(items[0].1, "sk-rotated");
+
+                client
+                    .delete(KEYCHAIN_SERVICE, "provider:openai")
+                    .await
+                    .unwrap();
+                assert!(
+                    harness.snapshot_items().is_empty(),
+                    "delete must remove the item it reports as deleted"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn oo7_counts_locked_and_unlocked_matches_in_all_collections_as_ambiguous() {
+        futures::executor::block_on(async {
+            let harness =
+                MockSecretServiceHarness::start_with(state_after_alias_switch(true)).await;
+            for (collection, secret) in [
+                (DEFAULT_COLLECTION_PATH, "sk-unlocked"),
+                (SECOND_COLLECTION_PATH, "sk-locked"),
+            ] {
+                harness
+                    .seed_item_in(
+                        collection,
+                        "Copy",
+                        &keyring_v3_attributes("provider:openai"),
+                        secret,
+                        false,
+                    )
+                    .await;
+            }
+            let client = harness.open_client().await;
+            for err in [
+                client
+                    .get(KEYCHAIN_SERVICE, "provider:openai")
+                    .await
+                    .expect_err("get must not pick one of two copies"),
+                client
+                    .set(
+                        KEYCHAIN_SERVICE,
+                        "provider:openai",
+                        &SecretKey::new("sk-should-not-write"),
+                    )
+                    .await
+                    .expect_err("set must not pick one of two copies"),
+                client
+                    .delete(KEYCHAIN_SERVICE, "provider:openai")
+                    .await
+                    .expect_err("delete must not pick one of two copies"),
+            ] {
+                assert!(err.to_string().contains("ambiguous"), "got {err:?}");
+            }
+            let secrets: Vec<String> = harness.snapshot_items().into_iter().map(|i| i.1).collect();
+            assert_eq!(secrets, ["sk-unlocked", "sk-locked"]);
+            assert_eq!(harness.inspect(|state| state.unlock_calls), 0);
+        });
+    }
+
+    #[test]
+    fn oo7_startup_probe_does_not_unlock_a_locked_keyring() {
+        futures::executor::block_on(async {
+            let harness = MockSecretServiceHarness::start().await;
+            harness.inspect(|state| state.unlock_waits_for_user = true);
+            harness
+                .seed_item(
+                    "Existing keyring v3 item",
+                    &keyring_v3_attributes("provider:openai"),
+                    "sk-behind-the-lock",
+                    false,
+                )
+                .await;
+            harness.run_child("locked_keyring");
+            assert_eq!(harness.inspect(|state| state.unlock_calls), 0);
+            assert_eq!(harness.snapshot_items().len(), 1);
+        });
+    }
+
+    #[test]
+    fn oo7_creates_the_default_collection_only_to_store_a_new_item() {
+        futures::executor::block_on(async {
+            let harness = MockSecretServiceHarness::start_with(SecretServiceState::default()).await;
+            harness.run_child("locked_keyring");
+            assert_eq!(harness.inspect(|state| state.create_collection_calls), 0);
+
+            let client = harness.open_client().await;
+            client
+                .set(
+                    KEYCHAIN_SERVICE,
+                    "provider:openai",
+                    &SecretKey::new("sk-first"),
+                )
+                .await
+                .unwrap();
+            assert_eq!(harness.inspect(|state| state.create_collection_calls), 1);
+            assert_eq!(
+                client
+                    .get(KEYCHAIN_SERVICE, "provider:openai")
+                    .await
+                    .unwrap()
+                    .expect("item in the new collection")
+                    .expose(),
+                "sk-first"
+            );
+        });
+    }
+
+    #[test]
+    fn oo7_set_updates_a_targetless_item_hidden_by_the_lock() {
+        futures::executor::block_on(async {
+            let harness = MockSecretServiceHarness::start().await;
+            harness.inspect(|state| state.hide_locked_items = true);
+            harness
+                .seed_item(
+                    "Legacy targetless item",
+                    &[
+                        ("service", KEYCHAIN_SERVICE),
+                        ("username", "provider:openai"),
+                    ],
+                    "sk-legacy",
+                    false,
+                )
+                .await;
+            harness
+                .open_client()
+                .await
+                .set(
+                    KEYCHAIN_SERVICE,
+                    "provider:openai",
+                    &SecretKey::new("sk-rotated"),
+                )
+                .await
+                .unwrap();
+            let items = harness.snapshot_items();
+            assert_eq!(items.len(), 1, "set must not add a second copy");
+            assert_eq!(items[0].1, "sk-rotated");
+        });
+    }
+
+    #[test]
+    fn oo7_locked_item_with_another_target_is_not_taken_for_a_targetless_one() {
+        futures::executor::block_on(async {
+            let harness = MockSecretServiceHarness::start().await;
+            harness.inspect(|state| state.withhold_locked_attributes = true);
+            harness
+                .seed_item(
+                    "Staging item",
+                    &[
+                        ("service", KEYCHAIN_SERVICE),
+                        ("username", "provider:openai"),
+                        ("target", "staging"),
+                    ],
+                    "sk-staging",
+                    false,
+                )
+                .await;
+            let client = harness.open_client().await;
+            assert_eq!(
+                client
+                    .get(KEYCHAIN_SERVICE, "provider:openai")
+                    .await
+                    .unwrap(),
+                None
+            );
+            client
+                .delete(KEYCHAIN_SERVICE, "provider:openai")
+                .await
+                .unwrap();
+            assert_eq!(harness.snapshot_items()[0].1, "sk-staging");
+        });
+    }
+
+    /// Runs [`production_backend_selection_child_probe`] in `mode` in a child
+    /// process, because the session bus address is process-wide.
+    fn run_child_on_bus(bus_address: &str, mode: &str) {
+        let output = Command::new(std::env::current_exe().expect("resolve current test binary"))
             .args([
                 "--exact",
                 "secrets::oo7_tests::production_backend_selection_child_probe",
                 "--ignored",
                 "--nocapture",
             ])
-            .env("DBUS_SESSION_BUS_ADDRESS", &empty_bus.address)
-            .env(CHILD_MODE_ENV, "without_secret_service")
+            .env("DBUS_SESSION_BUS_ADDRESS", bus_address)
+            .env(CHILD_MODE_ENV, mode)
             .output()
-            .expect("run production backend selection child without Secret Service");
+            .expect("run production backend selection child");
         assert!(
             output.status.success(),
-            "missing Secret Service child failed:\nstdout:\n{}\nstderr:\n{}",
+            "child in mode {mode} failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
     }
 
     #[test]
-    #[ignore = "invoked as a subprocess by oo7_production_backend_selection_uses_session_dbus_secret_service"]
+    #[ignore = "invoked as a subprocess by run_child_on_bus"]
     fn production_backend_selection_child_probe() {
         let Some(mode) = std::env::var(CHILD_MODE_ENV).ok() else {
             return;
@@ -1824,6 +2277,15 @@ mod oo7_tests {
                         .expect("verify default-target credential deleted"),
                     None
                 );
+            }
+            "locked_keyring" => {
+                // The real startup path with its real time limit.
+                let probe = DeferredSecretStore::spawn_probe();
+                assert_eq!(probe.wait_status(), SecretBackendStatus::Keychain);
+                assert_eq!(probe.get("provider:absent").expect("read absent key"), None);
+                probe
+                    .delete("provider:absent")
+                    .expect("delete absent credential");
             }
             "without_secret_service" => {
                 let err = default_secret_store()

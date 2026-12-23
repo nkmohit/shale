@@ -159,8 +159,9 @@ fn compiled_linux_keyring_store_uses_persistent_secret_service() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        prod_code.contains("oo7::dbus::Service::new()"),
-        "Linux KeyringSecretStore must open the session D-Bus Secret Service directly via oo7::dbus::Service::new()"
+        prod_code.contains("oo7::zbus::connection::Builder::session()")
+            && prod_code.contains("oo7::dbus::Service::new_with_connection("),
+        "Linux KeyringSecretStore must open the Secret Service directly on the session D-Bus connection"
     );
     for forbidden in [
         "oo7::Keyring::new(",
