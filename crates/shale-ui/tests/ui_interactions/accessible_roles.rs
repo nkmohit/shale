@@ -45,8 +45,11 @@ fn unexposed_custom_elements(source: &str) -> Vec<String> {
             .expect("a builder call follows the expression that creates the element");
         let head = lines[head_ix].trim();
         // `Button::new(..)` and the other gpui-kit widgets set their own role. An `if` head
-        // chooses between two variants of such a widget.
-        if head.contains("::new(") || head.starts_with("if ") {
+        // chooses between two variants of such a widget. A focus handle is not an element.
+        if head.contains("::new(")
+            || head.starts_with("if ")
+            || head.starts_with("keyed_focus_handle(")
+        {
             continue;
         }
 
