@@ -153,6 +153,9 @@ pub struct Attachment {
     pub mime_type: String,
     pub kind: AttachmentKind,
     pub size_bytes: u64,
+    /// Where the content came from: a redacted web URL, or a path relative to a
+    /// knowledge folder. Never an absolute local path for new attachments, but
+    /// conversations saved by older versions can still contain one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

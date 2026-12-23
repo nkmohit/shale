@@ -2,12 +2,15 @@
 //!
 //! Exports contain conversation content only: they never include API keys or
 //! MCP secrets (those never enter the database), and Markdown omits attachment
-//! payloads, listing attachment names only.
+//! payloads, listing attachment names only. JSON includes attachment payloads
+//! but never where a file was stored locally, nor the credentials, query or
+//! fragment of a fetched URL.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
+use shale_core::mcp::redact_url;
 use shale_core::{Conversation, ConversationTree, Message, MessageStatus, Role};
 
 use crate::error::{StoreError, StoreResult};
@@ -29,7 +32,43 @@ struct JsonExportRef<'a> {
     format: &'static str,
     version: u32,
     conversation: &'a Conversation,
-    messages: Vec<&'a Message>,
+    messages: Vec<PortableMessage<'a>>,
+}
+
+/// Serializes a message with every attachment `path` made safe to share.
+///
+/// Conversations saved by older versions, or imported from their exports, can
+/// still hold absolute file paths and signed URLs, so the export cannot rely on
+/// ingestion having removed them.
+struct PortableMessage<'a>(&'a Message);
+
+impl Serialize for PortableMessage<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let is_portable =
+            |path: &Option<String>| *path == portable_attachment_path(path.as_deref());
+        if self.0.attachments.iter().all(|a| is_portable(&a.path)) {
+            return self.0.serialize(serializer);
+        }
+        // Attachment payloads can be large, so the copy is made only when it is
+        // needed and lives only while this one message is written.
+        let mut message = self.0.clone();
+        for attachment in &mut message.attachments {
+            attachment.path = portable_attachment_path(attachment.path.as_deref());
+        }
+        message.serialize(serializer)
+    }
+}
+
+/// Returns the part of an attachment `path` that may leave this machine.
+///
+/// Only web URLs are kept, redacted. This is an allowlist because local paths
+/// take many forms (`/home/...`, `C:\...`, `\\server\share`, `file://...`), and
+/// the attachment name already identifies the file.
+fn portable_attachment_path(path: Option<&str>) -> Option<String> {
+    let path = path?.trim();
+    let (scheme, _) = path.split_once("://")?;
+    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        .then(|| redact_url(path))
 }
 
 #[derive(Deserialize)]
@@ -48,13 +87,17 @@ fn sorted_messages(tree: &ConversationTree) -> Vec<&Message> {
 
 /// Exports the full tree (every branch) as pretty-printed JSON.
 ///
-/// The output round-trips through [`parse_conversation_json`].
+/// The output round-trips through [`parse_conversation_json`], except that local
+/// attachment paths are left out and attachment URLs are redacted.
 pub fn export_conversation_json(tree: &ConversationTree) -> StoreResult<String> {
     let export = JsonExportRef {
         format: EXPORT_FORMAT,
         version: EXPORT_VERSION,
         conversation: tree.conversation(),
-        messages: sorted_messages(tree),
+        messages: sorted_messages(tree)
+            .into_iter()
+            .map(PortableMessage)
+            .collect(),
     };
     Ok(serde_json::to_string_pretty(&export)?)
 }

@@ -96,6 +96,54 @@ fn export_markdown_and_json_roundtrip_with_branches_and_metadata() {
     ));
 }
 
+#[test]
+fn json_export_leaves_out_local_attachment_paths_and_url_secrets() {
+    let conv = Conversation::new("Attachment paths");
+    let mut message = Message::user(conv.id, None, "See attached");
+    let cases = [
+        (Some("/Users/alice/Medical/scan.pdf"), None),
+        (Some("C:\\Users\\alice\\scan.pdf"), None),
+        (Some("\\\\server\\alice\\scan.pdf"), None),
+        (Some("file:///home/alice/scan.pdf"), None),
+        (
+            Some("HTTPS://alice:pw@example.com/doc?X-Amz-Signature=s3cr3t#token=fr4g"),
+            Some("HTTPS://[REDACTED]@example.com/doc?[REDACTED]#[REDACTED]"),
+        ),
+        (
+            Some("https://example.com/plain"),
+            Some("https://example.com/plain"),
+        ),
+        (None, None),
+    ];
+    for (index, (path, _)) in cases.iter().enumerate() {
+        message.attachments.push(Attachment {
+            id: AttachmentId::new(),
+            name: format!("file-{index}"),
+            mime_type: "text/plain".into(),
+            kind: AttachmentKind::File,
+            size_bytes: 4,
+            path: path.map(str::to_owned),
+            data_base64: Some("Qm9keQ==".into()),
+        });
+    }
+    let mut expected = message.clone();
+    for (attachment, (_, exported)) in expected.attachments.iter_mut().zip(&cases) {
+        attachment.path = exported.map(str::to_owned);
+    }
+    let mut tree = ConversationTree::new(conv);
+    let message_id = tree.insert_message(message).unwrap();
+
+    let json = export_conversation_json(&tree).unwrap();
+    for leaked in ["alice", "s3cr3t", "fr4g"] {
+        assert!(!json.contains(leaked), "{leaked} in {json}");
+    }
+
+    // Everything except the paths survives, and a second trip changes nothing.
+    let parsed = parse_conversation_json(&json).unwrap();
+    assert_eq!(parsed.get(message_id), Some(&expected));
+    assert_eq!(export_conversation_json(&parsed).unwrap(), json);
+}
+
 fn chatgpt_msg(
     id: &str,
     role: &str,

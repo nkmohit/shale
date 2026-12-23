@@ -71,6 +71,11 @@ pub(super) async fn handle_attach_files(state: &Arc<EngineState>, paths: Vec<Str
     }
 }
 
+/// Reads a local file into an attachment.
+///
+/// The attachment keeps only the file's name. Its `path` stays empty because
+/// attachments are saved to SQLite, and the full path would record the OS
+/// username and folder layout there.
 pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
     use std::io::Read as _;
 
@@ -89,11 +94,6 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-
-    let canonical_str = std::fs::canonicalize(path)
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .into_owned();
 
     // 1. Supported raster images (bounded by provider MAX_IMAGE_BYTES = 20 MiB)
     if let Some(image_mime) = image_mime_for_extension(&ext) {
@@ -128,7 +128,7 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
             mime_type: image_mime.to_owned(),
             kind: shale_core::AttachmentKind::Image,
             size_bytes,
-            path: Some(canonical_str),
+            path: None,
             data_base64: Some(data_base64),
         });
     }
@@ -173,7 +173,7 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
             mime_type: "text/plain".into(),
             kind: shale_core::AttachmentKind::File,
             size_bytes,
-            path: Some(canonical_str),
+            path: None,
             data_base64: Some(data_base64),
         });
     }
@@ -228,7 +228,7 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
         mime_type: infer_text_mime_for_extension(&ext).to_owned(),
         kind: shale_core::AttachmentKind::File,
         size_bytes,
-        path: Some(canonical_str),
+        path: None,
         data_base64: Some(data_base64),
     })
 }
@@ -262,20 +262,27 @@ pub(super) fn infer_text_mime_for_extension(ext: &str) -> &'static str {
     }
 }
 
+/// Builds the attachment for a fetched `@url` page.
+///
+/// The final URL can be a signed link whose query is a bearer credential, so it
+/// is redacted before the attachment is saved.
+fn attachment_from_fetched_url(fetched: shale_providers::FetchedUrlContext) -> Attachment {
+    Attachment {
+        id: shale_core::AttachmentId::new(),
+        name: fetched.label,
+        mime_type: "text/plain".into(),
+        kind: shale_core::AttachmentKind::TextSnippet,
+        size_bytes: fetched.size_bytes,
+        path: Some(shale_core::mcp::redact_url(&fetched.url)),
+        data_base64: Some(shale_core::encode_base64(fetched.content.as_bytes())),
+    }
+}
+
 pub(super) async fn handle_fetch_url_context(state: &Arc<EngineState>, url: String) {
     match shale_providers::fetch_url_context(&url).await {
         Ok(fetched) => {
-            let attachment = Attachment {
-                id: shale_core::AttachmentId::new(),
-                name: fetched.label,
-                mime_type: "text/plain".into(),
-                kind: shale_core::AttachmentKind::TextSnippet,
-                size_bytes: fetched.size_bytes,
-                path: Some(fetched.url),
-                data_base64: Some(shale_core::encode_base64(fetched.content.as_bytes())),
-            };
             state.emit(CoreEvent::ContextAttachmentReady {
-                attachment,
+                attachment: attachment_from_fetched_url(fetched),
                 source_url: Some(url),
             });
         }
@@ -287,5 +294,43 @@ pub(super) async fn handle_fetch_url_context(state: &Arc<EngineState>, url: Stri
             });
             state.notify(NotificationLevel::Warning, "URL Context Error", err);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_attachments_do_not_record_where_the_file_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = b"%PDF-1.4\n1 0 obj\n<< /Length 33 >>\nstream\nBT (Quarterly report) Tj ET\nendstream\nendobj\n%%EOF\n";
+        let files: [(&str, &[u8]); 3] = [
+            ("scan.png", b"\x89PNG\r\n\x1a\n"),
+            ("report.pdf", pdf),
+            ("notes.md", b"# Notes\n"),
+        ];
+        for (name, bytes) in files {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let attachment = ingest_local_file(&path.to_string_lossy()).unwrap();
+            assert_eq!(attachment.name, name);
+            assert_eq!(attachment.path, None, "{name}");
+        }
+    }
+
+    #[test]
+    fn fetched_url_attachment_drops_credentials_and_query() {
+        let attachment = attachment_from_fetched_url(shale_providers::FetchedUrlContext {
+            url: "https://bucket.example.com/report?X-Amz-Signature=s3cr3t#token=fr4g".into(),
+            label: "bucket.example.com/report".into(),
+            content: "Body".into(),
+            size_bytes: 4,
+            truncated: false,
+        });
+        let path = attachment.path.unwrap();
+        // The composer picks the globe icon from this prefix.
+        assert!(path.starts_with("https://bucket.example.com/report"));
+        assert!(!path.contains("s3cr3t") && !path.contains("fr4g"), "{path}");
     }
 }
