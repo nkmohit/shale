@@ -29,6 +29,7 @@ redundant_clone = "warn"
 
 [workspace.dependencies]
 # Internal workspace crates
+shale-app = { path = "crates/shale-app" }
 shale-core = { path = "crates/shale-core" }
 shale-store = { path = "crates/shale-store" }
 shale-providers = { path = "crates/shale-providers" }

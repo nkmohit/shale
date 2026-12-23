@@ -454,6 +454,63 @@ async fn create_and_fork_conversation_respect_tree_cache_epoch_guards() {
     );
 }
 
+#[test]
+fn registry_snapshot_reports_live_entries_and_caps_retained_ones() {
+    let (state, _event_rx) = test_engine_state();
+    assert_eq!(
+        state.registry_snapshot(0),
+        EngineRegistrySnapshot::default(),
+        "a fresh engine must hold no registry entries"
+    );
+
+    // Finish one stream in more conversations than either registry may retain.
+    for index in 0..MAX_TERMINAL_SNAPSHOTS + 8 {
+        let conversation = Conversation::new(format!("Snapshot {index}"));
+        let conversation_id = conversation.id;
+        state.cache_tree(ConversationTree::new(conversation));
+        let message = Message::assistant(
+            conversation_id,
+            None,
+            ProviderKind::OpenAiCompatible,
+            "mock-model",
+            "done",
+            MessageStatus::Complete,
+        );
+        let suppress_events = Arc::new(AtomicBool::new(false));
+        let (done_tx, _done_rx) = watch::channel(false);
+        state.register_conversation_stream(
+            conversation_id,
+            message.id,
+            CancellationToken::new(),
+            done_tx,
+            Arc::clone(&suppress_events),
+            Arc::new(AsyncMutex::new(())),
+        );
+        let streaming = state.registry_snapshot(0);
+        assert_eq!(streaming.active_streams, 1);
+        assert!(!streaming.is_quiescent());
+
+        assert!(state.finalize_stream_and_emit(
+            conversation_id,
+            message.id,
+            &suppress_events,
+            &message,
+            CoreEvent::StreamFinished {
+                conversation_id,
+                message_id: message.id,
+                status: MessageStatus::Complete,
+                usage: None,
+                latency: None,
+            },
+        ));
+    }
+
+    let settled = state.registry_snapshot(0);
+    assert!(settled.is_quiescent());
+    assert_eq!(settled.terminal_snapshots, MAX_TERMINAL_SNAPSHOTS);
+    assert_eq!(settled.cached_trees, MAX_CACHED_TREES);
+}
+
 #[tokio::test]
 async fn prompt_template_handlers_persist_and_emit_events() {
     let (state, mut event_rx) = test_engine_state();

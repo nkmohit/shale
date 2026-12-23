@@ -15,11 +15,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use shale_bench::{
     AppTargetSpec, CacheDropPolicy, CiRunConfig, CompareConfig, CompareDataset, CompareRunMode,
-    DEFAULT_SEED, MockFaultInjection, MockServerConfig, SeedConfig, SeedPreset, SoakConfig,
-    compare::apply_target_overrides, export_chatgpt_json, export_portable_json, format_ci_csv,
-    format_ci_markdown, format_compare_csv, format_compare_markdown, format_soak_json,
-    format_soak_markdown, run_ci_suite, run_comparison, run_soak_benchmark,
-    run_standalone_mock_server, run_working_set_probe, seed_sqlite_database,
+    DEFAULT_SEED, EngineSoakConfig, MIN_ENGINE_SOAK_WARMUP, MockFaultInjection, MockServerConfig,
+    SeedConfig, SeedPreset, SoakConfig, compare::apply_target_overrides, export_chatgpt_json,
+    export_portable_json, format_ci_csv, format_ci_markdown, format_compare_csv,
+    format_compare_markdown, format_engine_soak_json, format_engine_soak_markdown,
+    format_soak_json, format_soak_markdown, run_ci_suite, run_comparison, run_engine_soak,
+    run_soak_benchmark, run_standalone_mock_server, run_working_set_probe, seed_sqlite_database,
 };
 
 #[tokio::main]
@@ -225,6 +226,9 @@ async fn cmd_ci(args: &[String]) -> Result<()> {
 }
 
 async fn cmd_soak(args: &[String]) -> Result<()> {
+    if args.iter().any(|arg| arg == "--engine") {
+        return cmd_engine_soak(args).await;
+    }
     let mut cfg = SoakConfig::default();
     let mut explicit_warmup: Option<usize> = None;
     let mut explicit_sample_every: Option<usize> = None;
@@ -393,6 +397,74 @@ async fn cmd_soak(args: &[String]) -> Result<()> {
         );
     }
 
+    Ok(())
+}
+
+async fn cmd_engine_soak(args: &[String]) -> Result<()> {
+    let mut cfg = EngineSoakConfig::default();
+    let mut out_json: Option<PathBuf> = None;
+    let mut out_md: Option<PathBuf> = None;
+    let mut fail_on_budget = true;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_soak_help();
+                return Ok(());
+            }
+            "--engine" => {}
+            "--cycles" => cfg.cycles = parse_next_usize(args, &mut i, "--cycles")?,
+            "--warmup" => cfg.warmup_cycles = parse_next_usize(args, &mut i, "--warmup")?,
+            "--max-rss-growth-mib" => {
+                cfg.max_rss_growth_mib = parse_next_f64(args, &mut i, "--max-rss-growth-mib")?;
+            }
+            "--max-rss-growth-pct" => {
+                cfg.max_rss_growth_pct = parse_next_f64(args, &mut i, "--max-rss-growth-pct")?;
+            }
+            "--sample-every" => {
+                cfg.sample_interval = parse_next_usize(args, &mut i, "--sample-every")?.max(1);
+            }
+            "--tokens" => {
+                cfg.tokens_per_stream = parse_next_usize(args, &mut i, "--tokens")?.max(8);
+            }
+            "--tps" => cfg.mock_tps = parse_next_f64(args, &mut i, "--tps")?.max(100.0),
+            "--ttft-ms" => cfg.mock_ttft_ms = parse_next_u64(args, &mut i, "--ttft-ms")?,
+            "--seed" => cfg.seed = parse_u64_radix(next_arg(args, &mut i, "--seed")?)?,
+            "--out" | "--out-json" => {
+                out_json = Some(PathBuf::from(next_arg(args, &mut i, "--out")?));
+            }
+            "--out-md" => out_md = Some(PathBuf::from(next_arg(args, &mut i, "--out-md")?)),
+            "--fail-on-budget" => fail_on_budget = true,
+            "--no-fail" => fail_on_budget = false,
+            unknown => bail!("flag '{unknown}' is not supported by `shale-bench soak --engine`"),
+        }
+        i += 1;
+    }
+    cfg.validate()?;
+
+    println!(
+        "Running Shale engine soak (cycles={}, warmup={}, seed=0x{:016X})...\n",
+        cfg.cycles, cfg.warmup_cycles, cfg.seed
+    );
+    let report = run_engine_soak(&cfg).await?;
+    let markdown = format_engine_soak_markdown(&report);
+    println!("{markdown}");
+
+    if let Some(path) = out_json {
+        write_file_creating_parent(&path, format_engine_soak_json(&report)?.as_bytes())?;
+        println!("Wrote JSON engine soak report to {}", path.display());
+    }
+    if let Some(path) = out_md {
+        write_file_creating_parent(&path, markdown.as_bytes())?;
+        println!("Wrote Markdown engine soak report to {}", path.display());
+    }
+    if fail_on_budget && !report.evaluation.passed {
+        bail!(
+            "engine soak failed: {}",
+            report.evaluation.failure_reasons.join("; ")
+        );
+    }
     Ok(())
 }
 
@@ -807,9 +879,12 @@ Run `shale-bench <SUBCOMMAND> --help` for detailed subcommand options."
 fn print_soak_help() {
     println!(
         "USAGE:
-    shale-bench soak [OPTIONS]
+    shale-bench soak [--engine] [OPTIONS]
 
 OPTIONS:
+    --engine                      Drive the real ShaleEngine through AppCommands and gate its
+                                  registry sizes, live tasks, and RSS. --warmup must be at least {MIN_ENGINE_SOAK_WARMUP}.
+                                  Not combinable with --max-wal-mib or --knowledge-docs
     --cycles <N>                  Total soak cycles to run [default: 500]
     --warmup <W>                  Warmup cycle anchor for post-warmup RSS delta [default: 50]
     --max-rss-growth-mib <MIB>    Max allowed post-warmup RSS growth in MiB [default: 15.0]

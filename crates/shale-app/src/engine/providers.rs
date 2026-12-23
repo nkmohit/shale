@@ -36,6 +36,16 @@ pub(super) struct ProviderClientCache {
     in_flight: HashMap<ProviderCacheKey, Arc<watch::Sender<bool>>>,
 }
 
+impl ProviderClientCache {
+    pub(super) fn client_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(super) fn in_flight_count(&self) -> usize {
+        self.in_flight.len()
+    }
+}
+
 /// RAII cleanup guard that releases an in-flight provider resolution slot and
 /// wakes any concurrent callers waiting on the same cache key.
 pub(super) struct InFlightGuard {
