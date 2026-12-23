@@ -221,9 +221,6 @@ pub struct ShaleRootView {
     frame_sampler_generation: u64,
     /// Active GPUI timer driving toast auto-dismiss countdowns (idle when no toasts expire).
     toast_timer_task: Option<Task<()>>,
-    /// Pasted images still being converted to PNG in the background. Sending waits for them, so
-    /// an image never lands in the draft after the one it was pasted into.
-    pending_image_conversions: usize,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1024,7 +1021,6 @@ impl ShaleRootView {
             frame_sampler_scheduled: false,
             frame_sampler_generation: 0,
             toast_timer_task: None,
-            pending_image_conversions: 0,
             _subscriptions: subscriptions,
         };
         view.sync_frame_sampler(window, cx);
@@ -3685,27 +3681,41 @@ impl ShaleRootView {
             } => {
                 self.state
                     .composer_attachments
-                    .push(pasted_image_attachment(&image.bytes, mime_type, extension));
+                    .push(pasted_image_attachment(
+                        AttachmentId::new(),
+                        &image.bytes,
+                        mime_type,
+                        extension,
+                    ));
             }
             ImagePastePlan::ConvertToPng(source_format) => {
+                let id = AttachmentId::new();
                 let source = image.bytes.clone();
                 let conversion = cx.background_executor().spawn(async move {
                     let png = transcode_to_png(&source, source_format)?;
                     // Base64 of an oversized image would be wasted work and memory.
                     Ok::<_, image::ImageError>(
                         (png.len() <= MAX_IMAGE_PASTE_BYTES)
-                            .then(|| pasted_image_attachment(&png, "image/png", "png")),
+                            .then(|| pasted_image_attachment(id, &png, "image/png", "png")),
                     )
                 });
-                self.pending_image_conversions += 1;
+                self.state.pending_image_conversions.push(id);
                 cx.spawn(async move |this, cx| {
                     let converted = conversion.await;
                     let _ = this.update(cx, |this, cx| {
-                        this.pending_image_conversions -= 1;
+                        // The composer may hold another draft by now, so ask for the one that
+                        // the image was pasted into.
+                        let Some(attachments) = this.state.finish_image_conversion(id) else {
+                            this.state.push_notification(
+                                NotificationLevel::Warning,
+                                "Pasted Image Not Attached",
+                                "The edit it was pasted into ended before the image was ready.",
+                            );
+                            cx.notify();
+                            return;
+                        };
                         match converted {
-                            Ok(Some(attachment)) => {
-                                this.state.composer_attachments.push(attachment);
-                            }
+                            Ok(Some(attachment)) => attachments.push(attachment),
                             Ok(None) => this.notify_pasted_image_too_large(),
                             Err(error) => {
                                 tracing::warn!(%error, "could not convert clipboard image to PNG");
@@ -5220,7 +5230,7 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending_image_conversions > 0 {
+        if !self.state.pending_image_conversions.is_empty() {
             self.state.push_notification(
                 NotificationLevel::Info,
                 "Image Still Processing",
@@ -6324,12 +6334,17 @@ pub(crate) fn estimate_in_chat_match_offset_px(msg: &Message, m: InChatFindMatch
 }
 
 /// Builds the composer chip for a pasted image whose format providers accept.
-fn pasted_image_attachment(bytes: &[u8], mime_type: &str, extension: &str) -> Attachment {
+fn pasted_image_attachment(
+    id: AttachmentId,
+    bytes: &[u8],
+    mime_type: &str,
+    extension: &str,
+) -> Attachment {
     let dims = parse_image_dimensions(bytes)
         .map(|(w, h)| format!("-{w}x{h}"))
         .unwrap_or_default();
     Attachment {
-        id: AttachmentId::new(),
+        id,
         name: format!("pasted-image{dims}.{extension}"),
         mime_type: mime_type.to_owned(),
         kind: AttachmentKind::Image,
