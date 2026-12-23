@@ -1890,6 +1890,16 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// Clears the sidebar filter and returns focus to its input so the user can type again.
+    pub(crate) fn clear_sidebar_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // `sync_live_input_values` copies the cleared value into the state on the next render.
+        self.sidebar_search_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
     /// Commits an inline rename for either a sidebar folder or conversation.
     pub(crate) fn submit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let new_title = self.rename_input.read(cx).value().trim().to_owned();

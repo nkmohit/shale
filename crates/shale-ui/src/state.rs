@@ -1114,6 +1114,15 @@ pub enum SidebarDisplayRow {
     },
 }
 
+/// Why the sidebar has no conversation to list, so the view can explain the gap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarEmptyState {
+    /// The profile has no conversations yet.
+    NoConversations,
+    /// Conversations exist, but the sidebar filter matches none of their titles.
+    NoMatches,
+}
+
 /// Cached grouped/filtered sidebar display rows and visible conversation IDs.
 ///
 /// Keyed by [`ShaleUiState::sidebar_generation`] and cheap structural guards so
@@ -1130,6 +1139,8 @@ struct SidebarCache {
     search_query: String,
     rows: Arc<Vec<SidebarDisplayRow>>,
     visible_conversation_ids: Vec<ConversationId>,
+    /// Conversations that pass the filter, including those inside collapsed folders.
+    matched_conversation_count: usize,
     flat_to_display_row: Vec<usize>,
     rebuild_count: u64,
 }
@@ -1154,11 +1165,13 @@ impl SidebarCache {
         let mut today: Vec<usize> = Vec::new();
         let mut yesterday: Vec<usize> = Vec::new();
         let mut earlier: Vec<usize> = Vec::new();
+        let mut matched_conversation_count = 0usize;
 
         for (conv_idx, conv) in state.conversations.iter().enumerate() {
             if !query.is_empty() && !conv.title.to_lowercase().contains(&query) {
                 continue;
             }
+            matched_conversation_count += 1;
             if conv.pinned {
                 pinned.push(conv_idx);
             } else if let Some(fid) = conv.folder_id {
@@ -1296,6 +1309,7 @@ impl SidebarCache {
         self.search_query = state.sidebar_search_query.clone();
         self.rows = Arc::new(rows);
         self.visible_conversation_ids = visible_ids;
+        self.matched_conversation_count = matched_conversation_count;
         self.flat_to_display_row = flat_to_display;
         self.rebuild_count = self.rebuild_count.saturating_add(1);
     }
@@ -1598,6 +1612,9 @@ pub struct ShaleUiState {
     /// `ConversationLoaded` event to populate `active_tree` once. Blank secondary
     /// windows keep this `false` so they never hijack clicks from another window.
     pub accept_initial_conversation: bool,
+    /// Set by the first `ConversationsLoaded` event. Until then an empty `conversations`
+    /// list means "still loading", not "this profile has no conversations".
+    pub conversations_loaded: bool,
     /// Tracks whether this window has already hydrated persisted preferences at least once,
     /// so subsequent `PreferencesLoaded` broadcasts do not clobber window-local pane collapse state.
     pub preferences_hydrated: bool,
@@ -1757,6 +1774,7 @@ impl Default for ShaleUiState {
             send_mode: SendMode::EnterSends,
             multi_window_scoped: false,
             accept_initial_conversation: false,
+            conversations_loaded: false,
             preferences_hydrated: false,
             pending_conversation_id: None,
             awaiting_new_conversation: false,
@@ -2016,6 +2034,22 @@ impl ShaleUiState {
     pub fn sidebar_display_rows(&self) -> Arc<Vec<SidebarDisplayRow>> {
         self.ensure_sidebar_cache();
         Arc::clone(&self.sidebar_cache.borrow().rows)
+    }
+
+    /// Returns why the sidebar lists no conversations, or `None` when it has some to show.
+    ///
+    /// Counts matches rather than display rows: folder rows stay visible while filtering, and
+    /// a match inside a collapsed folder is reachable even though it has no row of its own.
+    #[must_use]
+    pub fn sidebar_empty_state(&self) -> Option<SidebarEmptyState> {
+        if self.conversations.is_empty() {
+            return self
+                .conversations_loaded
+                .then_some(SidebarEmptyState::NoConversations);
+        }
+        self.ensure_sidebar_cache();
+        (self.sidebar_cache.borrow().matched_conversation_count == 0)
+            .then_some(SidebarEmptyState::NoMatches)
     }
 
     /// Maps a flat keyboard-navigation conversation index to its row index in [`Self::sidebar_display_rows`].
@@ -2584,6 +2618,7 @@ impl ShaleUiState {
                     self.accept_initial_conversation = false;
                 }
                 self.conversations = conversations;
+                self.conversations_loaded = true;
                 self.folders = folders;
                 self.bump_sidebar_generation();
             }
