@@ -4,11 +4,11 @@
 
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{DateTime, Duration, TimeZone, Utc};
 use rusqlite::{Connection, params};
 use shale_core::{
-    ArenaColumn, ArenaSession, Conversation, ConversationTree, Message, MessageStatus, ModelParams,
-    ProviderKind, TokenUsage, UsageRecord, UsageSource,
+    ArenaColumn, ArenaSession, Conversation, ConversationTree, CostPeriod, Message, MessageStatus,
+    ModelParams, ProviderKind, TokenUsage, UsageRecord, UsageSource,
 };
 use shale_store::{ImportOptions, MemorySecretStore, Store, export_conversation_json, migrations};
 use tempfile::tempdir;
@@ -357,4 +357,71 @@ fn v9_migration_seeds_the_ledger_from_messages_and_arena_sessions() {
     assert!(store.delete_conversation(conv_id).unwrap());
     assert!(store.delete_arena_session(session.id).unwrap());
     assert_spend(&store, 3, 4.25);
+}
+
+/// Gemini 3.8 Flash input goes from $0.75 to $1.50 per million tokens on 2027-01-01.
+/// Each entry keeps the rate of its own date, also once its chat is gone, and a
+/// recorded cost is never priced again.
+#[test]
+fn spend_across_a_price_change_is_the_same_after_deleting_the_chat() {
+    const MODEL: &str = "gemini-3.8-flash";
+    let store = mem_store();
+    let change = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
+    let before = change - Duration::microseconds(1);
+
+    let conv = Conversation::new("Around New Year");
+    let conv_id = conv.id;
+    let mut tree = ConversationTree::new(conv);
+    let mut parent = None;
+    for created_at in [before, change] {
+        let mut reply = Message::assistant(
+            conv_id,
+            parent,
+            ProviderKind::Google,
+            MODEL,
+            "reply",
+            MessageStatus::Complete,
+        );
+        reply.created_at = created_at;
+        reply.usage = Some(USAGE);
+        parent = Some(tree.insert_message(reply).unwrap());
+    }
+    store.save_tree(&tree).unwrap();
+
+    // Requests with a recorded cost that matches neither rate.
+    for (occurred_at, cost_usd) in [(before, 10.0), (change, 20.0)] {
+        store
+            .record_usage(&UsageRecord {
+                source: UsageSource::QuickAsk,
+                provider_kind: ProviderKind::Google,
+                model_id: MODEL.into(),
+                occurred_at,
+                usage: USAGE,
+                cost_usd: Some(cost_usd),
+            })
+            .unwrap();
+    }
+
+    let assert_totals = |context: &str| {
+        let january = change + Duration::days(9);
+        let expected: [(CostPeriod, DateTime<Utc>, u64, f64); 4] = [
+            (CostPeriod::ThisMonth, before, 4, 32.25),
+            (CostPeriod::ThisMonth, january, 2, 21.50),
+            (CostPeriod::Last30Days, january, 4, 32.25),
+            (CostPeriod::AllTime, january, 4, 32.25),
+        ];
+        for (period, now, requests, cost_usd) in expected {
+            let summary = store.compute_cost_summary_for_period(period, now).unwrap();
+            assert_eq!(summary.by_model.len(), 1, "{context}: {period:?} at {now}");
+            assert_eq!(summary.total_requests, requests, "{context}: {period:?}");
+            assert!(
+                (summary.total_cost_usd - cost_usd).abs() < 1e-9,
+                "{context}: {period:?} at {now} is ${}, expected ${cost_usd}",
+                summary.total_cost_usd
+            );
+        }
+    };
+    assert_totals("with the chat");
+    assert!(store.delete_conversation(conv_id).unwrap());
+    assert_totals("after deleting the chat");
 }

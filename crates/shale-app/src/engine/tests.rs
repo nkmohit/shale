@@ -1,5 +1,6 @@
 use super::conversations::{
     handle_create_conversation, handle_fork_conversation, handle_select_conversation,
+    handle_switch_branch,
 };
 use super::import_export::resolve_export_path;
 use super::providers::{ProviderCacheKey, resolve_preset_for_config, select_provider_config};
@@ -9,6 +10,7 @@ use super::settings::{
 use super::tree_cache::reconcile_orphaned_streaming_messages;
 use super::turns::{SendMessageParams, handle_send_message, resolve_cancelled_usage};
 use super::*;
+use chrono::{TimeZone as _, Utc};
 use shale_core::{
     AssistantPreset, Conversation, ConversationTree, ExportFormat, Folder, Message, MessageId,
     MessageStatus, ModelParams, PresetId, PromptTemplate, ProviderConfig, TokenUsage, WindowId,
@@ -163,9 +165,6 @@ fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>)
     let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
     let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).expect("in-memory store"));
     let (event_tx, event_rx) = mpsc::unbounded_channel();
-    let (hotkey_daemon, _hotkey_rx) = crate::hotkey::HotkeyDaemon::new(Box::new(
-        crate::hotkey::HeadlessBackend::for_platform(crate::hotkey::Platform::current()),
-    ));
     let (event_broadcast_tx, _) = broadcast::channel(64);
     let state = Arc::new(EngineState {
         store,
@@ -196,7 +195,6 @@ fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>)
         budget_alert_state: Mutex::new(BudgetAlertState::default()),
         active_cost_period: Mutex::new(CostPeriod::Last30Days),
         cost_cache: Mutex::new(None),
-        hotkey_daemon: Arc::new(Mutex::new(hotkey_daemon)),
         rss_bytes: Arc::new(AtomicU64::new(0)),
     });
     (state, event_rx)
@@ -505,6 +503,88 @@ async fn prompt_template_handlers_persist_and_emit_events() {
         }
         other => panic!("expected PromptTemplatesUpdated, got {other:?}"),
     }
+}
+
+/// With no cached tree, a branch switch reads SQLite while a stream may be checkpointing. The
+/// read must wait for that checkpoint, and must cache only persisted text so that the next
+/// checkpoint appends to the right place.
+#[tokio::test]
+async fn switch_branch_on_cache_miss_waits_for_stream_checkpoint_and_caches_persisted_text() {
+    let (state, mut event_rx) = test_engine_state();
+    let conv = Conversation::new("Cache miss switch");
+    let conv_id = conv.id;
+    state.store.create_conversation(&conv).expect("create conv");
+    let user = Message::user(conv_id, None, "Hello");
+    state.store.insert_message(&user).expect("insert user");
+    let reply = |status| {
+        Message::assistant(
+            conv_id,
+            Some(user.id),
+            ProviderKind::OpenAiCompatible,
+            "gpt-4.1",
+            "",
+            status,
+        )
+    };
+    let old = reply(MessageStatus::Complete);
+    let live = reply(MessageStatus::Streaming);
+    state.store.insert_message(&old).expect("insert old");
+    state.store.insert_message(&live).expect("insert live");
+    state
+        .store
+        .set_active_leaf(conv_id, Some(live.id))
+        .expect("set leaf");
+
+    let persist_lock = Arc::new(AsyncMutex::new(()));
+    let cancel = CancellationToken::new();
+    let (done_tx, _done_rx) = watch::channel(false);
+    state.register_conversation_stream(
+        conv_id,
+        live.id,
+        cancel.clone(),
+        done_tx,
+        Arc::new(AtomicBool::new(false)),
+        Arc::clone(&persist_lock),
+    );
+    state.record_stream_delta_and_emit(conv_id, live.id, "saved".into(), None);
+
+    // Start the switch in the middle of a checkpoint that has not reached SQLite yet.
+    let checkpoint = persist_lock.lock().await;
+    let switching_state = Arc::clone(&state);
+    let switch = tokio::spawn(async move {
+        handle_switch_branch(&switching_state, conv_id, live.id, -1).await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !switch.is_finished(),
+        "the switch must wait for the checkpoint"
+    );
+    state
+        .store
+        .append_message_content(live.id, "saved", None)
+        .expect("checkpoint");
+    state.mark_stream_persisted(conv_id, live.id, "saved".len(), 0);
+    state.append_cached_message_content(conv_id, live.id, "saved", None);
+    state.record_stream_delta_and_emit(conv_id, live.id, " buffered".into(), None);
+    drop(checkpoint);
+    switch.await.expect("switch task");
+
+    assert!(!cancel.is_cancelled());
+    let cached = state.cached_tree_clone(conv_id).expect("tree is cached");
+    assert_eq!(cached.conversation().active_leaf, Some(old.id));
+    assert_eq!(cached.get(live.id).expect("live").content, "saved");
+
+    let emitted = std::iter::from_fn(|| event_rx.try_recv().ok())
+        .find_map(|event| match event {
+            CoreEvent::ConversationLoaded { tree } => Some(tree),
+            _ => None,
+        })
+        .expect("ConversationLoaded emitted");
+    assert_eq!(emitted.conversation().active_leaf, Some(old.id));
+    assert_eq!(
+        emitted.get(live.id).expect("live").content,
+        "saved buffered"
+    );
 }
 
 #[test]
@@ -1043,4 +1123,53 @@ async fn silent_server_ends_chat_arena_and_quick_ask_at_the_preferred_header_dea
         );
     }
     server.abort();
+}
+
+/// The live totals must match what the ledger says after a restart: each request is
+/// priced at the rates of its own date and counted only in the periods it falls into.
+#[tokio::test]
+async fn live_totals_price_and_place_requests_by_their_own_date() {
+    let (state, _events) = test_engine_state();
+    let change = Utc
+        .with_ymd_and_hms(2027, 1, 1, 0, 0, 0)
+        .single()
+        .expect("valid UTC date");
+    let last_month = CostPeriod::ThisMonth
+        .since(Utc::now())
+        .expect("a month has a start")
+        - chrono::Duration::microseconds(1);
+    state
+        .emit_cost_summary_for_period(CostPeriod::AllTime)
+        .await;
+    *state.active_cost_period.lock().unwrap() = CostPeriod::AllTime;
+
+    let record = |occurred_at| shale_core::UsageRecord {
+        source: shale_core::UsageSource::Title,
+        provider_kind: ProviderKind::Google,
+        model_id: "gemini-3.8-flash".into(),
+        occurred_at,
+        usage: TokenUsage {
+            input_tokens: 1_000_000,
+            ..TokenUsage::default()
+        },
+        cost_usd: None,
+    };
+    for occurred_at in [change - chrono::Duration::microseconds(1), change] {
+        state.record_ledger_usage(record(occurred_at)).await;
+    }
+    let live = |period| {
+        let cache = state.cost_cache.lock().unwrap();
+        cache.as_ref().unwrap().summaries[&period].clone()
+    };
+    // One request at $0.75 and one at $1.50.
+    assert!((live(CostPeriod::AllTime).total_cost_usd - 2.25).abs() < 1e-9);
+
+    let this_month = live(CostPeriod::ThisMonth);
+    state.record_ledger_usage(record(last_month)).await;
+    assert_eq!(live(CostPeriod::ThisMonth), this_month);
+    assert_eq!(live(CostPeriod::AllTime).total_requests, 3);
+    assert_eq!(
+        live(CostPeriod::AllTime),
+        state.store.compute_cost_summary().unwrap()
+    );
 }

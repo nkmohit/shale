@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use chrono::{DateTime, Datelike, Utc};
 use shale_core::{
     CoreEvent, CostPeriod, CostSummary, Message, NotificationLevel, ProviderId, ProviderKind,
-    SpendGuardrail, SpendScope, SpendStatus, TokenUsage, UsageRecord, estimate_cost_for_model,
+    SpendGuardrail, SpendScope, SpendStatus, TokenUsage, UsageRecord, estimate_cost_for_model_at,
 };
 
 use super::scheduler::{
@@ -319,13 +319,15 @@ impl EngineState {
 
     /// Incrementally applies a single newly finished request's usage to the
     /// in-memory [`CostSummaryCache`] and emits [`CoreEvent::CostSummaryUpdated`]
-    /// without acquiring the SQLite store lock.
+    /// without acquiring the SQLite store lock. `requested_at` selects the periods the
+    /// request belongs to, and its rates when `explicit_cost_usd` is absent.
     pub(super) async fn record_incremental_cost(
         self: &Arc<Self>,
         provider_kind: ProviderKind,
         model_id: &str,
         usage: TokenUsage,
         explicit_cost_usd: Option<f64>,
+        requested_at: DateTime<Utc>,
     ) {
         if model_id.is_empty() {
             return;
@@ -337,7 +339,7 @@ impl EngineState {
             .unwrap_or_default();
         let resolved_cost = explicit_cost_usd
             .filter(|usd| usd.is_finite() && *usd >= 0.0)
-            .or_else(|| estimate_cost_for_model(provider_kind, model_id, &usage));
+            .or_else(|| estimate_cost_for_model_at(provider_kind, model_id, &usage, requested_at));
 
         let cached_event = self.cost_cache.lock().ok().and_then(|mut guard| {
             let cache = guard.as_mut()?;
@@ -347,8 +349,15 @@ impl EngineState {
             {
                 return None;
             }
-            for summary in cache.summaries.values_mut() {
-                summary.add_entry(provider_kind, model_id, usage, resolved_cost);
+            let as_of = cache.as_of;
+            for (&period, summary) in &mut cache.summaries {
+                // A reply started just before midnight on the 1st belongs to the old month.
+                if period
+                    .since(as_of)
+                    .is_none_or(|start| requested_at >= start)
+                {
+                    summary.add_entry(provider_kind, model_id, usage, resolved_cost);
+                }
             }
             let summary = cache.summaries.get(&active_period)?.clone();
             let monthly_summary = cache.summaries.get(&CostPeriod::ThisMonth)?.clone();
@@ -376,7 +385,7 @@ impl EngineState {
             message.provider_id,
             message.model_id.as_deref(),
         ) {
-            self.record_incremental_cost(provider_kind, model_id, usage, None)
+            self.record_incremental_cost(provider_kind, model_id, usage, None, message.created_at)
                 .await;
         }
     }
@@ -396,6 +405,7 @@ impl EngineState {
                     &record.model_id,
                     record.usage,
                     record.cost_usd,
+                    record.occurred_at,
                 )
                 .await;
             }

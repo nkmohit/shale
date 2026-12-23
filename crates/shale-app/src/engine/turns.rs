@@ -430,9 +430,9 @@ pub(super) fn resolve_cancelled_usage(
     }
 }
 
-/// Records a stopped or failed reply whose conversation was deleted mid-stream. There
+/// Records a finished, stopped or failed reply whose conversation was deleted mid-stream. There
 /// is no message row left to carry its usage, but the tokens were still billed.
-async fn record_discarded_usage(
+pub(super) async fn record_discarded_usage(
     state: &Arc<EngineState>,
     message: &Message,
     usage: Option<TokenUsage>,

@@ -1,4 +1,5 @@
-//! Usage ledger: one row per billed request, kept after its chat is deleted.
+//! Usage ledger: one row per chat reply (including its tool rounds) or other billed
+//! request, kept after its chat is deleted.
 //!
 //! Rows hold only source, provider, model, time, token counts, and cost. They
 //! carry no reference to a conversation, message, or Arena session. Those rows
