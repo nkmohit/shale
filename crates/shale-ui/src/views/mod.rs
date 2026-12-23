@@ -2219,23 +2219,41 @@ impl ShaleRootView {
     }
 
     /// Restores built-in presets to their shipped defaults without removing custom presets.
-    pub(crate) fn reset_builtin_presets(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn reset_builtin_presets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let builtins = builtin_presets();
         for builtin in &builtins {
-            if let Some(existing) = self.state.presets.iter_mut().find(|p| p.id == builtin.id) {
-                *existing = builtin.clone();
-            } else {
-                self.state.presets.push(builtin.clone());
-            }
+            self.state.store_preset(builtin.clone());
             self.emit_command(AppCommand::SavePreset {
                 preset: builtin.clone(),
             });
         }
+        self.sync_model_param_widgets(window, cx);
+        self.persist_preferences();
         self.state.push_notification(
             NotificationLevel::Success,
             "Built-in presets restored",
             format!("Restored {} default presets.", builtins.len()),
         );
+        cx.notify();
+    }
+
+    /// Deletes a preset. If it was active, its prompt and parameters stop applying as well.
+    pub(crate) fn delete_preset(
+        &mut self,
+        preset_id: PresetId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_active = self.state.active_preset_id == Some(preset_id);
+        self.state.remove_preset(preset_id);
+        if self.editing_preset_id == Some(preset_id) {
+            self.editing_preset_id = None;
+        }
+        self.emit_command(AppCommand::DeletePreset { preset_id });
+        if was_active {
+            self.sync_model_param_widgets(window, cx);
+            self.persist_preferences();
+        }
         cx.notify();
     }
 
@@ -2385,12 +2403,12 @@ impl ShaleRootView {
             hotkey_slot: self.preset_editor_hotkey_slot,
         };
 
-        if let Some(existing) = self.state.presets.iter_mut().find(|p| p.id == preset_id) {
-            *existing = preset.clone();
-        } else {
-            self.state.presets.push(preset.clone());
-        }
+        self.state.store_preset(preset.clone());
         self.emit_command(AppCommand::SavePreset { preset });
+        if self.state.active_preset_id == Some(preset_id) {
+            self.sync_model_param_widgets(window, cx);
+            self.persist_preferences();
+        }
         self.reset_preset_editor(window, cx);
         self.state.push_notification(
             NotificationLevel::Success,
@@ -2485,7 +2503,12 @@ impl ShaleRootView {
             default_provider: Some(self.state.active_provider),
             default_model: Some(self.state.active_model_id.clone()),
             default_params: self.state.model_params.clone(),
-            enabled_mcp_servers: Vec::new(),
+            // An empty list would give the copy the tools of every server.
+            enabled_mcp_servers: self
+                .state
+                .active_preset()
+                .map(|p| p.enabled_mcp_servers.clone())
+                .unwrap_or_default(),
             hotkey_slot: None,
         };
         let pid = preset.id;

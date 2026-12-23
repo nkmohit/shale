@@ -743,6 +743,8 @@ pub enum AppCommand {
     SavePromptTemplate { template: PromptTemplate },
     /// Deletes a reusable prompt template by command or slug (e.g. `"/review"` or `"review"`).
     DeletePromptTemplate { command: String },
+    /// Adds back the built-in prompt templates that were deleted, leaving all others unchanged.
+    RestoreBuiltinPromptTemplates,
     /// Increments the persisted usage counter for a prompt template.
     RecordPromptTemplateUse { command: String },
     /// Imports prompt templates from a versioned JSON payload.

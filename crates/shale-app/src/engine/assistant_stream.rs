@@ -23,6 +23,7 @@ use super::mcp::{
 };
 use super::streaming::ActiveStreamGuard;
 use super::titles::maybe_spawn_background_auto_title;
+use super::tool_scope::{PendingToolScope, ToolScope};
 use super::turns::{combine_usage, finalize_cancelled, persist_and_emit_stream_error};
 use super::{EngineState, FILTERED_TOOL_CALL_REASON, TRUNCATED_TOOL_CALL_REASON};
 
@@ -35,6 +36,8 @@ pub(super) struct AssistantStreamParams {
     pub(super) model_id: String,
     pub(super) params: ModelParams,
     pub(super) use_knowledge: bool,
+    /// Preset lookup that limits this turn's MCP tools.
+    pub(super) tool_scope: PendingToolScope,
 }
 
 async fn checkpoint_stream_progress(
@@ -128,6 +131,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         model_id,
         mut params,
         use_knowledge,
+        tool_scope,
     } = req;
     let message_id = assistant_msg.id;
     let cancel = state.shutdown.child_token();
@@ -238,6 +242,12 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         let mut replay_state: HashMap<String, Value> = HashMap::new();
         let mut last_persist = Instant::now();
         let max_rounds = state.config.max_tool_rounds.max(1);
+        let tool_scope = tokio::select! {
+            biased;
+            // The cancelled turn is finalized below, before any tool is offered.
+            _ = cancel.cancelled() => ToolScope::Unreadable,
+            scope = tool_scope.resolve() => scope,
+        };
         let tool_output_budget = state.config.tool_output_budget.unwrap_or_else(|| {
             ToolOutputBudget::for_context_window(state.cached_context_window(
                 effective_provider_id,
@@ -277,7 +287,10 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 );
             }
 
-            let tools = state.mcp.tools();
+            let mut tools = state.mcp.tools();
+            if !tools.is_empty() {
+                tools = tool_scope.filter(&state, tools).await;
+            }
             let prompt_reuse = if has_turn_only_context {
                 PromptReuse::Turn {
                     stable_system_bytes,
@@ -720,6 +733,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 message_id,
                 round_span,
                 chat_req: &chat_req,
+                tool_scope: &tool_scope,
                 cancel: &cancel,
                 suppress_events: &suppress_events,
                 persist_lock: &persist_lock,

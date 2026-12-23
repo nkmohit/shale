@@ -20,10 +20,34 @@ pub struct AssistantPreset {
     pub default_provider: Option<ProviderKind>,
     pub default_model: Option<String>,
     pub default_params: ModelParams,
+    /// IDs of the MCP servers whose tools requests may use. Empty means no restriction: every
+    /// enabled server. See [`Self::allows_mcp_server`].
     #[serde(default)]
     pub enabled_mcp_servers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hotkey_slot: Option<u8>,
+}
+
+impl AssistantPreset {
+    /// Returns whether requests made with this preset may use tools of `server_id`.
+    ///
+    /// Binding no server leaves the preset unrestricted. A bound server that was removed
+    /// still counts as a binding, so its removal never opens up the others.
+    #[must_use]
+    pub fn allows_mcp_server(&self, server_id: &str) -> bool {
+        self.enabled_mcp_servers.is_empty()
+            || self.enabled_mcp_servers.iter().any(|id| id == server_id)
+    }
+
+    /// Parameters that selecting this preset applies, including its system prompt.
+    #[must_use]
+    pub fn applied_params(&self) -> ModelParams {
+        let mut params = self.default_params.clone();
+        if params.system_prompt.is_none() && !self.system_prompt.is_empty() {
+            params.system_prompt = Some(self.system_prompt.clone());
+        }
+        params
+    }
 }
 
 /// Returns the deterministic built-in assistant presets shipped with Shale.

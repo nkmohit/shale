@@ -139,6 +139,35 @@ impl Store {
         self.with_tx(|tx| upsert_prompt_template_tx(tx, template))
     }
 
+    /// Adds back the built-in templates whose id is missing and returns how many were added.
+    ///
+    /// Edited built-ins and custom templates are left alone. A built-in whose command now
+    /// belongs to another template is skipped and listed in the second value.
+    pub fn restore_builtin_prompt_templates(&self) -> StoreResult<(usize, Vec<String>)> {
+        self.with_tx(|tx| {
+            let mut restored = 0;
+            let mut skipped = Vec::new();
+            for template in shale_core::builtin_prompt_templates() {
+                let (id_exists, command_taken): (bool, bool) = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM prompt_templates WHERE id = ?1),
+                            EXISTS(SELECT 1 FROM prompt_templates WHERE slug = ?2)",
+                    params![template.id, template.slug().trim().to_ascii_lowercase()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                if id_exists {
+                    continue;
+                }
+                if command_taken {
+                    skipped.push(template.command);
+                    continue;
+                }
+                upsert_prompt_template_tx(tx, &template)?;
+                restored += 1;
+            }
+            Ok((restored, skipped))
+        })
+    }
+
     /// Deletes a prompt template by command (e.g. `"/review"`) or slug (`"review"`).
     /// Returns `false` if absent.
     pub fn delete_prompt_template(&self, command_or_slug: &str) -> StoreResult<bool> {

@@ -8,7 +8,7 @@ Shale includes a native Rust MCP client (`shale-mcp`) supporting both **stdio** 
 
 ## Configuring MCP Servers
 
-Manage servers from **Settings → MCP Servers** or toggle enabled servers per session from the right **Inspector** (`⌘I` / `Ctrl+I`). You can also import existing MCP server configurations directly in **Settings → MCP Servers** via one-click buttons for **Claude Desktop**, **Cursor**, **VS Code**, and **Zed**, or by entering a custom JSON path (**Import file** / **Settings → Data → Import External IDE / App Config**). Servers can also be bound to an [Assistant Preset](KEYBINDINGS.md#assistant-presets) via `AssistantPreset.enabled_mcp_servers`.
+Manage servers from **Settings → MCP Servers** or toggle enabled servers per session from the right **Inspector** (`⌘I` / `Ctrl+I`). You can also import existing MCP server configurations directly in **Settings → MCP Servers** via one-click buttons for **Claude Desktop**, **Cursor**, **VS Code**, and **Zed**, or by entering a custom JSON path (**Import file** / **Settings → Data → Import External IDE / App Config**).
 
 Importing never replaces a server you already have. If an imported server's id is taken, it is added under the next free id (`github` becomes `github-2`) and a warning names it. Imported servers never reuse stored secrets or saved **Always allow** approvals: an empty `env` or `headers` value means no secret. Importing an unchanged definition again adds nothing.
 
@@ -75,6 +75,18 @@ Shale enforces the strict MCP initialization sequence:
 3. Client sends `notifications/initialized`.
 4. If the server advertises `capabilities.tools`, Shale paginates `tools/list` (`cursor` / `nextCursor`) and automatically refreshes whenever the server emits `notifications/tools/list_changed`.
 5. Server-to-client `ping` requests receive an immediate empty result; unsupported server requests receive JSON-RPC error `-32601` (`Method not found`) so servers never hang waiting for a reply.
+
+---
+
+## Binding Servers to a Preset
+
+An [Assistant Preset](KEYBINDINGS.md#assistant-presets) can limit which servers a chat may use. Select them under **Settings → Presets → Bound MCP servers** (`AssistantPreset.enabled_mcp_servers`):
+
+- **No server selected** (every built-in preset): the preset sets no limit, and the model gets the tools of every enabled server.
+- **One or more servers selected**: the model gets only the tools of those servers. Shale checks again after a call is approved and before it is sent, so a server that you unbind while a reply is running is not called, even if the tool has an **Always allow** grant.
+- **A selected server that you later delete** still counts. The preset does not fall back to the other servers until you unbind the deleted one.
+
+The preset that is active when you send the message applies to the whole reply. With no active preset, every enabled server is available. Arena and Quick Ask answers do not use MCP tools. A Quick Ask prompt that continues as a chat follows the active preset.
 
 ---
 

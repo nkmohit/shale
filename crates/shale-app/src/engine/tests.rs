@@ -958,6 +958,7 @@ async fn assert_next_send_keeps_reply(
             model_id: "mock-model".into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            tool_scope: state.request_tool_scope(),
         },
     )
     .await;
@@ -1161,6 +1162,7 @@ async fn silent_server_ends_chat_arena_and_quick_ask_at_the_preferred_header_dea
             model_id: "local".into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            tool_scope: state.request_tool_scope(),
         },
     )
     .await;

@@ -2947,19 +2947,8 @@ impl ShaleRootView {
                                 .icon(IconName::Delete)
                                 .accessibility_label(format!("Delete preset {}", preset.name))
                                 .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.state.presets.retain(|pr| pr.id != pid);
-                                        if this.state.active_preset_id == Some(pid) {
-                                            this.state.active_preset_id =
-                                                this.state.presets.first().map(|pr| pr.id);
-                                        }
-                                        if this.editing_preset_id == Some(pid) {
-                                            this.editing_preset_id = None;
-                                        }
-                                        this.emit_command(AppCommand::DeletePreset {
-                                            preset_id: pid,
-                                        });
-                                        cx.notify();
+                                    move |this, _, window, cx| {
+                                        this.delete_preset(pid, window, cx);
                                     },
                                 )),
                             ),
@@ -3094,8 +3083,20 @@ impl ShaleRootView {
             );
         }
 
-        // Bound MCP servers toggle pills
-        let mcp_binding_row = (!self.state.mcp_servers.is_empty()).then(|| {
+        // Bound MCP servers toggle pills. A bound server that was removed keeps its pill, because
+        // it still restricts the preset until the user unbinds it.
+        let mut bindable_servers: Vec<(String, String)> = self
+            .state
+            .mcp_servers
+            .iter()
+            .map(|(cfg, _)| (cfg.id.clone(), cfg.name.clone()))
+            .collect();
+        for id in &self.preset_editor_mcp_servers {
+            if !bindable_servers.iter().any(|(known, _)| known == id) {
+                bindable_servers.push((id.clone(), format!("{id} (removed)")));
+            }
+        }
+        let mcp_binding_row = (!bindable_servers.is_empty()).then(|| {
             let mut row = h_flex()
                 .w_full()
                 .min_w_0()
@@ -3108,15 +3109,14 @@ impl ShaleRootView {
                         .text_color(p.muted_foreground)
                         .child("Bound MCP servers:"),
                 );
-            for (idx, (cfg, _)) in self.state.mcp_servers.iter().enumerate() {
-                let server_id = cfg.id.clone();
+            for (idx, (server_id, name)) in bindable_servers.into_iter().enumerate() {
                 let is_bound = self.preset_editor_mcp_servers.contains(&server_id);
                 row = row.child(
                     Button::new(SharedString::from(format!("settings-preset-mcp-{idx}")))
                         .outline()
                         .xsmall()
                         .selected(is_bound)
-                        .label(cfg.name.clone())
+                        .label(name)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(pos) = this
                                 .preset_editor_mcp_servers
@@ -3131,7 +3131,20 @@ impl ShaleRootView {
                         })),
                 );
             }
-            row
+            v_flex().w_full().min_w_0().gap(px(4.)).child(row).child(
+                div()
+                    .id("settings-preset-mcp-hint")
+                    .test_support()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(11.))
+                    .text_color(p.tertiary)
+                    .child(if self.preset_editor_mcp_servers.is_empty() {
+                        "None selected: chats with this preset can use the tools of every enabled MCP server."
+                    } else {
+                        "Chats with this preset can use only the tools of the selected servers."
+                    }),
+            )
         });
 
         let editing_title = if self.editing_preset_id.is_some() {
@@ -3364,7 +3377,7 @@ impl ShaleRootView {
                         .text_size(px(11.5))
                         .text_color(p.warning_on_tint)
                         .child(format!(
-                            "Hotkey slot {slot} is already assigned to \"{other_name}\"."
+                            "Hotkey slot {slot} is already assigned to \"{other_name}\". Saving moves it to this preset."
                         )),
                 )
             })
@@ -3439,8 +3452,8 @@ impl ShaleRootView {
                                     .ghost()
                                     .xsmall()
                                     .label("Reset Built-ins")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.reset_builtin_presets(cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.reset_builtin_presets(window, cx);
                                     })),
                             ),
                     ),
@@ -3944,11 +3957,30 @@ impl ShaleRootView {
             .w_full()
             .min_w_0()
             .gap(px(12.))
-            .child(settings_page_heading(
-                "Prompt Library",
-                "Reusable `/` slash-command templates with {{variable|default=...}} parameters and JSON sync.",
-                p,
-            ))
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .flex_wrap()
+                    .child(settings_page_heading(
+                        "Prompt Library",
+                        "Reusable `/` slash-command templates with {{variable|default=...}} parameters and JSON sync.",
+                        p,
+                    ))
+                    .child(
+                        Button::new("settings-restore-builtin-prompts-btn")
+                            .ghost()
+                            .xsmall()
+                            .label("Restore Built-ins")
+                            .tooltip("Add back deleted built-in prompts. Other prompts do not change.")
+                            .on_click(cx.listener(|this, _, _, _| {
+                                this.emit_command(AppCommand::RestoreBuiltinPromptTemplates);
+                            })),
+                    ),
+            )
             .child(editor_card)
             .child(json_io_card)
             .child(list)

@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
 use super::titles::derive_conversation_title;
+use super::tool_scope::PendingToolScope;
 use super::*;
 
 pub(super) struct QuickAskRun {
@@ -309,6 +310,7 @@ pub(super) struct PromoteQuickAskRequest {
     pub(super) model_id: String,
     pub(super) usage: Option<TokenUsage>,
     pub(super) latency: Option<ResponseLatency>,
+    pub(super) tool_scope: PendingToolScope,
 }
 
 pub(super) async fn handle_promote_quick_ask(
@@ -323,6 +325,7 @@ pub(super) async fn handle_promote_quick_ask(
         model_id,
         usage,
         latency,
+        tool_scope,
     } = req;
     let store = Arc::clone(&state.store);
     let should_stream = response.trim().is_empty();
@@ -389,6 +392,7 @@ pub(super) async fn handle_promote_quick_ask(
                         model_id,
                         params,
                         use_knowledge: false,
+                        tool_scope,
                     },
                 );
             } else {

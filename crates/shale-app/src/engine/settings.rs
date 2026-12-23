@@ -200,6 +200,43 @@ pub(super) async fn handle_delete_prompt_template(state: &Arc<EngineState>, comm
     }
 }
 
+pub(super) async fn handle_restore_builtin_prompt_templates(state: &Arc<EngineState>) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || store.restore_builtin_prompt_templates()).await {
+        Ok(Ok((restored, skipped))) => {
+            state.emit_prompt_templates_updated().await;
+            let mut message = match restored {
+                0 => "No built-in prompts were missing.".to_owned(),
+                1 => "Restored 1 built-in prompt.".to_owned(),
+                count => format!("Restored {count} built-in prompts."),
+            };
+            let level = if skipped.is_empty() {
+                NotificationLevel::Success
+            } else {
+                if restored == 0 {
+                    message.clear();
+                } else {
+                    message.push(' ');
+                }
+                message.push_str(&format!(
+                    "Not restored, because other prompts use these commands: {}.",
+                    skipped.join(", ")
+                ));
+                NotificationLevel::Warning
+            };
+            state.notify(level, "Built-in Prompts", message);
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Prompt Restore Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "restore built-in prompts panicked"),
+    }
+}
+
 pub(super) async fn handle_record_prompt_template_use(state: &Arc<EngineState>, command: String) {
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || store.record_prompt_template_use(&command)).await {

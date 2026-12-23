@@ -1855,6 +1855,9 @@ pub struct ShaleUiState {
     pub last_external_config_import: Option<(String, usize, usize)>,
     pub presets: Vec<AssistantPreset>,
     pub active_preset_id: Option<PresetId>,
+    /// `false` until the engine has sent the stored presets. `presets` holds the shipped
+    /// defaults before that, which must not count as an earlier version of the stored ones.
+    presets_hydrated: bool,
     pub prompt_library: PromptLibrary,
     pub mcp_servers: Vec<(McpServerConfig, McpServerStatus)>,
     pub mcp_tools: Vec<McpToolSpec>,
@@ -2025,6 +2028,7 @@ impl Default for ShaleUiState {
             last_external_config_import: None,
             presets,
             active_preset_id,
+            presets_hydrated: false,
             prompt_library: PromptLibrary::with_defaults(),
             mcp_servers: Vec::new(),
             mcp_tools: Vec::new(),
@@ -2727,12 +2731,18 @@ impl ShaleUiState {
         self.presets.iter().find(|p| p.id == id)
     }
 
-    /// Counts total tools exposed across enabled and connected MCP servers.
+    /// Counts the tools that a message sent now can use: those of enabled and connected MCP
+    /// servers that the active preset allows.
     #[must_use]
     pub fn connected_mcp_tool_count(&self) -> usize {
         self.mcp_servers
             .iter()
-            .filter(|(cfg, _)| cfg.enabled)
+            .filter(|(cfg, _)| {
+                cfg.enabled
+                    && self
+                        .active_preset()
+                        .is_none_or(|preset| preset.allows_mcp_server(&cfg.id))
+            })
             .map(|(_, status)| match status {
                 McpServerStatus::Connected { tool_count } => *tool_count,
                 _ => 0,
@@ -2831,11 +2841,115 @@ impl ShaleUiState {
         if let Some(model) = &preset.default_model {
             self.active_model_id = model.clone();
         }
-        self.model_params = preset.default_params.clone();
-        if self.model_params.system_prompt.is_none() && !preset.system_prompt.is_empty() {
-            self.model_params.system_prompt = Some(preset.system_prompt.clone());
-        }
+        self.model_params = preset.applied_params();
         self.sync_quick_ask_model();
+    }
+
+    /// Stores a new or edited preset. An edit of the active preset takes effect at once, and
+    /// the preset's hotkey slot is taken from any other preset, as the engine does on save.
+    pub fn store_preset(&mut self, preset: AssistantPreset) {
+        if let Some(slot) = preset.hotkey_slot {
+            for other in &mut self.presets {
+                if other.id != preset.id && other.hotkey_slot == Some(slot) {
+                    other.hotkey_slot = None;
+                }
+            }
+        }
+        let Some(stored) = self.presets.iter_mut().find(|p| p.id == preset.id) else {
+            self.presets.push(preset);
+            return;
+        };
+        let previous = std::mem::replace(stored, preset.clone());
+        if self.active_preset_id == Some(preset.id) {
+            self.reapply_edited_preset(&previous, &preset);
+        }
+    }
+
+    /// Removes a preset. If it was active, no preset is active afterwards, and its prompt and
+    /// parameters are no longer sent.
+    pub fn remove_preset(&mut self, preset_id: PresetId) {
+        let Some(index) = self.presets.iter().position(|p| p.id == preset_id) else {
+            return;
+        };
+        let removed = self.presets.remove(index);
+        if self.active_preset_id == Some(preset_id) {
+            self.active_preset_id = None;
+            self.replace_preset_params(&removed.applied_params(), &ModelParams::default());
+        }
+    }
+
+    /// Moves the live model and parameters from one version of the active preset to the next.
+    /// Values the user changed since selecting the preset stay as they are.
+    fn reapply_edited_preset(&mut self, previous: &AssistantPreset, edited: &AssistantPreset) {
+        let live_params = self.model_params.clone();
+        let live_model = (
+            self.active_provider_id,
+            self.active_provider,
+            self.active_model_id.clone(),
+        );
+        let model_edited = previous.default_provider != edited.default_provider
+            || previous.default_model != edited.default_model;
+        let model_overridden = previous
+            .default_provider
+            .is_some_and(|provider| provider != self.active_provider)
+            || previous
+                .default_model
+                .as_ref()
+                .is_some_and(|model| *model != self.active_model_id);
+
+        self.apply_preset(edited);
+        if !model_edited || model_overridden {
+            (
+                self.active_provider_id,
+                self.active_provider,
+                self.active_model_id,
+            ) = live_model;
+            self.sync_quick_ask_model();
+        }
+        self.model_params = live_params;
+        self.replace_preset_params(&previous.applied_params(), &edited.applied_params());
+    }
+
+    /// Replaces each live parameter that still has its value from `previous` with `next`.
+    fn replace_preset_params(&mut self, previous: &ModelParams, next: &ModelParams) {
+        let live = &mut self.model_params;
+        if live.temperature == previous.temperature {
+            live.temperature = next.temperature;
+        }
+        if live.top_p == previous.top_p {
+            live.top_p = next.top_p;
+        }
+        if live.max_tokens == previous.max_tokens {
+            live.max_tokens = next.max_tokens;
+        }
+        if live.reasoning_effort == previous.reasoning_effort {
+            live.reasoning_effort = next.reasoning_effort;
+        }
+        let trimmed = |prompt: &Option<String>| prompt.as_deref().unwrap_or("").trim().to_owned();
+        if trimmed(&live.system_prompt) == trimmed(&previous.system_prompt) {
+            live.system_prompt.clone_from(&next.system_prompt);
+        }
+    }
+
+    /// Takes over the stored presets, including edits and deletions made in another window.
+    fn replace_presets(
+        &mut self,
+        presets: Vec<AssistantPreset>,
+        active_preset_id: Option<PresetId>,
+    ) {
+        if std::mem::replace(&mut self.presets_hydrated, true)
+            && let Some(previous) = self.active_preset().cloned()
+        {
+            match presets.iter().find(|p| p.id == previous.id) {
+                Some(stored) if active_preset_id == Some(previous.id) && *stored != previous => {
+                    self.reapply_edited_preset(&previous, stored);
+                }
+                Some(_) => {}
+                None => self.remove_preset(previous.id),
+            }
+        }
+        self.presets = presets;
+        self.active_preset_id = active_preset_id;
     }
 
     /// Enters Edit & Branch mode for `target_id`, staging its attachments and setting the
@@ -3457,8 +3571,7 @@ impl ShaleUiState {
                 presets,
                 active_preset_id,
             } => {
-                self.presets = presets;
-                self.active_preset_id = active_preset_id;
+                self.replace_presets(presets, active_preset_id);
                 effect.sync_model_params = true;
             }
             CoreEvent::PromptTemplatesUpdated { templates } => {

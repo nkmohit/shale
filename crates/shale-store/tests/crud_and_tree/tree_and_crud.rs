@@ -402,6 +402,66 @@ fn recover_interrupted_messages_up_to_respects_seq_cutoff() {
 }
 
 #[test]
+fn saving_a_preset_on_a_taken_hotkey_slot_moves_the_slot_591() {
+    let store = mem_store();
+    let mut holder = store.list_presets().unwrap()[0].clone();
+    assert_eq!(holder.hotkey_slot, Some(1));
+    // An edit that the window saving the other preset has not seen yet.
+    holder.system_prompt = "Newer prompt".into();
+    store.upsert_preset(&holder).unwrap();
+
+    let mut taker = store.list_presets().unwrap()[2].clone();
+    taker.hotkey_slot = Some(1);
+    store.upsert_preset(&taker).unwrap();
+
+    let on_slot: Vec<_> = store
+        .list_presets()
+        .unwrap()
+        .into_iter()
+        .filter(|p| p.hotkey_slot == Some(1))
+        .map(|p| p.id)
+        .collect();
+    assert_eq!(on_slot, [taker.id]);
+    holder.hotkey_slot = None;
+    assert_eq!(store.get_preset(holder.id).unwrap(), holder);
+}
+
+#[test]
+fn restoring_builtin_prompts_adds_only_the_missing_ones_592() {
+    let store = mem_store();
+    let builtin_count = shale_core::builtin_prompt_templates().len();
+    assert!(store.delete_prompt_template("/explain").unwrap());
+    assert!(store.delete_prompt_template("/commit").unwrap());
+
+    let custom = shale_core::PromptTemplate::new("/commit", "My commit", "Write it my way.");
+    store.upsert_prompt_template(&custom).unwrap();
+    let mut edited = store.get_prompt_template("/review").unwrap();
+    edited.body = "Edited review".into();
+    store.upsert_prompt_template(&edited).unwrap();
+
+    let (restored, skipped) = store.restore_builtin_prompt_templates().unwrap();
+    assert_eq!((restored, skipped), (1, vec!["/commit".to_owned()]));
+
+    let explain = store.get_prompt_template("/explain").unwrap();
+    assert_eq!(explain.id, "builtin:explain");
+    assert!(explain.is_builtin);
+    assert_eq!(
+        store.get_prompt_template("/commit").unwrap().body,
+        custom.body
+    );
+    assert_eq!(
+        store.get_prompt_template("/review").unwrap().body,
+        "Edited review"
+    );
+    assert_eq!(store.list_prompt_templates().unwrap().len(), builtin_count);
+    assert_eq!(
+        store.restore_builtin_prompt_templates().unwrap().0,
+        0,
+        "a second restore has nothing to add"
+    );
+}
+
+#[test]
 fn presets_providers_arena_and_settings_crud() {
     let store = mem_store();
 

@@ -15,6 +15,7 @@ use shale_providers::ChatRequest;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
+use super::tool_scope::ToolScope;
 use super::*;
 
 pub(super) fn upsert_tool_call_record(list: &mut Vec<ToolCallRecord>, record: ToolCallRecord) {
@@ -158,6 +159,7 @@ pub(super) struct ToolRoundContext<'a> {
     pub(super) message_id: MessageId,
     pub(super) round_span: (u32, usize, usize),
     pub(super) chat_req: &'a ChatRequest,
+    pub(super) tool_scope: &'a ToolScope,
     pub(super) cancel: &'a CancellationToken,
     pub(super) suppress_events: &'a AtomicBool,
     pub(super) persist_lock: &'a AsyncMutex<()>,
@@ -313,6 +315,10 @@ pub(super) async fn execute_round_tool_calls(
                     break;
                 }
 
+                // Approval can take minutes, and the preset may have been edited since the
+                // tools were offered, so its bindings are checked again once approved.
+                let server_id = tool_ref.server_id.as_str();
+                let scope_check = ctx.tool_scope.check_call(state, server_id);
                 let completed = tokio::select! {
                     _ = ctx.cancel.cancelled() => {
                         // Dropping `await_and_execute` already ran. If
@@ -328,7 +334,7 @@ pub(super) async fn execute_round_tool_calls(
                             generation_stopped_record(&assistant_msg.tool_calls[idx])
                         }
                     }
-                    res = state.mcp.await_and_execute(tc_id, DEFAULT_CALL_TIMEOUT) => {
+                    res = state.mcp.await_and_execute_if(tc_id, DEFAULT_CALL_TIMEOUT, scope_check) => {
                         match res {
                             Ok(finished) => finished,
                             Err(err) => {

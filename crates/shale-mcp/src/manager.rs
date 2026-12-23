@@ -1,6 +1,6 @@
 //! Multi-server MCP manager with an explicit tool-call approval gate.
 //!
-//! `tools/call` is only ever dispatched from [`McpManager::await_and_execute`],
+//! `tools/call` is only ever dispatched from [`McpManager::await_and_execute_if`],
 //! after the exact [`ToolCallId`] has gone through `Pending → Approved` in the
 //! [`ApprovalGate`].
 
@@ -861,6 +861,19 @@ impl McpManager {
         tool_call_id: ToolCallId,
         timeout: Duration,
     ) -> Result<ToolCallRecord, ApprovalError> {
+        self.await_and_execute_if(tool_call_id, timeout, std::future::ready(Ok(())))
+            .await
+    }
+
+    /// Like [`Self::await_and_execute`], but runs `permit` once the call is approved and before
+    /// anything is sent. `Err(reason)` returns the call as denied with that reason, whether the
+    /// user or an `Always allow` grant approved it.
+    pub async fn await_and_execute_if(
+        &self,
+        tool_call_id: ToolCallId,
+        timeout: Duration,
+        permit: impl Future<Output = Result<(), String>>,
+    ) -> Result<ToolCallRecord, ApprovalError> {
         let gate = &self.inner.gate;
         let receiver = gate.take_receiver(tool_call_id)?;
         let mut guard = DiscardOnDrop {
@@ -878,6 +891,13 @@ impl McpManager {
                 guard.armed = false;
                 return Ok(record);
             }
+        }
+        if let Err(reason) = permit.await {
+            let record = gate
+                .finish_refused(tool_call_id, &reason)
+                .ok_or(ApprovalError::UnknownToolCall(tool_call_id))?;
+            guard.armed = false;
+            return Ok(record);
         }
         // Authorization is re-checked under the lock right before dispatch.
         let (record, auto_approved_schema) = gate.authorize_execution_with_schema(tool_call_id)?;

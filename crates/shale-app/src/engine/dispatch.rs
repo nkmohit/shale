@@ -42,8 +42,8 @@ use super::scheduler::{BackgroundTaskKey, LaneKey};
 use super::settings::{
     dispatch_hotkey_command, handle_check_for_updates, handle_delete_preset,
     handle_delete_prompt_template, handle_import_prompt_templates, handle_import_zed_theme,
-    handle_record_prompt_template_use, handle_save_preferences, handle_save_preset,
-    handle_save_prompt_template, handle_select_preset,
+    handle_record_prompt_template_use, handle_restore_builtin_prompt_templates,
+    handle_save_preferences, handle_save_preset, handle_save_prompt_template, handle_select_preset,
 };
 use super::streaming::dispatch_stop_generation;
 use super::titles::handle_regenerate_title;
@@ -70,6 +70,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             params,
             use_knowledge,
         } => {
+            let tool_scope = state.request_tool_scope();
             let s = Arc::clone(state);
             state.enqueue_conversation_task(conversation_id, async move {
                 handle_send_message(
@@ -84,6 +85,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                         model_id,
                         params,
                         use_knowledge,
+                        tool_scope,
                     },
                 )
                 .await;
@@ -101,6 +103,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             use_knowledge,
         } => {
             state.next_selection_seq();
+            let tool_scope = state.request_tool_scope();
             let s = Arc::clone(state);
             state.enqueue_conversation_task(conversation_id, async move {
                 handle_edit_and_branch(
@@ -115,6 +118,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                         model_id,
                         params,
                         use_knowledge,
+                        tool_scope,
                     },
                 )
                 .await;
@@ -130,6 +134,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             use_knowledge,
         } => {
             state.next_selection_seq();
+            let tool_scope = state.request_tool_scope();
             let s = Arc::clone(state);
             state.enqueue_conversation_task(conversation_id, async move {
                 handle_regenerate(
@@ -142,6 +147,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                         model_id,
                         params,
                         use_knowledge,
+                        tool_scope,
                     },
                 )
                 .await;
@@ -206,6 +212,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             dispatch_cancel_quick_ask(state, None);
             state.next_selection_seq();
             let conv_id = conversation_id.unwrap_or_else(ConversationId::new);
+            let tool_scope = state.request_tool_scope();
             let s = Arc::clone(state);
             state.enqueue_conversation_task(conv_id, async move {
                 handle_promote_quick_ask(
@@ -218,6 +225,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                         model_id,
                         usage,
                         latency,
+                        tool_scope,
                     },
                 )
                 .await;
@@ -594,6 +602,12 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Presets, async move {
                 handle_delete_prompt_template(&s, command).await;
+            });
+        }
+        AppCommand::RestoreBuiltinPromptTemplates => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Presets, async move {
+                handle_restore_builtin_prompt_templates(&s).await;
             });
         }
         AppCommand::RecordPromptTemplateUse { command } => {

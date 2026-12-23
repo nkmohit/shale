@@ -24,6 +24,7 @@ mod secret_upgrade;
 mod settings;
 mod streaming;
 mod titles;
+mod tool_scope;
 mod tree_cache;
 mod turns;
 
