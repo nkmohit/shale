@@ -9,6 +9,7 @@
 extern crate gpui_kit as gpui;
 
 mod app_lifecycle;
+mod hotkey_router;
 #[cfg(unix)]
 mod termination_signals;
 mod window_bridge;
@@ -34,6 +35,7 @@ use crate::app_lifecycle::quit_on_termination_signal;
 use crate::app_lifecycle::{
     SHALE_BENCH_READY_FILE_ENV, ShutdownCoordinator, bench_ready_file_path, install_quit_hooks,
 };
+use crate::hotkey_router::HotkeyWindowRouter;
 use crate::window_bridge::{
     PrimaryWindowBridgeConfig, SecondaryWindowBridgeConfig, spawn_primary_window_bridge,
     spawn_secondary_window_loop,
@@ -184,6 +186,8 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
             #[cfg(unix)]
             quit_on_termination_signal(cx, &app_shutdown, termination_signal);
 
+            let hotkey_router = HotkeyWindowRouter::default();
+
             spawn_secondary_window_loop(
                 cx,
                 SecondaryWindowBridgeConfig {
@@ -193,6 +197,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                     on_new_window: Arc::clone(&on_new_window),
                     rss_atomic: Arc::clone(&rss_atomic),
                     deferred_secrets: Arc::clone(&deferred_secrets),
+                    hotkey_router: hotkey_router.clone(),
                     ui_stop: app_shutdown.ui_stop_token(),
                 },
             );
@@ -207,6 +212,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                     on_new_window,
                     event_rx: primary_event_rx,
                     hotkey_rx,
+                    hotkey_router,
                     deferred_hotkey_inline,
                     deferred_secrets,
                     rss_atomic,
