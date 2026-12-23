@@ -6,6 +6,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use gpui::App;
 use shale_app::{DeferredHotkeyDaemon, EngineHandle};
 use shale_store::Store;
 use shale_store::secrets::{IntegrityCheckCancel, checkpoint_store_wal};
@@ -22,6 +23,27 @@ const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Maximum grace period to wait for an in-flight background global hotkey
 /// startup thread to settle and unregister cleanly during shutdown.
 const HOTKEY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Longest the UI thread blocks in the GPUI quit callback while the engine drains.
+///
+/// Covers [`ENGINE_DRAIN_TIMEOUT`] plus [`RUNTIME_SHUTDOWN_TIMEOUT`] and leaves
+/// room for the WAL checkpoint, while staying under the roughly 5 s Windows
+/// allows an application to handle `WM_ENDSESSION` before killing it. Only the
+/// hotkey thread join, which runs after all data is persisted, can exceed it.
+const QUIT_CALLBACK_DRAIN_TIMEOUT: Duration = Duration::from_millis(4_500);
+
+/// Extra time for the shutdown worker to report that it has finished.
+const SHUTDOWN_REPORT_MARGIN: Duration = Duration::from_secs(1);
+
+/// Longest a shutdown that is making progress can take: the wait in the quit
+/// callback, then the one in [`ShutdownCoordinator::wait_finished`] after GPUI's
+/// event loop has returned.
+#[cfg(unix)]
+pub(crate) const LONGEST_CLEAN_SHUTDOWN_MILLIS: u128 = QUIT_CALLBACK_DRAIN_TIMEOUT.as_millis()
+    + ENGINE_DRAIN_TIMEOUT.as_millis()
+    + RUNTIME_SHUTDOWN_TIMEOUT.as_millis()
+    + HOTKEY_SHUTDOWN_TIMEOUT.as_millis()
+    + SHUTDOWN_REPORT_MARGIN.as_millis();
 
 /// Environment variable set by `shale-bench compare` to capture exact first-frame
 /// startup readiness without polling window managers or fabricating timers.
@@ -190,10 +212,16 @@ impl ShutdownCoordinator {
 
     /// Blocks until the clean shutdown sequence has finished (bounded safety timeout).
     pub(crate) fn wait_finished(&self) {
-        let max_wait = ENGINE_DRAIN_TIMEOUT
-            + RUNTIME_SHUTDOWN_TIMEOUT
-            + self.hotkey_shutdown_timeout
-            + Duration::from_secs(1);
+        self.wait_finished_for(
+            ENGINE_DRAIN_TIMEOUT
+                + RUNTIME_SHUTDOWN_TIMEOUT
+                + self.hotkey_shutdown_timeout
+                + SHUTDOWN_REPORT_MARGIN,
+        );
+    }
+
+    /// Blocks until the clean shutdown sequence has finished or `max_wait` elapses.
+    fn wait_finished_for(&self, max_wait: Duration) {
         let (lock, cvar) = &self.finished;
         let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
         let deadline = std::time::Instant::now() + max_wait;
@@ -222,6 +250,55 @@ impl ShutdownCoordinator {
         *done = true;
         cvar.notify_all();
     }
+}
+
+/// Registers the GPUI hooks that drain the engine when the last window closes
+/// or the application quits.
+pub(crate) fn install_quit_hooks(cx: &mut App, shutdown: &Arc<ShutdownCoordinator>) {
+    // Trigger clean engine shutdown and app exit immediately when the
+    // last window closes (even when idle with no incoming CoreEvents).
+    let close_shutdown = Arc::clone(shutdown);
+    cx.on_window_closed(move |cx, _window_id| {
+        if cx.windows().is_empty() {
+            close_shutdown.begin_shutdown();
+            cx.quit();
+        }
+    })
+    .detach();
+
+    // The drain must finish inside this callback, not in the future it returns.
+    // GPUI polls that future for only 200 ms, and then `applicationWillTerminate:`
+    // on macOS and `WM_ENDSESSION` on Windows call `exit()` without returning
+    // from `Application::run`. The callback itself has no deadline on any
+    // platform, and by now the application is quitting, so blocking the UI
+    // thread for the bounded drain costs no interactivity.
+    let quit_shutdown = Arc::clone(shutdown);
+    cx.on_app_quit(move |_cx| {
+        quit_shutdown.begin_shutdown();
+        quit_shutdown.wait_finished_for(QUIT_CALLBACK_DRAIN_TIMEOUT);
+        std::future::ready(())
+    })
+    .detach();
+}
+
+/// Quits the application cleanly once `watcher` reports a termination signal.
+#[cfg(unix)]
+pub(crate) fn quit_on_termination_signal(
+    cx: &mut App,
+    shutdown: &Arc<ShutdownCoordinator>,
+    watcher: crate::termination_signals::TerminationSignalReceiver,
+) {
+    let shutdown = Arc::clone(shutdown);
+    cx.spawn(async move |cx| {
+        // An error means the watcher thread is gone, so no signal will arrive.
+        if watcher.await.is_ok() {
+            // `begin_shutdown` must run here, on the main thread, because macOS
+            // hotkey teardown is main-thread-only.
+            shutdown.begin_shutdown();
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
 }
 
 fn execute_clean_shutdown(resources: ShutdownResources) {
@@ -583,6 +660,113 @@ mod tests {
         assert_eq!(controller.stopped_count(), 1);
         assert!(controller.active_bindings().is_empty());
         Ok(())
+    }
+
+    /// GPUI stops waiting for quit futures after 200 ms, and on macOS and at a
+    /// Windows session end the process exits right after that. The engine must
+    /// therefore be drained and the WAL truncated before GPUI polls those futures.
+    #[test]
+    fn app_quit_callback_blocks_until_a_slow_drain_truncated_the_wal() -> anyhow::Result<()> {
+        const DRAIN_DELAY: Duration = Duration::from_millis(700);
+
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("quit_drain.db");
+        let wal_path = dir.path().join("quit_drain.db-wal");
+        let (coord, store) = coordinator_for_quit_test(&db_path)?;
+        store.create_conversation(&shale_core::Conversation::new("Quit Drain Test"))?;
+        assert!(std::fs::metadata(&wal_path)?.len() > 0);
+
+        // The drain waits for every other store reference before it checkpoints,
+        // so holding one stands for a stream or MCP server that is slow to stop.
+        let cx = gpui::TestAppContext::single();
+        let wal_len_after_hook = Arc::new(Mutex::new(None));
+        cx.update(|cx| {
+            install_quit_hooks(cx, &coord);
+            // GPUI calls quit callbacks in order and polls their futures only
+            // afterwards, so this sees what the hook did before the time limit.
+            // The test executor has no time limit of its own to run into.
+            let recorded = Arc::clone(&wal_len_after_hook);
+            let wal_path = wal_path.clone();
+            cx.on_app_quit(move |_cx| {
+                let wal_len = std::fs::metadata(&wal_path).map_or(0, |meta| meta.len());
+                *recorded.lock().unwrap_or_else(|e| e.into_inner()) = Some(wal_len);
+                std::future::ready(())
+            })
+            .detach();
+        });
+        let ui_stop = coord.ui_stop_token();
+        let slow_task = thread::spawn(move || {
+            while !ui_stop.is_cancelled() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            thread::sleep(DRAIN_DELAY);
+            drop(store);
+        });
+
+        let quit_started = std::time::Instant::now();
+        cx.quit();
+        let elapsed = quit_started.elapsed();
+
+        slow_task.join().expect("slow task");
+        coord.wait_finished();
+        assert_eq!(
+            *wal_len_after_hook.lock().unwrap_or_else(|e| e.into_inner()),
+            Some(0),
+            "WAL was not truncated when the quit callback returned"
+        );
+        assert!(elapsed >= DRAIN_DELAY);
+        assert!(elapsed < QUIT_CALLBACK_DRAIN_TIMEOUT);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn termination_signal_starts_shutdown_on_the_main_thread() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (coord, store) = coordinator_for_quit_test(&dir.path().join("signal_quit.db"))?;
+        drop(store);
+        let ui_stop = coord.ui_stop_token();
+
+        let cx = gpui::TestAppContext::single();
+        let (signal_tx, signal_rx) = tokio::sync::oneshot::channel();
+        cx.update(|cx| {
+            install_quit_hooks(cx, &coord);
+            quit_on_termination_signal(cx, &coord, signal_rx);
+        });
+        cx.run_until_parked();
+        assert!(!ui_stop.is_cancelled());
+
+        signal_tx.send(()).expect("signal receiver is alive");
+        cx.run_until_parked();
+        assert!(ui_stop.is_cancelled());
+
+        cx.quit();
+        Ok(())
+    }
+
+    fn coordinator_for_quit_test(
+        db_path: &Path,
+    ) -> anyhow::Result<(Arc<ShutdownCoordinator>, Arc<Store>)> {
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let store = open_store_with_recovery(db_path, Arc::clone(&secrets))?.store;
+        let runtime = RuntimeBuilder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let engine_cfg = EngineConfig {
+            auto_detect_local: false,
+            rss_poll_interval: Duration::from_secs(60),
+            ..EngineConfig::default()
+        };
+        let (handle, _event_rx) =
+            ShaleEngine::spawn_on(runtime.handle(), Arc::clone(&store), secrets, engine_cfg);
+        let (mock_backend, _controller) =
+            shale_app::MockHotkeyBackend::new(shale_app::Platform::Linux);
+        let (mut hotkey_daemon, _hotkey_rx) = HotkeyDaemon::new(Box::new(mock_backend));
+        let outcome = hotkey_daemon.start_with_quick_ask();
+        let deferred_hotkey = DeferredHotkeyDaemon::from_started(hotkey_daemon, outcome);
+        let coord = ShutdownCoordinator::new(handle, deferred_hotkey, runtime, Arc::clone(&store));
+        Ok((coord, store))
     }
 
     #[test]
