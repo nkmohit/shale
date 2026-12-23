@@ -3,10 +3,11 @@
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex};
+use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::{
     App, Bounds, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, point, px,
+    Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, point,
+    prelude::FluentBuilder as _, px,
 };
 use shale_core::{ProviderId, ProviderKind};
 
@@ -26,6 +27,8 @@ pub(crate) struct ProviderSetupTarget {
     pub(crate) provider_id: Option<ProviderId>,
     pub(crate) provider: ProviderKind,
     pub(crate) picker: ModelPickerTarget,
+    /// Offers a new scan for local runtimes, which are otherwise only probed at startup.
+    pub(crate) offer_rescan: bool,
 }
 
 /// Labels the button that opens a provider's card: local runtimes have no key to add.
@@ -101,7 +104,9 @@ impl ShaleRootView {
             provider_id,
             provider,
             picker,
+            offer_rescan,
         } = target;
+        let scanning = self.state.local_discovery_in_progress;
         h_flex()
             .id(SharedString::from(format!("{id_prefix}-provider-setup")))
             .test_support()
@@ -140,6 +145,18 @@ impl ShaleRootView {
                     .gap(px(6.))
                     .items_center()
                     .flex_shrink_0()
+                    .when(offer_rescan, |this| {
+                        this.child(
+                            Button::new(SharedString::from(format!("{id_prefix}-rescan")))
+                                .outline()
+                                .xsmall()
+                                .label(if scanning { "Scanning..." } else { "Rescan" })
+                                .disabled(scanning)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.trigger_local_runtime_discovery(cx);
+                                })),
+                        )
+                    })
                     .child(
                         Button::new(SharedString::from(format!("{id_prefix}-setup-provider")))
                             .outline()

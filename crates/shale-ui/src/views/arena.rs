@@ -1314,16 +1314,26 @@ impl ShaleRootView {
                 .iter()
                 .position(|t| t == first)
                 .unwrap_or(0);
+            let offer_rescan = unready_targets.iter().any(|t| t.provider_kind.is_local());
             arena_composer_card = arena_composer_card.child(self.render_provider_setup_notice(
                 "arena",
-                format!(
-                    "Not ready: {}. Set up every slot's provider or switch its model to run.",
-                    labels.join(", ")
-                ),
+                if offer_rescan {
+                    format!(
+                        "Not ready: {}. Start local runtimes and rescan, set up every slot's \
+                         provider, or switch its model to run.",
+                        labels.join(", ")
+                    )
+                } else {
+                    format!(
+                        "Not ready: {}. Set up every slot's provider or switch its model to run.",
+                        labels.join(", ")
+                    )
+                },
                 ProviderSetupTarget {
                     provider_id: first.provider_id,
                     provider: first.provider_kind,
                     picker: ModelPickerTarget::ArenaSlot(slot_idx),
+                    offer_rescan,
                 },
                 cx,
             ));

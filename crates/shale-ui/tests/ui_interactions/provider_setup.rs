@@ -214,3 +214,36 @@ fn arena_run_is_disabled_until_every_slot_has_a_ready_provider(cx: &mut TestAppC
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn arena_notice_rescans_for_a_local_runtime_started_after_launch(cx: &mut TestAppContext) {
+    let mut state = state_with_keys(&[ProviderKind::OpenAi]);
+    state.mode = AppMode::Arena;
+    state.sync_default_arena_slots();
+    state.arena_slots[0].provider_id = None;
+    state.arena_slots[0].provider_kind = ProviderKind::Ollama;
+    state.arena_slots[0].model_id = "qwen3:8b".into();
+    state.arena_slots_customized = true;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("arena-run-btn").disabled(), Some(true));
+        assert!(
+            window
+                .find("arena-provider-setup")
+                .label()
+                .is_some_and(|label| label.contains("rescan"))
+        );
+        window.click("arena-rescan", cx);
+        assert!(view.read(cx).state().local_discovery_in_progress);
+    })
+    .unwrap();
+    assert!(
+        commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| matches!(c, AppCommand::DiscoverLocalRuntimes))
+    );
+}

@@ -861,6 +861,7 @@ impl ShaleRootView {
                     provider_id: self.state.active_provider_id,
                     provider: self.state.active_provider,
                     picker: ModelPickerTarget::ActiveChat,
+                    offer_rescan: self.state.active_provider.is_local(),
                 },
                 cx,
             ));
