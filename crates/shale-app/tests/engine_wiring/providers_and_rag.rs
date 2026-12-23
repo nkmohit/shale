@@ -286,6 +286,16 @@ async fn retrieved_passages_stay_outside_the_anthropic_prompt_cache() {
     handle
         .send(AppCommand::SaveProviderConfig { config: cfg })
         .unwrap();
+    // Provider and key saves run in separate lanes, so wait for each of them.
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ProvidersUpdated { providers, .. }
+            if providers.iter().any(|p| p.id == provider_id) =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
     handle
         .send(AppCommand::SaveApiKey {
             provider_id: Some(provider_id),
@@ -294,6 +304,13 @@ async fn retrieved_passages_stay_outside_the_anthropic_prompt_cache() {
             api_key: SecretKey::new("sk-ant-test"),
         })
         .unwrap();
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ProvidersUpdated {
+            configured_keys, ..
+        } if configured_keys.contains(&ProviderKind::Anthropic) => Some(()),
+        _ => None,
+    })
+    .await;
     handle
         .send(AppCommand::AddKnowledgeFolder {
             path: kb_dir.path().to_string_lossy().into_owned(),
