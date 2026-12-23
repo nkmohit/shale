@@ -666,6 +666,52 @@ fn unclosed_math_card_wraps_long_text_at_900x600(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn mermaid_subgraphs_and_composite_states_render_titled_containers(cx: &mut TestAppContext) {
+    let mut state = shale_ui::demo_math_mermaid_state();
+    let conv_id = state.active_tree.as_ref().unwrap().conversation().id;
+    let parent_id = state.active_messages().last().map(|m| m.id);
+    let grouped = shale_core::Message::assistant(
+        conv_id,
+        parent_id,
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "Flow:\n\n```mermaid\nflowchart LR\n subgraph api [API Layer]\n A-->B\n end\n subgraph db [DB]\n C\n end\n api --> db\n```\n\nState:\n\n```mermaid\nstateDiagram-v2\n state Running {\n [*] --> Sub\n }\n state split <<fork>>\n Running --> split\n```",
+        MessageStatus::Complete,
+    );
+    if let Some(tree) = &mut state.active_tree {
+        let _ = tree.insert_message(grouped);
+    }
+
+    let (handle, view, _) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        let scroller = view.read(cx).scroller().clone();
+        scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        window.render_frame(cx);
+
+        let label_of = |window: &mut gpui_kit::Window, id: &'static str| {
+            window.find(id).label().map(|label| label.to_string())
+        };
+        assert_eq!(
+            label_of(window, "mermaid-card-r2-b1").as_deref(),
+            Some("Mermaid flowchart · LR (3 nodes · 2 edges · 2 groups)")
+        );
+        assert_eq!(
+            label_of(window, "mermaid-group-r2-b1-0").as_deref(),
+            Some("API Layer")
+        );
+        assert_eq!(
+            label_of(window, "mermaid-group-r2-b1-1").as_deref(),
+            Some("DB")
+        );
+        assert_eq!(
+            label_of(window, "mermaid-group-r2-b3-0").as_deref(),
+            Some("Running")
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn stopped_message_renders_badge_partial_usage_continue_action_and_never_zero_tps(
     cx: &mut TestAppContext,
 ) {
