@@ -11,7 +11,7 @@ use gpui_kit::{
 use crate::state::AppMode;
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, UiFontScale, platform_shortcut, shale_strata_mark,
-    tabular_mono_features,
+    tabular_mono_features, text_tooltip,
 };
 use crate::views::{ShaleRootView, keyed_focus_handle};
 
@@ -205,9 +205,14 @@ impl ShaleRootView {
                 div()
                     .id("titlebar-conv-title")
                     .test_support()
+                    // The bar never shrinks below the natural width of its content, and there the
+                    // `0%` basis of `flex_1` counts as the full title. A basis in pixels keeps a
+                    // long title from pushing the buttons out of the window.
                     .flex_1()
+                    .flex_basis(px(0.))
                     .min_w_0()
                     .truncate()
+                    .tooltip(text_tooltip(title.clone()))
                     .text_size(ui.px(12.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p.muted_foreground)

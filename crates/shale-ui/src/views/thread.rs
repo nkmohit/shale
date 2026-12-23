@@ -65,6 +65,19 @@ pub(crate) fn estimate_thread_card_inner_width(
 }
 
 impl ShaleRootView {
+    /// Measures every message again after the zoom changed, and keeps the reader at the same
+    /// place inside the message at the top of the view.
+    ///
+    /// Runs before the list is laid out and compares against the applied zoom, so it covers every
+    /// way the zoom can change, including a change made in another window.
+    pub(crate) fn sync_message_list_zoom(&mut self, cx: &mut Context<Self>) {
+        let ui = UiFontScale::from_app(cx);
+        if self.measured_message_zoom != ui {
+            self.measured_message_zoom = ui;
+            self.scroller.update(cx, |s, cx| s.remeasure(cx));
+        }
+    }
+
     pub(crate) fn render_thread(
         &self,
         window: &mut Window,
@@ -147,15 +160,17 @@ impl ShaleRootView {
             String::new()
         };
 
-        h_flex()
+        let bar = h_flex()
             .id("shale-in-chat-find")
             .test_support()
             .aria_label("In-chat find bar")
-            .absolute()
-            .top(px(12.))
-            .right(px(20.))
-            .h(ui.px(36.))
+            .max_w_full()
+            .min_h(ui.px(36.))
+            .py(px(4.))
             .px(px(10.))
+            // In a narrow pane the query field shrinks. Enlarged controls would leave too little
+            // of it, so they move to a second line instead.
+            .when(ui.factor() > 1.0, |this| this.flex_wrap())
             .gap(px(6.))
             .rounded(px(8.))
             .bg(p.popover)
@@ -164,19 +179,34 @@ impl ShaleRootView {
             .shadow(popover_shadow(p))
             .items_center()
             .child(
-                Icon::new(IconName::Search)
-                    .xsmall()
-                    .text_color(p.muted_foreground),
-            )
-            .child(
-                div().w(ui.px(188.)).child(
-                    Input::new(&self.in_chat_find_input)
-                        .id("in-chat-find-input")
-                        .appearance(false)
-                        .small()
-                        .aria_label("Find in conversation"),
-                ),
-            )
+                h_flex()
+                    .min_w_0()
+                    .gap(px(6.))
+                    .child(
+                        Icon::new(IconName::Search)
+                            .xsmall()
+                            .flex_shrink_0()
+                            .text_color(p.muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .id("in-chat-find-field")
+                            .test_support()
+                            .w(ui.px(188.))
+                            .min_w_0()
+                            .child(
+                                Input::new(&self.in_chat_find_input)
+                                    .id("in-chat-find-input")
+                                    .appearance(false)
+                                    .small()
+                                    .aria_label("Find in conversation"),
+                            ),
+                    ),
+            );
+        let controls = h_flex()
+            .ml_auto()
+            .flex_shrink_0()
+            .gap(px(6.))
             .when(!counter_label.is_empty(), |this| {
                 this.child(
                     div()
@@ -233,7 +263,16 @@ impl ShaleRootView {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.close_in_chat_find(window, cx);
                     })),
-            )
+            );
+
+        // Bounds the bar on both sides, so that it never grows past the edge of the pane.
+        h_flex()
+            .absolute()
+            .top(px(12.))
+            .left(px(20.))
+            .right(px(20.))
+            .justify_end()
+            .child(bar.child(controls))
     }
 }
 
@@ -403,7 +442,7 @@ fn render_message_row(
         });
 
         // Assistant telemetry strip (tabular mono >= 11px Medium)
-        let mut telemetry = h_flex().gap(px(6.)).items_center().flex_shrink_0();
+        let mut telemetry = h_flex().gap(px(6.)).items_center().min_w_0().flex_wrap();
         if is_assistant && is_streaming {
             let reduced_motion = root.is_reduced_motion(cx);
             let sparkline_samples = root.state.token_rate_samples.clone();
@@ -467,8 +506,9 @@ fn render_message_row(
             }
             if !parts.is_empty() {
                 let telemetry_text = parts.join(" · ");
+                let last_part = parts.len() - 1;
                 telemetry = telemetry.child(
-                    div()
+                    h_flex()
                         .id(SharedString::from(format!("msg-telemetry-{ix}")))
                         .test_support()
                         .aria_label(telemetry_text.clone())
@@ -478,7 +518,21 @@ fn render_message_row(
                         .font_features(tabular_mono_features())
                         .text_color(p.tertiary)
                         .whitespace_nowrap()
-                        .child(telemetry_text),
+                        .min_w_0()
+                        // One item per value, so that a narrow row breaks between values.
+                        .flex_wrap()
+                        .gap_x(ui.px(6.))
+                        .children(parts.into_iter().enumerate().map(|(part_ix, part)| {
+                            div()
+                                .id(SharedString::from(format!("msg-telemetry-{ix}-{part_ix}")))
+                                .test_support()
+                                .flex_shrink_0()
+                                .child(if part_ix < last_part {
+                                    format!("{part} ·")
+                                } else {
+                                    part
+                                })
+                        })),
                 );
             }
         } else if is_user {
@@ -560,21 +614,25 @@ fn render_message_row(
             .justify_between()
             .gap_2()
             .min_w_0()
-            // Enlarged telemetry may not fit beside the model name in a narrow window. It then
-            // moves to its own line instead of covering the name.
-            .when(ui.factor() > 1.0, |this| this.flex_wrap())
+            // Telemetry may not fit beside the model name in a narrow window. It then moves to its
+            // own line instead of covering the name.
+            .flex_wrap()
             .child(
                 h_flex()
-                    .gap_2()
+                    .gap_x_2()
                     .items_center()
                     .min_w_0()
+                    .flex_wrap()
                     .child(role_glyph)
                     .child(
                         div()
+                            .id(SharedString::from(format!("msg-role-name-{ix}")))
+                            .test_support()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.muted_foreground)
                             .truncate()
+                            .tooltip(text_tooltip(role_name.clone()))
                             .child(role_name),
                     )
                     .when_some(provider_tag, |this, tag| this.child(tag))
@@ -1676,10 +1734,13 @@ fn render_tool_call_card(
         .when(is_pending, |this| this.border_l_4())
         .overflow_hidden()
         .child(
-            // Header strip (36px)
+            // Header strip (36px). In a narrow pane the state tag, and then the tool name, move to
+            // their own line, so that the name stays readable next to the decision.
             h_flex()
-                .h(ui.px(36.))
+                .min_h(ui.px(36.))
+                .py(px(4.))
                 .px(px(12.))
+                .flex_wrap()
                 .border_b_1()
                 .border_color(p.border_subtle)
                 .items_center()
@@ -1687,9 +1748,10 @@ fn render_tool_call_card(
                 .gap(px(8.))
                 .child(
                     h_flex()
-                        .gap(px(6.))
+                        .gap_x(px(6.))
                         .items_center()
                         .min_w_0()
+                        .flex_wrap()
                         .child(Icon::new(IconName::SquareTerminal).small().text_color(
                             if is_pending {
                                 p.warning
@@ -1699,9 +1761,12 @@ fn render_tool_call_card(
                         ))
                         .child(
                             div()
+                                .id(("mcp-server-name", row_ix * 16 + tc_idx))
+                                .test_support()
                                 .text_size(ui.px(12.))
                                 .text_color(p.muted_foreground)
-                                .whitespace_nowrap()
+                                .truncate()
+                                .tooltip(text_tooltip(server_label.clone()))
                                 .child(server_label),
                         )
                         .child(
@@ -1725,10 +1790,17 @@ fn render_tool_call_card(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.foreground)
                                 .truncate()
+                                .tooltip(text_tooltip(tool_label.clone()))
                                 .child(tool_label)
                         }),
                 )
-                .child(state_tag),
+                .child(
+                    div()
+                        .id(("mcp-state-tag", row_ix * 16 + tc_idx))
+                        .test_support()
+                        .flex_shrink_0()
+                        .child(state_tag),
+                ),
         )
         .child({
             let args_id: gpui_kit::ElementId = if is_primary_pending {
@@ -1857,39 +1929,45 @@ fn render_tool_call_card(
                     .justify_between()
                     .gap(px(10.))
                     .flex_wrap()
+                    // The wrapper can shrink, which lets a long label wrap inside the card.
                     .child(
-                        Switch::new(("mcp-always-allow", row_ix * 16 + tc_idx))
-                            .small()
-                            .checked(always_allow)
-                            .label(format!(
-                                "Always allow {}/{}",
-                                approval_args::visible_label(&tc.server_id),
-                                approval_args::visible_label(&tc.tool_name),
-                            ))
-                            .on_change(move |checked, _, cx| {
-                                let key = scoped_key_allow.clone();
-                                let srv = server_id_allow.clone();
-                                let tool = tool_name_allow.clone();
-                                view_allow.update(cx, |this, cx| {
-                                    if *checked {
-                                        this.state.always_allow_tools.insert(key);
-                                    } else {
-                                        this.state.always_allow_tools.remove(&key);
-                                    }
-                                    this.emit_command(shale_core::AppCommand::SetToolAlwaysAllow {
-                                        server_id: srv,
-                                        tool_name: tool,
-                                        allowed: *checked,
+                        div().min_w_0().child(
+                            Switch::new(("mcp-always-allow", row_ix * 16 + tc_idx))
+                                .small()
+                                .checked(always_allow)
+                                .label(format!(
+                                    "Always allow {}/{}",
+                                    approval_args::visible_label(&tc.server_id),
+                                    approval_args::visible_label(&tc.tool_name),
+                                ))
+                                .on_change(move |checked, _, cx| {
+                                    let key = scoped_key_allow.clone();
+                                    let srv = server_id_allow.clone();
+                                    let tool = tool_name_allow.clone();
+                                    view_allow.update(cx, |this, cx| {
+                                        if *checked {
+                                            this.state.always_allow_tools.insert(key);
+                                        } else {
+                                            this.state.always_allow_tools.remove(&key);
+                                        }
+                                        this.emit_command(
+                                            shale_core::AppCommand::SetToolAlwaysAllow {
+                                                server_id: srv,
+                                                tool_name: tool,
+                                                allowed: *checked,
+                                            },
+                                        );
+                                        cx.notify();
                                     });
-                                    cx.notify();
-                                });
-                            }),
+                                }),
+                        ),
                     )
                     .child(
                         h_flex()
                             .gap(px(8.))
                             .items_center()
-                            .flex_shrink_0()
+                            .min_w_0()
+                            .flex_wrap()
                             .child(
                                 Button::new(deny_id)
                                     .ghost()

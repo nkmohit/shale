@@ -61,8 +61,9 @@ use crate::state::{
     ShaleUiState, SlashMenuItem,
 };
 use crate::theme::{
-    ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_typography,
-    apply_typography_settings, builtin_all_themes, is_high_contrast_theme_name,
+    ShalePalette, UiFontScale, apply_shale_dark, apply_shale_light,
+    apply_shale_theme_with_typography, apply_typography_settings, builtin_all_themes,
+    is_high_contrast_theme_name,
 };
 
 /// Callback invoked when the user requests opening a new independent workspace window
@@ -142,6 +143,8 @@ pub struct ShaleRootView {
     pub(crate) sidebar_list_state: ListState,
     pub(crate) sidebar_list_sync_key: SidebarListSyncKey,
     pub(crate) scroller: Entity<MessageScrollerState>,
+    /// Zoom at which the rows of [`Self::scroller`] were last measured.
+    pub(crate) measured_message_zoom: UiFontScale,
     pub(crate) arena_scroll_handles: Vec<ScrollHandle>,
     arena_last_offsets: Vec<f32>,
     arena_sync_in_progress: bool,
@@ -951,6 +954,7 @@ impl ShaleRootView {
             sidebar_list_state,
             sidebar_list_sync_key: SidebarListSyncKey::default(),
             scroller,
+            measured_message_zoom: UiFontScale::from_app(cx),
             arena_scroll_handles,
             arena_last_offsets,
             arena_sync_in_progress: false,
@@ -5601,7 +5605,10 @@ impl Render for ShaleRootView {
         }
 
         let center = match self.state.mode {
-            AppMode::Chat => self.render_thread(window, cx).into_any_element(),
+            AppMode::Chat => {
+                self.sync_message_list_zoom(cx);
+                self.render_thread(window, cx).into_any_element()
+            }
             AppMode::Arena => self.render_arena(window, cx).into_any_element(),
             AppMode::Settings => self.render_settings(window, cx).into_any_element(),
         };

@@ -1938,12 +1938,16 @@ impl ShaleRootView {
                     .gap(px(12.))
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(ui.px(11.5))
                             .text_color(p.muted_foreground)
                             .child(label),
                     )
                     .child(
                         div()
+                            .id(SharedString::from(format!("context-budget-value-{label}")))
+                            .test_support()
+                            .flex_shrink_0()
                             .text_size(ui.px(11.5))
                             .font_family(mono.clone())
                             .font_features(tabular_mono_features())
@@ -1963,6 +1967,8 @@ impl ShaleRootView {
                 .test_support()
                 .aria_label("Context budget breakdown")
                 .w(ui.px(280.))
+                // Beside an open side pane the composer can be narrower than the enlarged popover.
+                .max_w_full()
                 .ml_auto()
                 .p(px(10.))
                 .gap(px(5.))
@@ -1975,11 +1981,13 @@ impl ShaleRootView {
                     h_flex()
                         .justify_between()
                         .items_center()
+                        .gap(px(12.))
                         .pb(px(4.))
                         .border_b_1()
                         .border_color(p.border_subtle)
                         .child(
                             div()
+                                .min_w_0()
                                 .text_size(ui.px(11.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.foreground)
@@ -1987,6 +1995,7 @@ impl ShaleRootView {
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .text_size(ui.px(11.))
                                 .font_family(mono.clone())
                                 .font_features(tabular_mono_features())
