@@ -24,8 +24,8 @@ use shale_core::{
     MentionCategory, MentionTrigger, Message, MessageId, MessageStatus, ModelCostBreakdown,
     ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary, PromptTemplate,
     ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit,
-    ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenUsage, ToolCallId,
-    ToolCallRecord, UpdateCheckStatus, builtin_model_catalog, builtin_presets,
+    ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator, TokenUsage,
+    ToolCallId, ToolCallRecord, UpdateCheckStatus, builtin_model_catalog, builtin_presets,
     calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
     estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
     extract_tree_artifacts,
@@ -870,10 +870,86 @@ struct ActivePathCache {
     active_usage: TokenUsage,
     active_cost_usd: f64,
     history_tokens: usize,
+    streaming_tokens: Option<StreamingTokenEstimate>,
+    streaming_token_scans: u64,
     rebuild_count: u64,
 }
 
+/// Running token estimate of the message currently receiving stream deltas, so each delta
+/// updates [`ActivePathCache::history_tokens`] in `O(|delta|)` instead of rescanning the message.
+#[derive(Debug, Clone, Copy)]
+struct StreamingTokenEstimate {
+    message_id: MessageId,
+    content: TokenEstimator,
+    reasoning: TokenEstimator,
+}
+
+impl StreamingTokenEstimate {
+    fn scan(msg: &Message) -> Self {
+        Self {
+            message_id: msg.id,
+            content: TokenEstimator::from_text(&msg.content),
+            reasoning: TokenEstimator::from_text(msg.reasoning.as_deref().unwrap_or_default()),
+        }
+    }
+
+    /// Whether this estimate still describes `msg`. The length checks catch text added or
+    /// removed outside the delta path (`active_tree` is public) without rescanning it.
+    fn matches(&self, msg: &Message) -> bool {
+        self.message_id == msg.id
+            && msg.status == MessageStatus::Streaming
+            && self.content.byte_len() == msg.content.len()
+            && self.reasoning.byte_len() == msg.reasoning.as_deref().map_or(0, str::len)
+    }
+
+    fn tokens(&self) -> usize {
+        self.content
+            .tokens()
+            .saturating_add(self.reasoning.tokens())
+    }
+}
+
 impl ActivePathCache {
+    /// Appends a stream delta to `msg`, an active-path message already counted in
+    /// `history_tokens`, and applies the resulting token change.
+    ///
+    /// The first delta scans the existing message once; later ones only scan the delta.
+    fn append_stream_delta(
+        &mut self,
+        msg: &mut Message,
+        text_delta: &str,
+        reasoning_delta: Option<&str>,
+    ) {
+        let mut estimate = match self.streaming_tokens.take() {
+            Some(estimate) if estimate.matches(msg) => estimate,
+            _ => {
+                self.streaming_token_scans = self.streaming_token_scans.saturating_add(1);
+                // Entering `Streaming` can itself change the estimate, because reasoning
+                // only counts while a message is in flight.
+                let before = estimate_message_tokens(msg);
+                msg.status = MessageStatus::Streaming;
+                self.replace_history_tokens(before, estimate_message_tokens(msg));
+                StreamingTokenEstimate::scan(msg)
+            }
+        };
+
+        let before = estimate.tokens();
+        append_delta_text(msg, text_delta, reasoning_delta);
+        estimate.content.push_str(text_delta);
+        estimate
+            .reasoning
+            .push_str(reasoning_delta.unwrap_or_default());
+        self.replace_history_tokens(before, estimate.tokens());
+        self.streaming_tokens = Some(estimate);
+    }
+
+    fn replace_history_tokens(&mut self, before: usize, after: usize) {
+        self.history_tokens = self
+            .history_tokens
+            .saturating_sub(before)
+            .saturating_add(after);
+    }
+
     fn is_fresh_for(&self, tree: Option<&ConversationTree>) -> bool {
         if !self.valid {
             return false;
@@ -898,6 +974,7 @@ impl ActivePathCache {
         self.active_usage = TokenUsage::default();
         self.active_cost_usd = 0.0;
         self.history_tokens = 0;
+        self.streaming_tokens = None;
 
         match tree {
             None => {
@@ -955,6 +1032,17 @@ impl ActivePathCache {
         self.valid = true;
         self.rebuild_count = self.rebuild_count.saturating_add(1);
     }
+}
+
+/// Appends streamed text to `msg` and marks it as streaming.
+fn append_delta_text(msg: &mut Message, text_delta: &str, reasoning_delta: Option<&str>) {
+    msg.content.push_str(text_delta);
+    if let Some(reasoning_delta) = reasoning_delta {
+        msg.reasoning
+            .get_or_insert_with(String::new)
+            .push_str(reasoning_delta);
+    }
+    msg.status = MessageStatus::Streaming;
 }
 
 /// Cached immutable `Arc<str>` snapshots for a single Arena column so repeated frames
@@ -2163,6 +2251,13 @@ impl ShaleUiState {
         self.active_path_cache.borrow().history_tokens
     }
 
+    /// Number of times a stream delta had to scan a whole message to start its running token
+    /// estimate (diagnostic/test metric). Stays at one per uninterrupted response.
+    #[must_use]
+    pub fn streaming_token_scans(&self) -> u64 {
+        self.active_path_cache.borrow().streaming_token_scans
+    }
+
     /// Marks `conversation_id` as actively compacting and updates [`Self::compaction_in_progress`].
     pub fn begin_compaction(&mut self, conversation_id: ConversationId) {
         self.compacting_conversation_id = Some(conversation_id);
@@ -2873,37 +2968,31 @@ impl ShaleUiState {
                 let sample = (delta_tokens * 22.0).clamp(18.0, 140.0);
                 self.push_token_rate_sample(sample);
 
-                let mut matched_active = false;
-                let mut token_delta: Option<(usize, usize)> = None;
-                if let Some(tree) = &mut self.active_tree
-                    && tree.conversation().id == conversation_id
-                {
-                    if let Some(msg) = tree.get_mut(message_id) {
-                        let before = estimate_message_tokens(msg);
-                        msg.content.push_str(&text_delta);
-                        if let Some(r_delta) = reasoning_delta {
-                            msg.reasoning
-                                .get_or_insert_with(String::new)
-                                .push_str(&r_delta);
+                if self.active_conversation_id() == Some(conversation_id) {
+                    // Resolve the row first: this refreshes a stale cache from the message
+                    // as it was before the delta, so the delta is never counted twice.
+                    let row_ix = self.active_row_index(message_id);
+                    if let Some(msg) = self
+                        .active_tree
+                        .as_mut()
+                        .and_then(|tree| tree.get_mut(message_id))
+                    {
+                        if row_ix.is_some() {
+                            self.active_path_cache.get_mut().append_stream_delta(
+                                msg,
+                                &text_delta,
+                                reasoning_delta.as_deref(),
+                            );
+                        } else {
+                            append_delta_text(msg, &text_delta, reasoning_delta.as_deref());
                         }
-                        msg.status = MessageStatus::Streaming;
-                        let after = estimate_message_tokens(msg);
-                        token_delta = Some((before, after));
                     }
-                    matched_active = true;
-                }
-                if matched_active && let Some(ix) = self.active_row_index(message_id) {
-                    if !text_delta.is_empty() {
-                        self.mark_message_text_dirty(message_id);
+                    if let Some(ix) = row_ix {
+                        if !text_delta.is_empty() {
+                            self.mark_message_text_dirty(message_id);
+                        }
+                        effect.remeasure_row = Some(ix);
                     }
-                    if let Some((before, after)) = token_delta {
-                        let cache = self.active_path_cache.get_mut();
-                        cache.history_tokens = cache
-                            .history_tokens
-                            .saturating_sub(before)
-                            .saturating_add(after);
-                    }
-                    effect.remeasure_row = Some(ix);
                 }
             }
             CoreEvent::StreamFinished {
@@ -9500,6 +9589,151 @@ mod tests {
         assert!(
             with_custom.breakdown.system_tokens > with_preset.breakdown.system_tokens,
             "model_params.system_prompt must be reflected in next_turn_context_budget"
+        );
+    }
+
+    /// Loads a two-message thread whose assistant reply is mid-stream with the given text.
+    fn streaming_state(
+        content: &str,
+        reasoning: Option<&str>,
+    ) -> (ShaleUiState, ConversationId, MessageId) {
+        let conv = Conversation::new("Streaming tokens");
+        let conv_id = conv.id;
+        let user = Message::user(conv_id, None, "Explain incremental estimates.");
+        let mut reply = Message::assistant(
+            conv_id,
+            Some(user.id),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            content,
+            MessageStatus::Streaming,
+        );
+        reply.reasoning = reasoning.map(str::to_owned);
+        let reply_id = reply.id;
+        let mut state = ShaleUiState::default();
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(ConversationTree::from_messages(conv, vec![user, reply]).expect("tree")),
+        });
+        (state, conv_id, reply_id)
+    }
+
+    fn rescanned_history_tokens(state: &ShaleUiState) -> usize {
+        state
+            .active_messages()
+            .into_iter()
+            .map(estimate_message_tokens)
+            .sum()
+    }
+
+    #[test]
+    fn stream_deltas_keep_history_tokens_equal_to_a_full_rescan() {
+        let (mut state, conv_id, reply_id) = streaming_state("", None);
+        let rebuilds = state.active_path_cache_rebuilds();
+
+        // Deltas split words, digit runs, operators, indentation, and CRLF pairs.
+        let deltas = [
+            ("", Some("Consider the incremen")),
+            ("", Some("talisation of 12")),
+            ("inter", Some("3456 tokens.\r")),
+            ("nationalization ", None),
+            ("  ", Some("\n    done")),
+            ("      let x =", None),
+            ("= 1234", None),
+            ("5678;\r", None),
+            ("\n\u{fc}\u{e9}", None),
+            ("\u{e8}\u{4e16}\u{754c}\u{1f980}", None),
+        ];
+        for (text, reasoning) in deltas {
+            let effect = state.apply_core_event(CoreEvent::StreamDelta {
+                conversation_id: conv_id,
+                message_id: reply_id,
+                text_delta: text.into(),
+                reasoning_delta: reasoning.map(str::to_owned),
+            });
+            assert_eq!(effect.remeasure_row, Some(1));
+            assert_eq!(
+                state.active_history_tokens(),
+                rescanned_history_tokens(&state),
+                "history_tokens drifted after {text:?} / {reasoning:?}"
+            );
+        }
+        assert_eq!(state.streaming_token_scans(), 1);
+
+        // A delta that finds the cache stale must not be counted twice.
+        state
+            .active_tree
+            .as_mut()
+            .and_then(|tree| tree.get_mut(reply_id))
+            .expect("reply")
+            .content
+            .push_str(" edited");
+        state.invalidate_active_path_cache();
+        let more = |text: &str| CoreEvent::StreamDelta {
+            conversation_id: conv_id,
+            message_id: reply_id,
+            text_delta: text.into(),
+            reasoning_delta: None,
+        };
+        state.apply_core_event(more(" and continued"));
+        assert_eq!(
+            state.active_history_tokens(),
+            rescanned_history_tokens(&state)
+        );
+        assert_eq!(state.active_path_cache_rebuilds(), rebuilds + 1);
+
+        // Finishing drops reasoning from the estimate; a late delta counts it again.
+        state.apply_core_event(CoreEvent::StreamFinished {
+            conversation_id: conv_id,
+            message_id: reply_id,
+            usage: None,
+            latency: None,
+            status: MessageStatus::Complete,
+        });
+        assert_eq!(
+            state.active_history_tokens(),
+            rescanned_history_tokens(&state)
+        );
+        state.apply_core_event(more(" late"));
+        assert_eq!(
+            state.active_history_tokens(),
+            rescanned_history_tokens(&state)
+        );
+    }
+
+    #[test]
+    fn stream_delta_cost_does_not_grow_with_message_length() {
+        // Median time to apply one fixed-size delta to a reply that already holds `bytes` of
+        // content and twice as much reasoning.
+        let median_delta_time = |bytes: usize| {
+            let text = "streamed words ".repeat(bytes / 15);
+            let (mut state, conv_id, reply_id) = streaming_state(&text, Some(&text.repeat(2)));
+            let mut apply = || {
+                let event = CoreEvent::StreamDelta {
+                    conversation_id: conv_id,
+                    message_id: reply_id,
+                    text_delta: "next words of the reply".into(),
+                    reasoning_delta: Some("next words of the reasoning".into()),
+                };
+                let started = std::time::Instant::now();
+                state.apply_core_event(event);
+                started.elapsed()
+            };
+            // The first delta scans the existing text once to start the running estimate.
+            apply();
+            let mut samples: Vec<_> = (0..101).map(|_| apply()).collect();
+            samples.sort_unstable();
+            assert_eq!(state.streaming_token_scans(), 1);
+            samples[samples.len() / 2]
+        };
+
+        let short = median_delta_time(1_000);
+        let long = median_delta_time(1_000_000);
+        println!("median StreamDelta: 3 KB reply {short:?}, 3 MB reply {long:?}");
+        // Rescanning would make the long reply about 1000x slower (milliseconds per delta).
+        // The fixed allowance absorbs scheduler noise on loaded CI runners.
+        assert!(
+            long < short * 10 + std::time::Duration::from_micros(500),
+            "per-delta cost grew with message length: {short:?} -> {long:?}"
         );
     }
 
