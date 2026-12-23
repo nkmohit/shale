@@ -686,13 +686,45 @@ jobs:
             exit 1
           fi
 
-      - name: Run deterministic CI benchmark gates
+      - name: Run deterministic CI & headline app benchmark gates
+        # Without --app-gates the cold start, idle RSS and idle CPU gates report SKIPPED,
+        # which --fail-on-budget accepts. Keep these flags in step with ci.yml.
         run: |
           set -euo pipefail
-          if [ -z "${VK_ICD_FILENAMES:-}" ] && [ -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json ]; then
-            export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          if [ -z "${VK_ICD_FILENAMES:-}" ]; then
+            for icd in \
+              /usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
+              /usr/share/vulkan/icd.d/lvp_icd.json
+            do
+              if [ -f "$icd" ]; then
+                export VK_ICD_FILENAMES="$icd"
+                break
+              fi
+            done
           fi
-          xvfb-run -a cargo run --release -p shale-bench --locked -- ci --fail-on-budget
+          # By default Xvfb resets, and drops clients that are still connecting, whenever its last
+          # client disconnects. The app's hotkey probe opens and closes a connection while the
+          # window backend is connecting, so without `-noreset` a launch can lose its display.
+          # `-s` replaces xvfb-run's default arguments, so the default screen is repeated.
+          xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" \
+            cargo run --release -p shale-bench --locked -- ci \
+            --binary target/release/shale \
+            --require-binary \
+            --app-gates \
+            --require-app-gates \
+            --app-log-dir "${RUNNER_TEMP}/bench-report/app-gate-logs" \
+            --out-md "${RUNNER_TEMP}/bench-report/BENCHMARKS.md" \
+            --out-csv "${RUNNER_TEMP}/bench-report/ci_results.csv" \
+            --fail-on-budget
+
+      # Also on failure: the app logs show why a launch missed its ready file.
+      - name: Upload benchmark report & app gate logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-report
+          path: ${{ runner.temp }}/bench-report
+          if-no-files-found: ignore
 
   publish:
     name: Publish GitHub Release
