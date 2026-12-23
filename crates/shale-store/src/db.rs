@@ -12,7 +12,7 @@ use crate::error::{StoreError, StoreResult};
 use crate::migrations;
 
 /// SQLite sidecar suffixes that may exist alongside the main database file.
-const SQLITE_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+pub(crate) const SQLITE_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
 
 /// Returns the platform-specific `O_NOFOLLOW` open flag on Unix targets so
 /// `OpenOptionsExt::custom_flags` rejects trailing symlinks atomically in the
@@ -71,13 +71,13 @@ pub(crate) const fn o_nofollow_flag() -> i32 {
     }
 }
 
-fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
     let mut os = db_path.as_os_str().to_os_string();
     os.push(suffix);
     PathBuf::from(os)
 }
 
-fn reject_symlink_or_non_file(path: &Path) -> StoreResult<()> {
+pub(crate) fn reject_symlink_or_non_file(path: &Path) -> StoreResult<()> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(StoreError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -93,7 +93,7 @@ fn reject_symlink_or_non_file(path: &Path) -> StoreResult<()> {
     }
 }
 
-fn ensure_private_dir(dir: &Path) -> StoreResult<()> {
+pub(crate) fn ensure_private_dir(dir: &Path) -> StoreResult<()> {
     match std::fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -490,12 +490,37 @@ impl std::fmt::Debug for Store {
     }
 }
 
-/// Returns the default database location (`<data dir>/shale/shale.db`).
+/// Returns the default database location (`<local data dir>/shale/shale.db`).
+///
+/// On Windows this is `%LOCALAPPDATA%\shale\shale.db`. The roaming `%APPDATA%`
+/// directory is unsuitable: it is copied between machines at logon and logoff,
+/// and can be redirected to a network share, where WAL mode is unsafe.
 ///
 /// Returns `None` when the platform exposes no per-user data directory.
 #[must_use]
 pub fn default_db_path() -> Option<PathBuf> {
-    dirs::data_dir().map(|d| d.join("shale").join("shale.db"))
+    default_db_paths(dirs::data_local_dir(), dirs::data_dir()).0
+}
+
+/// Returns the location that earlier versions used by default, when it differs
+/// from [`default_db_path`]. Only Windows has a separate roaming directory.
+#[must_use]
+pub fn legacy_default_db_path() -> Option<PathBuf> {
+    default_db_paths(dirs::data_local_dir(), dirs::data_dir()).1
+}
+
+/// Derives the current and the former default database path from the platform's
+/// local and roaming data directories.
+fn default_db_paths(
+    local_data_dir: Option<PathBuf>,
+    roaming_data_dir: Option<PathBuf>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let db_in = |dir: PathBuf| dir.join("shale").join("shale.db");
+    let current = local_data_dir.map(db_in);
+    let legacy = roaming_data_dir
+        .map(db_in)
+        .filter(|legacy| current.as_ref() != Some(legacy));
+    (current, legacy)
 }
 
 impl Store {
@@ -532,15 +557,16 @@ impl Store {
         Self::init(Connection::open_in_memory()?, secrets, None)
     }
 
-    /// Opens the database at [`default_db_path`].
+    /// Opens the database at [`default_db_path`], first moving one left at the
+    /// former default location (see [`crate::relocate`]).
     pub fn open_default(secrets: Arc<dyn SecretStore>) -> StoreResult<Self> {
-        let path = default_db_path().ok_or_else(|| {
+        let database = crate::relocate::prepare_default_database().ok_or_else(|| {
             StoreError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "no per-user data directory available on this platform",
             ))
         })?;
-        Self::open(path, secrets)
+        Self::open(database.path, secrets)
     }
 
     fn init(
@@ -716,8 +742,42 @@ mod tests {
     use shale_core::{Conversation, Message, MessageStatus, ProviderKind, TokenUsage};
     use tempfile::tempdir;
 
-    use super::Store;
+    use super::{Store, default_db_path, default_db_paths, legacy_default_db_path};
     use crate::MemorySecretStore;
+
+    #[test]
+    fn default_db_path_uses_the_local_data_directory() {
+        let expected = dirs::data_local_dir().map(|dir| dir.join("shale").join("shale.db"));
+        assert_eq!(default_db_path(), expected);
+
+        // Windows has two directories: the roaming one is only a move source.
+        let local = std::path::PathBuf::from("AppData/Local");
+        let roaming = std::path::PathBuf::from("AppData/Roaming");
+        assert_eq!(
+            default_db_paths(Some(local.clone()), Some(roaming.clone())),
+            (
+                Some(local.join("shale").join("shale.db")),
+                Some(roaming.join("shale").join("shale.db")),
+            )
+        );
+        // macOS and Linux have one, so there is nothing to move.
+        assert_eq!(
+            default_db_paths(Some(local.clone()), Some(local.clone())),
+            (Some(local.join("shale").join("shale.db")), None)
+        );
+    }
+
+    #[test]
+    fn only_windows_has_a_former_default_db_path() {
+        let legacy = legacy_default_db_path();
+        if cfg!(windows) {
+            let roaming = dirs::data_dir().map(|dir| dir.join("shale").join("shale.db"));
+            assert!(legacy.is_some());
+            assert_eq!(legacy, roaming);
+        } else {
+            assert_eq!(legacy, None);
+        }
+    }
 
     #[test]
     fn reads_proceed_while_store_write_mutex_and_tx_are_held() {

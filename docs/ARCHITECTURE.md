@@ -33,11 +33,21 @@ The `shale` desktop binary includes a zero-dependency command-line parser (`shal
 
 | Flag | Syntax | Behavior |
 | --- | --- | --- |
-| Custom database | `--db <PATH>` or `--db=<PATH>` | Opens a custom SQLite database file (or `:memory:` for ephemeral sessions). Defaults to `<data_local_dir>/shale/shale.db` via `default_db_path()`. |
+| Custom database | `--db <PATH>` or `--db=<PATH>` | Opens a custom SQLite database file (or `:memory:` for ephemeral sessions). Defaults to `<data_local_dir>/shale/shale.db` via `default_db_path()` (see [Database Location](#database-location)). |
 | Quick Ask window | `--quick-ask` | Launches directly into the borderless, centered 680 px Quick Ask floating window. |
 | Showcase seeding | `--demo-seed` | Seeds showcase conversations on startup when the database is empty. |
 | Usage help | `-h`, `--help` | Prints CLI usage text and exits cleanly (`CliAction::PrintHelp`). |
 | Version info | `-V`, `--version` | Prints `shale <CARGO_PKG_VERSION>` and exits (`CliAction::PrintVersion`). |
+
+### Database Location
+
+| Platform | Default path |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%\shale\shale.db` |
+| macOS | `~/Library/Application Support/shale/shale.db` |
+| Linux | `$XDG_DATA_HOME/shale/shale.db`, or `~/.local/share/shale/shale.db` |
+
+Earlier Windows builds used the roaming `%APPDATA%\shale\shale.db`. On startup without `--db`, `shale-store/src/relocate.rs` checkpoints that database, closes it, and moves it to the local path. If it is in use or cannot be moved, Shale keeps using it in place and tries again at the next launch. If both locations hold different databases, Shale uses the local one and leaves the other untouched. SQLite's WAL mode is unsafe on network filesystems, so Shale warns when the database is on a UNC path. Mapped network drives are not detected.
 
 ---
 

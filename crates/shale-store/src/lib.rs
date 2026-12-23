@@ -19,6 +19,7 @@ pub mod integrity;
 pub mod knowledge;
 pub mod migrations;
 pub mod pdf;
+pub mod relocate;
 pub mod repo;
 pub mod search;
 pub mod secrets;
@@ -45,6 +46,9 @@ pub use knowledge::{
     chunk_document, cosine_similarity_f32_le, cosine_similarity_quantized, embed_text,
     encode_semantic_vector, extract_pdf_text, format_cited_context, normalize_f32_vector,
     quantize_embedding,
+};
+pub use relocate::{
+    DefaultDatabase, DefaultDatabaseStatus, is_windows_network_path, prepare_default_database,
 };
 pub use search::{SNIPPET_CLOSE, SNIPPET_OPEN};
 pub use secrets::{MemorySecretStore, default_secret_store};

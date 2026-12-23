@@ -9,7 +9,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use shale_app::cli::open_store_with_recovery;
+use shale_app::cli::{
+    database_location_notices, open_store_with_recovery, prepare_startup_database,
+};
 use shale_app::{
     CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig, ShaleEngine, help_text, parse_args,
     seed_demo_data, version_text,
@@ -70,10 +72,14 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
     let deferred_secrets = DeferredSecretStore::spawn_probe();
     let secrets: Arc<dyn SecretStore> = Arc::clone(&deferred_secrets) as Arc<dyn SecretStore>;
 
-    let db_path = config.resolved_db_path();
+    // Runs before the store and the window open: normally a quick rename, and
+    // only on the first launch after upgrading on Windows.
+    let database = prepare_startup_database(&config);
+    let db_path = database.path.clone();
     let opened = open_store_with_recovery(&db_path, Arc::clone(&secrets))?;
     let store = opened.store;
     let recovery_notice = opened.recovery_notice;
+    let location_notices = database_location_notices(&store, &database);
 
     if config.demo_seed {
         let seeded = seed_demo_data(&store)?;
@@ -185,6 +191,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                 PrimaryWindowBridgeConfig {
                     quick_ask,
                     recovery_notice,
+                    location_notices,
                     bench_ready_file,
                     on_command,
                     on_new_window,

@@ -8,8 +8,8 @@ use std::time::Duration;
 use gpui_kit::component::TitleBar;
 use gpui_kit::{AppContext as _, WindowBounds, WindowOptions, px, size};
 use shale_app::cli::{
-    DbRecoveryNotice, adjust_event_for_secret_status, integrity_check_notification,
-    secret_store_status_event,
+    DatabaseLocationNotice, DbRecoveryNotice, adjust_event_for_secret_status,
+    integrity_check_notification, secret_store_status_event,
 };
 use shale_app::{DeferredHotkeyDaemon, HotkeyEvent, hotkey_event_to_core_event};
 use shale_core::{AppCommand, ConversationId, CoreEvent, NotificationLevel};
@@ -40,6 +40,7 @@ pub(crate) struct SecondaryWindowBridgeConfig {
 pub(crate) struct PrimaryWindowBridgeConfig {
     pub(crate) quick_ask: bool,
     pub(crate) recovery_notice: Option<DbRecoveryNotice>,
+    pub(crate) location_notices: Vec<DatabaseLocationNotice>,
     pub(crate) bench_ready_file: Option<PathBuf>,
     pub(crate) on_command: CommandCallback,
     pub(crate) on_new_window: NewWindowCallback,
@@ -281,6 +282,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
     let PrimaryWindowBridgeConfig {
         quick_ask,
         recovery_notice,
+        location_notices,
         bench_ready_file,
         on_command,
         on_new_window,
@@ -305,6 +307,9 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
             "Database Recovered",
             notice.notification_message(),
         );
+    }
+    for notice in location_notices {
+        initial_state.push_notification(notice.level, notice.title, notice.message);
     }
 
     let options = primary_window_options(quick_ask, cx);
