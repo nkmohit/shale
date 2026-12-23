@@ -846,7 +846,7 @@ impl ShaleRootView {
             }
         }
 
-        // All 6 built-in themes + any user-imported Zed themes
+        // All built-in themes + any user-imported Zed themes
         if !is_empty_query || matched.len() < limit {
             for theme in builtin_all_themes() {
                 if is_empty_query && matched.len() >= limit {
