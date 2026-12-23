@@ -16,7 +16,6 @@ pub mod cli;
 pub mod demo;
 pub mod engine;
 pub mod hotkey;
-pub mod portal_dbus;
 pub mod rss;
 pub mod startup_trace;
 
