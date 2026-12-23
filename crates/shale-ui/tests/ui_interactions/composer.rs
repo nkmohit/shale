@@ -672,6 +672,13 @@ fn composer_clipboard_image_paste_rejects_unsupported_formats_and_accepts_png(
         };
         let consumed = view.update(cx, |v, cx| v.handle_composer_paste(&bmp_clip, window, cx));
         assert!(consumed);
+    })
+    .unwrap();
+
+    // Conversion to PNG runs in the background, so the malformed bitmap is rejected later.
+    cx.run_until_parked();
+
+    cx.update_window(handle.into(), |_, window, cx| {
         assert!(
             view.read(cx).state().composer_attachments.is_empty(),
             "unsupported BMP clipboard image must not be attached as image/png"
@@ -702,6 +709,125 @@ fn composer_clipboard_image_paste_rejects_unsupported_formats_and_accepts_png(
         );
     })
     .unwrap();
+}
+
+/// Encodes a small image as `format`, as an app would put it on the clipboard.
+fn clipboard_image(
+    format: gpui_kit::ImageFormat,
+    encoding: image::ImageFormat,
+) -> gpui_kit::ClipboardEntry {
+    let mut bytes = Vec::new();
+    image::RgbImage::from_pixel(3, 2, image::Rgb([200, 100, 50]))
+        .write_to(&mut std::io::Cursor::new(&mut bytes), encoding)
+        .expect("encode test image");
+    gpui_kit::ClipboardEntry::Image(gpui_kit::Image {
+        format,
+        bytes,
+        id: 1,
+    })
+}
+
+/// #550: gpui on Windows reports an Excel or Word copy as text plus a BMP of the same content.
+#[gpui_kit::test]
+fn composer_paste_inserts_text_when_clipboard_also_holds_a_bitmap(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.composer_attachments.clear();
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        // The test platform keeps this clipboard in memory.
+        cx.write_to_clipboard(gpui_kit::ClipboardItem {
+            entries: vec![
+                gpui_kit::ClipboardEntry::from("Region\tTotal".to_owned()),
+                clipboard_image(gpui_kit::ImageFormat::Bmp, image::ImageFormat::Bmp),
+            ],
+        });
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(gpui_kit::component::input::Paste), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle.into(), |_, _, cx| {
+        let view = view.read(cx);
+        assert_eq!(
+            view.composer_input().read(cx).value().as_ref(),
+            "Region\tTotal"
+        );
+        assert!(view.state().composer_attachments.is_empty());
+        assert!(view.state().notifications.is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn composer_converts_bmp_and_tiff_pastes_to_png_before_sending(cx: &mut TestAppContext) {
+    for (format, encoding) in [
+        (gpui_kit::ImageFormat::Bmp, image::ImageFormat::Bmp),
+        (gpui_kit::ImageFormat::Tiff, image::ImageFormat::Tiff),
+    ] {
+        let mut state = demo_showcase_state();
+        state.composer_attachments.clear();
+        // An idle conversation shows Send; the demo one is streaming and shows Stop.
+        state.active_tree = Some(ConversationTree::new(Conversation::new("Paste test")));
+        let (handle, view, commands) = mount_window(cx, state);
+        let sent = || {
+            commands
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|command| match command {
+                    AppCommand::SendMessage { attachments, .. } => Some(attachments.len()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let item = gpui_kit::ClipboardItem {
+                entries: vec![clipboard_image(format, encoding)],
+            };
+            assert!(view.update(cx, |v, cx| v.handle_composer_paste(&item, window, cx)));
+            assert!(
+                view.read(cx).state().composer_attachments.is_empty(),
+                "conversion must not run on the UI thread"
+            );
+
+            // Sending now would leave the image behind for the next message.
+            let composer = view.read(cx).composer_input().clone();
+            composer.update(cx, |s, cx| s.set_value("What is this?", window, cx));
+            window.render_frame(cx);
+            window.click("composer-send-btn", cx);
+        })
+        .unwrap();
+        assert!(sent().is_empty(), "send must wait for the conversion");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            let attachments = &view.read(cx).state().composer_attachments;
+            assert_eq!(attachments.len(), 1, "{format:?}");
+            assert_eq!(attachments[0].mime_type, "image/png");
+            assert_eq!(attachments[0].name, "pasted-image-3x2.png");
+            assert!(
+                attachments[0]
+                    .data_base64
+                    .as_deref()
+                    .is_some_and(|data| data.starts_with("iVBORw0KGgo")),
+                "attachment data must carry the PNG signature"
+            );
+            window.render_frame(cx);
+            window.click("composer-send-btn", cx);
+        })
+        .unwrap();
+        assert_eq!(sent(), vec![1]);
+    }
 }
 
 #[gpui_kit::test]

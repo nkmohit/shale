@@ -4,6 +4,7 @@ mod approval_args;
 mod arena;
 mod artifact_pane;
 mod composer;
+mod composer_paste;
 mod empty_state;
 mod inspector;
 pub mod overlays;
@@ -42,6 +43,10 @@ use shale_core::{
     parse_mention_trigger, strip_mention_trigger,
 };
 
+use self::composer_paste::{
+    ImagePastePlan, MAX_IMAGE_PASTE_BYTES, PasteContent, choose_paste_content, plan_image_paste,
+    transcode_to_png,
+};
 use crate::actions::{
     ApprovePendingTool, AttachFile, CompactActiveBranch, CopyActiveArtifact, CycleArtifactViewMode,
     CyclePaneNext, CyclePanePrev, DenyPendingTool, DismissOverlay, EditAndBranch, FocusSearch,
@@ -213,6 +218,9 @@ pub struct ShaleRootView {
     frame_sampler_generation: u64,
     /// Active GPUI timer driving toast auto-dismiss countdowns (idle when no toasts expire).
     toast_timer_task: Option<Task<()>>,
+    /// Pasted images still being converted to PNG in the background. Sending waits for them, so
+    /// an image never lands in the draft after the one it was pasted into.
+    pending_image_conversions: usize,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1006,6 +1014,7 @@ impl ShaleRootView {
             frame_sampler_scheduled: false,
             frame_sampler_generation: 0,
             toast_timer_task: None,
+            pending_image_conversions: 0,
             _subscriptions: subscriptions,
         };
         view.sync_frame_sampler(window, cx);
@@ -3558,11 +3567,15 @@ impl ShaleRootView {
 
     /// Smart clipboard paste handler for the main composer textarea.
     ///
-    /// - Clipboard images -> appends an [`AttachmentKind::Image`] chip with dimensions & size.
+    /// One representation of the clipboard is used, chosen by `choose_paste_content`:
+    ///
     /// - Copied OS file paths -> emits [`AppCommand::AttachFiles`].
     /// - Large text/code pastes (`> 20` lines or `> 2,000` chars) -> collapses into a
     ///   collapsible [`AttachmentKind::TextSnippet`] chip with one-click *Expand inline*.
-    /// - Normal short text pastes return `false` so `Textarea` inserts inline as usual.
+    /// - Normal short text pastes return `false` so `Textarea` inserts inline as usual, also when
+    ///   the clipboard holds an image of the same content.
+    /// - Clipboard images -> appends an [`AttachmentKind::Image`] chip with dimensions & size.
+    ///   BMP and TIFF are converted to PNG on a background thread first.
     pub fn handle_composer_paste(
         &mut self,
         item: &gpui_kit::ClipboardItem,
@@ -3571,76 +3584,18 @@ impl ShaleRootView {
     ) -> bool {
         const LARGE_PASTE_MAX_LINES: usize = 20;
         const LARGE_PASTE_MAX_CHARS: usize = 2_000;
-        const MAX_IMAGE_PASTE_BYTES: usize = 20 * 1024 * 1024;
 
-        let mut handled_non_text = false;
-        let mut dropped_paths = Vec::new();
-
-        for entry in item.entries() {
-            match entry {
-                gpui_kit::ClipboardEntry::Image(img) => {
-                    handled_non_text = true;
-                    if img.bytes.is_empty() {
-                        continue;
-                    }
-                    if img.bytes.len() > MAX_IMAGE_PASTE_BYTES {
-                        self.state.push_notification(
-                            NotificationLevel::Warning,
-                            "Image Too Large",
-                            "Pasted image exceeds the 20 MiB vision limit.",
-                        );
-                        continue;
-                    }
-                    let Some((mime_type, ext)) = (match img.format {
-                        gpui_kit::ImageFormat::Png => Some(("image/png", "png")),
-                        gpui_kit::ImageFormat::Jpeg => Some(("image/jpeg", "jpg")),
-                        gpui_kit::ImageFormat::Webp => Some(("image/webp", "webp")),
-                        gpui_kit::ImageFormat::Gif => Some(("image/gif", "gif")),
-                        _ => None,
-                    }) else {
-                        self.state.push_notification(
-                            NotificationLevel::Warning,
-                            "Unsupported Image Format",
-                            "Only PNG, JPEG, WebP, and GIF clipboard images are supported.",
-                        );
-                        continue;
-                    };
-                    let dims = parse_image_dimensions(&img.bytes)
-                        .map(|(w, h)| format!("-{w}x{h}"))
-                        .unwrap_or_default();
-                    let name = format!("pasted-image{dims}.{ext}");
-                    let size_bytes = img.bytes.len() as u64;
-                    let data_base64 = encode_base64(&img.bytes);
-                    self.state.composer_attachments.push(Attachment {
-                        id: AttachmentId::new(),
-                        name,
-                        mime_type: mime_type.to_owned(),
-                        kind: AttachmentKind::Image,
-                        size_bytes,
-                        path: None,
-                        data_base64: Some(data_base64),
-                    });
-                }
-                gpui_kit::ClipboardEntry::ExternalPaths(ext_paths) => {
-                    handled_non_text = true;
-                    dropped_paths.extend(ext_paths.paths().iter().cloned());
-                }
-                gpui_kit::ClipboardEntry::String(_) => {}
+        match choose_paste_content(item) {
+            PasteContent::Files(paths) => {
+                self.handle_dropped_paths(paths, cx);
+                true
             }
-        }
-
-        if !dropped_paths.is_empty() {
-            self.handle_dropped_paths(dropped_paths, cx);
-        }
-        if handled_non_text {
-            cx.notify();
-            return true;
-        }
-
-        if let Some(text) = item.text() {
-            let line_count = text.lines().count();
-            let char_count = text.chars().count();
-            if line_count > LARGE_PASTE_MAX_LINES || char_count > LARGE_PASTE_MAX_CHARS {
+            PasteContent::Text(text) => {
+                let line_count = text.lines().count();
+                let char_count = text.chars().count();
+                if line_count <= LARGE_PASTE_MAX_LINES && char_count <= LARGE_PASTE_MAX_CHARS {
+                    return false;
+                }
                 let size_bytes = text.len() as u64;
                 self.state.composer_attachments.push(Attachment {
                     id: AttachmentId::new(),
@@ -3652,11 +3607,79 @@ impl ShaleRootView {
                     data_base64: Some(encode_base64(text.as_bytes())),
                 });
                 cx.notify();
-                return true;
+                true
             }
+            PasteContent::Images(images) => {
+                for image in images {
+                    self.paste_image(image, cx);
+                }
+                cx.notify();
+                true
+            }
+            PasteContent::Nothing => false,
         }
+    }
 
-        false
+    /// Attaches one clipboard image, or explains in a toast why it cannot be attached.
+    fn paste_image(&mut self, image: &gpui_kit::Image, cx: &mut Context<Self>) {
+        match plan_image_paste(image.format, image.bytes.len()) {
+            ImagePastePlan::AttachAsIs {
+                mime_type,
+                extension,
+            } => {
+                self.state
+                    .composer_attachments
+                    .push(pasted_image_attachment(&image.bytes, mime_type, extension));
+            }
+            ImagePastePlan::ConvertToPng(source_format) => {
+                let source = image.bytes.clone();
+                let conversion = cx.background_executor().spawn(async move {
+                    let png = transcode_to_png(&source, source_format)?;
+                    // Base64 of an oversized image would be wasted work and memory.
+                    Ok::<_, image::ImageError>(
+                        (png.len() <= MAX_IMAGE_PASTE_BYTES)
+                            .then(|| pasted_image_attachment(&png, "image/png", "png")),
+                    )
+                });
+                self.pending_image_conversions += 1;
+                cx.spawn(async move |this, cx| {
+                    let converted = conversion.await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.pending_image_conversions -= 1;
+                        match converted {
+                            Ok(Some(attachment)) => {
+                                this.state.composer_attachments.push(attachment);
+                            }
+                            Ok(None) => this.notify_pasted_image_too_large(),
+                            Err(error) => {
+                                tracing::warn!(%error, "could not convert clipboard image to PNG");
+                                this.state.push_notification(
+                                    NotificationLevel::Warning,
+                                    "Unsupported Image Format",
+                                    "The clipboard image could not be converted to PNG.",
+                                );
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            ImagePastePlan::TooLarge => self.notify_pasted_image_too_large(),
+            ImagePastePlan::Unsupported => self.state.push_notification(
+                NotificationLevel::Warning,
+                "Unsupported Image Format",
+                "Only PNG, JPEG, WebP, GIF, BMP, and TIFF clipboard images are supported.",
+            ),
+        }
+    }
+
+    fn notify_pasted_image_too_large(&mut self) {
+        self.state.push_notification(
+            NotificationLevel::Warning,
+            "Image Too Large",
+            "Pasted image exceeds the 20 MiB vision limit.",
+        );
     }
 
     /// Pastes clipboard text raw into the composer textarea at the current cursor/selection,
@@ -5077,6 +5100,15 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.pending_image_conversions > 0 {
+            self.state.push_notification(
+                NotificationLevel::Info,
+                "Image Still Processing",
+                "The pasted image is being converted. Send again once it is attached.",
+            );
+            cx.notify();
+            return;
+        }
         let content = self.composer_input.read(cx).value().trim().to_owned();
         if content.is_empty() && self.state.composer_attachments.is_empty() {
             return;
@@ -6153,6 +6185,22 @@ pub(crate) fn estimate_in_chat_match_offset_px(msg: &Message, m: InChatFindMatch
         px(0.)
     } else {
         px(estimated_px - TOP_LEAD_IN_PX)
+    }
+}
+
+/// Builds the composer chip for a pasted image whose format providers accept.
+fn pasted_image_attachment(bytes: &[u8], mime_type: &str, extension: &str) -> Attachment {
+    let dims = parse_image_dimensions(bytes)
+        .map(|(w, h)| format!("-{w}x{h}"))
+        .unwrap_or_default();
+    Attachment {
+        id: AttachmentId::new(),
+        name: format!("pasted-image{dims}.{extension}"),
+        mime_type: mime_type.to_owned(),
+        kind: AttachmentKind::Image,
+        size_bytes: bytes.len() as u64,
+        path: None,
+        data_base64: Some(encode_base64(bytes)),
     }
 }
 
