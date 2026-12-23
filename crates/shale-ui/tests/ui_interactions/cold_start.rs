@@ -112,11 +112,9 @@ fn startup_events_create_no_inputs_and_first_open_shows_newest_values(cx: &mut T
 
 #[gpui_kit::test]
 fn standalone_quick_ask_window_never_creates_provider_inputs(cx: &mut TestAppContext) {
-    let state = shale_ui::ShaleUiState {
-        standalone_quick_ask: true,
-        quick_ask_open: true,
-        ..Default::default()
-    };
+    let mut state = shale_ui::ShaleUiState::default();
+    state.standalone_quick_ask = true;
+    state.quick_ask_open = true;
     let (handle, view, _) = mount_window(cx, state);
 
     cx.update_window(handle.into(), |_, window, cx| {
