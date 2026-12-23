@@ -3,6 +3,7 @@
 use std::ops::Range;
 
 use gpui_kit::TestSupportExt as _;
+use gpui_kit::base::ScrollableMask;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::message_scroller::MessageScroller;
@@ -13,9 +14,10 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    App, ClipboardItem, Context, Div, ElementId, Entity, FontWeight, HighlightStyle, Hsla,
-    InteractiveElement as _, IntoElement, Overflow, ParentElement as _, PathBuilder, SharedString,
-    StyleRefinement, Styled as _, StyledText, Window, canvas, div, point, prelude::*, px,
+    App, Axis, ClipboardItem, Context, Display, Div, ElementId, Entity, FontWeight, HighlightStyle,
+    Hsla, InteractiveElement as _, IntoElement, Overflow, ParentElement as _, PathBuilder,
+    ScrollHandle, SharedString, StyleRefinement, Styled as _, StyledText, Window, canvas, div,
+    point, prelude::*, px,
 };
 use shale_core::markdown::{MarkdownBlockKind, RichBlock, split_rich_blocks};
 use shale_core::{
@@ -2094,10 +2096,56 @@ fn render_sparkline(samples: Vec<f32>, stroke_color: Hsla) -> impl IntoElement {
     .h(px(14.))
 }
 
+/// Keeps a sideways swipe over a code block with long lines inside that block, as tables do.
+///
+/// gpui-kit covers a code block with a wheel mask for the vertical axis only. gpui does not stop a
+/// scroll event at the element that used it, so without a horizontal mask one swipe would move the
+/// code and every scroller around it, such as the Arena column track. Blocks whose lines all fit
+/// get no mask, so a swipe over them still reaches the scroller outside.
+fn code_block_sideways_mask(
+    block: &gpui_kit::base::text::CodeBlock,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<impl IntoElement> {
+    // gpui-kit does not hand out the block's scroll handle. This is the key it stores the handle
+    // under, and the action bar is built in the same element scope, so both get the same handle.
+    let scroll_key = ("codeblock-scroll", block.span?.start);
+    let scroll_handle = window
+        .use_keyed_state(scroll_key, cx, |_, _| ScrollHandle::default())
+        .read(cx)
+        .clone();
+    // The action bar only covers a corner, so the mask is placed over the block by hand. The block
+    // is laid out before its actions, so the handle already has this frame's size.
+    let mask = canvas(
+        move |_, window, cx| {
+            if scroll_handle.max_offset().x <= px(0.5) {
+                return None;
+            }
+            let viewport = scroll_handle.bounds();
+            let mut mask = div()
+                .relative()
+                .w(viewport.size.width)
+                .h(viewport.size.height)
+                .child(ScrollableMask::new(Axis::Horizontal, &scroll_handle))
+                .into_any_element();
+            mask.prepaint_as_root(viewport.origin, viewport.size.into(), window, cx);
+            Some(mask)
+        },
+        |_, mask, window, cx| {
+            if let Some(mut mask) = mask {
+                mask.paint(window, cx);
+            }
+        },
+    )
+    .absolute()
+    .size_0();
+    Some(mask)
+}
+
 /// Shared corner action bar for Markdown fenced code blocks (`lang` pill + `Copy` button).
 pub fn code_block_copy_actions(
     block: &gpui_kit::base::text::CodeBlock,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut App,
 ) -> gpui_kit::Div {
     let code = block.code();
@@ -2108,7 +2156,9 @@ pub fn code_block_copy_actions(
         .unwrap_or_else(|| "code".into());
     let p = ShalePalette::from_app(cx);
     let mono = cx.theme().mono_font_family.clone();
+    let sideways_mask = code_block_sideways_mask(block, window, cx);
     h_flex()
+        .children(sideways_mask)
         .gap(px(6.))
         .items_center()
         .px(px(4.))
@@ -2138,7 +2188,7 @@ pub(crate) fn code_block_actions_with_pane(
     block: &gpui_kit::base::text::CodeBlock,
     workspace: gpui_kit::WeakEntity<crate::views::ShaleRootView>,
     msg_id: shale_core::MessageId,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut App,
 ) -> gpui_kit::Div {
     let code = block.code();
@@ -2151,7 +2201,9 @@ pub(crate) fn code_block_actions_with_pane(
         .unwrap_or_else(|| "code".into());
     let p = ShalePalette::from_app(cx);
     let mono = cx.theme().mono_font_family.clone();
+    let sideways_mask = code_block_sideways_mask(block, window, cx);
     h_flex()
+        .children(sideways_mask)
         .gap(px(4.))
         .items_center()
         .px(px(4.))
@@ -2344,6 +2396,9 @@ pub fn build_markdown_style_with_typography(
         .border_1()
         .border_color(p.border)
         .bg(p.muted);
+    // As a plain block, the text is laid out at the width of the box, so gpui sees nothing to scroll
+    // sideways and cuts long lines. A grid column grows to the longest line instead.
+    code_block.display = Some(Display::Grid);
     code_block.overflow.x = Some(Overflow::Scroll);
     code_block.overflow.y = Some(Overflow::Scroll);
     code_block.text.white_space = Some(gpui_kit::WhiteSpace::Nowrap);
