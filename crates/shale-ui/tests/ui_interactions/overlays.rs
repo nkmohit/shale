@@ -1792,9 +1792,17 @@ fn command_palette_keeps_the_selected_row_in_view(cx: &mut TestAppContext) {
 fn holding_enter_on_edit_and_branch_does_not_send_the_old_message(cx: &mut TestAppContext) {
     use gpui_kit::{InputEvent as _, KeyDownEvent, KeyUpEvent, Keystroke, ModifiersChangedEvent};
 
-    for key in ["enter".to_owned(), mod_shortcut("enter")] {
-        let (handle, view, commands) = mount_window(cx, demo_showcase_state());
-        let keystroke = Keystroke::parse(&key).unwrap();
+    let mod_enter = if cfg!(target_os = "macos") {
+        "cmd-enter"
+    } else {
+        "ctrl-enter"
+    };
+    for key in ["enter", mod_enter] {
+        let mut state = demo_showcase_state();
+        // With a draft, Cmd/Ctrl+Enter in the palette sends that first.
+        state.composer_attachments.clear();
+        let (handle, view, commands) = mount_window(cx, state);
+        let keystroke = Keystroke::parse(key).unwrap();
         // Each key event gets its own window update, so that its effects run before the next one.
         let key_down = |is_held: bool, cx: &mut TestAppContext| {
             cx.update_window(handle.into(), |_, window, cx| {
