@@ -24,6 +24,7 @@ use shale_app::rss::{
 use shale_app::{CliAction, CliConfig, EngineConfig, ShaleEngine, default_db_path, parse_args};
 use shale_core::{
     AppCommand, Conversation, CoreEvent, Message, NotificationLevel, SecretKey, SecretStore,
+    late_keychain_note,
 };
 use shale_store::secrets::{
     DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS, DeferredSecretStore, IntegrityCheckOutcome,
@@ -206,35 +207,28 @@ fn deferred_secret_store_reports_keychain_and_volatile_statuses_accurately() {
 }
 
 #[test]
-fn volatile_secret_backend_rewrites_api_key_saved_toast_to_session_only_warning() {
-    let raw_event = CoreEvent::Notification {
-        level: NotificationLevel::Success,
-        title: "API Key Saved".to_owned(),
-        message: "Stored credential for OpenAI in secret store.".to_owned(),
-    };
-
+fn volatile_secret_backend_rewrites_api_key_removed_toast() {
     let volatile_status = SecretBackendStatus::VolatileMemory {
         reason: "headless linux".to_owned(),
     };
-    let adjusted = adjust_event_for_secret_status(raw_event.clone(), Some(&volatile_status));
-    match adjusted {
-        CoreEvent::Notification {
-            level,
-            title,
-            message,
-        } => {
-            assert_eq!(level, NotificationLevel::Warning);
-            assert!(title.contains("Session Only"));
-            assert!(message.contains("volatile memory"));
-            assert!(message.contains("OPENAI_API_KEY"));
+    // Removing a key cannot delete one that is in the unreachable keychain.
+    let removed = CoreEvent::Notification {
+        level: NotificationLevel::Info,
+        title: "API Key Removed".to_owned(),
+        message: "Removed credential for OpenAI from secret store.".to_owned(),
+    };
+    match adjust_event_for_secret_status(removed.clone(), Some(&volatile_status)) {
+        CoreEvent::Notification { message, .. } => {
+            assert!(message.contains("cannot be deleted now"), "{message}");
+            // A late answer of the keychain still deletes it.
+            assert!(message.contains(late_keychain_note!()), "{message}");
         }
         other => panic!("expected Notification, got {other:?}"),
     }
-
-    // Persistent keychain leaves the green confirmation toast unchanged.
-    let persistent =
-        adjust_event_for_secret_status(raw_event.clone(), Some(&SecretBackendStatus::Keychain));
-    assert_eq!(persistent, raw_event);
+    assert_eq!(
+        adjust_event_for_secret_status(removed.clone(), Some(&SecretBackendStatus::Keychain)),
+        removed
+    );
 
     // Unrelated notifications are untouched even in volatile mode.
     let unrelated = CoreEvent::Notification {

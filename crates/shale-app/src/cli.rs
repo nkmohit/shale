@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
-use shale_core::{CoreEvent, NotificationLevel, SecretStore};
+use shale_core::{CoreEvent, NotificationLevel, SecretStore, late_keychain_note};
 use shale_store::secrets::{
     IntegrityCheckOutcome, SecretBackendStatus, is_corrupt_store_error, is_locked_store_error,
 };
@@ -394,8 +394,9 @@ pub fn open_store_with_recovery(
 }
 
 /// Adjusts [`CoreEvent::Notification`] messages when Shale is running with a
-/// volatile in-memory secret store so saving an API key never falsely claims
-/// durable keychain persistence.
+/// volatile in-memory secret store so removing an API key never falsely claims
+/// that a key in the keychain is gone. The engine itself reports whether a saved
+/// key is held for this session only.
 #[must_use]
 pub fn adjust_event_for_secret_status(
     event: CoreEvent,
@@ -410,14 +411,15 @@ pub fn adjust_event_for_secret_status(
 
     match event {
         CoreEvent::Notification {
-            level: NotificationLevel::Success,
+            level,
             title,
             message,
-        } if title == "API Key Saved" => CoreEvent::Notification {
-            level: NotificationLevel::Warning,
-            title: "API Key Saved (Session Only)".to_owned(),
+        } if title == "API Key Removed" => CoreEvent::Notification {
+            level,
+            title: "API Key Removed (Session Only)".to_owned(),
             message: format!(
-                "{message} OS keychain is unavailable — this key is held in volatile memory only and will be lost on restart. Set the provider environment variable (e.g. OPENAI_API_KEY, ANTHROPIC_API_KEY) for persistent storage."
+                "{message} OS keychain is unavailable: a key saved there earlier cannot be deleted now and may be used again after a restart. {}",
+                late_keychain_note!()
             ),
         },
         other => other,

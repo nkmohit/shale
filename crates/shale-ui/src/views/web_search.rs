@@ -11,7 +11,7 @@ use gpui_kit::{Context, FontWeight, IntoElement, Window, div, prelude::*, px};
 use shale_core::mcp::scoped_tool_key;
 use shale_core::{
     AppCommand, BUILTIN_WEB_SERVER_ID, NotificationLevel, ProviderKind, SecretKey, WEB_FETCH_TOOL,
-    WEB_SEARCH_TOOL, WebSearchBackend,
+    WEB_SEARCH_TOOL, WebSearchBackend, late_keychain_note,
 };
 
 use crate::theme::{ShaleFocusRingExt as _, ShalePalette, text_tooltip};
@@ -31,11 +31,17 @@ fn key_storage_hint(has_key: bool, session_only: bool) -> &'static str {
     match (has_key, session_only) {
         (true, false) => "API key stored in the OS keychain.",
         (true, true) => {
-            "API key kept in memory for this session only. The OS keychain is unavailable, so the key is lost when Shale quits."
+            concat!(
+                "API key kept in memory for this session only. The OS keychain is unavailable, so the key is lost when Shale quits. ",
+                late_keychain_note!()
+            )
         }
         (false, false) => "No API key stored yet. It will be stored in the OS keychain.",
         (false, true) => {
-            "No API key for this session. The OS keychain is unavailable, so a key saved earlier cannot be read and a new one is kept for this session only."
+            concat!(
+                "No API key for this session. The OS keychain is unavailable, so a key saved earlier cannot be read and a new one is kept for this session only. ",
+                late_keychain_note!()
+            )
         }
     }
 }

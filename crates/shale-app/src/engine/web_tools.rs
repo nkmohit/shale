@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use shale_core::{
     BUILTIN_WEB_SERVER_ID, ConversationId, CoreEvent, KnowledgeCitation, McpToolSpec, Message,
     MessageId, NotificationLevel, SecretKey, ToolCallOutput, ToolCallRecord, WEB_FETCH_TOOL,
-    WEB_SEARCH_TOOL, WebSearchBackend, WebSearchResult,
+    WEB_SEARCH_TOOL, WebSearchBackend, WebSearchResult, late_keychain_note,
 };
 use shale_providers::{
     DEFAULT_WEB_SEARCH_RESULTS, FetchedUrlContext, LlmProvider, MAX_WEB_SEARCH_RESULTS,
@@ -427,12 +427,28 @@ pub(super) async fn handle_set_web_search_key(
     let saving = api_key.is_some();
     let secrets = Arc::clone(&state.secrets);
     let result = tokio::task::spawn_blocking(move || match api_key {
-        Some(key) => secrets.set(account, &key),
-        None => secrets.delete(account).map(|_| ()),
+        Some(key) => {
+            secrets.set(account, &key)?;
+            // Decided once, here: the backend can change before a window shows the notice.
+            Ok(secrets.is_session_only(account))
+        }
+        None => secrets.delete(account).map(|_| false),
     })
     .await;
     match result {
-        Ok(Ok(())) => {
+        Ok(Ok(true)) => {
+            state.emit_web_search_keys().await;
+            state.notify(
+                NotificationLevel::Warning,
+                "API Key Saved (Session Only)",
+                format!(
+                    "OS keychain is unavailable: the {} web search key is held in volatile memory only and will be lost on restart. {}",
+                    backend.label(),
+                    late_keychain_note!()
+                ),
+            );
+        }
+        Ok(Ok(false)) => {
             state.emit_web_search_keys().await;
             state.notify(
                 NotificationLevel::Success,
@@ -448,8 +464,13 @@ pub(super) async fn handle_set_web_search_key(
             NotificationLevel::Error,
             "Keychain Error",
             format!(
-                "Could not update the {} web search credential: {err}",
-                backend.label()
+                "Could not update the {} web search credential: {err}{}",
+                backend.label(),
+                if saving {
+                    ". Enter the key again to retry."
+                } else {
+                    ""
+                }
             ),
         ),
         Err(err) => tracing::error!(error = %err, "web search key task panicked"),
