@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::status::{Announcement, NotificationLogEntry};
 use chrono::{Duration, Utc};
 use serde_json::json;
 use shale_core::mcp::parse_scoped_tool_key;
@@ -21,10 +22,10 @@ use shale_core::{
     GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgePreviewHit,
     MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
     MentionCategory, MentionTrigger, Message, MessageId, MessageStatus, ModelCostBreakdown,
-    ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary, PromptTemplate,
-    ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit,
-    ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenUsage, ToolCallId,
-    ToolCallRecord, UpdateCheckStatus, builtin_model_catalog, builtin_presets,
+    ModelInfo, ModelParams, NotificationDuration, NotificationLevel, PresetId, PromptLibrary,
+    PromptTemplate, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency,
+    Role, SearchHit, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenUsage,
+    ToolCallId, ToolCallRecord, UpdateCheckStatus, builtin_model_catalog, builtin_presets,
     calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
     estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
     extract_tree_artifacts,
@@ -1556,6 +1557,7 @@ pub struct ShaleUiState {
     pub global_search_has_code_only: bool,
     pub global_search_selected: usize,
     pub keyboard_cheatsheet_open: bool,
+    pub notification_history_open: bool,
     pub quick_ask_open: bool,
     pub slash_menu_open: bool,
     pub slash_menu_selected: usize,
@@ -1684,6 +1686,16 @@ pub struct ShaleUiState {
     pub perf: PerfMetrics,
     pub token_rate_samples: Vec<f32>,
     pub notifications: Vec<ToastMessage>,
+    /// How long new toasts stay visible.
+    pub notification_duration: NotificationDuration,
+    /// Recent notifications, oldest first, capped at [`crate::status::MAX_NOTIFICATION_LOG_ENTRIES`].
+    pub notification_log: VecDeque<NotificationLogEntry>,
+    /// Text of the polite screen reader live region.
+    pub polite_announcement: Announcement,
+    /// Text of the assertive screen reader live region.
+    pub assertive_announcement: Announcement,
+    /// Reply whose start was announced last, so streamed deltas do not announce it again.
+    pub(crate) announced_reply_id: Option<MessageId>,
     pub standalone_quick_ask: bool,
     pub local_ollama_detected: bool,
     pub secret_store_volatile: bool,
@@ -1723,6 +1735,7 @@ impl Default for ShaleUiState {
             global_search_has_code_only: false,
             global_search_selected: 0,
             keyboard_cheatsheet_open: false,
+            notification_history_open: false,
             quick_ask_open: false,
             slash_menu_open: false,
             slash_menu_selected: 0,
@@ -1837,6 +1850,11 @@ impl Default for ShaleUiState {
             perf: PerfMetrics::default(),
             token_rate_samples: Vec::new(),
             notifications: Vec::new(),
+            notification_duration: NotificationDuration::default(),
+            notification_log: VecDeque::new(),
+            polite_announcement: Announcement::default(),
+            assertive_announcement: Announcement::default(),
+            announced_reply_id: None,
             standalone_quick_ask: false,
             local_ollama_detected: false,
             secret_store_volatile: false,
@@ -2432,6 +2450,7 @@ impl ShaleUiState {
             && !self.command_palette_open
             && !self.global_search_open
             && !self.keyboard_cheatsheet_open
+            && !self.notification_history_open
             && self.model_picker_target.is_none()
             && self.first_pending_tool_call().is_some()
     }
@@ -2713,6 +2732,9 @@ impl ShaleUiState {
                 message,
             } => {
                 let mut added_to_active = false;
+                let streaming_reply_id = (message.role == Role::Assistant
+                    && message.status.is_in_progress())
+                .then_some(message.id);
                 if let Some(tree) = &mut self.active_tree
                     && tree.conversation().id == conversation_id
                 {
@@ -2723,6 +2745,9 @@ impl ShaleUiState {
                     self.rebuild_active_path_cache();
                     effect.reset_scroller = Some(self.active_message_count());
                     effect.scroll_to_end = true;
+                    if let Some(message_id) = streaming_reply_id {
+                        self.announce_reply_started(message_id);
+                    }
                 }
                 if let Some(summary) = self
                     .conversations
@@ -2762,6 +2787,9 @@ impl ShaleUiState {
                         token_delta = Some((before, after));
                     }
                     matched_active = true;
+                }
+                if matched_active {
+                    self.announce_reply_started(message_id);
                 }
                 if matched_active && let Some(ix) = self.active_row_index(message_id) {
                     if !text_delta.is_empty() {
@@ -2806,6 +2834,7 @@ impl ShaleUiState {
                     matched_active = true;
                 }
                 if matched_active {
+                    self.announce_reply_finished(message_id);
                     if let Some(tree) = self.active_tree.as_ref() {
                         let (active_usage, active_cost_usd) = tree.active_path_usage_and_cost();
                         let cache = self.active_path_cache.get_mut();
@@ -2883,6 +2912,10 @@ impl ShaleUiState {
                         })
                         .collect();
                 }
+                self.announce(format!(
+                    "Arena started: {} models responding",
+                    session.columns.len()
+                ));
                 self.arena_session = Some(*session);
                 self.invalidate_arena_text_cache();
                 self.mode = AppMode::Arena;
@@ -2916,6 +2949,7 @@ impl ShaleUiState {
                     && session.id == session_id
                     && let Some(col) = session.columns.get_mut(column_index)
                 {
+                    let was_in_progress = col.status.is_in_progress();
                     let is_error = matches!(status, MessageStatus::Error(_));
                     col.usage = usage;
                     col.latency = latency;
@@ -2923,6 +2957,9 @@ impl ShaleUiState {
                     col.status = status;
                     if is_error && session.winner == Some(column_index) {
                         session.winner = None;
+                    }
+                    if was_in_progress {
+                        self.announce_arena_finished();
                     }
                 }
             }
@@ -2957,6 +2994,8 @@ impl ShaleUiState {
                     self.quick_ask.is_streaming = false;
                     self.quick_ask.active_request_id = None;
                     self.quick_ask.response_status = Some(status.clone());
+                    let model = self.quick_ask_model_short_name();
+                    self.announce_response_end(&status, &model);
                     if usage.is_some() {
                         self.quick_ask.usage = usage;
                     }
@@ -2973,6 +3012,7 @@ impl ShaleUiState {
                     self.quick_ask.is_streaming = false;
                     self.quick_ask.active_request_id = None;
                     self.quick_ask.response_status = Some(MessageStatus::Error(error.clone()));
+                    self.announce_error(format!("Quick Ask error: {error}"));
                     self.quick_ask.error = Some(error);
                 }
             }
@@ -3117,6 +3157,7 @@ impl ShaleUiState {
                 self.confirm_over_budget_send = preferences.confirm_over_budget_send;
                 self.auto_title_mode = preferences.auto_title_mode;
                 self.auto_title_conversations = preferences.auto_title_mode != AutoTitleMode::Off;
+                self.notification_duration = preferences.notification_duration;
                 self.knowledge_rag_enabled = preferences.knowledge_rag_enabled;
                 self.global_quick_ask_shortcut = preferences.global_quick_ask_shortcut.clone();
                 self.keep_in_tray = preferences.keep_in_tray;
@@ -3570,7 +3611,8 @@ impl ShaleUiState {
     ) {
         let title = title.into();
         let message = message.into();
-        let duration = Some(default_toast_duration_ms(level));
+        let duration = self.toast_duration_ms(level);
+        self.record_notification(level, &title, &message);
         if let Some(idx) = self.notifications.iter().position(|t| {
             t.key.is_none() && t.level == level && t.title == title && t.message == message
         }) {
@@ -3598,7 +3640,15 @@ impl ShaleUiState {
         });
     }
 
+    /// Auto-dismiss duration for a new toast under the user's notification duration preference.
+    fn toast_duration_ms(&self, level: NotificationLevel) -> Option<u64> {
+        self.notification_duration
+            .apply(default_toast_duration_ms(level))
+    }
+
     /// Inserts or replaces a keyed progress notification toast in place.
+    ///
+    /// Progress is announced but not logged: only the outcome that resolves it is worth keeping.
     pub fn upsert_keyed_notification(
         &mut self,
         key: impl Into<String>,
@@ -3610,6 +3660,8 @@ impl ShaleUiState {
         let key = key.into();
         let title = title.into();
         let message = message.into();
+        let duration_ms = duration_ms.and_then(|ms| self.notification_duration.apply(ms));
+        self.announce(format!("{title}: {message}"));
         if let Some(idx) = self
             .notifications
             .iter()
@@ -3659,13 +3711,17 @@ impl ShaleUiState {
         else {
             return false;
         };
+        let duration = self.toast_duration_ms(level);
+        let title = title.into();
+        let message = message.into();
+        self.record_notification(level, &title, &message);
         let mut resolved = self.notifications.remove(idx);
         resolved.key = None;
         resolved.level = level;
-        resolved.title = title.into();
-        resolved.message = message.into();
+        resolved.title = title;
+        resolved.message = message;
         resolved.count = 1;
-        resolved.remaining_ms = Some(default_toast_duration_ms(level));
+        resolved.remaining_ms = duration;
         resolved.paused = false;
         self.notifications.push(resolved);
         true
@@ -4155,6 +4211,7 @@ impl ShaleUiState {
             budget_warning_pct: self.budget_warning_pct,
             confirm_over_budget_send: self.confirm_over_budget_send,
             auto_title_mode: self.auto_title_mode,
+            notification_duration: self.notification_duration,
             knowledge_rag_enabled: self.knowledge_rag_enabled,
             global_quick_ask_shortcut: self.global_quick_ask_shortcut.clone(),
             keep_in_tray: self.keep_in_tray,

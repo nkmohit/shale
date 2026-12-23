@@ -507,6 +507,7 @@ fn render_message_row(
                                             );
                                             this.state.copied_message_id = Some(msg_id);
                                             this.state.copied_plain_message_id = None;
+                                            this.state.announce("Copied");
                                             cx.notify();
                                         }
                                     });
@@ -849,6 +850,7 @@ fn render_message_row(
                                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
                                 this.state.copied_message_id = Some(msg_id);
                                 this.state.copied_plain_message_id = None;
+                                this.state.announce("Copied");
                                 cx.notify();
                             }
                         });
@@ -882,6 +884,7 @@ fn render_message_row(
                                 ));
                                 this.state.copied_plain_message_id = Some(msg_id);
                                 this.state.copied_message_id = None;
+                                this.state.announce("Copied plain");
                                 cx.notify();
                             }
                         });

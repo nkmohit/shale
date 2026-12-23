@@ -41,6 +41,7 @@ pub(crate) enum PaletteAction {
     OpenQuickAsk,
     OpenGlobalSearch,
     OpenKeyboardCheatSheet,
+    OpenNotificationHistory,
     OpenSettings(SettingsTab),
     ToggleSidebar,
     TogglePerfChip,
@@ -311,6 +312,14 @@ impl ShaleRootView {
                 Some("Inspect system, history, attachment, and draft token usage"),
                 Some(platform_shortcut("⌘⇧B", "Ctrl+Shift+B")),
                 PaletteAction::ToggleContextBudget,
+            ),
+            (
+                "ACTIONS",
+                IconName::Bell,
+                "Recent Notifications",
+                Some("Review messages and errors after their toasts are gone"),
+                None,
+                PaletteAction::OpenNotificationHistory,
             ),
         ];
 
@@ -1900,6 +1909,7 @@ impl ShaleRootView {
                 self.close_quick_ask_state(cx);
                 self.state.keyboard_cheatsheet_open = true;
             }
+            PaletteAction::OpenNotificationHistory => self.open_notification_history(window, cx),
             PaletteAction::OpenSettings(tab) => {
                 self.state.settings_tab = tab;
                 self.set_mode(AppMode::Settings, window, cx);
@@ -1977,7 +1987,10 @@ impl ShaleRootView {
                 }
             }
         }
-        if !self.state.global_search_open && !self.state.quick_ask_open {
+        if !self.state.global_search_open
+            && !self.state.quick_ask_open
+            && !self.state.notification_history_open
+        {
             self.focus_handle.focus(window, cx);
         }
         cx.notify();

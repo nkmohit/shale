@@ -121,6 +121,44 @@ impl AutoTitleMode {
     }
 }
 
+/// How long toast notifications stay visible before dismissing themselves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationDuration {
+    /// Built-in durations, which depend on the notification level.
+    #[default]
+    Standard,
+    /// Ten times the built-in durations, the minimum adjustable range in WCAG 2.2.1.
+    Extended,
+    /// Notifications stay until the user dismisses them or newer ones replace them.
+    UntilDismissed,
+}
+
+impl NotificationDuration {
+    /// Every option, in settings display order.
+    pub const ALL: [Self; 3] = [Self::Standard, Self::Extended, Self::UntilDismissed];
+
+    /// Human-readable display label for settings pickers.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::Extended => "10x longer",
+            Self::UntilDismissed => "Until dismissed",
+        }
+    }
+
+    /// Applies this preference to a built-in duration. `None` means no timeout.
+    #[must_use]
+    pub const fn apply(self, standard_ms: u64) -> Option<u64> {
+        match self {
+            Self::Standard => Some(standard_ms),
+            Self::Extended => Some(standard_ms.saturating_mul(10)),
+            Self::UntilDismissed => None,
+        }
+    }
+}
+
 /// Optional configuration for semantic neural embeddings via an Ollama or
 /// OpenAI-compatible `/v1/embeddings` endpoint.
 ///
@@ -189,6 +227,8 @@ pub struct AppPreferences {
     pub confirm_over_budget_send: bool,
     /// Smart conversation auto-titling mode.
     pub auto_title_mode: AutoTitleMode,
+    /// How long toast notifications stay visible.
+    pub notification_duration: NotificationDuration,
     pub knowledge_rag_enabled: bool,
     /// Canonical portable accelerator string for the global Quick Ask shortcut
     /// (e.g. `"CmdOrCtrl+Shift+Space"` or `"Alt+Space"`).
@@ -227,6 +267,7 @@ impl Default for AppPreferences {
             budget_warning_pct: 80.0,
             confirm_over_budget_send: false,
             auto_title_mode: AutoTitleMode::ActiveModel,
+            notification_duration: NotificationDuration::Standard,
             knowledge_rag_enabled: true,
             global_quick_ask_shortcut: DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
             keep_in_tray: false,

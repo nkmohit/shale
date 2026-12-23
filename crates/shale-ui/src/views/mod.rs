@@ -6,6 +6,7 @@ mod artifact_pane;
 mod composer;
 mod empty_state;
 mod inspector;
+mod notification_history;
 pub mod overlays;
 mod quick_ask;
 pub mod rich_blocks;
@@ -213,6 +214,15 @@ pub struct ShaleRootView {
     frame_sampler_generation: u64,
     /// Active GPUI timer driving toast auto-dismiss countdowns (idle when no toasts expire).
     toast_timer_task: Option<Task<()>>,
+    /// Focus handles of the visible toasts' dismiss buttons, keyed by toast id so focus stays with
+    /// its toast when the stack reorders.
+    toast_focus_handles: Vec<(u64, FocusHandle)>,
+    /// Set while another window or app is active, which suspends toast countdowns.
+    window_inactive: bool,
+    /// Lets the toast timer read keyboard focus, which lives on the window.
+    window_handle: gpui_kit::AnyWindowHandle,
+    notification_history_focus: FocusHandle,
+    notification_history_scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -504,6 +514,11 @@ impl ShaleRootView {
         )];
 
         let mut subscriptions = Vec::new();
+
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            this.window_inactive = !window.is_window_active();
+            this.ensure_toast_timer(cx);
+        }));
 
         // Sidebar filter sync
         subscriptions.push(cx.subscribe_in(
@@ -1006,6 +1021,11 @@ impl ShaleRootView {
             frame_sampler_scheduled: false,
             frame_sampler_generation: 0,
             toast_timer_task: None,
+            toast_focus_handles: Vec::new(),
+            window_inactive: false,
+            window_handle: window.window_handle(),
+            notification_history_focus: cx.focus_handle(),
+            notification_history_scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
         };
         view.sync_frame_sampler(window, cx);
@@ -1283,8 +1303,11 @@ impl ShaleRootView {
 
     /// Ensures the single lightweight GPUI toast-expiry timer is running whenever any active
     /// toast has a finite auto-dismiss countdown, and tears it down once none remain.
+    ///
+    /// Countdowns are suspended while the window is inactive or a toast has keyboard focus, so a
+    /// message cannot expire while the user is away from it or reaching for it.
     pub(crate) fn ensure_toast_timer(&mut self, cx: &mut Context<Self>) {
-        if !self.state.has_expiring_notifications() {
+        if self.window_inactive || !self.state.has_expiring_notifications() {
             self.toast_timer_task = None;
             return;
         }
@@ -1292,22 +1315,29 @@ impl ShaleRootView {
             return;
         }
         const TICK_MS: u64 = 250;
+        let window_handle = self.window_handle;
         self.toast_timer_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(TICK_MS))
                     .await;
-                let keep_running = this
-                    .update(cx, |view, cx| {
-                        let dismissed = view.state.advance_notification_timers(TICK_MS);
-                        let still_expiring = view.state.has_expiring_notifications();
-                        if !still_expiring {
-                            view.toast_timer_task = None;
-                        }
-                        if dismissed {
-                            cx.notify();
-                        }
-                        still_expiring
+                let keep_running = window_handle
+                    .update(cx, |_, window, cx| {
+                        this.update(cx, |view, cx| {
+                            if view.toast_has_focus(window) {
+                                return true;
+                            }
+                            let dismissed = view.state.advance_notification_timers(TICK_MS);
+                            let still_expiring = view.state.has_expiring_notifications();
+                            if !still_expiring {
+                                view.toast_timer_task = None;
+                            }
+                            if dismissed {
+                                cx.notify();
+                            }
+                            still_expiring
+                        })
+                        .unwrap_or_default()
                     })
                     .unwrap_or_default();
                 if !keep_running {
@@ -1413,6 +1443,7 @@ impl ShaleRootView {
         self.close_model_picker(window, cx);
         self.state.global_search_open = false;
         self.state.keyboard_cheatsheet_open = false;
+        self.state.notification_history_open = false;
         if mode != AppMode::Chat {
             self.active_prompt_vars = None;
             if self.state.in_chat_find_open {
@@ -1445,6 +1476,7 @@ impl ShaleRootView {
         self.state.recording_global_shortcut = false;
         self.state.global_search_open = false;
         self.state.keyboard_cheatsheet_open = false;
+        self.state.notification_history_open = false;
         self.state.quick_ask_open = true;
         self.state.quick_ask.model_picker_open = false;
         self.state.sync_quick_ask_model();
@@ -3062,6 +3094,7 @@ impl ShaleRootView {
         self.close_command_palette(window, cx);
         self.close_model_picker(window, cx);
         self.state.global_search_open = false;
+        self.state.notification_history_open = false;
         let opening = !self.state.keyboard_cheatsheet_open;
         if opening {
             self.close_quick_ask_state(cx);
@@ -3219,6 +3252,7 @@ impl ShaleRootView {
             || self.state.quick_ask_open
             || self.state.model_picker_target.is_some()
             || self.state.keyboard_cheatsheet_open
+            || self.state.notification_history_open
     }
 
     /// Returns `true` when keyboard focus is inside one of the active inline prompt-variable inputs.
@@ -3781,9 +3815,12 @@ impl ShaleRootView {
         if self.state.is_quick_ask_provider_missing_key() {
             let provider_label = self.state.quick_ask_provider_label();
             self.state.quick_ask.prompt = prompt;
-            self.state.quick_ask.error = Some(format!(
+            let error = format!(
                 "{provider_label}: API key is not configured. Switch models or add a key in Settings → Providers."
-            ));
+            );
+            self.state
+                .announce_error(format!("Quick Ask error: {error}"));
+            self.state.quick_ask.error = Some(error);
             cx.notify();
             return;
         }
@@ -3800,6 +3837,8 @@ impl ShaleRootView {
         self.state.quick_ask.answered_prompt = Some(prompt.clone());
         self.state.quick_ask.is_streaming = true;
         self.state.quick_ask.active_request_id = Some(request_id);
+        let model = self.state.quick_ask_model_short_name();
+        self.state.announce(format!("Response started — {model}"));
 
         self.emit_command(AppCommand::RunQuickAsk {
             request_id,
@@ -3818,6 +3857,9 @@ impl ShaleRootView {
             let request_id = self.state.quick_ask.active_request_id.take();
             self.state.quick_ask.is_streaming = false;
             self.state.quick_ask.response_status = Some(shale_core::MessageStatus::Cancelled);
+            let model = self.state.quick_ask_model_short_name();
+            self.state
+                .announce_response_end(&shale_core::MessageStatus::Cancelled, &model);
             self.emit_command(AppCommand::CancelQuickAsk { request_id });
             cx.notify();
         }
@@ -3841,9 +3883,12 @@ impl ShaleRootView {
         if !can_promote_answer && self.state.is_quick_ask_provider_missing_key() {
             let provider_label = self.state.quick_ask_provider_label();
             self.state.quick_ask.prompt = prompt;
-            self.state.quick_ask.error = Some(format!(
+            let error = format!(
                 "{provider_label}: API key is not configured. Switch models or add a key in Settings → Providers."
-            ));
+            );
+            self.state
+                .announce_error(format!("Quick Ask error: {error}"));
+            self.state.quick_ask.error = Some(error);
             cx.notify();
             return;
         }
@@ -3954,6 +3999,7 @@ impl ShaleRootView {
         self.close_model_picker(window, cx);
         self.state.global_search_open = false;
         self.state.keyboard_cheatsheet_open = false;
+        self.state.notification_history_open = false;
         self.state.command_palette_open = true;
         self.state.command_palette_query.clear();
         self.state.command_palette_selected = 0;
@@ -3993,6 +4039,7 @@ impl ShaleRootView {
         self.close_command_palette(window, cx);
         self.state.global_search_open = false;
         self.state.keyboard_cheatsheet_open = false;
+        self.state.notification_history_open = false;
         self.state.slash_menu_open = false;
         self.state.model_picker_target = Some(target);
         self.state.model_picker_query.clear();
@@ -4088,6 +4135,7 @@ impl ShaleRootView {
         self.close_quick_ask_state(cx);
         self.close_model_picker(window, cx);
         self.state.keyboard_cheatsheet_open = false;
+        self.state.notification_history_open = false;
         self.state.global_search_open = true;
         self.state.global_search_selected = 0;
         self.global_search_input
@@ -4102,6 +4150,7 @@ impl ShaleRootView {
         self.close_model_picker(window, cx);
         self.state.global_search_open = false;
         self.state.keyboard_cheatsheet_open = false;
+        self.state.notification_history_open = false;
         let was_open = self.state.in_chat_find_open;
         let old_rows = if was_open {
             self.state.in_chat_find_matched_rows.clone()
@@ -4115,6 +4164,7 @@ impl ShaleRootView {
         if !was_open || old_rows != new_rows {
             self.remeasure_changed_find_rows(&old_rows, &new_rows, cx);
         }
+        self.state.announce_in_chat_find_counter();
         self.scroll_to_current_in_chat_match(cx);
         self.in_chat_find_input
             .update(cx, |input, cx| input.focus(window, cx));
@@ -4143,6 +4193,7 @@ impl ShaleRootView {
             let new_rows = self.state.in_chat_find_matched_rows.clone();
             self.remeasure_changed_find_rows(&old_rows, &new_rows, cx);
         }
+        self.state.announce_in_chat_find_counter();
         self.scroll_to_current_in_chat_match(cx);
     }
 
@@ -4240,6 +4291,7 @@ impl ShaleRootView {
             self.scroller
                 .update(cx, |s, cx| s.remeasure_items(m.row_ix..m.row_ix + 1, cx));
         }
+        self.state.announce_in_chat_find_counter();
         self.scroll_to_current_in_chat_match(cx);
         cx.notify();
     }
@@ -4256,6 +4308,7 @@ impl ShaleRootView {
             self.scroller
                 .update(cx, |s, cx| s.remeasure_items(m.row_ix..m.row_ix + 1, cx));
         }
+        self.state.announce_in_chat_find_counter();
         self.scroll_to_current_in_chat_match(cx);
         cx.notify();
     }
@@ -4552,6 +4605,11 @@ impl ShaleRootView {
                 cx.stop_propagation();
                 cx.notify();
             }
+            return;
+        }
+
+        if self.state.notification_history_open {
+            self.handle_notification_history_key(key, window, cx);
             return;
         }
 
@@ -5506,6 +5564,7 @@ impl Render for ShaleRootView {
                     }
                 }))
                 .child(self.render_quick_ask_card(window, cx))
+                .children(self.render_live_regions())
                 .into_any_element();
         }
 
@@ -5779,6 +5838,7 @@ impl Render for ShaleRootView {
                     && this.state.model_picker_target.is_none()
                     && !this.state.global_search_open
                     && !this.state.keyboard_cheatsheet_open
+                    && !this.state.notification_history_open
                 {
                     if this.state.quick_ask.model_picker_open {
                         this.state.quick_ask.model_picker_open = false;
@@ -5796,6 +5856,7 @@ impl Render for ShaleRootView {
                     || this.state.quick_ask_open
                     || this.state.global_search_open
                     || this.state.keyboard_cheatsheet_open
+                    || this.state.notification_history_open
                     || this.state.slash_menu_open
                     || this.state.mention_menu_open
                     || this.state.preview_attachment_id.is_some()
@@ -5812,6 +5873,7 @@ impl Render for ShaleRootView {
                 this.close_model_picker(window, cx);
                 this.state.global_search_open = false;
                 this.state.keyboard_cheatsheet_open = false;
+                this.state.notification_history_open = false;
                 this.state.slash_menu_open = false;
                 this.state.mention_menu_open = false;
                 this.state.mention_trigger = None;
@@ -5927,10 +5989,16 @@ impl Render for ShaleRootView {
             root = root.child(self.render_keyboard_cheatsheet(window, cx));
         }
 
+        if self.state.notification_history_open {
+            root = root.child(self.render_notification_history(cx));
+        }
+
+        self.sync_toast_focus_handles(window, cx);
         if !self.state.notifications.is_empty() {
             self.ensure_toast_timer(cx);
             root = root.child(self.render_toast_stack(window, cx));
         }
+        root = root.children(self.render_live_regions());
 
         root.into_any_element()
     }

@@ -8,6 +8,7 @@ extern crate gpui_kit as gpui;
 pub mod actions;
 pub mod motion;
 pub mod state;
+pub mod status;
 pub mod theme;
 pub mod views;
 
@@ -25,6 +26,7 @@ pub use state::{
     format_branch_preview, sanitized_export_filename, short_preset_label, strip_markdown_plain,
     word_count,
 };
+pub use status::{Announcement, MAX_NOTIFICATION_LOG_ENTRIES, NotificationLogEntry};
 pub use theme::{
     ShaleFocusRingConfig, ShaleFocusRingExt, ShalePalette, apply_shale_dark, apply_shale_light,
     apply_shale_theme, apply_shale_theme_with_scale, apply_shale_theme_with_typography,

@@ -45,6 +45,7 @@ Shale is keyboard-first: every panel, mode, preset, search view, and streaming c
 | --- | --- | --- | --- | --- |
 | Find in conversation / focus filter | `⌘F` | `Ctrl+F` | `FocusSearch` | Opens the in-chat find bar when messages are loaded (`Enter` / `Shift+Enter` step through matches, `Esc` closes); focuses the sidebar filter when the sidebar has focus or the chat is empty |
 | Global full-text search | — | — | `OpenGlobalSearch` | No shortcut. Open it from the Command Palette (“Search conversations”). Runs SQLite FTS5 search across all conversations and jumps to the matching message |
+| Recent notifications | — | — | — | No shortcut. Open it from the Command Palette (“Recent Notifications”). Lists the last 50 notifications of this session, including errors whose toasts are gone; scroll with `↑` / `↓`, `Page Up` / `Page Down`, `Home` / `End` |
 
 ---
 
