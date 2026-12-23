@@ -1245,7 +1245,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn final_failures_are_never_repeated() {
-        let failures: [(fn() -> McpError, &str); 4] = [
+        type FailureAndAdvice = (fn() -> McpError, &'static str);
+        let failures: [FailureAndAdvice; 4] = [
             (|| McpError::Unauthorized, "credentials"),
             (
                 || McpError::HttpStatus {
