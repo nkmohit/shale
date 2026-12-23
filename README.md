@@ -95,7 +95,7 @@ cargo build --release -p shale-app -p shale-bench --locked
     </td>
     <td width="50%">
       <img src="docs/screenshots/empty-state-dark.png" alt="Shale Raycast-Style Empty State and Quick Onboarding">
-      <p align="center"><strong>Raycast-Style Empty State &amp; Instant Onboarding</strong><br>Jump straight into 8-format chat migration, auto-detected local models, 4-Model Arena, or <code>⌘1</code>–<code>⌘5</code> assistant presets from a distraction-free start view.</p>
+      <p align="center"><strong>Raycast-Style Empty State &amp; Instant Onboarding</strong><br>Jump straight into 8-format chat migration, auto-detected local models, 4-Model Arena, or one of your first five assistant presets from a distraction-free start view.</p>
     </td>
   </tr>
 </table>
@@ -121,8 +121,8 @@ cargo build --release -p shale-app -p shale-bench --locked
       <p align="center"><strong><code>/</code> Slash Commands &amp; Cited RAG</strong><br>Inline prompt-template picker with live filtering alongside expandable <code>[1]</code> file:line Local Knowledge citations.</p>
     </td>
     <td width="33%">
-      <img src="docs/screenshots/themes-dark.png" alt="Shale 6 Built-in Themes and Live Zed Theme JSON Importer">
-      <p align="center"><strong>6 Built-in Themes &amp; Zed JSON</strong><br>Switch palettes live across 6 curated themes or paste any standard Zed theme family JSON document.</p>
+      <img src="docs/screenshots/themes-dark.png" alt="Shale 8 Built-in Themes and Live Zed Theme JSON Importer">
+      <p align="center"><strong>8 Built-in Themes &amp; Zed JSON</strong><br>Switch palettes live across 8 curated themes or paste any standard Zed theme family JSON document.</p>
     </td>
     <td width="33%">
       <img src="docs/screenshots/compact-1024x700.png" alt="Shale Responsive Compact Layout at 1024x700">
@@ -136,7 +136,7 @@ cargo build --release -p shale-app -p shale-bench --locked
 ## Core Capabilities
 
 - **GPU-Native Rendering & Native Math/Mermaid**: Virtualized variable-height chat timeline (`MessageScroller`), 8 ms coalesced streaming, live tokens/sec sparklines, `syntect` syntax highlighting across ~200 languages, and zero-WebView GPUI rendering for **LaTeX math equations** and **Mermaid flowcharts, sequence, and state diagrams** (with clean source fallback and one-click copy).
-- **Raycast-Style Empty State & Keyboard-First UX**: Focused start screen with instant action cards for chat migration, live-detected local runtimes, 4-Model Arena, and `⌘1`–`⌘5` preset pills; inline `/` slash command & prompt library picker, fuzzy Command Palette (`⌘K` / `Ctrl+K`), Global FTS5 Search from the sidebar search button or the Command Palette (no shortcut), and instant **Keyboard Cheat-Sheet** (`⌘/` / `Ctrl+/`).
+- **Raycast-Style Empty State & Keyboard-First UX**: Focused start screen with instant action cards for chat migration, live-detected local runtimes, 4-Model Arena, and pills for your first five assistant presets; `⌘1`–`⌘9` / `Ctrl+1`–`Ctrl+9` preset shortcuts; inline `/` slash command & prompt library picker, fuzzy Command Palette (`⌘K` / `Ctrl+K`), Global FTS5 Search from the sidebar search button or the Command Palette (no shortcut), and instant **Keyboard Cheat-Sheet** (`⌘/` / `Ctrl+/`).
 - **Non-Destructive Branching & Visual Branch Map**: Edit any user prompt or regenerate any assistant response to create a sibling branch (`< 2/3 >`), inspect every fork in the right-hand Branch Tree Map, and switch branches in microseconds (`O(siblings + depth)`).
 - **4-Model Side-by-Side Arena with Live Winner Badges & Myers Diff**: Send a single prompt to up to 4 models simultaneously, compare TTFT, throughput, and estimated USD cost with live `Fastest TTFT`, `Highest tok/s`, and `Lowest Cost` badges, toggle line-level **Myers `Diff vs Winner`** across columns, sync scroll, and promote the winning response into a full chat thread.
 - **29 Provider Presets & 8 Local Runtime Auto-Discovery**: Native OpenAI, Anthropic, Google Gemini, OpenRouter, and OpenAI-compatible wire adapters plus **29 curated provider presets** (Groq, DeepSeek, Together AI, Mistral, Perplexity, xAI, Fireworks, Cerebras, SambaNova, Cohere, GitHub Models, Hugging Face, NVIDIA NIM, Hyperbolic, Nebius, SiliconFlow, Novita, LiteLLM, Azure OpenAI, Vercel AI Gateway, Cloudflare AI Gateway, and 8 local runtimes) with strict loopback auto-discovery for **Ollama, LM Studio, llama.cpp server, vLLM, Jan, LocalAI, MLX LM Server, and KoboldCpp** — supporting multi-instance installs, streaming reasoning replay, vision attachments, and connect-time DNS SSRF/redirect hardening.
@@ -144,7 +144,7 @@ cargo build --release -p shale-app -p shale-bench --locked
 - **8-Format Universal Migration Suite (`docs/MIGRATION.md`)**: Auto-detecting, bounded-memory chat history importer reachable from **Settings → Data → Universal Chat Import (8 Formats)** (or the **Import chats** start card), supporting **ChatGPT (streaming + branches), Claude, Cherry Studio, Chatbox, Open WebUI (branching trees), Shale JSON, Markdown, and JSONL**, plus idempotent deduplication and instant FTS5 indexing.
 - **5 IDE & Desktop MCP/Config Importers**: Clean-room, read-only JSON importers reachable from **Settings → Data → Import External IDE / App Config** (plus one-click platform-path buttons for Claude Desktop, Cursor, VS Code, and Zed in **Settings → MCP Servers**) for **Claude Desktop (`claude_desktop_config.json`), Cursor (`.cursor/mcp.json`), VS Code (`.vscode/mcp.json`), Zed (`settings.json`), and Continue (`~/.continue/config.json`)** that automatically isolate every API key and secret env/header into the OS keychain.
 - **Deny-by-Default MCP Client**: Connect Model Context Protocol servers over stdio (with `.env_clear()` subprocess isolation and bounded stderr draining) or Streamable HTTP. Every tool call starts `Pending` and executes only after explicit user approval.
-- **6 Built-in Themes & Live Zed JSON Import**: Ships with **Shale Dark**, **Shale Light**, **Catppuccin Mocha**, **Gruvbox Dark**, **Tokyo Night**, and **Rosé Pine Dawn**, and imports standard Zed theme family JSON files live.
+- **8 Built-in Themes & Live Zed JSON Import**: Ships with **Shale Dark**, **Shale Light**, **Shale High-Contrast Dark**, **Shale High-Contrast Light**, **Catppuccin Mocha**, **Gruvbox Dark**, **Tokyo Night**, and **Rosé Pine Dawn**, and imports standard Zed theme family JSON files live.
 - **Pure-Rust Core & Desktop Engines**: Built-in zero-JS engines for **LaTeX Math** (`math.rs`), **Mermaid Diagrams** (`mermaid.rs`), **Structured Myers Diffs** (`diff.rs`), **Prompt Template Library** (`prompts.rs` with `{{clipboard}}`, `{{selection}}`, `{{date}}`, `{{model}}`), **Context-Window & Spend Budgeting / Branch Compaction** (`context_budget.rs`), and **Cross-Platform Global Hotkeys + Wayland XDG GlobalShortcuts Portal** (`crates/shale-app/src/hotkey/`).
 - **OS Keychain Secret Isolation**: API keys and MCP environment/header secrets are stored via the OS keychain (`SecretKey` zeroes its full backing buffer with `write_volatile` on drop and redacts to `[REDACTED]` in logs) and never enter SQLite or atomic `0600` exports. On Linux the keychain is the D-Bus Secret Service; without that daemon, keys stay in a volatile in-memory store and are discarded on exit.
 
@@ -161,7 +161,7 @@ cargo build --release -p shale-app -p shale-bench --locked
 | Quick Ask Mode | `⌘⇧Space` | `Ctrl+Shift+Space` |
 | 4-Model Arena Mode | `⌘⇧A` | `Ctrl+Shift+A` |
 | New Conversation | `⌘N` | `Ctrl+N` |
-| Switch Assistant Preset (1–5) | `⌘1` – `⌘5` | `Ctrl+1` – `Ctrl+5` |
+| Switch Assistant Preset (1–9) | `⌘1` – `⌘9` | `Ctrl+1` – `Ctrl+9` |
 | Toggle Sidebar / Inspector | `⌘B` / `⌘I` | `Ctrl+B` / `Ctrl+I` |
 | Inline Slash Commands | `/` in composer | `/` in composer |
 | Stop Generation | `⌘.` | `Ctrl+.` |
@@ -240,7 +240,7 @@ SHALE_SCREENSHOT_DIR=/tmp/shale-screenshots cargo test -p shale-ui --test render
 - [`docs/MIGRATION.md`](docs/MIGRATION.md) — Switching from ChatGPT, Claude, Cherry Studio, Chatbox, Open WebUI, Claude Desktop, Cursor, VS Code, Zed, and Continue
 - [`docs/PROVIDERS.md`](docs/PROVIDERS.md) — Configuring 29 presets (21 cloud + 8 local), startup detection of Ollama and LM Studio, and on-demand discovery of 8 local runtimes
 - [`docs/MCP.md`](docs/MCP.md) — Configuring stdio and Streamable HTTP MCP servers and tool approval security
-- [`docs/THEMES.md`](docs/THEMES.md) — 6 built-in themes, design tokens, and live Zed theme JSON import
+- [`docs/THEMES.md`](docs/THEMES.md) — 8 built-in themes, design tokens, and live Zed theme JSON import
 - [`docs/KEYBINDINGS.md`](docs/KEYBINDINGS.md) — Complete keyboard shortcuts reference
 - [`BENCHMARKS.md`](BENCHMARKS.md) — Full reproducible 13-gate benchmark disclosure, headline budgets, scope notes, and methodology
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) & [`SECURITY.md`](SECURITY.md) — Contribution guidelines and security policy
