@@ -1262,58 +1262,13 @@ impl ShaleRootView {
             .overflow_hidden();
 
         if self.state.pending_arena_over_budget_confirm {
-            let spend = self.state.monthly_cost_summary().total_cost_usd;
-            let limit = self.state.monthly_budget_usd;
-            arena_composer_card = arena_composer_card.child(
-                h_flex()
-                    .id("arena-over-budget-banner")
-                    .test_support()
-                    .px(px(12.))
-                    .py(px(6.))
-                    .bg(p.danger.opacity(0.10))
-                    .border_b_1()
-                    .border_color(p.danger.opacity(0.35))
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.danger)
-                            .truncate()
-                            .child(format!(
-                                "Monthly spend ({}) reached your {} budget. Run Arena anyway?",
-                                format_usd(spend),
-                                format_usd(limit),
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .gap(px(6.))
-                            .items_center()
-                            .flex_shrink_0()
-                            .child(
-                                Button::new("arena-over-budget-confirm")
-                                    .outline()
-                                    .xsmall()
-                                    .label("Run anyway")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.confirm_over_budget_arena_send(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("arena-over-budget-cancel")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Cancel")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.pending_arena_over_budget_confirm = false;
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            );
+            arena_composer_card = arena_composer_card.child(self.render_over_budget_banner(
+                "arena",
+                "Run anyway",
+                Self::confirm_over_budget_arena_send,
+                p,
+                cx,
+            ));
         }
 
         let arena_composer = div().px(px(16.)).pb(px(12.)).flex_shrink_0().child(

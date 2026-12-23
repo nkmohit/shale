@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 
 use crate::motion::render_streaming_caret;
-use crate::state::{AppMode, SettingsTab};
+use crate::state::{AppMode, QuickAskPaidAction, SettingsTab};
 use crate::theme::{
     ShalePalette, kbd_chip, platform_shortcut, provider_dot, shale_strata_mark,
     tabular_mono_features,
@@ -198,6 +198,19 @@ impl ShaleRootView {
                             )
                         }),
                 )
+            })
+            .when_some(qa.pending_over_budget_confirm, |this, action| {
+                let confirm_label = match action {
+                    QuickAskPaidAction::Ask => "Ask anyway",
+                    QuickAskPaidAction::OpenInChat => "Open in chat anyway",
+                };
+                this.child(self.render_over_budget_banner(
+                    "quick-ask",
+                    confirm_label,
+                    Self::confirm_over_budget_quick_ask,
+                    p,
+                    cx,
+                ))
             })
             .when(model_picker_open, |this| {
                 let mut list = v_flex()

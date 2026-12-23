@@ -2712,8 +2712,7 @@ impl ShaleRootView {
                                     .on_change(cx.listener(|this, checked, _, cx| {
                                         this.state.confirm_over_budget_send = *checked;
                                         if !*checked {
-                                            this.state.pending_over_budget_confirm = false;
-                                            this.state.pending_arena_over_budget_confirm = false;
+                                            this.state.clear_over_budget_confirms();
                                         }
                                         this.emit_command(AppCommand::UpdateMonthlyBudget {
                                             monthly_budget_usd: this.state.monthly_budget_usd,

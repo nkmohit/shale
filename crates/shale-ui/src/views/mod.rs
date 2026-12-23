@@ -55,8 +55,8 @@ use crate::actions::{
 };
 use crate::state::{
     AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, MentionEntry,
-    ModelPickerOption, ModelPickerTarget, PendingSend, ProviderPreset, SendMode, SettingsTab,
-    ShaleUiState, SlashMenuItem,
+    ModelPickerOption, ModelPickerTarget, PaidAction, PendingPaidCommand, PendingSend,
+    ProviderPreset, QuickAskPaidAction, SendMode, SettingsTab, ShaleUiState, SlashMenuItem,
 };
 use crate::theme::{
     ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_typography,
@@ -1467,6 +1467,7 @@ impl ShaleRootView {
         if self.state.quick_ask_open {
             self.cancel_quick_ask(cx);
             self.state.quick_ask.model_picker_open = false;
+            self.state.quick_ask.pending_over_budget_confirm = None;
             self.state.quick_ask_open = false;
         }
         self.quick_ask_previous_focus = None;
@@ -3766,6 +3767,39 @@ impl ShaleRootView {
 
     /// Streams an ephemeral Quick Ask answer in place inside the Quick Ask card (#114).
     pub(crate) fn submit_quick_ask(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.submit_quick_ask_inner(false, cx);
+    }
+
+    /// Runs the Quick Ask request that was waiting for the over-budget confirmation.
+    pub(crate) fn confirm_over_budget_quick_ask(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.state.quick_ask.pending_over_budget_confirm.take() {
+            Some(QuickAskPaidAction::Ask) => self.submit_quick_ask_inner(true, cx),
+            Some(QuickAskPaidAction::OpenInChat) => self.promote_quick_ask_inner(true, window, cx),
+            None => {}
+        }
+    }
+
+    /// Holds a Quick Ask request behind the over-budget confirmation when one is needed.
+    /// Returns `true` when the caller must stop without sending.
+    fn hold_quick_ask_over_budget(
+        &mut self,
+        action: QuickAskPaidAction,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let is_remote = !self.state.quick_ask.provider.is_local();
+        let hold = self.state.requires_over_budget_confirm(is_remote);
+        if hold {
+            self.state.quick_ask.pending_over_budget_confirm = Some(action);
+            cx.notify();
+        }
+        hold
+    }
+
+    fn submit_quick_ask_inner(&mut self, bypass_budget_confirm: bool, cx: &mut Context<Self>) {
         let typed = self.quick_ask_input.read(cx).value().to_string();
         let prompt = if typed.trim().is_empty() {
             self.state.quick_ask.prompt.clone()
@@ -3787,6 +3821,11 @@ impl ShaleRootView {
             cx.notify();
             return;
         }
+
+        if !bypass_budget_confirm && self.hold_quick_ask_over_budget(QuickAskPaidAction::Ask, cx) {
+            return;
+        }
+        self.state.quick_ask.pending_over_budget_confirm = None;
 
         let request_id = self.state.quick_ask.next_request_id.max(1);
         self.state.quick_ask.next_request_id = request_id.saturating_add(1);
@@ -3825,6 +3864,15 @@ impl ShaleRootView {
 
     /// Promotes Quick Ask into Chat mode (and triggers generation when no clean matching answer exists) (#29).
     pub(crate) fn promote_quick_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.promote_quick_ask_inner(false, window, cx);
+    }
+
+    fn promote_quick_ask_inner(
+        &mut self,
+        bypass_budget_confirm: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let typed = self.quick_ask_input.read(cx).value().to_string();
         let prompt = if typed.trim().is_empty() {
             self.state.quick_ask.prompt.clone()
@@ -3847,6 +3895,14 @@ impl ShaleRootView {
             cx.notify();
             return;
         }
+        // Promoting a finished answer only saves it; anything else streams (and bills) a new one.
+        if !can_promote_answer
+            && !bypass_budget_confirm
+            && self.hold_quick_ask_over_budget(QuickAskPaidAction::OpenInChat, cx)
+        {
+            return;
+        }
+        self.state.quick_ask.pending_over_budget_confirm = None;
         self.cancel_quick_ask(cx);
         self.state.quick_ask.prompt = prompt.clone();
         let response = if can_promote_answer {
@@ -3918,6 +3974,7 @@ impl ShaleRootView {
         };
         self.cancel_quick_ask(cx);
         self.state.quick_ask.model_picker_open = false;
+        self.state.quick_ask.pending_over_budget_confirm = None;
         self.state.quick_ask.clear_answer();
         if !prompt.trim().is_empty() {
             self.state.quick_ask.prompt = prompt.clone();
@@ -3931,10 +3988,27 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// Closes the topmost transient layer inside the Quick Ask card (model picker, then the
+    /// over-budget confirmation). Returns `false` when there is none and Escape should
+    /// dismiss the card itself.
+    fn dismiss_quick_ask_transient(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let quick_ask = &mut self.state.quick_ask;
+        if quick_ask.model_picker_open {
+            quick_ask.model_picker_open = false;
+        } else if quick_ask.pending_over_budget_confirm.take().is_none() {
+            return false;
+        }
+        self.quick_ask_input
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+        true
+    }
+
     /// Dismisses Quick Ask overlay (or closes the window in standalone `--quick-ask` mode) (#29).
     pub(crate) fn dismiss_quick_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_quick_ask(cx);
         self.state.quick_ask.model_picker_open = false;
+        self.state.quick_ask.pending_over_budget_confirm = None;
         self.state.quick_ask.clear_answer();
         if self.state.standalone_quick_ask {
             window.remove_window();
@@ -4653,12 +4727,8 @@ impl ShaleRootView {
                     cx.stop_propagation();
                 }
                 "escape" => {
-                    if self.state.quick_ask.model_picker_open {
-                        self.state.quick_ask.model_picker_open = false;
-                        self.quick_ask_input
-                            .update(cx, |input, cx| input.focus(window, cx));
+                    if self.dismiss_quick_ask_transient(window, cx) {
                         window.prevent_default();
-                        cx.notify();
                     } else {
                         self.dismiss_quick_ask(window, cx);
                     }
@@ -5066,9 +5136,60 @@ impl ShaleRootView {
         self.submit_composer_inner(false, window, cx);
     }
 
+    /// Confirms the composer banner: replays the held command, or sends the draft.
     pub(crate) fn confirm_over_budget_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.pending_over_budget_confirm = false;
+        if self.state.active_pending_paid_command().is_some()
+            && let Some(pending) = self.state.pending_paid_command.take()
+        {
+            self.dispatch_paid_command(pending.command, cx);
+            return;
+        }
         self.submit_composer_inner(true, window, cx);
+    }
+
+    /// Emits a command that calls the active model on the open conversation, or holds it
+    /// behind the composer's over-budget banner until the user confirms.
+    pub(crate) fn request_paid_command(
+        &mut self,
+        action: PaidAction,
+        conversation_id: ConversationId,
+        command: AppCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_remote = !self.state.active_provider.is_local();
+        if !self.state.requires_over_budget_confirm(is_remote) {
+            self.state.pending_paid_command = None;
+            self.dispatch_paid_command(command, cx);
+            return;
+        }
+        // Shortcuts and the command palette also work outside Chat, where the composer
+        // (and so its banner) is not visible.
+        if self.state.mode != AppMode::Chat || self.state.quick_ask_open {
+            self.set_mode(AppMode::Chat, window, cx);
+        }
+        self.state.context_budget_popover_open = false;
+        self.state.pending_over_budget_confirm = false;
+        self.state.pending_paid_command = Some(PendingPaidCommand {
+            action,
+            conversation_id,
+            command,
+        });
+        cx.notify();
+    }
+
+    fn dispatch_paid_command(&mut self, command: AppCommand, cx: &mut Context<Self>) {
+        // Compaction progress starts only when the command is really sent, never while held.
+        if let AppCommand::CompactBranch {
+            conversation_id, ..
+        } = &command
+        {
+            self.state.begin_compaction(*conversation_id);
+            self.state.context_budget_popover_open = false;
+        }
+        self.emit_command(command);
+        cx.notify();
     }
 
     fn submit_composer_inner(
@@ -5081,11 +5202,10 @@ impl ShaleRootView {
         if content.is_empty() && self.state.composer_attachments.is_empty() {
             return;
         }
-        if !bypass_budget_confirm
-            && self.state.confirm_over_budget_send
-            && !self.state.active_provider.is_local()
-            && self.state.monthly_spend_status() == shale_core::SpendStatus::HardLimitReached
-        {
+        // The draft supersedes any held Regenerate / Continue / compaction / retitle command.
+        self.state.pending_paid_command = None;
+        let is_remote = !self.state.active_provider.is_local();
+        if !bypass_budget_confirm && self.state.requires_over_budget_confirm(is_remote) {
             self.state.pending_over_budget_confirm = true;
             cx.notify();
             return;
@@ -5183,7 +5303,7 @@ impl ShaleRootView {
         cx.notify();
     }
 
-    pub(crate) fn compact_active_branch(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn compact_active_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tree) = &self.state.active_tree else {
             self.state.push_notification(
                 NotificationLevel::Info,
@@ -5203,20 +5323,24 @@ impl ShaleRootView {
             return;
         };
         let conversation_id = tree.conversation().id;
-        self.state.begin_compaction(conversation_id);
-        self.state.context_budget_popover_open = false;
-        self.emit_command(AppCommand::CompactBranch {
+        let command = AppCommand::CompactBranch {
             conversation_id,
             pivot_message_id: Some(pivot_message_id),
             provider_id: self.state.active_provider_id,
             provider: self.state.active_provider,
             model_id: self.state.active_model_id.clone(),
             params: self.state.model_params.clone(),
-        });
-        cx.notify();
+        };
+        self.request_paid_command(
+            PaidAction::CompactBranch,
+            conversation_id,
+            command,
+            window,
+            cx,
+        );
     }
 
-    pub(crate) fn regenerate_active_title(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn regenerate_active_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tree) = &self.state.active_tree else {
             self.state.push_notification(
                 NotificationLevel::Info,
@@ -5227,13 +5351,19 @@ impl ShaleRootView {
             return;
         };
         let conversation_id = tree.conversation().id;
-        self.emit_command(AppCommand::RegenerateTitle {
+        let command = AppCommand::RegenerateTitle {
             conversation_id,
             provider_id: self.state.active_provider_id,
             provider: self.state.active_provider,
             model_id: self.state.active_model_id.clone(),
-        });
-        cx.notify();
+        };
+        self.request_paid_command(
+            PaidAction::RegenerateTitle,
+            conversation_id,
+            command,
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn submit_arena(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5264,11 +5394,7 @@ impl ShaleRootView {
             return;
         }
         let has_remote_target = targets.iter().any(|t| !t.provider_kind.is_local());
-        if !bypass_budget_confirm
-            && self.state.confirm_over_budget_send
-            && has_remote_target
-            && self.state.monthly_spend_status() == shale_core::SpendStatus::HardLimitReached
-        {
+        if !bypass_budget_confirm && self.state.requires_over_budget_confirm(has_remote_target) {
             self.state.pending_arena_over_budget_confirm = true;
             cx.notify();
             return;
@@ -5496,12 +5622,7 @@ impl Render for ShaleRootView {
                     this.cancel_quick_ask(cx);
                 }))
                 .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
-                    if this.state.quick_ask.model_picker_open {
-                        this.state.quick_ask.model_picker_open = false;
-                        this.quick_ask_input
-                            .update(cx, |input, cx| input.focus(window, cx));
-                        cx.notify();
-                    } else {
+                    if !this.dismiss_quick_ask_transient(window, cx) {
                         this.dismiss_quick_ask(window, cx);
                     }
                 }))
@@ -5767,12 +5888,14 @@ impl Render for ShaleRootView {
             .on_action(cx.listener(|this, _: &ToggleContextBudget, _, cx| {
                 this.toggle_context_budget_popover(cx);
             }))
-            .on_action(cx.listener(|this, _: &CompactActiveBranch, _, cx| {
-                this.compact_active_branch(cx);
+            .on_action(cx.listener(|this, _: &CompactActiveBranch, window, cx| {
+                this.compact_active_branch(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &RegenerateConversationTitle, _, cx| {
-                this.regenerate_active_title(cx);
-            }))
+            .on_action(
+                cx.listener(|this, _: &RegenerateConversationTitle, window, cx| {
+                    this.regenerate_active_title(window, cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
                 if this.state.quick_ask_open
                     && !this.state.command_palette_open
@@ -5780,14 +5903,9 @@ impl Render for ShaleRootView {
                     && !this.state.global_search_open
                     && !this.state.keyboard_cheatsheet_open
                 {
-                    if this.state.quick_ask.model_picker_open {
-                        this.state.quick_ask.model_picker_open = false;
-                        this.quick_ask_input
-                            .update(cx, |input, cx| input.focus(window, cx));
-                        cx.notify();
-                        return;
+                    if !this.dismiss_quick_ask_transient(window, cx) {
+                        this.dismiss_quick_ask(window, cx);
                     }
-                    this.dismiss_quick_ask(window, cx);
                     return;
                 }
                 let had_modal_overlay = this.has_modal_overlay_open();
@@ -5802,6 +5920,7 @@ impl Render for ShaleRootView {
                     || this.state.context_budget_popover_open
                     || this.state.pending_over_budget_confirm
                     || this.state.pending_arena_over_budget_confirm
+                    || this.state.active_pending_paid_command().is_some()
                     || this.state.creating_folder
                     || this.state.renaming_folder_id.is_some()
                     || this.state.renaming_conversation_id.is_some()
@@ -5818,8 +5937,7 @@ impl Render for ShaleRootView {
                 this.state.mention_selected = 0;
                 this.state.preview_attachment_id = None;
                 this.state.context_budget_popover_open = false;
-                this.state.pending_over_budget_confirm = false;
-                this.state.pending_arena_over_budget_confirm = false;
+                this.state.clear_over_budget_confirms();
                 if !had_modal_overlay && this.active_prompt_vars.is_some() {
                     this.active_prompt_vars = None;
                 }

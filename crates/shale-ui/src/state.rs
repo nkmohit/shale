@@ -334,6 +334,45 @@ pub struct PendingSend {
     pub use_knowledge: bool,
 }
 
+/// Conversation action that calls the active model outside the composer's own send path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaidAction {
+    Regenerate,
+    Continue,
+    CompactBranch,
+    RegenerateTitle,
+}
+
+impl PaidAction {
+    /// Button label that confirms the action from the over-budget banner.
+    #[must_use]
+    pub const fn confirm_label(self) -> &'static str {
+        match self {
+            Self::Regenerate => "Regenerate anyway",
+            Self::Continue => "Continue anyway",
+            Self::CompactBranch => "Compact anyway",
+            Self::RegenerateTitle => "Retitle anyway",
+        }
+    }
+}
+
+/// Command held back by the over-budget confirmation, replayed unchanged once confirmed.
+#[derive(Debug, Clone)]
+pub struct PendingPaidCommand {
+    pub action: PaidAction,
+    pub conversation_id: ConversationId,
+    pub command: AppCommand,
+}
+
+/// Quick Ask request waiting for the over-budget confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickAskPaidAction {
+    /// Stream the answer in place inside the Quick Ask card.
+    Ask,
+    /// Open a full chat that streams a fresh answer.
+    OpenInChat,
+}
+
 /// Top-level workspace mode shown in the title bar segmented switcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AppMode {
@@ -638,6 +677,8 @@ pub struct QuickAskState {
     pub active_request_id: Option<u64>,
     pub next_request_id: u64,
     pub error: Option<String>,
+    /// Request held until the user confirms spending past the monthly budget.
+    pub pending_over_budget_confirm: Option<QuickAskPaidAction>,
 }
 
 impl QuickAskState {
@@ -683,6 +724,7 @@ impl Default for QuickAskState {
             active_request_id: None,
             next_request_id: 1,
             error: None,
+            pending_over_budget_confirm: None,
         }
     }
 }
@@ -1679,6 +1721,8 @@ pub struct ShaleUiState {
     pub context_budget_popover_open: bool,
     pub pending_over_budget_confirm: bool,
     pub pending_arena_over_budget_confirm: bool,
+    /// Regenerate, Continue, compaction, or retitle command awaiting over-budget confirmation.
+    pub pending_paid_command: Option<PendingPaidCommand>,
     pub compaction_in_progress: bool,
     pub compacting_conversation_id: Option<ConversationId>,
     pub perf: PerfMetrics,
@@ -1832,6 +1876,7 @@ impl Default for ShaleUiState {
             context_budget_popover_open: false,
             pending_over_budget_confirm: false,
             pending_arena_over_budget_confirm: false,
+            pending_paid_command: None,
             compaction_in_progress: false,
             compacting_conversation_id: None,
             perf: PerfMetrics::default(),
@@ -4230,6 +4275,32 @@ impl ShaleUiState {
             .status
     }
 
+    /// Single budget gate for every action that calls a model: returns `true` when it must
+    /// wait for the user's confirmation. Local providers never cost anything, so they pass.
+    #[must_use]
+    pub fn requires_over_budget_confirm(&self, uses_remote_provider: bool) -> bool {
+        uses_remote_provider
+            && self.confirm_over_budget_send
+            && self.monthly_spend_status() == SpendStatus::HardLimitReached
+    }
+
+    /// Returns the held paid command if it belongs to the open conversation, so that a
+    /// confirmation is never shown (or honoured) on top of a different conversation.
+    #[must_use]
+    pub fn active_pending_paid_command(&self) -> Option<&PendingPaidCommand> {
+        self.pending_paid_command
+            .as_ref()
+            .filter(|pending| self.active_conversation_id() == Some(pending.conversation_id))
+    }
+
+    /// Drops every request that is waiting for an over-budget confirmation.
+    pub fn clear_over_budget_confirms(&mut self) {
+        self.pending_over_budget_confirm = false;
+        self.pending_arena_over_budget_confirm = false;
+        self.pending_paid_command = None;
+        self.quick_ask.pending_over_budget_confirm = None;
+    }
+
     /// Returns a human-readable budget health label (`"healthy"`, `"warning"`, or `"critical"`).
     #[must_use]
     pub const fn budget_status_label(status: BudgetStatus) -> &'static str {
@@ -6437,6 +6508,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         active_request_id: None,
         next_request_id: 1,
         error: None,
+        pending_over_budget_confirm: None,
     };
 
     let demo_citations = vec![

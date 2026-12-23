@@ -23,7 +23,9 @@ use shale_core::{
     estimate_attachment_tokens,
 };
 
-use crate::state::{MentionEntry, SendMode, ShaleUiState, SlashMenuItem, short_preset_label};
+use crate::state::{
+    MentionEntry, PaidAction, SendMode, ShaleUiState, SlashMenuItem, short_preset_label,
+};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_bytes, format_number,
     format_usd, kbd_chip, platform_shortcut, popover_shadow, provider_dot, tabular_mono_features,
@@ -244,6 +246,68 @@ pub(crate) fn cached_attachment_preview_body(
 }
 
 impl ShaleRootView {
+    /// Renders the over-budget confirmation strip shared by the composer, Arena, and Quick Ask.
+    /// Element ids are `{surface}-over-budget-{banner,confirm,cancel}`.
+    pub(crate) fn render_over_budget_banner(
+        &self,
+        surface: &'static str,
+        confirm_label: &'static str,
+        on_confirm: fn(&mut Self, &mut Window, &mut Context<Self>),
+        p: ShalePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let spend = self.state.monthly_cost_summary().total_cost_usd;
+        let limit = self.state.monthly_budget_usd;
+        h_flex()
+            .id(SharedString::from(format!("{surface}-over-budget-banner")))
+            .test_support()
+            .px(px(12.))
+            .py(px(6.))
+            .bg(p.danger.opacity(0.10))
+            .border_b_1()
+            .border_color(p.danger.opacity(0.35))
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.danger)
+                    .truncate()
+                    .child(format!(
+                        "Monthly spend ({}) reached your {} budget. {confirm_label}?",
+                        format_usd(spend),
+                        format_usd(limit),
+                    )),
+            )
+            .child(
+                h_flex()
+                    .gap(px(6.))
+                    .items_center()
+                    .flex_shrink_0()
+                    .child(
+                        Button::new(SharedString::from(format!("{surface}-over-budget-confirm")))
+                            .outline()
+                            .xsmall()
+                            .label(confirm_label)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                on_confirm(this, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("{surface}-over-budget-cancel")))
+                            .ghost()
+                            .xsmall()
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.clear_over_budget_confirms();
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
     pub(crate) fn render_composer(
         &self,
         window: &mut Window,
@@ -850,59 +914,20 @@ impl ShaleRootView {
             );
         }
 
-        if self.state.pending_over_budget_confirm {
-            let spend = self.state.monthly_cost_summary().total_cost_usd;
-            let limit = self.state.monthly_budget_usd;
-            card = card.child(
-                h_flex()
-                    .id("composer-over-budget-banner")
-                    .test_support()
-                    .px(px(12.))
-                    .py(px(6.))
-                    .bg(p.danger.opacity(0.10))
-                    .border_b_1()
-                    .border_color(p.danger.opacity(0.35))
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.danger)
-                            .truncate()
-                            .child(format!(
-                                "Monthly spend ({}) reached your {} budget. Send anyway?",
-                                format_usd(spend),
-                                format_usd(limit),
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .gap(px(6.))
-                            .items_center()
-                            .flex_shrink_0()
-                            .child(
-                                Button::new("composer-over-budget-confirm")
-                                    .outline()
-                                    .xsmall()
-                                    .label("Send anyway")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.confirm_over_budget_send(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("composer-over-budget-cancel")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Cancel")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.pending_over_budget_confirm = false;
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            );
+        let pending_paid_action = self
+            .state
+            .active_pending_paid_command()
+            .map(|pending| pending.action);
+        if self.state.pending_over_budget_confirm || pending_paid_action.is_some() {
+            let confirm_label =
+                pending_paid_action.map_or("Send anyway", PaidAction::confirm_label);
+            card = card.child(self.render_over_budget_banner(
+                "composer",
+                confirm_label,
+                Self::confirm_over_budget_send,
+                p,
+                cx,
+            ));
         }
 
         // Context chips: local knowledge folder pills + pending URL pills + attached files
@@ -1725,9 +1750,9 @@ impl ShaleRootView {
                                         .gap(px(4.))
                                         .flex_shrink_0()
                                         .whitespace_nowrap()
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                        .on_click(cx.listener(|this, _, window, cx| {
                                             if !this.state.compaction_in_progress {
-                                                this.compact_active_branch(cx);
+                                                this.compact_active_branch(window, cx);
                                             }
                                         }))
                                         .child(
@@ -2013,8 +2038,8 @@ impl ShaleRootView {
                                     "Compact branch"
                                 })
                                 .disabled(compacting)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.compact_active_branch(cx);
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.compact_active_branch(window, cx);
                                 })),
                         ),
                     )
