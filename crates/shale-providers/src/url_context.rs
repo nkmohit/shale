@@ -163,7 +163,9 @@ async fn fetch_with_client(
                 HttpSendError::Preflight(preflight) => {
                     format!("Blocked by SSRF DNS policy: {preflight}")
                 }
-                HttpSendError::Transport(transport) => format!("Failed to fetch URL: {transport}"),
+                HttpSendError::Transport(transport) => {
+                    describe_transport_error("Failed to fetch", &current_url, transport)
+                }
             })?;
 
         let status = resp.status();
@@ -186,6 +188,15 @@ async fn fetch_with_client(
     }
 
     Err(format!("Too many redirects (exceeded {MAX_URL_REDIRECTS})"))
+}
+
+/// Describes a failed transfer and names only the scheme and host of `url`.
+///
+/// `reqwest` appends the full address to its message. After a redirect that can
+/// be a signed link, whose path or query is a credential.
+fn describe_transport_error(action: &str, url: &Url, err: reqwest::Error) -> String {
+    let origin = shale_core::web_origin(url.as_str()).unwrap_or_else(|| "the page".into());
+    format!("{action} {origin}: {}", err.without_url())
 }
 
 async fn read_bounded_response(
@@ -219,7 +230,9 @@ async fn read_bounded_response(
     let mut stream = resp.bytes_stream();
 
     while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|err| format!("Error reading response body: {err}"))?;
+        let chunk = chunk_res.map_err(|err| {
+            describe_transport_error("Error reading response body from", url, err)
+        })?;
         let remaining = max_bytes.saturating_sub(raw_bytes.len());
         if chunk.len() > remaining {
             if let Some(slice) = chunk.get(..remaining) {
@@ -613,6 +626,54 @@ mod tests {
             err.contains("Blocked by SSRF DNS policy"),
             "expected preflight SSRF rejection, got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn transport_errors_name_only_the_host() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let client = build_hardened_client(
+            ProxyMode::direct(),
+            Some(URL_CONTEXT_TIMEOUT),
+            CONNECT_TIMEOUT,
+            DnsPolicy::LoopbackOnly,
+            None,
+        )
+        .expect("hardened client");
+
+        // The server drops the first connection without a reply, and the second
+        // one in the middle of the body.
+        let replies: [(&[u8], &str); 2] = [
+            (b"", "Failed to fetch"),
+            (
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 100\r\n\r\npartial",
+                "Error reading response body",
+            ),
+        ];
+        for (reply, action) in replies {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let server = tokio::spawn(async move {
+                // The client may retry a connection that closed without a reply.
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let mut request = [0u8; 4096];
+                    let _ = stream.read(&mut request).await;
+                    let _ = stream.write_all(reply).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+
+            let url =
+                Url::parse(&format!("http://{addr}/s/p4th-s3cr3t?sig=qu3ry-s3cr3t")).expect("url");
+            let err = fetch_with_client(&client, url)
+                .await
+                .expect_err("a dropped connection must fail");
+            assert!(err.starts_with(action), "got: {err}");
+            assert!(err.contains(&format!("http://{addr}: ")), "got: {err}");
+            assert!(!err.contains("s3cr3t") && !err.contains('?'), "got: {err}");
+
+            server.abort();
+        }
     }
 
     #[tokio::test]

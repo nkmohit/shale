@@ -200,11 +200,14 @@ async fn fetch_url_context_blocks_ssrf_targets_and_emits_warning() {
     );
     wait_bootstrap(&mut rx).await;
 
-    for blocked in [
-        "http://127.0.0.1/admin",
-        "http://169.254.169.254/latest/meta-data/",
-        "file:///etc/passwd",
-        "https://user:pass@example.com/docs",
+    for (blocked, expected_label) in [
+        ("http://127.0.0.1/admin?sig=s3cr3t", "http://127.0.0.1"),
+        (
+            "http://169.254.169.254/latest/meta-data/",
+            "http://169.254.169.254",
+        ),
+        ("file:///etc/passwd", "Web page"),
+        ("https://user:pass@example.com/docs", "https://example.com"),
     ] {
         engine
             .send(AppCommand::FetchUrlContext {
@@ -217,10 +220,11 @@ async fn fetch_url_context_blocks_ssrf_targets_and_emits_warning() {
             while err_msg.is_none() || !warning {
                 match rx.recv().await.expect("channel open") {
                     CoreEvent::ContextAttachmentFailed {
+                        label,
                         error,
                         source_url: Some(u),
-                        ..
                     } if u == blocked => {
+                        assert_eq!(label, expected_label);
                         err_msg = Some(error);
                     }
                     CoreEvent::Notification {
