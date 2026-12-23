@@ -26,17 +26,18 @@ sudo apt-get install -y \
   clang mold pkg-config \
   libfontconfig-dev libwayland-dev \
   libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev \
-  libssl-dev libzstd-dev libasound2-dev libsqlite3-dev \
+  libssl-dev libzstd-dev libasound2-dev \
   libvulkan1 mesa-vulkan-drivers
 ```
 
-For running headless UI rendering or benchmark tests on a machine without a physical GPU or display server, also install `xvfb` and run with `xvfb-run -a`.
+For running headless UI rendering or benchmark tests on a machine without a physical GPU or display server, also install `xvfb` and run with `xvfb-run -a`. For `shale-bench ci --app-gates`, use `xvfb-run -a -s "-screen 0 1280x1024x24 -noreset"`: without `-noreset`, Xvfb resets whenever its last client disconnects and can drop an app that is still connecting.
 
 ### Windows
 
 - Install the **Visual Studio Build Tools** (Desktop development with C++ workload, MSVC `x64` toolchain, Windows 10/11 SDK).
 - Install the Rust `x86_64-pc-windows-msvc` target (default via `rustup`).
 - Optional: install WiX Toolset (`dotnet tool install --global wix`) if you want to build the `.msi` installer locally using `packaging/windows/shale.wxs`.
+- `crates/shale-app/build.rs` embeds `packaging/windows/shale.ico` and the version information into `shale.exe` with the Windows SDK resource compiler. After changing the mark in `packaging/scripts/generate_icons.py`, regenerate the icon with `python packaging/scripts/generate_icons.py --ico packaging/windows/shale.ico`.
 
 ## Vendored GPUI & `gpui-kit` Note
 
@@ -87,6 +88,9 @@ cargo build --release -p shale-app
 
 # Run deterministic performance & memory gates
 cargo run --release -p shale-bench -- ci --fail-on-budget
+
+# Run the ignored 100k-message FTS5 latency test (requires --release on an idle host)
+cargo test --release --locked -p shale-store --test search_fts5 -- --ignored --nocapture
 ```
 
 ### Parser Fuzzing (`fuzz/`)

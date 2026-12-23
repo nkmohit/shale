@@ -8,6 +8,7 @@ use shale_core::markdown::{split_markdown_blocks, split_rich_blocks, split_rich_
 use shale_core::math::{find_math_spans, parse_latex_detailed, render_inline_math_unicode};
 use shale_core::mermaid::parse_and_layout_mermaid;
 use shale_core::provider::{ProviderKind, TokenUsage};
+use shale_core::tokens::{TokenEstimator, estimate_tokens};
 use shale_core::tree::{Conversation, ConversationTree, Message, MessageStatus};
 
 #[derive(Debug, Clone)]
@@ -274,5 +275,19 @@ proptest! {
         prop_assert!(input[cursor..].trim().is_empty());
         let (frozen, tail) = split_rich_frozen_and_tail(&input);
         prop_assert_eq!(&input[frozen..], tail);
+    }
+
+    #[test]
+    fn token_estimator_is_independent_of_how_text_is_split(
+        pieces in prop::collection::vec("[a-c0-2 \t\r\n=;éж世🦀]{0,12}", 0..40)
+    ) {
+        let mut estimator = TokenEstimator::default();
+        let mut text = String::new();
+        for piece in &pieces {
+            estimator.push_str(piece);
+            text.push_str(piece);
+            prop_assert_eq!(estimator.tokens(), estimate_tokens(&text));
+            prop_assert_eq!(estimator.byte_len(), text.len());
+        }
     }
 }
