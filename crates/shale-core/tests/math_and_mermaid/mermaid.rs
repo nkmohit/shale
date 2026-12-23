@@ -375,6 +375,13 @@ fn mermaid_fuzz_property_never_panics() {
         "state S {\n",
         "}\n",
         "%% comment\n",
+        "subgraph A [Title]\n",
+        "subgraph B\n",
+        " ----> ",
+        " -..-> ",
+        "--",
+        "-.",
+        "<",
         "\"quoted\"",
         "[unclosed",
     ];
@@ -387,6 +394,7 @@ fn mermaid_fuzz_property_never_panics() {
         }
         if let Ok(graph) = parse_and_layout_mermaid(&src) {
             assert_graph_invariants(&graph);
+            assert_groups_enclose_exactly_their_members(&graph);
         }
     }
 }
@@ -397,4 +405,325 @@ fn mermaid_serde_roundtrip() {
     let json = serde_json::to_string(&graph).expect("serialize LayoutGraph");
     let decoded: LayoutGraph = serde_json::from_str(&json).expect("deserialize LayoutGraph");
     assert_eq!(graph, decoded);
+}
+
+type EdgeSummary<'a> = (&'a str, &'a str, Option<&'a str>, EdgeStyle);
+
+fn edge_summaries(g: &LayoutGraph) -> Vec<EdgeSummary<'_>> {
+    g.edges
+        .iter()
+        .map(|e| (e.from.as_str(), e.to.as_str(), e.label.as_deref(), e.style))
+        .collect()
+}
+
+fn node_ids(g: &LayoutGraph) -> Vec<&str> {
+    g.nodes.iter().map(|n| n.id.as_str()).collect()
+}
+
+fn find_group<'a>(g: &'a LayoutGraph, id: &str) -> &'a LayoutGroup {
+    g.groups
+        .iter()
+        .find(|group| group.id == id)
+        .unwrap_or_else(|| panic!("no group `{id}` in {:?}", g.groups))
+}
+
+#[test]
+fn mermaid_flowchart_links_of_any_length() {
+    let src = r#"
+flowchart TD
+  A[Start] ---> B[End]
+  B ----> C
+  C ===> D
+  D -.-> E
+  E -..-> F
+"#;
+    let graph = parse_and_layout_mermaid(src).expect("parse long links");
+    assert_eq!(node_ids(&graph), ["A", "B", "C", "D", "E", "F"]);
+    assert_eq!(
+        edge_summaries(&graph),
+        [
+            ("A", "B", None, EdgeStyle::Solid),
+            ("B", "C", None, EdgeStyle::Solid),
+            ("C", "D", None, EdgeStyle::Thick),
+            ("D", "E", None, EdgeStyle::Dashed),
+            ("E", "F", None, EdgeStyle::Dashed),
+        ]
+    );
+    assert_graph_invariants(&graph);
+}
+
+#[test]
+fn mermaid_flowchart_link_operator_variants() {
+    use EdgeStyle::{Dashed, Open, Solid, Thick};
+    let one_way = [
+        ("A --> B", None, Solid),
+        ("A-->B", None, Solid),
+        ("A --- B", None, Open),
+        ("A ------ B", None, Open),
+        ("A -.- B", None, Dashed),
+        ("A -...- B", None, Dashed),
+        ("A === B", None, Thick),
+        ("A ====== B", None, Thick),
+        ("A =====> B", None, Thick),
+        ("A --x B", None, Solid),
+        ("A --oB", None, Solid),
+        ("A ----x B", None, Solid),
+        ("A ---->|yes| B", Some("yes"), Solid),
+        ("A -..->|\"a b\"| B", Some("a b"), Dashed),
+        ("A -- yes ----> B", Some("yes"), Solid),
+        ("A --yes--> B", Some("yes"), Solid),
+        ("A -- yes ---- B", Some("yes"), Open),
+        ("A -. yes ...-> B", Some("yes"), Dashed),
+        ("A -. yes -.-> B", Some("yes"), Dashed),
+        ("A -. wait... .-> B", Some("wait..."), Dashed),
+        ("A == yes ====> B", Some("yes"), Thick),
+        ("A -- \"yes\" --> B", Some("yes"), Solid),
+        ("A -- \"x --> y\" --> B", Some("x --> y"), Solid),
+    ];
+    for (stmt, label, style) in one_way {
+        let graph = parse_and_layout_mermaid(&format!("flowchart LR\n{stmt}")).unwrap();
+        assert_eq!(node_ids(&graph), ["A", "B"], "{stmt}");
+        assert_eq!(edge_summaries(&graph), [("A", "B", label, style)], "{stmt}");
+    }
+
+    for (stmt, label, style) in [
+        ("A <----> B", None, Solid),
+        ("A <-..-> B", None, Dashed),
+        ("A <===> B", None, Thick),
+        ("A o---o B", None, Solid),
+        ("A x--x B", None, Solid),
+        ("A <-- both ---> B", Some("both"), Solid),
+    ] {
+        let graph = parse_and_layout_mermaid(&format!("flowchart LR\n{stmt}")).unwrap();
+        assert_eq!(
+            edge_summaries(&graph),
+            [("A", "B", label, style), ("B", "A", label, style)],
+            "{stmt}"
+        );
+    }
+
+    // `x` and `o` stay part of an id that touches the link.
+    let graph = parse_and_layout_mermaid("flowchart LR\nbox--->foo---order --> my-node").unwrap();
+    assert_eq!(node_ids(&graph), ["box", "foo", "order", "my-node"]);
+    assert_eq!(graph.edges.len(), 3);
+}
+
+#[test]
+fn mermaid_subgraphs_become_titled_containers_that_edges_attach_to() {
+    let src = r#"
+flowchart LR
+  subgraph api [API Layer]
+    A-->B
+  end
+  subgraph db ["DB"]
+    C
+  end
+  api --> db
+  B --> C
+"#;
+    // The same diagram with the group edge first: the ids are used before they are declared.
+    let edge_first = r#"
+flowchart LR
+  api --> db
+  subgraph api [API Layer]
+    A-->B
+  end
+  subgraph db ["DB"]
+    C
+  end
+  B --> C
+"#;
+    for src in [src, edge_first] {
+        let graph = parse_and_layout_mermaid(src).expect("parse subgraphs");
+        assert_eq!(node_ids(&graph), ["A", "B", "C"]);
+        assert_eq!(graph.edges.len(), 3);
+        assert_graph_invariants(&graph);
+        assert_nodes_non_overlapping(&graph);
+        assert_groups_enclose_exactly_their_members(&graph);
+
+        let api = find_group(&graph, "api");
+        let db = find_group(&graph, "db");
+        assert_eq!((api.title.as_str(), db.title.as_str()), ("API Layer", "DB"));
+        assert_eq!(api.members, ["A", "B"]);
+        assert_eq!(db.members, ["C"]);
+
+        let edge = graph.edges.iter().find(|e| e.from == "api").unwrap();
+        assert_eq!(edge.to, "db");
+        let (first, last) = (edge.points[0], edge.points[edge.points.len() - 1]);
+        assert!((first.x - (api.x + api.w)).abs() < 0.01);
+        assert!((last.x - db.x).abs() < 0.01);
+        assert!(first.y > api.y && first.y < api.y + api.h);
+        assert!(last.y > db.y && last.y < db.y + db.h);
+    }
+}
+
+#[test]
+fn mermaid_nested_subgraphs_membership_and_headings() {
+    for direction in ["TD", "LR", "BT", "RL"] {
+        let src = format!(
+            r#"
+flowchart {direction}
+  In --> A
+  subgraph outer [Outer]
+    A --> B
+    B --> A
+    subgraph inner
+      B --> C
+      C --> C
+    end
+    listed
+  end
+  subgraph Free form title
+    D
+  end
+  subgraph listed [Listed later]
+    E
+  end
+  subgraph empty [Nothing here]
+  end
+  C --> D
+  outer --> D
+  outer --> B
+  inner --> inner
+  empty --> E
+"#
+        );
+        let graph = parse_and_layout_mermaid(&src).expect("parse nested subgraphs");
+        assert_graph_invariants(&graph);
+        assert_nodes_non_overlapping(&graph);
+        assert_groups_enclose_exactly_their_members(&graph);
+        assert_eq!(graph.edges.len(), 10);
+
+        assert_eq!(find_group(&graph, "outer").members, ["A"]);
+        let inner = find_group(&graph, "inner");
+        assert_eq!(inner.members, ["B", "C"]);
+        assert_eq!(inner.parent.as_deref(), Some("outer"));
+        assert_eq!(inner.title, "inner");
+        let listed = find_group(&graph, "listed");
+        assert_eq!(listed.parent.as_deref(), Some("outer"));
+        assert!(graph.groups.iter().any(|g| g.title == "Free form title"));
+
+        // A subgraph without members is an ordinary node.
+        let empty = graph.nodes.iter().find(|n| n.id == "empty").unwrap();
+        assert_eq!(empty.label, "Nothing here");
+        assert_eq!(graph.groups.len(), 4);
+    }
+}
+
+#[test]
+fn mermaid_group_references_cannot_form_cycles_or_exceed_nesting() {
+    let cyclic = "flowchart TD\nsubgraph a\n b\n X\nend\nsubgraph b\n a\n Y\nend\n\
+                  subgraph c\n c --> Z\nend";
+    let graph = parse_and_layout_mermaid(cyclic).expect("cyclic group references");
+    assert_eq!(graph.groups.len(), 3);
+    assert_graph_invariants(&graph);
+    assert_groups_enclose_exactly_their_members(&graph);
+
+    // Each group is declared at the top level and listed in the next one.
+    let mut chained = String::from("flowchart TD\n");
+    for i in 0..100 {
+        chained.push_str(&format!("subgraph g{}\n g{i}\n N{i}\nend\n", i + 1));
+    }
+    let graph = parse_and_layout_mermaid(&chained).expect("chained group references");
+    assert_graph_invariants(&graph);
+    assert_groups_enclose_exactly_their_members(&graph);
+    for group in &graph.groups {
+        let mut depth = 1;
+        let mut parent = group.parent.as_deref();
+        while let Some(id) = parent {
+            depth += 1;
+            parent = find_group(&graph, id).parent.as_deref();
+        }
+        assert!(depth <= MAX_MERMAID_NESTING);
+    }
+
+    // Groups share the node budget, and over-deep blocks are reported once.
+    let mut many = String::from("flowchart TD\n");
+    for i in 0..(MAX_MERMAID_NODES * 2) {
+        many.push_str(&format!("subgraph s{i}\nend\n"));
+    }
+    let graph = parse_and_layout_mermaid(&many).expect("many groups");
+    assert!(graph.truncated);
+    assert_graph_invariants(&graph);
+
+    let deep = format!(
+        "flowchart TD\n{}A",
+        "subgraph\n".repeat(MAX_MERMAID_NESTING + 1) + &"end\nsubgraph\n".repeat(99)
+    );
+    let graph = parse_and_layout_mermaid(&deep).expect("deep nesting");
+    assert!(graph.truncated);
+    assert_eq!(graph.warnings.len(), 1);
+}
+
+#[test]
+fn mermaid_composite_states_scope_their_start_and_end() {
+    let src = r#"
+stateDiagram-v2
+  [*] --> Idle
+  Idle --> Running
+  state Running {
+    [*] --> Sub
+    Sub --> [*]
+  }
+  Running --> [*]
+"#;
+    let graph = parse_and_layout_mermaid(src).expect("parse composite state");
+    assert_graph_invariants(&graph);
+    assert_nodes_non_overlapping(&graph);
+    assert_groups_enclose_exactly_their_members(&graph);
+
+    let pairs: Vec<_> = graph
+        .edges
+        .iter()
+        .map(|e| (e.from.as_str(), e.to.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("__start__", "Idle"),
+            ("Idle", "Running"),
+            ("Running.__start__", "Sub"),
+            ("Sub", "Running.__end__"),
+            ("Running", "__end__"),
+        ]
+    );
+    assert_eq!(graph.groups.len(), 1);
+    assert_eq!(
+        find_group(&graph, "Running").members,
+        ["Running.__start__", "Sub", "Running.__end__"]
+    );
+    assert!(graph.nodes.iter().all(|n| n.id != "Running"));
+}
+
+#[test]
+fn mermaid_state_titles_and_stereotypes() {
+    let src = r#"
+stateDiagram-v2
+  state "Active Session" as Active {
+    One --> Two
+  }
+  state fork_state <<fork>>
+  state join_state [[join]]
+  state pick <<choice>>
+  fork_state --> Active
+  Active --> join_state
+  join_state --> pick
+"#;
+    let graph = parse_and_layout_mermaid(src).expect("parse stereotypes");
+    assert_eq!(find_group(&graph, "Active").title, "Active Session");
+    let shape_and_label = |id: &str| {
+        let node = graph.nodes.iter().find(|n| n.id == id).unwrap();
+        (node.shape, node.label.as_str())
+    };
+    assert_eq!(
+        shape_and_label("fork_state"),
+        (NodeShape::StateFork, "fork_state")
+    );
+    assert_eq!(
+        shape_and_label("join_state"),
+        (NodeShape::StateFork, "join_state")
+    );
+    assert_eq!(shape_and_label("pick"), (NodeShape::Diamond, "pick"));
+    assert_eq!(graph.nodes.len(), 5);
+    assert_groups_enclose_exactly_their_members(&graph);
 }
