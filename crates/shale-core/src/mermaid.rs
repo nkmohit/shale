@@ -3,11 +3,13 @@
 //!
 //! Supports the highest-value Mermaid diagram families for native GPUI vector rendering:
 //! - `flowchart` / `graph` (`TD`, `TB`, `LR`, `BT`, `RL`) with node shapes, edge labels,
-//!   chained edges, `&` fan-in/fan-out, subgraphs, and cycle-safe Sugiyama layering.
+//!   links of any length, chained edges, `&` fan-in/fan-out, titled (and nested) subgraph
+//!   containers that edges can target, and cycle-safe Sugiyama layering.
 //! - `sequenceDiagram` with explicit/implicit participants, actors, message arrows,
 //!   self-messages, and control blocks (`loop`, `alt`, `opt`, `par`, `rect`).
 //! - `stateDiagram-v2` (and `stateDiagram`) with `[*]` start/end states, transitions,
-//!   descriptions, and composite state blocks.
+//!   descriptions, `<<fork>>`/`<<join>>`/`<<choice>>` pseudo-states, and composite state
+//!   containers with their own scoped `[*]` start/end states.
 //!
 //! All parsing and layout passes enforce strict bounded input caps and guarantee zero
 //! panics and deterministic coordinates on valid, cyclic, Unicode/CJK, or malformed input.
@@ -19,7 +21,8 @@ use thiserror::Error;
 
 /// Maximum input size in bytes accepted by [`parse_and_layout_mermaid`].
 pub const MAX_MERMAID_INPUT_BYTES: usize = 128 * 1024;
-/// Maximum number of nodes laid out in a single diagram.
+/// Maximum number of nodes laid out in a single diagram. Subgraphs and composite states
+/// count against the same budget.
 pub const MAX_MERMAID_NODES: usize = 256;
 /// Maximum number of edges laid out in a single diagram.
 pub const MAX_MERMAID_EDGES: usize = 512;
@@ -37,6 +40,14 @@ const MIN_NODE_W: f32 = 72.0;
 const MAX_NODE_W: f32 = 320.0;
 const MIN_NODE_H: f32 = 36.0;
 const MAX_NODE_H: f32 = 160.0;
+/// Space between a group's border and its members.
+const GROUP_PADDING: f32 = 20.0;
+/// Extra strip above a titled group's members that holds the title.
+const GROUP_TITLE_H: f32 = 20.0;
+/// Distance by which back-edges and self-loops may leave the box of the node they start from.
+const EDGE_DETOUR: f32 = 28.0;
+const FORK_BAR_LENGTH: f32 = 72.0;
+const FORK_BAR_THICKNESS: f32 = 8.0;
 const SEQ_PARTICIPANT_GAP: f32 = 48.0;
 const SEQ_FIRST_ROW_OFFSET: f32 = 36.0;
 const SEQ_ROW_HEIGHT: f32 = 44.0;
@@ -77,6 +88,8 @@ pub enum NodeShape {
     Participant,
     StateStart,
     StateEnd,
+    /// `<<fork>>` / `<<join>>` synchronization bar, drawn without its label.
+    StateFork,
 }
 
 /// Visual line/arrowhead style hint for a [`LayoutEdge`].
@@ -118,7 +131,24 @@ pub struct LayoutNode {
     pub h: f32,
 }
 
-/// A routed diagram edge connecting `from` to `to` along `points`.
+/// A titled container drawn around its members (`subgraph` or composite `state`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LayoutGroup {
+    pub id: String,
+    /// Single-line title. Empty when the source gives the group neither an id nor a title.
+    pub title: String,
+    /// Id of the directly enclosing group, if any.
+    pub parent: Option<String>,
+    /// Ids of the nodes directly inside this group (nested groups name it as `parent`).
+    pub members: Vec<String>,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// A routed diagram edge connecting `from` to `to` along `points`. Either end may be the id
+/// of a [`LayoutNode`] or of a [`LayoutGroup`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LayoutEdge {
     pub from: String,
@@ -134,6 +164,9 @@ pub struct LayoutGraph {
     pub kind: DiagramKind,
     pub direction: FlowDirection,
     pub nodes: Vec<LayoutNode>,
+    /// Containers in paint order: an enclosing group always precedes the groups inside it.
+    #[serde(default)]
+    pub groups: Vec<LayoutGroup>,
     pub edges: Vec<LayoutEdge>,
     pub width: f32,
     pub height: f32,
@@ -174,10 +207,13 @@ pub fn parse_and_layout_mermaid(input: &str) -> Result<LayoutGraph, MermaidError
 
     if let Some(dir) = parse_flowchart_header(trimmed_header) {
         let parsed = parse_flowchart(body, dir);
-        if parsed.nodes.is_empty() {
+        if parsed.is_empty() {
             return Err(MermaidError::NoContent);
         }
-        return Ok(layout_layered_graph(DiagramKind::Flowchart, parsed));
+        return Ok(layout_layered_graph(
+            DiagramKind::Flowchart,
+            parsed.resolve_groups(NodeShape::Rectangle),
+        ));
     }
 
     if is_sequence_header(trimmed_header) {
@@ -190,10 +226,13 @@ pub fn parse_and_layout_mermaid(input: &str) -> Result<LayoutGraph, MermaidError
 
     if is_state_header(trimmed_header) {
         let parsed = parse_state_diagram(body);
-        if parsed.nodes.is_empty() {
+        if parsed.is_empty() {
             return Err(MermaidError::NoContent);
         }
-        return Ok(layout_layered_graph(DiagramKind::State, parsed));
+        return Ok(layout_layered_graph(
+            DiagramKind::State,
+            parsed.resolve_groups(NodeShape::Rounded),
+        ));
     }
 
     Err(MermaidError::UnsupportedDiagram {
@@ -215,6 +254,14 @@ impl LayoutGraph {
             self.width,
             self.height
         ));
+        for group in &self.groups {
+            out.push_str(&format!(
+                "  group {} [{}]: {}\n",
+                group.id,
+                group.title,
+                group.members.join(", ")
+            ));
+        }
         for edge in &self.edges {
             if let Some(label) = &edge.label {
                 out.push_str(&format!("  {} --[{}]--> {}\n", edge.from, label, edge.to));
@@ -234,6 +281,15 @@ struct RawNode {
     id: String,
     label: String,
     shape: NodeShape,
+    /// Innermost group that mentions this node (index into [`ParsedGraph::groups`]).
+    group: Option<usize>,
+}
+
+struct RawGroup {
+    id: String,
+    /// Explicit title from the source; `None` falls back to the label or id.
+    title: Option<String>,
+    parent: Option<usize>,
 }
 
 struct RawEdge {
@@ -247,6 +303,13 @@ struct ParsedGraph {
     direction: FlowDirection,
     nodes: Vec<RawNode>,
     node_index: BTreeMap<String, usize>,
+    groups: Vec<RawGroup>,
+    group_index: BTreeMap<String, usize>,
+    /// Group that receives new nodes at each open block level (at most
+    /// [`MAX_MERMAID_NESTING`] entries).
+    open_blocks: Vec<Option<usize>>,
+    /// Open blocks beyond [`MAX_MERMAID_NESTING`]; their content is skipped.
+    overflow_blocks: usize,
     edges: Vec<RawEdge>,
     truncated: bool,
     warnings: Vec<String>,
@@ -258,6 +321,10 @@ impl ParsedGraph {
             direction,
             nodes: Vec::new(),
             node_index: BTreeMap::new(),
+            groups: Vec::new(),
+            group_index: BTreeMap::new(),
+            open_blocks: Vec::new(),
+            overflow_blocks: 0,
             edges: Vec::new(),
             truncated: false,
             warnings: Vec::new(),
@@ -271,11 +338,29 @@ impl ParsedGraph {
         shape: Option<NodeShape>,
         default_shape: NodeShape,
     ) -> Option<usize> {
-        let clean_id = truncate_label(id.trim());
+        self.ensure_node_with_exact_id(truncate_label(id.trim()), label, shape, default_shape)
+    }
+
+    /// Like [`Self::ensure_node`] for an id that is already bounded, so that a suffix added by
+    /// the parser is never truncated away.
+    fn ensure_node_with_exact_id(
+        &mut self,
+        clean_id: String,
+        label: Option<&str>,
+        shape: Option<NodeShape>,
+        default_shape: NodeShape,
+    ) -> Option<usize> {
         if clean_id.is_empty() {
             return None;
         }
+        let current_group = self.current_group();
         if let Some(&idx) = self.node_index.get(&clean_id) {
+            // As in Mermaid, a node belongs to the first group that mentions it, and a group
+            // nested inside that one may still claim it.
+            let claimed_by = self.nodes.get(idx).and_then(|node| node.group);
+            let claims_node = current_group.is_some_and(|group| {
+                claimed_by.is_none_or(|owner| self.group_encloses(owner, group))
+            });
             if let Some(node) = self.nodes.get_mut(idx) {
                 if let Some(lbl) = label {
                     let normalized = normalize_label(lbl);
@@ -286,17 +371,14 @@ impl ParsedGraph {
                 if let Some(sh) = shape {
                     node.shape = sh;
                 }
+                if claims_node {
+                    node.group = current_group;
+                }
             }
             return Some(idx);
         }
 
-        if self.nodes.len() >= MAX_MERMAID_NODES {
-            if !self.truncated {
-                self.truncated = true;
-                self.warnings.push(format!(
-                    "diagram exceeded {MAX_MERMAID_NODES} nodes and was truncated"
-                ));
-            }
+        if !self.has_node_budget() {
             return None;
         }
 
@@ -309,9 +391,263 @@ impl ParsedGraph {
             id: clean_id.clone(),
             label: final_label,
             shape: shape.unwrap_or(default_shape),
+            group: current_group,
         });
         self.node_index.insert(clean_id, idx);
         Some(idx)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.nodes.is_empty() && self.groups.is_empty()
+    }
+
+    /// Checks the budget shared by nodes and groups, recording the truncation when it is spent.
+    fn has_node_budget(&mut self) -> bool {
+        if self.nodes.len() + self.groups.len() < MAX_MERMAID_NODES {
+            return true;
+        }
+        if !self.truncated {
+            self.truncated = true;
+            self.warnings.push(format!(
+                "diagram exceeded {MAX_MERMAID_NODES} nodes and was truncated"
+            ));
+        }
+        false
+    }
+
+    fn current_group(&self) -> Option<usize> {
+        self.open_blocks.last().copied().flatten()
+    }
+
+    /// Whether `outer` is a strict ancestor of `inner`.
+    fn group_encloses(&self, outer: usize, inner: usize) -> bool {
+        let mut cursor = self.groups[inner].parent;
+        while let Some(group) = cursor {
+            if group == outer {
+                return true;
+            }
+            cursor = self.groups[group].parent;
+        }
+        false
+    }
+
+    /// Enters a `subgraph` / composite `state` block. An empty `id` gets a generated one, and
+    /// an id that was already declared reopens that group.
+    fn open_group(&mut self, id: &str, title: Option<&str>) {
+        if self.open_blocks.len() >= MAX_MERMAID_NESTING {
+            if !self.truncated {
+                self.truncated = true;
+                self.warnings.push(format!(
+                    "block nesting exceeded {MAX_MERMAID_NESTING} levels"
+                ));
+            }
+            self.overflow_blocks += 1;
+            return;
+        }
+
+        let parent = self.current_group();
+        let mut clean_id = truncate_label(id.trim());
+        if clean_id.is_empty() {
+            clean_id = format!("subGraph{}", self.groups.len());
+        }
+        let title = title.map(normalize_label);
+        let group = if let Some(&existing) = self.group_index.get(&clean_id) {
+            if title.is_some() {
+                self.groups[existing].title = title;
+            }
+            Some(existing)
+        } else if self.has_node_budget() {
+            let idx = self.groups.len();
+            self.groups.push(RawGroup {
+                id: clean_id.clone(),
+                title,
+                parent,
+            });
+            self.group_index.insert(clean_id, idx);
+            Some(idx)
+        } else {
+            // Out of budget: keep the block balanced and let its content join the parent.
+            parent
+        };
+        self.open_blocks.push(group);
+    }
+
+    fn close_group(&mut self) {
+        if self.overflow_blocks > 0 {
+            self.overflow_blocks -= 1;
+        } else {
+            self.open_blocks.pop();
+        }
+    }
+
+    /// Whether the parser is inside a block that is nested too deeply to be kept.
+    fn is_skipping_content(&self) -> bool {
+        self.overflow_blocks > 0
+    }
+
+    /// Number of group levels in the subtree rooted at `group`, including itself.
+    fn group_height(&self, group: usize) -> usize {
+        (0..self.groups.len())
+            .filter_map(|candidate| {
+                let mut levels = 1usize;
+                let mut cursor = candidate;
+                while cursor != group {
+                    cursor = self.groups[cursor].parent?;
+                    levels += 1;
+                }
+                Some(levels)
+            })
+            .max()
+            .unwrap_or(1)
+    }
+
+    fn group_depth(&self, group: usize) -> usize {
+        let mut depth = 1usize;
+        let mut cursor = self.groups[group].parent;
+        while let Some(parent) = cursor {
+            depth += 1;
+            cursor = self.groups[parent].parent;
+        }
+        depth
+    }
+
+    /// Turns the parsed source into the graph that is laid out.
+    ///
+    /// A statement can name a group before or after the block that declares it, so the parser
+    /// records every mention as an ordinary node. Here those stand-ins are replaced by the
+    /// group itself, which is what attaches edges to containers. A group without any members
+    /// becomes a plain node, as in Mermaid.
+    fn resolve_groups(mut self, empty_group_shape: NodeShape) -> GroupedGraph {
+        let stand_ins: Vec<Option<usize>> = self
+            .groups
+            .iter()
+            .map(|group| self.node_index.get(&group.id).copied())
+            .collect();
+
+        // `subgraph outer` may list a group that is declared elsewhere: nest it there, unless
+        // that would form a cycle or exceed the nesting bound.
+        for (group, stand_in) in stand_ins.iter().enumerate() {
+            let Some(new_parent) = stand_in.and_then(|node| self.nodes[node].group) else {
+                continue;
+            };
+            let refines_parent = self.groups[group]
+                .parent
+                .is_none_or(|parent| self.group_encloses(parent, new_parent));
+            if refines_parent
+                && new_parent != group
+                && !self.group_encloses(group, new_parent)
+                && self.group_depth(new_parent) + self.group_height(group) <= MAX_MERMAID_NESTING
+            {
+                self.groups[group].parent = Some(new_parent);
+            }
+        }
+
+        let mut group_of_stand_in = vec![None; self.nodes.len()];
+        for (group, stand_in) in stand_ins.iter().enumerate() {
+            if let Some(node) = *stand_in {
+                group_of_stand_in[node] = Some(group);
+            }
+        }
+
+        // A childless group is demoted to a node, so any group with a child stays a container.
+        let mut is_container = vec![false; self.groups.len()];
+        for (node, raw) in self.nodes.iter().enumerate() {
+            if group_of_stand_in[node].is_none()
+                && let Some(group) = raw.group
+            {
+                is_container[group] = true;
+            }
+        }
+        for group in &self.groups {
+            if let Some(parent) = group.parent {
+                is_container[parent] = true;
+            }
+        }
+
+        for (group, stand_in) in stand_ins.iter().enumerate() {
+            let raw = &self.groups[group];
+            let title = match (&raw.title, stand_in) {
+                (Some(title), _) => title.clone(),
+                (None, Some(node)) => self.nodes[*node].label.clone(),
+                (None, None) => raw.id.clone(),
+            };
+            if !is_container[group] {
+                let label = if title.is_empty() {
+                    raw.id.clone()
+                } else {
+                    title.clone()
+                };
+                let demoted = RawNode {
+                    id: raw.id.clone(),
+                    label,
+                    shape: empty_group_shape,
+                    group: raw.parent,
+                };
+                if let Some(node) = *stand_in {
+                    self.nodes[node] = demoted;
+                    group_of_stand_in[node] = None;
+                } else {
+                    self.nodes.push(demoted);
+                    group_of_stand_in.push(None);
+                }
+            }
+            self.groups[group].title = Some(title.replace('\n', " "));
+        }
+
+        // Renumber into items: remaining nodes first, then containers.
+        let node_count = group_of_stand_in.iter().filter(|g| g.is_none()).count();
+        let mut container_item = vec![None; self.groups.len()];
+        let mut next_item = node_count;
+        for (group, _) in is_container.iter().enumerate().filter(|(_, c)| **c) {
+            container_item[group] = Some(next_item);
+            next_item += 1;
+        }
+        let item_of_group = |group: Option<usize>| group.and_then(|g| container_item[g]);
+
+        let mut nodes = Vec::with_capacity(node_count);
+        let mut parents = Vec::with_capacity(next_item);
+        let mut item_of_node = Vec::with_capacity(self.nodes.len());
+        for (raw, stand_in_for) in self.nodes.into_iter().zip(&group_of_stand_in) {
+            if stand_in_for.is_some() {
+                item_of_node.push(item_of_group(*stand_in_for));
+            } else {
+                item_of_node.push(Some(nodes.len()));
+                parents.push(item_of_group(raw.group));
+                nodes.push(raw);
+            }
+        }
+        let mut containers = Vec::with_capacity(next_item - node_count);
+        for (group, raw) in self.groups.into_iter().enumerate() {
+            if is_container[group] {
+                parents.push(item_of_group(raw.parent));
+                containers.push(Container {
+                    id: raw.id,
+                    title: raw.title.unwrap_or_default(),
+                });
+            }
+        }
+
+        let edges = self
+            .edges
+            .into_iter()
+            .filter_map(|edge| {
+                Some(RawEdge {
+                    from_idx: (*item_of_node.get(edge.from_idx)?)?,
+                    to_idx: (*item_of_node.get(edge.to_idx)?)?,
+                    ..edge
+                })
+            })
+            .collect();
+
+        GroupedGraph {
+            direction: self.direction,
+            nodes,
+            containers,
+            parents,
+            edges,
+            truncated: self.truncated,
+            warnings: self.warnings,
+        }
     }
 
     fn add_edge(
@@ -338,6 +674,24 @@ impl ParsedGraph {
             style,
         });
     }
+}
+
+struct Container {
+    id: String,
+    title: String,
+}
+
+/// Parsed graph with every group mention resolved. An *item* is either a node (index into
+/// `nodes`) or, from `nodes.len()` on, a container; edges and `parents` use item indices.
+struct GroupedGraph {
+    direction: FlowDirection,
+    nodes: Vec<RawNode>,
+    containers: Vec<Container>,
+    /// Enclosing container item of each item. Acyclic and at most [`MAX_MERMAID_NESTING`] deep.
+    parents: Vec<Option<usize>>,
+    edges: Vec<RawEdge>,
+    truncated: bool,
+    warnings: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -440,7 +794,6 @@ fn is_state_header(header: &str) -> bool {
 
 fn parse_flowchart(lines: &[String], initial_dir: FlowDirection) -> ParsedGraph {
     let mut graph = ParsedGraph::new(initial_dir);
-    let mut nesting_depth = 0usize;
 
     for line in lines {
         for stmt in split_statements(line) {
@@ -452,24 +805,19 @@ fn parse_flowchart(lines: &[String], initial_dir: FlowDirection) -> ParsedGraph 
             if lower.starts_with("subgraph")
                 && (stmt.len() == 8 || stmt.as_bytes().get(8).is_some_and(u8::is_ascii_whitespace))
             {
-                nesting_depth += 1;
-                if nesting_depth > MAX_MERMAID_NESTING {
-                    graph.truncated = true;
-                    graph.warnings.push(format!(
-                        "subgraph nesting exceeded {MAX_MERMAID_NESTING} levels"
-                    ));
-                }
+                let (id, title) = parse_subgraph_heading(stmt.get(8..).unwrap_or(""));
+                graph.open_group(&id, title.as_deref());
                 continue;
             }
             if lower == "end" {
-                nesting_depth = nesting_depth.saturating_sub(1);
+                graph.close_group();
                 continue;
             }
-            if nesting_depth > MAX_MERMAID_NESTING {
+            if graph.is_skipping_content() {
                 continue;
             }
             if lower.starts_with("direction ") {
-                if nesting_depth == 0
+                if graph.open_blocks.is_empty()
                     && let Some(dir) = stmt
                         .split_ascii_whitespace()
                         .nth(1)
@@ -493,6 +841,25 @@ fn parse_flowchart(lines: &[String], initial_dir: FlowDirection) -> ParsedGraph 
     }
 
     graph
+}
+
+/// Splits the text after `subgraph` into an id and an explicit title. The id is empty when a
+/// free-form title is all there is, since such a title cannot be an edge target.
+fn parse_subgraph_heading(heading: &str) -> (String, Option<String>) {
+    let heading = heading.trim();
+    if !heading.starts_with('"')
+        && let Some(open) = heading.find('[')
+        && let Some(title) = heading.get(open + 1..).and_then(|t| t.strip_suffix(']'))
+    {
+        let id = heading.get(..open).unwrap_or("").trim().to_owned();
+        return (id, Some(strip_outer_quotes(title)));
+    }
+    let text = strip_outer_quotes(heading);
+    if text.is_empty() || text.contains(char::is_whitespace) {
+        (String::new(), Some(text))
+    } else {
+        (text, None)
+    }
 }
 
 fn split_statements(line: &str) -> Vec<&str> {
@@ -693,96 +1060,195 @@ fn strip_outer_quotes(s: &str) -> String {
     }
 }
 
+/// Line family of a flowchart link.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkLine {
+    Normal,
+    Dotted,
+    Thick,
+}
+
+/// A link operator at the start of a string. Links may be any length (`-->`, `---->`, `-..->`).
+struct LinkToken {
+    line: LinkLine,
+    len: usize,
+    /// `>`, `x`, or `o` at the end of the link.
+    head: Option<u8>,
+    /// `true` for `--`, `==`, and `-.`, which only start a link whose label follows inline.
+    opens_label: bool,
+}
+
+impl LinkToken {
+    fn style(&self) -> EdgeStyle {
+        match self.line {
+            LinkLine::Normal if self.head.is_none() => EdgeStyle::Open,
+            LinkLine::Normal => EdgeStyle::Solid,
+            LinkLine::Dotted => EdgeStyle::Dashed,
+            LinkLine::Thick => EdgeStyle::Thick,
+        }
+    }
+}
+
+fn count_leading(bytes: &[u8], wanted: u8) -> usize {
+    bytes.iter().take_while(|&&b| b == wanted).count()
+}
+
+/// Reads the head after a link body. `x` and `o` can also begin the target id (`A---order`),
+/// so they count as heads only before a separator, or when `required` because the body alone
+/// is not a complete link (`--x`).
+fn link_head(after_body: &[u8], required: bool) -> Option<u8> {
+    match after_body.first() {
+        Some(b'>') => Some(b'>'),
+        Some(&head @ (b'x' | b'o'))
+            if required
+                || after_body
+                    .get(1)
+                    .is_some_and(|b| b.is_ascii_whitespace() || *b == b'|') =>
+        {
+            Some(head)
+        }
+        _ => None,
+    }
+}
+
+/// Matches a link body and end head (without a start head) at the beginning of `bytes`.
+fn match_link(bytes: &[u8]) -> Option<LinkToken> {
+    let first = *bytes.first()?;
+    if first == b'-' && bytes.get(1) == Some(&b'.') {
+        let body = 1 + count_leading(&bytes[1..], b'.');
+        if bytes.get(body) != Some(&b'-') {
+            return Some(LinkToken {
+                line: LinkLine::Dotted,
+                len: 2,
+                head: None,
+                opens_label: true,
+            });
+        }
+        let head = link_head(&bytes[body + 1..], false);
+        return Some(LinkToken {
+            line: LinkLine::Dotted,
+            len: body + 1 + usize::from(head.is_some()),
+            head,
+            opens_label: false,
+        });
+    }
+
+    let line = match first {
+        b'-' => LinkLine::Normal,
+        b'=' => LinkLine::Thick,
+        _ => return None,
+    };
+    let body = count_leading(bytes, first);
+    if body < 2 {
+        return None;
+    }
+    let head = link_head(&bytes[body..], body == 2);
+    Some(LinkToken {
+        line,
+        len: body + usize::from(head.is_some()),
+        head,
+        opens_label: body == 2 && head.is_none(),
+    })
+}
+
+/// Finds the link that ends an inline label (`-- label -->`), returning its offset in `s`.
+fn find_label_close(s: &str, line: LinkLine) -> Option<(usize, LinkToken)> {
+    let bytes = s.as_bytes();
+    // A quoted label may itself contain link characters.
+    let quote_start = bytes.iter().take_while(|b| b.is_ascii_whitespace()).count();
+    let mut i = 0usize;
+    if bytes.get(quote_start) == Some(&b'"')
+        && let Some(quoted_len) = s.get(quote_start + 1..).and_then(|rest| rest.find('"'))
+    {
+        i = quote_start + quoted_len + 2;
+    }
+
+    // Every step skips a whole run, so the scan stays linear on untrusted input.
+    while i < bytes.len() {
+        let byte = bytes[i];
+        match line {
+            LinkLine::Dotted if byte == b'.' => {
+                let dots = count_leading(&bytes[i..], b'.');
+                if bytes.get(i + dots) == Some(&b'-') {
+                    let head = link_head(&bytes[i + dots + 1..], false);
+                    let token = LinkToken {
+                        line,
+                        len: dots + 1 + usize::from(head.is_some()),
+                        head,
+                        opens_label: false,
+                    };
+                    return Some((i, token));
+                }
+                i += dots;
+            }
+            LinkLine::Normal | LinkLine::Thick if matches!(byte, b'-' | b'=') => {
+                if let Some(token) = match_link(&bytes[i..])
+                    && token.line == line
+                    && !token.opens_label
+                {
+                    return Some((i, token));
+                }
+                i += count_leading(&bytes[i..], byte);
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 fn starts_with_arrow(s: &str) -> bool {
-    let prefixes = [
-        "<-->", "<==>", "<-.->", "-->", "---", "-.->", "-.-", "==>", "===", "--o", "--x", "o--o",
-        "x--x", "-- ", "-. ", "== ",
-    ];
-    prefixes.iter().any(|p| s.starts_with(p))
+    let bytes = s.as_bytes();
+    // `x` and `o` start heads are not recognized here: they would split ids such as `box-->A`.
+    match_link(bytes.strip_prefix(b"<").unwrap_or(bytes)).is_some()
 }
 
 fn parse_flowchart_arrow(stmt: &str, cursor: &mut usize) -> Option<ParsedArrow> {
     skip_ws(stmt, cursor);
-    let rest = stmt.get(*cursor..)?;
+    let bytes = stmt.as_bytes();
+    let start_head = bytes
+        .get(*cursor)
+        .copied()
+        .filter(|b| matches!(b, b'<' | b'x' | b'o'));
+    let body_start = *cursor + usize::from(start_head.is_some());
+    let mut link = match_link(bytes.get(body_start..)?)?;
+    *cursor = body_start + link.len;
 
-    // Inline labeled arrow forms:
-    //   `-- label -->`, `-- label ---`, `-. label .->`, `-. label .-`, `== label ==>`, `== label ===`
-    let inline_patterns: &[(&str, &str, EdgeStyle)] = &[
-        ("-- ", " -->", EdgeStyle::Solid),
-        ("-- ", " ---", EdgeStyle::Open),
-        ("-. ", " .->", EdgeStyle::Dashed),
-        ("-. ", " .-", EdgeStyle::Dashed),
-        ("== ", " ==>", EdgeStyle::Thick),
-        ("== ", " ===", EdgeStyle::Thick),
-    ];
-    for &(prefix, suffix, style) in inline_patterns {
-        if let Some(after_prefix) = rest.strip_prefix(prefix)
-            && let Some(end_pos) = after_prefix.find(suffix)
-        {
-            let label = after_prefix.get(..end_pos).unwrap_or("").trim().to_owned();
-            *cursor += prefix.len() + end_pos + suffix.len();
-            return Some(ParsedArrow {
-                style,
-                label: if label.is_empty() { None } else { Some(label) },
-                bidirectional: false,
-            });
+    let label = if link.opens_label {
+        // Inline label: `-- label -->`, `-. label .->`, `== label ==>`.
+        let rest = stmt.get(*cursor..)?;
+        let (label_len, close) = find_label_close(rest, link.line)?;
+        let mut label = rest.get(..label_len)?.trim();
+        if close.line == LinkLine::Dotted {
+            // `-. label -.->` closes with a full dotted link.
+            label = label.strip_suffix('-').unwrap_or(label);
         }
-    }
+        *cursor += label_len + close.len;
+        link = close;
+        Some(strip_outer_quotes(label))
+    } else {
+        parse_pipe_label(stmt, cursor)
+    };
 
-    // Standard arrow operators (longest first).
-    let ops: &[(&str, EdgeStyle, bool)] = &[
-        ("<-.->", EdgeStyle::Dashed, true),
-        ("<-->", EdgeStyle::Solid, true),
-        ("<==>", EdgeStyle::Thick, true),
-        ("-.->", EdgeStyle::Dashed, false),
-        ("o--o", EdgeStyle::Solid, true),
-        ("x--x", EdgeStyle::Solid, true),
-        ("-->", EdgeStyle::Solid, false),
-        ("---", EdgeStyle::Open, false),
-        ("-.-", EdgeStyle::Dashed, false),
-        ("==>", EdgeStyle::Thick, false),
-        ("===", EdgeStyle::Thick, false),
-        ("--o", EdgeStyle::Solid, false),
-        ("--x", EdgeStyle::Solid, false),
-    ];
+    Some(ParsedArrow {
+        style: link.style(),
+        label: label.filter(|l| !l.is_empty()),
+        bidirectional: matches!(
+            (start_head, link.head),
+            (Some(b'<'), Some(b'>')) | (Some(b'x'), Some(b'x')) | (Some(b'o'), Some(b'o'))
+        ),
+    })
+}
 
-    for &(op, style, bidirectional) in ops {
-        if rest.starts_with(op) {
-            *cursor += op.len();
-            skip_ws(stmt, cursor);
-            // Optional pipe label `|label|` immediately after arrow.
-            let label = if stmt.as_bytes().get(*cursor) == Some(&b'|') {
-                *cursor += 1;
-                let lbl_start = *cursor;
-                let mut found_end = None;
-                while *cursor < stmt.len() {
-                    if stmt.as_bytes()[*cursor] == b'|' {
-                        found_end = Some(*cursor);
-                        *cursor += 1;
-                        break;
-                    }
-                    *cursor = next_char_boundary(stmt, *cursor);
-                }
-                found_end.and_then(|end| {
-                    let s = stmt.get(lbl_start..end)?.trim();
-                    if s.is_empty() {
-                        None
-                    } else {
-                        Some(strip_outer_quotes(s))
-                    }
-                })
-            } else {
-                None
-            };
-            return Some(ParsedArrow {
-                style,
-                label,
-                bidirectional,
-            });
-        }
-    }
-
-    None
+/// Parses an optional `|label|` immediately after a link.
+fn parse_pipe_label(stmt: &str, cursor: &mut usize) -> Option<String> {
+    skip_ws(stmt, cursor);
+    let after_pipe = stmt.get(*cursor..)?.strip_prefix('|')?;
+    let Some(label_len) = after_pipe.find('|') else {
+        *cursor = stmt.len();
+        return None;
+    };
+    *cursor += label_len + 2;
+    after_pipe.get(..label_len).map(strip_outer_quotes)
 }
 
 // ---------------------------------------------------------------------------
@@ -968,7 +1434,6 @@ fn parse_sequence_message(line: &str) -> Option<(String, String, Option<String>,
 
 fn parse_state_diagram(lines: &[String]) -> ParsedGraph {
     let mut graph = ParsedGraph::new(FlowDirection::TopDown);
-    let mut nesting_depth = 0usize;
     let mut in_note = false;
 
     for line in lines {
@@ -991,18 +1456,18 @@ fn parse_state_diagram(lines: &[String]) -> ParsedGraph {
             continue;
         }
         if trimmed == "}" {
-            nesting_depth = nesting_depth.saturating_sub(1);
+            graph.close_group();
             continue;
         }
-        if nesting_depth > MAX_MERMAID_NESTING {
+        if graph.is_skipping_content() {
             if trimmed.ends_with('{') {
-                nesting_depth += 1;
+                graph.open_group("", None);
             }
             continue;
         }
 
         if lower.starts_with("direction ") {
-            if nesting_depth == 0
+            if graph.open_blocks.is_empty()
                 && let Some(dir) = trimmed
                     .split_ascii_whitespace()
                     .nth(1)
@@ -1018,30 +1483,17 @@ fn parse_state_diagram(lines: &[String]) -> ParsedGraph {
             let rest_trimmed = rest.trim();
             let opens_block = rest_trimmed.ends_with('{');
             let body_part = rest_trimmed.trim_end_matches('{').trim();
-            if let Some((quoted_label, id)) = split_as_alias(body_part) {
-                let lbl = strip_outer_quotes(quoted_label.trim());
-                graph.ensure_node(
-                    id.trim(),
-                    Some(&lbl),
-                    Some(NodeShape::Rounded),
-                    NodeShape::Rounded,
-                );
-            } else if !body_part.is_empty() && !opens_block {
-                graph.ensure_node(
-                    body_part,
-                    Some(&strip_outer_quotes(body_part)),
-                    Some(NodeShape::Rounded),
-                    NodeShape::Rounded,
-                );
-            }
+            let (body_part, stereotype) = split_state_stereotype(body_part);
+            let (id, label) = match split_as_alias(body_part) {
+                Some((quoted_label, id)) => (id.trim(), Some(strip_outer_quotes(quoted_label))),
+                None => (body_part, None),
+            };
             if opens_block {
-                nesting_depth += 1;
-                if nesting_depth > MAX_MERMAID_NESTING {
-                    graph.truncated = true;
-                    graph.warnings.push(format!(
-                        "state nesting exceeded {MAX_MERMAID_NESTING} levels"
-                    ));
-                }
+                graph.open_group(id, label.as_deref());
+            } else {
+                let shape = stereotype.unwrap_or(NodeShape::Rounded);
+                let label = label.unwrap_or_else(|| strip_outer_quotes(id));
+                graph.ensure_node(id, Some(&label), Some(shape), shape);
             }
             continue;
         }
@@ -1061,27 +1513,8 @@ fn parse_state_diagram(lines: &[String]) -> ParsedGraph {
                 None => (rhs_all, None),
             };
 
-            let from_idx = if lhs == "[*]" {
-                graph.ensure_node(
-                    "__start__",
-                    Some("●"),
-                    Some(NodeShape::StateStart),
-                    NodeShape::StateStart,
-                )
-            } else {
-                graph.ensure_node(lhs, None, None, NodeShape::Rounded)
-            };
-
-            let to_idx = if rhs == "[*]" {
-                graph.ensure_node(
-                    "__end__",
-                    Some("◉"),
-                    Some(NodeShape::StateEnd),
-                    NodeShape::StateEnd,
-                )
-            } else {
-                graph.ensure_node(rhs, None, None, NodeShape::Rounded)
-            };
+            let from_idx = ensure_transition_state(&mut graph, lhs, NodeShape::StateStart);
+            let to_idx = ensure_transition_state(&mut graph, rhs, NodeShape::StateEnd);
 
             if let (Some(u), Some(v)) = (from_idx, to_idx) {
                 graph.add_edge(u, v, label, EdgeStyle::Solid);
@@ -1112,40 +1545,340 @@ fn parse_state_diagram(lines: &[String]) -> ParsedGraph {
     graph
 }
 
+/// Resolves one side of a transition. `[*]` means the start or end state of the innermost
+/// composite state, so each composite gets its own pair (`Running.__start__`).
+fn ensure_transition_state(
+    graph: &mut ParsedGraph,
+    id: &str,
+    pseudo_state: NodeShape,
+) -> Option<usize> {
+    if id != "[*]" {
+        return graph.ensure_node(id, None, None, NodeShape::Rounded);
+    }
+    let (name, label) = if pseudo_state == NodeShape::StateStart {
+        ("__start__", "●")
+    } else {
+        ("__end__", "◉")
+    };
+    let scoped_id = match graph.current_group() {
+        Some(group) => format!("{}.{name}", graph.groups[group].id),
+        None => name.to_owned(),
+    };
+    graph.ensure_node_with_exact_id(scoped_id, Some(label), Some(pseudo_state), pseudo_state)
+}
+
+/// Splits a trailing `<<fork>>`, `<<join>>`, or `<<choice>>` (also spelled `[[fork]]`) from a
+/// state declaration. Unknown stereotypes are dropped from the name as well.
+fn split_state_stereotype(declaration: &str) -> (&str, Option<NodeShape>) {
+    for (open, close) in [("<<", ">>"), ("[[", "]]")] {
+        if let Some(body) = declaration.strip_suffix(close)
+            && let Some(start) = body.rfind(open)
+        {
+            let name = body.get(start + open.len()..).unwrap_or("").trim();
+            let shape = match name.to_ascii_lowercase().as_str() {
+                "fork" | "join" => Some(NodeShape::StateFork),
+                "choice" => Some(NodeShape::Diamond),
+                _ => None,
+            };
+            return (body.get(..start).unwrap_or("").trim(), shape);
+        }
+    }
+    (declaration, None)
+}
+
 // ---------------------------------------------------------------------------
 // Deterministic Layered Layout Engine (Flowchart & State)
 // ---------------------------------------------------------------------------
 
-fn layout_layered_graph(kind: DiagramKind, parsed: ParsedGraph) -> LayoutGraph {
-    let n = parsed.nodes.len();
-    let direction = parsed.direction;
+/// Edge between two siblings of one scope, as positions in that scope's child list.
+type SiblingEdge = (usize, usize);
 
-    // Step 1: Compute node dimensions based on Unicode/CJK display width & shape.
-    let sizes: Vec<(f32, f32)> = parsed
+/// Lays out the graph scope by scope, innermost containers first. Each container is arranged
+/// like a small diagram of its own and then takes part in its parent's layering as one box.
+/// Containers therefore enclose exactly their members, and siblings never overlap.
+fn layout_layered_graph(kind: DiagramKind, parsed: GroupedGraph) -> LayoutGraph {
+    let node_count = parsed.nodes.len();
+    let item_count = node_count + parsed.containers.len();
+    let direction = parsed.direction;
+    let horizontal = matches!(
+        direction,
+        FlowDirection::LeftRight | FlowDirection::RightLeft
+    );
+
+    // Node dimensions follow Unicode/CJK display width & shape. Container sizes are filled in
+    // as their contents are laid out.
+    let mut rects: Vec<Rect> = parsed
         .nodes
         .iter()
-        .map(|node| measure_node_size(&node.label, node.shape))
+        .map(|node| {
+            let (mut w, mut h) = measure_node_size(&node.label, node.shape);
+            if node.shape == NodeShape::StateFork && horizontal {
+                // The bar lies across the flow direction.
+                std::mem::swap(&mut w, &mut h);
+            }
+            Rect {
+                w,
+                h,
+                ..Rect::default()
+            }
+        })
+        .collect();
+    rects.resize(item_count, Rect::default());
+
+    // Scope 0 is the canvas and scope `1 + c` is container `c`.
+    let scope_of = |item: usize| parsed.parents[item].map_or(0, |parent| parent - node_count + 1);
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); parsed.containers.len() + 1];
+    let mut slot_in_scope = vec![0usize; item_count];
+    for (item, slot) in slot_in_scope.iter_mut().enumerate() {
+        let scope = scope_of(item);
+        *slot = children[scope].len();
+        children[scope].push(item);
+    }
+
+    // An edge between different groups constrains the two boxes that hold its ends inside the
+    // innermost scope that contains both.
+    let boxes_of_edges: Vec<(usize, usize)> = parsed
+        .edges
+        .iter()
+        .map(|edge| sibling_boxes(&parsed.parents, edge.from_idx, edge.to_idx))
+        .collect();
+    let mut scope_edges: Vec<Vec<SiblingEdge>> = vec![Vec::new(); children.len()];
+    let mut edge_slots = Vec::with_capacity(parsed.edges.len());
+    for &(from_box, to_box) in &boxes_of_edges {
+        let edges = &mut scope_edges[scope_of(from_box)];
+        edge_slots.push(edges.len());
+        edges.push((slot_in_scope[from_box], slot_in_scope[to_box]));
+    }
+
+    // Containers ordered from the outside in.
+    let mut containers_by_depth: Vec<(usize, usize)> = (node_count..item_count)
+        .map(|item| {
+            let depth = std::iter::successors(parsed.parents[item], |&p| parsed.parents[p]).count();
+            (depth, item)
+        })
+        .collect();
+    containers_by_depth.sort_unstable();
+
+    let mut back_edges: Vec<Vec<bool>> = vec![Vec::new(); children.len()];
+    let inner_scopes = containers_by_depth
+        .iter()
+        .rev()
+        .map(|&(_, item)| item - node_count + 1);
+    for scope in inner_scopes.chain([0]) {
+        let origin = if scope == 0 { CANVAS_PADDING } else { 0.0 };
+        let sizes: Vec<(f32, f32)> = children[scope]
+            .iter()
+            .map(|&item| (rects[item].w, rects[item].h))
+            .collect();
+        let (positions, is_back_edge) =
+            arrange_layers(&sizes, &scope_edges[scope], direction, origin);
+        for (&item, &(x, y)) in children[scope].iter().zip(&positions) {
+            rects[item].x = x;
+            rects[item].y = y;
+        }
+
+        if scope > 0 {
+            let container = node_count + scope - 1;
+            let content_w = extent(children[scope].iter().map(|&item| rects[item].right()));
+            let content_h = extent(children[scope].iter().map(|&item| rects[item].bottom()));
+
+            // Leave room for back-edges and self-loops to run inside the border.
+            let has_back_edge = is_back_edge.contains(&true);
+            let has_self_loop = parsed
+                .edges
+                .iter()
+                .any(|edge| edge.from_idx == edge.to_idx && scope_of(edge.from_idx) == scope);
+            let detour = EDGE_DETOUR + 8.0;
+            let pad_right = if has_self_loop || (has_back_edge && !horizontal) {
+                detour
+            } else {
+                GROUP_PADDING
+            };
+            let pad_bottom = if has_back_edge && horizontal {
+                detour
+            } else {
+                GROUP_PADDING
+            };
+
+            let title = &parsed.containers[scope - 1].title;
+            let (title_w, title_h) = if title.is_empty() {
+                (0.0, 0.0)
+            } else {
+                (
+                    measure_node_size(title, NodeShape::Rectangle).0,
+                    GROUP_TITLE_H,
+                )
+            };
+            let spare_w = (title_w - (GROUP_PADDING + content_w + pad_right)).max(0.0);
+            for &item in &children[scope] {
+                rects[item].x += GROUP_PADDING + spare_w * 0.5;
+                rects[item].y += GROUP_PADDING + title_h;
+            }
+            rects[container].w = GROUP_PADDING + content_w + pad_right + spare_w;
+            rects[container].h = GROUP_PADDING + title_h + content_h + pad_bottom;
+        }
+        back_edges[scope] = is_back_edge;
+    }
+
+    // Positions so far are relative to the enclosing container.
+    for &(_, container) in &containers_by_depth {
+        let Rect { x, y, .. } = rects[container];
+        for &item in &children[container - node_count + 1] {
+            rects[item].x += x;
+            rects[item].y += y;
+        }
+    }
+
+    let item_id = |item: usize| match parsed.nodes.get(item) {
+        Some(node) => node.id.clone(),
+        None => parsed.containers[item - node_count].id.clone(),
+    };
+    let mut layout_edges: Vec<LayoutEdge> = parsed
+        .edges
+        .iter()
+        .enumerate()
+        .map(|(edge_idx, edge)| {
+            let (from_box, to_box) = boxes_of_edges[edge_idx];
+            let is_back_edge = back_edges[scope_of(from_box)][edge_slots[edge_idx]];
+            let (src, dst) = (rects[edge.from_idx], rects[edge.to_idx]);
+            let points = if edge.from_idx == edge.to_idx {
+                route_self_loop(src)
+            } else if from_box == to_box {
+                route_to_enclosing_group(src, dst, edge.from_idx == from_box)
+            } else {
+                let boxes = (rects[from_box], rects[to_box]);
+                route_edge(src, dst, boxes, direction, is_back_edge)
+            };
+            LayoutEdge {
+                from: item_id(edge.from_idx),
+                to: item_id(edge.to_idx),
+                label: edge.label.clone(),
+                points,
+                style: edge.style,
+            }
+        })
         .collect();
 
-    // Step 2: Break cycles deterministically using iterative DFS so topological
-    // ranking always terminates cleanly even on arbitrary cyclic graphs.
-    let (dag_adj, is_back_edge) = break_cycles_iterative(n, &parsed.edges);
+    let mut layout_groups: Vec<LayoutGroup> = containers_by_depth
+        .iter()
+        .map(|&(_, item)| {
+            let Rect { x, y, w, h } = rects[item];
+            LayoutGroup {
+                id: item_id(item),
+                title: parsed.containers[item - node_count].title.clone(),
+                parent: parsed.parents[item].map(item_id),
+                members: children[item - node_count + 1]
+                    .iter()
+                    .filter_map(|&child| parsed.nodes.get(child).map(|node| node.id.clone()))
+                    .collect(),
+                x,
+                y,
+                w,
+                h,
+            }
+        })
+        .collect();
 
-    // Step 3: Longest-path topological rank assignment.
+    let mut layout_nodes: Vec<LayoutNode> = parsed
+        .nodes
+        .iter()
+        .zip(&rects)
+        .map(|(raw, &Rect { x, y, w, h })| LayoutNode {
+            id: raw.id.clone(),
+            label: raw.label.clone(),
+            shape: raw.shape,
+            x,
+            y,
+            w,
+            h,
+        })
+        .collect();
+
+    // Normalize coordinates so everything lies within [CANVAS_PADDING, width/height].
+    let (width, height) =
+        normalize_and_measure_bounds(&mut layout_nodes, &mut layout_groups, &mut layout_edges);
+
+    LayoutGraph {
+        kind,
+        direction,
+        nodes: layout_nodes,
+        groups: layout_groups,
+        edges: layout_edges,
+        width,
+        height,
+        truncated: parsed.truncated,
+        warnings: parsed.warnings,
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Rect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl Rect {
+    fn right(self) -> f32 {
+        self.x + self.w
+    }
+
+    fn bottom(self) -> f32 {
+        self.y + self.h
+    }
+
+    fn center(self) -> (f32, f32) {
+        (self.x + self.w * 0.5, self.y + self.h * 0.5)
+    }
+}
+
+fn extent(ends: impl Iterator<Item = f32>) -> f32 {
+    ends.fold(0.0_f32, f32::max)
+}
+
+/// Finds the sibling items that hold `a` and `b` in the innermost scope containing both. The
+/// result is the same item twice when one end is the other or encloses it.
+fn sibling_boxes(parents: &[Option<usize>], a: usize, b: usize) -> (usize, usize) {
+    let chain = |item: usize| std::iter::successors(Some(item), |&i| parents[i]);
+    for box_a in chain(a) {
+        if let Some(box_b) = chain(b).find(|&box_b| parents[box_b] == parents[box_a]) {
+            return (box_a, box_b);
+        }
+    }
+    // Unreachable: the outermost items of both chains share the canvas as their scope.
+    (a, b)
+}
+
+/// Assigns layered positions, starting at `origin`, to the boxes of one scope. Also reports
+/// which edges run against the flow.
+fn arrange_layers(
+    sizes: &[(f32, f32)],
+    edges: &[SiblingEdge],
+    direction: FlowDirection,
+    origin: f32,
+) -> (Vec<(f32, f32)>, Vec<bool>) {
+    let n = sizes.len();
+
+    // Step 1: Break cycles deterministically using iterative DFS so topological
+    // ranking always terminates cleanly even on arbitrary cyclic graphs.
+    let (dag_adj, is_back_edge) = break_cycles_iterative(n, edges);
+
+    // Step 2: Longest-path topological rank assignment.
     let ranks = assign_ranks(n, &dag_adj);
     let max_rank = ranks.iter().copied().max().unwrap_or(0);
     let num_layers = max_rank + 1;
 
-    // Step 4: Group nodes by layer & minimize crossings via deterministic barycenter sweeps.
+    // Step 3: Group nodes by layer & minimize crossings via deterministic barycenter sweeps.
     let mut layers: Vec<Vec<usize>> = vec![Vec::new(); num_layers];
     for (idx, &r) in ranks.iter().enumerate() {
         if let Some(layer) = layers.get_mut(r) {
             layer.push(idx);
         }
     }
-    reduce_crossings(&mut layers, &parsed.edges, n);
+    reduce_crossings(&mut layers, edges, n);
 
-    // Step 5: Assign (x, y) coordinates respecting FlowDirection.
+    // Step 4: Assign (x, y) coordinates respecting FlowDirection.
     let mut positions = vec![(0.0_f32, 0.0_f32); n];
     let horizontal = matches!(
         direction,
@@ -1175,12 +1908,12 @@ fn layout_layered_graph(kind: DiagramKind, parsed: ParsedGraph) -> LayoutGraph {
             .collect();
         let max_layer_w = layer_widths.iter().copied().fold(0.0_f32, f32::max);
 
-        let mut cursor_y = CANVAS_PADDING;
+        let mut cursor_y = origin;
         for (pos_idx, &li) in ordered_layer_indices.iter().enumerate() {
             let layer = &layers[li];
             let layer_h = layer.iter().map(|&u| sizes[u].1).fold(0.0_f32, f32::max);
             let lw = layer_widths.get(pos_idx).copied().unwrap_or(0.0);
-            let mut cursor_x = CANVAS_PADDING + (max_layer_w - lw) * 0.5;
+            let mut cursor_x = origin + (max_layer_w - lw) * 0.5;
             for &u in layer {
                 let (w, h) = sizes[u];
                 let y = cursor_y + (layer_h - h) * 0.5;
@@ -1202,12 +1935,12 @@ fn layout_layered_graph(kind: DiagramKind, parsed: ParsedGraph) -> LayoutGraph {
             .collect();
         let max_layer_h = layer_heights.iter().copied().fold(0.0_f32, f32::max);
 
-        let mut cursor_x = CANVAS_PADDING;
+        let mut cursor_x = origin;
         for (pos_idx, &li) in ordered_layer_indices.iter().enumerate() {
             let layer = &layers[li];
             let layer_w = layer.iter().map(|&u| sizes[u].0).fold(0.0_f32, f32::max);
             let lh = layer_heights.get(pos_idx).copied().unwrap_or(0.0);
-            let mut cursor_y = CANVAS_PADDING + (max_layer_h - lh) * 0.5;
+            let mut cursor_y = origin + (max_layer_h - lh) * 0.5;
             for &u in layer {
                 let (w, h) = sizes[u];
                 let x = cursor_x + (layer_w - w) * 0.5;
@@ -1218,67 +1951,16 @@ fn layout_layered_graph(kind: DiagramKind, parsed: ParsedGraph) -> LayoutGraph {
         }
     }
 
-    let mut layout_nodes: Vec<LayoutNode> = parsed
-        .nodes
-        .iter()
-        .enumerate()
-        .map(|(i, raw)| {
-            let (x, y) = positions[i];
-            let (w, h) = sizes[i];
-            LayoutNode {
-                id: raw.id.clone(),
-                label: raw.label.clone(),
-                shape: raw.shape,
-                x,
-                y,
-                w,
-                h,
-            }
-        })
-        .collect();
-
-    // Step 6: Route edge polylines cleanly between node borders.
-    let mut layout_edges: Vec<LayoutEdge> = parsed
-        .edges
-        .iter()
-        .enumerate()
-        .filter_map(|(edge_idx, raw_edge)| {
-            let src = layout_nodes.get(raw_edge.from_idx)?;
-            let dst = layout_nodes.get(raw_edge.to_idx)?;
-            let back = is_back_edge.get(edge_idx).copied().unwrap_or(false);
-            let points = route_edge(src, dst, direction, back);
-            Some(LayoutEdge {
-                from: src.id.clone(),
-                to: dst.id.clone(),
-                label: raw_edge.label.clone(),
-                points,
-                style: raw_edge.style,
-            })
-        })
-        .collect();
-
-    // Step 7: Normalize coordinates so every node & edge point lies within [CANVAS_PADDING, width/height].
-    let (width, height) = normalize_and_measure_bounds(&mut layout_nodes, &mut layout_edges);
-
-    LayoutGraph {
-        kind,
-        direction,
-        nodes: layout_nodes,
-        edges: layout_edges,
-        width,
-        height,
-        truncated: parsed.truncated,
-        warnings: parsed.warnings,
-    }
+    (positions, is_back_edge)
 }
 
-fn break_cycles_iterative(n: usize, edges: &[RawEdge]) -> (Vec<Vec<usize>>, Vec<bool>) {
+fn break_cycles_iterative(n: usize, edges: &[SiblingEdge]) -> (Vec<Vec<usize>>, Vec<bool>) {
     let mut raw_adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
-    for (edge_idx, edge) in edges.iter().enumerate() {
-        if edge.from_idx != edge.to_idx
-            && let Some(list) = raw_adj.get_mut(edge.from_idx)
+    for (edge_idx, &(from, to)) in edges.iter().enumerate() {
+        if from != to
+            && let Some(list) = raw_adj.get_mut(from)
         {
-            list.push((edge.to_idx, edge_idx));
+            list.push((to, edge_idx));
         }
     }
 
@@ -1318,16 +2000,12 @@ fn break_cycles_iterative(n: usize, edges: &[RawEdge]) -> (Vec<Vec<usize>>, Vec<
     }
 
     let mut dag_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (edge_idx, edge) in edges.iter().enumerate() {
-        if edge.from_idx == edge.to_idx {
+    for (edge_idx, &(from, to)) in edges.iter().enumerate() {
+        if from == to {
             continue;
         }
         let back = is_back_edge.get(edge_idx).copied().unwrap_or(false);
-        let (u, v) = if back {
-            (edge.to_idx, edge.from_idx)
-        } else {
-            (edge.from_idx, edge.to_idx)
-        };
+        let (u, v) = if back { (to, from) } else { (from, to) };
         if let Some(list) = dag_adj.get_mut(u)
             && !list.contains(&v)
         {
@@ -1378,16 +2056,16 @@ fn assign_ranks(n: usize, dag_adj: &[Vec<usize>]) -> Vec<usize> {
     ranks
 }
 
-fn reduce_crossings(layers: &mut [Vec<usize>], edges: &[RawEdge], n: usize) {
+fn reduce_crossings(layers: &mut [Vec<usize>], edges: &[SiblingEdge], n: usize) {
     if layers.len() <= 1 {
         return;
     }
 
     let mut undirected: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for edge in edges {
-        if edge.from_idx != edge.to_idx {
-            undirected[edge.from_idx].push(edge.to_idx);
-            undirected[edge.to_idx].push(edge.from_idx);
+    for &(from, to) in edges {
+        if from != to {
+            undirected[from].push(to);
+            undirected[to].push(from);
         }
     }
 
@@ -1457,30 +2135,41 @@ fn sort_layer_by_barycenter(
     }
 }
 
+/// Compact orthogonal loop off the right side of a box.
+fn route_self_loop(rect: Rect) -> Vec<LayoutPoint> {
+    let right = rect.right();
+    let (_, cy) = rect.center();
+    let loop_w = 26.0;
+    let loop_half_h = (rect.h * 0.35).clamp(8.0, 18.0);
+    vec![
+        LayoutPoint::new(right, cy - loop_half_h * 0.5),
+        LayoutPoint::new(right + loop_w, cy - loop_half_h),
+        LayoutPoint::new(right + loop_w, cy + loop_half_h),
+        LayoutPoint::new(right, cy + loop_half_h * 0.5),
+    ]
+}
+
+/// Connects a group and something inside it with a straight line to the group's right border.
+fn route_to_enclosing_group(src: Rect, dst: Rect, src_is_group: bool) -> Vec<LayoutPoint> {
+    let (_, y) = if src_is_group { dst } else { src }.center();
+    vec![
+        LayoutPoint::new(src.right(), y),
+        LayoutPoint::new(dst.right(), y),
+    ]
+}
+
+/// Routes an edge between two boxes. `src_box` and `dst_box` are the sibling boxes that hold
+/// the ends (the ends themselves when both share a scope); bends are placed relative to those,
+/// so a line turns in the gap between containers instead of inside one.
 fn route_edge(
-    src: &LayoutNode,
-    dst: &LayoutNode,
+    src: Rect,
+    dst: Rect,
+    (src_box, dst_box): (Rect, Rect),
     direction: FlowDirection,
     is_back_edge: bool,
 ) -> Vec<LayoutPoint> {
-    // Self-loop: compact orthogonal loop off the right side of the node.
-    if src.id == dst.id {
-        let right = src.x + src.w;
-        let cy = src.y + src.h * 0.5;
-        let loop_w = 26.0;
-        let loop_half_h = (src.h * 0.35).clamp(8.0, 18.0);
-        return vec![
-            LayoutPoint::new(right, cy - loop_half_h * 0.5),
-            LayoutPoint::new(right + loop_w, cy - loop_half_h),
-            LayoutPoint::new(right + loop_w, cy + loop_half_h),
-            LayoutPoint::new(right, cy + loop_half_h * 0.5),
-        ];
-    }
-
-    let src_cx = src.x + src.w * 0.5;
-    let src_cy = src.y + src.h * 0.5;
-    let dst_cx = dst.x + dst.w * 0.5;
-    let dst_cy = dst.y + dst.h * 0.5;
+    let (src_cx, src_cy) = src.center();
+    let (dst_cx, dst_cy) = dst.center();
 
     match direction {
         FlowDirection::TopDown | FlowDirection::BottomTop => {
@@ -1488,7 +2177,7 @@ fn route_edge(
                 // Route back-edges cleanly along the outer right margin so they don't collide with forward lines.
                 let start = LayoutPoint::new(src.x + src.w, src_cy);
                 let end = LayoutPoint::new(dst.x + dst.w, dst_cy);
-                let detour_x = (src.x + src.w).max(dst.x + dst.w) + 28.0;
+                let detour_x = src_box.right().max(dst_box.right()) + EDGE_DETOUR;
                 return vec![
                     start,
                     LayoutPoint::new(detour_x, src_cy),
@@ -1497,7 +2186,7 @@ fn route_edge(
                 ];
             }
 
-            let going_down = dst_cy >= src_cy;
+            let going_down = dst_box.center().1 >= src_box.center().1;
             let start_y = if going_down { src.y + src.h } else { src.y };
             let end_y = if going_down { dst.y } else { dst.y + dst.h };
             let start = LayoutPoint::new(src_cx, start_y);
@@ -1505,7 +2194,11 @@ fn route_edge(
             if (src_cx - dst_cx).abs() < 1.0 {
                 vec![start, end]
             } else {
-                let mid_y = (start_y + end_y) * 0.5;
+                let mid_y = if going_down {
+                    (src_box.bottom() + dst_box.y) * 0.5
+                } else {
+                    (src_box.y + dst_box.bottom()) * 0.5
+                };
                 vec![
                     start,
                     LayoutPoint::new(src_cx, mid_y),
@@ -1518,7 +2211,7 @@ fn route_edge(
             if is_back_edge {
                 let start = LayoutPoint::new(src_cx, src.y + src.h);
                 let end = LayoutPoint::new(dst_cx, dst.y + dst.h);
-                let detour_y = (src.y + src.h).max(dst.y + dst.h) + 28.0;
+                let detour_y = src_box.bottom().max(dst_box.bottom()) + EDGE_DETOUR;
                 return vec![
                     start,
                     LayoutPoint::new(src_cx, detour_y),
@@ -1527,7 +2220,7 @@ fn route_edge(
                 ];
             }
 
-            let going_right = dst_cx >= src_cx;
+            let going_right = dst_box.center().0 >= src_box.center().0;
             let start_x = if going_right { src.x + src.w } else { src.x };
             let end_x = if going_right { dst.x } else { dst.x + dst.w };
             let start = LayoutPoint::new(start_x, src_cy);
@@ -1535,7 +2228,11 @@ fn route_edge(
             if (src_cy - dst_cy).abs() < 1.0 {
                 vec![start, end]
             } else {
-                let mid_x = (start_x + end_x) * 0.5;
+                let mid_x = if going_right {
+                    (src_box.right() + dst_box.x) * 0.5
+                } else {
+                    (src_box.x + dst_box.right()) * 0.5
+                };
                 vec![
                     start,
                     LayoutPoint::new(mid_x, src_cy),
@@ -1615,12 +2312,14 @@ fn layout_sequence_diagram(parsed: ParsedGraph) -> LayoutGraph {
         current_y += SEQ_ROW_HEIGHT;
     }
 
-    let (width, height) = normalize_and_measure_bounds(&mut layout_nodes, &mut layout_edges);
+    let (width, height) =
+        normalize_and_measure_bounds(&mut layout_nodes, &mut [], &mut layout_edges);
 
     LayoutGraph {
         kind: DiagramKind::Sequence,
         direction: FlowDirection::LeftRight,
         nodes: layout_nodes,
+        groups: Vec::new(),
         edges: layout_edges,
         width,
         height,
@@ -1633,7 +2332,11 @@ fn layout_sequence_diagram(parsed: ParsedGraph) -> LayoutGraph {
 // Geometry & Text Measurement Utilities
 // ---------------------------------------------------------------------------
 
-fn normalize_and_measure_bounds(nodes: &mut [LayoutNode], edges: &mut [LayoutEdge]) -> (f32, f32) {
+fn normalize_and_measure_bounds(
+    nodes: &mut [LayoutNode],
+    groups: &mut [LayoutGroup],
+    edges: &mut [LayoutEdge],
+) -> (f32, f32) {
     let mut min_x = f32::INFINITY;
     let mut min_y = f32::INFINITY;
     let mut max_x = 0.0_f32;
@@ -1644,6 +2347,12 @@ fn normalize_and_measure_bounds(nodes: &mut [LayoutNode], edges: &mut [LayoutEdg
         min_y = min_y.min(node.y);
         max_x = max_x.max(node.x + node.w);
         max_y = max_y.max(node.y + node.h);
+    }
+    for group in groups.iter() {
+        min_x = min_x.min(group.x);
+        min_y = min_y.min(group.y);
+        max_x = max_x.max(group.x + group.w);
+        max_y = max_y.max(group.y + group.h);
     }
     for edge in edges.iter() {
         for pt in &edge.points {
@@ -1674,6 +2383,10 @@ fn normalize_and_measure_bounds(nodes: &mut [LayoutNode], edges: &mut [LayoutEdg
             node.x += shift_x;
             node.y += shift_y;
         }
+        for group in groups.iter_mut() {
+            group.x += shift_x;
+            group.y += shift_y;
+        }
         for edge in edges.iter_mut() {
             for pt in &mut edge.points {
                 pt.x += shift_x;
@@ -1690,6 +2403,9 @@ fn normalize_and_measure_bounds(nodes: &mut [LayoutNode], edges: &mut [LayoutEdg
 fn measure_node_size(label: &str, shape: NodeShape) -> (f32, f32) {
     if matches!(shape, NodeShape::StateStart | NodeShape::StateEnd) {
         return (24.0, 24.0);
+    }
+    if shape == NodeShape::StateFork {
+        return (FORK_BAR_LENGTH, FORK_BAR_THICKNESS);
     }
 
     let mut max_cols = 0.0_f32;
