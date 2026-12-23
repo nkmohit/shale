@@ -1,9 +1,16 @@
 //! Entry point for the Shale desktop application.
 
+// Release builds are GUI-subsystem executables on Windows. A console-subsystem
+// build opens a console window next to the app, and closing that window kills
+// the process before `ShutdownCoordinator` can persist streams and checkpoint
+// the WAL. Debug builds keep the console so `cargo run` shows logs.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 extern crate gpui_kit as gpui;
 
 mod app_lifecycle;
 mod window_bridge;
+mod windows_console;
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -27,6 +34,7 @@ use crate::window_bridge::{
     PrimaryWindowBridgeConfig, SecondaryWindowBridgeConfig, spawn_primary_window_bridge,
     spawn_secondary_window_loop,
 };
+use crate::windows_console::attach_parent_console;
 
 fn main() -> ExitCode {
     let startup_trace = StartupTracer::from_env();
@@ -34,6 +42,7 @@ fn main() -> ExitCode {
     let cli_action = match parse_args(std::env::args().skip(1)) {
         Ok(action) => action,
         Err(err) => {
+            attach_parent_console();
             eprintln!("error: {err}");
             return ExitCode::from(2);
         }
@@ -41,10 +50,12 @@ fn main() -> ExitCode {
 
     let config = match cli_action {
         CliAction::PrintHelp => {
+            attach_parent_console();
             print!("{}", help_text());
             return ExitCode::SUCCESS;
         }
         CliAction::PrintVersion => {
+            attach_parent_console();
             println!("{}", version_text());
             return ExitCode::SUCCESS;
         }
@@ -60,6 +71,7 @@ fn main() -> ExitCode {
     startup_trace.mark("cli_and_tracing");
 
     if let Err(err) = run_app(config, startup_trace) {
+        attach_parent_console();
         eprintln!("shale failed to start: {err}");
         return ExitCode::FAILURE;
     }
@@ -152,6 +164,9 @@ fn run_app(config: CliConfig, startup_trace: StartupTracer) -> anyhow::Result<()
             gpui_kit::init(cx);
             startup_trace.mark("gpui_kit_init");
             register_keybindings(cx);
+            // Only macOS has a system menu bar; it reads the keymap set above.
+            #[cfg(target_os = "macos")]
+            shale_ui::register_app_menus(cx);
             apply_shale_dark(cx);
             startup_trace.mark("keybindings_and_theme");
 

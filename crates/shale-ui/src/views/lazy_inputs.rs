@@ -10,7 +10,7 @@ use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::{AppContext as _, Context, Entity, Window};
 
 use crate::state::{AppMode, SendMode, SettingsTab};
-use crate::views::ShaleRootView;
+use crate::views::{ShaleRootView, mcp_target_placeholder};
 
 /// Lazily initialized inputs for the `Settings → Presets` editor form.
 pub(crate) struct PresetEditorInputs {
@@ -282,6 +282,9 @@ impl ShaleRootView {
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
+                    if !this.state.command_palette_open {
+                        return;
+                    }
                     this.execute_selected_palette_entry(window, cx);
                 }
                 _ => {}
@@ -311,6 +314,9 @@ impl ShaleRootView {
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
+                    if this.state.model_picker_target.is_none() {
+                        return;
+                    }
                     this.apply_selected_model_picker_option(window, cx);
                 }
                 _ => {}
@@ -351,6 +357,9 @@ impl ShaleRootView {
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
+                    if !this.state.global_search_open {
+                        return;
+                    }
                     if !this.state.filtered_search_hits().is_empty() {
                         this.open_selected_global_search_hit(window, cx);
                     } else {
@@ -718,9 +727,7 @@ impl ShaleRootView {
                 name: cx
                     .new(|cx| InputState::new(window, cx).placeholder("Server name (e.g. sqlite)")),
                 cmd: cx.new(|cx| {
-                    InputState::new(window, cx).placeholder(
-                        "Command or URL (e.g. npx -y @modelcontextprotocol/server-memory)",
-                    )
+                    InputState::new(window, cx).placeholder(mcp_target_placeholder(transport))
                 }),
                 args: cx.new(|cx| {
                     InputState::new(window, cx).placeholder(

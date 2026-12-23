@@ -13,7 +13,7 @@ pub mod rich_blocks;
 mod settings;
 mod sidebar;
 pub mod thread;
-mod titlebar;
+pub mod titlebar;
 mod toast;
 pub mod tool_output_preview;
 
@@ -2222,10 +2222,7 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> McpSecretRowInput {
-        let key_placeholder = match transport {
-            McpFormTransport::Stdio => "ENV_KEY (e.g. GITHUB_TOKEN)",
-            McpFormTransport::Http => "Header-Name (e.g. Authorization)",
-        };
+        let key_placeholder = mcp_secret_key_placeholder(transport);
         let val_placeholder = if is_existing {
             "Leave blank to keep existing secret"
         } else {
@@ -2277,13 +2274,63 @@ impl ShaleRootView {
         map
     }
 
-    /// Switches the active transport mode (`Stdio` vs `Http`) in the MCP add/edit form.
+    /// Refreshes transport-specific placeholders on the MCP endpoint and existing secret key inputs
+    /// without clearing user-typed values or modifying masked secret values.
+    fn sync_mcp_form_transport_placeholders(
+        &self,
+        transport: McpFormTransport,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_placeholder = mcp_target_placeholder(transport);
+        if let Some(inputs) = &self.mcp_editor_inputs {
+            inputs.cmd.update(cx, |s, cx| {
+                s.set_placeholder(target_placeholder, window, cx)
+            });
+        }
+        let key_placeholder = mcp_secret_key_placeholder(transport);
+        for row in &self.mcp_secret_rows {
+            row.key_input
+                .update(cx, |s, cx| s.set_placeholder(key_placeholder, window, cx));
+        }
+    }
+
+    /// Resets the MCP add/edit form fields, secret rows, and transport placeholders back to Stdio.
+    fn reset_mcp_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mcp_form_transport = McpFormTransport::Stdio;
+        let Some(inputs) = &self.mcp_editor_inputs else {
+            // The form was never opened. Opening it creates blank Stdio fields.
+            self.mcp_secret_rows.clear();
+            return;
+        };
+        inputs.name.update(cx, |s, cx| s.set_value("", window, cx));
+        inputs.cmd.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.set_placeholder(mcp_target_placeholder(McpFormTransport::Stdio), window, cx);
+        });
+        inputs.args.update(cx, |s, cx| s.set_value("", window, cx));
+        inputs
+            .timeout
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.mcp_secret_rows = vec![Self::make_mcp_secret_row(
+            "",
+            McpFormTransport::Stdio,
+            false,
+            window,
+            cx,
+        )];
+    }
+
+    /// Switches the active transport mode (`Stdio` vs `Http`) in the MCP add/edit form and
+    /// refreshes transport-specific placeholders on existing inputs.
     pub(crate) fn set_mcp_form_transport(
         &mut self,
         transport: McpFormTransport,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.mcp_form_transport = transport;
+        self.sync_mcp_form_transport_placeholders(transport, window, cx);
         cx.notify();
     }
 
@@ -2332,7 +2379,10 @@ impl ShaleRootView {
                 self.mcp_form_transport = McpFormTransport::Stdio;
                 let quoted_cmd = quote_mcp_arg(&command);
                 let quoted_args = join_mcp_args(&args);
-                cmd_in.update(cx, |s, cx| s.set_value(quoted_cmd, window, cx));
+                cmd_in.update(cx, |s, cx| {
+                    s.set_value(quoted_cmd, window, cx);
+                    s.set_placeholder(mcp_target_placeholder(McpFormTransport::Stdio), window, cx);
+                });
                 args_in.update(cx, |s, cx| s.set_value(quoted_args, window, cx));
                 self.mcp_secret_rows = if env.is_empty() {
                     vec![Self::make_mcp_secret_row(
@@ -2352,7 +2402,10 @@ impl ShaleRootView {
             }
             McpTransport::Http { url, headers } => {
                 self.mcp_form_transport = McpFormTransport::Http;
-                cmd_in.update(cx, |s, cx| s.set_value(url, window, cx));
+                cmd_in.update(cx, |s, cx| {
+                    s.set_value(url, window, cx);
+                    s.set_placeholder(mcp_target_placeholder(McpFormTransport::Http), window, cx);
+                });
                 args_in.update(cx, |s, cx| s.set_value("", window, cx));
                 self.mcp_secret_rows = if headers.is_empty() {
                     vec![Self::make_mcp_secret_row(
@@ -2378,24 +2431,7 @@ impl ShaleRootView {
     /// Cancels editing an MCP server and clears all form fields.
     pub(crate) fn cancel_edit_mcp_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing_mcp_server_id = None;
-        self.mcp_form_transport = McpFormTransport::Stdio;
-        if let Some(inputs) = &self.mcp_editor_inputs {
-            inputs.name.update(cx, |s, cx| s.set_value("", window, cx));
-            inputs.cmd.update(cx, |s, cx| s.set_value("", window, cx));
-            inputs.args.update(cx, |s, cx| s.set_value("", window, cx));
-            inputs
-                .timeout
-                .update(cx, |s, cx| s.set_value("", window, cx));
-            self.mcp_secret_rows = vec![Self::make_mcp_secret_row(
-                "",
-                McpFormTransport::Stdio,
-                false,
-                window,
-                cx,
-            )];
-        } else {
-            self.mcp_secret_rows.clear();
-        }
+        self.reset_mcp_form(window, cx);
         cx.notify();
     }
 
@@ -2551,22 +2587,7 @@ impl ShaleRootView {
         };
         let redacted = config.redacted_for_ui();
 
-        self.mcp_form_transport = McpFormTransport::Stdio;
-        if let Some(inputs) = &self.mcp_editor_inputs {
-            inputs.name.update(cx, |s, cx| s.set_value("", window, cx));
-            inputs.cmd.update(cx, |s, cx| s.set_value("", window, cx));
-            inputs.args.update(cx, |s, cx| s.set_value("", window, cx));
-            inputs
-                .timeout
-                .update(cx, |s, cx| s.set_value("", window, cx));
-        }
-        self.mcp_secret_rows = vec![Self::make_mcp_secret_row(
-            "",
-            McpFormTransport::Stdio,
-            false,
-            window,
-            cx,
-        )];
+        self.reset_mcp_form(window, cx);
 
         if let Some((existing_cfg, _)) = self.state.mcp_servers.iter_mut().find(|(c, _)| c.id == id)
         {
@@ -3502,14 +3523,7 @@ impl ShaleRootView {
                 preset_id: self.state.active_preset_id,
             });
         } else {
-            self.emit_command(AppCommand::PromoteQuickAsk {
-                prompt,
-                response,
-                provider,
-                model_id,
-                usage,
-                latency,
-            });
+            self.emit_promote_to_chat(prompt, response, provider, model_id, usage, latency);
         }
 
         if self.state.standalone_quick_ask {
@@ -3519,6 +3533,37 @@ impl ShaleRootView {
             self.focus_handle.focus(window, cx);
         }
         cx.notify();
+    }
+
+    /// Allocates a `ConversationId` for a promoted Quick Ask or Arena exchange and
+    /// registers it in `pending_conversation_id` on the initiating window so the
+    /// multi-window `ConversationLoaded` filter switches this window directly to
+    /// the promoted thread while leaving other windows on their own selections.
+    pub(crate) fn emit_promote_to_chat(
+        &mut self,
+        prompt: String,
+        response: String,
+        provider: ProviderKind,
+        model_id: String,
+        usage: Option<shale_core::TokenUsage>,
+        latency: Option<shale_core::ResponseLatency>,
+    ) -> ConversationId {
+        let conversation_id = ConversationId::new();
+        if !self.state.standalone_quick_ask {
+            self.state.pending_conversation_id = Some(conversation_id);
+            self.state.highlighted_message_id = None;
+            self.active_prompt_vars = None;
+        }
+        self.emit_command(AppCommand::PromoteQuickAsk {
+            conversation_id: Some(conversation_id),
+            prompt,
+            response,
+            provider,
+            model_id,
+            usage,
+            latency,
+        });
+        conversation_id
     }
 
     /// Transfers Quick Ask's prompt into the Arena composer and opens Arena mode (#29).
@@ -3698,6 +3743,9 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.state.model_picker_target.is_none() {
+            return;
+        }
         let query = self
             .model_picker_input
             .as_ref()
@@ -4204,6 +4252,7 @@ impl ShaleRootView {
                 }
                 "enter" => {
                     self.apply_selected_model_picker_option(window, cx);
+                    window.prevent_default();
                     cx.stop_propagation();
                 }
                 "escape" => {
@@ -4231,6 +4280,7 @@ impl ShaleRootView {
                 }
                 "enter" => {
                     self.execute_selected_palette_entry(window, cx);
+                    window.prevent_default();
                     cx.stop_propagation();
                 }
                 "escape" => {
@@ -4263,6 +4313,7 @@ impl ShaleRootView {
                 "enter" => {
                     if !self.state.filtered_search_hits().is_empty() {
                         self.open_selected_global_search_hit(window, cx);
+                        window.prevent_default();
                         cx.stop_propagation();
                     }
                 }
@@ -5718,6 +5769,22 @@ pub(crate) fn default_external_config_path_for(source: McpExternalImportSource) 
     Some(path.to_string_lossy().into_owned())
 }
 
+/// Returns the transport-specific placeholder for the MCP command/endpoint input.
+pub(crate) fn mcp_target_placeholder(transport: McpFormTransport) -> &'static str {
+    match transport {
+        McpFormTransport::Stdio => "Command (e.g. npx -y @modelcontextprotocol/server-memory)",
+        McpFormTransport::Http => "Endpoint URL (e.g. https://mcp.example.com/mcp)",
+    }
+}
+
+/// Returns the transport-specific placeholder for an MCP secret row key input.
+pub(crate) fn mcp_secret_key_placeholder(transport: McpFormTransport) -> &'static str {
+    match transport {
+        McpFormTransport::Stdio => "ENV_KEY (e.g. GITHUB_TOKEN)",
+        McpFormTransport::Http => "Header-Name (e.g. Authorization)",
+    }
+}
+
 /// Extracts the `scheme://authority` prefix from an HTTP(S) URL for target-change comparison.
 fn mcp_http_origin(url: &str) -> &str {
     if let Some(scheme_end) = url.find("://") {
@@ -5988,5 +6055,22 @@ mod mcp_form_tests {
         )];
         assert_eq!(slugify_mcp_server_id("Memory", &existing), "memory-2");
         assert_eq!(slugify_mcp_server_id("!!!", &existing), "mcp-server");
+    }
+
+    #[test]
+    fn mcp_placeholders_match_transport_mode() {
+        let stdio_target = mcp_target_placeholder(McpFormTransport::Stdio);
+        let http_target = mcp_target_placeholder(McpFormTransport::Http);
+        assert!(stdio_target.contains("npx"));
+        assert!(!stdio_target.contains("https://"));
+        assert!(http_target.contains("https://"));
+        assert!(!http_target.contains("npx"));
+
+        let stdio_key = mcp_secret_key_placeholder(McpFormTransport::Stdio);
+        let http_key = mcp_secret_key_placeholder(McpFormTransport::Http);
+        assert!(stdio_key.contains("ENV_KEY"));
+        assert!(!stdio_key.contains("Header"));
+        assert!(http_key.contains("Header-Name"));
+        assert!(!http_key.contains("ENV_KEY"));
     }
 }

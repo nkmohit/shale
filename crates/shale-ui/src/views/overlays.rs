@@ -550,6 +550,9 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.state.command_palette_open {
+            return;
+        }
         let entries = self.filtered_palette_entries(cx);
         if entries.is_empty() {
             if let Some(palette_input) = &self.palette_input {
@@ -583,6 +586,9 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.state.global_search_open {
+            return;
+        }
         let hits = self.state.filtered_search_hits();
         if hits.is_empty() {
             return;
