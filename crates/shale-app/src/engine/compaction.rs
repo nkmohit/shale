@@ -46,7 +46,7 @@ pub(super) fn build_offline_compaction_summary(path: &[Message]) -> String {
         }
         for att in &msg.attachments {
             if references.len() < 6 {
-                references.push(format!("- `{}`", att.name));
+                references.push(format!("- `{}`", att.redacted_name()));
             }
         }
     }

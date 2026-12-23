@@ -381,6 +381,10 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     },
                 };
                 match item {
+                    Ok(CoalescedEvent::OutputStarted) => {
+                        first_token_ms
+                            .get_or_insert_with(|| overall_started.elapsed().as_millis() as u64);
+                    }
                     Ok(CoalescedEvent::Delta(delta)) => {
                         if first_token_ms.is_none()
                             && (!delta.text.is_empty()

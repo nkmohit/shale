@@ -525,3 +525,90 @@ for raw in sys.stdin:
         tool_timeout_secs: None,
     }
 }
+
+/// Text the [`spawn_gated_mock_server`] sends before waiting on its gate.
+pub(super) const GATED_PARTIAL_TEXT: &str = "Partial output that was already billed.";
+
+/// Spawns a local OpenAI-compatible SSE server whose streams the test controls,
+/// so orderings do not depend on timing.
+///
+/// Every stream starts with [`GATED_PARTIAL_TEXT`]. The `gpt-4o` model then
+/// finishes at once. Other models wait until `true` is sent on the returned
+/// gate; then `gpt-4.1` finishes and any other model drops its connection.
+pub(super) async fn spawn_gated_mock_server() -> (
+    String,
+    tokio::sync::watch::Sender<bool>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    fn http_chunk(event: &str) -> String {
+        let data = format!("data: {event}\n\n");
+        format!("{:x}\r\n{data}\r\n", data.len())
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind gated mock server");
+    let base_url = format!("http://{}/v1", listener.local_addr().expect("local_addr"));
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut gate = gate_rx.clone();
+            tokio::spawn(async move {
+                // The JSON body is complete once it parses.
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                let request = loop {
+                    match socket.read(&mut tmp).await {
+                        Ok(n) if n > 0 => buf.extend_from_slice(&tmp[..n]),
+                        _ => return,
+                    }
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        && let Ok(json) =
+                            serde_json::from_slice::<serde_json::Value>(&buf[pos + 4..])
+                    {
+                        break json;
+                    }
+                };
+                let model = request["model"].as_str().unwrap_or_default().to_owned();
+
+                let partial = serde_json::json!({
+                    "choices": [{ "index": 0, "delta": { "content": GATED_PARTIAL_TEXT } }]
+                });
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                            Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                let start = format!("{head}{}", http_chunk(&partial.to_string()));
+                if socket.write_all(start.as_bytes()).await.is_err() {
+                    return;
+                }
+                if model != "gpt-4o" {
+                    if gate.wait_for(|open| *open).await.is_err() {
+                        return;
+                    }
+                    if model != "gpt-4.1" {
+                        // Closing without the final chunk is a mid-stream failure.
+                        return;
+                    }
+                }
+                let last = serde_json::json!({
+                    "choices": [{ "index": 0, "delta": { "content": " Done." }, "finish_reason": "stop" }],
+                    "usage": { "prompt_tokens": 12, "completion_tokens": 9 }
+                });
+                let end = format!(
+                    "{}{}0\r\n\r\n",
+                    http_chunk(&last.to_string()),
+                    http_chunk("[DONE]")
+                );
+                let _ = socket.write_all(end.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    (base_url, gate_tx, task)
+}

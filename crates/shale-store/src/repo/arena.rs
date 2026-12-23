@@ -1,7 +1,7 @@
 //! Arena session persistence.
 
 use rusqlite::{OptionalExtension, Row, params};
-use shale_core::{ArenaSession, ArenaSessionId};
+use shale_core::{ArenaSession, ArenaSessionId, CoreError};
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
@@ -30,6 +30,36 @@ impl Store {
                 ],
             )?;
             sync_arena_usage_tx(tx, session)
+        })
+    }
+
+    /// Records the winning column of a stored arena session.
+    ///
+    /// Leaves the stored columns alone, so a pick made while other columns are
+    /// still streaming cannot replace their final state with an older snapshot.
+    pub fn set_arena_winner(&self, id: ArenaSessionId, column_index: usize) -> StoreResult<()> {
+        self.with_tx(|tx| {
+            let column_count: usize = tx
+                .query_row(
+                    "SELECT json_array_length(columns_json) FROM arena_sessions WHERE id = ?1",
+                    params![id.to_string()],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::not_found("arena session", id))?
+                .try_into()
+                .unwrap_or(0);
+            if column_index >= column_count {
+                return Err(CoreError::InvalidArenaConfig(format!(
+                    "winner index {column_index} out of bounds for {column_count} columns"
+                ))
+                .into());
+            }
+            tx.execute(
+                "UPDATE arena_sessions SET winner = ?2 WHERE id = ?1",
+                params![id.to_string(), column_index as i64],
+            )?;
+            Ok(())
         })
     }
 

@@ -22,7 +22,7 @@ use shale_core::{ConversationId, CoreError, MessageId};
 
 use crate::error::{StoreError, StoreResult};
 
-pub use mcp::{mcp_env_account, mcp_header_account, mcp_url_query_account};
+pub use mcp::{McpServerImport, mcp_env_account, mcp_header_account, mcp_url_query_account};
 
 pub(crate) use conversations::{conversation_exists_tx, insert_conversation_tx};
 pub(crate) use messages::{insert_message_tx, insert_message_without_spend_tx};
