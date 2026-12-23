@@ -615,3 +615,38 @@ fn toast_hover_pause_and_resume_survives_eviction_coalesce_and_expiry_shifts(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn long_toast_message_is_bounded_instead_of_growing_past_the_window(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let message = (0..60)
+            .map(|idx| format!("MCP server `server-{idx}`: warning"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::Notification {
+                    level: NotificationLevel::Warning,
+                    title: "Imported Cursor Config".into(),
+                    message,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        let toast = window
+            .try_find("shale-toast-0")
+            .expect("toast should be visible")
+            .bounds();
+        assert!(toast.top() >= gpui_kit::px(0.), "{toast:?}");
+        assert!(toast.size.height <= gpui_kit::px(300.), "{toast:?}");
+        // The close button stays reachable.
+        window.click("toast-dismiss-0", cx);
+        assert!(view.read(cx).state().notifications.is_empty());
+    })
+    .unwrap();
+}

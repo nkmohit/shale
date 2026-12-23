@@ -17,6 +17,9 @@ use crate::views::ShaleRootView;
 /// Maximum number of notification pills rendered simultaneously in the stack.
 const MAX_VISIBLE_TOASTS: usize = 3;
 
+/// Tallest toast message, in logical pixels, before it scrolls (15 lines of text).
+const MAX_TOAST_MESSAGE_HEIGHT: f32 = 240.0;
+
 /// Bottom inset (in logical pixels) for the floating toast stack so it never covers interactive
 /// bottom controls such as Arena column footers ("Pick winner" / "Continue →") or the composer.
 pub(crate) const fn toast_stack_bottom_offset(mode: AppMode, quick_ask_open: bool) -> f32 {
@@ -167,7 +170,14 @@ impl ShaleRootView {
                                                 }),
                                         )
                                         .child(
+                                            // Bounded and scrollable, so that a long list (such
+                                            // as config import warnings) stays readable in full.
                                             div()
+                                                .id(SharedString::from(format!(
+                                                    "shale-toast-message-{toast_id}"
+                                                )))
+                                                .max_h(px(MAX_TOAST_MESSAGE_HEIGHT))
+                                                .overflow_y_scroll()
                                                 .text_size(px(11.5))
                                                 .line_height(px(16.))
                                                 .text_color(p.muted_foreground)

@@ -492,12 +492,20 @@ impl ShaleRootView {
                 let key_input = self.provider_key_inputs.get(&provider_id).cloned();
                 let url_input = self.provider_url_inputs.get(&provider_id).cloned();
                 let cfg_clone = cfg.clone();
-                let id_slug = if kind == ProviderKind::OpenAiCompatible {
+                // An import can add a second provider of a built-in kind. Its ids must differ from
+                // those of the first one, because GPUI keeps the pressed state of a button per id
+                // and a shared one swallows the clicks on the later card.
+                let is_additional_card = kind == ProviderKind::OpenAiCompatible
+                    || providers[..card_idx].iter().any(|other| other.kind == kind);
+                let id_slug = if is_additional_card {
                     format!("{}-{card_idx}", cfg.display_name)
                 } else {
                     kind.display_name().to_owned()
                 };
-                let can_delete_provider = kind == ProviderKind::OpenAiCompatible;
+                let uses_default_key_slot = ShaleUiState::uses_default_key_slot(cfg);
+                // Shown whenever it is not the known address of the provider, so that the user
+                // can see where a key typed into this card will be sent.
+                let shows_base_url = kind.is_local() || cfg.base_url != kind.default_base_url();
 
                 let card = v_flex()
                     .id(SharedString::from(format!("provider-card-{id_slug}")))
@@ -604,7 +612,7 @@ impl ShaleRootView {
                         )
                     })
                     .when(
-                        kind.is_local() || kind == ProviderKind::OpenAiCompatible,
+                        shows_base_url || kind == ProviderKind::OpenAiCompatible,
                         |this| {
                             this.child(
                                 v_flex()
@@ -691,7 +699,7 @@ impl ShaleRootView {
                                                 this.state
                                                     .configured_provider_ids
                                                     .retain(|id| *id != provider_id);
-                                                if kind != ProviderKind::OpenAiCompatible {
+                                                if uses_default_key_slot {
                                                     this.state
                                                         .configured_keys
                                                         .retain(|k| *k != kind);
@@ -707,7 +715,7 @@ impl ShaleRootView {
                                             })),
                                         )
                                     })
-                                    .when(can_delete_provider, |el| {
+                                    .when(is_additional_card, |el| {
                                         let slug = id_slug.clone();
                                         el.child(
                                             Button::new(SharedString::from(format!(
@@ -764,7 +772,9 @@ impl ShaleRootView {
                                                         .configured_provider_ids
                                                         .push(provider_id);
                                                 }
-                                                if !this.state.configured_keys.contains(&kind) {
+                                                if uses_default_key_slot
+                                                    && !this.state.configured_keys.contains(&kind)
+                                                {
                                                     this.state.configured_keys.push(kind);
                                                 }
                                             }

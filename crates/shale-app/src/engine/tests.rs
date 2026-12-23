@@ -8,7 +8,9 @@ use super::mcp::{
     handle_save_mcp_server, handle_set_tool_always_allow, reconcile_saved_always_allow,
     saved_grant_fingerprint, settle_saved_always_allow_for_tool,
 };
-use super::providers::{ProviderCacheKey, resolve_preset_for_config, select_provider_config};
+use super::providers::{
+    ProviderCacheKey, resolve_env_api_key_with, resolve_preset_for_config, select_provider_config,
+};
 use super::settings::{
     handle_delete_prompt_template, handle_record_prompt_template_use, handle_save_preferences,
     handle_save_prompt_template,
@@ -71,6 +73,26 @@ fn generated_name_rejected_by_the_file_system_falls_back_to_ascii_491() {
     let folder = dir.path().join("folder.md");
     std::fs::create_dir(&folder).unwrap();
     assert!(write_generated_file(&folder, "conversation", b"text").is_err());
+}
+
+#[test]
+fn imported_custom_endpoints_never_use_a_key_from_the_environment() {
+    let imported = shale_providers::import_continue_config_json(
+        r#"{"models": [
+            {"provider": "openai", "model": "m"},
+            {"provider": "openai", "model": "m", "apiBase": "https://llm.example.com/v1"},
+            {"provider": "groq", "model": "m", "apiBase": "https://llm.example.com/v1", "title": "groq"}
+        ]}"#,
+    )
+    .expect("continue config");
+    let env_keys: Vec<bool> = imported
+        .iter()
+        .map(|model| {
+            let config = model.to_provider_config().expect("provider config");
+            resolve_env_api_key_with(&config, |_| Some("env-key".to_owned())).is_some()
+        })
+        .collect();
+    assert_eq!(env_keys, [true, false, false]);
 }
 
 #[test]
