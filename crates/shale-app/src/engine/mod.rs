@@ -398,6 +398,9 @@ struct EngineState {
     provider_cache: Mutex<ProviderClientCache>,
     http_client_pool: Arc<HttpClientPool>,
     saved_always_allow: Mutex<SavedAlwaysAllow>,
+    /// `Always allow` keys the user revoked, with the number of revocations whose
+    /// turn on the preferences lane has not finished. None of them can be granted.
+    pending_always_allow_revocations: Mutex<HashMap<String, usize>>,
     preferences: Mutex<AppPreferences>,
     manually_renamed_conversations: Mutex<HashSet<ConversationId>>,
     budget_alert_state: Mutex<BudgetAlertState>,
@@ -484,6 +487,7 @@ impl ShaleEngine {
             provider_cache: Mutex::new(ProviderClientCache::default()),
             http_client_pool: Arc::new(HttpClientPool::new()),
             saved_always_allow: Mutex::new(SavedAlwaysAllow::default()),
+            pending_always_allow_revocations: Mutex::new(HashMap::new()),
             preferences: Mutex::new(AppPreferences::default()),
             manually_renamed_conversations: Mutex::new(HashSet::new()),
             budget_alert_state: Mutex::new(BudgetAlertState::default()),

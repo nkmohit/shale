@@ -24,8 +24,8 @@ use super::knowledge::{
     handle_toggle_knowledge_folder,
 };
 use super::mcp::{
-    dispatch_approve_tool_call, dispatch_deny_tool_call, handle_delete_mcp_server,
-    handle_save_mcp_server, handle_set_mcp_server_enabled, handle_set_tool_always_allow,
+    dispatch_approve_tool_call, dispatch_deny_tool_call, dispatch_set_tool_always_allow,
+    handle_delete_mcp_server, handle_save_mcp_server, handle_set_mcp_server_enabled,
 };
 use super::models::{handle_discover_local_runtimes, handle_refresh_models};
 use super::providers::{
@@ -358,10 +358,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             tool_name,
             allowed,
         } => {
-            let s = Arc::clone(state);
-            state.enqueue_lane(LaneKey::Preferences, async move {
-                handle_set_tool_always_allow(&s, server_id, tool_name, allowed).await;
-            });
+            dispatch_set_tool_always_allow(state, server_id, tool_name, allowed);
         }
         AppCommand::RefreshModels {
             provider_id,

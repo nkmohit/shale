@@ -514,7 +514,7 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
                 return;
             }
             // The disk may still list a grant whose removal could not be saved, and
-            // every window would then approve that tool by itself.
+            // every window would then show that tool as allowed.
             preferences.always_allow_tools = s.saved_always_allow().into_keys();
             preferences.sanitize();
             s.emit(CoreEvent::ConversationsLoaded {

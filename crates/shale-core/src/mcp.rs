@@ -254,19 +254,28 @@ impl McpToolSpec {
         scoped_tool_key(&self.server_id, &self.name)
     }
 
-    /// Everything a saved `Always allow` grant is bound to: this tool's input
-    /// schema and the `transport` of the server that offers it.
+    /// The parts of the tool an `Always allow` grant is bound to.
     ///
-    /// The only place that decides this. Without the transport, a server that
-    /// replaces another one under the same id would inherit its grants by
-    /// offering the same schema. The transport is reduced to its secret-free
-    /// form: command, arguments and variable names, or URL without credentials
-    /// and query, and header names. A new secret value alone is not noticed.
+    /// The approval gate compares this value and [`Self::saved_grant_binding`]
+    /// contains it, so a tool field added here covers active and saved grants.
+    #[must_use]
+    pub fn approval_binding(&self) -> Value {
+        self.input_schema.clone()
+    }
+
+    /// Everything a saved `Always allow` grant is bound to: this tool's
+    /// [`Self::approval_binding`] and the `transport` of the server offering it.
+    ///
+    /// Without the transport, a server that replaces another one under the same id
+    /// would inherit its grants by offering the same tool. The transport is
+    /// reduced to its secret-free form: command, arguments and variable names, or
+    /// URL without credentials and query, and header names. A new secret value
+    /// alone is not noticed.
     #[must_use]
     pub fn saved_grant_binding(&self, transport: &McpTransport) -> Value {
         serde_json::json!({
             "transport": transport.redacted_for_ui(),
-            "input_schema": self.input_schema,
+            "tool": self.approval_binding(),
         })
     }
 }

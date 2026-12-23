@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -279,11 +279,6 @@ pub(super) async fn execute_round_tool_calls(
                     ctx.persist_lock,
                 )
                 .await;
-                if !auto_approved {
-                    // The tool may have changed since the check above.
-                    settle_saved_always_allow_for_tool(state, &record.server_id, &record.tool_name)
-                        .await;
-                }
                 state.record_tool_call_and_emit(
                     conversation_id,
                     message_id,
@@ -676,10 +671,10 @@ pub(super) async fn reconcile_saved_always_allow(state: &Arc<EngineState>) {
 
 /// Settles the saved grant for one tool before its approval is requested.
 ///
-/// The UI approves a requested call by itself while its preferences list the
-/// tool as always allowed. A saved key without an active grant therefore has to
-/// be restored or withdrawn from the UI before the request is emitted. Costs two
-/// map lookups when there is nothing to settle.
+/// A saved key without an active grant, for example just after a reconnect, is
+/// either restored, so that the call can run, or withdrawn, so that no window
+/// still shows the tool as allowed while Shale asks. Costs a few map lookups when
+/// there is nothing to settle, or when the user has just revoked the grant.
 pub(super) async fn settle_saved_always_allow_for_tool(
     state: &Arc<EngineState>,
     server_id: &str,
@@ -690,9 +685,44 @@ pub(super) async fn settle_saved_always_allow_for_tool(
         .saved_always_allow
         .lock()
         .is_ok_and(|saved| saved.keys.contains(&key));
-    if is_saved && !state.mcp.is_always_allowed(server_id, tool_name) {
+    if is_saved
+        && !state.mcp.is_always_allowed(server_id, tool_name)
+        && !state.is_always_allow_revocation_pending(&key)
+    {
         reconcile_saved_always_allow(state).await;
     }
+}
+
+/// Queues a change to one tool's `Always allow` grant.
+///
+/// A revocation takes effect before this returns. Its turn on the preferences
+/// lane can come much later, behind other writes, and until then nothing on that
+/// lane can grant the tool again, not even a save with an older list.
+pub(super) fn dispatch_set_tool_always_allow(
+    state: &Arc<EngineState>,
+    server_id: String,
+    tool_name: String,
+    allowed: bool,
+) {
+    let revoked_key = (!allowed).then(|| scoped_tool_key(&server_id, &tool_name));
+    if let Some(key) = &revoked_key {
+        let mut pending = state.pending_always_allow_revocations();
+        *pending.entry(key.clone()).or_default() += 1;
+        state.mcp.revoke_always_allow(&server_id, &tool_name);
+    }
+    let s = Arc::clone(state);
+    state.enqueue_lane(LaneKey::Preferences, async move {
+        handle_set_tool_always_allow(&s, server_id, tool_name, allowed).await;
+        if let Some(key) = revoked_key {
+            let mut pending = s.pending_always_allow_revocations();
+            if let Some(count) = pending.get_mut(&key) {
+                *count -= 1;
+                if *count == 0 {
+                    pending.remove(&key);
+                }
+            }
+        }
+    });
 }
 
 pub(super) async fn handle_set_tool_always_allow(
@@ -715,7 +745,17 @@ pub(super) async fn handle_set_tool_always_allow(
     // the user's latest decision, and a tool that changes meanwhile is noticed as
     // a drifted grant.
     let granted = if allowed {
-        match state.mcp.grant_always_allow(&server_id, &tool_name) {
+        let grant = {
+            // Held so that a revocation cannot arrive between check and grant.
+            let pending = state.pending_always_allow_revocations();
+            if pending.contains_key(&canonical) {
+                // The user has revoked it again since. That change is next in line
+                // and saves the result.
+                return;
+            }
+            state.mcp.grant_always_allow(&server_id, &tool_name)
+        };
+        match grant {
             Ok(binding) => {
                 let fingerprint = saved_grant_fingerprint(&binding);
                 if let Ok(mut saved) = state.saved_always_allow.lock() {
@@ -729,8 +769,8 @@ pub(super) async fn handle_set_tool_always_allow(
                     "Always-Allow Update Failed",
                     format!("Could not update permission for `{server_id}/{tool_name}`: {err}"),
                 );
-                // The UI already marked the tool as allowed and would approve its
-                // next call by itself. Put it back to what is really granted.
+                // The window already shows the tool as allowed. Put it back to what
+                // is really granted.
                 state.emit(CoreEvent::PreferencesLoaded {
                     preferences: state.preferences_with_saved_always_allow(),
                 });
@@ -856,6 +896,16 @@ impl EngineState {
         });
     }
 
+    fn pending_always_allow_revocations(&self) -> MutexGuard<'_, HashMap<String, usize>> {
+        self.pending_always_allow_revocations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn is_always_allow_revocation_pending(&self, key: &str) -> bool {
+        self.pending_always_allow_revocations().contains_key(key)
+    }
+
     pub(super) fn saved_always_allow(&self) -> SavedAlwaysAllow {
         self.saved_always_allow
             .lock()
@@ -929,7 +979,8 @@ impl EngineState {
     /// approved ones and returns the keys that are stale: the tool or its server
     /// changed, the tool is gone, or the key was saved without a fingerprint.
     /// Tools on servers that are not connected cannot be checked yet, so they are
-    /// neither granted nor returned.
+    /// neither granted nor returned. The same goes for grants that the user has
+    /// just revoked, which their own change removes.
     pub(super) fn restore_verified_always_allow(
         &self,
         saved: &SavedAlwaysAllow,
@@ -941,6 +992,11 @@ impl EngineState {
                 let Some((server_id, tool_name)) = parse_scoped_tool_key(key) else {
                     return true;
                 };
+                // Held so that a revocation cannot arrive between check and grant.
+                let pending = self.pending_always_allow_revocations();
+                if pending.contains_key(*key) {
+                    return false;
+                }
                 let approved = saved.fingerprints.get(*key);
                 let restored = self
                     .mcp

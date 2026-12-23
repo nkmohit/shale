@@ -396,10 +396,10 @@ impl ApprovalGate {
     /// `input_schema` changed, while leaving grants for all other servers
     /// untouched. Returns the number of revoked grants.
     pub fn reconcile_server_tools(&self, server_id: &str, tools: &[McpToolSpec]) -> usize {
-        let by_name: HashMap<&str, &Value> = tools
+        let by_name: HashMap<&str, Value> = tools
             .iter()
             .filter(|t| t.server_id == server_id)
-            .map(|t| (t.name.as_str(), &t.input_schema))
+            .map(|t| (t.name.as_str(), t.approval_binding()))
             .collect();
         let mut state = self.state();
         let GateState {
@@ -414,7 +414,7 @@ impl ApprovalGate {
             }
             let still_matches = by_name
                 .get(key.tool_name.as_str())
-                .is_some_and(|&live_schema| match &entry.expected_schema {
+                .is_some_and(|live_schema| match &entry.expected_schema {
                     Some(expected) => expected == live_schema,
                     None => true,
                 });

@@ -158,8 +158,7 @@ impl Session {
     /// Has the model call `echo_tool`. Returns the call when Shale asks for
     /// approval, or `None` when the turn completed without asking.
     ///
-    /// The UI approves a request by itself while its preferences list the tool,
-    /// so a request must never arrive while they do.
+    /// Windows must not show the tool as allowed while Shale asks.
     async fn call_tool(&mut self, provider_id: ProviderId) -> Option<ToolCallRecord> {
         let conv_id = ConversationId::new();
         self.handle
@@ -183,7 +182,7 @@ impl Session {
             } if *conversation_id == conv_id => {
                 assert!(
                     !lists_grant(ui),
-                    "the UI would approve this request without asking the user"
+                    "the window still shows the tool as always allowed"
                 );
                 Some(Some(tool_call.clone()))
             }

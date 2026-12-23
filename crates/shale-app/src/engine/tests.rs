@@ -205,6 +205,7 @@ fn test_engine_state_with_store(
         provider_cache: Mutex::new(ProviderClientCache::default()),
         http_client_pool: Arc::new(HttpClientPool::new()),
         saved_always_allow: Mutex::new(SavedAlwaysAllow::default()),
+        pending_always_allow_revocations: Mutex::new(HashMap::new()),
         preferences: Mutex::new(AppPreferences::default()),
         manually_renamed_conversations: Mutex::new(HashSet::new()),
         budget_alert_state: Mutex::new(BudgetAlertState::default()),
@@ -695,7 +696,7 @@ struct UnreliableStorage {
     /// Second connection to the same database file.
     database: rusqlite::Connection,
     widened_flag: std::path::PathBuf,
-    /// Tools that the UI approves by itself: the last list the engine sent.
+    /// Tools that a window shows as allowed: the last list the engine sent.
     ui_allows: Vec<String>,
     /// Warnings among the events delivered so far.
     warnings: Vec<String>,
@@ -796,8 +797,8 @@ impl UnreliableStorage {
         errors
     }
 
-    /// Requests a call the way a tool round does and checks that neither the
-    /// engine nor the UI approves it without the user.
+    /// Requests a call the way a tool round does and checks that the engine does
+    /// not approve it and that windows no longer show the tool as allowed.
     async fn assert_next_call_asks(&mut self) {
         settle_saved_always_allow_for_tool(&self.state, "notes", "write_note").await;
         assert_eq!(
@@ -924,7 +925,7 @@ async fn tool_change_while_its_grant_is_being_saved_is_noticed() {
     .await
     .expect("grant is active");
     app.set_widened(true).await;
-    // The UI already lists the tool, so the engine must know that it is stale.
+    // Windows already show the tool as allowed, so the engine must notice.
     assert!(app.state.has_drifted_saved_always_allow());
     app.database
         .execute_batch("COMMIT;")
@@ -1224,6 +1225,79 @@ fn search_coordinator_isolates_windows_and_coalesces_per_window() {
             (win_a, 4, "alpha4".to_owned()),
         ]
     );
+}
+
+#[tokio::test]
+async fn revocation_applies_at_once_while_older_changes_are_still_being_written() {
+    let mut app = UnreliableStorage::new().await;
+    app.set_allowed("notes", true).await;
+    app.deliver_events();
+
+    // One save is writing. Behind it wait a second save that still lists the tool
+    // and an earlier click on "Always allow". Each of them would grant it again.
+    app.database
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("hold the write lock");
+    let set_allowed = |allowed| {
+        super::dispatch::dispatch_command(
+            &app.state,
+            AppCommand::SetToolAlwaysAllow {
+                server_id: "notes".into(),
+                tool_name: "write_note".into(),
+                allowed,
+            },
+        );
+    };
+    for theme in ["Tokyo Night", "Nord"] {
+        super::dispatch::dispatch_command(
+            &app.state,
+            AppCommand::SavePreferences {
+                preferences: AppPreferences {
+                    active_theme_name: theme.into(),
+                    always_allow_tools: app.ui_allows.clone(),
+                    ..AppPreferences::default()
+                },
+            },
+        );
+    }
+    set_allowed(true);
+    // Let the first save take its copy of the grants and start to write.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    set_allowed(false);
+
+    // A second window has not heard of the revocation and still holds the old
+    // list, but the engine asks.
+    assert_eq!(
+        request_write_note(&app.state),
+        shale_core::ToolApprovalState::Pending
+    );
+    app.deliver_events();
+    assert_eq!(app.ui_allows, ["notes::write_note"]);
+
+    app.database
+        .execute_batch("COMMIT;")
+        .expect("release the write lock");
+    let state = Arc::clone(&app.state);
+    let mut drained = std::pin::pin!(reconcile_saved_always_allow(&state));
+    loop {
+        tokio::select! {
+            () = &mut drained => break,
+            () = tokio::time::sleep(std::time::Duration::from_millis(1)) => {
+                assert!(!app.state.mcp.is_always_allowed("notes", "write_note"));
+            }
+        }
+    }
+    app.assert_next_call_asks().await;
+    assert!(app.stored_grants().is_empty());
+    assert!(app.warnings.is_empty(), "{:?}", app.warnings);
+
+    // A new decision after the revocation counts again.
+    app.set_allowed("notes", true).await;
+    assert_eq!(
+        request_write_note(&app.state),
+        shale_core::ToolApprovalState::Approved
+    );
+    app.state.mcp.shutdown().await;
 }
 
 const PARTIAL_REPLY: &str = "PARTIAL-";

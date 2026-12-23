@@ -658,9 +658,11 @@ impl McpManager {
             let servers = self.inner.servers();
             let (entry, _, tool_spec) = callable_tool_in(&servers, server_id, tool_name)?;
             let binding = tool_spec.saved_grant_binding(&entry.config.transport);
-            self.inner
-                .gate
-                .allow_tool_always(server_id, tool_name, Some(tool_spec.input_schema));
+            self.inner.gate.allow_tool_always(
+                server_id,
+                tool_name,
+                Some(tool_spec.approval_binding()),
+            );
             binding
         };
         self.inner.bump();
@@ -689,17 +691,17 @@ impl McpManager {
         let (is_current, changed) = {
             // Held for the same reason as in `grant_always_allow`.
             let servers = self.inner.servers();
-            let approved_schema = match callable_tool_in(&servers, server_id, tool_name) {
+            let approved_binding = match callable_tool_in(&servers, server_id, tool_name) {
                 Ok((entry, _, tool_spec)) => {
                     is_approved(&tool_spec.saved_grant_binding(&entry.config.transport))
-                        .then_some(tool_spec.input_schema)
+                        .then_some(tool_spec.approval_binding())
                 }
                 Err(ApprovalError::UnknownTool { .. }) => None,
                 Err(err) => return Err(err),
             };
-            match approved_schema {
-                Some(schema) => {
-                    let restored = self.inner.gate.restore_tool_always(key, schema);
+            match approved_binding {
+                Some(binding) => {
+                    let restored = self.inner.gate.restore_tool_always(key, binding);
                     (restored.is_some(), restored == Some(true))
                 }
                 None => (false, self.inner.gate.revoke_tool_for_drift(key)),
@@ -728,7 +730,7 @@ impl McpManager {
         self.inner.gate.allow_tool_always(
             &approved.server_id,
             &approved.tool_name,
-            Some(tool_spec.input_schema),
+            Some(tool_spec.approval_binding()),
         );
         self.inner.bump();
         Ok(approved)
@@ -761,7 +763,7 @@ impl McpManager {
         };
         self.inner
             .gate
-            .is_always_allowed(server_id, tool_name, Some(&tool_spec.input_schema))
+            .is_always_allowed(server_id, tool_name, Some(&tool_spec.approval_binding()))
     }
 
     /// Lists all active `(server_id, tool_name)` `Always allow` grants.
@@ -823,10 +825,11 @@ impl McpManager {
     /// is sent to the server.
     pub fn request_approval(&self, record: ToolCallRecord) -> Result<ToolCallId, ApprovalError> {
         let (_, tool_spec) = self.callable_tool(&record.server_id, &record.tool_name)?;
-        let outcome =
-            self.inner
-                .gate
-                .register_with_policy(None, record, Some(&tool_spec.input_schema))?;
+        let outcome = self.inner.gate.register_with_policy(
+            None,
+            record,
+            Some(&tool_spec.approval_binding()),
+        )?;
         if outcome.revoked_stale_allow {
             self.inner.bump();
         }
@@ -846,7 +849,7 @@ impl McpManager {
         let outcome = self.inner.gate.register_with_policy(
             Some(conversation_id),
             record,
-            Some(&tool_spec.input_schema),
+            Some(&tool_spec.approval_binding()),
         )?;
         if outcome.revoked_stale_allow {
             self.inner.bump();
@@ -948,7 +951,7 @@ impl McpManager {
         {
             Ok((client, tool_spec, server_timeout)) => {
                 if let Some(expected_schema) = auto_approved_schema
-                    && tool_spec.input_schema != expected_schema
+                    && tool_spec.approval_binding() != expected_schema
                 {
                     if let Some(key) = ToolAllowKey::new(&*record.server_id, &*record.tool_name) {
                         gate.revoke_tool_for_drift(key);

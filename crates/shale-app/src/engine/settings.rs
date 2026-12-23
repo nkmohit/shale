@@ -118,8 +118,8 @@ pub(super) async fn handle_save_preferences(
             // Withdrawn grants must ask again even though they are still on disk.
             state.withdraw_unlisted_always_allow(&preferences);
             if preferences.always_allow_tools != listed_by_ui {
-                // The UI would approve calls of the stale tools by itself. Correct
-                // its list and leave its other unsaved settings as they are.
+                // Windows still show the stale tools as allowed. Correct that list and
+                // leave their other unsaved settings as they are.
                 state.emit(CoreEvent::PreferencesLoaded { preferences });
             }
         }
