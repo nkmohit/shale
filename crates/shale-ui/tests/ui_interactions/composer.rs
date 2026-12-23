@@ -42,7 +42,9 @@ fn composer_live_token_estimate_updates_on_typing_and_attachment_removal(cx: &mu
             .label()
             .expect("draft-only token estimate")
             .to_owned();
-        assert_eq!(after_remove_label, "~15 tok");
+        assert_eq!(after_remove_label, "~12 tok");
+        let draft = composer.read(cx).value();
+        assert_eq!(shale_core::estimate_tokens(&draft), 12);
     })
     .unwrap();
 }

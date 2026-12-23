@@ -24,7 +24,7 @@ use shale_core::{
 };
 
 use crate::motion::render_streaming_caret;
-use crate::state::{InChatFindField, estimate_tokens, strip_markdown_plain, word_count};
+use crate::state::{InChatFindField, strip_markdown_plain};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut,
     popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features,
@@ -961,12 +961,16 @@ fn render_message_row(
         }
 
         let word_tok_badge = (is_assistant && !msg.content.trim().is_empty()).then(|| {
-            let words = word_count(&msg.content);
+            let counts = root.state.message_text_counts(msg_id, &msg.content);
+            let words = counts.words;
             let toks = msg
                 .usage
-                .map(|u| u.output_tokens as usize)
-                .unwrap_or_else(|| estimate_tokens(&msg.content));
+                .map_or(counts.tokens, |u| u.output_tokens as usize);
+            let label = format!("{words} words · {toks} tok");
             div()
+                .id(SharedString::from(format!("msg-word-token-badge-{ix}")))
+                .test_support()
+                .aria_label(label.clone())
                 .px(px(6.))
                 .py(px(2.))
                 .rounded(px(4.))
@@ -980,7 +984,7 @@ fn render_message_row(
                 .text_color(p.tertiary)
                 .whitespace_nowrap()
                 .flex_shrink_0()
-                .child(format!("{words} words · {toks} tok"))
+                .child(label)
         });
 
         let secondary_strip = h_flex()
