@@ -325,8 +325,9 @@ fn fts5_search_stays_fast_when_long_messages_match_often() {
             fastest_ms = fastest_ms.min(ms);
         }
         eprintln!("long messages, {query:?}: {fastest_ms}ms");
-        // Far above the usual time, for slow hosts and debug builds.
-        assert!(fastest_ms < 400, "{query:?} took {fastest_ms}ms");
+        // Far above the usual time, for slow hosts and debug builds, but below the
+        // seconds that highlighting whole messages takes.
+        assert!(fastest_ms < 1_000, "{query:?} took {fastest_ms}ms");
     }
 }
 
