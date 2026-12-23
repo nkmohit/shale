@@ -242,24 +242,40 @@ async fn dropped_folders_that_cannot_be_added_explain_why_and_change_nothing() {
         .expect("register folder");
     let filesystem_root = dir.path().ancestors().last().expect("filesystem root");
 
-    for (folder, expected_title) in [
-        (filesystem_root, "Folder Not Added"),
-        (empty.as_path(), "Folder Not Added"),
-        (registered.as_path(), "Already a Knowledge Source"),
-    ] {
+    let mut cases = vec![
+        (filesystem_root, "Folder Not Added", ""),
+        (empty.as_path(), "Folder Not Added", "contains no files"),
+        (
+            registered.as_path(),
+            "Already a Knowledge Source",
+            "Use Reindex in Settings > Data",
+        ),
+    ];
+    // `/dev` is a filesystem of its own on Linux and macOS, like a mounted drive.
+    if cfg!(unix) {
+        cases.push((
+            std::path::Path::new("/dev"),
+            "Folder Not Added",
+            "separate drive, mount or subvolume. To index all of it, use Settings > Data > Add folder",
+        ));
+    }
+    for (folder, expected_title, expected_message) in cases {
         engine
             .send(AppCommand::AttachFiles {
                 paths: vec![folder.to_string_lossy().into_owned()],
             })
             .expect("send attach folder");
-        recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-            CoreEvent::Notification { title, .. } if title == expected_title => Some(()),
+        let message = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::Notification { title, message, .. } if title == expected_title => {
+                Some(message)
+            }
             CoreEvent::KnowledgeFolderProposed { proposal } => {
                 panic!("unexpected proposal for {}", proposal.path)
             }
             _ => None,
         })
         .await;
+        assert!(message.contains(expected_message), "got {message:?}");
     }
 
     let folders = store.list_knowledge_folders().expect("list folders");

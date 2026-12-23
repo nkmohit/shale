@@ -326,7 +326,7 @@ pub(super) async fn handle_test_knowledge_embeddings(
 /// What to do with a folder that was dropped or pasted into the chat.
 enum DroppedFolder {
     /// Home folder, drive root or similar: never offered for indexing.
-    TooBroad,
+    TooBroad(shale_store::BroadRoot),
     AlreadyRegistered(String),
     Eligible(shale_store::KnowledgeFolderPreview),
 }
@@ -345,8 +345,8 @@ pub(super) async fn propose_knowledge_folder(state: &Arc<EngineState>, path: Str
     let inspected = tokio::task::spawn_blocking(move || {
         let canonical = std::fs::canonicalize(&path)?;
         // Checked before counting, so that a whole disk is never walked.
-        if shale_store::is_broad_root(&canonical, dirs::home_dir().as_deref()) {
-            return Ok(DroppedFolder::TooBroad);
+        if let Some(reason) = shale_store::broad_root(&canonical, dirs::home_dir().as_deref()) {
+            return Ok(DroppedFolder::TooBroad(reason));
         }
         let canonical_str = canonical.to_string_lossy();
         if let Some(existing) = store
@@ -361,13 +361,20 @@ pub(super) async fn propose_knowledge_folder(state: &Arc<EngineState>, path: Str
     .await;
 
     match inspected {
-        Ok(Ok(DroppedFolder::TooBroad)) => state.notify(
+        Ok(Ok(DroppedFolder::TooBroad(reason))) => state.notify(
             NotificationLevel::Warning,
             "Folder Not Added",
-            format!(
-                "`{label}` is a home folder, a drive, or contains your home folder. \
-                 Drop a more specific folder instead."
-            ),
+            match reason {
+                shale_store::BroadRoot::Home => format!(
+                    "`{label}` is or contains your home folder. \
+                     Drop a more specific folder instead."
+                ),
+                shale_store::BroadRoot::Volume => format!(
+                    "`{label}` is the top folder of a separate drive, mount or subvolume. \
+                     To index all of it, use Settings > Data > Add folder, \
+                     or drop a folder inside it."
+                ),
+            },
         ),
         Ok(Ok(DroppedFolder::AlreadyRegistered(name))) => state.notify(
             NotificationLevel::Info,

@@ -613,17 +613,74 @@ fn dropped_folder_is_added_only_after_the_user_confirms_it(cx: &mut TestAppConte
         window.render_frame(cx);
         assert_eq!(added(), ["/tmp/Accepted"]);
         assert!(window.try_find("composer-folder-proposal").is_none());
+    })
+    .unwrap();
+}
 
-        // Escape declines a waiting prompt.
+#[gpui_kit::test]
+fn escape_declines_only_the_folder_prompt_on_screen(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+    let proposal = |name: &str| CoreEvent::KnowledgeFolderProposed {
+        proposal: shale_core::KnowledgeFolderProposal {
+            path: format!("/tmp/{name}"),
+            name: name.into(),
+            file_count: 2,
+            file_limit_reached: false,
+        },
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let waiting = |cx: &gpui_kit::App| -> Vec<String> {
+            let proposals = &view.read(cx).state().pending_folder_proposals;
+            proposals.iter().map(|p| p.name.clone()).collect()
+        };
+
+        // Both proposals arrive while the command palette is open.
         view.update(cx, |v, cx| {
-            v.apply_core_event(proposal("Escaped", 2), window, cx);
+            v.open_command_palette(window, cx);
+            v.apply_core_event(proposal("First"), window, cx);
+            v.apply_core_event(proposal("Second"), window, cx);
         });
         window.render_frame(cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().command_palette_open);
+        assert_eq!(
+            waiting(cx),
+            ["First", "Second"],
+            "Escape closed the palette"
+        );
+
+        // Settings hides the composer, so Escape there answers nothing.
+        view.update(cx, |v, cx| v.set_mode(AppMode::Settings, window, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("composer-folder-proposal").is_none());
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert_eq!(waiting(cx), ["First", "Second"], "no prompt was visible");
+
+        view.update(cx, |v, cx| v.set_mode(AppMode::Chat, window, cx));
+        window.render_frame(cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            waiting(cx),
+            ["Second"],
+            "only the visible prompt is declined"
+        );
         assert!(window.try_find("composer-folder-proposal").is_some());
+
         window.press("escape", cx);
         window.render_frame(cx);
         assert!(window.try_find("composer-folder-proposal").is_none());
-        assert_eq!(added(), ["/tmp/Accepted"]);
+        assert!(
+            !commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|cmd| matches!(cmd, AppCommand::AddKnowledgeFolder { .. })),
+            "declined folders must not be added"
+        );
     })
     .unwrap();
 }

@@ -46,27 +46,37 @@ pub fn preview_knowledge_folder(root_path: &Path) -> StoreResult<KnowledgeFolder
     })
 }
 
-/// Returns `true` for folders too broad to be a deliberate knowledge source: a
-/// filesystem or drive root, the root of a mounted volume, the home folder, or
-/// any folder that contains the home folder.
+/// Why a folder is too broad to be a deliberate knowledge source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BroadRoot {
+    /// The home folder, or a folder that contains it.
+    Home,
+    /// The root of a filesystem, drive, network mount or btrfs subvolume.
+    Volume,
+}
+
+/// Returns why `canonical` is too broad to be offered as a knowledge source, or
+/// `None` when it is specific enough.
 ///
 /// `canonical` must already be canonicalized. `home` is canonicalized here.
 #[must_use]
-pub fn is_broad_root(canonical: &Path, home: Option<&Path>) -> bool {
-    let Some(parent) = canonical.parent() else {
-        return true;
-    };
+pub fn broad_root(canonical: &Path, home: Option<&Path>) -> Option<BroadRoot> {
     if let Some(home) = home {
         let canonical_home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
         if canonical_home.starts_with(canonical) {
-            return true;
+            return Some(BroadRoot::Home);
         }
     }
-    is_mount_root(canonical, parent)
+    let is_volume_root = match canonical.parent() {
+        Some(parent) => is_mount_root(canonical, parent),
+        None => true,
+    };
+    is_volume_root.then_some(BroadRoot::Volume)
 }
 
 /// A mounted volume (such as an external drive) lives on another device than its
-/// parent directory. Windows drive roots have no parent and are handled above.
+/// parent directory, and so does a btrfs subvolume. Windows drive roots have no
+/// parent and are handled above.
 #[cfg(unix)]
 fn is_mount_root(path: &Path, parent: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -96,13 +106,14 @@ mod tests {
         fs::create_dir_all(&sibling).expect("create sibling");
 
         let filesystem_root = base.ancestors().last().expect("root");
-        assert!(is_broad_root(filesystem_root, None));
-        assert!(is_broad_root(&home, Some(&home)));
-        assert!(is_broad_root(&base.join("home"), Some(&home)));
+        assert_eq!(broad_root(filesystem_root, None), Some(BroadRoot::Volume));
+        for folder in [filesystem_root, &base.join("home"), &home] {
+            assert_eq!(broad_root(folder, Some(&home)), Some(BroadRoot::Home));
+        }
 
-        assert!(!is_broad_root(&documents, Some(&home)));
-        assert!(!is_broad_root(&sibling, Some(&home)));
-        assert!(!is_broad_root(&home, None));
+        assert_eq!(broad_root(&documents, Some(&home)), None);
+        assert_eq!(broad_root(&sibling, Some(&home)), None);
+        assert_eq!(broad_root(&home, None), None);
     }
 
     #[test]

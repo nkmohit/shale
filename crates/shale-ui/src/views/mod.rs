@@ -5952,13 +5952,19 @@ impl Render for ShaleRootView {
                     || this.state.context_budget_popover_open
                     || this.state.pending_over_budget_confirm
                     || this.state.pending_arena_over_budget_confirm
-                    || !this.state.pending_folder_proposals.is_empty()
                     || this.state.creating_folder
                     || this.state.renaming_folder_id.is_some()
                     || this.state.renaming_conversation_id.is_some()
                     || this.state.active_thread_menu_id.is_some()
                     || this.state.in_chat_find_open
                     || (!had_modal_overlay && this.active_prompt_vars.is_some());
+                // Escape declines only the folder prompt on screen: not the folders waiting
+                // behind it, and none at all while it closes something else or while
+                // another mode hides the composer.
+                let declines_folder_prompt = !dismissed_transient
+                    && this.state.mode == AppMode::Chat
+                    && !this.state.pending_folder_proposals.is_empty();
+                let dismissed_transient = dismissed_transient || declines_folder_prompt;
                 this.close_command_palette(window, cx);
                 this.close_model_picker(window, cx);
                 this.state.global_search_open = false;
@@ -5971,7 +5977,9 @@ impl Render for ShaleRootView {
                 this.state.context_budget_popover_open = false;
                 this.state.pending_over_budget_confirm = false;
                 this.state.pending_arena_over_budget_confirm = false;
-                this.state.pending_folder_proposals.clear();
+                if declines_folder_prompt {
+                    this.state.pending_folder_proposals.remove(0);
+                }
                 if !had_modal_overlay && this.active_prompt_vars.is_some() {
                     this.active_prompt_vars = None;
                 }

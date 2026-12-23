@@ -46,7 +46,7 @@ pub use embeddings::{
     cosine_similarity_f32_le, cosine_similarity_quantized, embed_text, encode_semantic_vector,
     normalize_f32_vector, quantize_embedding,
 };
-pub use preview::{KnowledgeFolderPreview, is_broad_root, preview_knowledge_folder};
+pub use preview::{BroadRoot, KnowledgeFolderPreview, broad_root, preview_knowledge_folder};
 pub use security::{is_sensitive_file_name, redact_secrets};
 
 /// Dimensionality of the built-in 256-dim lexical feature-hashed vector
