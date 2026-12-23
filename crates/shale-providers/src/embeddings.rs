@@ -10,11 +10,12 @@
 use reqwest::header::{AUTHORIZATION, HeaderMap};
 use serde::{Deserialize, Serialize};
 use shale_core::provider::{ProviderKind, SecretKey};
+use url::Url;
 
 use crate::error::ProviderError;
 use crate::http::{
-    HardenedClient, HttpClientPool, ReqCtx, build_provider_clients, get_json, join_url,
-    sensitive_header, validate_base_url,
+    FallbackUrl, HardenedClient, HostClass, HttpClientPool, ReqCtx, build_provider_clients,
+    classify_host, join_url, sensitive_header, validate_base_url, with_api_version,
 };
 
 /// Maximum number of texts accepted in a single `/v1/embeddings` request.
@@ -25,7 +26,7 @@ pub const MAX_EMBEDDING_BATCH_SIZE: usize = 64;
 #[derive(Debug, Clone)]
 pub struct OpenAiEmbeddingClient {
     meta: HardenedClient,
-    endpoint_url: String,
+    endpoint: FallbackUrl,
     model: String,
     api_key: Option<SecretKey>,
 }
@@ -52,7 +53,7 @@ impl OpenAiEmbeddingClient {
     ///
     /// # Errors
     /// Returns [`ProviderError::InvalidConfig`] if `endpoint_url` is malformed,
-    /// points to a blocked/unsafe host, or `model` is empty.
+    /// points to a blocked/unsafe host or Ollama's native `/api`, or `model` is empty.
     pub fn new(
         endpoint_url: &str,
         model: &str,
@@ -64,10 +65,10 @@ impl OpenAiEmbeddingClient {
         let base = validate_base_url(kind, endpoint_url, api_key.is_some())?;
         let (_, meta) =
             build_provider_clients(base.bypass_proxy(), None, base.dns_policy(kind), None)?;
-        let full_endpoint = resolve_embeddings_url(&base.url);
+        let endpoint = embeddings_endpoint(&base.url)?;
         Ok(Self {
             meta,
-            endpoint_url: full_endpoint,
+            endpoint,
             model,
             api_key,
         })
@@ -77,7 +78,7 @@ impl OpenAiEmbeddingClient {
     ///
     /// # Errors
     /// Returns [`ProviderError::InvalidConfig`] if `endpoint_url` is malformed,
-    /// points to a blocked/unsafe host, or `model` is empty.
+    /// points to a blocked/unsafe host or Ollama's native `/api`, or `model` is empty.
     pub fn new_with_pool(
         endpoint_url: &str,
         model: &str,
@@ -89,10 +90,11 @@ impl OpenAiEmbeddingClient {
         let kind = validation_kind(&api_key);
         let base = validate_base_url(kind, endpoint_url, api_key.is_some())?;
         let (_, meta) = pool.get_or_build(base.bypass_proxy(), base.dns_policy(kind))?;
-        let full_endpoint = resolve_embeddings_url(&base.url);
+        let mut endpoint = embeddings_endpoint(&base.url)?;
+        pool.share_url_form(&mut endpoint);
         Ok(Self {
             meta,
-            endpoint_url: full_endpoint,
+            endpoint,
             model,
             api_key,
         })
@@ -104,10 +106,11 @@ impl OpenAiEmbeddingClient {
         &self.model
     }
 
-    /// Returns the resolved `/embeddings` endpoint URL.
+    /// Returns the `/embeddings` URL that requests go to. This is the resolved
+    /// URL until a server turns out to answer only the one the user typed.
     #[must_use]
     pub fn endpoint_url(&self) -> &str {
-        &self.endpoint_url
+        self.endpoint.current()
     }
 
     /// Requests dense `f32` semantic embeddings for `inputs`, returning one
@@ -135,19 +138,23 @@ impl OpenAiEmbeddingClient {
                 model: &self.model,
                 input: chunk,
             };
-            let value = get_json(
-                || {
-                    self.meta
-                        .post(&self.endpoint_url)
-                        .headers(headers.clone())
-                        .json(&payload)
-                },
-                &ctx,
-            )
-            .await?;
+            let value = self
+                .endpoint
+                .get_json(
+                    |url| self.meta.post(url).headers(headers.clone()).json(&payload),
+                    &ctx,
+                )
+                .await?;
 
             let parsed: EmbeddingResponse = serde_json::from_value(value).map_err(|e| {
-                ProviderError::Protocol(format!("Embeddings: invalid embedding response ({e})"))
+                let hint = if self.endpoint_url().ends_with("/api/embeddings") {
+                    "; if this is an Ollama server, use its `/v1` URL instead of `/api`"
+                } else {
+                    ""
+                };
+                ProviderError::Protocol(format!(
+                    "Embeddings: invalid embedding response ({e}){hint}"
+                ))
             })?;
 
             let ordered = validate_and_order_batch(parsed.data, chunk.len(), &mut expected_dim)?;
@@ -203,12 +210,68 @@ fn validation_kind(api_key: &Option<SecretKey>) -> ProviderKind {
     }
 }
 
-fn resolve_embeddings_url(normalized_base: &str) -> String {
-    if normalized_base.ends_with("/embeddings") {
-        normalized_base.to_owned()
+/// Default ports of Ollama and LM Studio, which serve their OpenAI-compatible
+/// API only under `/v1`.
+const LOCAL_RUNTIME_PORTS: [u16; 2] = [11434, 1234];
+
+/// Pairs the resolved URL for `base` with the plain `{base}/embeddings`, which
+/// servers such as Infinity use at their root.
+fn embeddings_endpoint(base: &str) -> Result<FallbackUrl, ProviderError> {
+    let as_typed = if base.ends_with("/embeddings") {
+        base.to_owned()
     } else {
-        join_url(normalized_base, "/embeddings")
+        join_url(base, "embeddings")
+    };
+    Ok(FallbackUrl::new(resolve_embeddings_url(base)?, &as_typed))
+}
+
+/// Resolves the `/embeddings` URL that requests for the configured `base` go to
+/// first. If it answers 404, [`OpenAiEmbeddingClient`] tries `{base}/embeddings`.
+///
+/// - A bare server root (`https://host`) becomes `/v1/embeddings`.
+/// - On a local or LAN Ollama / LM Studio port, a missing `/v1` is added.
+/// - Any other base gets `/embeddings` appended, and a full `/embeddings` URL
+///   is kept as is.
+///
+/// # Errors
+/// Returns [`ProviderError::InvalidConfig`] if `base` is not a URL, or if it
+/// points to the native `/api` of Ollama or LM Studio on its default port, whose
+/// schema is not OpenAI-compatible.
+pub fn resolve_embeddings_url(base: &str) -> Result<String, ProviderError> {
+    let base = base.trim().trim_end_matches('/');
+    let url = Url::parse(base)
+        .map_err(|e| ProviderError::InvalidConfig(format!("Embeddings: invalid base URL ({e})")))?;
+    let segments: Vec<&str> = url
+        .path_segments()
+        .map(|parts| parts.filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+    let is_local_runtime = classify_host(&url) != HostClass::Public
+        && url.port().is_some_and(|p| LOCAL_RUNTIME_PORTS.contains(&p));
+
+    // `/api` is only known to be a native API on a local runtime port. Elsewhere
+    // it can be OpenAI-compatible, as in Open WebUI.
+    if is_local_runtime
+        && matches!(
+            segments.as_slice(),
+            ["api"] | ["api", "embed" | "embeddings"]
+        )
+    {
+        return Err(ProviderError::InvalidConfig(
+            "Embeddings: the native `/api` endpoint is not OpenAI-compatible; \
+             use the server's `/v1` URL instead (for example http://127.0.0.1:11434/v1)"
+                .into(),
+        ));
     }
+
+    Ok(match segments.as_slice() {
+        [] => join_url(base, "v1/embeddings"),
+        ["embeddings"] if is_local_runtime => {
+            join_url(base.trim_end_matches("/embeddings"), "v1/embeddings")
+        }
+        [.., "embeddings"] => base.to_owned(),
+        _ if is_local_runtime => join_url(&with_api_version(base, "v1"), "embeddings"),
+        _ => join_url(base, "embeddings"),
+    })
 }
 
 fn validate_and_order_batch(
@@ -254,4 +317,91 @@ fn validate_and_order_batch(
         out.push(datum.embedding);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versionless_embedding_bases_resolve_to_v1() {
+        for (base, expected) in [
+            (
+                "http://127.0.0.1:11434",
+                "http://127.0.0.1:11434/v1/embeddings",
+            ),
+            (
+                "http://127.0.0.1:11434/",
+                "http://127.0.0.1:11434/v1/embeddings",
+            ),
+            (
+                "http://127.0.0.1:1234",
+                "http://127.0.0.1:1234/v1/embeddings",
+            ),
+            (
+                "http://localhost:11434/embeddings",
+                "http://localhost:11434/v1/embeddings",
+            ),
+            (
+                "http://192.168.1.5:11434/ollama",
+                "http://192.168.1.5:11434/ollama/v1/embeddings",
+            ),
+            (
+                "https://api.openai.com",
+                "https://api.openai.com/v1/embeddings",
+            ),
+            // Versioned, prefixed and full URLs keep the path the user gave.
+            (
+                "http://127.0.0.1:11434/v1",
+                "http://127.0.0.1:11434/v1/embeddings",
+            ),
+            (
+                "http://127.0.0.1:1234/api/v0",
+                "http://127.0.0.1:1234/api/v0/embeddings",
+            ),
+            (
+                "http://127.0.0.1:11434/v1/embeddings",
+                "http://127.0.0.1:11434/v1/embeddings",
+            ),
+            (
+                "https://gw.example.com/openai",
+                "https://gw.example.com/openai/embeddings",
+            ),
+            (
+                "https://gw.example.com/embeddings",
+                "https://gw.example.com/embeddings",
+            ),
+            // Open WebUI serves an OpenAI-compatible API under `/api`.
+            (
+                "http://127.0.0.1:3000/api",
+                "http://127.0.0.1:3000/api/embeddings",
+            ),
+            (
+                "https://gw.example.com/api/embeddings",
+                "https://gw.example.com/api/embeddings",
+            ),
+        ] {
+            assert_eq!(
+                resolve_embeddings_url(base).expect(base),
+                expected,
+                "base {base}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_ollama_api_base_is_rejected_with_a_v1_hint() {
+        for base in [
+            "http://127.0.0.1:11434/api",
+            "http://127.0.0.1:11434/api/",
+            "http://127.0.0.1:11434/api/embed",
+            "http://127.0.0.1:11434/api/embeddings",
+            "http://192.168.1.5:11434/api",
+            "http://127.0.0.1:1234/api",
+        ] {
+            let err = OpenAiEmbeddingClient::new(base, "m", None).expect_err(base);
+            assert!(matches!(err, ProviderError::InvalidConfig(_)), "{base}");
+            assert!(err.to_string().contains("/v1"), "{base}: {err}");
+        }
+    }
 }
