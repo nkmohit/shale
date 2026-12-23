@@ -5,7 +5,7 @@
 //!   fault injection, and real `shale-providers` + `shale-core::markdown` Arena pipeline
 //! - Multi-process child-tree `VmRSS` + `smaps_rollup` `PSS` summation, honest cold-start
 //!   verification (no ~50 ms fallback), and exact 13-column CSV schema
-//! - Deterministic 7-gate CI benchmark suite runner & Markdown/CSV report generation
+//! - Deterministic 13-gate CI benchmark suite runner & Markdown/CSV report generation
 
 use std::fs;
 
