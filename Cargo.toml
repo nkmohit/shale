@@ -46,6 +46,11 @@ async-trait = "0.1"
 
 # HTTP, SSE streaming & mock server
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "http2", "charset"] }
+# Trust anchors for reqwest's rustls backend: the OS store plus Mozilla's roots.
+# `rustls` must stay on the version reqwest uses, or it rejects the TLS config.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+webpki-roots = "1"
 bytes = "1"
 url = "2"
 axum = "0.8"

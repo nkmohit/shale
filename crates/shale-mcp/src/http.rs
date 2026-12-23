@@ -19,7 +19,10 @@ use serde_json::Value;
 
 use crate::error::{McpError, McpResult};
 use crate::jsonrpc::{self, Incoming, RequestId};
-use crate::proxy_dns::{DnsProxyGuard, PreflightError, ProxyCheck, SystemProxySnapshot};
+use crate::proxy_dns::{
+    DnsProxyGuard, PreflightError, ProxyCheck, SystemProxySnapshot, apply_os_proxy,
+};
+use crate::tls_roots::apply_trust_roots;
 use crate::transport::{MAX_MESSAGE_BYTES, Transport, TransportEventSender};
 
 const SESSION_HEADER: &str = "mcp-session-id";
@@ -501,7 +504,7 @@ impl HttpTransport {
             resolver,
             loopback_only,
         ));
-        let mut builder = Client::builder()
+        let mut builder = apply_trust_roots(Client::builder())
             .redirect(redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT)
             .dns_resolver(Arc::clone(&validating))
@@ -515,7 +518,9 @@ impl HttpTransport {
             builder = builder.no_proxy();
             ProxyCheck::Never
         } else {
-            ProxyCheck::System(SystemProxySnapshot::from_env())
+            let snapshot = SystemProxySnapshot::from_env();
+            builder = apply_os_proxy(builder, &snapshot);
+            ProxyCheck::System(snapshot)
         };
         let client = builder.build()?;
         Ok(Self {

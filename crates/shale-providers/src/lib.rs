@@ -21,6 +21,7 @@ pub mod openai;
 pub mod presets;
 mod proxy_dns;
 pub mod sse;
+mod tls_roots;
 pub mod tool_names;
 pub mod traits;
 pub mod updater;

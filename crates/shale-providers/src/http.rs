@@ -20,8 +20,11 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::error::{ProviderError, from_reqwest, redact, status_error};
-use crate::proxy_dns::{DnsProxyGuard, PreflightError, ProxyCheck, SystemProxySnapshot};
+use crate::proxy_dns::{
+    DnsProxyGuard, PreflightError, ProxyCheck, SystemProxySnapshot, apply_os_proxy,
+};
 use crate::sse::{SseEvent, SseParser};
+use crate::tls_roots::apply_trust_roots;
 use crate::traits::{PartStream, StreamPart};
 
 /// TCP/TLS connect timeout for streaming clients.
@@ -303,6 +306,33 @@ impl Resolve for ValidatingDnsResolver {
     }
 }
 
+/// Connect-time resolver for clients that dial an OS-configured proxy.
+///
+/// Corporate proxy hostnames usually resolve to private addresses, which
+/// [`DnsPolicy::PublicOnly`] rejects. The user chose that server in the OS
+/// settings, so its name alone may resolve to a private address; metadata and
+/// link-local ranges stay blocked. Every other name keeps the client's policy,
+/// and [`DnsProxyGuard`] applies that policy to a request whose target is the
+/// proxy host itself.
+struct OsProxyHostResolver {
+    targets: Arc<ValidatingDnsResolver>,
+    snapshot: SystemProxySnapshot,
+}
+
+impl Resolve for OsProxyHostResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        if !self.snapshot.is_os_proxy_host(name.as_str()) {
+            return self.targets.resolve(name);
+        }
+        let policy = if name.as_str().eq_ignore_ascii_case("localhost") {
+            DnsPolicy::LoopbackOnly
+        } else {
+            DnsPolicy::PrivateOrPublic
+        };
+        ValidatingDnsResolver::with_resolver(Arc::clone(&self.targets.inner), policy).resolve(name)
+    }
+}
+
 pub(crate) fn is_blocked_host(url: &Url) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(ip)) => is_blocked_ip(IpAddr::V4(ip)),
@@ -433,9 +463,10 @@ pub(crate) fn validate_base_url(
 /// Whether outbound requests may traverse a proxy.
 ///
 /// `Direct` installs `.no_proxy()` so connect-time DNS validation sees the
-/// target. `System` keeps reqwest's env proxy and preflights targets the
-/// snapshot says would be proxied. `Explicit` is the hermetic test path: an
-/// injected proxy, with every domain target validated before connect.
+/// target. `System` keeps reqwest's env proxy, or installs the OS-configured
+/// one, and preflights targets the snapshot says would be proxied. `Explicit`
+/// is the hermetic test path: an injected proxy, with every domain target
+/// validated before connect.
 #[derive(Clone)]
 pub(crate) enum ProxyMode {
     Direct,
@@ -704,8 +735,9 @@ struct ClientPoolKey {
 }
 
 /// Computes a SHA-256 fingerprint of the process proxy environment variables
-/// inspected by `reqwest` so proxy URLs/credentials are never retained in pool
-/// keys while any proxy env change still produces a fresh client.
+/// inspected by `reqwest`, plus the OS proxy settings when they apply, so proxy
+/// URLs/credentials are never retained in pool keys while any proxy change still
+/// produces a fresh client.
 fn proxy_env_fingerprint() -> [u8; 32] {
     const VARS: &[&str] = &[
         "HTTP_PROXY",
@@ -733,6 +765,8 @@ fn proxy_env_fingerprint() -> [u8; 32] {
         }
         buf.push(0);
     }
+    // `OsProxySettings` never holds credentials, so its debug form is safe here.
+    buf.extend_from_slice(format!("{:?}", SystemProxySnapshot::from_env().os_proxy()).as_bytes());
     crate::updater::sha256(&buf)
 }
 
@@ -820,7 +854,7 @@ pub(crate) fn build_hardened_client(
         None => Arc::new(SystemDnsResolver),
     };
     let validating = Arc::new(ValidatingDnsResolver::with_resolver(inner, policy));
-    let mut builder = reqwest::Client::builder()
+    let mut builder = apply_trust_roots(reqwest::Client::builder())
         .connect_timeout(connect_timeout)
         .redirect(reqwest::redirect::Policy::none())
         .dns_resolver(Arc::clone(&validating))
@@ -833,7 +867,16 @@ pub(crate) fn build_hardened_client(
             builder = builder.no_proxy();
             ProxyCheck::Never
         }
-        ProxyMode::System(snapshot) => ProxyCheck::System(snapshot.clone()),
+        ProxyMode::System(snapshot) => {
+            if snapshot.os_proxy().is_some() {
+                builder =
+                    apply_os_proxy(builder, snapshot).dns_resolver(Arc::new(OsProxyHostResolver {
+                        targets: Arc::clone(&validating),
+                        snapshot: snapshot.clone(),
+                    }));
+            }
+            ProxyCheck::System(snapshot.clone())
+        }
         ProxyMode::Explicit(proxy) => {
             builder = builder.proxy(proxy.clone());
             ProxyCheck::Always
@@ -2026,6 +2069,152 @@ mod tests {
             .await
             .expect("direct skips preflight");
         assert_eq!(quiet.load(Ordering::SeqCst), 0);
+    }
+
+    /// Resolves each listed name to its address and anything else to nothing.
+    struct NamedResolver(Vec<(&'static str, &'static str)>);
+
+    impl Resolve for NamedResolver {
+        fn resolve(&self, name: Name) -> Resolving {
+            let addrs: Vec<SocketAddr> = self
+                .0
+                .iter()
+                .filter(|(host, _)| *host == name.as_str())
+                .map(|(_, ip)| SocketAddr::new(ip.parse().expect("ip"), 0))
+                .collect();
+            Box::pin(async move { Ok(Box::new(addrs.into_iter()) as Addrs) })
+        }
+    }
+
+    /// Answers every connection with `502` and records each request line.
+    async fn recording_proxy() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind proxy");
+        let port = listener.local_addr().expect("proxy addr").port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                let _ = socket.read_line(&mut line).await;
+                recorded
+                    .lock()
+                    .expect("request log")
+                    .push(line.trim_end().to_owned());
+                let _ = socket
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+        (port, seen)
+    }
+
+    fn os_proxied_client(
+        proxy: &str,
+        bypass: &[&str],
+        names: Vec<(&'static str, &'static str)>,
+    ) -> HardenedClient {
+        let settings =
+            shale_core::proxy_env::OsProxySettings::new(None, Some(proxy), bypass, false)
+                .expect("OS proxy settings");
+        build_hardened_client(
+            ProxyMode::System(SystemProxySnapshot::from_os_settings(settings, "")),
+            Some(Duration::from_secs(2)),
+            Duration::from_secs(2),
+            DnsPolicy::PublicOnly,
+            Some(Arc::new(NamedResolver(names))),
+        )
+        .expect("client")
+    }
+
+    #[tokio::test]
+    async fn os_proxy_is_dialed_only_after_the_target_passes_dns_policy() {
+        let (port, seen) = recording_proxy().await;
+        // The proxy name resolves to loopback, which `PublicOnly` forbids for
+        // targets but must not stop the proxy itself from being reached.
+        let client = os_proxied_client(
+            &format!("localhost:{port}"),
+            &["direct.example.com"],
+            vec![
+                ("localhost", "127.0.0.1"),
+                ("api.example.com", "93.184.216.34"),
+                ("metadata.example.com", "169.254.169.254"),
+                ("lan.example.com", "10.0.0.5"),
+                ("direct.example.com", "10.0.0.5"),
+            ],
+        );
+
+        for blocked in ["metadata.example.com", "lan.example.com"] {
+            let sent = client.get(format!("https://{blocked}/")).send().await;
+            assert!(
+                matches!(&sent, Err(HttpSendError::Preflight(err))
+                    if err.to_string().contains("blocked by SSRF policy")),
+                "{blocked}: {sent:?}"
+            );
+        }
+        // A bypassed host is dialed directly, so connect-time pinning rejects it.
+        let sent = client.get("https://direct.example.com/").send().await;
+        let Err(HttpSendError::Transport(err)) = sent else {
+            panic!("bypassed private target must fail at connect time: {sent:?}");
+        };
+        assert!(
+            format!("{err:?}").contains("blocked by SSRF policy"),
+            "{err:?}"
+        );
+        assert!(
+            seen.lock().expect("request log").is_empty(),
+            "a blocked or bypassed target was sent to the proxy"
+        );
+
+        client
+            .get("https://api.example.com/")
+            .send()
+            .await
+            .expect_err("the fake proxy refuses the tunnel");
+        assert_eq!(
+            *seen.lock().expect("request log"),
+            ["CONNECT api.example.com:443 HTTP/1.1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn os_proxy_host_dns_exemption_covers_only_the_proxy_name() {
+        let names = vec![
+            ("proxy.corp.example", "10.0.0.8"),
+            ("other.corp.example", "10.0.0.8"),
+        ];
+        let resolver = |names| {
+            let settings = shale_core::proxy_env::OsProxySettings::new(
+                None,
+                Some("proxy.corp.example:8080"),
+                ["proxy.corp.example"],
+                false,
+            )
+            .expect("OS proxy settings");
+            OsProxyHostResolver {
+                targets: Arc::new(ValidatingDnsResolver::with_resolver(
+                    Arc::new(NamedResolver(names)),
+                    DnsPolicy::PublicOnly,
+                )),
+                snapshot: SystemProxySnapshot::from_os_settings(settings, ""),
+            }
+        };
+        let name = |host: &str| host.parse::<Name>().expect("name");
+        let private = resolver(names.clone());
+        assert!(private.resolve(name("proxy.corp.example")).await.is_ok());
+        assert!(private.resolve(name("other.corp.example")).await.is_err());
+        let metadata = resolver(vec![("proxy.corp.example", "169.254.169.254")]);
+        assert!(metadata.resolve(name("proxy.corp.example")).await.is_err());
+
+        // Naming the proxy host as the target must not inherit the exemption,
+        // even when the bypass list would make the connection direct.
+        let client = os_proxied_client("proxy.corp.example:8080", &["proxy.corp.example"], names);
+        let sent = client.get("https://proxy.corp.example/").send().await;
+        assert!(matches!(sent, Err(HttpSendError::Preflight(_))), "{sent:?}");
     }
 
     struct HangResolver;

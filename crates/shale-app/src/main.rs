@@ -56,6 +56,10 @@ fn main() -> ExitCode {
         )
         .init();
 
+    // Before any HTTP client exists: apps started from Finder, the Dock, or the
+    // Start menu get no proxy variables, only the OS network settings.
+    shale_app::os_proxy::install();
+
     if let Err(err) = run_app(config) {
         eprintln!("shale failed to start: {err}");
         return ExitCode::FAILURE;

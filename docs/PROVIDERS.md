@@ -105,7 +105,7 @@ ollama serve
 
 ## Custom OpenAI-Compatible Endpoints
 
-For Groq, DeepSeek, Together AI, and Mistral, use the [Built-In Provider Presets](#built-in-provider-presets) above. For any other server implementing the OpenAI Chat Completions SSE API—such as **vLLM**, **llama.cpp (`llama-server`)**, **LiteLLM**, **Fireworks**, or an internal corporate gateway—configure **Settings → Providers → OpenAI-Compatible** (`ProviderKind::OpenAiCompatible`):
+For Groq, DeepSeek, Together AI, and Mistral, use the [Built-In Provider Presets](#built-in-provider-presets) above. For any other server implementing the OpenAI Chat Completions SSE API—such as **vLLM**, **llama.cpp (`llama-server`)**, **LiteLLM**, **Fireworks**, or an internal corporate gateway (see [Certificate trust](#certificate-trust) for internal CAs)—configure **Settings → Providers → OpenAI-Compatible** (`ProviderKind::OpenAiCompatible`):
 
 | Field | Example (Local `llama-server`) | Example (Hosted Fireworks / Gateway) |
 | --- | --- | --- |
@@ -117,6 +117,31 @@ For Groq, DeepSeek, Together AI, and Mistral, use the [Built-In Provider Presets
 - Shale uses your `base_url` verbatim (trimming only a trailing `/`) and sends requests to `{base_url}/chat/completions` and `{base_url}/models`.
 - Non-loopback endpoints require `https://` to prevent plaintext credential transmission.
 - If an older server rejects `stream_options.include_usage` with HTTP `400`, Shale automatically retries once without `stream_options`.
+
+---
+
+## Proxies & Certificate Trust
+
+### Proxy selection
+
+Requests to public endpoints pick a proxy in this order. Loopback and LAN endpoints always connect directly.
+
+1. **Environment**: `HTTPS_PROXY`, `HTTP_PROXY`, and `ALL_PROXY` (or lowercase). If any of them is set, the OS settings are ignored.
+2. **OS network settings**: macOS **System Settings → Network → Proxies** (web proxy, secure web proxy, and the bypass list) and Windows **Internet Options → Connections → LAN settings** (including the per-machine policy). This is what applies when Shale is launched from Finder, the Dock, or the Start menu, which do not pass on shell variables. Changes are picked up the next time a client is built, without a restart.
+3. **Direct connection**.
+
+`NO_PROXY` is honored in both cases, and `NO_PROXY=*` forces direct connections. On Linux only the environment variables are read.
+
+**Limits:**
+- Automatic configuration (PAC/WPAD) scripts and SOCKS proxies from the OS settings are not used. Shale logs a warning when only a PAC script is configured. Set `HTTPS_PROXY` instead.
+- Credentials saved for an OS proxy are not read. For a proxy that needs a password, set `HTTPS_PROXY=http://user:password@host:port`.
+- Before a request goes through a proxy, Shale resolves the target hostname itself and blocks private, loopback, and metadata addresses (SSRF protection). The machine must therefore be able to resolve public names. On networks where only the proxy can do that, requests fail with a DNS error.
+
+### Certificate trust
+
+HTTPS connections, including MCP servers over HTTP, accept certificates that chain to the OS certificate store (macOS Keychain trust settings, the Windows `ROOT` store, or the Linux system bundle) or to the bundled Mozilla roots. A gateway signed by an internal CA, or a TLS-inspecting proxy, works once its CA is trusted by the OS.
+
+`SSL_CERT_FILE` and `SSL_CERT_DIR` replace the OS store when set; the Mozilla roots stay trusted. The store is read once per process, so restart Shale after adding a CA. There is no option to ignore certificate errors.
 
 ---
 

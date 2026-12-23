@@ -63,6 +63,7 @@ Connects to a remote or local MCP server over a single HTTP/HTTPS endpoint.
 | Response handling | Parses both `application/json` bodies and `text/event-stream` SSE streams (including interleaved notifications or `ping` requests); response size capped at `4 MiB` |
 | Sessions | Tracks `Mcp-Session-Id` and `MCP-Protocol-Version` headers after `initialize`; handles `202 Accepted` for notifications; re-initializes once on `404` expired session; sends `DELETE` on disconnect |
 | Transport hygiene | Enforces `http://` or `https://` schemes, disables redirects (`redirect::Policy::none()`), and marks configured headers sensitive |
+| Proxies & certificates | Same rules as providers: environment or OS proxy settings, and OS-trusted CAs. See [Proxies & Certificate Trust](PROVIDERS.md#proxies--certificate-trust) |
 
 ### Handshake & Tool Discovery
 

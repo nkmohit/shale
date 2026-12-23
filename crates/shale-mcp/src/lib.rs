@@ -16,6 +16,7 @@ pub mod manager;
 pub mod output;
 mod proxy_dns;
 pub mod stdio;
+mod tls_roots;
 pub mod transport;
 
 pub use approval::{ApprovalError, ApprovalGate, MAX_ARGUMENT_BYTES, MAX_ARGUMENT_DEPTH};

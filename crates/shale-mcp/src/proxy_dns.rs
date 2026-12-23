@@ -2,10 +2,11 @@
 //!
 //! Reqwest's connect-time [`Resolve`](reqwest::dns::Resolve) implementation runs
 //! only for the socket it opens. With `HTTP_PROXY`, `HTTPS_PROXY`, or
-//! `ALL_PROXY` set, that socket is the proxy, and the proxy resolves the target
-//! hostname. [`DnsProxyGuard::preflight`] closes that gap by running the same
-//! validating resolver against the target, bounded by the caller's
-//! connect/operation timeout.
+//! `ALL_PROXY` set, or a proxy configured in the OS network settings, that
+//! socket is the proxy, and the proxy resolves the target hostname.
+//! [`DnsProxyGuard::preflight`] closes that gap by running the same validating
+//! resolver against the target, bounded by the caller's connect/operation
+//! timeout.
 //!
 //! A direct connection (no proxy, or a `NO_PROXY` hit) is left to connect-time
 //! validation, which pins the addresses reqwest actually dials. Preflight
@@ -27,10 +28,31 @@ pub(crate) use shale_core::proxy_env::SystemProxySnapshot;
 pub(crate) enum ProxyCheck {
     /// Client was built with `.no_proxy()`. Connect-time DNS validation applies.
     Never,
-    /// Honor the process proxy environment captured at client construction.
+    /// Honor the process proxy environment or OS proxy settings captured at
+    /// client construction.
     System(SystemProxySnapshot),
     /// An explicit proxy is installed. Every domain target is resolved first.
     Always,
+}
+
+/// Routes `builder` through the OS proxy in `snapshot`, if there is one.
+///
+/// Reqwest asks the same snapshot as [`DnsProxyGuard`] for every request, so a
+/// target cannot be proxied without having been preflighted. Without OS
+/// settings the builder is unchanged and reqwest applies the environment.
+pub(crate) fn apply_os_proxy(
+    builder: reqwest::ClientBuilder,
+    snapshot: &SystemProxySnapshot,
+) -> reqwest::ClientBuilder {
+    if snapshot.os_proxy().is_none() {
+        return builder;
+    }
+    let snapshot = snapshot.clone();
+    builder.proxy(reqwest::Proxy::custom(move |url| {
+        snapshot
+            .os_proxy_url(url.scheme(), url.host_str()?)
+            .map(str::to_owned)
+    }))
 }
 
 /// Failure of a proxied target lookup.
@@ -116,7 +138,9 @@ impl DnsProxyGuard {
                 let Some(host) = host_for_no_proxy(url) else {
                     return false;
                 };
-                snapshot.intercepts(url.scheme(), &host)
+                // A request aimed at the proxy server itself is always checked:
+                // connect-time DNS may treat that one name more leniently.
+                snapshot.intercepts(url.scheme(), &host) || snapshot.is_os_proxy_host(&host)
             }
         }
     }
