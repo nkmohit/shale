@@ -31,7 +31,8 @@ use crate::state::{
     short_model_label,
 };
 use crate::theme::{
-    ShalePalette, format_number, format_usd, platform_shortcut, provider_dot, tabular_mono_features,
+    ShalePalette, UiFontScale, format_number, format_usd, platform_shortcut, provider_dot,
+    tabular_mono_features,
 };
 use crate::views::ShaleRootView;
 use crate::views::rich_blocks::uuid_element_key;
@@ -328,6 +329,7 @@ impl ShaleRootView {
                 p,
                 self.state.prose_size_px,
                 self.state.line_height,
+                UiFontScale::from_app(cx),
             );
             let bq_style = build_blockquote_style(p);
 

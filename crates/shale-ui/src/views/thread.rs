@@ -26,8 +26,9 @@ use shale_core::{
 use crate::motion::render_streaming_caret;
 use crate::state::{InChatFindField, estimate_tokens, strip_markdown_plain, word_count};
 use crate::theme::{
-    ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut,
-    popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features,
+    ShaleFocusRingExt as _, ShalePalette, UiFontScale, format_number, format_usd, kbd_chip,
+    platform_shortcut, popover_shadow, provider_dot_color, provider_short_badge,
+    tabular_mono_features,
 };
 use crate::views::rich_blocks::uuid_element_key;
 use crate::views::{ShaleRootView, approval_args, keyed_focus_handle, tool_output_preview};
@@ -103,6 +104,7 @@ impl ShaleRootView {
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
         let mono = cx.theme().mono_font_family.clone();
+        let ui = UiFontScale::from_app(cx);
         let total = self.state.in_chat_find_matches.len();
         let has_query = !self.state.in_chat_find_query.trim().is_empty();
         let counter_label = if total > 0 {
@@ -121,7 +123,7 @@ impl ShaleRootView {
             .absolute()
             .top(px(12.))
             .right(px(20.))
-            .h(px(36.))
+            .h(ui.px(36.))
             .px(px(10.))
             .gap(px(6.))
             .rounded(px(8.))
@@ -136,7 +138,7 @@ impl ShaleRootView {
                     .text_color(p.muted_foreground),
             )
             .child(
-                div().w(px(188.)).child(
+                div().w(ui.px(188.)).child(
                     Input::new(&self.in_chat_find_input)
                         .id("in-chat-find-input")
                         .appearance(false)
@@ -151,7 +153,7 @@ impl ShaleRootView {
                         .test_support()
                         .aria_label(counter_label.clone())
                         .px(px(4.))
-                        .text_size(px(11.))
+                        .text_size(ui.px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .font_family(mono)
                         .font_features(tabular_mono_features())
@@ -220,6 +222,7 @@ fn render_message_row(
 ) -> gpui_kit::AnyElement {
     let p = ShalePalette::from_app(cx);
     let mono = cx.theme().mono_font_family.clone();
+    let ui = UiFontScale::from_app(cx);
     let row_group: SharedString = format!("msg-row-grp-{ix}").into();
 
     // Build all elements that only need `&App` while borrowing `&Message` directly from the
@@ -288,7 +291,7 @@ fn render_message_row(
         // Header bar
         let role_glyph = if is_user {
             div()
-                .size(px(16.))
+                .size(ui.px(16.))
                 .rounded_md()
                 .bg(p.elevated)
                 .border_1()
@@ -306,7 +309,7 @@ fn render_message_row(
             let kind = msg.provider_id.unwrap_or(ProviderKind::Anthropic);
             let dot = provider_dot_color(kind, p.is_dark);
             div()
-                .size(px(16.))
+                .size(ui.px(16.))
                 .rounded_md()
                 .bg(dot.opacity(0.18))
                 .border_1()
@@ -315,7 +318,7 @@ fn render_message_row(
                 .items_center()
                 .justify_center()
                 .flex_shrink_0()
-                .text_size(px(11.))
+                .text_size(ui.px(11.))
                 .font_family(mono.clone())
                 .font_weight(FontWeight::BOLD)
                 .text_color(dot)
@@ -339,7 +342,7 @@ fn render_message_row(
                 .small()
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(ui.px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .font_family(mono.clone())
                         .whitespace_nowrap()
@@ -359,7 +362,7 @@ fn render_message_row(
                         .small()
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(ui.px(11.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .font_family(mono.clone())
                                 .whitespace_nowrap()
@@ -394,7 +397,7 @@ fn render_message_row(
                     } else {
                         format!("Streaming rate {streaming_label}")
                     })
-                    .h(px(20.))
+                    .h(ui.px(20.))
                     .px(px(6.))
                     .gap(px(6.))
                     .rounded(px(5.))
@@ -404,11 +407,11 @@ fn render_message_row(
                     .items_center()
                     .flex_shrink_0()
                     .when(!reduced_motion, |this| {
-                        this.child(render_sparkline(sparkline_samples, p.primary))
+                        this.child(render_sparkline(sparkline_samples, p.primary, ui))
                     })
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(ui.px(11.))
                             .font_family(mono.clone())
                             .font_features(tabular_mono_features())
                             .font_weight(FontWeight::MEDIUM)
@@ -438,7 +441,7 @@ fn render_message_row(
                         .id(SharedString::from(format!("msg-telemetry-{ix}")))
                         .test_support()
                         .aria_label(telemetry_text.clone())
-                        .text_size(px(11.))
+                        .text_size(ui.px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .font_family(mono.clone())
                         .font_features(tabular_mono_features())
@@ -522,7 +525,7 @@ fn render_message_row(
                     .id(SharedString::from(format!("msg-timestamp-{ix}")))
                     .test_support()
                     .aria_label(timestamp.clone())
-                    .text_size(px(11.))
+                    .text_size(ui.px(11.))
                     .font_weight(FontWeight::MEDIUM)
                     .font_family(mono.clone())
                     .font_features(tabular_mono_features())
@@ -533,12 +536,15 @@ fn render_message_row(
         }
 
         let header = h_flex()
-            .h(px(20.))
+            .min_h(ui.px(20.))
             .w_full()
             .items_center()
             .justify_between()
             .gap_2()
             .min_w_0()
+            // Enlarged telemetry may not fit beside the model name in a narrow window. It then
+            // moves to its own line instead of covering the name.
+            .when(ui.factor() > 1.0, |this| this.flex_wrap())
             .child(
                 h_flex()
                     .gap_2()
@@ -649,21 +655,21 @@ fn render_message_row(
                         .child(Icon::new(IconName::FileText).xsmall().text_color(p.primary))
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(ui.px(11.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.foreground)
                                 .child(art.title),
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(ui.px(10.5))
                                 .font_family(mono.clone())
                                 .text_color(p.muted_foreground)
                                 .child(format!("{meta_tag} · {art_lines}L")),
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(ui.px(10.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.primary)
                                 .child("Open"),
@@ -718,7 +724,7 @@ fn render_message_row(
                     )
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(ui.px(12.5))
                             .text_color(p.danger)
                             .child(err.clone()),
                     ),
@@ -745,7 +751,7 @@ fn render_message_row(
             };
 
             h_flex()
-                .h(px(22.))
+                .h(ui.px(22.))
                 .px(px(4.))
                 .gap(px(2.))
                 .rounded(px(5.))
@@ -777,7 +783,7 @@ fn render_message_row(
                         .test_support()
                         .aria_label(format!("{}/{}", sib_idx + 1, sib_total))
                         .px(px(4.))
-                        .text_size(px(11.))
+                        .text_size(ui.px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .font_family(mono.clone())
                         .font_features(tabular_mono_features())
@@ -951,7 +957,7 @@ fn render_message_row(
                 .bg(p.surface)
                 .border_1()
                 .border_color(p.border_subtle)
-                .text_size(px(11.))
+                .text_size(ui.px(11.))
                 .font_weight(FontWeight::MEDIUM)
                 .font_family(mono.clone())
                 .font_features(tabular_mono_features())
@@ -978,7 +984,7 @@ fn render_message_row(
         // itself stays tightly proportioned with symmetric vertical padding.
         let show_assistant_actions_row = !is_user || sib_total > 1;
         let actions_row = h_flex()
-            .min_h(px(24.))
+            .min_h(ui.px(24.))
             .w_full()
             .items_center()
             .gap(px(6.))
@@ -1077,7 +1083,7 @@ fn render_message_row(
                     .flex()
                     .items_center()
                     .gap(px(5.))
-                    .text_size(px(11.5))
+                    .text_size(ui.px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .font_family(mono.clone())
                     .font_features(tabular_mono_features())
@@ -1132,8 +1138,8 @@ fn render_message_row(
                         .pl(px(12.))
                         .border_l_2()
                         .border_color(p.border)
-                        .text_size(px(12.5))
-                        .line_height(px(19.))
+                        .text_size(ui.px(12.5))
+                        .line_height(ui.px(19.))
                         .text_color(p.muted_foreground)
                         .child(reasoning_body),
                 )
@@ -1159,7 +1165,7 @@ fn render_message_row(
                 .tab_index(0)
                 .tab_stop(true)
                 .cursor_pointer()
-                .h(px(22.))
+                .h(ui.px(22.))
                 .px(px(8.))
                 .rounded(px(5.))
                 .bg(if sources_open {
@@ -1206,7 +1212,7 @@ fn render_message_row(
                 )
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(ui.px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .font_family(mono.clone())
                         .font_features(tabular_mono_features())
@@ -1238,7 +1244,7 @@ fn render_message_row(
                     .tab_index(0)
                     .tab_stop(true)
                     .cursor_pointer()
-                    .h(px(20.))
+                    .h(ui.px(20.))
                     .px(px(6.))
                     .rounded(px(4.))
                     .bg(p.primary.opacity(0.14))
@@ -1262,7 +1268,7 @@ fn render_message_row(
                     })
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(ui.px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .font_family(mono.clone())
                             .font_features(tabular_mono_features())
@@ -1271,11 +1277,11 @@ fn render_message_row(
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(ui.px(11.))
                             .font_weight(FontWeight::MEDIUM)
                             .font_family(mono.clone())
                             .text_color(p.muted_foreground)
-                            .max_w(px(180.))
+                            .max_w(ui.px(180.))
                             .truncate()
                             .child(format!("{}:{}", cite.path, cite.line)),
                     ),
@@ -1317,7 +1323,7 @@ fn render_message_row(
                                         .py(px(1.))
                                         .rounded(px(4.))
                                         .bg(p.primary.opacity(0.16))
-                                        .text_size(px(11.))
+                                        .text_size(ui.px(11.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .font_family(mono.clone())
                                         .font_features(tabular_mono_features())
@@ -1327,7 +1333,7 @@ fn render_message_row(
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .text_size(ui.px(11.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .font_family(mono.clone())
                                         .font_features(tabular_mono_features())
@@ -1338,8 +1344,8 @@ fn render_message_row(
                         )
                         .child(
                             div()
-                                .text_size(px(12.))
-                                .line_height(px(17.))
+                                .text_size(ui.px(12.))
+                                .line_height(ui.px(17.))
                                 .text_color(p.muted_foreground)
                                 .child(cite.excerpt.clone()),
                         ),
@@ -1438,6 +1444,7 @@ fn render_tool_call_card(
 ) -> impl IntoElement {
     let p = ShalePalette::from_app(cx);
     let mono = cx.theme().mono_font_family.clone();
+    let ui = UiFontScale::from_app(cx);
     let tc_id = tc.id;
     let is_pending = tc.approval == ToolApprovalState::Pending;
 
@@ -1448,7 +1455,7 @@ fn render_tool_call_card(
                 .small()
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(ui.px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .whitespace_nowrap()
                         .child("Pending approval"),
@@ -1460,7 +1467,7 @@ fn render_tool_call_card(
                 .small()
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(ui.px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .whitespace_nowrap()
                         .child("Approved"),
@@ -1472,7 +1479,7 @@ fn render_tool_call_card(
                 .small()
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(ui.px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .whitespace_nowrap()
                         .child("Denied"),
@@ -1484,7 +1491,7 @@ fn render_tool_call_card(
                 .small()
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(ui.px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .whitespace_nowrap()
                         .child("Cancelled"),
@@ -1560,7 +1567,7 @@ fn render_tool_call_card(
         .child(
             // Header strip (36px)
             h_flex()
-                .h(px(36.))
+                .h(ui.px(36.))
                 .px(px(12.))
                 .border_b_1()
                 .border_color(p.border_subtle)
@@ -1581,12 +1588,17 @@ fn render_tool_call_card(
                         ))
                         .child(
                             div()
-                                .text_size(px(12.))
+                                .text_size(ui.px(12.))
                                 .text_color(p.muted_foreground)
                                 .whitespace_nowrap()
                                 .child(server_label),
                         )
-                        .child(div().text_size(px(12.)).text_color(p.tertiary).child("/"))
+                        .child(
+                            div()
+                                .text_size(ui.px(12.))
+                                .text_color(p.tertiary)
+                                .child("/"),
+                        )
                         .child({
                             let tool_name_id: gpui_kit::ElementId = if is_primary_pending {
                                 "mcp-tool-name".into()
@@ -1597,7 +1609,7 @@ fn render_tool_call_card(
                                 .id(tool_name_id)
                                 .test_support()
                                 .aria_label(tool_label.clone())
-                                .text_size(px(12.5))
+                                .text_size(ui.px(12.5))
                                 .font_family(mono.clone())
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.foreground)
@@ -1644,7 +1656,7 @@ fn render_tool_call_card(
                     div()
                         .w_full()
                         .min_w_0()
-                        .text_size(px(11.))
+                        .text_size(ui.px(11.))
                         .font_family(mono.clone())
                         .font_features(tabular_mono_features())
                         .text_color(if args_truncated {
@@ -1656,17 +1668,18 @@ fn render_tool_call_card(
                         .child(size_label),
                 );
             if let Some(note) = hidden_label.clone() {
-                block = block.child(approval_note(hidden_id, note, p, mono.clone()));
+                block = block.child(approval_note(hidden_id, note, p, ui, mono.clone()));
             }
             block = block.child(render_syntax_json_box(
                 &args_lines,
                 args_id,
                 args_aria,
                 p,
+                ui,
                 mono.clone(),
             ));
             if let Some(note) = truncation_label.clone() {
-                block = block.child(approval_note(truncated_id, note, p, mono.clone()));
+                block = block.child(approval_note(truncated_id, note, p, ui, mono.clone()));
             }
             if show_copy || show_expander {
                 block = block.child(
@@ -1845,7 +1858,7 @@ fn render_tool_call_card(
                             .flex()
                             .items_center()
                             .gap(px(5.))
-                            .text_size(px(11.5))
+                            .text_size(ui.px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .font_family(mono.clone())
                             .font_features(tabular_mono_features())
@@ -1891,7 +1904,7 @@ fn render_tool_call_card(
                             } else {
                                 p.border_subtle
                             })
-                            .text_size(px(11.5))
+                            .text_size(ui.px(11.5))
                             .font_family(mono.clone())
                             .text_color(if is_err { p.danger } else { p.muted_foreground })
                             .child(preview_text);
@@ -1908,6 +1921,7 @@ fn render_tool_call_card(
                                         ("mcp-out-truncated", row_ix * 16 + tc_idx),
                                         note,
                                         p,
+                                        ui,
                                         mono.clone(),
                                     ))
                                     .child(
@@ -1938,7 +1952,7 @@ fn render_tool_call_card(
 }
 
 /// Renders a 48x14px live token-rate sparkline canvas for active streaming turns.
-fn render_sparkline(samples: Vec<f32>, stroke_color: Hsla) -> impl IntoElement {
+fn render_sparkline(samples: Vec<f32>, stroke_color: Hsla, ui: UiFontScale) -> impl IntoElement {
     canvas(
         move |_bounds, _window, _cx| samples,
         move |bounds, samples, window, _cx| {
@@ -1970,8 +1984,8 @@ fn render_sparkline(samples: Vec<f32>, stroke_color: Hsla) -> impl IntoElement {
             }
         },
     )
-    .w(px(48.))
-    .h(px(14.))
+    .w(ui.px(48.))
+    .h(ui.px(14.))
 }
 
 /// Shared corner action bar for Markdown fenced code blocks (`lang` pill + `Copy` button).
@@ -1988,13 +2002,14 @@ pub fn code_block_copy_actions(
         .unwrap_or_else(|| "code".into());
     let p = ShalePalette::from_app(cx);
     let mono = cx.theme().mono_font_family.clone();
+    let ui = UiFontScale::from_app(cx);
     h_flex()
         .gap(px(6.))
         .items_center()
         .px(px(4.))
         .child(
             div()
-                .text_size(px(11.))
+                .text_size(ui.px(11.))
                 .font_weight(FontWeight::MEDIUM)
                 .font_family(mono)
                 .text_color(p.muted_foreground)
@@ -2031,13 +2046,14 @@ pub(crate) fn code_block_actions_with_pane(
         .unwrap_or_else(|| "code".into());
     let p = ShalePalette::from_app(cx);
     let mono = cx.theme().mono_font_family.clone();
+    let ui = UiFontScale::from_app(cx);
     h_flex()
         .gap(px(4.))
         .items_center()
         .px(px(4.))
         .child(
             div()
-                .text_size(px(11.))
+                .text_size(ui.px(11.))
                 .font_weight(FontWeight::MEDIUM)
                 .font_family(mono)
                 .text_color(p.muted_foreground)
@@ -2080,6 +2096,7 @@ fn approval_note(
     id: impl Into<gpui_kit::ElementId>,
     text: impl Into<SharedString>,
     p: ShalePalette,
+    ui: UiFontScale,
     mono: SharedString,
 ) -> impl IntoElement {
     div()
@@ -2093,7 +2110,7 @@ fn approval_note(
         .bg(p.warning.opacity(0.12))
         .border_1()
         .border_color(p.warning.opacity(0.45))
-        .text_size(px(11.5))
+        .text_size(ui.px(11.5))
         .font_family(mono)
         .text_color(p.warning)
         .whitespace_normal()
@@ -2143,6 +2160,7 @@ fn render_syntax_json_box(
     id: impl Into<gpui_kit::ElementId>,
     aria_label: impl Into<SharedString>,
     p: ShalePalette,
+    ui: UiFontScale,
     mono: SharedString,
 ) -> impl IntoElement {
     let mut box_el = v_flex()
@@ -2158,8 +2176,8 @@ fn render_syntax_json_box(
         .border_1()
         .border_color(p.border_subtle)
         .font_family(mono)
-        .text_size(px(12.))
-        .line_height(px(17.))
+        .text_size(ui.px(12.))
+        .line_height(ui.px(17.))
         .text_color(p.syntax_punct);
 
     for line in lines {
@@ -2200,16 +2218,17 @@ fn render_arg_line(line: &approval_args::ArgLine, p: ShalePalette) -> impl IntoE
 /// Builds Shale's [`TextViewStyle`] with horizontal-scroll nowrap code blocks, adaptive tables, and tight headings.
 #[must_use]
 pub fn build_markdown_style(p: ShalePalette) -> TextViewStyle {
-    build_markdown_style_with_typography(p, 14.0, 1.55)
+    build_markdown_style_with_typography(p, 14.0, 1.55, UiFontScale::default())
 }
 
 /// Builds Shale's [`TextViewStyle`] scaled to the active `prose_size_px` (`12.0..=20.0`)
-/// and `line_height` (`1.3..=1.9`).
+/// and `line_height` (`1.3..=1.9`), with heading sizes enlarged by the UI zoom `ui`.
 #[must_use]
 pub fn build_markdown_style_with_typography(
     p: ShalePalette,
     prose_size_px: f32,
     line_height: f32,
+    ui: UiFontScale,
 ) -> TextViewStyle {
     let prose = prose_size_px.clamp(12.0, 20.0);
     let lh = line_height.clamp(1.3, 1.9);
@@ -2217,7 +2236,7 @@ pub fn build_markdown_style_with_typography(
 
     let mut code_block = StyleRefinement::default()
         .max_h(px(400.))
-        .pt(px(22.))
+        .pt(ui.px(22.))
         .pb(px(8.))
         .px(px(12.))
         .rounded_md()
@@ -2239,11 +2258,11 @@ pub fn build_markdown_style_with_typography(
     TextViewStyle::default()
         .paragraph_gap(gpui_kit::rems(gap_rem))
         .heading_font_size(move |level, _base| match level {
-            1 => px((prose + 2.0).clamp(14.0, 24.0)),
-            2 => px((prose + 1.0).clamp(13.0, 22.0)),
-            3 => px(prose),
-            4 => px((prose - 1.0).clamp(11.0, 19.0)),
-            _ => px((prose - 1.0).clamp(11.0, 19.0)),
+            1 => ui.px((prose + 2.0).clamp(14.0, 24.0)),
+            2 => ui.px((prose + 1.0).clamp(13.0, 22.0)),
+            3 => ui.px(prose),
+            4 => ui.px((prose - 1.0).clamp(11.0, 19.0)),
+            _ => ui.px((prose - 1.0).clamp(11.0, 19.0)),
         })
         .code_block(code_block)
         .table(table)
@@ -2470,7 +2489,8 @@ fn render_highlighted_message_body(
     cx: &App,
 ) -> gpui_kit::AnyElement {
     let mono = cx.theme().mono_font_family.clone();
-    let md_style = build_markdown_style_with_typography(p, prose_size_px, line_height);
+    let ui = UiFontScale::from_app(cx);
+    let md_style = build_markdown_style_with_typography(p, prose_size_px, line_height, ui);
     let bq_style = build_blockquote_style(p);
     let blocks = split_rich_blocks(content);
 
@@ -2497,7 +2517,7 @@ fn render_highlighted_message_body(
             .w_full()
             .min_w_0()
             .whitespace_normal()
-            .line_height(px(21.))
+            .line_height(ui.px(21.))
             .child(StyledText::new(content.to_owned()).with_highlights(highlights))
             .into_any_element();
     }
@@ -2560,7 +2580,7 @@ fn render_highlighted_message_body(
                                         .items_center()
                                         .child(
                                             div()
-                                                .text_size(px(11.))
+                                                .text_size(ui.px(11.))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .font_family(mono.clone())
                                                 .text_color(p.muted_foreground)
@@ -2578,8 +2598,8 @@ fn render_highlighted_message_body(
                                         .px(px(12.))
                                         .pb(px(8.))
                                         .font_family(mono.clone())
-                                        .text_size(px(12.5))
-                                        .line_height(px(18.))
+                                        .text_size(ui.px(12.5))
+                                        .line_height(ui.px(18.))
                                         .child(
                                             StyledText::new(code_text.to_owned())
                                                 .with_highlights(highlights),
@@ -2598,10 +2618,10 @@ fn render_highlighted_message_body(
                             p,
                         );
                         let size = match level {
-                            1 => px(16.),
-                            2 => px(15.),
-                            3 => px(14.),
-                            _ => px(13.),
+                            1 => ui.px(16.),
+                            2 => ui.px(15.),
+                            3 => ui.px(14.),
+                            _ => ui.px(13.),
                         };
                         children.push(
                             div()
@@ -2610,7 +2630,7 @@ fn render_highlighted_message_body(
                                 .whitespace_normal()
                                 .text_size(size)
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .line_height(px(22.))
+                                .line_height(ui.px(22.))
                                 .child(
                                     StyledText::new(heading_text.to_owned())
                                         .with_highlights(highlights),
@@ -2631,7 +2651,7 @@ fn render_highlighted_message_body(
                                 .ml(px(-2.))
                                 .text_color(p.muted_foreground)
                                 .whitespace_normal()
-                                .line_height(px(21.))
+                                .line_height(ui.px(21.))
                                 .child(StyledText::new(raw.to_owned()).with_highlights(highlights))
                                 .into_any_element(),
                         );
@@ -2647,7 +2667,7 @@ fn render_highlighted_message_body(
                                 .w_full()
                                 .min_w_0()
                                 .whitespace_normal()
-                                .line_height(px(21.))
+                                .line_height(ui.px(21.))
                                 .child(StyledText::new(raw.to_owned()).with_highlights(highlights))
                                 .into_any_element(),
                         );
@@ -2685,8 +2705,8 @@ fn render_highlighted_message_body(
                             .border_color(p.border)
                             .bg(p.muted)
                             .font_family(mono.clone())
-                            .text_size(px(12.5))
-                            .line_height(px(18.))
+                            .text_size(ui.px(12.5))
+                            .line_height(ui.px(18.))
                             .whitespace_normal()
                             .child(StyledText::new(raw.to_owned()).with_highlights(highlights))
                             .into_any_element(),

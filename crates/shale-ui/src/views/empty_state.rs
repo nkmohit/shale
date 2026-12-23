@@ -16,7 +16,7 @@ use gpui_kit::{
 use shale_core::AppCommand;
 
 use crate::state::{AppMode, SettingsTab, short_preset_label};
-use crate::theme::{ShalePalette, platform_shortcut, shale_strata_mark, text_tooltip};
+use crate::theme::{ShalePalette, UiFontScale, platform_shortcut, shale_strata_mark, text_tooltip};
 use crate::views::ShaleRootView;
 
 type CardClickHandler = Box<dyn Fn(&mut ShaleRootView, &mut Window, &mut Context<ShaleRootView>)>;
@@ -28,6 +28,7 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
+        let ui = UiFontScale::from_app(cx);
         let ollama_detected = self.state.local_ollama_detected;
         let online_local_count = self
             .state
@@ -137,9 +138,9 @@ impl ShaleRootView {
                                 .id(gpui_kit::SharedString::from(format!("{id}-desc")))
                                 .test_support()
                                 .aria_label(desc.clone())
-                                .text_size(px(12.))
+                                .text_size(ui.px(12.))
                                 .text_color(p.muted_foreground)
-                                .line_height(px(16.))
+                                .line_height(ui.px(16.))
                                 .child(desc),
                         ),
                 )
@@ -334,7 +335,7 @@ impl ShaleRootView {
                                                             ))
                                                             .title(
                                                                 EmptyTitle::new()
-                                                                    .text_size(px(15.))
+                                                                    .text_size(ui.px(15.))
                                                                     .font_weight(
                                                                         FontWeight::SEMIBOLD,
                                                                     )

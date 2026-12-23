@@ -10,7 +10,7 @@ use gpui_kit::{
 
 use crate::state::AppMode;
 use crate::theme::{
-    ShaleFocusRingExt as _, ShalePalette, platform_shortcut, shale_strata_mark,
+    ShaleFocusRingExt as _, ShalePalette, UiFontScale, platform_shortcut, shale_strata_mark,
     tabular_mono_features,
 };
 use crate::views::{ShaleRootView, keyed_focus_handle};
@@ -29,6 +29,10 @@ const GPUI_KIT_NON_MACOS_TITLEBAR_LEFT_PADDING: f32 = 12.0;
 /// cleanly clear of the sidebar toggle and the Shale wordmark in windowed and
 /// fullscreen modes.
 pub const MACOS_TRAFFIC_LIGHTS_INSET: f32 = 96.0;
+/// Tallest mode switcher that leaves clearance inside the fixed `34px` title bar.
+const MAX_TITLEBAR_SWITCHER_HEIGHT: f32 = 30.0;
+/// Tallest mode segment or chip that fits inside [`MAX_TITLEBAR_SWITCHER_HEIGHT`].
+const MAX_TITLEBAR_SEGMENT_HEIGHT: f32 = 26.0;
 /// Trailing horizontal padding for the custom title bar across all platforms.
 /// Matches `gpui-kit`'s non-macOS leading padding (`12px`) so Linux and Windows
 /// title bars remain horizontally balanced.
@@ -91,7 +95,12 @@ impl ShaleRootView {
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
         let mono = cx.theme().mono_font_family.clone();
-        let vw: f32 = window.viewport_size().width.into();
+        let ui = UiFontScale::from_app(cx);
+        let vw = ui.effective_width(window.viewport_size().width.into());
+        // The bar height is fixed because the native window buttons are, so boxes inside it stop
+        // growing before they reach its edges. The largest label still fits.
+        let segment_h = ui.px(22.).min(px(MAX_TITLEBAR_SEGMENT_HEIGHT));
+        let switcher_h = ui.px(26.).min(px(MAX_TITLEBAR_SWITCHER_HEIGHT));
         let compact_bar = vw < COMPACT_TITLEBAR_WIDTH;
         let ultra_compact = vw < ULTRA_COMPACT_TITLEBAR_WIDTH;
 
@@ -119,8 +128,8 @@ impl ShaleRootView {
                     .tab_index(0)
                     .tab_stop(true)
                     .cursor_pointer()
-                    .h(px(22.))
-                    .min_w(px(if compact_bar { 56. } else { 72. }))
+                    .h(segment_h)
+                    .min_w(ui.px(if compact_bar { 56. } else { 72. }))
                     .px(px(if compact_bar { 8. } else { 10. }))
                     .rounded(px(5.))
                     .border_1()
@@ -134,7 +143,7 @@ impl ShaleRootView {
                     .justify_center()
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .text_size(px(12.))
+                    .text_size(ui.px(12.))
                     .when(selected, |this| {
                         this.bg(p.background)
                             .text_color(p.foreground)
@@ -185,7 +194,7 @@ impl ShaleRootView {
                     .child(shale_strata_mark(14., p.primary, p.muted_foreground))
                     .child(
                         div()
-                            .text_size(px(13.5))
+                            .text_size(ui.px(13.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.foreground)
                             .whitespace_nowrap()
@@ -199,7 +208,7 @@ impl ShaleRootView {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(12.5))
+                    .text_size(ui.px(12.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p.muted_foreground)
                     .child(title),
@@ -209,7 +218,7 @@ impl ShaleRootView {
             .id("mode-switcher")
             .test_support()
             .aria_label("Workspace mode switcher")
-            .h(px(26.))
+            .h(switcher_h)
             .p(px(2.))
             .gap(px(2.))
             .rounded(px(6.))
@@ -234,7 +243,7 @@ impl ShaleRootView {
                         .id("titlebar-perf-chip")
                         .test_support()
                         .aria_label(perf.summary_label())
-                        .h(px(22.))
+                        .h(segment_h)
                         .px(px(8.))
                         .rounded(px(5.))
                         .border_1()
@@ -245,7 +254,7 @@ impl ShaleRootView {
                         .gap(px(5.))
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .text_size(px(11.))
+                        .text_size(ui.px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .font_family(mono.clone())
                         .font_features(tabular_mono_features())

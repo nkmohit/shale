@@ -25,9 +25,9 @@ use shale_core::{
 
 use crate::state::{MentionEntry, SendMode, ShaleUiState, SlashMenuItem, short_preset_label};
 use crate::theme::{
-    ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_bytes, format_number,
-    format_usd, kbd_chip, platform_shortcut, popover_shadow, provider_dot, tabular_mono_features,
-    text_tooltip,
+    ShaleFocusRingExt as _, ShalePalette, UiFontScale, focus_ring_shadow, format_bytes,
+    format_number, format_usd, kbd_chip, platform_shortcut, popover_shadow, provider_dot,
+    tabular_mono_features, text_tooltip,
 };
 use crate::views::{ShaleRootView, keyed_focus_handle};
 
@@ -270,7 +270,9 @@ impl ShaleRootView {
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
-        let center_w = self.estimated_center_width(window);
+        let ui = UiFontScale::from_app(cx);
+        let center_w = ui.effective_width(self.estimated_center_width(window));
+        let zoomed = ui.factor() > 1.0;
         let ultra_compact_toolbar = center_w < ULTRA_COMPACT_TOOLBAR_WIDTH;
         let model_pill_w = composer_model_pill_width(center_w);
         let preset_pill_max_w = composer_preset_pill_max_width(center_w);
@@ -357,7 +359,7 @@ impl ShaleRootView {
                             .px(px(12.))
                             .pt(px(2.))
                             .pb(px(4.))
-                            .text_size(px(10.))
+                            .text_size(ui.px(10.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.tertiary)
                             .child("PROMPTS"),
@@ -369,7 +371,7 @@ impl ShaleRootView {
                             .px(px(12.))
                             .pt(if rendered_prompts_hdr { px(6.) } else { px(2.) })
                             .pb(px(4.))
-                            .text_size(px(10.))
+                            .text_size(ui.px(10.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.tertiary)
                             .child("COMMANDS"),
@@ -410,7 +412,7 @@ impl ShaleRootView {
                         .aria_label(cmd_name.clone())
                         .relative()
                         .cursor_pointer()
-                        .h(px(34.))
+                        .h(ui.px(34.))
                         .mx(px(6.))
                         .pl(px(12.))
                         .pr(px(10.))
@@ -430,9 +432,9 @@ impl ShaleRootView {
                                 div()
                                     .absolute()
                                     .left_0()
-                                    .top(px(7.))
+                                    .top(ui.px(7.))
                                     .w(px(3.))
-                                    .h(px(20.))
+                                    .h(ui.px(20.))
                                     .rounded_full()
                                     .bg(p.primary),
                             )
@@ -445,7 +447,7 @@ impl ShaleRootView {
                                 .flex_1()
                                 .child(
                                     div()
-                                        .text_size(px(12.5))
+                                        .text_size(ui.px(12.5))
                                         .font_family(mono.clone())
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(if is_sel { p.primary } else { p.foreground })
@@ -455,7 +457,7 @@ impl ShaleRootView {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(12.))
+                                        .text_size(ui.px(12.))
                                         .text_color(p.muted_foreground)
                                         .truncate()
                                         .child(description),
@@ -473,7 +475,7 @@ impl ShaleRootView {
                                             .py(px(2.))
                                             .rounded(px(4.))
                                             .bg(p.primary.opacity(0.12))
-                                            .text_size(px(10.5))
+                                            .text_size(ui.px(10.5))
                                             .font_family(mono.clone())
                                             .text_color(p.primary)
                                             .whitespace_nowrap()
@@ -488,7 +490,7 @@ impl ShaleRootView {
                                         .bg(p.surface)
                                         .border_1()
                                         .border_color(p.border_subtle)
-                                        .text_size(px(11.))
+                                        .text_size(ui.px(11.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .font_family(mono.clone())
                                         .text_color(p.tertiary)
@@ -515,7 +517,7 @@ impl ShaleRootView {
                 .overflow_hidden()
                 .child(
                     h_flex()
-                        .h(px(30.))
+                        .h(ui.px(30.))
                         .px(px(12.))
                         .bg(p.surface)
                         .border_b_1()
@@ -524,7 +526,7 @@ impl ShaleRootView {
                         .justify_between()
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(ui.px(11.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.tertiary)
                                 .whitespace_nowrap()
@@ -568,7 +570,7 @@ impl ShaleRootView {
                     div()
                         .px(px(14.))
                         .py(px(10.))
-                        .text_size(px(12.))
+                        .text_size(ui.px(12.))
                         .text_color(p.muted_foreground)
                         .child(
                             if self
@@ -670,7 +672,7 @@ impl ShaleRootView {
                             .aria_label(primary_label.clone())
                             .relative()
                             .cursor_pointer()
-                            .h(px(34.))
+                            .h(ui.px(34.))
                             .mx(px(6.))
                             .pl(px(12.))
                             .pr(px(10.))
@@ -690,9 +692,9 @@ impl ShaleRootView {
                                     div()
                                         .absolute()
                                         .left_0()
-                                        .top(px(7.))
+                                        .top(ui.px(7.))
                                         .w(px(3.))
-                                        .h(px(20.))
+                                        .h(ui.px(20.))
                                         .rounded_full()
                                         .bg(p.primary),
                                 )
@@ -710,7 +712,7 @@ impl ShaleRootView {
                                     }))
                                     .child(
                                         div()
-                                            .text_size(px(12.5))
+                                            .text_size(ui.px(12.5))
                                             .font_family(mono.clone())
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(if is_sel {
@@ -724,7 +726,7 @@ impl ShaleRootView {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(12.))
+                                            .text_size(ui.px(12.))
                                             .text_color(p.muted_foreground)
                                             .truncate()
                                             .child(secondary_label),
@@ -738,7 +740,7 @@ impl ShaleRootView {
                                     .bg(p.surface)
                                     .border_1()
                                     .border_color(p.border_subtle)
-                                    .text_size(px(11.))
+                                    .text_size(ui.px(11.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .font_family(mono.clone())
                                     .text_color(p.tertiary)
@@ -765,7 +767,7 @@ impl ShaleRootView {
                 .overflow_hidden()
                 .child(
                     h_flex()
-                        .h(px(30.))
+                        .h(ui.px(30.))
                         .px(px(12.))
                         .bg(p.surface)
                         .border_b_1()
@@ -774,7 +776,7 @@ impl ShaleRootView {
                         .justify_between()
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(ui.px(11.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.tertiary)
                                 .whitespace_nowrap()
@@ -828,7 +830,7 @@ impl ShaleRootView {
                             .child(Icon::new(IconName::Undo2).xsmall().text_color(p.primary))
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(ui.px(11.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.primary)
                                     .truncate()
@@ -867,7 +869,7 @@ impl ShaleRootView {
                     .gap(px(8.))
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(ui.px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.danger)
                             .truncate()
@@ -923,7 +925,7 @@ impl ShaleRootView {
                             .tab_index(0)
                             .tab_stop(true)
                             .cursor_pointer()
-                            .h(px(24.))
+                            .h(ui.px(24.))
                             .px(px(8.))
                             .gap(px(6.))
                             .rounded(px(6.))
@@ -962,7 +964,7 @@ impl ShaleRootView {
                             ))
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(ui.px(11.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .font_family(mono.clone())
                                     .font_features(tabular_mono_features())
@@ -983,7 +985,7 @@ impl ShaleRootView {
                         .id(SharedString::from(format!("composer-pending-url-{idx}")))
                         .test_support()
                         .aria_label(format!("Fetching {pending_url}"))
-                        .h(px(24.))
+                        .h(ui.px(24.))
                         .px(px(8.))
                         .gap(px(6.))
                         .rounded(px(6.))
@@ -996,7 +998,7 @@ impl ShaleRootView {
                         .child(Icon::new(IconName::Globe).xsmall().text_color(p.primary))
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(ui.px(11.5))
                                 .font_family(mono.clone())
                                 .text_color(p.primary)
                                 .whitespace_nowrap()
@@ -1035,7 +1037,7 @@ impl ShaleRootView {
                         .test_support()
                         .aria_label(name.clone())
                         .cursor_pointer()
-                        .h(px(24.))
+                        .h(ui.px(24.))
                         .px(px(8.))
                         .gap(px(6.))
                         .rounded(px(6.))
@@ -1068,14 +1070,14 @@ impl ShaleRootView {
                         }))
                         .child(
                             div()
-                                .text_size(px(12.))
+                                .text_size(ui.px(12.))
                                 .text_color(p.foreground)
                                 .whitespace_nowrap()
                                 .child(name),
                         )
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(ui.px(11.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .font_family(mono.clone())
                                 .font_features(tabular_mono_features())
@@ -1094,7 +1096,7 @@ impl ShaleRootView {
                                     .px(px(4.))
                                     .py(px(1.))
                                     .rounded(px(3.))
-                                    .text_size(px(10.5))
+                                    .text_size(ui.px(10.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.primary)
                                     .hover(|s| s.bg(p.primary.opacity(0.14)))
@@ -1164,7 +1166,7 @@ impl ShaleRootView {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(ui.px(11.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .font_family(mono.clone())
                                     .text_color(p.muted_foreground)
@@ -1185,7 +1187,7 @@ impl ShaleRootView {
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(ui.px(11.5))
                             .font_family(mono.clone())
                             .text_color(p.foreground)
                             .child(preview_body),
@@ -1220,14 +1222,14 @@ impl ShaleRootView {
                         .gap(px(4.))
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(ui.px(11.))
                                 .font_family(mono.clone())
                                 .text_color(p.tertiary)
                                 .whitespace_nowrap()
                                 .child(format!("{}:", var.name)),
                         )
                         .child(
-                            div().w(px(140.)).child(
+                            div().w(ui.px(140.)).child(
                                 Input::new(input_entity)
                                     .id(SharedString::from(format!("prompt-var-input-{idx}")))
                                     .small()
@@ -1260,7 +1262,7 @@ impl ShaleRootView {
                             .py(px(2.))
                             .rounded(px(4.))
                             .bg(p.primary.opacity(0.12))
-                            .text_size(px(11.))
+                            .text_size(ui.px(11.))
                             .font_family(mono.clone())
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.primary)
@@ -1320,7 +1322,10 @@ impl ShaleRootView {
             )
             .child(
                 h_flex()
-                    .h(px(32.))
+                    .min_h(ui.px(32.))
+                    // At a large zoom in a narrow window, the context gauge and Send button move
+                    // to a second line instead of cutting off the chips on the left.
+                    .when(zoomed, |this| this.flex_wrap())
                     .px_2()
                     .pb_1()
                     .items_center()
@@ -1330,7 +1335,13 @@ impl ShaleRootView {
                     .child(
                         // Left controls: paperclip attach, model picker, preset pill, MCP toggle
                         h_flex()
-                            .flex_1()
+                            .map(|this| {
+                                if zoomed {
+                                    this.flex_auto()
+                                } else {
+                                    this.flex_1()
+                                }
+                            })
                             .min_w_0()
                             .overflow_hidden()
                             .gap(px(6.))
@@ -1348,7 +1359,7 @@ impl ShaleRootView {
                                     .tab_index(0)
                                     .cursor_pointer()
                                     .tab_stop(true)
-                                    .size(px(24.))
+                                    .size(ui.px(24.))
                                     .rounded_md()
                                     .border_1()
                                     .border_color(p.border_subtle)
@@ -1382,8 +1393,8 @@ impl ShaleRootView {
                                     .tab_index(0)
                                     .cursor_pointer()
                                     .tab_stop(true)
-                                    .h(px(24.))
-                                    .w(px(model_pill_w))
+                                    .h(ui.px(24.))
+                                    .w(ui.px(model_pill_w))
                                     .px_2()
                                     .rounded_md()
                                     .bg(p.elevated.opacity(0.75))
@@ -1417,7 +1428,7 @@ impl ShaleRootView {
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .text_size(px(12.))
+                                            .text_size(ui.px(12.))
                                             .font_family(mono.clone())
                                             .font_features(tabular_mono_features())
                                             .text_color(p.foreground)
@@ -1440,8 +1451,8 @@ impl ShaleRootView {
                                     .tab_index(0)
                                     .cursor_pointer()
                                     .tab_stop(true)
-                                    .h(px(24.))
-                                    .max_w(px(preset_pill_max_w))
+                                    .h(ui.px(24.))
+                                    .max_w(ui.px(preset_pill_max_w))
                                     .px_2()
                                     .rounded_md()
                                     .text_sm()
@@ -1480,7 +1491,7 @@ impl ShaleRootView {
                                     .tab_index(0)
                                     .cursor_pointer()
                                     .tab_stop(true)
-                                    .h(px(24.))
+                                    .h(ui.px(24.))
                                     .px_2()
                                     .rounded_md()
                                     .border_1()
@@ -1510,7 +1521,7 @@ impl ShaleRootView {
                                     ))
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(ui.px(11.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(if mcp_enabled {
                                                 p.primary
@@ -1522,8 +1533,8 @@ impl ShaleRootView {
                                     )
                                     .child(
                                         div()
-                                            .h(px(16.))
-                                            .min_w(px(18.))
+                                            .h(ui.px(16.))
+                                            .min_w(ui.px(18.))
                                             .px(px(5.))
                                             .rounded_full()
                                             .bg(if mcp_enabled {
@@ -1534,7 +1545,7 @@ impl ShaleRootView {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .text_size(px(11.))
+                                            .text_size(ui.px(11.))
                                             .font_family(mono.clone())
                                             .font_features(tabular_mono_features())
                                             .font_weight(FontWeight::MEDIUM)
@@ -1568,7 +1579,7 @@ impl ShaleRootView {
                                         .tab_index(0)
                                         .cursor_pointer()
                                         .tab_stop(true)
-                                        .h(px(24.))
+                                        .h(ui.px(24.))
                                         .px_2()
                                         .rounded_md()
                                         .border_1()
@@ -1599,7 +1610,7 @@ impl ShaleRootView {
                                         .when(!ultra_compact_toolbar, |el| {
                                             el.child(
                                                 div()
-                                                    .text_size(px(11.5))
+                                                    .text_size(ui.px(11.5))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(if active_rag {
                                                         p.primary
@@ -1612,8 +1623,8 @@ impl ShaleRootView {
                                         })
                                         .child(
                                             div()
-                                                .h(px(16.))
-                                                .min_w(px(18.))
+                                                .h(ui.px(16.))
+                                                .min_w(ui.px(18.))
                                                 .px(px(5.))
                                                 .rounded_full()
                                                 .bg(if active_rag {
@@ -1624,7 +1635,7 @@ impl ShaleRootView {
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .text_size(px(11.))
+                                                .text_size(ui.px(11.))
                                                 .font_family(mono.clone())
                                                 .font_features(tabular_mono_features())
                                                 .font_weight(FontWeight::MEDIUM)
@@ -1693,6 +1704,7 @@ impl ShaleRootView {
 
                         // Right controls: optional compact chip + live context gauge + draft estimate + Send/Stop
                         h_flex()
+                            .ml_auto()
                             .gap(px(6.))
                             .items_center()
                             .flex_shrink_0()
@@ -1706,7 +1718,7 @@ impl ShaleRootView {
                                         .tab_index(0)
                                         .tab_stop(true)
                                         .cursor_pointer()
-                                        .h(px(24.))
+                                        .h(ui.px(24.))
                                         .px(px(7.))
                                         .rounded_md()
                                         .bg(gauge_color.opacity(0.14))
@@ -1732,7 +1744,7 @@ impl ShaleRootView {
                                         }))
                                         .child(
                                             div()
-                                                .text_size(px(11.))
+                                                .text_size(ui.px(11.))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(gauge_color)
                                                 .whitespace_nowrap()
@@ -1753,8 +1765,8 @@ impl ShaleRootView {
                                     .tab_index(0)
                                     .tab_stop(true)
                                     .cursor_pointer()
-                                    .h(px(24.))
-                                    .max_w(px(96.))
+                                    .h(ui.px(24.))
+                                    .max_w(ui.px(96.))
                                     .px(px(6.))
                                     .py(px(2.))
                                     .rounded_md()
@@ -1787,7 +1799,7 @@ impl ShaleRootView {
                                     }))
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .text_size(ui.px(10.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .font_family(mono.clone())
                                             .font_features(tabular_mono_features())
@@ -1826,7 +1838,7 @@ impl ShaleRootView {
                                         .id("composer-token-estimate")
                                         .test_support()
                                         .aria_label(label.clone())
-                                        .text_size(px(11.))
+                                        .text_size(ui.px(11.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .font_family(mono.clone())
                                         .font_features(tabular_mono_features())
@@ -1845,7 +1857,7 @@ impl ShaleRootView {
                                     .tab_index(0)
                                     .cursor_pointer()
                                     .tab_stop(true)
-                                    .size(px(28.))
+                                    .size(ui.px(28.))
                                     .rounded_md()
                                     .bg(p.foreground)
                                     .hover(|s| s.opacity(0.88))
@@ -1877,7 +1889,7 @@ impl ShaleRootView {
                                     .tab_index(0)
                                     .cursor_pointer()
                                     .tab_stop(true)
-                                    .size(px(28.))
+                                    .size(ui.px(28.))
                                     .rounded_md()
                                     .bg(if has_sendable {
                                         p.foreground
@@ -1922,13 +1934,13 @@ impl ShaleRootView {
                     .gap(px(12.))
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(ui.px(11.5))
                             .text_color(p.muted_foreground)
                             .child(label),
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(ui.px(11.5))
                             .font_family(mono.clone())
                             .font_features(tabular_mono_features())
                             .font_weight(FontWeight::MEDIUM)
@@ -1946,7 +1958,7 @@ impl ShaleRootView {
                 .id("context-budget-popover")
                 .test_support()
                 .aria_label("Context budget breakdown")
-                .w(px(280.))
+                .w(ui.px(280.))
                 .ml_auto()
                 .p(px(10.))
                 .gap(px(5.))
@@ -1964,14 +1976,14 @@ impl ShaleRootView {
                         .border_color(p.border_subtle)
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(ui.px(11.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.foreground)
                                 .child("CONTEXT WINDOW BREAKDOWN"),
                         )
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(ui.px(11.))
                                 .font_family(mono.clone())
                                 .font_features(tabular_mono_features())
                                 .text_color(p.tertiary)

@@ -26,11 +26,16 @@ use crate::state::{
     format_global_shortcut_display, sanitized_export_filename,
 };
 use crate::theme::{
-    ShaleFocusRingExt as _, ShalePalette, apply_zed_theme_json, builtin_all_themes,
+    ShaleFocusRingExt as _, ShalePalette, UiFontScale, apply_zed_theme_json, builtin_all_themes,
     core_rgba_to_hsla, format_number, format_usd, kbd_chip, platform_shortcut, provider_dot,
-    provider_dot_color, tabular_mono_features,
+    provider_dot_color, scaled_ui_px, tabular_mono_features,
 };
 use crate::views::{McpExternalImportSource, McpFormTransport, ShaleRootView, keyed_focus_handle};
+
+/// Returns the width of the Settings navigation column at `100%` zoom.
+fn settings_nav_width(compact_nav: bool) -> f32 {
+    if compact_nav { 164.0 } else { 196.0 }
+}
 
 impl ShaleRootView {
     pub(crate) fn render_settings(
@@ -42,9 +47,10 @@ impl ShaleRootView {
         let active_tab = self.state.settings_tab;
         let vw: f32 = window.viewport_size().width.into();
         let compact_nav = vw < 1100.0;
+        let ui = UiFontScale::from_app(cx);
 
         let mut nav = v_flex()
-            .w(px(if compact_nav { 164. } else { 196. }))
+            .w(ui.px(settings_nav_width(compact_nav)))
             .h_full()
             .flex_shrink_0()
             .bg(p.surface)
@@ -57,7 +63,7 @@ impl ShaleRootView {
                     .px(px(10.))
                     .pt(px(6.))
                     .pb(px(10.))
-                    .text_size(px(11.))
+                    .text_size(ui.px(11.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.tertiary)
                     .whitespace_nowrap()
@@ -84,7 +90,7 @@ impl ShaleRootView {
                     .aria_label(tab.label())
                     .relative()
                     .cursor_pointer()
-                    .h(px(30.))
+                    .h(ui.px(30.))
                     .px(px(10.))
                     .rounded(px(6.))
                     .when(selected, |this| {
@@ -111,9 +117,9 @@ impl ShaleRootView {
                             div()
                                 .absolute()
                                 .left_0()
-                                .top(px(6.))
+                                .top(ui.px(6.))
                                 .w(px(3.))
-                                .h(px(18.))
+                                .h(ui.px(18.))
                                 .rounded_full()
                                 .bg(p.primary),
                         )
@@ -125,7 +131,7 @@ impl ShaleRootView {
                     }))
                     .child(
                         div()
-                            .text_size(px(13.))
+                            .text_size(ui.px(13.))
                             .whitespace_nowrap()
                             .truncate()
                             .child(tab.label()),
@@ -197,7 +203,8 @@ impl ShaleRootView {
             crate::motion::SIDEBAR_EXPANDED_WIDTH
         };
         let compact_nav = vw < 1100.0;
-        let nav_w = if compact_nav { 164.0 } else { 196.0 };
+        let nav_w: f32 =
+            scaled_ui_px(settings_nav_width(compact_nav), self.state.ui_font_scale).into();
         let pad_w = if compact_nav { 40.0 } else { 64.0 };
         (vw - sidebar_w - nav_w - pad_w).clamp(240.0, 880.0)
     }
@@ -1839,7 +1846,7 @@ impl ShaleRootView {
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(p.muted_foreground)
-                                    .child("Scales sidebar, navigation, prose, code, and controls (85%–140%)."),
+                                    .child("Scales the title bar, sidebar, Settings navigation, messages, tool calls, composer, and buttons (85%–140%). Diagrams keep their drawn size."),
                             ),
                     )
                     .child(
@@ -4505,7 +4512,7 @@ impl ShaleRootView {
                                             .text_size(px(12.))
                                             .text_color(p.muted_foreground)
                                             .child(format!(
-                                                "Scale sidebar, prose, and code size live ({} / {} / {}).",
+                                                "Same zoom as UI Zoom in Appearance: title bar, sidebar, Settings navigation, messages, composer, and buttons ({} / {} / {}).",
                                                 platform_shortcut("⌘+", "Ctrl++"),
                                                 platform_shortcut("⌘-", "Ctrl+-"),
                                                 platform_shortcut("⌘0", "Ctrl+0"),

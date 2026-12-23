@@ -14,7 +14,7 @@ use gpui_kit::{
 use crate::motion::render_streaming_caret;
 use crate::state::{AppMode, SettingsTab};
 use crate::theme::{
-    ShalePalette, kbd_chip, platform_shortcut, provider_dot, shale_strata_mark,
+    ShalePalette, UiFontScale, kbd_chip, platform_shortcut, provider_dot, shale_strata_mark,
     tabular_mono_features,
 };
 use crate::views::ShaleRootView;
@@ -400,6 +400,7 @@ impl ShaleRootView {
                                                 p,
                                                 self.state.prose_size_px,
                                                 self.state.line_height,
+                                                UiFontScale::from_app(cx),
                                             ))
                                             .blockquote_style(build_blockquote_style(p))
                                             .selectable(true)

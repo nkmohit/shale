@@ -36,6 +36,7 @@ mod artifact_pane;
 mod chat;
 mod composer;
 mod cost_and_inspector;
+mod font_scaling;
 mod helpers;
 mod layout_and_chrome;
 mod overlays;
