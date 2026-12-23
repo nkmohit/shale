@@ -210,18 +210,21 @@ fn job_block(workflow: &str, job: &str) -> String {
     block.join("\n")
 }
 
-/// Returns the shell command in `block` that starts with `prefix`, with backslash
-/// continuation lines joined and whitespace collapsed.
-fn shell_command(block: &str, prefix: &str) -> String {
-    let joined = block.replace("\\\n", " ");
-    joined
+/// Returns every cargo command in `block`, in order, with backslash continuation
+/// lines joined and whitespace collapsed. Comments and step names are skipped.
+fn cargo_commands(block: &str) -> Vec<String> {
+    block
+        .replace("\\\n", " ")
         .lines()
-        .map(|line| line.trim().trim_start_matches("run: "))
-        .find(|line| line.starts_with(prefix))
-        .unwrap_or_else(|| panic!("missing command `{prefix}` in:\n{block}"))
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+        .map(|line| {
+            let line = line.trim();
+            let line = line.strip_prefix("- ").unwrap_or(line);
+            line.strip_prefix("run: ").unwrap_or(line)
+        })
+        .filter(|line| !line.starts_with('#') && !line.starts_with("name:"))
+        .filter(|line| line.split_whitespace().any(|word| word == "cargo"))
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
 }
 
 fn needs(block: &str) -> Vec<String> {
