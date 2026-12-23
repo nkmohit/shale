@@ -4913,12 +4913,11 @@ impl ShaleRootView {
                 .into_any_element()
         } else {
             let count = warnings.len();
-            // The count is part of the key, so another import starts at the top.
+            // The count is part of the key, so the state always has the right length.
             let list_state = window
                 .use_keyed_state(("settings-import-warnings-list", count), cx, |_, _| {
-                    ListState::new(count, ListAlignment::Top, px(120.))
-                        // An estimate for rows that were not drawn yet.
-                        .with_uniform_item_height(px(36.))
+                    // One scroll event can move at most by the rows measured ahead.
+                    ListState::new(count, ListAlignment::Top, px(1000.))
                 })
                 .read(cx)
                 .clone();
@@ -4930,6 +4929,8 @@ impl ShaleRootView {
                 .w_full()
                 .h(px(160.))
                 .overflow_hidden()
+                // Otherwise the settings page scrolls together with the list.
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(
                     list(list_state.clone(), move |index, _, cx| {
                         view.read(cx)

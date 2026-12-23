@@ -661,7 +661,8 @@ fn chatgpt_import_card_lists_every_warning_and_scrolls_long_lists(cx: &mut TestA
     let mut state = demo_showcase_state();
     state.mode = AppMode::Settings;
     state.settings_tab = SettingsTab::Data;
-    let (handle, view, _commands) = mount_window(cx, state);
+    // Tall enough to show the whole import card, so the pointer can reach the list.
+    let (handle, view, _commands) = mount_window_with_size(cx, state, size(px(1440.), px(2400.)));
 
     cx.update_window(handle.into(), |_, window, cx| {
         let import_with_warnings =
@@ -700,10 +701,9 @@ fn chatgpt_import_card_lists_every_warning_and_scrolls_long_lists(cx: &mut TestA
 
         // A long list draws only the visible rows, and scrolling reaches the last one.
         import_with_warnings(300, window, cx);
-        scroll_settings_until_visible(window, "settings-import-warnings-scroll", cx);
         assert!(window.try_find("settings-import-warning-0").is_some());
         assert!(window.try_find("settings-import-warning-299").is_none());
-        for _ in 0..10 {
+        for _ in 0..20 {
             window.scroll(
                 "settings-import-warnings-scroll",
                 gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-5000.))),
