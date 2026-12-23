@@ -150,7 +150,7 @@ const RECOVERY_NOTICES_SETTING: &str = "startup.recovery_notices";
 /// after this point, or a window that nobody looked at, cannot hide it any more.
 fn record_notice(recovered: &Path, id: &str, notice: &DbRecoveryNotice) -> StoreResult<()> {
     let store = Store::open(recovered, Arc::new(MemorySecretStore::new()))?;
-    let mut notices = recorded_notices(&store)?;
+    let mut notices = recorded_notices(&store);
     notices.push(json!({ "id": id, "message": notice.notification_message() }));
     store.set_setting_json(RECOVERY_NOTICES_SETTING, &notices)?;
     // Only the main file is moved.
@@ -160,19 +160,21 @@ fn record_notice(recovered: &Path, id: &str, notice: &DbRecoveryNotice) -> Store
     Ok(())
 }
 
-fn recorded_notices(store: &Store) -> StoreResult<Vec<Value>> {
-    Ok(store
-        .get_setting_json(RECOVERY_NOTICES_SETTING)?
-        .unwrap_or_default())
+/// An unreadable value counts as empty, because the damage that is being repaired
+/// may have hit it and must not stop the recovery.
+fn recorded_notices(store: &Store) -> Vec<Value> {
+    match store.get_setting_json(RECOVERY_NOTICES_SETTING) {
+        Ok(notices) => notices.unwrap_or_default(),
+        Err(err) => {
+            tracing::warn!(error = %err, "could not read the database recovery notices");
+            Vec::new()
+        }
+    }
 }
 
 /// Returns the recoveries of this database that the user has not dismissed yet.
 pub(crate) fn pending_recovery_notices(store: &Store) -> Vec<StartupNotice> {
-    let recorded = recorded_notices(store).unwrap_or_else(|err| {
-        tracing::warn!(error = %err, "could not read the database recovery notices");
-        Vec::new()
-    });
-    recorded
+    recorded_notices(store)
         .iter()
         .filter_map(|notice| {
             Some(StartupNotice {

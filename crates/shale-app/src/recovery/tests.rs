@@ -415,6 +415,27 @@ fn the_notice_returns_at_every_start_until_it_is_dismissed() {
 }
 
 #[test]
+fn a_damaged_notice_does_not_stop_the_next_recovery() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("shale.db");
+    let store = Store::open(&db_path, Arc::new(MemorySecretStore::new())).expect("create");
+    store
+        .set_setting(RECOVERY_NOTICES_SETTING, "[{")
+        .expect("setting");
+    let exchange = Exchange::plan(&db_path).expect("plan");
+    drop(store);
+    let notice = DbRecoveryNotice {
+        original_path: db_path.clone(),
+        quarantine_path: exchange.kept_path(),
+        report_path: exchange.report_path(),
+        reason: "damaged".to_owned(),
+        salvage: SalvageReport::default(),
+    };
+    record_notice(&db_path, "id", &notice).expect("record");
+    assert_eq!(start(&db_path).expect("start").notices.len(), 1);
+}
+
+#[test]
 fn a_missing_database_next_to_a_kept_original_is_replaced_only_after_consent() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("shale.db");
