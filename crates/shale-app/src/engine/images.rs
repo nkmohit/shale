@@ -1120,7 +1120,9 @@ mod tests {
                 let side = largest_allowed_side(width, height, limits);
                 let (new_width, new_height) = scaled_dimensions(width, height, side);
                 assert!(limits.allows_dimensions(new_width, new_height), "{kind:?}");
-                assert!(side > width / 2, "{kind:?} {width}x{height} {side}");
+                // One percent more would be over the limit.
+                let (new_width, new_height) = scaled_dimensions(width, height, side + side / 100);
+                assert!(!limits.allows_dimensions(new_width, new_height), "{side}");
             }
         }
 
