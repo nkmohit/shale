@@ -1,5 +1,6 @@
 //! The part of the export card that shares a conversation as one HTML file.
 
+use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -76,6 +77,7 @@ impl ShaleRootView {
         v_flex()
             .id("settings-html-export")
             .test_support()
+            .role(AccessRole::Group)
             .aria_label("Share as a web page")
             .w_full()
             .pt(px(10.))
@@ -107,7 +109,7 @@ impl ShaleRootView {
                     note(count.clone())
                         .id("html-export-count")
                         .test_support()
-                        .aria_label(count),
+                        .a11y_static_text(count),
                 )
             })
             .child(

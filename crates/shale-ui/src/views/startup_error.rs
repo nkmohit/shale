@@ -13,6 +13,7 @@ use gpui_kit::{
 };
 
 use crate::theme::ShalePalette;
+use crate::views::a11y::AccessibleElementExt as _;
 
 /// Handler for a button in [`StartupErrorView`]. The view does no I/O itself.
 pub type StartupErrorAction = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -80,7 +81,7 @@ impl Render for StartupErrorView {
                             div()
                                 .id("startup-error-message")
                                 .test_support()
-                                .aria_label(self.message.clone())
+                                .a11y_static_text(self.message.clone())
                                 .child(self.message.clone()),
                         )
                         .when_some(self.log_hint.clone(), |this, hint| {
@@ -88,7 +89,7 @@ impl Render for StartupErrorView {
                                 div()
                                     .id("startup-error-log-path")
                                     .test_support()
-                                    .aria_label(hint.clone())
+                                    .a11y_static_text(hint.clone())
                                     .text_size(px(12.))
                                     .text_color(p.muted_foreground)
                                     .child(hint),

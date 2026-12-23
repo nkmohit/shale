@@ -38,6 +38,7 @@ use shale_core::mermaid::{
 
 use crate::theme::{ShalePalette, tabular_mono_features};
 use crate::views::ShaleRootView;
+use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::model_markdown::model_markdown;
 use crate::views::thread::{
     build_blockquote_style, build_markdown_style_with_typography, code_block_actions_with_pane,
@@ -854,9 +855,9 @@ fn render_math_display_card(
     };
     let parsed = typeset.then(|| cached_parse_latex_detailed(trimmed));
     let label_suffix = progress.label_suffix();
-    let aria_label = match &parsed {
-        Some(pm) => format!("Math{label_suffix}: {}", pm.unicode_label),
-        None => format!("Math{label_suffix}: {trimmed}"),
+    let formula_text = match &parsed {
+        Some(pm) => pm.unicode_label.clone(),
+        None => SharedString::from(trimmed.to_owned()),
     };
 
     let card_id: SharedString = format!("math-card-r{row_ix}-b{block_idx}").into();
@@ -888,8 +889,9 @@ fn render_math_display_card(
 
     v_flex()
         .id(card_id)
+        .role(AccessRole::Group)
         .test_support()
-        .aria_label(aria_label)
+        .aria_label(format!("Math formula{label_suffix}"))
         .w_full()
         .rounded(px(8.))
         .bg(p.surface)
@@ -951,6 +953,8 @@ fn render_math_display_card(
                 .id(SharedString::from(format!(
                     "math-scroll-r{row_ix}-b{block_idx}"
                 )))
+                .test_support()
+                .a11y_static_text(formula_text)
                 .w_full()
                 .overflow_x_scroll()
                 .px(px(20.))
@@ -977,7 +981,7 @@ fn render_unterminated_source(
     div()
         .id(SharedString::from(format!("source-{id_suffix}")))
         .test_support()
-        .aria_label(source.clone())
+        .a11y_static_text(source.clone())
         .w_full()
         .px(px(14.))
         .py(px(10.))
@@ -1549,6 +1553,7 @@ pub(crate) fn render_mermaid_diagram_card_with_id_suffix(
 
     v_flex()
         .id(card_id)
+        .role(AccessRole::Group)
         .test_support()
         .aria_label(format!("Mermaid {kind_label} ({stats_label})"))
         .w_full()
@@ -1617,7 +1622,7 @@ pub(crate) fn render_mermaid_diagram_card_with_id_suffix(
                                 div()
                                     .id(scroll_hint_id)
                                     .test_support()
-                                    .aria_label("Scroll horizontally to view full diagram")
+                                    .a11y_static_text("Scroll horizontally to view full diagram")
                                     .px(px(6.))
                                     .py(px(1.))
                                     .rounded(px(4.))
@@ -1662,6 +1667,7 @@ fn render_mermaid_fallback_card(
 ) -> impl IntoElement {
     v_flex()
         .id(card_id)
+        .role(AccessRole::Group)
         .test_support()
         .aria_label(subtitle.clone())
         .w_full()
@@ -1941,7 +1947,7 @@ fn render_mermaid_canvas(
                     "mermaid-group-{id_suffix}-{g_idx}"
                 )))
                 .test_support()
-                .aria_label(group.title.clone())
+                .a11y_static_text(group.title.clone())
                 .absolute()
                 .left(px(group.x * scale))
                 .top(px(group.y * scale))
@@ -1982,7 +1988,7 @@ fn render_mermaid_canvas(
                     "mermaid-node-{id_suffix}-{n_idx}"
                 )))
                 .test_support()
-                .aria_label("Start state")
+                .a11y_static_text("Start state")
                 .absolute()
                 .left(px(nx))
                 .top(px(ny))
@@ -1998,7 +2004,7 @@ fn render_mermaid_canvas(
                     "mermaid-node-{id_suffix}-{n_idx}"
                 )))
                 .test_support()
-                .aria_label("End state")
+                .a11y_static_text("End state")
                 .absolute()
                 .left(px(nx))
                 .top(px(ny))
@@ -2026,7 +2032,7 @@ fn render_mermaid_canvas(
                     "mermaid-node-{id_suffix}-{n_idx}"
                 )))
                 .test_support()
-                .aria_label(node.label.clone())
+                .a11y_static_text(node.label.clone())
                 .absolute()
                 .left(px(nx))
                 .top(px(ny))
@@ -2063,7 +2069,7 @@ fn render_mermaid_canvas(
                         "mermaid-node-{id_suffix}-{n_idx}"
                     )))
                     .test_support()
-                    .aria_label(node.label.clone())
+                    .a11y_static_text(node.label.clone())
                     .absolute()
                     .left(px(nx))
                     .top(px(ny))

@@ -9,10 +9,11 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Disableable as _, Icon, IconName, h_flex, v_flex};
 use gpui_kit::{
     App, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    SharedString, Styled as _, Window, div, px,
 };
 
 use crate::theme::ShalePalette;
+use crate::views::a11y::AccessibleElementExt as _;
 
 /// Handler for a button in [`DamagedDatabaseView`]. The view does no I/O itself.
 pub type DamagedDatabaseAction = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -129,7 +130,7 @@ impl Render for DamagedDatabaseView {
                             div()
                                 .id("damaged-database-message")
                                 .test_support()
-                                .aria_label(self.message.clone())
+                                .a11y_static_text(self.message.clone())
                                 .child(self.message.clone()),
                         )
                         .child(

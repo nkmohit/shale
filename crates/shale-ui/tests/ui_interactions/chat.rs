@@ -1,6 +1,23 @@
 use super::helpers::*;
 use super::*;
 
+/// What a card says. The formula of a math card is a text of its own inside the card, because
+/// it can be too long for a name.
+fn math_card_text(window: &gpui_kit::Window, card_id: &'static str) -> Option<String> {
+    let name = window.find(card_id).label()?.to_owned();
+    let Some(suffix) = card_id.strip_prefix("math-card-") else {
+        return Some(name);
+    };
+    let formula = window.find(gpui_kit::SharedString::from(format!(
+        "math-scroll-{suffix}"
+    )));
+    Some(format!(
+        "{}: {}",
+        name.replace("Math formula", "Math"),
+        formula.label()?
+    ))
+}
+
 #[gpui_kit::test]
 fn branch_switcher_emits_command_and_updates_active_path(cx: &mut TestAppContext) {
     let (handle, view, commands) = mount_window(cx, demo_showcase_state());
@@ -342,11 +359,11 @@ fn native_math_boxes_stacked_labels_and_tags_render_without_raw_latex(cx: &mut T
         window.render_frame(cx);
 
         assert_eq!(
-            window.find("math-card-r2-b1").label(),
+            math_card_text(window, "math-card-r2-b1").as_deref(),
             Some("Math: P(A ∣ B) = 1/2 (1)")
         );
         assert_eq!(
-            window.find("math-card-r2-b3").label(),
+            math_card_text(window, "math-card-r2-b3").as_deref(),
             Some("Math: (x + y)ₙ =ᵈᵉᶠ (a + b)ᵐ →_gᶠ \\customcmd z")
         );
     })
@@ -3610,7 +3627,10 @@ fn unclosed_math_and_mermaid_cards_stop_streaming_when_the_reply_stops(cx: &mut 
         let (handle, view, conversation_id, message_id) = mount_streaming_reply(cx, content);
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            assert_eq!(window.find(card_id).label(), Some(streaming_label));
+            assert_eq!(
+                math_card_text(window, card_id).as_deref(),
+                Some(streaming_label)
+            );
 
             view.update(cx, |v, cx| {
                 v.apply_core_event(
@@ -3627,8 +3647,7 @@ fn unclosed_math_and_mermaid_cards_stop_streaming_when_the_reply_stops(cx: &mut 
                 );
             });
             window.render_frame(cx);
-            let card = window.find(card_id);
-            let label = card.label().expect("card label");
+            let label = math_card_text(window, card_id).expect("card label");
             assert!(!label.contains("streaming"), "{label:?}");
             for part in stopped_parts {
                 assert!(label.contains(part), "{label:?} must contain {part:?}");
@@ -3694,7 +3713,11 @@ fn text_after_an_unclosed_block_stays_readable_when_the_reply_ends(cx: &mut Test
             });
             window.render_frame(cx);
             let shown = window.find(id);
-            assert_eq!(shown.label(), Some(expected.as_str()), "{content:?}");
+            assert_eq!(
+                math_card_text(window, id).as_deref(),
+                Some(expected.as_str()),
+                "{content:?}"
+            );
             let height: f32 = shown.bounds().size.height.into();
             assert!(height > 0., "{content:?}");
         })

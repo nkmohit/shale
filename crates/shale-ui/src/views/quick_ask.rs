@@ -21,6 +21,7 @@ use crate::theme::{
     shale_strata_mark, tabular_mono_features,
 };
 use crate::views::ShaleRootView;
+use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::model_markdown::model_markdown;
 use crate::views::thread::{
     build_blockquote_style, build_markdown_style_with_typography, code_block_copy_actions,
@@ -124,6 +125,7 @@ impl ShaleRootView {
 
         v_flex()
             .id("shale-quick-ask-card")
+            .role(AccessRole::Dialog)
             .test_support()
             .aria_label("Quick Ask")
             .w_full()
@@ -165,6 +167,8 @@ impl ShaleRootView {
                     .child(
                         div()
                             .id("quick-ask-model-chip")
+                            .role(AccessRole::Button)
+                            .aria_expanded(model_picker_open)
                             .test_support()
                             .aria_label(format!("Quick Ask model: {model_label}"))
                             .cursor_pointer()
@@ -222,6 +226,7 @@ impl ShaleRootView {
                 this.child(
                     h_flex()
                         .id("quick-ask-missing-key-warning")
+                        .role(AccessRole::Group)
                         .test_support()
                         .aria_label(format!("{provider_label} has no API key configured"))
                         .w_full()
@@ -330,6 +335,8 @@ impl ShaleRootView {
                     list = list.child(
                         div()
                             .id(SharedString::from(format!("quick-ask-model-option-{idx}")))
+                            .role(AccessRole::ListBoxOption)
+                            .aria_selected(is_selected)
                             .test_support()
                             .aria_label(format!("{} · {}", opt.display_name, opt.provider_label))
                             .cursor_pointer()
@@ -410,6 +417,7 @@ impl ShaleRootView {
                 this.child(
                     v_flex()
                         .id("quick-ask-model-picker")
+                        .role(AccessRole::ListBox)
                         .test_support()
                         .aria_label("Quick Ask model picker")
                         .w_full()
@@ -488,6 +496,7 @@ impl ShaleRootView {
                                     el.child(
                                         h_flex()
                                             .id("quick-ask-error")
+                                            .a11y_static_text(err.clone())
                                             .test_support()
                                             .gap(px(8.))
                                             .px(px(10.))
@@ -538,6 +547,7 @@ impl ShaleRootView {
                                     el.child(
                                         div()
                                             .id("quick-ask-streaming-placeholder")
+                                            .a11y_static_text("Thinking…")
                                             .test_support()
                                             .text_size(px(13.))
                                             .text_color(p.muted_foreground)
@@ -700,7 +710,6 @@ impl ShaleRootView {
         div()
             .id("shale-quick-ask-overlay")
             .test_support()
-            .aria_label("Quick Ask overlay")
             .size_full()
             .bg(p.overlay_backdrop())
             .flex()

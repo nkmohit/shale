@@ -14,6 +14,7 @@ use shale_core::NotificationLevel;
 use crate::state::relative_time_short;
 use crate::theme::{ShalePalette, kbd_chip, popover_shadow, tabular_mono_features};
 use crate::views::ShaleRootView;
+use crate::views::a11y::AccessibleElementExt as _;
 use crate::views::toast::notification_level_style;
 
 /// Distance scrolled by one Up or Down key press.
@@ -104,8 +105,7 @@ impl ShaleRootView {
                 div()
                     .id("notification-history-empty")
                     .test_support()
-                    .role(Role::Label)
-                    .aria_label("No notifications yet")
+                    .a11y_static_text("No notifications yet")
                     .p(px(18.))
                     .text_size(px(12.5))
                     .text_color(p.muted_foreground)
@@ -128,8 +128,8 @@ impl ShaleRootView {
                     .test_support()
                     .role(Role::ListItem)
                     .aria_label(SharedString::from(format!(
-                        "{level}, {}{times}: {}, {age}",
-                        entry.title, entry.message
+                        "{level}, {}{times}, {age}",
+                        entry.title
                     )))
                     .w_full()
                     .flex_shrink_0()
@@ -159,6 +159,8 @@ impl ShaleRootView {
                             )
                             .child(
                                 div()
+                                    .id(("notification-history-message", ix))
+                                    .a11y_static_text(entry.message.clone())
                                     .text_size(px(12.))
                                     .line_height(px(17.))
                                     .text_color(p.muted_foreground)

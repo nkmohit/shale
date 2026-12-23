@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::chart::BarChart;
@@ -283,6 +284,7 @@ impl ShaleRootView {
                 div()
                     .id("usage-unknown-cost-note")
                     .test_support()
+                    .role(AccessRole::Group)
                     .aria_label("Requests with unknown cost")
                     .child(note(unknown_cost_note(unpriced, has_known_spend))),
             )
@@ -314,7 +316,7 @@ fn render_chart(
     div()
         .id("usage-chart")
         .test_support()
-        .aria_label(summary.clone())
+        .a11y_static_text(summary)
         .h(px(170.))
         .w_full()
         .child(
@@ -323,7 +325,6 @@ fn render_chart(
                     "usage-chart-{}",
                     period.chip_label()
                 )))
-                .accessibility_label(summary)
                 // Settings render often, and spend figures should not move by themselves.
                 .appear(false)
                 .band(|bar: &UsageBar| bar.label.clone())

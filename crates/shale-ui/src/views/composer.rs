@@ -15,7 +15,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     ClickEvent, Context, FocusHandle, Focusable as _, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Role, SharedString, Styled as _, Window, div, prelude::*, px,
+    IntoElement, ParentElement as _, SharedString, Styled as _, Window, div, prelude::*, px,
     relative,
 };
 
@@ -30,6 +30,7 @@ use crate::theme::{
     format_usd, kbd_chip, platform_shortcut, popover_shadow, provider_dot, tabular_mono_features,
     text_tooltip,
 };
+use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::attachments::{PictureSize, attachment_icon, composer_picture, render_picture};
 use crate::views::provider_setup::ProviderSetupTarget;
 use crate::views::rich_blocks::uuid_element_key;
@@ -325,7 +326,9 @@ pub(super) fn confirm_banner(
 ) -> impl IntoElement + use<> {
     h_flex()
         .id(SharedString::from(format!("{prefix}-banner")))
+        .role(AccessRole::Group)
         .test_support()
+        .aria_label("Confirm the cost")
         .w_full()
         .px(px(12.))
         .py(px(6.))
@@ -340,7 +343,7 @@ pub(super) fn confirm_banner(
             div()
                 .id(SharedString::from(format!("{prefix}-question")))
                 .test_support()
-                .aria_label(question.clone())
+                .a11y_static_text(question.clone())
                 .flex_1()
                 .min_w_0()
                 .text_size(px(11.5))
@@ -413,6 +416,7 @@ impl ShaleRootView {
         h_flex()
             .id("composer-folder-proposal")
             .test_support()
+            .role(AccessRole::Group)
             .aria_label(message.clone())
             .px(px(12.))
             .py(px(6.))
@@ -689,6 +693,8 @@ impl ShaleRootView {
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("slash-cmd-{idx}")))
+                        .role(AccessRole::ListBoxOption)
+                        .aria_selected(is_sel)
                         .test_support()
                         .aria_label(cmd_name.clone())
                         .relative()
@@ -785,6 +791,7 @@ impl ShaleRootView {
 
             v_flex()
                 .id("shale-slash-menu")
+                .role(AccessRole::ListBox)
                 .test_support()
                 .aria_label("Slash commands")
                 .w_full()
@@ -990,6 +997,8 @@ impl ShaleRootView {
                     list = list.child(
                         div()
                             .id(SharedString::from(format!("mention-item-{idx}")))
+                            .role(AccessRole::ListBoxOption)
+                            .aria_selected(is_sel)
                             .test_support()
                             .aria_label(primary_label.clone())
                             .relative()
@@ -1076,6 +1085,7 @@ impl ShaleRootView {
 
             v_flex()
                 .id("shale-mention-menu")
+                .role(AccessRole::ListBox)
                 .test_support()
                 .aria_label("Context mentions")
                 .w_full()
@@ -1330,6 +1340,7 @@ impl ShaleRootView {
                 h_flex()
                     .id("composer-delete-message-banner")
                     .test_support()
+                    .role(AccessRole::Group)
                     .aria_label(question.clone())
                     .px(px(12.))
                     .py(px(6.))
@@ -1381,7 +1392,7 @@ impl ShaleRootView {
                 div()
                     .id("composer-image-notice")
                     .test_support()
-                    .aria_label(notice.clone())
+                    .a11y_static_text(notice.clone())
                     .px(px(12.))
                     .py(px(6.))
                     .border_b_1()
@@ -1410,6 +1421,7 @@ impl ShaleRootView {
                     chip_row.child(
                         h_flex()
                             .id(SharedString::from(format!("composer-knowledge-{idx}")))
+                            .a11y_toggle_button(enabled)
                             .test_support()
                             .aria_label(pill_text.clone())
                             .track_focus(&chip_focus)
@@ -1462,12 +1474,14 @@ impl ShaleRootView {
                     );
             }
             for (idx, pending_url) in pending_fetches.into_iter().enumerate() {
+                // The rest of the address may hold a token, so only the visible part is exposed.
                 let short_url: String = pending_url.chars().take(36).collect();
+                let pending_label = SharedString::from(format!("Fetching {short_url}…"));
                 chip_row = chip_row.child(
                     h_flex()
                         .id(SharedString::from(format!("composer-pending-url-{idx}")))
                         .test_support()
-                        .aria_label(format!("Fetching {pending_url}"))
+                        .a11y_static_text(pending_label.clone())
                         .h(px(24.))
                         .px(px(8.))
                         .gap(px(6.))
@@ -1485,7 +1499,7 @@ impl ShaleRootView {
                                 .font_family(mono.clone())
                                 .text_color(p.primary_on_tint)
                                 .whitespace_nowrap()
-                                .child(format!("Fetching {short_url}…")),
+                                .child(pending_label),
                         ),
                 );
             }
@@ -1536,8 +1550,9 @@ impl ShaleRootView {
                 chip_row = chip_row.child(
                     h_flex()
                         .id(SharedString::from(format!("composer-att-{idx}")))
+                        .role(AccessRole::Button)
+                        .aria_expanded(is_previewed)
                         .test_support()
-                        .role(Role::Button)
                         .aria_label(chip_label)
                         .when(is_unsupported, |chip| {
                             chip.tooltip(text_tooltip("The selected model does not accept images"))
@@ -1629,8 +1644,9 @@ impl ShaleRootView {
                             this.child(
                                 div()
                                     .id(SharedString::from(format!("expand-att-{idx}")))
+                                    .role(AccessRole::Button)
                                     .test_support()
-                                    .aria_label("Expand inline")
+                                    .aria_label(format!("Expand {} inline", att.name))
                                     .tooltip(text_tooltip("Expand snippet inline into composer"))
                                     .cursor_pointer()
                                     .h(MIN_POINTER_TARGET)
@@ -1654,6 +1670,7 @@ impl ShaleRootView {
                         .child(
                             div()
                                 .id(SharedString::from(format!("remove-att-{idx}")))
+                                .role(AccessRole::Button)
                                 .test_support()
                                 .aria_label(remove_label)
                                 .track_focus(&remove_focus)
@@ -1717,7 +1734,7 @@ impl ShaleRootView {
                     div()
                         .id("composer-image-total")
                         .test_support()
-                        .aria_label(label.clone())
+                        .a11y_static_text(label.clone())
                         .px(px(4.))
                         .text_size(px(11.))
                         .font_family(mono.clone())
@@ -1744,7 +1761,7 @@ impl ShaleRootView {
                     h_flex()
                         .id("composer-tools-not-sent-chip")
                         .test_support()
-                        .aria_label(notice.clone())
+                        .a11y_static_text(notice.clone())
                         .min_w_0()
                         .max_w_full()
                         .px(px(7.))
@@ -1786,9 +1803,9 @@ impl ShaleRootView {
             card = card.child(
                 v_flex()
                     .id("composer-att-preview")
-                    .test_support()
-                    .role(Role::Group)
+                    .role(AccessRole::Group)
                     .aria_label(format!("Preview of {}", att.name))
+                    .test_support()
                     .mx(px(12.))
                     .mt(px(8.))
                     .p(px(8.))
@@ -1874,6 +1891,7 @@ impl ShaleRootView {
                     h_flex()
                         .id(SharedString::from(format!("failed-send-{idx}")))
                         .test_support()
+                        .role(AccessRole::Group)
                         .aria_label(format!("Message not sent: {summary}"))
                         .w_full()
                         .px(px(10.))
@@ -1938,7 +1956,7 @@ impl ShaleRootView {
                 div()
                     .id("composer-draft-model")
                     .test_support()
-                    .aria_label(notice.clone())
+                    .a11y_static_text(notice.clone())
                     .w_full()
                     .px(px(10.))
                     .py(px(6.))
@@ -2008,6 +2026,7 @@ impl ShaleRootView {
             card = card.child(
                 h_flex()
                     .id("shale-prompt-var-bar")
+                    .role(AccessRole::Group)
                     .test_support()
                     .aria_label(format!(
                         "Fill template variables for {}",
@@ -2076,6 +2095,7 @@ impl ShaleRootView {
                 let mut row = h_flex()
                     .id("prompt-var-suggestions")
                     .test_support()
+                    .role(AccessRole::ListBox)
                     .aria_label("Argument suggestions")
                     .w_full()
                     .px(px(10.))
@@ -2092,6 +2112,8 @@ impl ShaleRootView {
                         div()
                             .id(SharedString::from(format!("prompt-var-suggestion-{idx}")))
                             .test_support()
+                            .role(AccessRole::ListBoxOption)
+                            .aria_selected(is_sel)
                             .aria_label(value.clone())
                             .cursor_pointer()
                             .max_w(px(220.))
@@ -2120,6 +2142,7 @@ impl ShaleRootView {
                 h_flex()
                     .id("composer-template-hint")
                     .test_support()
+                    .role(AccessRole::Group)
                     .aria_label(hint.clone())
                     .w_full()
                     .px(px(12.))
@@ -2149,6 +2172,7 @@ impl ShaleRootView {
             .child(
                 div()
                     .id("composer-input-wrap")
+                    .role(AccessRole::Group)
                     // Lets `register_keybindings` target this input and no other.
                     .key_context("ShaleComposer")
                     .test_support()
@@ -2197,6 +2221,7 @@ impl ShaleRootView {
                             .child(
                                 div()
                                     .id("composer-attach-btn")
+                                    .role(AccessRole::Button)
                                     .test_support()
                                     .aria_label("Attach file")
                                     .tooltip(text_tooltip(format!(
@@ -2232,6 +2257,11 @@ impl ShaleRootView {
                             .child(
                                 div()
                                     .id("composer-model-picker")
+                                    .role(AccessRole::Button)
+                                    .aria_expanded(
+                                        self.state.model_picker_target
+                                            == Some(crate::state::ModelPickerTarget::ActiveChat),
+                                    )
                                     .test_support()
                                     .aria_label(format!("Active model: {model_label}"))
                                     .tooltip(text_tooltip(format!(
@@ -2293,6 +2323,7 @@ impl ShaleRootView {
                             .child(
                                 div()
                                     .id("composer-preset-pill")
+                                    .role(AccessRole::Button)
                                     .test_support()
                                     .aria_label(format!("Preset: {preset_name}"))
                                     .track_focus(&preset_pill_focus)
@@ -2329,7 +2360,7 @@ impl ShaleRootView {
                             .child(
                                 div()
                                     .id("composer-mcp-toggle")
-                                    .role(gpui_kit::Role::Button)
+                                    .a11y_toggle_button(mcp_enabled)
                                     .test_support()
                                     .aria_label(mcp_label.clone())
                                     .tooltip(text_tooltip(mcp_label))
@@ -2416,6 +2447,7 @@ impl ShaleRootView {
                                 this.child(
                                     div()
                                         .id("composer-knowledge-toggle")
+                                        .a11y_toggle_button(active_rag)
                                         .test_support()
                                         .aria_label(if active_rag {
                                             format!(
@@ -2583,6 +2615,7 @@ impl ShaleRootView {
                                 this.child(
                                     div()
                                         .id("composer-compact-branch-chip")
+                                        .role(AccessRole::Button)
                                         .test_support()
                                         .aria_label("Compact branch")
                                         .track_focus(&compact_chip_focus)
@@ -2626,6 +2659,8 @@ impl ShaleRootView {
                             .child(
                                 v_flex()
                                     .id("composer-context-gauge")
+                                    .role(AccessRole::Button)
+                                    .aria_expanded(self.state.context_budget_popover_open)
                                     .test_support()
                                     .aria_label(gauge_aria)
                                     .track_focus(&gauge_focus)
@@ -2702,7 +2737,7 @@ impl ShaleRootView {
                                     div()
                                         .id("composer-token-estimate")
                                         .test_support()
-                                        .aria_label(label.clone())
+                                        .a11y_static_text(label.clone())
                                         .text_size(px(11.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .font_family(mono.clone())
@@ -2716,6 +2751,7 @@ impl ShaleRootView {
                             .child(if is_streaming {
                                 div()
                                     .id("composer-stop-btn")
+                                    .role(AccessRole::Button)
                                     .test_support()
                                     .aria_label("Stop generation")
                                     .track_focus(&send_stop_focus)
@@ -2748,6 +2784,7 @@ impl ShaleRootView {
                             } else {
                                 div()
                                     .id("composer-send-btn")
+                                    .role(AccessRole::Button)
                                     .test_support()
                                     .aria_label("Send message")
                                     .track_focus(&send_stop_focus)
@@ -2816,6 +2853,7 @@ impl ShaleRootView {
             };
             v_flex()
                 .id("context-budget-popover")
+                .role(AccessRole::Group)
                 .test_support()
                 .aria_label("Context budget breakdown")
                 .w(px(280.))
@@ -2917,6 +2955,8 @@ impl ShaleRootView {
 
         v_flex()
             .id("shale-composer")
+            .role(AccessRole::Group)
+            .aria_label("Message composer")
             .test_support()
             // Clicks on parts that are not focusable stay in the composer instead of moving focus to
             // the window root, where the approve and deny shortcuts are active.

@@ -42,6 +42,7 @@ use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, builtin_all_themes, kbd_chip, popover_shadow,
     provider_dot, tabular_mono_features,
 };
+use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::approval_keys::ApprovalKeyGuard;
 use crate::views::settings::settings_tab_icon;
 use crate::views::{ShaleRootView, approval_args, keyed_focus_handle};
@@ -1387,6 +1388,8 @@ impl ShaleRootView {
         // scroll to those. A plain block keeps their height where a flex column would shrink them.
         let mut list = div()
             .id("palette-results-scroll")
+            .role(AccessRole::ListBox)
+            .aria_label("Commands")
             .test_support()
             .w_full()
             .max_h(list_max_height)
@@ -1405,7 +1408,7 @@ impl ShaleRootView {
                 v_flex()
                     .id("palette-no-match-feedback")
                     .test_support()
-                    .aria_label("No matching command to run")
+                    .a11y_static_text("No matching command to run")
                     .mx(px(14.))
                     .my(px(14.))
                     .px(px(14.))
@@ -1443,7 +1446,7 @@ impl ShaleRootView {
                 v_flex()
                     .id("palette-empty-state")
                     .test_support()
-                    .aria_label("No matching commands")
+                    .a11y_static_text("No matching commands")
                     .py(px(28.))
                     .w_full()
                     .gap(px(4.))
@@ -1474,7 +1477,7 @@ impl ShaleRootView {
                                 "palette-group-header-{group_header_id}"
                             )))
                             .test_support()
-                            .aria_label(entry.group)
+                            .a11y_static_text(entry.group)
                             .px(px(14.))
                             .pt(if idx == 0 { px(4.) } else { px(10.) })
                             .pb(px(4.))
@@ -1498,6 +1501,9 @@ impl ShaleRootView {
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("palette-row-{idx}")))
+                        .role(AccessRole::ListBoxOption)
+                        .aria_selected(is_selected)
+                        .when(is_selected, |this| this.aria_active_descendant())
                         .test_support()
                         .aria_label(row_label)
                         .when_some(
@@ -1575,7 +1581,6 @@ impl ShaleRootView {
         div()
             .id("shale-command-palette")
             .test_support()
-            .aria_label("Command palette")
             .absolute()
             .inset_0()
             .bg(p.overlay_backdrop())
@@ -1596,6 +1601,8 @@ impl ShaleRootView {
             .child(
                 v_flex()
                     .id("palette-modal-card")
+                    .role(AccessRole::Dialog)
+                    .aria_label("Command palette")
                     .w_full()
                     .max_w(px(620.))
                     .mx(px(16.))
@@ -1771,7 +1778,7 @@ impl ShaleRootView {
             v_flex()
                 .id("model-picker-empty-state")
                 .test_support()
-                .aria_label("No matching models")
+                .a11y_static_text("No matching models")
                 .py(px(34.))
                 .w_full()
                 .gap(px(4.))
@@ -1862,7 +1869,6 @@ impl ShaleRootView {
         div()
             .id("model-picker-backdrop")
             .test_support()
-            .aria_label(heading.clone())
             .absolute()
             .inset_0()
             .bg(p.overlay_backdrop())
@@ -1883,6 +1889,7 @@ impl ShaleRootView {
             .child(
                 v_flex()
                     .id("model-picker-popover")
+                    .role(AccessRole::Dialog)
                     .test_support()
                     .aria_label(heading.clone())
                     .w_full()
@@ -2031,6 +2038,7 @@ impl ShaleRootView {
         let all_active = role_filter.is_none() && !has_code_only;
         let all_pill = div()
             .id("search-filter-all")
+            .a11y_toggle_button(all_active)
             .test_support()
             .track_focus(&all_focus)
             .tab_index(0)
@@ -2076,6 +2084,7 @@ impl ShaleRootView {
             let active = role_filter == Some(target);
             div()
                 .id(id)
+                .a11y_toggle_button(active)
                 .test_support()
                 .track_focus(focus)
                 .tab_index(0)
@@ -2120,6 +2129,7 @@ impl ShaleRootView {
 
         let code_pill = h_flex()
             .id("search-filter-has-code")
+            .a11y_toggle_button(has_code_only)
             .test_support()
             .track_focus(&code_focus)
             .tab_index(0)
@@ -2165,7 +2175,13 @@ impl ShaleRootView {
             )
             .child("Has Code");
 
-        let mut results = v_flex().w_full().p(px(8.)).gap(px(6.));
+        let mut results = v_flex()
+            .id("global-search-results")
+            .role(AccessRole::ListBox)
+            .aria_label("Search results")
+            .w_full()
+            .p(px(8.))
+            .gap(px(6.));
         let incomplete_notice = self.state.search_incomplete_notice();
         if hits.is_empty() && incomplete_notice.is_some() {
             // The notice stands in for "No matching messages found.", which may be untrue.
@@ -2174,6 +2190,7 @@ impl ShaleRootView {
                 div()
                     .id("search-no-matches")
                     .test_support()
+                    .a11y_static_text("No matching messages found.")
                     .py(px(32.))
                     .w_full()
                     .text_center()
@@ -2193,9 +2210,18 @@ impl ShaleRootView {
                     Role::System => "System",
                     Role::Tool => "Tool",
                 };
+                let snippet_text: String = parse_highlighted_snippet(&hit.snippet, &search_query)
+                    .into_iter()
+                    .map(|(text, _)| text)
+                    .collect();
+                let hit_description = format!("{role_label}: {snippet_text}");
                 results = results.child(
                     v_flex()
                         .id(SharedString::from(format!("search-hit-{idx}")))
+                        .role(AccessRole::ListBoxOption)
+                        .aria_description(hit_description)
+                        .aria_selected(is_selected)
+                        .when(is_selected, |this| this.aria_active_descendant())
                         .test_support()
                         .aria_label(hit.conversation_title.clone())
                         .relative()
@@ -2300,7 +2326,6 @@ impl ShaleRootView {
         div()
             .id("shale-global-search")
             .test_support()
-            .aria_label("Global search")
             .absolute()
             .inset_0()
             .bg(p.overlay_backdrop())
@@ -2321,6 +2346,8 @@ impl ShaleRootView {
             .child(
                 v_flex()
                     .id("global-search-card")
+                    .role(AccessRole::Dialog)
+                    .aria_label("Global search")
                     .w_full()
                     .max_w(px(740.))
                     .mx(px(16.))
@@ -2354,7 +2381,7 @@ impl ShaleRootView {
                                 div()
                                     .id("global-search-count")
                                     .test_support()
-                                    .aria_label(hits_count_label.clone())
+                                    .a11y_static_text(hits_count_label.clone())
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .font_family(mono)
@@ -2396,7 +2423,7 @@ impl ShaleRootView {
                         div()
                             .id("search-incomplete-notice")
                             .test_support()
-                            .aria_label(notice.clone())
+                            .a11y_static_text(notice.clone())
                             .px(px(14.))
                             .py(px(8.))
                             .text_size(px(12.))
@@ -2512,7 +2539,6 @@ impl ShaleRootView {
         div()
             .id("shale-keyboard-cheatsheet")
             .test_support()
-            .aria_label("Keyboard shortcuts")
             .absolute()
             .inset_0()
             .bg(p.overlay_backdrop())
@@ -2531,6 +2557,8 @@ impl ShaleRootView {
             .child(
                 v_flex()
                     .id("cheatsheet-modal-card")
+                    .role(AccessRole::Dialog)
+                    .aria_label("Keyboard shortcuts")
                     .test_support()
                     .w_full()
                     .max_w(px(680.))
@@ -2903,7 +2931,7 @@ fn render_model_picker_group(
             "model-picker-group-{group_idx}"
         )))
         .test_support()
-        .aria_label(format!("{} · {}", opt.provider_label, opt.status_label))
+        .a11y_static_text(format!("{} · {}", opt.provider_label, opt.status_label))
         .w_full()
         .h_full()
         .px(px(14.))
@@ -2972,6 +3000,8 @@ fn render_model_picker_option(
             }
         ))
         .aria_selected(is_highlighted)
+        .when(is_highlighted, |this| this.aria_active_descendant())
+        .when(is_active, |this| this.aria_description("Current model"))
         // Only visible rows exist, so assistive technology cannot count them itself.
         .aria_position_in_set(idx + 1)
         .aria_size_of_set(matches.len())

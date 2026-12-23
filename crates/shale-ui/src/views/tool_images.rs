@@ -9,6 +9,7 @@
 use std::io::Cursor;
 use std::sync::Arc;
 
+use crate::views::a11y::AccessRole;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, ImageSource, InteractiveElement as _, IntoElement,
     ObjectFit, ParentElement as _, Pixels, RenderImage, SharedString, Size,
@@ -306,6 +307,7 @@ pub(crate) fn render_tool_image(
             key.0, key.1
         )))
         .test_support()
+        .role(AccessRole::Image)
         .aria_label(label)
         .w(tile.width)
         .h(tile.height)

@@ -266,9 +266,10 @@ fn accessible_options(window: &gpui_kit::Window) -> Vec<(String, u64, u64, bool)
         .as_array()
         .expect("options in the list box")
         .iter()
-        .map(|child| {
-            let aria = &nodes[child.as_str().unwrap()]["aria"];
-            assert_eq!(aria["role"], "ListBoxOption");
+        .map(|child| &nodes[child.as_str().unwrap()]["aria"])
+        // The headings between the options are in the list as well.
+        .filter(|aria| aria["role"] == "ListBoxOption")
+        .map(|aria| {
             (
                 aria["label"].as_str().expect("label").to_owned(),
                 aria["position_in_set"].as_u64().expect("position"),
