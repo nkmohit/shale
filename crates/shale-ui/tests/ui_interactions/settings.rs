@@ -574,8 +574,9 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
         );
 
         // 4. Safe title-derived sanitized exports (never bare "conversation.md" / "conversation.json")
-        window.click("export-md-btn", cx);
-        window.click("export-json-btn", cx);
+        // A double click must export once, because a second export would leave a numbered copy.
+        window.double_click("export-md-btn", cx);
+        window.double_click("export-json-btn", cx);
     })
     .unwrap();
 
@@ -605,6 +606,11 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
         AppCommand::ExportConversation { format: shale_core::ExportFormat::Json, destination_path, overwrite_existing: false, .. }
         if destination_path == "gpui-virtualized-scroll-&-mcp-tools.json"
     )));
+    let exports = cmds
+        .iter()
+        .filter(|c| matches!(c, AppCommand::ExportConversation { .. }))
+        .count();
+    assert_eq!(exports, 2, "one export per double-clicked button");
 }
 
 #[gpui_kit::test]

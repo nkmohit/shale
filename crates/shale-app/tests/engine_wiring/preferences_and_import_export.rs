@@ -684,5 +684,36 @@ async fn exports_and_artifact_saves_never_replace_unconfirmed_files_491() {
     saved.sort();
     assert_eq!(saved, ["print(1)", "print(2)"]);
 
+    // 5. A title with characters that the file system rejects still exports. macOS refuses
+    // both of these; other systems accept the unassigned U+0378.
+    let title = "Trip\u{FFFF} plan \u{378}";
+    handle
+        .send(AppCommand::CreateConversation {
+            title: Some(title.into()),
+            folder_id: None,
+            preset_id: None,
+        })
+        .unwrap();
+    let conversation_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } if tree.conversation().title == title => {
+            Some(tree.conversation().id)
+        }
+        _ => None,
+    })
+    .await;
+    // The settings page sends the suggested name instead of an empty destination.
+    for destination_path in ["", "trip-plan-\u{378}.md"] {
+        handle
+            .send(AppCommand::ExportConversation {
+                conversation_id,
+                format: ExportFormat::Markdown,
+                destination_path: destination_path.into(),
+                overwrite_existing: false,
+            })
+            .unwrap();
+        let message = recv_success_message(&mut rx, "Export Complete").await;
+        assert!(message.contains("trip-plan"), "{message}");
+    }
+
     handle.shutdown();
 }

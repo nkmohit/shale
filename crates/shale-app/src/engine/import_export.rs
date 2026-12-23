@@ -66,6 +66,8 @@ pub(super) async fn handle_export_conversation(
         let written = if overwrite_existing && Path::new(destination_path.trim()).is_absolute() {
             write_private_file_atomic(&resolved, payload.as_bytes())?;
             resolved.clone()
+        } else if is_generated_export_name(&destination_path, &tree.conversation().title, format) {
+            write_generated_file(&resolved, "conversation", payload.as_bytes())?
         } else {
             write_private_file_unique(&resolved, payload.as_bytes())?
         };
@@ -98,10 +100,62 @@ pub(super) async fn handle_export_conversation(
     }
 }
 
-/// Explains a numbered file name in a success message. Empty if the requested name was free.
+/// Returns `true` if the export name comes from the title, not from the user. The settings
+/// page sends the default name as a bare name when the destination field is empty.
+fn is_generated_export_name(destination: &str, title: &str, format: ExportFormat) -> bool {
+    let destination = destination.trim();
+    destination.is_empty() || destination == sanitize_export_filename(title, format)
+}
+
+/// Writes a file whose name Shale generated, without replacing an existing file.
+///
+/// Some file systems reject names that are valid elsewhere. macOS, for example, refuses
+/// characters that are newer than its Unicode tables. The user did not choose the name, so
+/// this retries once with an ASCII name instead of failing.
+pub(super) fn write_generated_file(
+    target: &Path,
+    default_stem: &str,
+    contents: &[u8],
+) -> shale_store::StoreResult<PathBuf> {
+    match write_private_file_unique(target, contents) {
+        Err(err) if is_rejected_name_error(&err) => {
+            let name = target.file_name().unwrap_or_default().to_string_lossy();
+            let fallback = shale_core::ascii_fallback_file_name(&name, default_stem);
+            tracing::warn!(error = %err, "file system rejected a generated file name");
+            write_private_file_unique(target.with_file_name(fallback), contents)
+        }
+        result => result,
+    }
+}
+
+/// Returns `true` if the OS refused the file name itself, rather than the folder or disk.
+fn is_rejected_name_error(err: &shale_store::StoreError) -> bool {
+    use std::io::ErrorKind;
+    // `EILSEQ`, "Illegal byte sequence", has no `ErrorKind` of its own.
+    const ILLEGAL_BYTE_SEQUENCE: Option<i32> = if cfg!(target_os = "macos") {
+        Some(92)
+    } else if cfg!(target_os = "linux") {
+        Some(84)
+    } else {
+        None
+    };
+    let shale_store::StoreError::Io(err) = err else {
+        return false;
+    };
+    // Shale's own refusals, such as a symbolic link at the target, carry no OS error code.
+    err.raw_os_error().is_some_and(|code| {
+        matches!(
+            err.kind(),
+            ErrorKind::InvalidFilename | ErrorKind::InvalidInput
+        ) || Some(code) == ILLEGAL_BYTE_SEQUENCE
+    })
+}
+
+/// Explains a numbered file name in a success message. Empty if the requested name was free
+/// or was rejected by the file system.
 fn kept_existing_note(requested: &Path, written: &Path) -> String {
     match requested.file_name() {
-        Some(name) if requested != written => {
+        Some(name) if requested != written && requested.exists() => {
             format!(" (kept the existing file {})", Path::new(name).display())
         }
         _ => String::new(),
@@ -476,7 +530,7 @@ pub(super) fn dispatch_export_artifact(
         let res = tokio::task::spawn_blocking(move || {
             let base = default_export_dir(export_dir_override.as_deref());
             let target = base.join(&safe_name);
-            let written = write_private_file_unique(&target, content.as_bytes())?;
+            let written = write_generated_file(&target, "artifact", content.as_bytes())?;
             Ok::<_, shale_store::StoreError>((target, written))
         })
         .await;

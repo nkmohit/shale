@@ -10,9 +10,9 @@ const MAX_EXPORT_STEM_CHARS: usize = 60;
 
 /// Longest generated name, in UTF-8 bytes.
 ///
-/// Common file systems allow 255 bytes or UTF-16 units per name. Staying well below
-/// that leaves room for a ` (2)` suffix and for a reasonably deep folder.
-const MAX_FILE_NAME_BYTES: usize = 180;
+/// Most file systems allow 255 bytes or UTF-16 units per name, but eCryptfs home folders
+/// on Linux allow only 143 bytes. This leaves room there for `.json` and ` (9999)`.
+const MAX_FILE_NAME_BYTES: usize = 130;
 
 /// Longest text after the last dot, in bytes, that is still kept as an extension
 /// when a name has to be shortened.
@@ -22,6 +22,10 @@ const MAX_EXTENSION_BYTES: usize = 16;
 ///
 /// Also rejects invisible bidirectional formatting characters. They are legal, but
 /// they can make `report<RLO>fdp.exe` read as `reportexe.pdf`.
+///
+/// Unicode noncharacters are rejected because macOS refuses to create such names. macOS
+/// also refuses some unassigned code points, but which ones depends on its version, so
+/// file writers retry with [`ascii_fallback_file_name`] instead.
 pub(crate) fn is_portable_filename_char(ch: char) -> bool {
     !ch.is_control()
         && !matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
@@ -33,7 +37,10 @@ pub(crate) fn is_portable_filename_char(ch: char) -> bool {
                 | '\u{202A}'..='\u{202E}'
                 | '\u{2066}'..='\u{2069}'
                 | '\u{FEFF}'
+                | '\u{FDD0}'..='\u{FDEF}'
         )
+        // The last two code points of every plane are noncharacters.
+        && (ch as u32) & 0xFFFE != 0xFFFE
 }
 
 /// Derives a lowercase, dash-separated file name stem (no extension) from a
@@ -59,17 +66,30 @@ pub fn export_filename_stem(title: &str) -> Option<String> {
     let limit = stem
         .char_indices()
         .nth(MAX_EXPORT_STEM_CHARS)
-        .map_or(stem.len(), |(index, _)| index)
-        .min(MAX_FILE_NAME_BYTES);
-    // A leading dot would hide the file, and Windows drops trailing dots.
-    let stem = truncate_to_bytes(&stem, limit).trim_matches(['-', '.']);
-    (!stem.is_empty()).then(|| avoid_reserved_device_name(stem))
+        .map_or(stem.len(), |(index, _)| index);
+    let stem = portable_file_name(&stem[..limit]);
+    (!stem.is_empty()).then_some(stem)
 }
 
-/// Shortens a sanitized `stem.ext` name to a safe length, keeping its extension, and
-/// renames Windows device names such as `con.py`.
-pub(crate) fn portable_file_name(name: &str) -> String {
-    let name = avoid_reserved_device_name(name);
+/// Cleans `name` into a file name that is valid on Windows, macOS, and Linux.
+///
+/// This is the one place for rules that every generated file name must follow:
+///
+/// - Characters that some OS rejects are removed, including path separators.
+/// - Dots, dashes, and spaces are trimmed from both ends. A leading dot would hide the
+///   file, and Windows drops trailing dots and spaces.
+/// - Windows device names get an underscore, for example `con_.py`.
+/// - Long names are shortened, keeping a short extension.
+///
+/// Returns an empty string if nothing usable is left. Do not use it for a path that the
+/// user typed or picked: that should be written as given, or fail.
+#[must_use]
+pub fn portable_file_name(name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .filter(|ch| is_portable_filename_char(*ch))
+        .collect();
+    let name = avoid_reserved_device_name(trim_file_name(&clean));
     if name.len() <= MAX_FILE_NAME_BYTES {
         return name;
     }
@@ -78,7 +98,29 @@ pub(crate) fn portable_file_name(name: &str) -> String {
         _ => (name.as_str(), ""),
     };
     let stem = truncate_to_bytes(stem, MAX_FILE_NAME_BYTES - extension.len());
-    format!("{}{extension}", stem.trim_end_matches(['-', '.']))
+    format!("{}{extension}", trim_file_name(stem))
+}
+
+/// Reduces a generated `name` to ASCII, for a file system that rejected it.
+///
+/// Uses `default_stem` if the part before the extension has no ASCII letters or digits.
+#[must_use]
+pub fn ascii_fallback_file_name(name: &str, default_stem: &str) -> String {
+    let ascii: String = name.chars().filter(char::is_ascii).collect();
+    let (stem, extension) = match ascii.rfind('.') {
+        Some(dot) => ascii.split_at(dot),
+        None => (ascii.as_str(), ""),
+    };
+    let stem = if stem.contains(|ch: char| ch.is_ascii_alphanumeric()) {
+        trim_file_name(stem)
+    } else {
+        default_stem
+    };
+    portable_file_name(&format!("{stem}{extension}"))
+}
+
+fn trim_file_name(name: &str) -> &str {
+    name.trim_matches(|ch: char| matches!(ch, '.' | '-') || ch.is_whitespace())
 }
 
 /// Cuts `text` to at most `max_bytes` without splitting a character.
@@ -142,6 +184,35 @@ mod tests {
     }
 
     #[test]
+    fn portable_file_name_cleans_any_text() {
+        for (name, expected) in [
+            ("a/b\\c:d*e?.md", "abcde.md"),
+            (" ..notes.txt. . ", "notes.txt"),
+            // macOS rejects noncharacters with "Illegal byte sequence".
+            ("a\u{FFFF}b\u{FDD0}c\u{1FFFE}.md", "abc.md"),
+            ("メモ 🦀.md", "メモ 🦀.md"),
+            ("\u{FFFF}?", ""),
+        ] {
+            assert_eq!(portable_file_name(name), expected);
+        }
+        assert_eq!(stem("plan\u{FFFF} b"), "plan-b");
+    }
+
+    #[test]
+    fn ascii_fallback_keeps_what_it_can() {
+        for (name, expected) in [
+            ("\u{378}-trip-notes.md", "trip-notes.md"),
+            ("trip-plan-\u{378}.md", "trip-plan.md"),
+            ("日本語.md", "conversation.md"),
+            ("データ.tar.gz", "conversation.gz"),
+            ("日本語", "conversation"),
+            ("con語.md", "con_.md"),
+        ] {
+            assert_eq!(ascii_fallback_file_name(name, "conversation"), expected);
+        }
+    }
+
+    #[test]
     fn reserved_windows_device_names_are_renamed() {
         for (title, expected) in [
             ("CON", "con_"),
@@ -163,9 +234,17 @@ mod tests {
     #[test]
     fn long_names_are_cut_on_character_boundaries() {
         assert_eq!(stem(&"a".repeat(500)).len(), MAX_EXPORT_STEM_CHARS);
-        assert_eq!(stem(&"語".repeat(500)).chars().count(), 60);
-        // Four-byte characters reach the byte limit before the character limit.
-        assert_eq!(stem(&"🦀".repeat(500)).len(), MAX_FILE_NAME_BYTES);
+        assert_eq!(
+            stem(&"é".repeat(500)).chars().count(),
+            MAX_EXPORT_STEM_CHARS
+        );
+        // Wider characters reach the byte limit before the character limit.
+        for wide in ["語", "🦀"] {
+            let len = stem(&wide.repeat(500)).len();
+            assert!((MAX_FILE_NAME_BYTES - 3..=MAX_FILE_NAME_BYTES).contains(&len));
+            // The longest numbered export must still fit in an eCryptfs folder.
+            assert!(len + " (9999).json".len() <= 143);
+        }
 
         let long = portable_file_name(&format!("{}.html", "é".repeat(300)));
         assert!(long.len() <= MAX_FILE_NAME_BYTES);

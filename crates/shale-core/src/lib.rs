@@ -58,7 +58,7 @@ pub use events::{
     KnowledgeEmbeddingConfig, KnowledgeFolderSummary, KnowledgePreviewHit, NotificationLevel,
     SendMode, UpdateCheckStatus,
 };
-pub use filename::export_filename_stem;
+pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file_name};
 pub use ids::{
     ArenaSessionId, AttachmentId, ConversationId, FolderId, MessageId, PresetId, ProviderId,
     ToolCallId,
