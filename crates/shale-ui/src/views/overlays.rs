@@ -23,6 +23,7 @@ use crate::theme::{
     tabular_mono_features,
 };
 use crate::views::ShaleRootView;
+use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 
 #[derive(Clone)]
 pub(crate) struct PaletteEntry {
@@ -633,7 +634,12 @@ impl ShaleRootView {
             self.state.command_palette_selected.min(filtered.len() - 1)
         };
 
-        let mut list = v_flex().w_full().py(px(6.));
+        let mut list = v_flex()
+            .id("palette-results")
+            .role(AccessRole::ListBox)
+            .aria_label("Commands")
+            .w_full()
+            .py(px(6.));
         let mut last_group: Option<&'static str> = None;
 
         if filtered.is_empty() {
@@ -643,7 +649,7 @@ impl ShaleRootView {
                 v_flex()
                     .id("palette-no-match-feedback")
                     .test_support()
-                    .aria_label("No matching command to run")
+                    .a11y_static_text("No matching command to run")
                     .mx(px(14.))
                     .my(px(14.))
                     .px(px(14.))
@@ -681,7 +687,7 @@ impl ShaleRootView {
                 v_flex()
                     .id("palette-empty-state")
                     .test_support()
-                    .aria_label("No matching commands")
+                    .a11y_static_text("No matching commands")
                     .py(px(28.))
                     .w_full()
                     .gap(px(4.))
@@ -712,7 +718,7 @@ impl ShaleRootView {
                                 "palette-group-header-{group_header_id}"
                             )))
                             .test_support()
-                            .aria_label(entry.group)
+                            .a11y_static_text(entry.group)
                             .px(px(14.))
                             .pt(if idx == 0 { px(4.) } else { px(10.) })
                             .pb(px(4.))
@@ -729,6 +735,9 @@ impl ShaleRootView {
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("palette-row-{idx}")))
+                        .role(AccessRole::ListBoxOption)
+                        .aria_selected(is_selected)
+                        .when(is_selected, |this| this.aria_active_descendant())
                         .test_support()
                         .aria_label(row_label)
                         .relative()
@@ -799,7 +808,6 @@ impl ShaleRootView {
         div()
             .id("shale-command-palette")
             .test_support()
-            .aria_label("Command palette")
             .absolute()
             .inset_0()
             .bg(p.overlay_backdrop())
@@ -818,6 +826,8 @@ impl ShaleRootView {
             .child(
                 v_flex()
                     .id("palette-modal-card")
+                    .role(AccessRole::Dialog)
+                    .aria_label("Command palette")
                     .w_full()
                     .max_w(px(620.))
                     .mx(px(16.))
@@ -962,7 +972,12 @@ impl ShaleRootView {
             }
         };
 
-        let mut list = v_flex().w_full().py(px(6.));
+        let mut list = v_flex()
+            .id("model-picker-results")
+            .role(AccessRole::ListBox)
+            .aria_label("Models")
+            .w_full()
+            .py(px(6.));
         let mut last_group: Option<(Option<ProviderId>, ProviderKind, String)> = None;
         let mut group_idx = 0usize;
 
@@ -971,7 +986,7 @@ impl ShaleRootView {
                 v_flex()
                     .id("model-picker-empty-state")
                     .test_support()
-                    .aria_label("No matching models")
+                    .a11y_static_text("No matching models")
                     .py(px(28.))
                     .w_full()
                     .gap(px(4.))
@@ -1006,7 +1021,10 @@ impl ShaleRootView {
                                 "model-picker-group-{group_idx}"
                             )))
                             .test_support()
-                            .aria_label(format!("{} · {}", opt.provider_label, opt.status_label))
+                            .a11y_static_text(format!(
+                                "{} · {}",
+                                opt.provider_label, opt.status_label
+                            ))
                             .px(px(14.))
                             .pt(px(if group_idx == 0 { 4. } else { 10. }))
                             .pb(px(4.))
@@ -1056,6 +1074,10 @@ impl ShaleRootView {
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("model-picker-option-{idx}")))
+                        .role(AccessRole::ListBoxOption)
+                        .aria_selected(is_highlighted)
+                        .when(is_highlighted, |this| this.aria_active_descendant())
+                        .when(is_active, |this| this.aria_description("Current model"))
                         .test_support()
                         .aria_label(format!(
                             "{} · {} · {}",
@@ -1124,7 +1146,6 @@ impl ShaleRootView {
         div()
             .id("model-picker-backdrop")
             .test_support()
-            .aria_label(heading.clone())
             .absolute()
             .inset_0()
             .bg(p.overlay_backdrop())
@@ -1143,6 +1164,7 @@ impl ShaleRootView {
             .child(
                 v_flex()
                     .id("model-picker-popover")
+                    .role(AccessRole::Dialog)
                     .test_support()
                     .aria_label(heading.clone())
                     .w_full()
@@ -1288,6 +1310,7 @@ impl ShaleRootView {
         let all_active = role_filter.is_none() && !has_code_only;
         let all_pill = div()
             .id("search-filter-all")
+            .a11y_toggle_button(all_active)
             .test_support()
             .aria_label("Filter All")
             .cursor_pointer()
@@ -1325,6 +1348,7 @@ impl ShaleRootView {
                 let active = role_filter == Some(target);
                 div()
                     .id(id)
+                    .a11y_toggle_button(active)
                     .test_support()
                     .aria_label(format!("Filter {label}"))
                     .cursor_pointer()
@@ -1364,6 +1388,7 @@ impl ShaleRootView {
 
         let code_pill = h_flex()
             .id("search-filter-has-code")
+            .a11y_toggle_button(has_code_only)
             .test_support()
             .aria_label("Filter Has Code")
             .cursor_pointer()
@@ -1404,10 +1429,18 @@ impl ShaleRootView {
             )
             .child("Has Code");
 
-        let mut results = v_flex().w_full().p(px(8.)).gap(px(6.));
+        let mut results = v_flex()
+            .id("global-search-results")
+            .role(AccessRole::ListBox)
+            .aria_label("Search results")
+            .w_full()
+            .p(px(8.))
+            .gap(px(6.));
         if hits.is_empty() {
             results = results.child(
                 div()
+                    .id("global-search-empty-state")
+                    .a11y_static_text("No matching messages found.")
                     .py(px(32.))
                     .w_full()
                     .text_center()
@@ -1427,9 +1460,18 @@ impl ShaleRootView {
                     Role::System => "System",
                     Role::Tool => "Tool",
                 };
+                let snippet_text: String = parse_highlighted_snippet(&hit.snippet, &search_query)
+                    .into_iter()
+                    .map(|(text, _)| text)
+                    .collect();
+                let hit_description = format!("{role_label}: {snippet_text}");
                 results = results.child(
                     v_flex()
                         .id(SharedString::from(format!("search-hit-{idx}")))
+                        .role(AccessRole::ListBoxOption)
+                        .aria_description(hit_description)
+                        .aria_selected(is_selected)
+                        .when(is_selected, |this| this.aria_active_descendant())
                         .test_support()
                         .aria_label(hit.conversation_title.clone())
                         .relative()
@@ -1534,7 +1576,6 @@ impl ShaleRootView {
         div()
             .id("shale-global-search")
             .test_support()
-            .aria_label("Global search")
             .absolute()
             .inset_0()
             .bg(p.overlay_backdrop())
@@ -1553,6 +1594,8 @@ impl ShaleRootView {
             .child(
                 v_flex()
                     .id("global-search-card")
+                    .role(AccessRole::Dialog)
+                    .aria_label("Global search")
                     .w_full()
                     .max_w(px(740.))
                     .mx(px(16.))
@@ -1586,7 +1629,7 @@ impl ShaleRootView {
                                 div()
                                     .id("global-search-count")
                                     .test_support()
-                                    .aria_label(hits_count_label.clone())
+                                    .a11y_static_text(hits_count_label.clone())
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .font_family(mono)
@@ -1704,6 +1747,8 @@ impl ShaleRootView {
                 for &(label, key) in rows {
                     col = col.child(
                         h_flex()
+                            .id(label)
+                            .a11y_static_text(format!("{label}: {key}"))
                             .h(px(26.))
                             .items_center()
                             .justify_between()
@@ -1775,7 +1820,6 @@ impl ShaleRootView {
         div()
             .id("shale-keyboard-cheatsheet")
             .test_support()
-            .aria_label("Keyboard shortcuts")
             .absolute()
             .inset_0()
             .bg(p.overlay_backdrop())
@@ -1794,6 +1838,8 @@ impl ShaleRootView {
             .child(
                 v_flex()
                     .id("cheatsheet-modal-card")
+                    .role(AccessRole::Dialog)
+                    .aria_label("Keyboard shortcuts")
                     .w_full()
                     .max_w(px(680.))
                     .mx(px(16.))

@@ -13,9 +13,10 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::{Spring, Stagger, StaggerOrigin};
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, ElementId, Hsla, InteractiveElement as _,
-    IntoElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, bounce, div,
-    ease_in_out, px,
+    IntoElement as _, SharedString, Styled as _, bounce, div, ease_in_out, px,
 };
+
+use crate::views::a11y::AccessibleElementExt as _;
 
 /// Panel spring response time in milliseconds (sidebar and inspector open/close).
 pub const PANEL_SPRING_MS: u64 = 160;
@@ -122,7 +123,7 @@ pub fn render_streaming_caret(
     let caret = div()
         .id(ElementId::Name(id_str.clone()))
         .test_support()
-        .aria_label("Streaming caret")
+        .a11y_static_text("Streaming caret")
         .w(px(2.))
         .h(px(14.))
         .rounded(px(1.))

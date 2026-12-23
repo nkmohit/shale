@@ -13,6 +13,7 @@ use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, platform_shortcut, shale_strata_mark,
     tabular_mono_features,
 };
+use crate::views::a11y::{AccessRole, AccessibleElementExt as _, Orientation};
 use crate::views::{ShaleRootView, keyed_focus_handle};
 
 /// Viewport width below which the title bar switches to compact button widths.
@@ -50,6 +51,8 @@ impl ShaleRootView {
                 );
                 div()
                     .id(id)
+                    .role(AccessRole::Tab)
+                    .aria_selected(selected)
                     .test_support()
                     .aria_label(mode.label())
                     .track_focus(&btn_focus)
@@ -115,7 +118,7 @@ impl ShaleRootView {
                 h_flex()
                     .id("titlebar-brand")
                     .test_support()
-                    .aria_label("Shale")
+                    .a11y_static_text("Shale")
                     .gap(px(8.))
                     .items_center()
                     .flex_shrink_0()
@@ -132,6 +135,7 @@ impl ShaleRootView {
             .child(
                 div()
                     .id("titlebar-conv-title")
+                    .a11y_static_text(title.clone())
                     .test_support()
                     .flex_1()
                     .min_w_0()
@@ -144,6 +148,8 @@ impl ShaleRootView {
 
         let center_switcher = h_flex()
             .id("mode-switcher")
+            .role(AccessRole::TabList)
+            .aria_orientation(Orientation::Horizontal)
             .test_support()
             .aria_label("Workspace mode switcher")
             .h(px(26.))
@@ -170,7 +176,7 @@ impl ShaleRootView {
                     div()
                         .id("titlebar-perf-chip")
                         .test_support()
-                        .aria_label(perf.summary_label())
+                        .a11y_static_text(perf.summary_label())
                         .h(px(22.))
                         .px(px(8.))
                         .rounded(px(5.))

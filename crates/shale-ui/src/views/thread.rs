@@ -29,6 +29,7 @@ use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut,
     popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features,
 };
+use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::rich_blocks::uuid_element_key;
 use crate::views::{ShaleRootView, approval_args, keyed_focus_handle, tool_output_preview};
 
@@ -62,6 +63,7 @@ impl ShaleRootView {
 
         v_flex()
             .id("shale-thread-pane")
+            .role(AccessRole::Region)
             .test_support()
             .aria_label("Chat thread")
             .track_focus(&self.thread_focus)
@@ -116,6 +118,7 @@ impl ShaleRootView {
 
         h_flex()
             .id("shale-in-chat-find")
+            .role(AccessRole::Search)
             .test_support()
             .aria_label("In-chat find bar")
             .absolute()
@@ -149,7 +152,7 @@ impl ShaleRootView {
                     div()
                         .id("in-chat-find-counter")
                         .test_support()
-                        .aria_label(counter_label.clone())
+                        .a11y_static_text(counter_label.clone())
                         .px(px(4.))
                         .text_size(px(11.))
                         .font_weight(FontWeight::MEDIUM)
@@ -350,7 +353,7 @@ fn render_message_row(
             div()
                 .id(SharedString::from(format!("msg-stopped-badge-{ix}")))
                 .test_support()
-                .aria_label("Stopped")
+                .a11y_static_text("Stopped")
                 .flex_shrink_0()
                 .child(
                     Tag::custom(p.warning.opacity(0.14), p.warning, p.warning.opacity(0.45))
@@ -389,7 +392,7 @@ fn render_message_row(
                     h_flex()
                         .id(SharedString::from(format!("streaming-tps-badge-{ix}")))
                         .test_support()
-                        .aria_label(if reduced_motion {
+                        .a11y_static_text(if reduced_motion {
                             format!("Streaming rate {streaming_label} (reduced motion)")
                         } else {
                             format!("Streaming rate {streaming_label}")
@@ -449,7 +452,7 @@ fn render_message_row(
                     div()
                         .id(SharedString::from(format!("msg-telemetry-{ix}")))
                         .test_support()
-                        .aria_label(telemetry_text.clone())
+                        .a11y_static_text(telemetry_text.clone())
                         .text_size(px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .font_family(mono.clone())
@@ -639,6 +642,8 @@ fn render_message_row(
                 pills = pills.child(
                     h_flex()
                         .id(pill_id)
+                        .role(AccessRole::Button)
+                        .aria_label(format!("Open artifact {}", art.title))
                         .test_support()
                         .items_center()
                         .gap(px(6.))
@@ -797,7 +802,7 @@ fn render_message_row(
                             ("branch-counter", ix).into()
                         })
                         .test_support()
-                        .aria_label(format!("{}/{}", sib_idx + 1, sib_total))
+                        .a11y_static_text(format!("{}/{}", sib_idx + 1, sib_total))
                         .px(px(4.))
                         .text_size(px(11.))
                         .font_weight(FontWeight::MEDIUM)
@@ -1087,6 +1092,8 @@ fn render_message_row(
             .child(
                 div()
                     .id(("reasoning-toggle", ix))
+                    .role(AccessRole::Button)
+                    .aria_expanded(info.open)
                     .test_support()
                     .aria_label(info.tok_hint.clone())
                     .track_focus(&reasoning_focus)
@@ -1129,7 +1136,11 @@ fn render_message_row(
             )
             .when(info.open, |this| {
                 let reasoning_body = if info.find_matches.is_empty() {
-                    div().child(info.text).into_any_element()
+                    div()
+                        .id(("msg-reasoning-body", ix))
+                        .a11y_static_text(info.text.clone())
+                        .child(info.text)
+                        .into_any_element()
                 } else {
                     let highlights = build_in_chat_highlight_styles(
                         &info.find_matches,
@@ -1141,6 +1152,8 @@ fn render_message_row(
                         .id(SharedString::from(format!(
                             "msg-reasoning-find-highlights-{ix}"
                         )))
+                        .role(AccessRole::Label)
+                        .aria_value(info.text.clone())
                         .test_support()
                         .aria_label(format!(
                             "{} reasoning matches highlighted",
@@ -1175,6 +1188,8 @@ fn render_message_row(
                 } else {
                     ("sources-drawer-toggle", ix).into()
                 })
+                .role(AccessRole::Button)
+                .aria_expanded(sources_open)
                 .test_support()
                 .aria_label(format!("Sources ({count})"))
                 .track_focus(&sources_focus)
@@ -1254,6 +1269,7 @@ fn render_message_row(
                     } else {
                         ("citation-pill", ix * 32 + cite_idx).into()
                     })
+                    .role(AccessRole::Button)
                     .test_support()
                     .aria_label(format!("Citation [{cite_idx}] {}", cite.path))
                     .track_focus(&cite_focus)
@@ -1312,6 +1328,7 @@ fn render_message_row(
                 } else {
                     ("sources-drawer-panel", ix).into()
                 })
+                .role(AccessRole::Group)
                 .test_support()
                 .aria_label("Cited sources")
                 .w_full()
@@ -1618,7 +1635,7 @@ fn render_tool_call_card(
                             div()
                                 .id(tool_name_id)
                                 .test_support()
-                                .aria_label(tool_label.clone())
+                                .a11y_static_text(tool_label.clone())
                                 .text_size(px(12.5))
                                 .font_family(mono.clone())
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -1855,6 +1872,8 @@ fn render_tool_call_card(
                     .child(
                         div()
                             .id(("mcp-out-toggle", row_ix * 16 + tc_idx))
+                            .role(AccessRole::Button)
+                            .aria_expanded(output_open)
                             .test_support()
                             .aria_label(duration_label.clone())
                             .track_focus(&out_toggle_focus)
@@ -1900,7 +1919,7 @@ fn render_tool_call_card(
                         let out_box = div()
                             .id(("mcp-out-scroll", row_ix * 16 + tc_idx))
                             .test_support()
-                            .aria_label(preview_text.clone())
+                            .a11y_static_text(preview_text.clone())
                             .w_full()
                             .overflow_x_scroll()
                             .px(px(10.))
@@ -2104,8 +2123,10 @@ fn approval_note(
     p: ShalePalette,
     mono: SharedString,
 ) -> impl IntoElement {
+    let text = text.into();
     div()
         .id(id)
+        .a11y_static_text(text.clone())
         .test_support()
         .w_full()
         .min_w_0()
@@ -2119,7 +2140,7 @@ fn approval_note(
         .font_family(mono)
         .text_color(p.warning)
         .whitespace_normal()
-        .child(text.into())
+        .child(text)
 }
 
 /// Copies the original tool arguments, the payload the gate will run.
@@ -2170,7 +2191,7 @@ fn render_syntax_json_box(
     let mut box_el = v_flex()
         .id(id)
         .test_support()
-        .aria_label(aria_label)
+        .a11y_static_text(aria_label)
         .w_full()
         .min_w_0()
         .px(px(12.))
@@ -2514,6 +2535,8 @@ fn render_highlighted_message_body(
         let highlights = build_in_chat_highlight_styles(matches, active_match_ix, content, p);
         return div()
             .id(SharedString::from(format!("msg-find-highlights-{row_ix}")))
+            .role(AccessRole::Label)
+            .aria_value(content.to_owned())
             .test_support()
             .aria_label(format!("{} matches highlighted", matches.len()))
             .w_full()
@@ -2720,6 +2743,7 @@ fn render_highlighted_message_body(
 
     v_flex()
         .id(SharedString::from(format!("msg-find-highlights-{row_ix}")))
+        .role(AccessRole::Group)
         .test_support()
         .aria_label(format!("{} matches highlighted", matches.len()))
         .w_full()

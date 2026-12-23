@@ -18,6 +18,7 @@ use crate::motion::{INSPECTOR_COLLAPSED_WIDTH, INSPECTOR_EXPANDED_WIDTH, panel_s
 use crate::state::{ShaleUiState, format_branch_preview};
 use crate::theme::{ShalePalette, format_number, format_usd, tabular_mono_features};
 use crate::views::ShaleRootView;
+use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 
 impl ShaleRootView {
     pub(crate) fn render_inspector(
@@ -45,6 +46,7 @@ impl ShaleRootView {
             if inspector_width < 1.0 {
                 return div()
                     .id("shale-inspector-collapsed")
+                    .role(AccessRole::Group)
                     .test_support()
                     .aria_label("Inspector collapsed")
                     .into_any_element();
@@ -52,6 +54,7 @@ impl ShaleRootView {
             let p = ShalePalette::from_app(cx);
             return div()
                 .id("shale-inspector-collapsed")
+                .role(AccessRole::Group)
                 .test_support()
                 .aria_label("Inspector collapsed")
                 .w(px(inspector_width))
@@ -116,6 +119,7 @@ impl ShaleRootView {
                 let active = effort == target;
                 div()
                     .id(gpui_kit::SharedString::from(format!("effort-{label}")))
+                    .a11y_radio(active)
                     .test_support()
                     .aria_label(format!("Reasoning effort {label}"))
                     .cursor_pointer()
@@ -236,6 +240,9 @@ impl ShaleRootView {
                     )
                     .child(
                         h_flex()
+                            .id("inspector-reasoning-effort")
+                            .role(AccessRole::RadioGroup)
+                            .aria_label("Reasoning effort")
                             .w(px(184.))
                             .h(px(24.))
                             .p(px(2.))
@@ -261,6 +268,8 @@ impl ShaleRootView {
                     .child(
                         h_flex()
                             .id("inspector-system-prompt-toggle")
+                            .role(AccessRole::Button)
+                            .aria_expanded(sys_open)
                             .test_support()
                             .aria_label("Toggle inline system prompt editor")
                             .cursor_pointer()
@@ -306,6 +315,7 @@ impl ShaleRootView {
                         this.child(
                             v_flex()
                                 .id("inspector-system-prompt-editor")
+                                .role(AccessRole::Group)
                                 .test_support()
                                 .aria_label("Inline system prompt editor")
                                 .w_full()
@@ -429,7 +439,7 @@ impl ShaleRootView {
                 v_flex()
                     .id("inspector-context-budget")
                     .test_support()
-                    .aria_label(format!(
+                    .a11y_static_text(format!(
                         "Next-turn context fill {:.0}% ({} / {} tokens, {})",
                         next_ctx_pct,
                         format_number(next_budget.used_tokens as u64),
@@ -516,7 +526,7 @@ impl ShaleRootView {
                         div()
                             .id("inspector-session-cost")
                             .test_support()
-                            .aria_label(format!("Session cost {session_cost_label}"))
+                            .a11y_static_text(format!("Session cost {session_cost_label}"))
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .font_family(mono.clone())
@@ -639,7 +649,7 @@ impl ShaleRootView {
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::RefreshCw)
-                                    .accessibility_label(format!("Reindex folder {idx}"))
+                                    .accessibility_label(format!("Reindex folder {}", folder.name))
                                     .tooltip("Reindex folder")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.emit_command(AppCommand::ReindexKnowledgeFolder {
@@ -655,7 +665,7 @@ impl ShaleRootView {
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::Delete)
-                                    .accessibility_label(format!("Remove folder {idx}"))
+                                    .accessibility_label(format!("Remove folder {}", folder.name))
                                     .tooltip("Remove folder")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.state
@@ -669,6 +679,7 @@ impl ShaleRootView {
                                 )
                                 .child(
                                     Switch::new(("inspector-knowledge-switch", idx))
+                                        .accessibility_label(format!("Use folder {}", folder.name))
                                         .small()
                                         .checked(enabled)
                                         .on_change(cx.listener(move |this, checked, _, cx| {
@@ -736,7 +747,7 @@ impl ShaleRootView {
                                     .text_size(px(12.))
                                     .text_color(p.foreground)
                                     .truncate()
-                                    .child(name),
+                                    .child(name.clone()),
                             )
                             .child(
                                 div()
@@ -751,6 +762,7 @@ impl ShaleRootView {
                     )
                     .child(
                         Switch::new(("inspector-mcp-switch", idx))
+                            .accessibility_label(format!("Enable MCP server {name}"))
                             .small()
                             .checked(enabled)
                             .on_change(cx.listener(move |this, checked, _, cx| {
@@ -777,6 +789,9 @@ impl ShaleRootView {
         let conv_id = self.state.active_tree.as_ref().map(|t| t.conversation().id);
 
         let mut branch_section = v_flex()
+            .id("inspector-branch-map")
+            .role(AccessRole::Tree)
+            .aria_label("Branch map")
             .w_full()
             .px(px(14.))
             .py(sec_py)
@@ -806,6 +821,21 @@ impl ShaleRootView {
                 let is_leaf = node.is_active_leaf;
                 let is_user = node.role == Role::User;
                 let preview = format_branch_preview(&node.preview, 64);
+                let author = match node.role {
+                    Role::User => "You",
+                    Role::Assistant => "Assistant",
+                    Role::System => "System",
+                    Role::Tool => "Tool",
+                };
+                let node_label = if node.sibling_count > 1 {
+                    format!(
+                        "{author}: {preview}, branch {} of {}",
+                        node.sibling_index + 1,
+                        node.sibling_count
+                    )
+                } else {
+                    format!("{author}: {preview}")
+                };
                 let branch_tag = if node.sibling_count > 1 {
                     Some(format!("{}/{}", node.sibling_index + 1, node.sibling_count))
                 } else {
@@ -815,6 +845,10 @@ impl ShaleRootView {
                 branch_section = branch_section.child(
                     div()
                         .id(("branch-map-node", idx))
+                        .role(AccessRole::TreeItem)
+                        .aria_label(node_label)
+                        .aria_level(node.depth + 1)
+                        .aria_selected(is_leaf)
                         .relative()
                         .cursor_pointer()
                         .h(branch_row_h)
@@ -910,6 +944,7 @@ impl ShaleRootView {
         use crate::theme::ShaleFocusRingExt as _;
         let panel = v_flex()
             .id("shale-inspector")
+            .role(AccessRole::Region)
             .test_support()
             .aria_label("Inspector panel")
             .track_focus(&self.inspector_focus)

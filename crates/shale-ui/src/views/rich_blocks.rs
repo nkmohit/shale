@@ -32,6 +32,7 @@ use shale_core::mermaid::{
 
 use crate::theme::{ShalePalette, tabular_mono_features};
 use crate::views::ShaleRootView;
+use crate::views::a11y::AccessRole;
 use crate::views::thread::{
     build_blockquote_style, build_markdown_style_with_typography, code_block_actions_with_pane,
     code_block_copy_actions,
@@ -708,6 +709,7 @@ fn render_math_display_card(
 
     v_flex()
         .id(card_id)
+        .role(AccessRole::Group)
         .test_support()
         .aria_label(aria_label)
         .w_full()
@@ -1202,6 +1204,7 @@ pub(crate) fn render_mermaid_diagram_card_with_id_suffix(
 
     v_flex()
         .id(card_id)
+        .role(AccessRole::Group)
         .test_support()
         .aria_label(format!("Mermaid {kind_label} ({stats_label})"))
         .w_full()
@@ -1286,6 +1289,7 @@ fn render_mermaid_fallback_card(
 ) -> impl IntoElement {
     v_flex()
         .id(card_id)
+        .role(AccessRole::Group)
         .test_support()
         .aria_label(subtitle)
         .w_full()

@@ -1,5 +1,6 @@
 //! Root GPUI workspace view (`ShaleRootView`) coordinating all modes, panels, overlays, and inputs.
 
+pub(crate) mod a11y;
 mod approval_args;
 mod arena;
 mod artifact_pane;
@@ -62,6 +63,7 @@ use crate::theme::{
     ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_typography,
     apply_typography_settings, builtin_all_themes, is_high_contrast_theme_name,
 };
+use crate::views::a11y::AccessRole;
 
 /// Callback invoked when the user requests opening a new independent workspace window
 /// (optionally focused on a specific conversation).
@@ -5479,6 +5481,8 @@ impl Render for ShaleRootView {
         if self.state.standalone_quick_ask {
             return div()
                 .id("shale-standalone-quick-ask")
+                .role(AccessRole::Application)
+                .aria_label("Shale Quick Ask")
                 .key_context("Shale")
                 .test_support()
                 .track_focus(&self.focus_handle)
@@ -5534,6 +5538,8 @@ impl Render for ShaleRootView {
 
         let mut root = v_flex()
             .id("shale-root")
+            .role(AccessRole::Application)
+            .aria_label("Shale")
             .key_context(key_ctx)
             .test_support()
             .track_focus(&self.focus_handle)

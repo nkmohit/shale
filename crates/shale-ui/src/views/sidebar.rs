@@ -20,6 +20,7 @@ use crate::state::{AppMode, SettingsTab, SidebarDisplayRow};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_usd, tabular_mono_features,
 };
+use crate::views::a11y::AccessRole;
 use crate::views::{ShaleRootView, SidebarListSyncKey, keyed_focus_handle};
 
 impl ShaleRootView {
@@ -96,6 +97,7 @@ impl ShaleRootView {
         if self.state.sidebar_collapsed {
             return v_flex()
                 .id("shale-sidebar-collapsed")
+                .role(AccessRole::Group)
                 .test_support()
                 .aria_label("Sidebar collapsed")
                 .w(px(sidebar_width))
@@ -198,6 +200,7 @@ impl ShaleRootView {
 
         v_flex()
             .id("shale-sidebar")
+            .role(AccessRole::Region)
             .test_support()
             .aria_label("Conversation sidebar")
             .w(px(sidebar_width))
@@ -292,6 +295,8 @@ impl ShaleRootView {
                     .child(
                         div()
                             .id("sidebar-thread-scroll")
+                            .role(AccessRole::List)
+                            .aria_label("Conversations")
                             .track_focus(&self.sidebar_list_focus)
                             .size_full()
                             .child(list_el),
@@ -321,6 +326,7 @@ impl ShaleRootView {
                         let cost_focus = keyed_focus_handle("focus-sidebar-cost-meter", window, cx);
                         v_flex()
                             .id("sidebar-cost-meter")
+                            .role(AccessRole::Button)
                             .test_support()
                             .aria_label(spend_aria)
                             .track_focus(&cost_focus)
@@ -428,6 +434,7 @@ fn render_sidebar_row(
             let view_cancel = view.clone();
             h_flex()
                 .id("sidebar-create-folder-row")
+                .role(AccessRole::Group)
                 .test_support()
                 .aria_label("Create new folder")
                 .mx(px(8.))
@@ -586,6 +593,8 @@ fn render_sidebar_row(
 
             div()
                 .id(SharedString::from(format!("sidebar-folder-{f_idx}")))
+                .role(AccessRole::ListItem)
+                .aria_expanded(!collapsed)
                 .group(folder_group.clone())
                 .test_support()
                 .aria_label(folder_name.clone())
@@ -636,7 +645,7 @@ fn render_sidebar_row(
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.foreground)
                                 .truncate()
-                                .child(folder_name),
+                                .child(folder_name.clone()),
                         ),
                 )
                 .child(
@@ -647,8 +656,9 @@ fn render_sidebar_row(
                         .child(
                             div()
                                 .id(SharedString::from(format!("sidebar-folder-rename-{f_idx}")))
+                                .role(AccessRole::Button)
                                 .test_support()
-                                .aria_label(format!("Rename folder {f_idx}"))
+                                .aria_label(format!("Rename folder {folder_name}"))
                                 .track_focus(&rename_focus)
                                 .tab_index(0)
                                 .tab_stop(true)
@@ -687,8 +697,9 @@ fn render_sidebar_row(
                         .child(
                             div()
                                 .id(SharedString::from(format!("sidebar-folder-delete-{f_idx}")))
+                                .role(AccessRole::Button)
                                 .test_support()
-                                .aria_label(format!("Delete folder {f_idx}"))
+                                .aria_label(format!("Delete folder {folder_name}"))
                                 .track_focus(&delete_focus)
                                 .tab_index(0)
                                 .tab_stop(true)
@@ -760,6 +771,7 @@ fn render_sidebar_row(
 
             let conv_id = conv.id;
             let row_idx = *flat_index;
+            let root_list_focused = root.sidebar_list_focus.is_focused(window);
             let active_id = root.state.active_tree.as_ref().map(|t| t.conversation().id);
             let active_leaf = root
                 .state
@@ -849,6 +861,14 @@ fn render_sidebar_row(
                 let view_menu = view.clone();
                 div()
                     .id(SharedString::from(format!("sidebar-thread-{row_idx}")))
+                    .role(AccessRole::ListItem)
+                    .aria_selected(is_active)
+                    // Arrow keys move a highlight while focus stays on the list, so the
+                    // highlighted row is reported as the focused one. A row must not claim this
+                    // while it holds focus itself, or while an overlay row can claim it too.
+                    .when(is_kbd_focused && root_list_focused, |this| {
+                        this.aria_active_descendant()
+                    })
                     .group(row_group.clone())
                     .test_support()
                     .aria_label(title.clone())
@@ -925,7 +945,7 @@ fn render_sidebar_row(
                             .min_w_0()
                             .truncate()
                             .text_size(px(13.))
-                            .child(title),
+                            .child(title.clone()),
                     )
                     .child(
                         h_flex()
@@ -937,8 +957,10 @@ fn render_sidebar_row(
                                     .id(SharedString::from(format!(
                                         "sidebar-thread-menu-{row_idx}"
                                     )))
+                                    .role(AccessRole::Button)
+                                    .aria_expanded(is_menu_open)
                                     .test_support()
-                                    .aria_label(format!("Thread actions {row_idx}"))
+                                    .aria_label(format!("Actions for {title}"))
                                     .track_focus(&menu_focus)
                                     .tab_index(0)
                                     .tab_stop(true)
@@ -1005,6 +1027,7 @@ fn render_sidebar_row(
             if is_menu_open && !is_renaming {
                 let mut action_tray = v_flex()
                     .id("sidebar-thread-action-tray")
+                    .role(AccessRole::Group)
                     .test_support()
                     .aria_label("Conversation quick actions")
                     .mx(px(8.))

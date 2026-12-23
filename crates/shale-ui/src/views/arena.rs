@@ -34,6 +34,7 @@ use crate::theme::{
     ShalePalette, format_number, format_usd, platform_shortcut, provider_dot, tabular_mono_features,
 };
 use crate::views::ShaleRootView;
+use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::rich_blocks::uuid_element_key;
 use crate::views::thread::{
     build_blockquote_style, build_markdown_style_with_typography, code_block_copy_actions,
@@ -479,6 +480,7 @@ impl ShaleRootView {
                             .child(
                                 h_flex()
                                     .id(SharedString::from(format!("arena-col-model-{idx}")))
+                                    .role(AccessRole::Button)
                                     .test_support()
                                     .aria_label(format!("Choose model for column {}", idx + 1))
                                     .when(!is_arena_streaming, |el| {
@@ -573,7 +575,7 @@ impl ShaleRootView {
                                 div()
                                     .id(SharedString::from(format!("arena-badge-fastest-{idx}")))
                                     .test_support()
-                                    .aria_label("Fastest TTFT")
+                                    .a11y_static_text("Fastest TTFT")
                                     .px(px(6.))
                                     .py(px(1.))
                                     .rounded(px(4.))
@@ -594,7 +596,7 @@ impl ShaleRootView {
                                 div()
                                     .id(SharedString::from(format!("arena-badge-cheapest-{idx}")))
                                     .test_support()
-                                    .aria_label("Lowest Cost")
+                                    .a11y_static_text("Lowest Cost")
                                     .px(px(6.))
                                     .py(px(1.))
                                     .rounded(px(4.))
@@ -615,7 +617,7 @@ impl ShaleRootView {
                                 div()
                                     .id(SharedString::from(format!("arena-badge-tps-{idx}")))
                                     .test_support()
-                                    .aria_label("Highest tok/s")
+                                    .a11y_static_text("Highest tok/s")
                                     .px(px(6.))
                                     .py(px(1.))
                                     .rounded(px(4.))
@@ -682,6 +684,7 @@ impl ShaleRootView {
                                             .id(SharedString::from(format!(
                                                 "arena-col-error-{idx}"
                                             )))
+                                            .role(AccessRole::Group)
                                             .test_support()
                                             .aria_label(format!("Error: {display_err}"))
                                             .w_full()
@@ -714,7 +717,7 @@ impl ShaleRootView {
                                                         "arena-col-error-msg-{idx}"
                                                     )))
                                                     .test_support()
-                                                    .aria_label(display_err.clone())
+                                                    .a11y_static_text(display_err.clone())
                                                     .text_size(px(12.))
                                                     .line_height(px(18.))
                                                     .text_color(p.foreground)
@@ -749,6 +752,7 @@ impl ShaleRootView {
                                                 .id(SharedString::from(format!(
                                                     "arena-col-partial-{idx}"
                                                 )))
+                                                .role(AccessRole::Group)
                                                 .test_support()
                                                 .aria_label(partial_content.clone())
                                                 .w_full()
@@ -772,6 +776,7 @@ impl ShaleRootView {
                                                 .id(SharedString::from(format!(
                                                     "arena-diff-baseline-{idx}"
                                                 )))
+                                                .role(AccessRole::Group)
                                                 .test_support()
                                                 .aria_label("Diff baseline column")
                                                 .w_full()
@@ -1108,6 +1113,7 @@ impl ShaleRootView {
                             .child(
                                 h_flex()
                                     .id(SharedString::from(format!("arena-col-model-{idx}")))
+                                    .role(AccessRole::Button)
                                     .test_support()
                                     .aria_label(format!(
                                         "Choose model for slot {}: {model_label}",
@@ -1264,9 +1270,16 @@ impl ShaleRootView {
         if self.state.pending_arena_over_budget_confirm {
             let spend = self.state.monthly_cost_summary().total_cost_usd;
             let limit = self.state.monthly_budget_usd;
+            let budget_warning = format!(
+                "Monthly spend ({}) reached your {} budget. Run Arena anyway?",
+                format_usd(spend),
+                format_usd(limit),
+            );
             arena_composer_card = arena_composer_card.child(
                 h_flex()
                     .id("arena-over-budget-banner")
+                    .role(AccessRole::Group)
+                    .aria_label(budget_warning.clone())
                     .test_support()
                     .px(px(12.))
                     .py(px(6.))
@@ -1282,11 +1295,7 @@ impl ShaleRootView {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.danger)
                             .truncate()
-                            .child(format!(
-                                "Monthly spend ({}) reached your {} budget. Run Arena anyway?",
-                                format_usd(spend),
-                                format_usd(limit),
-                            )),
+                            .child(budget_warning),
                     )
                     .child(
                         h_flex()
@@ -1363,6 +1372,7 @@ impl ShaleRootView {
 
         v_flex()
             .id("shale-arena-view")
+            .role(AccessRole::Region)
             .test_support()
             .aria_label("Arena comparison mode")
             .flex_1()
@@ -1632,6 +1642,7 @@ fn render_arena_myers_diff(
 
     v_flex()
         .id(SharedString::from(format!("arena-diff-view-{col_idx}")))
+        .role(AccessRole::Group)
         .test_support()
         .aria_label(format!(
             "Myers diff vs {baseline_label}: +{added} -{removed} ({aligned_row_count} aligned rows)"

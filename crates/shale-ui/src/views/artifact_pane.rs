@@ -35,6 +35,7 @@ use shale_core::{
 use crate::state::{ArtifactPaneState, ArtifactViewMode};
 use crate::theme::{ShalePalette, tabular_mono_features};
 use crate::views::ShaleRootView;
+use crate::views::a11y::{AccessRole, AccessibleElementExt as _, Orientation};
 use crate::views::rich_blocks::{BoundedGenCache, render_mermaid_diagram_card_with_id_suffix};
 use crate::views::thread::{build_blockquote_style, build_markdown_style, code_block_copy_actions};
 
@@ -306,6 +307,8 @@ impl ShaleRootView {
 
         let mut pane = h_flex()
             .id("shale-artifact-pane")
+            .role(AccessRole::Region)
+            .aria_label("Artifact pane")
             .test_support()
             .w(px(effective_w))
             .min_w(px(300.))
@@ -321,6 +324,10 @@ impl ShaleRootView {
         // Left-edge drag handle for resizing (360px–680px).
         let drag_handle = div()
             .id("artifact-pane-resize-handle")
+            .role(AccessRole::Splitter)
+            .aria_label("Resize artifact pane")
+            .aria_orientation(Orientation::Vertical)
+            .aria_numeric_value(f64::from(effective_w))
             .w(px(5.))
             .h_full()
             .flex_shrink_0()
@@ -507,6 +514,9 @@ impl ShaleRootView {
         left = left.child(
             div()
                 .id("artifact-pane-selector")
+                .role(AccessRole::Button)
+                .aria_label(format!("Artifact: {title}"))
+                .aria_expanded(self.state.artifact_pane.dropdown_open)
                 .test_support()
                 .flex()
                 .flex_row()
@@ -549,6 +559,8 @@ impl ShaleRootView {
             left = left.child(
                 h_flex()
                     .id("artifact-pane-version-pill")
+                    .role(AccessRole::Group)
+                    .aria_label(format!("Version {current_version} of {version_count}"))
                     .test_support()
                     .gap(px(2.))
                     .items_center()
@@ -632,6 +644,8 @@ impl ShaleRootView {
     ) -> impl IntoElement {
         let mut list = v_flex()
             .id("artifact-pane-dropdown")
+            .role(AccessRole::ListBox)
+            .aria_label("Artifacts")
             .test_support()
             .w_full()
             .max_h(px(200.))
@@ -665,6 +679,9 @@ impl ShaleRootView {
                 list = list.child(
                     h_flex()
                         .id(SharedString::from(format!("artifact-dropdown-item-{idx}")))
+                        .role(AccessRole::ListBoxOption)
+                        .aria_label(history.title.clone())
+                        .aria_selected(is_selected)
                         .test_support()
                         .w_full()
                         .px(px(8.))
@@ -756,6 +773,9 @@ impl ShaleRootView {
             .gap(px(6.));
 
         let mut modes = h_flex()
+            .id("artifact-view-modes")
+            .role(AccessRole::RadioGroup)
+            .aria_label("Artifact view")
             .gap(px(2.))
             .p(px(2.))
             .rounded(px(6.))
@@ -937,6 +957,8 @@ impl ShaleRootView {
 
         let mut container = v_flex()
             .id("artifact-code-scroll")
+            .role(AccessRole::ListBox)
+            .aria_label("Source lines")
             .size_full()
             .min_w_0()
             .overflow_y_scrollbar()
@@ -952,6 +974,9 @@ impl ShaleRootView {
             container = container.child(
                 h_flex()
                     .id(SharedString::from(format!("artifact-line-{line_no}")))
+                    .role(AccessRole::ListBoxOption)
+                    .aria_label(format!("Line {line_no}: {text}"))
+                    .aria_selected(is_selected)
                     .test_support()
                     .w_full()
                     .min_w_0()
@@ -1057,6 +1082,7 @@ impl ShaleRootView {
                     .id(SharedString::from(format!(
                         "artifact-hunk-header-{hunk_idx}"
                     )))
+                    .a11y_static_text(hunk.header())
                     .test_support()
                     .w_full()
                     .px(px(10.))
@@ -1440,8 +1466,11 @@ fn mode_segment_button(
     p: ShalePalette,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let label = label.into();
     div()
         .id(id)
+        .a11y_radio(active)
+        .aria_label(label.clone())
         .test_support()
         .px(px(8.))
         .py(px(3.))
@@ -1466,7 +1495,7 @@ fn mode_segment_button(
         .whitespace_nowrap()
         .hover(|s| s.text_color(p.foreground))
         .on_click(on_click)
-        .child(label.into())
+        .child(label)
 }
 
 fn default_view_mode_for_revision(rev: &ArtifactRevision) -> ArtifactViewMode {

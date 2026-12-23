@@ -30,6 +30,7 @@ use crate::theme::{
     core_rgba_to_hsla, format_number, format_usd, kbd_chip, platform_shortcut, provider_dot,
     provider_dot_color, tabular_mono_features,
 };
+use crate::views::a11y::{AccessRole, AccessibleElementExt as _, Orientation};
 use crate::views::{McpExternalImportSource, McpFormTransport, ShaleRootView, keyed_focus_handle};
 
 impl ShaleRootView {
@@ -44,6 +45,10 @@ impl ShaleRootView {
         let compact_nav = vw < 1100.0;
 
         let mut nav = v_flex()
+            .id("settings-nav")
+            .role(AccessRole::TabList)
+            .aria_label("Settings sections")
+            .aria_orientation(Orientation::Vertical)
             .w(px(if compact_nav { 164. } else { 196. }))
             .h_full()
             .flex_shrink_0()
@@ -80,6 +85,8 @@ impl ShaleRootView {
             nav = nav.child(
                 div()
                     .id(SharedString::from(format!("settings-nav-{}", tab.label())))
+                    .role(AccessRole::Tab)
+                    .aria_selected(selected)
                     .test_support()
                     .aria_label(tab.label())
                     .relative()
@@ -155,6 +162,7 @@ impl ShaleRootView {
 
         div()
             .id("shale-settings-view")
+            .role(AccessRole::Region)
             .test_support()
             .aria_label("Settings workspace")
             .flex()
@@ -201,6 +209,7 @@ impl ShaleRootView {
         // Local Runtime Auto-Discovery panel
         let mut discovery_card = v_flex()
             .id("local-runtime-discovery-card")
+            .role(AccessRole::Group)
             .test_support()
             .aria_label("Local runtime discovery")
             .w_full()
@@ -284,6 +293,7 @@ impl ShaleRootView {
                     rt_list.child(
                         h_flex()
                             .id(SharedString::from(format!("discovered-runtime-{r_idx}")))
+                            .role(AccessRole::Group)
                             .test_support()
                             .aria_label(format!("{} {}", rt.display_name, rt.base_url))
                             .px(px(10.))
@@ -374,6 +384,8 @@ impl ShaleRootView {
                 row = row.child(
                     v_flex()
                         .id(SharedString::from(format!("provider-preset-{}", preset.id)))
+                        .role(AccessRole::Button)
+                        .when(is_installed, |this| this.aria_description("Already added"))
                         .test_support()
                         .aria_label(format!("Quick-add {}", preset.name))
                         .cursor_pointer()
@@ -481,6 +493,7 @@ impl ShaleRootView {
 
                 let card = v_flex()
                     .id(SharedString::from(format!("provider-card-{id_slug}")))
+                    .role(AccessRole::Group)
                     .test_support()
                     .aria_label(format!("Provider {}", cfg.display_name))
                     .flex_1()
@@ -515,7 +528,7 @@ impl ShaleRootView {
                                 h_flex()
                                     .id(SharedString::from(format!("provider-status-{id_slug}")))
                                     .test_support()
-                                    .aria_label(status_text.clone())
+                                    .a11y_static_text(status_text.clone())
                                     .gap(px(5.))
                                     .items_center()
                                     .flex_shrink_0()
@@ -558,7 +571,7 @@ impl ShaleRootView {
                                                     "provider-storage-{id_slug}"
                                                 )))
                                                 .test_support()
-                                                .aria_label(key_storage_label)
+                                                .a11y_static_text(key_storage_label)
                                                 .text_size(px(11.))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(if self.state.secret_store_volatile {
@@ -824,7 +837,7 @@ impl ShaleRootView {
             v_flex()
                 .id("settings-mcp-empty-state")
                 .test_support()
-                .aria_label("No MCP servers configured")
+                .a11y_static_text("No MCP servers configured")
                 .w_full()
                 .p(px(20.))
                 .gap(px(12.))
@@ -1044,6 +1057,10 @@ impl ShaleRootView {
                                 )
                                 .child(
                                     Switch::new(("settings-mcp-switch", idx))
+                                        .accessibility_label(format!(
+                                            "Enable MCP server {}",
+                                            cfg.name
+                                        ))
                                         .small()
                                         .checked(enabled)
                                         .on_change(cx.listener(move |this, checked, _, cx| {
@@ -1175,6 +1192,8 @@ impl ShaleRootView {
             } else {
                 b.outline()
             }
+            .role(AccessRole::RadioButton)
+            .toggled(transport_mode == McpFormTransport::Stdio)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.set_mcp_form_transport(McpFormTransport::Stdio, cx);
             }))
@@ -1190,6 +1209,8 @@ impl ShaleRootView {
             } else {
                 b.outline()
             }
+            .role(AccessRole::RadioButton)
+            .toggled(transport_mode == McpFormTransport::Http)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.set_mcp_form_transport(McpFormTransport::Http, cx);
             }))
@@ -1197,6 +1218,7 @@ impl ShaleRootView {
 
         let add_card = v_flex()
             .id("settings-mcp-form-card")
+            .role(AccessRole::Group)
             .test_support()
             .aria_label(form_title)
             .w_full()
@@ -1239,6 +1261,9 @@ impl ShaleRootView {
                     )
                     .child(
                         h_flex()
+                            .id("settings-mcp-transport")
+                            .role(AccessRole::RadioGroup)
+                            .aria_label("MCP transport")
                             .gap(px(6.))
                             .items_center()
                             .child(stdio_btn)
@@ -1378,6 +1403,7 @@ impl ShaleRootView {
         let last_ext = self.state.last_external_config_import.clone();
         let import_card = v_flex()
             .id("settings-mcp-import-card")
+            .role(AccessRole::Group)
             .test_support()
             .aria_label("Import MCP servers from external tools")
             .w_full()
@@ -1497,7 +1523,7 @@ impl ShaleRootView {
                     div()
                         .id("settings-mcp-import-summary")
                         .test_support()
-                        .aria_label(format!("Imported from {app}"))
+                        .a11y_static_text(format!("Imported from {app}"))
                         .px(px(10.))
                         .py(px(6.))
                         .rounded(px(6.))
@@ -1538,7 +1564,12 @@ impl ShaleRootView {
         let cols_per_row = if vw < 1160.0 { 2 } else { 4 };
 
         let all_themes = builtin_all_themes();
-        let mut grid = v_flex().w_full().gap(px(12.));
+        let mut grid = v_flex()
+            .id("settings-theme-grid")
+            .role(AccessRole::RadioGroup)
+            .aria_label("Built-in themes")
+            .w_full()
+            .gap(px(12.));
         for chunk in all_themes.chunks(cols_per_row) {
             let mut row = h_flex().w_full().gap(px(12.)).items_stretch();
             for tokens in chunk {
@@ -1552,6 +1583,7 @@ impl ShaleRootView {
                             this.apply_named_theme(tokens_clone.clone(), cx);
                         }))
                         .test_support()
+                        .a11y_radio(selected)
                         .aria_label(tile_label),
                 );
             }
@@ -1563,7 +1595,12 @@ impl ShaleRootView {
             grid = grid.child(row);
         }
 
-        let mut custom_row = h_flex().gap(px(10.)).flex_wrap();
+        let mut custom_row = h_flex()
+            .id("settings-custom-themes")
+            .role(AccessRole::RadioGroup)
+            .aria_label("Custom themes")
+            .gap(px(10.))
+            .flex_wrap();
         for theme in custom_themes {
             let name = theme.name.clone();
             let selected = active_name == name;
@@ -1571,6 +1608,8 @@ impl ShaleRootView {
             custom_row = custom_row.child(
                 div()
                     .id(SharedString::from(format!("custom-theme-pill-{name}")))
+                    .a11y_radio(selected)
+                    .aria_label(format!("Theme {name}"))
                     .cursor_pointer()
                     .px(px(12.))
                     .py(px(6.))
@@ -1604,6 +1643,7 @@ impl ShaleRootView {
 
         let typography_card = v_flex()
             .id("settings-typography-card")
+            .role(AccessRole::Group)
             .test_support()
             .aria_label("Typography and reading")
             .rounded(px(8.))
@@ -1662,7 +1702,7 @@ impl ShaleRootView {
                                 div()
                                     .id("prose-size-val")
                                     .test_support()
-                                    .aria_label(format!("Prose size {:.0}px", prose_px))
+                                    .a11y_static_text(format!("Prose size {:.0}px", prose_px))
                                     .w(px(44.))
                                     .text_center()
                                     .text_size(px(11.5))
@@ -1717,7 +1757,7 @@ impl ShaleRootView {
                                 div()
                                     .id("code-size-val")
                                     .test_support()
-                                    .aria_label(format!("Code size {:.0}px", code_px))
+                                    .a11y_static_text(format!("Code size {:.0}px", code_px))
                                     .w(px(44.))
                                     .text_center()
                                     .text_size(px(11.5))
@@ -1772,7 +1812,7 @@ impl ShaleRootView {
                                 div()
                                     .id("line-height-val")
                                     .test_support()
-                                    .aria_label(format!("Line height {:.2}", line_height))
+                                    .a11y_static_text(format!("Line height {:.2}", line_height))
                                     .w(px(44.))
                                     .text_center()
                                     .text_size(px(11.5))
@@ -1832,7 +1872,7 @@ impl ShaleRootView {
                                 div()
                                     .id("ui-zoom-val")
                                     .test_support()
-                                    .aria_label(format!("UI zoom {zoom_pct}%"))
+                                    .a11y_static_text(format!("UI zoom {zoom_pct}%"))
                                     .w(px(46.))
                                     .text_center()
                                     .text_size(px(11.5))
@@ -1867,6 +1907,7 @@ impl ShaleRootView {
                 // Live mini transcript preview card
                 v_flex()
                     .id("settings-typography-preview")
+                    .role(AccessRole::Group)
                     .test_support()
                     .aria_label("Live typography preview")
                     .m(px(14.))
@@ -1907,6 +1948,7 @@ impl ShaleRootView {
 
         let accessibility_card = v_flex()
             .id("settings-accessibility-card")
+            .role(AccessRole::Group)
             .test_support()
             .aria_label("Accessibility settings")
             .rounded(px(8.))
@@ -1959,6 +2001,7 @@ impl ShaleRootView {
                     )
                     .child(
                         Switch::new("settings-reduced-motion-switch")
+                            .accessibility_label("Reduced Motion")
                             .small()
                             .checked(reduced_motion)
                             .on_change(cx.listener(|this, checked, _, cx| {
@@ -1994,6 +2037,7 @@ impl ShaleRootView {
                     )
                     .child(
                         Switch::new("settings-focus-rings-switch")
+                            .accessibility_label("Always-Visible Focus Rings")
                             .small()
                             .checked(focus_rings)
                             .on_change(cx.listener(|this, checked, _, cx| {
@@ -2004,6 +2048,7 @@ impl ShaleRootView {
 
         v_flex()
             .id("settings-appearance-view")
+            .role(AccessRole::Group)
             .test_support()
             .aria_label("Appearance and themes")
             .w_full()
@@ -2161,6 +2206,7 @@ impl ShaleRootView {
                 );
                 div()
                     .id(SharedString::from(format!("cost-period-{label}")))
+                    .a11y_radio(active)
                     .test_support()
                     .aria_label(format!("Cost period {label}"))
                     .track_focus(&chip_focus)
@@ -2202,7 +2248,7 @@ impl ShaleRootView {
             v_flex()
                 .id(id)
                 .test_support()
-                .aria_label(format!("{label}: {value}"))
+                .a11y_static_text(format!("{label}: {value}"))
                 .flex_1()
                 .min_w(px(150.))
                 .p(px(14.))
@@ -2505,6 +2551,7 @@ impl ShaleRootView {
 
         v_flex()
             .id("settings-usage-cost")
+            .role(AccessRole::Group)
             .test_support()
             .aria_label("Usage and cost dashboard")
             .w_full()
@@ -2522,6 +2569,9 @@ impl ShaleRootView {
                     ))
                     .child(
                         h_flex()
+                            .id("settings-cost-period")
+                            .role(AccessRole::RadioGroup)
+                            .aria_label("Cost period")
                             .h(px(28.))
                             .p(px(2.))
                             .gap(px(2.))
@@ -2563,7 +2613,9 @@ impl ShaleRootView {
                 let thresh_btn = |pct: f64, id: &'static str, cx: &mut Context<Self>| {
                     let active = (warning_pct - pct).abs() < 0.5;
                     let btn = Button::new(id).xsmall().label(format!("{}%", pct as u32));
-                    let btn = if active { btn.primary() } else { btn.outline() };
+                    let btn = if active { btn.primary() } else { btn.outline() }
+                        .role(AccessRole::RadioButton)
+                        .toggled(active);
                     btn.on_click(cx.listener(move |this, _, _, cx| {
                         this.state.budget_warning_pct = pct;
                         this.emit_command(AppCommand::UpdateMonthlyBudget {
@@ -2673,6 +2725,9 @@ impl ShaleRootView {
                             )
                             .child(
                                 h_flex()
+                                    .id("settings-cost-threshold")
+                                    .role(AccessRole::RadioGroup)
+                                    .aria_label("Warning alert threshold")
                                     .gap(px(4.))
                                     .items_center()
                                     .child(thresh_btn(75.0, "cost-threshold-75", cx))
@@ -2707,6 +2762,7 @@ impl ShaleRootView {
                             )
                             .child(
                                 Switch::new("cost-confirm-over-budget-switch")
+                                    .accessibility_label("Confirm sends over monthly budget")
                                     .small()
                                     .checked(confirm_over)
                                     .on_change(cx.listener(|this, checked, _, cx| {
@@ -3093,6 +3149,7 @@ impl ShaleRootView {
 
         let create_card = v_flex()
             .id("settings-preset-editor-card")
+            .role(AccessRole::Group)
             .test_support()
             .aria_label("Assistant preset editor")
             .w_full()
@@ -3180,9 +3237,12 @@ impl ShaleRootView {
             )
             .child(hotkey_row)
             .when_some(slot_collision, |this, (slot, other_name)| {
+                let collision =
+                    format!("Hotkey slot {slot} is already assigned to \"{other_name}\".");
                 this.child(
                     div()
                         .id("settings-preset-slot-collision")
+                        .a11y_static_text(collision.clone())
                         .test_support()
                         .px(px(10.))
                         .py(px(6.))
@@ -3192,9 +3252,7 @@ impl ShaleRootView {
                         .border_color(p.warning.opacity(0.4))
                         .text_size(px(11.5))
                         .text_color(p.warning)
-                        .child(format!(
-                            "Hotkey slot {slot} is already assigned to \"{other_name}\"."
-                        )),
+                        .child(collision),
                 )
             })
             .child(provider_row)
@@ -3475,6 +3533,7 @@ impl ShaleRootView {
 
         let editor_card = v_flex()
             .id("settings-prompt-editor-card")
+            .role(AccessRole::Group)
             .test_support()
             .aria_label("Prompt template editor")
             .w_full()
@@ -3607,6 +3666,7 @@ impl ShaleRootView {
 
         let json_io_card = v_flex()
             .id("settings-prompt-json-io")
+            .role(AccessRole::Group)
             .test_support()
             .aria_label("Prompt library JSON import and export")
             .w_full()
@@ -3712,6 +3772,7 @@ impl ShaleRootView {
 
         let global_card = v_flex()
             .id("global-hotkey-settings-card")
+            .role(AccessRole::Group)
             .test_support()
             .aria_label("Global Quick Ask hotkey and portal diagnostics")
             .w_full()
@@ -3747,7 +3808,7 @@ impl ShaleRootView {
                                         div()
                                             .id("global-hotkey-status-badge")
                                             .test_support()
-                                            .aria_label(format!("Hotkey status: {status_label}"))
+                                            .a11y_static_text(format!("Hotkey status: {status_label}"))
                                             .px(px(7.))
                                             .py(px(2.))
                                             .rounded(px(999.))
@@ -3822,7 +3883,7 @@ impl ShaleRootView {
                                         div()
                                             .id("global-hotkey-current-chip")
                                             .test_support()
-                                            .aria_label(format!(
+                                            .a11y_static_text(format!(
                                                 "Current global shortcut: {current_shortcut_label}"
                                             ))
                                             .child(kbd_chip(current_shortcut_label.clone(), cx)),
@@ -3873,6 +3934,7 @@ impl ShaleRootView {
                         this.child(
                             div()
                                 .id("global-hotkey-conflict-banner")
+                                .role(AccessRole::Group)
                                 .test_support()
                                 .aria_label("Global shortcut conflict")
                                 .p(px(10.))
@@ -3917,6 +3979,7 @@ impl ShaleRootView {
                     )
                     .child(
                         Switch::new("keep-in-tray-switch")
+                            .accessibility_label("Keep Shale resident in system tray / menu bar")
                             .checked(keep_in_tray)
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 this.set_keep_in_tray(*checked, cx);
@@ -3927,6 +3990,7 @@ impl ShaleRootView {
             .child(
                 v_flex()
                     .id("global-hotkey-diagnostics-panel")
+                    .role(AccessRole::Group)
                     .test_support()
                     .aria_label("Global hotkey backend diagnostics")
                     .p(px(14.))
@@ -4089,6 +4153,7 @@ impl ShaleRootView {
                 let active = send_mode == mode;
                 div()
                     .id(id)
+                    .a11y_radio(active)
                     .test_support()
                     .aria_label(label)
                     .cursor_pointer()
@@ -4121,6 +4186,7 @@ impl ShaleRootView {
             let active = active_font_px == px_val;
             div()
                 .id(SharedString::from(format!("font-size-{px_val}")))
+                .a11y_radio(active)
                 .test_support()
                 .aria_label(format!("Font size {px_val}px"))
                 .cursor_pointer()
@@ -4194,6 +4260,9 @@ impl ShaleRootView {
                             )
                             .child(
                                 h_flex()
+                                    .id("settings-send-mode")
+                                    .role(AccessRole::RadioGroup)
+                                    .aria_label("Send mode")
                                     .h(px(28.))
                                     .p(px(2.))
                                     .gap(px(2.))
@@ -4248,6 +4317,9 @@ impl ShaleRootView {
                             )
                             .child(
                                 h_flex()
+                                    .id("settings-font-size")
+                                    .role(AccessRole::RadioGroup)
+                                    .aria_label("UI font size")
                                     .h(px(28.))
                                     .p(px(2.))
                                     .gap(px(2.))
@@ -4291,6 +4363,7 @@ impl ShaleRootView {
                             )
                             .child(
                                 Switch::new("general-compact-density")
+                                    .accessibility_label("Compact row density")
                                     .small()
                                     .checked(compact)
                                     .on_change(cx.listener(|this, checked, _, cx| {
@@ -4330,6 +4403,7 @@ impl ShaleRootView {
                             )
                             .child(
                                 Switch::new("general-perf-chip")
+                                    .accessibility_label("Show live performance chip in title bar")
                                     .small()
                                     .checked(show_perf)
                                     .on_change(cx.listener(|this, checked, window, cx| {
@@ -4365,6 +4439,7 @@ impl ShaleRootView {
                             )
                             .child(
                                 Switch::new("general-show-timestamps")
+                                    .accessibility_label("Show message timestamps")
                                     .small()
                                     .checked(show_timestamps)
                                     .on_change(cx.listener(|this, checked, _, cx| {
@@ -4408,7 +4483,9 @@ impl ShaleRootView {
                                                 cx: &mut Context<Self>| {
                                     let active = mode == target;
                                     let btn = Button::new(id).xsmall().label(target.label());
-                                    let btn = if active { btn.primary() } else { btn.outline() };
+                                    let btn = if active { btn.primary() } else { btn.outline() }
+                                        .role(AccessRole::RadioButton)
+                                        .toggled(active);
                                     btn.on_click(cx.listener(move |this, _, _, cx| {
                                         this.state.auto_title_mode = target;
                                         this.state.auto_title_conversations =
@@ -4418,6 +4495,9 @@ impl ShaleRootView {
                                     }))
                                 };
                                 h_flex()
+                                    .id("settings-auto-title-mode")
+                                    .role(AccessRole::RadioGroup)
+                                    .aria_label("Automatic titles")
                                     .gap(px(4.))
                                     .items_center()
                                     .flex_shrink_0()
@@ -4459,6 +4539,7 @@ impl ShaleRootView {
 
                 v_flex()
                     .id("settings-update-card")
+                    .role(AccessRole::Group)
                     .test_support()
                     .aria_label("Software updates")
                     .p(px(14.))
@@ -4502,7 +4583,7 @@ impl ShaleRootView {
                                         div()
                                             .id("settings-update-status-text")
                                             .test_support()
-                                            .aria_label(
+                                            .a11y_static_text(
                                                 update_status.clone().unwrap_or_else(|| {
                                                     "100% local".into()
                                                 }),
@@ -4536,6 +4617,7 @@ impl ShaleRootView {
                         this.child(
                             v_flex()
                                 .id("settings-update-available-banner")
+                                .role(AccessRole::Group)
                                 .test_support()
                                 .aria_label(format!("Update available {tag}"))
                                 .p(px(10.))
@@ -4595,6 +4677,7 @@ impl ShaleRootView {
         // 1. Local Knowledge Base (RAG) Management Card
         let mut knowledge_card = v_flex()
             .id("settings-knowledge-card")
+            .role(AccessRole::Group)
             .test_support()
             .aria_label("Local Knowledge Base")
             .w_full()
@@ -4692,6 +4775,7 @@ impl ShaleRootView {
                 folder_list = folder_list.child(
                     h_flex()
                         .id(SharedString::from(format!("settings-knowledge-row-{idx}")))
+                        .role(AccessRole::Group)
                         .test_support()
                         .aria_label(format!("{} ({stats})", folder.name))
                         .px(px(12.))
@@ -4754,6 +4838,10 @@ impl ShaleRootView {
                                     .xsmall()
                                     .icon(IconName::RefreshCw)
                                     .label("Reindex")
+                                    .accessibility_label(format!(
+                                        "Reindex knowledge folder {}",
+                                        folder.name
+                                    ))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.emit_command(AppCommand::ReindexKnowledgeFolder {
                                             folder_id: fid_reindex.clone(),
@@ -4763,6 +4851,10 @@ impl ShaleRootView {
                                 )
                                 .child(
                                     Switch::new(("settings-knowledge-toggle", idx))
+                                        .accessibility_label(format!(
+                                            "Use knowledge folder {}",
+                                            folder.name
+                                        ))
                                         .small()
                                         .checked(enabled)
                                         .on_change(cx.listener(move |this, checked, _, cx| {
@@ -4925,6 +5017,7 @@ impl ShaleRootView {
         let last_import = self.state.last_import_summary.clone();
         let import_card = v_flex()
             .id("settings-universal-import-card")
+            .role(AccessRole::Group)
             .test_support()
             .aria_label("Universal chat import")
             .flex_1()
@@ -4987,7 +5080,7 @@ impl ShaleRootView {
                     div()
                         .id("settings-import-summary")
                         .test_support()
-                        .aria_label(format!(
+                        .a11y_static_text(format!(
                             "Imported {} conversations",
                             summary.conversations_imported
                         ))
@@ -5013,6 +5106,7 @@ impl ShaleRootView {
         let last_ext = self.state.last_external_config_import.clone();
         let external_config_card = v_flex()
             .id("settings-external-config-card")
+            .role(AccessRole::Group)
             .test_support()
             .aria_label("External IDE and app config import")
             .flex_1()
@@ -5072,7 +5166,7 @@ impl ShaleRootView {
                     div()
                         .id("settings-external-config-summary")
                         .test_support()
-                        .aria_label(format!("Imported from {app}"))
+                        .a11y_static_text(format!("Imported from {app}"))
                         .px(px(10.))
                         .py(px(6.))
                         .rounded(px(6.))
@@ -5093,6 +5187,7 @@ impl ShaleRootView {
         let default_json_for_click = default_json_name;
         let export_card = v_flex()
             .id("settings-export-card")
+            .role(AccessRole::Group)
             .test_support()
             .aria_label("Export active thread")
             .w_full()
@@ -5194,6 +5289,7 @@ impl ShaleRootView {
 
         v_flex()
             .id("settings-data-view")
+            .role(AccessRole::Group)
             .test_support()
             .aria_label("Data and Portability")
             .w_full()
@@ -5213,6 +5309,8 @@ fn theme_tile_id(name: &str) -> &'static str {
     match name {
         "Shale Dark" => "theme-tile-dark",
         "Shale Light" => "theme-tile-light",
+        "Shale High-Contrast Dark" => "theme-tile-high-contrast-dark",
+        "Shale High-Contrast Light" => "theme-tile-high-contrast-light",
         "Catppuccin Mocha" => "theme-tile-catppuccin-mocha",
         "Gruvbox Dark" => "theme-tile-gruvbox-dark",
         "Tokyo Night" => "theme-tile-tokyo-night",

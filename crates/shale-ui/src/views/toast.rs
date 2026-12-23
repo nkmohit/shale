@@ -13,6 +13,7 @@ use shale_core::NotificationLevel;
 use crate::state::AppMode;
 use crate::theme::{ShalePalette, popover_shadow, tabular_mono_features};
 use crate::views::ShaleRootView;
+use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 
 /// Maximum number of notification pills rendered simultaneously in the stack.
 const MAX_VISIBLE_TOASTS: usize = 3;
@@ -46,6 +47,7 @@ impl ShaleRootView {
 
         let mut stack = v_flex()
             .id("shale-toast-stack")
+            .role(AccessRole::Group)
             .test_support()
             .aria_label("Notifications")
             .absolute()
@@ -83,6 +85,7 @@ impl ShaleRootView {
                 .child(
                     h_flex()
                         .id(SharedString::from(format!("shale-toast-{idx}")))
+                        .role(AccessRole::Group)
                         .test_support()
                         .aria_label(a11y_label)
                         .relative()
@@ -147,7 +150,7 @@ impl ShaleRootView {
                                                                 "shale-toast-count-{idx}"
                                                             )))
                                                             .test_support()
-                                                            .aria_label(format!(
+                                                            .a11y_static_text(format!(
                                                                 "{count} occurrences"
                                                             ))
                                                             .px(px(5.))
@@ -180,7 +183,7 @@ impl ShaleRootView {
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::Close)
-                                .accessibility_label(format!("Dismiss notification {idx}"))
+                                .accessibility_label(format!("Dismiss: {}", toast.title))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.state.dismiss_notification(toast_id);
                                     this.ensure_toast_timer(cx);
