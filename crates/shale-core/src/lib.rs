@@ -878,7 +878,7 @@ mod tests {
             RgbaColor::from_hex("#E9E9E6").unwrap()
         );
         assert_eq!(light.border, RgbaColor::from_hex("#E3E3DF").unwrap());
-        assert_eq!(light.text, RgbaColor::from_hex("#17181C").unwrap());
+        assert_eq!(light.text, RgbaColor::from_hex("#1B1A17").unwrap());
         assert_eq!(light.accent, RgbaColor::from_hex("#4A55D6").unwrap());
         assert_eq!(
             light.accent_foreground,
