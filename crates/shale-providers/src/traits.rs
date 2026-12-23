@@ -68,13 +68,18 @@ impl FinishReason {
 
 /// One incremental unit of a streamed model response.
 ///
-/// Providers emit zero or more `Text`/`Reasoning`/`ToolCall` parts, then an
+/// Providers emit zero or more `Text`/`Refusal`/`Reasoning`/`ToolCall` parts, then an
 /// optional `Usage`, then exactly one `Finish` as the final item of a
 /// successful stream.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamPart {
     /// Visible answer text delta.
     Text(String),
+    /// Refusal text delta: the model's explanation of why it will not answer.
+    ///
+    /// Conversations show it like `Text`. Callers that use the answer as data
+    /// (titles, summaries) must treat it as a failed request instead.
+    Refusal(String),
     /// Reasoning / thinking text delta.
     Reasoning(String),
     /// A complete tool call.

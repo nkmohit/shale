@@ -180,7 +180,8 @@ impl CoalesceState {
 
     fn handle_item(&mut self, item: Option<Result<StreamPart, ProviderError>>) {
         match item {
-            Some(Ok(StreamPart::Text(s))) => {
+            // A refusal is what the user should read, so it joins the visible text.
+            Some(Ok(StreamPart::Text(s) | StreamPart::Refusal(s))) => {
                 if !s.is_empty() {
                     self.record_first_token();
                     self.pending_text.push_str(&s);

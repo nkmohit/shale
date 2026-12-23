@@ -522,19 +522,19 @@ async fn openai_refusal_only_stream_split_chunks_usage_frame_and_normal_content_
         .await
         .expect("refusal stream");
 
-    let mut text_parts = Vec::new();
+    let mut refusal_parts = Vec::new();
     let mut usage = None;
     let mut finish = None;
     while let Some(item) = stream.next().await {
         match item.expect("clean refusal part") {
-            StreamPart::Text(t) => text_parts.push(t),
+            StreamPart::Refusal(t) => refusal_parts.push(t),
             StreamPart::Usage(u) => usage = Some(u),
             StreamPart::Finish(f) => finish = Some(f),
             other => panic!("unexpected stream part in refusal stream: {other:?}"),
         }
     }
-    assert_eq!(text_parts, vec!["I can’t ", "help with ", "that."]);
-    assert_eq!(text_parts.concat(), "I can’t help with that.");
+    assert_eq!(refusal_parts, vec!["I can’t ", "help with ", "that."]);
+    assert_eq!(refusal_parts.concat(), "I can’t help with that.");
     let usage = usage.expect("usage-only frame preserved");
     assert_eq!(usage.input_tokens, 23);
     assert_eq!(usage.output_tokens, 7);
@@ -599,7 +599,7 @@ async fn openai_refusal_only_stream_split_chunks_usage_frame_and_normal_content_
     let mut mixed_finish = None;
     while let Some(item) = stream.next().await {
         match item.expect("clean mixed part") {
-            StreamPart::Text(t) => mixed_parts.push(t),
+            part @ (StreamPart::Text(_) | StreamPart::Refusal(_)) => mixed_parts.push(part),
             StreamPart::Usage(u) => mixed_usage = Some(u),
             StreamPart::Finish(f) => mixed_finish = Some(f),
             other => panic!("unexpected stream part in mixed stream: {other:?}"),
@@ -607,11 +607,11 @@ async fn openai_refusal_only_stream_split_chunks_usage_frame_and_normal_content_
     }
     assert_eq!(
         mixed_parts,
-        vec!["First part. ", "Second part. ", "Refusal tail."]
-    );
-    assert_eq!(
-        mixed_parts.concat(),
-        "First part. Second part. Refusal tail."
+        vec![
+            StreamPart::Text("First part. ".into()),
+            StreamPart::Text("Second part. ".into()),
+            StreamPart::Refusal("Refusal tail.".into()),
+        ]
     );
     let mixed_usage = mixed_usage.expect("mixed stream usage");
     assert_eq!(mixed_usage.input_tokens, 19);

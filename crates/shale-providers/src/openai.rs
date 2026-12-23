@@ -984,7 +984,7 @@ impl SseDecoder for OpenAiSseDecoder {
                     // flush inline `<think>` splitting: the block (or a tag split
                     // across chunks) may resume in the next `content` delta, and
                     // flushing here would show that reasoning as the answer.
-                    out.push_back(StreamPart::Text(refusal));
+                    out.push_back(StreamPart::Refusal(refusal));
                 }
                 if let Some(calls) = delta.tool_calls {
                     for tc in calls {
@@ -1365,7 +1365,7 @@ mod tests {
         let text: String = parts
             .iter()
             .filter_map(|p| match p {
-                StreamPart::Text(t) => Some(t.as_str()),
+                StreamPart::Text(t) | StreamPart::Refusal(t) => Some(t.as_str()),
                 _ => None,
             })
             .collect();
@@ -1381,6 +1381,7 @@ mod tests {
     fn decoder_keeps_inline_reasoning_private_around_a_refusal() {
         let reasoning = |s: &str| StreamPart::Reasoning(s.to_owned());
         let text = |s: &str| StreamPart::Text(s.to_owned());
+        let refused = |s: &str| StreamPart::Refusal(s.to_owned());
         let content = |s: &str| serde_json::json!({ "content": s });
         let refusal = || serde_json::json!({ "refusal": "No" });
 
@@ -1394,7 +1395,7 @@ mod tests {
                 ],
                 vec![
                     reasoning("private "),
-                    text("No"),
+                    refused("No"),
                     reasoning("more private"),
                     text("Answer"),
                 ],
@@ -1406,7 +1407,7 @@ mod tests {
                     refusal(),
                     content("nk>Answer"),
                 ],
-                vec![reasoning("private"), text("No"), text("Answer")],
+                vec![reasoning("private"), refused("No"), text("Answer")],
             ),
             (
                 "between the halves of an opening tag",
@@ -1415,17 +1416,17 @@ mod tests {
                     refusal(),
                     content("nk>private</think>Answer"),
                 ],
-                vec![text("No"), reasoning("private"), text("Answer")],
+                vec![refused("No"), reasoning("private"), text("Answer")],
             ),
             (
                 "before the think block",
                 vec![refusal(), content("<think>private</think>Answer")],
-                vec![text("No"), reasoning("private"), text("Answer")],
+                vec![refused("No"), reasoning("private"), text("Answer")],
             ),
             (
                 "after a partial tag that never completes",
                 vec![content("<thi"), refusal()],
-                vec![text("No"), text("<thi")],
+                vec![refused("No"), text("<thi")],
             ),
         ];
 
@@ -1459,14 +1460,14 @@ mod tests {
             ],
         );
 
-        let text_parts: Vec<&str> = parts
+        let refusal_parts: Vec<&str> = parts
             .iter()
             .filter_map(|p| match p {
-                StreamPart::Text(t) => Some(t.as_str()),
+                StreamPart::Refusal(t) => Some(t.as_str()),
                 _ => None,
             })
             .collect();
-        assert_eq!(text_parts, vec!["I can’t ", "help with that."]);
+        assert_eq!(refusal_parts, vec!["I can’t ", "help with that."]);
         assert_eq!(
             parts.iter().find(|p| matches!(p, StreamPart::Usage(_))),
             Some(&StreamPart::Usage(TokenUsage {

@@ -6,7 +6,7 @@ use shale_core::{
     AutoTitleMode, ConversationId, CoreEvent, FALLBACK_CONVERSATION_TITLE, Message, ModelParams,
     NotificationLevel, ProviderId, ProviderKind, Role,
 };
-use shale_providers::ChatRequest;
+use shale_providers::{ChatRequest, StreamPart};
 
 use super::*;
 
@@ -94,6 +94,9 @@ pub(super) fn sanitize_llm_title(raw: &str) -> Option<String> {
 
 /// Runs a lightweight non-streaming text collection against a resolved provider client
 /// (used for background auto-titling and branch compaction).
+///
+/// Returns `None` if the model refuses: callers use the text as data, and a refusal is
+/// not a title or a summary.
 pub(super) async fn collect_provider_completion(
     state: &Arc<EngineState>,
     provider_id: Option<ProviderId>,
@@ -119,8 +122,10 @@ pub(super) async fn collect_provider_completion(
             if cancel.is_cancelled() {
                 return None;
             }
-            if let Ok(shale_providers::StreamPart::Text(delta)) = item {
-                collected.push_str(&delta);
+            match item {
+                Ok(StreamPart::Text(delta)) => collected.push_str(&delta),
+                Ok(StreamPart::Refusal(_)) => return None,
+                _ => {}
             }
         }
         Some(collected)
