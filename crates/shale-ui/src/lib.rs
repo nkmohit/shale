@@ -30,14 +30,15 @@ pub use state::{
     strip_markdown_plain, word_count,
 };
 pub use theme::{
-    SYSTEM_UI_FONT_FAMILY, ShaleFocusRingConfig, ShaleFocusRingExt, ShalePalette, apply_shale_dark,
-    apply_shale_light, apply_shale_theme, apply_shale_theme_with_scale,
+    SYSTEM_UI_FONT_FAMILY, ShaleFocusRingConfig, ShaleFocusRingExt, ShalePalette, TintedRowColors,
+    apply_shale_dark, apply_shale_light, apply_shale_theme, apply_shale_theme_with_scale,
     apply_shale_theme_with_typography, apply_typography_settings, apply_ui_font_scale,
     apply_zed_theme_json, builtin_all_themes, focus_ring_shadow, focus_ring_shadow_for,
-    is_high_contrast_theme_name, kbd_chip, mono_telemetry, popover_shadow, provider_dot,
-    provider_dot_color, resolve_mono_font_family, resolve_sans_font_family,
-    set_always_visible_focus_rings_global, set_high_contrast_theme_global, shale_dark_tokens,
-    shale_light_tokens, shale_strata_mark, tabular_mono_features,
+    hsla_contrast_ratio_over, hsla_to_core_rgba, is_high_contrast_theme_name, kbd_chip,
+    mono_telemetry, popover_shadow, provider_dot, provider_dot_color, resolve_mono_font_family,
+    resolve_sans_font_family, set_always_visible_focus_rings_global,
+    set_high_contrast_theme_global, shale_dark_tokens, shale_light_tokens, shale_strata_mark,
+    tabular_mono_features,
 };
 pub use views::overlays::parse_highlighted_snippet;
 pub use views::{McpFormTransport, NewWindowCallback, ShaleRootView};
