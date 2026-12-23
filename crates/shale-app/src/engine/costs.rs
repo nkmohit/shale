@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use chrono::{DateTime, Datelike, Utc};
 use shale_core::{
     CoreEvent, CostPeriod, CostSummary, Message, NotificationLevel, ProviderKind, SpendGuardrail,
-    SpendScope, SpendStatus, TokenUsage, estimate_cost_with_images,
+    SpendScope, SpendStatus, TokenUsage, estimate_cost_with_images_at,
 };
 
 use super::scheduler::{
@@ -317,7 +317,8 @@ impl EngineState {
 
     /// Incrementally applies a single newly finished request's usage to the
     /// in-memory [`CostSummaryCache`] and emits [`CoreEvent::CostSummaryUpdated`]
-    /// without acquiring the SQLite store lock.
+    /// without acquiring the SQLite store lock. `requested_at` selects the rates when
+    /// `explicit_cost_usd` is absent.
     pub(super) async fn record_incremental_cost(
         self: &Arc<Self>,
         provider_kind: ProviderKind,
@@ -325,6 +326,7 @@ impl EngineState {
         usage: TokenUsage,
         image_count: u64,
         explicit_cost_usd: Option<f64>,
+        requested_at: DateTime<Utc>,
     ) {
         if model_id.is_empty() {
             return;
@@ -336,7 +338,15 @@ impl EngineState {
             .unwrap_or_default();
         let resolved_cost = explicit_cost_usd
             .filter(|usd| usd.is_finite() && *usd >= 0.0)
-            .or_else(|| estimate_cost_with_images(provider_kind, model_id, &usage, image_count));
+            .or_else(|| {
+                estimate_cost_with_images_at(
+                    provider_kind,
+                    model_id,
+                    &usage,
+                    image_count,
+                    requested_at,
+                )
+            });
 
         let cached_event = self.cost_cache.lock().ok().and_then(|mut guard| {
             let cache = guard.as_mut()?;
@@ -380,6 +390,7 @@ impl EngineState {
                 usage,
                 message.generated_image_count(),
                 None,
+                message.created_at,
             )
             .await;
         }
@@ -413,7 +424,8 @@ impl EngineState {
                 let cutoff = period.since(as_of);
                 for (created_at, kind, model, usage, images) in removed {
                     if cutoff.is_none_or(|c| *created_at >= c) {
-                        let cost = estimate_cost_with_images(*kind, model, usage, *images);
+                        let cost =
+                            estimate_cost_with_images_at(*kind, model, usage, *images, *created_at);
                         summary.remove_entry(*kind, model, *usage, cost);
                     }
                 }

@@ -97,8 +97,10 @@ pub use provider::{
     DEFAULT_GOOGLE_MODEL_ID, DEFAULT_LOCAL_MODEL_ID, DEFAULT_MODEL_ID, DEFAULT_OPENAI_MODEL_ID,
     DEFAULT_QUICK_ASK_MODEL_ID, ModelInfo, ModelParams, ModelPricing, ProviderConfig, ProviderKind,
     ReasoningEffort, ResponseLatency, SecretKey, SecretStore, SecretTransaction, TokenUsage,
-    builtin_model_catalog, default_image_price_usd, default_model_pricing, estimate_cost_for_model,
-    estimate_cost_with_images, is_image_generation_model,
+    builtin_model_catalog, default_image_price_usd, default_model_pricing,
+    default_model_pricing_at, estimate_cost_for_model, estimate_cost_for_model_at,
+    estimate_cost_with_images, estimate_cost_with_images_at, is_image_generation_model,
+    pricing_change_instants, scheduled_model_pricing_at,
 };
 pub use theme::{
     LayoutTokens, RgbaColor, ShaleThemeTokens, SyntaxColors, ThemeAppearance, TypographyTokens,

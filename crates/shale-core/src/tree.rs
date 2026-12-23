@@ -393,7 +393,7 @@ impl Message {
     }
 
     /// Estimates the USD cost for this message using its own recorded
-    /// `provider_id`, `model_id`, and `usage`.
+    /// `provider_id`, `model_id`, and `usage`, at the rates in effect when it was created.
     ///
     /// Generated images are priced per image where the model is sold that way.
     /// Returns `None` when token usage, provider/model metadata, or model
@@ -403,11 +403,12 @@ impl Message {
         let usage = self.usage.as_ref()?;
         let provider = self.provider_id?;
         let model_id = self.model_id.as_deref()?;
-        crate::provider::estimate_cost_with_images(
+        crate::provider::estimate_cost_with_images_at(
             provider,
             model_id,
             usage,
             self.generated_image_count(),
+            self.created_at,
         )
     }
 

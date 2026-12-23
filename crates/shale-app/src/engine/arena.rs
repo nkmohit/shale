@@ -463,6 +463,7 @@ async fn finish_arena_column(
                 c.provider_kind,
                 c.model_id.clone(),
                 c.generated_image_count(),
+                sess.created_at,
             )
         });
         let store = Arc::clone(&state.store);
@@ -490,11 +491,18 @@ async fn finish_arena_column(
     });
 
     if saved_ok {
-        if let (Some(col_usage), Some((provider_kind, model_id, image_count))) =
+        if let (Some(col_usage), Some((provider_kind, model_id, image_count, created_at))) =
             (usage, col_cost_meta)
         {
             state
-                .record_incremental_cost(provider_kind, &model_id, col_usage, image_count, cost_usd)
+                .record_incremental_cost(
+                    provider_kind,
+                    &model_id,
+                    col_usage,
+                    image_count,
+                    cost_usd,
+                    created_at,
+                )
                 .await;
         } else if is_last_column && session_has_usage {
             state.emit_cost_summary().await;

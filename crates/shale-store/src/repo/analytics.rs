@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Row, params};
 use shale_core::{
     CostPeriod, CostSummary, ModelCostBreakdown, ProviderKind, TokenUsage,
-    estimate_cost_with_images,
+    estimate_cost_with_images_at, pricing_change_instants,
 };
 
 use crate::db::Store;
@@ -18,29 +18,37 @@ use super::{enum_from_string, to_micros};
 // Generated images are stored in `messages.attachments_json` and
 // `arena_sessions.columns_json`. Both queries must stay answerable from an index
 // alone (see schema version 9), so that a summary never reads image data.
-const MESSAGE_COST_SQL: &str = "SELECT provider_id, model_id, COUNT(*),
+fn message_cost_sql(price_changes: &[DateTime<Utc>]) -> String {
+    let price_period = price_period_sql(price_changes);
+    format!(
+        "SELECT provider_id, model_id, COUNT(*),
             COALESCE(SUM(usage_input_tokens), 0),
             COALESCE(SUM(usage_output_tokens), 0),
             COALESCE(SUM(usage_reasoning_tokens), 0),
             COALESCE(SUM(usage_cached_tokens), 0),
             COALESCE(SUM(usage_cache_creation_tokens), 0),
+            {price_period} AS price_period,
             SUM(generated_images)
      FROM messages
      WHERE usage_input_tokens IS NOT NULL
        AND provider_id IS NOT NULL
        AND model_id IS NOT NULL
        AND created_at >= ?1
-     GROUP BY provider_id, model_id, generated_images > 0";
-const ARENA_COST_SQL: &str = "SELECT cost_columns_json FROM arena_sessions WHERE created_at >= ?1";
+     GROUP BY provider_id, model_id, price_period, generated_images > 0"
+    )
+}
+
+const ARENA_COST_SQL: &str =
+    "SELECT cost_columns_json, created_at FROM arena_sessions WHERE created_at >= ?1";
 
 /// Analytics.
 impl Store {
     /// Aggregates request counts, token usage, and USD cost per provider/model
     /// from the usage recorded on stored messages and arena session columns.
     ///
-    /// Cost is priced per message with [`shale_core::estimate_cost_with_images`];
-    /// arena columns use their recorded `cost_usd` when finite and non-negative,
-    /// falling back to [`shale_core::estimate_cost_with_images`]. Models without
+    /// Messages are priced with [`shale_core::estimate_cost_with_images_at`] at the rates in
+    /// effect when they were created. Arena columns use their recorded `cost_usd` when
+    /// finite and non-negative, falling back to the rates at session creation. Models without
     /// known pricing contribute tokens and increment `unpriced_requests` instead
     /// of silently counting as `$0.00`.
     pub fn compute_cost_summary(&self) -> StoreResult<CostSummary> {
@@ -64,6 +72,7 @@ impl Store {
         &self,
         since: Option<DateTime<Utc>>,
     ) -> StoreResult<CostSummary> {
+        let price_changes = pricing_change_instants();
         self.with_read_snapshot(|conn| {
             let mut acc: HashMap<(ProviderKind, String), (u64, u64, TokenUsage, f64)> =
                 HashMap::new();
@@ -88,10 +97,17 @@ impl Store {
                         cached_tokens: u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
                         cache_creation_tokens: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
                     };
-                    let images = u64::try_from(row.get::<_, i64>(8)?).unwrap_or(0);
+                    // Any instant in the group's price period selects the same rates.
+                    let period = usize::try_from(row.get::<_, i64>(8)?).unwrap_or(0);
+                    let priced_at = period
+                        .checked_sub(1)
+                        .and_then(|index| price_changes.get(index).copied())
+                        .unwrap_or(DateTime::<Utc>::MIN_UTC);
+                    let images = u64::try_from(row.get::<_, i64>(9)?).unwrap_or(0);
                     // Image and text replies are billed differently, so the query groups
                     // them separately and each group is priced on its own.
-                    let cost = estimate_cost_with_images(kind, &model, &usage, images);
+                    let cost =
+                        estimate_cost_with_images_at(kind, &model, &usage, images, priced_at);
                     record_cost_group(acc, kind, model, count, usage, cost);
                     Ok(())
                 };
@@ -104,6 +120,8 @@ impl Store {
                     else {
                         return Ok(());
                     };
+                    let created_at = DateTime::from_timestamp_micros(row.get(1)?)
+                        .unwrap_or(DateTime::<Utc>::MIN_UTC);
                     for col in columns {
                         let Some(usage) = col.usage else {
                             continue;
@@ -115,11 +133,12 @@ impl Store {
                             .cost_usd
                             .filter(|usd| usd.is_finite() && *usd >= 0.0)
                             .or_else(|| {
-                                estimate_cost_with_images(
+                                estimate_cost_with_images_at(
                                     col.provider_kind,
                                     &col.model_id,
                                     &usage,
                                     col.generated_images,
+                                    created_at,
                                 )
                             });
                         record_cost_group(acc, col.provider_kind, col.model_id, 1, usage, cost);
@@ -129,7 +148,7 @@ impl Store {
 
             // Every stored timestamp is at or after `i64::MIN`, so that means all time.
             let cutoff_micros = since.map_or(i64::MIN, to_micros);
-            let mut msg_stmt = conn.prepare_cached(MESSAGE_COST_SQL)?;
+            let mut msg_stmt = conn.prepare_cached(&message_cost_sql(&price_changes))?;
             let mut msg_rows = msg_stmt.query(params![cutoff_micros])?;
             while let Some(row) = msg_rows.next()? {
                 accumulate_message_group(&mut acc, row)?;
@@ -163,6 +182,19 @@ impl Store {
     }
 }
 
+/// SQL expression numbering the price period of a message: 0 before the first price
+/// change, 1 from the first change on, and so forth. Only integers are interpolated.
+fn price_period_sql(price_changes: &[DateTime<Utc>]) -> String {
+    if price_changes.is_empty() {
+        return "0".to_owned();
+    }
+    price_changes
+        .iter()
+        .map(|&change| format!("(created_at >= {})", to_micros(change)))
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
 fn record_cost_group(
     acc: &mut HashMap<(ProviderKind, String), (u64, u64, TokenUsage, f64)>,
     kind: ProviderKind,
@@ -190,7 +222,8 @@ mod tests {
     #[test]
     fn cost_queries_are_answered_from_indexes_alone() {
         let store = Store::open_in_memory(Arc::new(MemorySecretStore::new())).unwrap();
-        for sql in [MESSAGE_COST_SQL, ARENA_COST_SQL] {
+        let message_sql = message_cost_sql(&pricing_change_instants());
+        for sql in [message_sql.as_str(), ARENA_COST_SQL] {
             let plan: Vec<String> = store
                 .with_conn(|conn| {
                     let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
