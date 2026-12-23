@@ -502,6 +502,7 @@ fn issue_47_prompt_library_slug_conflict_rename_and_delete_while_editing(cx: &mu
             gpui_kit::SharedString::from(format!("settings-delete-prompt-{beta_idx}")),
             cx,
         );
+        window.click("delete-confirm-accept", cx);
         window.render_frame(cx);
         assert_eq!(
             view.read(cx).editing_prompt_id(),

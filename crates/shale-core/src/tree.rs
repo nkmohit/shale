@@ -682,6 +682,15 @@ impl ConversationTree {
         self.messages.values()
     }
 
+    /// Returns the number of branches, i.e. messages without a reply. Empty trees have none.
+    #[must_use]
+    pub fn branch_count(&self) -> usize {
+        self.messages
+            .keys()
+            .filter(|id| self.children_of(Some(**id)).is_empty())
+            .count()
+    }
+
     /// Returns ordered direct children of `parent_id` (`None` for root messages).
     #[must_use]
     pub fn children_of(&self, parent_id: Option<MessageId>) -> &[MessageId] {
