@@ -579,6 +579,9 @@ pub fn default_model_pricing_at(model_id: &str, at: DateTime<Utc>) -> Option<Mod
     }
 
     let normalized = lower.rsplit('/').next().unwrap_or(&lower);
+    if is_unpriced_resale_id(&lower, normalized) {
+        return None;
+    }
 
     // Order more-specific prefixes before general prefixes.
     const TABLE: &[(&str, ModelPricing)] = &[
@@ -954,7 +957,28 @@ pub fn default_model_pricing_at(model_id: &str, at: DateTime<Utc>) -> Option<Mod
             "gemini-1.5-flash",
             ModelPricing::with_cached(0.075, 0.30, 0.01875),
         ),
-        // DeepSeek
+        // DeepSeek, verified 2026-12-23. DeepSeek halves these rates off-peak, but
+        // `SCHEDULED_PRICE_CHANGES` only covers one-time changes, not daily peak hours, so
+        // these are the peak rates. `DEEPSEEK_OWN_RATE_ROWS` limits where the V4 rows apply.
+        // `deepseek-v4-flash` is a legacy alias that DeepSeek bills at the Flash price.
+        (
+            "deepseek-flash",
+            ModelPricing::with_cached(0.30, 1.20, 0.006),
+        ),
+        (
+            "deepseek-v4.1-flash",
+            ModelPricing::with_cached(0.30, 1.20, 0.006),
+        ),
+        (
+            "deepseek-v4-flash",
+            ModelPricing::with_cached(0.30, 1.20, 0.006),
+        ),
+        (
+            "deepseek-v4-pro",
+            ModelPricing::with_cached(1.32, 3.96, 0.044),
+        ),
+        // Retired on DeepSeek's own API (2026-07-24). Kept for past usage and for
+        // third-party hosts that still serve these open weights.
         ("deepseek-r1", ModelPricing::with_cached(0.55, 2.19, 0.14)),
         (
             "deepseek-reasoner",
@@ -962,10 +986,21 @@ pub fn default_model_pricing_at(model_id: &str, at: DateTime<Utc>) -> Option<Mod
         ),
         ("deepseek-v3", ModelPricing::with_cached(0.27, 1.10, 0.07)),
         ("deepseek-chat", ModelPricing::with_cached(0.27, 1.10, 0.07)),
-        // Mistral
-        ("mistral-large", ModelPricing::new(2.00, 6.00)),
+        // Mistral, verified 2026-12-23. The bare and `-latest` ids are Mistral Large 4 and
+        // Mistral Small 4. Older snapshots keep their own rates.
+        ("mistral-large-2402", ModelPricing::new(2.00, 6.00)),
+        ("mistral-large-2407", ModelPricing::new(2.00, 6.00)),
+        ("mistral-large-2411", ModelPricing::new(2.00, 6.00)),
+        ("mistral-large-2512", ModelPricing::new(0.50, 1.50)),
+        ("mistral-large-3", ModelPricing::new(0.50, 1.50)),
+        ("mistral-large", ModelPricing::with_cached(0.70, 2.10, 0.07)),
         ("mistral-medium", ModelPricing::new(0.40, 2.00)),
-        ("mistral-small", ModelPricing::new(0.10, 0.30)),
+        ("mistral-small-2501", ModelPricing::new(0.10, 0.30)),
+        ("mistral-small-2503", ModelPricing::new(0.10, 0.30)),
+        ("mistral-small-2506", ModelPricing::new(0.10, 0.30)),
+        ("mistral-small-3.1", ModelPricing::new(0.10, 0.30)),
+        ("mistral-small-3.2", ModelPricing::new(0.10, 0.30)),
+        ("mistral-small", ModelPricing::new(0.15, 0.60)),
         ("codestral", ModelPricing::new(0.30, 0.90)),
         ("ministral-8b", ModelPricing::new(0.10, 0.10)),
         ("ministral-3b", ModelPricing::new(0.04, 0.04)),
@@ -1085,6 +1120,30 @@ fn is_exact_id(normalized: &str, id: &str) -> bool {
     normalized.split(':').next() == Some(id)
 }
 
+/// DeepSeek V4 rows, which hold the rates of DeepSeek's own API.
+const DEEPSEEK_OWN_RATE_ROWS: &[&str] = &[
+    "deepseek-flash",
+    "deepseek-v4.1-flash",
+    "deepseek-v4-flash",
+    "deepseek-v4-pro",
+];
+
+/// Returns `true` for resold models that a price row would match at the wrong rate. They
+/// stay unpriced: that is visible in Usage & Cost, while a wrong price is not.
+///
+/// - OpenRouter's `deepseek/` and `~deepseek/` ids for DeepSeek V4 cost a fraction of
+///   DeepSeek's own rates. DeepSeek's API uses bare ids and Together uses `deepseek-ai/`.
+/// - `mistral-small-24b-instruct-2501` is Mistral Small 3 under its open-weight name, not
+///   the Mistral Small 4 that the `mistral-small` row prices.
+fn is_unpriced_resale_id(lower: &str, normalized: &str) -> bool {
+    let vendor = lower.rsplit('/').nth(1).unwrap_or_default();
+    let is_resold_deepseek_v4 = vendor.trim_start_matches('~') == "deepseek"
+        && DEEPSEEK_OWN_RATE_ROWS
+            .iter()
+            .any(|row| matches_model_prefix(normalized, row));
+    is_resold_deepseek_v4 || matches_model_prefix(normalized, "mistral-small-24b")
+}
+
 fn matches_pricing_row(normalized: &str, prefix: &str) -> bool {
     matches_model_prefix(normalized, prefix)
         && (!EXACT_ID_ROWS.contains(&prefix) || is_exact_id(normalized, prefix))
@@ -1157,6 +1216,17 @@ pub const DEFAULT_LOCAL_MODEL_ID: &str = "qwen4:35b-a3b";
 /// Small, high-volume OpenAI model used as the Quick Ask default.
 pub const DEFAULT_QUICK_ASK_MODEL_ID: &str = "gpt-6-luna";
 
+/// Low-cost Anthropic model for background work such as "Fast model" auto-titles
+/// (Anthropic models overview, December 2026).
+pub const DEFAULT_ANTHROPIC_FAST_MODEL_ID: &str = "claude-haiku-5-5";
+
+/// Low-cost OpenAI model for background work. Shared with Quick Ask.
+pub const DEFAULT_OPENAI_FAST_MODEL_ID: &str = DEFAULT_QUICK_ASK_MODEL_ID;
+
+/// Low-cost Gemini model for background work. Google routes the deprecated
+/// `gemini-2.5-flash` to this id (Gemini models page, December 2026).
+pub const DEFAULT_GOOGLE_FAST_MODEL_ID: &str = "gemini-3.5-flash-lite";
+
 #[allow(clippy::too_many_arguments)]
 fn curated_model(
     id: &str,
@@ -1212,7 +1282,7 @@ pub fn builtin_model_catalog() -> Vec<ModelInfo> {
             true,
         ),
         curated_model(
-            "claude-haiku-5-5",
+            DEFAULT_ANTHROPIC_FAST_MODEL_ID,
             ProviderKind::Anthropic,
             "Claude Haiku 5.5",
             1_000_000,
@@ -1355,27 +1425,97 @@ mod catalog_tests {
     use chrono::{DateTime, TimeZone, Utc};
 
     use super::{
-        DEFAULT_MODEL_ID, ModelPricing, ProviderKind, TokenUsage, builtin_model_catalog,
-        default_model_pricing, default_model_pricing_at, estimate_cost_for_model_at,
-        pricing_change_instants, scheduled_model_pricing_at,
+        DEFAULT_ANTHROPIC_FAST_MODEL_ID, DEFAULT_GOOGLE_FAST_MODEL_ID, DEFAULT_MODEL_ID,
+        DEFAULT_OPENAI_FAST_MODEL_ID, ModelPricing, ProviderKind, TokenUsage,
+        builtin_model_catalog, default_model_pricing, default_model_pricing_at,
+        estimate_cost_for_model_at, pricing_change_instants, scheduled_model_pricing_at,
     };
+
+    /// Superseded ids that must not come back as a built-in default.
+    const STALE: &[&str] = &[
+        "claude-sonnet-4-20250514",
+        "claude-opus-4-20250514",
+        "claude-3-5-haiku-20241022",
+        "claude-haiku-4-5-20251001",
+        "gpt-4.1",
+        "gpt-4.1-mini",
+        "gpt-4o",
+        "o4-mini",
+        "gemini-2.5-pro",
+        "gemini-2.5-flash",
+        "qwen2.5-coder:14b",
+    ];
+
+    #[test]
+    fn fast_model_defaults_are_priced_and_not_stale() {
+        for id in [
+            DEFAULT_ANTHROPIC_FAST_MODEL_ID,
+            DEFAULT_OPENAI_FAST_MODEL_ID,
+            DEFAULT_GOOGLE_FAST_MODEL_ID,
+        ] {
+            assert!(default_model_pricing(id).is_some(), "{id} has no price");
+            assert!(!STALE.contains(&id), "{id} is stale");
+        }
+    }
+
+    #[test]
+    fn deepseek_and_mistral_rows_match_published_prices() {
+        // (id, input, output, cached input) in USD per million tokens, 2026-12-23.
+        for (id, input, output, cached) in [
+            ("deepseek-flash", 0.30, 1.20, Some(0.006)),
+            (
+                "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                0.30,
+                1.20,
+                Some(0.006),
+            ),
+            ("deepseek-v4-flash", 0.30, 1.20, Some(0.006)),
+            ("deepseek-v4-pro", 1.32, 3.96, Some(0.044)),
+            ("mistral-large-latest", 0.70, 2.10, Some(0.07)),
+            ("mistralai/mistral-large-4-0", 0.70, 2.10, Some(0.07)),
+            ("mistralai/mistral-large-2512", 0.50, 1.50, None),
+            ("mistral-large-2411", 2.00, 6.00, None),
+            ("mistral-small-latest", 0.15, 0.60, None),
+            ("mistralai/mistral-small-2603", 0.15, 0.60, None),
+            ("mistral-small-2506", 0.10, 0.30, None),
+            ("mistral-small-2501", 0.10, 0.30, None),
+            // Older DeepSeek rows still apply to OpenRouter ids.
+            ("deepseek/deepseek-r1", 0.55, 2.19, Some(0.14)),
+        ] {
+            let pricing =
+                default_model_pricing(id).unwrap_or_else(|| panic!("missing pricing for {id}"));
+            assert_eq!(pricing.input_per_million_usd, input, "{id} input");
+            assert_eq!(pricing.output_per_million_usd, output, "{id} output");
+            assert_eq!(pricing.cached_input_per_million_usd, cached, "{id} cached");
+        }
+    }
+
+    /// OpenRouter ids listed on 2026-12-23 that cost less than the rows they resemble.
+    #[test]
+    fn resold_deepseek_v4_and_mistral_small_3_have_no_price() {
+        for id in [
+            "deepseek/deepseek-v4.1-flash",
+            "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v4-flash",
+            "deepseek/deepseek-v4-flash:batch",
+            "deepseek/deepseek-v4-pro",
+            "~deepseek/deepseek-flash-latest",
+            "openrouter/deepseek/deepseek-v4-pro",
+            "mistralai/mistral-small-24b-instruct-2501",
+        ] {
+            assert_eq!(default_model_pricing(id), None, "{id}");
+        }
+        assert_eq!(
+            default_model_pricing("deepseek/deepseek-v4-flash:free"),
+            Some(ModelPricing::free())
+        );
+    }
 
     #[test]
     fn curated_catalog_is_current_and_every_model_is_priced() {
         let catalog = builtin_model_catalog();
         assert!(catalog.iter().any(|model| model.id == DEFAULT_MODEL_ID));
 
-        const STALE: &[&str] = &[
-            "claude-sonnet-4-20250514",
-            "claude-opus-4-20250514",
-            "claude-3-5-haiku-20241022",
-            "gpt-4.1",
-            "gpt-4o",
-            "o4-mini",
-            "gemini-2.5-pro",
-            "gemini-2.5-flash",
-            "qwen2.5-coder:14b",
-        ];
         for model in &catalog {
             assert!(
                 model.pricing.is_some(),

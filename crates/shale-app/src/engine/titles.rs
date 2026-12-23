@@ -4,7 +4,8 @@ use std::time::Duration;
 use futures::StreamExt as _;
 use shale_core::{
     AutoTitleMode, ConversationId, CoreEvent, FALLBACK_CONVERSATION_TITLE, Message, ModelParams,
-    NotificationLevel, ProviderId, ProviderKind, Role, truncate_conversation_title,
+    NotificationLevel, ProviderId, ProviderKind, ReasoningEffort, Role,
+    truncate_conversation_title,
 };
 use shale_providers::{ChatRequest, PromptReuse};
 
@@ -44,6 +45,33 @@ pub(super) fn derive_conversation_title(content: &str) -> Option<String> {
         return None;
     }
     Some(truncate_conversation_title(trimmed))
+}
+
+/// Output cap for a title request. The title itself needs only a few tokens.
+const TITLE_MAX_TOKENS: u32 = 24;
+
+/// Output cap for a title request to a fast utility model. These models reason by
+/// default and their reasoning counts against the cap, so [`TITLE_MAX_TOKENS`] could
+/// be used up before any title text. Unused headroom is not billed.
+const FAST_MODEL_TITLE_MAX_TOKENS: u32 = 1_024;
+
+/// Request parameters for a title request to the model picked for `mode`.
+pub(super) fn title_request_params(mode: AutoTitleMode, provider: ProviderKind) -> ModelParams {
+    let (max_tokens, reasoning_effort) = match (mode, provider) {
+        (AutoTitleMode::FastModel, ProviderKind::Anthropic | ProviderKind::OpenAi) => {
+            (FAST_MODEL_TITLE_MAX_TOKENS, Some(ReasoningEffort::Low))
+        }
+        // Gemini Flash-Lite defaults to `minimal` thinking, which is below `Low`.
+        (AutoTitleMode::FastModel, ProviderKind::Google) => (FAST_MODEL_TITLE_MAX_TOKENS, None),
+        // Every other case titles with the user's active model.
+        _ => (TITLE_MAX_TOKENS, None),
+    };
+    ModelParams {
+        temperature: Some(0.2),
+        max_tokens: Some(max_tokens),
+        reasoning_effort,
+        ..ModelParams::default()
+    }
 }
 
 /// Sanitizes an LLM-returned conversation title: takes the first non-empty line,
@@ -163,11 +191,7 @@ pub(super) fn maybe_spawn_background_auto_title(
              Return ONLY the plain title with no quotes, markdown, or trailing punctuation.\n\n\
              User: {user_snippet}\n\nAssistant: {assistant_snippet}"
         );
-        let params = ModelParams {
-            temperature: Some(0.2),
-            max_tokens: Some(24),
-            ..ModelParams::default()
-        };
+        let params = title_request_params(mode, provider);
 
         let Some(raw) = collect_provider_completion(
             &state,
@@ -301,11 +325,7 @@ pub(super) async fn handle_regenerate_title(
          Return ONLY the plain title with no quotes, markdown, or trailing punctuation.\n\n\
          User: {user_snippet}\n\nAssistant: {assistant_snippet}"
     );
-    let params = ModelParams {
-        temperature: Some(0.2),
-        max_tokens: Some(24),
-        ..ModelParams::default()
-    };
+    let params = title_request_params(mode, provider);
 
     let new_title = collect_provider_completion(
         state,

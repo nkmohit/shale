@@ -20,8 +20,9 @@ use crate::mcp::{
 use crate::preset::AssistantPreset;
 use crate::prompts::{PromptImportMode, PromptTemplate};
 use crate::provider::{
-    DEFAULT_MODEL_ID, ModelInfo, ModelParams, ProviderConfig, ProviderKind, ResponseLatency,
-    SecretKey, TokenUsage,
+    DEFAULT_ANTHROPIC_FAST_MODEL_ID, DEFAULT_GOOGLE_FAST_MODEL_ID, DEFAULT_MODEL_ID,
+    DEFAULT_OPENAI_FAST_MODEL_ID, ModelInfo, ModelParams, ProviderConfig, ProviderKind,
+    ResponseLatency, SecretKey, TokenUsage,
 };
 use crate::theme::ShaleThemeTokens;
 use crate::tree::{Attachment, Conversation, ConversationTree, Folder, Message, MessageStatus};
@@ -183,9 +184,9 @@ impl AutoTitleMode {
     #[must_use]
     pub const fn title_model_id(self, provider: ProviderKind, active_model_id: &str) -> &str {
         match (self, provider) {
-            (Self::FastModel, ProviderKind::Anthropic) => "claude-haiku-4-5-20251001",
-            (Self::FastModel, ProviderKind::OpenAi) => "gpt-4.1-mini",
-            (Self::FastModel, ProviderKind::Google) => "gemini-2.5-flash",
+            (Self::FastModel, ProviderKind::Anthropic) => DEFAULT_ANTHROPIC_FAST_MODEL_ID,
+            (Self::FastModel, ProviderKind::OpenAi) => DEFAULT_OPENAI_FAST_MODEL_ID,
+            (Self::FastModel, ProviderKind::Google) => DEFAULT_GOOGLE_FAST_MODEL_ID,
             // These providers have no fixed fast model.
             (
                 Self::FastModel,
