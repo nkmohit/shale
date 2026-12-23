@@ -913,3 +913,65 @@ fn settings_keybindings_global_hotkey_recorder_and_portal_diagnostics(cx: &mut T
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn long_mcp_error_wraps_below_the_row_and_keeps_its_controls_in_bounds(cx: &mut TestAppContext) {
+    // As long as the message gets: the server's error body is cut at 512 bytes.
+    let longest = format!(
+        "disconnected: could not start a new MCP session: server returned HTTP 503: {}{}. \
+         The next tool call tries again, or turn the server off and on again. \
+         If this persists, check its address",
+        "upstream unavailable ".repeat(12),
+        "x".repeat(260),
+    );
+    let mut state = demo_showcase_state();
+    state.sidebar_collapsed = false;
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Mcp;
+    state.mcp_servers.truncate(2);
+    assert_eq!(state.mcp_servers.len(), 2);
+    state.mcp_servers[0].1 = shale_core::McpServerStatus::Error(longest);
+    state.mcp_servers[1].1 = shale_core::McpServerStatus::Error("short".into());
+    let was_enabled = state.mcp_servers[0].0.enabled;
+    // The smallest size that the main window allows.
+    let (handle, view, commands) = mount_window_with_size(cx, state, size(px(900.), px(600.)));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        for scale in [1.0, 1.4] {
+            view.update(cx, |v, cx| v.set_ui_font_scale(scale, cx));
+            window.render_frame(cx);
+            let label = format!("900x600 @ {scale}");
+            let list = window.find("settings-mcp-server-list").bounds();
+            let (left, right) = (f32::from(list.left()), f32::from(list.right()));
+            let message = assert_in_horizontal_bounds(
+                window,
+                ("settings-mcp-error", 0usize),
+                left,
+                right,
+                &label,
+            );
+            let one_line = window.find(("settings-mcp-error", 1usize)).bounds();
+            assert!(
+                message.size.height > one_line.size.height * 3.,
+                "{label}: the message must wrap, got {message:?}"
+            );
+            assert!(message.bottom() <= list.bottom(), "{label}: cut off");
+            let controls: [gpui_kit::ElementId; 3] = [
+                ("settings-mcp-switch", 0usize).into(),
+                gpui_kit::SharedString::from("settings-mcp-edit-0").into(),
+                gpui_kit::SharedString::from("settings-mcp-delete-0").into(),
+            ];
+            for control in controls {
+                let bounds = assert_in_horizontal_bounds(window, control, left, right, &label);
+                assert!(bounds.bottom() <= message.top(), "{label}: {bounds:?}");
+            }
+        }
+        scroll_settings_until_visible(window, ("settings-mcp-switch", 0usize), cx);
+        window.click(("settings-mcp-switch", 0usize), cx);
+    })
+    .unwrap();
+    assert!(commands.lock().unwrap().iter().any(|command| matches!(
+        command,
+        AppCommand::SetMcpServerEnabled { enabled, .. } if *enabled != was_enabled
+    )));
+}
