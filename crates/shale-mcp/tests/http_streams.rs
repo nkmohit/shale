@@ -239,23 +239,59 @@ async fn server_without_a_stream_is_asked_once_and_keeps_working() {
 
 #[tokio::test]
 async fn server_without_a_get_route_is_asked_once_and_stays_connected() {
+    for sessionless in [false, true] {
+        let fx = StdioFixture::new();
+        let server = TestHttpServer::start(fx.root.clone(), None).await;
+        let state = &server.state;
+        state.advertise_list_changed.store(true, Ordering::SeqCst);
+        state.get_status.store(404, Ordering::SeqCst);
+        state.sessionless.store(sessionless, Ordering::SeqCst);
+        let manager = connect(&server).await;
+        // The `404` could also mean an expired session or an outage, so tools
+        // are listed once.
+        assert!(eventually(WAIT, || count_lines(&server, "request tools/list") == 2).await);
+        assert!(!call(&manager, "read_file").await.content.is_empty());
+
+        // Longer than the first two reconnect delays.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(count_lines(&server, "GET "), 1, "{sessionless}");
+        assert_eq!(count_lines(&server, "request tools/list"), 2);
+        assert_eq!(state.init_count.load(Ordering::SeqCst), 1);
+        assert!(is_connected(&manager));
+        manager.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn new_session_shows_the_server_as_connected_while_the_call_runs() {
     let fx = StdioFixture::new();
     let server = TestHttpServer::start(fx.root.clone(), None).await;
     server
         .state
-        .advertise_list_changed
+        .offer_server_stream
         .store(true, Ordering::SeqCst);
-    server.state.get_status.store(404, Ordering::SeqCst);
     let manager = connect(&server).await;
-    // The `404` could also mean an expired session, so tools are listed once.
-    assert!(eventually(WAIT, || count_lines(&server, "request tools/list") == 2).await);
+    assert!(eventually(WAIT, || count_lines(&server, "GET ") == 1).await);
+    server.begin_outage(StatusCode::UNAUTHORIZED);
+    assert!(eventually(WAIT, || !is_connected(&manager)).await);
+    server.expire_sessions();
+    server.end_outage();
 
-    // Longer than the first two reconnect delays.
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    assert_eq!(count_lines(&server, "GET "), 1);
-    assert_eq!(count_lines(&server, "request tools/list"), 2);
-    assert_eq!(server.state.init_count.load(Ordering::SeqCst), 1);
-    assert!(is_connected(&manager));
+    let id = manager
+        .request_approval(ToolCallRecord::pending(
+            "srv",
+            "sleep",
+            json!({"ms": 60_000}),
+        ))
+        .unwrap();
+    manager.approve(id).unwrap();
+    let running = tokio::spawn({
+        let manager = Arc::clone(&manager);
+        async move { manager.await_and_execute(id, 2 * WAIT).await }
+    });
+    assert!(eventually(WAIT, || is_connected(&manager)).await);
+    assert!(!running.is_finished());
+    running.abort();
     manager.shutdown().await;
 }
 

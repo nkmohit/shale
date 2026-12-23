@@ -950,7 +950,7 @@ impl ShaleRootView {
                 let tool_count = match status {
                     McpServerStatus::Connected { tool_count } => format!("{tool_count} tools"),
                     McpServerStatus::Connecting => "connecting".into(),
-                    McpServerStatus::Error(err) => err.clone(),
+                    McpServerStatus::Error(_) => "error".into(),
                     McpServerStatus::Disconnected => "disconnected".into(),
                 };
                 let server_id = cfg.id.clone();
@@ -1100,6 +1100,23 @@ impl ShaleRootView {
                                 ),
                         ),
                 );
+                // On its own line, because the reason and the advice are too
+                // long to share a row with the controls.
+                if let McpServerStatus::Error(reason) = status {
+                    list = list.child(
+                        div()
+                            .id(("settings-mcp-error", idx))
+                            .test_support()
+                            .w_full()
+                            .pl(px(31.)) // Lines up with the server's name.
+                            .pr(px(14.))
+                            .pb(px(10.))
+                            .when(row_is_editing, |this| this.bg(p.elevated))
+                            .text_size(px(11.5))
+                            .text_color(p.muted_foreground)
+                            .child(reason.clone()),
+                    );
+                }
             }
 
             list.into_any_element()

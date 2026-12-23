@@ -168,8 +168,9 @@ impl CallHealth {
 struct ClientState {
     tools: Vec<McpToolSpec>,
     closed: Option<String>,
-    /// Why background attempts to reach the server ended. Only a successful
-    /// request clears it, and only the user or a tool call can cause one.
+    /// Why background attempts to reach the server ended. Only a new
+    /// session or a successful request clears it, and only the user or a tool
+    /// call can cause one.
     stopped: Option<String>,
     /// Background refreshes in a row that failed.
     background_retries: BackgroundRetries,
@@ -566,6 +567,11 @@ impl McpClient {
             err => err,
         })?;
         self.session_generation.fetch_add(1, Ordering::AcqRel);
+        // The server is back. Its failed refreshes still count, so a server that
+        // only answers `initialize` is not refreshed without end.
+        if lock(&self.state).stopped.take().is_some() {
+            self.bump();
+        }
         // The server may have been redeployed with other tools.
         self.session_replaced.notify_one();
         Ok(())

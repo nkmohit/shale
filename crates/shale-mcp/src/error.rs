@@ -83,8 +83,10 @@ pub(crate) enum FailureKind {
 }
 
 impl FailureKind {
-    /// The one place that sorts failures. It has no catch-all for errors, so a
-    /// new variant has to be sorted here.
+    /// The one place that decides whether a background attempt is repeated. It
+    /// has no catch-all for errors, so a new variant has to be sorted here.
+    /// Which failed tool calls count toward disconnecting a server is a
+    /// different question, answered by `CallHealth::of_error`.
     pub(crate) fn of_error(err: &McpError) -> Self {
         match err {
             // `Http` means that no connection could be made.

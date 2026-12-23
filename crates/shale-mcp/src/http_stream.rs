@@ -47,6 +47,9 @@ enum StreamOpenError {
     /// `404` while using a session id: the session no longer exists, or the
     /// server has no `GET` route at all.
     SessionGone,
+    /// `404` without a session id: the server may be down behind a proxy, or it
+    /// has no `GET` route.
+    NotFound(String),
     /// The credentials are no longer accepted (`401` or `403`).
     Refused(String),
     /// Another answer that repeating the same `GET` does not change.
@@ -59,6 +62,7 @@ impl StreamOpenError {
     fn into_reason(self) -> String {
         match self {
             Self::Transient(reason)
+            | Self::NotFound(reason)
             | Self::Refused(reason)
             | Self::Rejected(reason)
             | Self::NotOffered(reason) => reason,
@@ -154,6 +158,7 @@ async fn send_stream_request(
     let reason = format!("GET returned HTTP {}", status.as_u16());
     Err(match status {
         StatusCode::NOT_FOUND if had_session => StreamOpenError::SessionGone,
+        StatusCode::NOT_FOUND => StreamOpenError::NotFound(reason),
         StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED => {
             StreamOpenError::NotOffered(reason)
         }
@@ -308,7 +313,7 @@ impl HttpTransport {
             };
             match opened {
                 Ok(response) => return Ok(response),
-                Err(StreamOpenError::Transient(reason)) => {
+                Err(StreamOpenError::Transient(reason) | StreamOpenError::NotFound(reason)) => {
                     tracing::debug!(%reason, "retrying mcp response stream resume");
                 }
                 // An expired session must not surface as `SessionExpired`: the
@@ -473,7 +478,14 @@ async fn read_server_stream(transport: Weak<HttpTransport>) {
             return;
         };
         match error {
-            StreamOpenError::Transient(reason) => {
+            // As for `SessionGone` below: if the refresh works, the server has
+            // no `GET` route. If not, the client opens the stream again later.
+            StreamOpenError::NotFound(reason) if !opened_before => {
+                tracing::debug!(%reason, "mcp server stream not found");
+                owner.request_tool_resync();
+                return;
+            }
+            StreamOpenError::Transient(reason) | StreamOpenError::NotFound(reason) => {
                 tracing::debug!(%reason, "mcp server stream unavailable; will retry");
                 if !std::mem::replace(&mut resync_requested, true) {
                     owner.request_tool_resync();

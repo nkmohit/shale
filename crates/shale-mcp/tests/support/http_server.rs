@@ -62,6 +62,8 @@ pub struct ServerState {
     pub advertise_list_changed: AtomicBool,
     /// Status given to every `GET`, like a server without a `GET` route, or 0.
     pub get_status: AtomicU16,
+    /// Works without session ids.
+    pub sessionless: AtomicBool,
     /// Milliseconds between opening a session and answering `initialize`.
     pub initialize_delay_ms: AtomicUsize,
     server_stream: Mutex<Option<mpsc::UnboundedSender<String>>>,
@@ -111,6 +113,7 @@ impl TestHttpServer {
             offer_server_stream: AtomicBool::new(false),
             advertise_list_changed: AtomicBool::new(false),
             get_status: AtomicU16::new(0),
+            sessionless: AtomicBool::new(false),
             initialize_delay_ms: AtomicUsize::new(0),
             server_stream: Mutex::new(None),
             added_tool: Mutex::new(None),
@@ -409,7 +412,8 @@ async fn handle_post(
         .unwrap_or("-")
         .to_owned();
 
-    if method.as_deref() != Some("initialize") {
+    let sessionless = state.sessionless.load(Ordering::SeqCst);
+    if !sessionless && method.as_deref() != Some("initialize") {
         if session.is_none() {
             state.record(format!(
                 "{} rejected: no session id",
@@ -495,7 +499,7 @@ async fn handle_request(
             };
             json_response(
                 StatusCode::OK,
-                Some(("mcp-session-id", session)),
+                (!state.sessionless.load(Ordering::SeqCst)).then_some(("mcp-session-id", session)),
                 &reply(json!({
                     "protocolVersion": "2025-03-26",
                     "capabilities": {"tools": tools},
