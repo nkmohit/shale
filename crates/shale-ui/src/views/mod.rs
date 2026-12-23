@@ -1,6 +1,7 @@
 //! Root GPUI workspace view (`ShaleRootView`) coordinating all modes, panels, overlays, and inputs.
 
 mod approval_args;
+mod approval_keys;
 mod arena;
 mod artifact_pane;
 mod composer;
@@ -28,9 +29,9 @@ use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{
     Action, App, AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement,
-    KeyDownEvent, Keystroke, ListAlignment, ListOffset, ListState, ModifiersChangedEvent,
-    ParentElement as _, Pixels, Render, ScrollHandle, Styled as _, Subscription, Task,
-    WeakFocusHandle, Window, div, point, prelude::*, px,
+    KeyDownEvent, KeyUpEvent, Keystroke, ListAlignment, ListOffset, ListState,
+    ModifiersChangedEvent, ParentElement as _, Pixels, Render, ScrollHandle, Styled as _,
+    Subscription, Task, WeakFocusHandle, Window, div, point, prelude::*, px,
 };
 use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
@@ -43,6 +44,8 @@ use shale_core::{
     parse_mention_trigger, strip_mention_trigger,
 };
 
+use self::approval_keys::{ApprovalKeyGuard, platform_reports_repeat};
+pub use self::approval_keys::{KeyRepeatProbe, set_key_repeat_probe};
 use crate::actions::{
     ApprovePendingTool, AttachFile, CompactActiveBranch, CopyActiveArtifact, CycleArtifactViewMode,
     CyclePaneNext, CyclePanePrev, DenyPendingTool, DismissOverlay, EditAndBranch, FocusSearch,
@@ -129,39 +132,6 @@ pub(crate) struct ActivePromptVarFill {
     pub(crate) inputs: Vec<Entity<InputState>>,
 }
 
-/// Decides which press of an approve or deny key may answer a tool call.
-///
-/// Only the first press after the shortcut modifier goes down may answer one. A key that is held
-/// or tapped again could otherwise answer a call that appeared after the press began, for example
-/// the next call in the same reply, or a call that waited under an overlay that this press closed.
-/// `KeyDownEvent::is_held` cannot tell, because it is always `false` on X11.
-///
-/// All windows share one guard, because a press can also open or activate another window, and the
-/// next press or key repeat then arrives there.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct ApprovalKeyGuard {
-    /// Whether an approve or deny key was pressed since the shortcut modifier went down.
-    used_since_modifier_press: bool,
-    /// Whether the key press being handled repeats an earlier one with the modifier still down.
-    press_is_repeat: bool,
-}
-
-impl gpui_kit::Global for ApprovalKeyGuard {}
-
-impl ApprovalKeyGuard {
-    fn current(cx: &App) -> Self {
-        cx.try_global::<Self>().copied().unwrap_or_default()
-    }
-
-    /// Replaces the shared guard. Setting a global redraws every window, so an unchanged guard is
-    /// left alone.
-    fn store(self, cx: &mut App) {
-        if Self::current(cx) != self {
-            cx.set_global(self);
-        }
-    }
-}
-
 /// Root GPUI workspace view.
 pub struct ShaleRootView {
     pub state: ShaleUiState,
@@ -190,6 +160,8 @@ pub struct ShaleRootView {
     /// Whether the composer held a draft at any time since the last modifier key change. See
     /// [`Self::approval_shortcut_applies`].
     composer_had_draft_since_modifier_change: bool,
+    /// Whether the last modifier change that this window heard had the shortcut modifier down.
+    shortcut_modifier_seen_down: bool,
     /// Focus target for the parts of the composer that are not focusable themselves, so that
     /// clicking one does not count as leaving the composer.
     pub(crate) composer_area_focus: FocusHandle,
@@ -995,11 +967,15 @@ impl ShaleRootView {
         // hears about.
         subscriptions.push(cx.observe_window_activation(window, |_, window, cx| {
             if !window.modifiers().secondary(cx) {
-                ApprovalKeyGuard::default().store(cx);
+                ApprovalKeyGuard::update(cx, |guard| guard.set_modifier(false));
             }
         }));
         // The hints on the approval card depend on the guard, which any window can change.
-        subscriptions.push(cx.observe_global::<ApprovalKeyGuard>(|_, cx| cx.notify()));
+        subscriptions.push(cx.observe_global::<ApprovalKeyGuard>(|this, cx| {
+            if this.approval_hints_visible || this.state.has_active_pending_approval() {
+                cx.notify();
+            }
+        }));
 
         focus_handle.focus(window, cx);
 
@@ -1028,6 +1004,7 @@ impl ShaleRootView {
             rename_input,
             composer_input,
             composer_had_draft_since_modifier_change: false,
+            shortcut_modifier_seen_down: false,
             composer_area_focus: cx.focus_handle(),
             approval_hints_visible: false,
             active_prompt_vars: None,
@@ -5657,11 +5634,13 @@ impl ShaleRootView {
     }
 
     /// Returns `true` when the composer holds something the user is preparing to send: text,
-    /// attachments, a URL that is still being fetched, or a send held back by the budget check.
+    /// attachments, a URL that is still being fetched, a prompt template whose fields are being
+    /// filled in, or a send held back by the budget check.
     pub(crate) fn composer_holds_draft(&self, cx: &App) -> bool {
         !self.composer_input.read(cx).value().is_empty()
             || !self.state.composer_attachments.is_empty()
             || !self.state.pending_url_fetches.is_empty()
+            || self.active_prompt_vars.is_some()
             || self.state.pending_over_budget_confirm
     }
 
@@ -5701,28 +5680,56 @@ impl ShaleRootView {
                 .any(|context| context.contains("Input"))
     }
 
-    /// Records a press of an approve or deny key, whatever that press goes on to do. See
-    /// [`ApprovalKeyGuard`].
+    /// Records a key press for the [`ApprovalKeyGuard`], whatever that press goes on to do.
     fn track_approval_key_press(&self, keystroke: &Keystroke, cx: &mut Context<Self>) {
-        let guard = if !keystroke.modifiers.secondary(cx) {
-            // The modifier is up. Input tools can post keys without separate modifier events, so
-            // this may be the only sign of its release.
-            ApprovalKeyGuard::default()
-        } else {
-            let used_before = ApprovalKeyGuard::current(cx).used_since_modifier_press;
-            let is_approval_key = matches!(keystroke.key.as_str(), "enter" | "backspace");
-            ApprovalKeyGuard {
-                used_since_modifier_press: used_before || is_approval_key,
-                press_is_repeat: used_before && is_approval_key,
+        let with_modifier = keystroke.modifiers.secondary(cx);
+        let platform_repeat = platform_reports_repeat(cx);
+        ApprovalKeyGuard::update(cx, |guard| {
+            guard.press(keystroke, with_modifier, platform_repeat);
+        });
+    }
+
+    fn handle_capture_key_up(
+        &mut self,
+        event: &KeyUpEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        ApprovalKeyGuard::update(cx, |guard| guard.release(&event.keystroke));
+    }
+
+    fn handle_modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Other modifiers may change while the shortcut modifier stays down.
+        let modifier_down = event.modifiers.secondary(cx);
+        // On macOS, GPUI drops the release of a modifier that was pressed in another window. The
+        // next press then shows that there was a release: `⌘` is down alone, and this window last
+        // saw it up.
+        let missed_release = cfg!(target_os = "macos")
+            && modifier_down
+            && !self.shortcut_modifier_seen_down
+            && event.modifiers.number_of_modifiers() == 1;
+        self.shortcut_modifier_seen_down = modifier_down;
+        ApprovalKeyGuard::update(cx, |guard| {
+            if missed_release {
+                guard.set_modifier(false);
             }
-        };
-        guard.store(cx);
+            guard.set_modifier(modifier_down);
+        });
+        self.composer_had_draft_since_modifier_change = self.composer_holds_draft(cx);
+        if self.state.has_active_pending_approval() {
+            cx.notify();
+        }
     }
 
     /// Returns `true` when the approve or deny key that is being handled may answer the pending
     /// tool call. Otherwise the key goes on to its usual command.
     fn approval_key_answers(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
-        if !ApprovalKeyGuard::current(cx).press_is_repeat
+        if !ApprovalKeyGuard::current(cx).press_is_repeat()
             && self.approval_shortcut_applies(window, cx)
         {
             return true;
@@ -5743,10 +5750,10 @@ impl ShaleRootView {
             return false;
         }
         // With no modifier held, the shortcut starts with a modifier press, which resets the
-        // flags. Only a modifier that is already down keeps the keys blocked.
-        if window.modifiers().modified()
-            && (ApprovalKeyGuard::current(cx).used_since_modifier_press
-                || !self.approval_shortcut_applies(window, cx))
+        // draft flag. Only a modifier that is already down keeps the keys blocked by it.
+        let modifier_down = window.modifiers().modified();
+        if !ApprovalKeyGuard::current(cx).next_press_can_answer(modifier_down)
+            || (modifier_down && !self.approval_shortcut_applies(window, cx))
         {
             return false;
         }
@@ -5843,6 +5850,9 @@ impl Render for ShaleRootView {
                 .justify_center()
                 .p(px(16.))
                 .capture_key_down(cx.listener(Self::handle_capture_key_down))
+                // The approval keys are tracked in every window. See `ApprovalKeyGuard`.
+                .capture_key_up(cx.listener(Self::handle_capture_key_up))
+                .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
                 .on_action(cx.listener(|this, _: &SendPrompt, window, cx| {
                     this.promote_quick_ask(window, cx);
                 }))
@@ -5904,16 +5914,8 @@ impl Render for ShaleRootView {
             .text_color(p.foreground)
             .font_family(sans)
             .capture_key_down(cx.listener(Self::handle_capture_key_down))
-            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
-                // Other modifiers may change while the key itself is still held down.
-                if !event.modifiers.secondary(cx) {
-                    ApprovalKeyGuard::default().store(cx);
-                }
-                this.composer_had_draft_since_modifier_change = this.composer_holds_draft(cx);
-                if this.state.has_active_pending_approval() {
-                    cx.notify();
-                }
-            }))
+            .capture_key_up(cx.listener(Self::handle_capture_key_up))
+            .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
                 if this.state.command_palette_open {
                     this.close_command_palette(window, cx);

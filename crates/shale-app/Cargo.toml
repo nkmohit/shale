@@ -43,6 +43,11 @@ tracing-subscriber.workspace = true
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "global_shortcuts"] }
 x11rb = "0.13.2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# The same versions that gpui uses.
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSResponder"] }
+
 [build-dependencies]
 embed-resource = "3.0"
 

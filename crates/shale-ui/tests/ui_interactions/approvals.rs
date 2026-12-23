@@ -1121,3 +1121,188 @@ fn shortcuts_off_note_keeps_its_width_beside_a_long_tool_name(cx: &mut TestAppCo
     })
     .unwrap();
 }
+
+/// Dispatches one bare press or release of the main key of Cmd/Ctrl+`key`. The event carries the
+/// modifier even when the modifier is up, as a key repeat on Wayland does. Unlike `press`, a
+/// press is not followed by a release.
+fn send_mod_key(key: &str, down: bool, handle: gpui_kit::AnyWindowHandle, cx: &mut TestAppContext) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let keystroke = gpui_kit::Keystroke {
+            key: key.into(),
+            modifiers: gpui_kit::Modifiers::secondary_key(cx),
+            ..Default::default()
+        };
+        let event = if down {
+            gpui_kit::PlatformInput::KeyDown(gpui_kit::KeyDownEvent {
+                keystroke,
+                is_held: false,
+                prefer_character_input: false,
+            })
+        } else {
+            gpui_kit::PlatformInput::KeyUp(gpui_kit::KeyUpEvent { keystroke })
+        };
+        window.dispatch_event(event, cx);
+    })
+    .unwrap();
+}
+
+/// A reply that waits for two tool calls.
+fn two_pending_calls_state() -> shale_ui::ShaleUiState {
+    let conversation = Conversation::new("Two calls");
+    let mut message = Message::assistant(
+        conversation.id,
+        None,
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-6",
+        "Waiting for two approvals.",
+        MessageStatus::Complete,
+    );
+    message.tool_calls = vec![
+        ToolCallRecord::pending("shell", "step_one", json!({"n": 1})),
+        ToolCallRecord::pending("shell", "step_two", json!({"n": 2})),
+    ];
+    let mut tree = ConversationTree::new(conversation);
+    tree.insert_message(message).expect("insert tool message");
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(tree);
+    state
+}
+
+/// The number of tool calls answered so far.
+fn answer_count(commands: &Arc<Mutex<Vec<AppCommand>>>) -> usize {
+    commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| {
+            matches!(
+                c,
+                AppCommand::ApproveToolCall { .. } | AppCommand::DenyToolCall { .. }
+            )
+        })
+        .count()
+}
+
+#[gpui_kit::test]
+fn a_held_key_does_not_answer_the_next_call_after_the_modifier_is_released(
+    cx: &mut TestAppContext,
+) {
+    for key in ["enter", "backspace"] {
+        let (handle, _view, cmds) = mount_window(cx, two_pending_calls_state());
+        let handle = handle.into();
+        press_or_release_modifier(true, handle, cx);
+        send_mod_key(key, true, handle, cx);
+        assert_eq!(answer_count(&cmds), 1, "{key}");
+
+        // The key stays down while the modifier goes up, down and up again. On Wayland the repeats
+        // carry the modifier all the time.
+        for modifier_down in [true, false, true, false] {
+            press_or_release_modifier(modifier_down, handle, cx);
+            send_mod_key(key, true, handle, cx);
+            send_mod_key(key, true, handle, cx);
+        }
+        assert_eq!(answer_count(&cmds), 1, "{key}");
+
+        // Once the key itself was released, a new press answers the second call.
+        send_mod_key(key, false, handle, cx);
+        press_or_release_modifier(true, handle, cx);
+        send_mod_key(key, true, handle, cx);
+        assert_eq!(answer_count(&cmds), 2, "{key}");
+        send_mod_key(key, false, handle, cx);
+        press_or_release_modifier(false, handle, cx);
+    }
+}
+
+#[gpui_kit::test]
+fn holding_the_key_that_cleared_a_draft_does_not_deny_the_call(cx: &mut TestAppContext) {
+    let (handle, view, cmds) = mount_window(cx, pending_approval_state(json!({"cmd": "ls -la"})));
+    let composer = view.read_with(cx, |view, _| view.composer_input().clone());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        composer.update(cx, |input, cx| input.focus(window, cx));
+        window.render_frame(cx);
+        window.input("stop", cx);
+    })
+    .unwrap();
+    press_or_release_modifier(true, handle.into(), cx);
+    send_mod_key("backspace", true, handle.into(), cx);
+    composer.read_with(cx, |input, _| assert_eq!(input.value().as_ref(), ""));
+    press_or_release_modifier(false, handle.into(), cx);
+    send_mod_key("backspace", true, handle.into(), cx);
+    send_mod_key("backspace", true, handle.into(), cx);
+    assert!(!answered_tool_call(&cmds));
+}
+
+#[gpui_kit::test]
+fn platform_repeat_mark_replaces_a_release_that_is_never_reported(cx: &mut TestAppContext) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // Stands in for AppKit, which reports no release while the modifier is down.
+    static IS_REPEAT: AtomicBool = AtomicBool::new(false);
+    cx.update(|cx| {
+        shale_ui::set_key_repeat_probe(cx, || Some(IS_REPEAT.load(Ordering::Relaxed)));
+    });
+    let (handle, _view, cmds) = mount_window(cx, two_pending_calls_state());
+    let handle = handle.into();
+    press_or_release_modifier(true, handle, cx);
+    send_mod_key("enter", true, handle, cx);
+    assert_eq!(answer_count(&cmds), 1);
+
+    // Tapping the modifier while the key is held.
+    press_or_release_modifier(false, handle, cx);
+    press_or_release_modifier(true, handle, cx);
+    IS_REPEAT.store(true, Ordering::Relaxed);
+    send_mod_key("enter", true, handle, cx);
+    assert_eq!(answer_count(&cmds), 1);
+
+    // The key was released before the modifier, so the next press is a new one.
+    press_or_release_modifier(false, handle, cx);
+    press_or_release_modifier(true, handle, cx);
+    IS_REPEAT.store(false, Ordering::Relaxed);
+    send_mod_key("enter", true, handle, cx);
+    assert_eq!(answer_count(&cmds), 2);
+}
+
+/// GPUI drops the release of `⌘` in a window that did not see it go down.
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn modifier_release_lost_in_a_window_switch_does_not_cost_a_press(cx: &mut TestAppContext) {
+    let (first, _view, _cmds) = mount_window(cx, pending_approval_state(json!({"cmd": "ls"})));
+    let (second, _view, cmds) = mount_window(cx, pending_approval_state(json!({"cmd": "ls"})));
+    press_or_release_modifier(true, first.into(), cx);
+    press_mod_enter(first.into(), cx);
+    // The user switches to the second window and releases ⌘ there, which nobody hears.
+    press_mod_enter(second.into(), cx);
+    assert!(!answered_tool_call(&cmds));
+    press_or_release_modifier(true, second.into(), cx);
+    press_mod_enter(second.into(), cx);
+    assert!(answered_tool_call(&cmds));
+}
+
+#[gpui_kit::test]
+fn open_template_fields_keep_the_shortcuts_from_answering_the_call(cx: &mut TestAppContext) {
+    let (handle, view, cmds) = mount_window(cx, pending_approval_state(json!({"cmd": "ls -la"})));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |input, cx| input.focus(window, cx));
+        window.render_frame(cx);
+        composer.update(cx, |input, cx| input.set_value("/rev", window, cx));
+        view.update(cx, |view, cx| {
+            view.state_mut().slash_menu_open = true;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("shale-prompt-var-bar").is_some());
+        assert_eq!(composer.read(cx).value().as_ref(), "");
+        // Focus leaves the fields for the composer, which itself is empty.
+        composer.update(cx, |input, cx| input.focus(window, cx));
+        window.render_frame(cx);
+        set_shortcut_modifier(true, window, cx);
+        window.press(&mod_shortcut("backspace"), cx);
+    })
+    .unwrap();
+    assert!(!answered_tool_call(&cmds));
+}
