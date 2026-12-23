@@ -196,16 +196,20 @@ pub(crate) async fn generate_images(
     // `response_format` is left out: GPT Image models have no such parameter, and
     // both reply forms are handled below.
     let body = json!({ "model": req.model, "prompt": prompt, "n": 1 });
+    // The headers only arrive with the finished image, so the user's limit for slow
+    // servers applies here too, and a longer one also raises the total time.
+    let header_timeout = req.response_header_timeout;
     let resp = send_request(
         || {
             client
                 .post(&url)
                 .headers(headers.clone())
                 .json(&body)
-                .timeout(IMAGE_REQUEST_TIMEOUT)
+                .timeout(IMAGE_REQUEST_TIMEOUT.max(header_timeout))
         },
         &ctx,
         cancel,
+        Some(header_timeout),
     )
     .await?;
     let raw = cancellable(

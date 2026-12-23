@@ -2,11 +2,13 @@
 
 use std::collections::HashMap;
 use std::pin::Pin;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use shale_core::events::DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS;
 use shale_core::mcp::McpToolSpec;
 use shale_core::provider::{
     ModelInfo, ModelParams, ProviderKind, TokenUsage, is_image_generation_model,
@@ -127,6 +129,9 @@ pub struct ChatRequest {
     /// Whether the model catalog lists `model` as producing images
     /// ([`ModelInfo::supports_image_output`]). `None` when the model is not listed.
     pub image_output: Option<bool>,
+    /// Longest wait for response headers on each HTTP attempt. Separate from
+    /// the per-chunk idle timeout, which only starts once headers arrive.
+    pub response_header_timeout: Duration,
 }
 
 impl ChatRequest {
@@ -142,6 +147,9 @@ impl ChatRequest {
             replay_state: HashMap::new(),
             discovered_max_output_tokens: None,
             image_output: None,
+            response_header_timeout: Duration::from_secs(u64::from(
+                DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
+            )),
         }
     }
 
@@ -183,6 +191,13 @@ impl ChatRequest {
             Some(n) if n > 0 => Some(n),
             _ => None,
         };
+        self
+    }
+
+    /// Overrides how long each HTTP attempt may wait for response headers.
+    #[must_use]
+    pub const fn with_response_header_timeout(mut self, timeout: Duration) -> Self {
+        self.response_header_timeout = timeout;
         self
     }
 

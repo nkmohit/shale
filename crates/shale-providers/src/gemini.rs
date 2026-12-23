@@ -996,6 +996,7 @@ impl LlmProvider for GeminiProvider {
                 },
                 &ctx,
                 &cancel,
+                Some(req.response_header_timeout),
             )
             .await
             {

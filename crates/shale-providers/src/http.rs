@@ -1,7 +1,9 @@
 //! Shared HTTP plumbing: hardened clients, base-URL validation, sensitive
 //! headers, status/error mapping with bounded transient retries (`Retry-After`
 //! and jittered exponential backoff), strict JSON body reading, and the generic
-//! SSE → [`StreamPart`] driver with idle timeout and cancellation.
+//! SSE → [`StreamPart`] driver with idle timeout and cancellation. Streaming
+//! requests also get a response-header deadline, since the idle timeout only
+//! starts once headers have arrived.
 
 use std::collections::VecDeque;
 use std::io;
@@ -1252,19 +1254,27 @@ pub(crate) struct ReqCtx<'a> {
 /// `retry-after-ms` when present and at most [`MAX_AUTO_RETRY_WAIT_SECS`],
 /// otherwise applies bounded exponential backoff with jitter. Both error-body
 /// reads and retry sleeps respect `cancel`.
+///
+/// `header_timeout` bounds each attempt from the start of the send until the
+/// response headers arrive, and expiry is not retried. Streaming clients have
+/// no total timeout, so callers must pass `Some` for them: a server that
+/// accepts the connection and never answers would otherwise hang the turn.
+/// `None` is for clients that already carry a total timeout.
 pub(crate) async fn send_request<F>(
     make: F,
     ctx: &ReqCtx<'_>,
     cancel: &CancellationToken,
+    header_timeout: Option<Duration>,
 ) -> Result<reqwest::Response, ProviderError>
 where
     F: Fn() -> HardenedRequest,
 {
-    send_request_inner(make, ctx, cancel, false).await
+    send_request_inner(make, ctx, cancel, header_timeout, false).await
 }
 
 /// Like [`send_request`], but returns a 3xx response instead of an error so the
-/// caller can validate its `Location` before following it.
+/// caller can validate its `Location` before following it. Requests must carry a
+/// total timeout.
 pub(crate) async fn send_request_no_redirect_error<F>(
     make: F,
     ctx: &ReqCtx<'_>,
@@ -1273,13 +1283,14 @@ pub(crate) async fn send_request_no_redirect_error<F>(
 where
     F: Fn() -> HardenedRequest,
 {
-    send_request_inner(make, ctx, cancel, true).await
+    send_request_inner(make, ctx, cancel, None, true).await
 }
 
 async fn send_request_inner<F>(
     make: F,
     ctx: &ReqCtx<'_>,
     cancel: &CancellationToken,
+    header_timeout: Option<Duration>,
     accept_redirects: bool,
 ) -> Result<reqwest::Response, ProviderError>
 where
@@ -1288,11 +1299,24 @@ where
     let max_auto_wait = Duration::from_secs(MAX_AUTO_RETRY_WAIT_SECS);
     let mut attempt: u32 = 0;
     loop {
-        let fut = make().send();
+        let send = make().send();
+        let fut = async {
+            match header_timeout {
+                Some(limit) => tokio::time::timeout(limit, send).await.map_err(|_| {
+                    ProviderError::Network(format!(
+                        "{}: no response headers within {}s. If the server needs longer, raise \
+                         \"Wait for a model server to respond\" in Settings → General.",
+                        ctx.label,
+                        limit.as_secs()
+                    ))
+                }),
+                None => Ok(send.await),
+            }
+        };
         let resp = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(ProviderError::Cancelled),
-            result = fut => match result {
+            result = fut => match result? {
                 Ok(resp) => resp,
                 Err(HttpSendError::Preflight(err)) => {
                     return Err(ProviderError::Network(format!("{}: {err}", ctx.label)));
@@ -1361,7 +1385,7 @@ where
     F: Fn() -> HardenedRequest,
 {
     let cancel = CancellationToken::new();
-    let resp = send_request(make, ctx, &cancel).await?;
+    let resp = send_request(make, ctx, &cancel, None).await?;
     let body = read_body_strict(resp, MAX_JSON_BODY_BYTES, ctx).await?;
     serde_json::from_slice(&body).map_err(|e| {
         ProviderError::Protocol(format!(
