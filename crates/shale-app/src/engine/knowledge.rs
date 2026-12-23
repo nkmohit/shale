@@ -8,7 +8,7 @@ use shale_core::{
     KnowledgeFolderSummary, Message, MessageId, ModelParams, NotificationLevel, Role,
 };
 use shale_providers::{OpenAiEmbeddingClient, ProviderError, resolve_embeddings_url};
-use shale_store::{KnowledgeEmbedder, format_cited_context};
+use shale_store::{EmbedError, KnowledgeEmbedder, format_cited_context};
 use tokio::runtime::Handle as RuntimeHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -17,6 +17,7 @@ use super::*;
 
 pub(super) fn knowledge_folder_to_summary(
     f: shale_store::KnowledgeFolder,
+    semantic_chunk_count: Option<u64>,
 ) -> KnowledgeFolderSummary {
     KnowledgeFolderSummary {
         id: f.id,
@@ -25,6 +26,7 @@ pub(super) fn knowledge_folder_to_summary(
         enabled: f.enabled,
         doc_count: f.doc_count,
         chunk_count: f.chunk_count,
+        semantic_chunk_count,
         last_indexed_at: f.last_indexed_at,
     }
 }
@@ -145,13 +147,29 @@ impl KnowledgeEmbedder for TokioEmbeddingAdapter {
         self.client.model_id()
     }
 
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
+    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
         let owned: Vec<String> = texts.iter().map(|s| (*s).to_owned()).collect();
         let client = Arc::clone(&self.client);
         self.handle.block_on(async move {
             let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-            client.embed(&refs).await.map_err(|e| e.to_string())
+            client.embed(&refs).await.map_err(|e| embed_error(&e))
         })
+    }
+}
+
+/// Separates an endpoint that refused the input from one that gave no usable
+/// answer, which decides whether indexing keeps calling it.
+///
+/// HTTP 500 counts as a refusal because some servers report an oversized input
+/// that way.
+pub(super) fn embed_error(err: &ProviderError) -> EmbedError {
+    let message = err.to_string();
+    match err {
+        ProviderError::Protocol(_) => EmbedError::Rejected(message),
+        ProviderError::Http { status, .. } if !matches!(status, 408 | 502..=504 | 529) => {
+            EmbedError::Rejected(message)
+        }
+        _ => EmbedError::Unavailable(message),
     }
 }
 
@@ -358,17 +376,25 @@ pub(super) async fn handle_add_knowledge_folder(state: &Arc<EngineState>, path: 
                 folder_id: folder.id,
                 files_indexed: stats.files_indexed,
                 chunks_indexed: stats.chunks_written,
+                semantic_chunks_embedded: stats.semantic_chunks_embedded,
+                semantic_chunks_failed: stats.semantic_chunks_failed,
                 elapsed_ms: stats.elapsed_ms,
             });
             state.emit_knowledge_folders_updated().await;
-            state.notify(
-                NotificationLevel::Success,
-                "Knowledge Folder Indexed",
-                format!(
-                    "Indexed {} ({} files, {} chunks in {} ms).",
-                    folder.name, stats.files_indexed, stats.chunks_written, stats.elapsed_ms
-                ),
+            let mut body = format!(
+                "Indexed {} ({} files, {} chunks in {} ms).",
+                folder.name, stats.files_indexed, stats.chunks_written, stats.elapsed_ms
             );
+            let level = if stats.semantic_chunks_failed > 0 {
+                body.push_str(&format!(
+                    " Semantic embedding: {} chunks succeeded, {} failed and fall back to lexical search.",
+                    stats.semantic_chunks_embedded, stats.semantic_chunks_failed
+                ));
+                NotificationLevel::Warning
+            } else {
+                NotificationLevel::Success
+            };
+            state.notify(level, "Knowledge Folder Indexed", body);
         }
         Ok(Err(err)) => {
             state.notify(
@@ -437,6 +463,8 @@ pub(super) async fn handle_reindex_knowledge_folder(state: &Arc<EngineState>, fo
                 folder_id,
                 files_indexed: stats.files_indexed,
                 chunks_indexed: stats.chunks_written,
+                semantic_chunks_embedded: stats.semantic_chunks_embedded,
+                semantic_chunks_failed: stats.semantic_chunks_failed,
                 elapsed_ms: stats.elapsed_ms,
             });
             state.emit_knowledge_folders_updated().await;
@@ -518,17 +546,36 @@ impl EngineState {
         let store = Arc::clone(&self.store);
         match tokio::task::spawn_blocking(move || {
             let folders = store.list_knowledge_folders()?;
+            // Unreadable preferences mean no embedder, as in `resolve_knowledge_embedder`.
+            let semantic_counts = match store
+                .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
+                .ok()
+                .flatten()
+                .map(|mut prefs| {
+                    prefs.sanitize();
+                    prefs.knowledge_embeddings
+                })
+                .filter(|embeddings| embeddings.is_configured())
+            {
+                Some(embeddings) => Some(store.semantic_chunk_counts(&embeddings.model)?),
+                None => None,
+            };
+            let summaries: Vec<KnowledgeFolderSummary> = folders
+                .into_iter()
+                .map(|folder| {
+                    let semantic_chunk_count = semantic_counts
+                        .as_ref()
+                        .map(|counts| counts.get(&folder.id).copied().unwrap_or(0));
+                    knowledge_folder_to_summary(folder, semantic_chunk_count)
+                })
+                .collect();
             let files = store.list_indexed_files("", 200).unwrap_or_default();
-            Ok::<_, shale_store::StoreError>((folders, files))
+            Ok::<_, shale_store::StoreError>((summaries, files))
         })
         .await
         {
             Ok(Ok((folders, files))) => {
-                let summaries = folders
-                    .into_iter()
-                    .map(knowledge_folder_to_summary)
-                    .collect();
-                self.emit(CoreEvent::KnowledgeFoldersUpdated { folders: summaries });
+                self.emit(CoreEvent::KnowledgeFoldersUpdated { folders });
                 self.emit(CoreEvent::IndexedFilesLoaded { files });
             }
             Ok(Err(err)) => {
