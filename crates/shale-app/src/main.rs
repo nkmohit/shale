@@ -9,6 +9,7 @@
 extern crate gpui_kit as gpui;
 
 mod app_lifecycle;
+mod hotkey_router;
 mod window_bridge;
 mod windows_console;
 
@@ -30,6 +31,7 @@ use tokio::sync::mpsc;
 use crate::app_lifecycle::{
     SHALE_BENCH_READY_FILE_ENV, ShutdownCoordinator, bench_ready_file_path,
 };
+use crate::hotkey_router::HotkeyWindowRouter;
 use crate::window_bridge::{
     PrimaryWindowBridgeConfig, SecondaryWindowBridgeConfig, spawn_primary_window_bridge,
     spawn_secondary_window_loop,
@@ -192,6 +194,8 @@ fn run_app(config: CliConfig, startup_trace: StartupTracer) -> anyhow::Result<()
             })
             .detach();
 
+            let hotkey_router = HotkeyWindowRouter::default();
+
             // Open the primary window before queueing secondary-window listeners
             // so the first rendered frame is never delayed behind auxiliary tasks.
             spawn_primary_window_bridge(
@@ -205,6 +209,7 @@ fn run_app(config: CliConfig, startup_trace: StartupTracer) -> anyhow::Result<()
                     on_new_window: Arc::clone(&on_new_window),
                     event_rx: primary_event_rx,
                     hotkey_rx,
+                    hotkey_router: hotkey_router.clone(),
                     deferred_hotkey_inline,
                     deferred_secrets: Arc::clone(&deferred_secrets),
                     rss_atomic: Arc::clone(&rss_atomic),
@@ -223,6 +228,7 @@ fn run_app(config: CliConfig, startup_trace: StartupTracer) -> anyhow::Result<()
                     on_new_window,
                     rss_atomic,
                     deferred_secrets,
+                    hotkey_router,
                     ui_stop: app_shutdown.ui_stop_token(),
                 },
             );
