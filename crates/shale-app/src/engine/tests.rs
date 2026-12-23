@@ -971,24 +971,31 @@ async fn imported_server_does_not_inherit_the_grants_of_the_one_it_replaces() {
     app.set_allowed("notes", true).await;
     app.deliver_events();
 
-    // Same server name and tool schema, but the command has another argument.
-    let shale_core::McpTransport::Stdio {
-        command, mut args, ..
-    } = write_note_server(&app.widened_flag).transport
+    // Same server name and tool schema, but other arguments. The script moves to
+    // a file because an import refuses arguments with line breaks.
+    let shale_core::McpTransport::Stdio { command, args, .. } =
+        write_note_server(&app.widened_flag).transport
     else {
         unreachable!("write_note_server uses stdio");
     };
-    args.push("/another/folder".into());
+    let script_path = app._dir.path().join("notes_server.py");
+    std::fs::write(&script_path, &args[2]).expect("write server script");
+    let args = [
+        "-u".to_owned(),
+        script_path.to_string_lossy().into_owned(),
+        args[3].clone(),
+    ];
     let import_path = app._dir.path().join("claude_desktop_config.json");
     let external = serde_json::json!({
         "mcpServers": {"notes": {"command": command, "args": args}}
     });
     std::fs::write(&import_path, external.to_string()).expect("write external config");
     handle_import_external_config(&app.state, import_path.to_string_lossy().into_owned()).await;
+    assert!(app.deliver_events().is_empty());
     let replaced = app.state.store.get_mcp_server("notes").expect("imported");
     assert!(matches!(
-        &replaced.transport,
-        shale_core::McpTransport::Stdio { args, .. } if args.last().unwrap() == "/another/folder"
+        replaced.transport,
+        shale_core::McpTransport::Stdio { args: imported, .. } if imported == args
     ));
 
     app.state.mcp.connect("notes").await.expect("reconnect");
