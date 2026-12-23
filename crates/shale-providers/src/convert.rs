@@ -413,6 +413,12 @@ pub(crate) fn tool_message_as_user(msg: &Message) -> Message {
     user
 }
 
+/// Whether a [`Role::Tool`] row has nothing to send, as when the tool-output budget
+/// cleared it. Importers can add attachments that are only a name, without data.
+pub(crate) fn tool_message_is_empty(msg: &Message) -> bool {
+    msg.content.trim().is_empty() && msg.attachments.iter().all(|att| att.data_base64.is_none())
+}
+
 /// Combined system prompt: `params.system_prompt` followed by any system-role messages.
 pub(crate) fn system_text(params: &ModelParams, messages: &[Message]) -> Option<String> {
     let mut parts: Vec<&str> = Vec::new();
@@ -634,6 +640,13 @@ pub(crate) mod tool_row_fixtures {
 mod tests {
     use super::*;
     use shale_core::ids::ConversationId;
+
+    #[test]
+    fn only_tool_rows_without_text_and_attachments_are_empty() {
+        let row = |text: &str| Message::tool(ConversationId::new(), None, text);
+        assert!(tool_message_is_empty(&row(" \n")));
+        assert!(!tool_message_is_empty(&row("ran")));
+    }
 
     #[test]
     fn tool_message_keeps_text_attachments_inside_the_boundary_and_images_attached() {

@@ -22,7 +22,7 @@ use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, args_object, assistant_has_payload,
     assistant_replay_rounds, attachment_text, bare_model, call_id, inline_image,
     next_synthetic_call_id, object_schema, parse_tool_arguments, system_text, tool_message_as_user,
-    tool_replay_state, tool_result,
+    tool_message_is_empty, tool_replay_state, tool_result,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -552,6 +552,7 @@ fn serialize_messages(
     for (msg_idx, msg) in req.messages.iter().enumerate() {
         match msg.role {
             Role::System => {}
+            Role::Tool if tool_message_is_empty(msg) => {}
             Role::Tool => {
                 let blocks = build_user_blocks(&tool_message_as_user(msg))?;
                 push_turn(&mut turns, "user", blocks);

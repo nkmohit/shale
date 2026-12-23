@@ -27,7 +27,8 @@ use crate::catalog::{
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, assistant_has_payload,
     assistant_replay_rounds, attachment_text, call_id, inline_image, next_synthetic_call_id,
-    object_schema, parse_tool_arguments, system_text, tool_message_as_user, tool_result,
+    object_schema, parse_tool_arguments, system_text, tool_message_as_user, tool_message_is_empty,
+    tool_result,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -329,6 +330,7 @@ fn serialize_messages(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
     for msg in &req.messages {
         match msg.role {
             Role::System => {}
+            Role::Tool if tool_message_is_empty(msg) => {}
             Role::Tool => {
                 let tool_text = serialize_user_message(&tool_message_as_user(msg))?;
                 push_or_merge_user_message(&mut out, tool_text);
