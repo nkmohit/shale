@@ -43,6 +43,40 @@ pub(super) struct AssistantStreamParams {
     pub(super) use_knowledge: bool,
 }
 
+/// Replaces every image that would be sent with `history` by a short text note and returns how
+/// many were replaced. Used for text-only models, which reject or silently ignore image parts.
+///
+/// Only the outgoing copy is changed. Stored messages keep their images, so switching back to
+/// a vision model sends them again.
+fn omit_images_for_text_only_model(history: &mut [Message]) -> usize {
+    let mut omitted = 0;
+    for message in history {
+        // Attachments of other roles are never sent, so there is nothing to replace.
+        if message.role != Role::User {
+            continue;
+        }
+        let mut notes = Vec::new();
+        message.attachments.retain(|attachment| {
+            let is_sent = attachment.has_image_data();
+            if is_sent {
+                notes.push(format!(
+                    "[Image \"{}\" omitted: this model does not accept images.]",
+                    attachment.name
+                ));
+            }
+            !is_sent
+        });
+        omitted += notes.len();
+        for note in notes {
+            if !message.content.is_empty() {
+                message.content.push_str("\n\n");
+            }
+            message.content.push_str(&note);
+        }
+    }
+    omitted
+}
+
 async fn checkpoint_stream_progress(
     state: &Arc<EngineState>,
     assistant_msg: &Message,
@@ -236,6 +270,31 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             return;
         };
 
+        // Taken before images are replaced: those notes are meant for the model, and must not
+        // decide whether the chat needs a title or end up in one.
+        let first_user_text = history
+            .iter()
+            .find(|m| m.role == Role::User)
+            .map(|m| m.content.clone());
+
+        let effective_provider_id = Some(resolved_cfg.id);
+        // Images are replayed with the whole branch, so one image from an earlier vision turn
+        // would otherwise make every later turn on a text-only model fail.
+        let vision_support = state.vision_support(&resolved_cfg, &model_id).await;
+        if vision_support == Some(false) {
+            let omitted = omit_images_for_text_only_model(&mut history);
+            if omitted > 0 {
+                state.notify(
+                    NotificationLevel::Warning,
+                    "Images Not Sent",
+                    format!(
+                        "{model_id} does not accept images, so {omitted} image(s) in this \
+                         conversation were left out of the request."
+                    ),
+                );
+            }
+        }
+
         // Images are replayed on every turn, and those stored by older versions or imported
         // still hold their metadata. The request and the cached tree get the cleaned image, the
         // stored message does not change. An image that cannot be cleaned is replaced by a note.
@@ -274,7 +333,6 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             .filter(|prompt| !prompt.trim().is_empty())
             .map_or(0, |prompt| prompt.len());
 
-        let effective_provider_id = Some(resolved_cfg.id);
         let web = WebTurn::prepare(
             &state,
             client.as_ref(),
@@ -735,7 +793,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         .await;
                     let user_turn_count = history.iter().filter(|m| m.role == Role::User).count();
                     if user_turn_count == 1
-                        && let Some(first_user) = history.iter().find(|m| m.role == Role::User)
+                        && let Some(first_user_text) = &first_user_text
                     {
                         maybe_spawn_background_auto_title(
                             Arc::clone(&state),
@@ -743,7 +801,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                             provider_id,
                             provider_kind,
                             model_id.clone(),
-                            first_user.content.clone(),
+                            first_user_text.clone(),
                             assistant_msg.content.clone(),
                         );
                     }
@@ -879,4 +937,43 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             history.push(round_msg);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use shale_core::{Attachment, AttachmentId, AttachmentKind, ConversationId, Message, Role};
+
+    use super::omit_images_for_text_only_model;
+
+    #[test]
+    fn only_images_that_would_be_sent_are_replaced() {
+        let conversation = ConversationId::new();
+        let message = |role, data: Option<&str>| {
+            let mut message = Message::user(conversation, None, "text");
+            message.role = role;
+            message.attachments = vec![Attachment {
+                id: AttachmentId::new(),
+                name: "shot.png".into(),
+                mime_type: "image/png".into(),
+                kind: AttachmentKind::Image,
+                size_bytes: 8,
+                path: None,
+                data_base64: data.map(str::to_owned),
+            }];
+            message
+        };
+        // ChatGPT and Claude imports store image attachments without data.
+        let mut history = [
+            message(Role::User, None),
+            message(Role::User, Some("")),
+            message(Role::Assistant, Some("iVBORw0KGgo=")),
+        ];
+        assert_eq!(omit_images_for_text_only_model(&mut history), 0);
+        assert!(history.iter().all(|m| m.content == "text"));
+
+        let mut history = [message(Role::User, Some("iVBORw0KGgo="))];
+        assert_eq!(omit_images_for_text_only_model(&mut history), 1);
+        assert!(history[0].attachments.is_empty());
+        assert!(history[0].content.contains("does not accept images"));
+    }
 }

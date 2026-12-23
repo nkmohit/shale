@@ -5983,6 +5983,22 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// Drops the staged images the active text-only model cannot read, then sends the rest.
+    /// With nothing else to send, only the images are removed.
+    pub(crate) fn send_without_unsupported_images(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.pending_text_only_images_confirm = false;
+        self.state
+            .composer_attachments
+            .retain(|a| !a.has_image_data());
+        self.state.preview_attachment_id = None;
+        self.submit_composer_inner(false, window, cx);
+        cx.notify();
+    }
+
     fn submit_composer_inner(
         &mut self,
         bypass_budget_confirm: bool,
@@ -6004,6 +6020,13 @@ impl ShaleRootView {
         }
         // The draft supersedes any held Regenerate / Continue / compaction / retitle command.
         self.state.pending_paid_command = None;
+        // Checked before the budget so that confirming the budget cannot skip it.
+        if self.state.staged_images_unsupported() {
+            self.state.pending_text_only_images_confirm = true;
+            cx.notify();
+            return;
+        }
+        self.state.pending_text_only_images_confirm = false;
         let model = self.state.composer_model();
         let is_remote = !model.provider.is_local();
         if !bypass_budget_confirm && self.state.requires_over_budget_confirm(is_remote) {
@@ -6739,6 +6762,7 @@ impl Render for ShaleRootView {
                     || this.state.preview_attachment_id.is_some()
                     || this.state.context_budget_popover_open
                     || this.state.pending_over_budget_confirm
+                    || this.state.pending_text_only_images_confirm
                     || this.state.pending_arena_over_budget_confirm
                     || this.state.active_pending_paid_command().is_some()
                     || this.state.creating_folder
@@ -6765,6 +6789,7 @@ impl Render for ShaleRootView {
                 this.state.preview_attachment_id = None;
                 this.state.context_budget_popover_open = false;
                 this.state.clear_over_budget_confirms();
+                this.state.pending_text_only_images_confirm = false;
                 if declines_folder_prompt {
                     this.state.pending_folder_proposals.remove(0);
                 }

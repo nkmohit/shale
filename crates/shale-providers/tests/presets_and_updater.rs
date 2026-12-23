@@ -300,7 +300,7 @@ fn refreshed_presets_match_published_limits_and_prices() {
                     row.0,
                     model.context_window,
                     model.max_output_tokens,
-                    model.supports_vision,
+                    model.supports_vision == Some(true),
                     pricing.input_per_million_usd,
                     pricing.output_per_million_usd,
                     pricing.cached_input_per_million_usd,

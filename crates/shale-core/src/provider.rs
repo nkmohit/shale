@@ -604,7 +604,11 @@ pub struct ModelInfo {
     pub display_name: String,
     pub context_window: u32,
     pub max_output_tokens: u32,
-    pub supports_vision: bool,
+    /// Whether the model accepts image input.
+    ///
+    /// `None` means the provider did not say and the model id is not recognized. Only
+    /// `Some(false)` may be used to hold back images; an unknown model must never be blocked.
+    pub supports_vision: Option<bool>,
     pub supports_tools: bool,
     pub supports_reasoning: bool,
     pub pricing: Option<ModelPricing>,
@@ -1491,7 +1495,7 @@ fn curated_model(
         display_name: display_name.to_owned(),
         context_window,
         max_output_tokens,
-        supports_vision,
+        supports_vision: Some(supports_vision),
         supports_tools,
         supports_reasoning,
         pricing: default_model_pricing(id)

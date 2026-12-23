@@ -20,6 +20,7 @@ use shale_core::ids::ProviderId;
 use shale_core::provider::{
     ModelInfo, ModelPricing, ProviderConfig, ProviderKind, SecretKey, default_model_pricing,
 };
+use shale_core::vision::vision_support_by_name;
 use url::Url;
 
 use crate::catalog::local_model;
@@ -318,7 +319,13 @@ fn preset_model_for(
         display_name: display_name.to_owned(),
         context_window,
         max_output_tokens,
-        supports_vision,
+        // Presets are static, so a missing vision flag only counts as "text-only" when the
+        // model family confirms it. Placeholders such as `default` stay unknown.
+        supports_vision: if supports_vision {
+            Some(true)
+        } else {
+            vision_support_by_name(provider_kind, id).filter(|supported| !supported)
+        },
         supports_tools,
         supports_reasoning,
         pricing,
