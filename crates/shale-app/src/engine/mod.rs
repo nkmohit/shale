@@ -646,6 +646,21 @@ impl EngineState {
         });
     }
 
+    fn notify_window(
+        &self,
+        window_id: WindowId,
+        level: NotificationLevel,
+        title: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        self.emit(CoreEvent::WindowNotification {
+            window_id,
+            level,
+            title: title.into(),
+            message: message.into(),
+        });
+    }
+
     /// Warns about images that were left out of a message. Does nothing if there are none.
     fn notify_images_not_sent(&self, omitted: &[String]) {
         if !omitted.is_empty() {

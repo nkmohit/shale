@@ -3713,7 +3713,13 @@ impl ShaleUiState {
                 self.pending_folder_proposals
                     .retain(|proposal| !registered.iter().any(|f| f.path == proposal.path));
             }
-            CoreEvent::KnowledgeFolderProposed { proposal } => {
+            CoreEvent::KnowledgeFolderProposed {
+                window_id,
+                proposal,
+            } => {
+                if window_id != self.window_id {
+                    return effect;
+                }
                 match self
                     .pending_folder_proposals
                     .iter_mut()
@@ -3812,9 +3818,13 @@ impl ShaleUiState {
                 self.indexed_files = files;
             }
             CoreEvent::ContextAttachmentReady {
+                window_id,
                 attachment,
                 source_url,
             } => {
+                if window_id != self.window_id {
+                    return effect;
+                }
                 // A page belongs to the composer contents that asked for it, which Edit & Branch
                 // may have set aside or discarded while the page was loading.
                 match source_url {
@@ -3834,12 +3844,27 @@ impl ShaleUiState {
                     None => self.composer_attachments.push(attachment),
                 }
             }
-            CoreEvent::ContextAttachmentFailed { source_url, .. } => {
+            CoreEvent::ContextAttachmentFailed {
+                window_id,
+                label,
+                error,
+                source_url,
+            } => {
+                if window_id != self.window_id {
+                    return effect;
+                }
                 if let Some(url) = source_url {
                     self.pending_url_fetches.retain(|u| u != &url);
                     if let Some(draft) = self.stashed_composer_draft.as_mut() {
                         draft.pending_url_fetches.retain(|u| u != &url);
                     }
+                    self.push_notification(NotificationLevel::Warning, "URL Context Error", error);
+                } else {
+                    self.push_notification(
+                        NotificationLevel::Warning,
+                        "Attachment Skipped",
+                        format!("{label}: {error}"),
+                    );
                 }
             }
             CoreEvent::UpdateCheckCompleted { status } => {
@@ -3969,6 +3994,17 @@ impl ShaleUiState {
                 } else {
                     self.push_notification(level, title, message);
                 }
+            }
+            CoreEvent::WindowNotification {
+                window_id,
+                level,
+                title,
+                message,
+            } => {
+                if window_id != self.window_id {
+                    return effect;
+                }
+                self.push_notification(level, title, message);
             }
         }
         effect
@@ -10596,7 +10632,9 @@ mod tests {
 
     #[test]
     fn url_pages_arriving_around_a_message_edit_stay_with_the_text_that_requested_them() {
+        let window_id = WindowId::new();
         let page_ready = |url: &str| CoreEvent::ContextAttachmentReady {
+            window_id,
             attachment: Attachment {
                 id: AttachmentId::new(),
                 name: url.into(),
@@ -10609,6 +10647,7 @@ mod tests {
             source_url: Some(url.into()),
         };
         let page_failed = |url: &str| CoreEvent::ContextAttachmentFailed {
+            window_id,
             label: url.into(),
             error: "timed out".into(),
             source_url: Some(url.into()),
@@ -10626,6 +10665,7 @@ mod tests {
         let mut tree = ConversationTree::new(conv);
         tree.insert_message(msg).unwrap();
         let mut state = ShaleUiState {
+            window_id,
             active_tree: Some(tree),
             pending_url_fetches: vec!["draft".into(), "broken".into(), "slow".into()],
             ..ShaleUiState::default()
@@ -11766,6 +11806,53 @@ mod tests {
         assert_eq!(off_branch_effect.remeasure_row, Some(second_oldest_row));
         assert!(off_branch_effect.extra_remeasure_rows.is_empty());
         assert_eq!(off_branch_effect.remeasure_rows(), vec![second_oldest_row]);
+    }
+
+    #[test]
+    fn url_fetch_results_apply_only_to_the_requesting_window() {
+        let url = "https://example.com/docs".to_owned();
+        let mut requester = ShaleUiState::default();
+        let mut other = ShaleUiState::default();
+        assert_ne!(requester.window_id, other.window_id);
+        // Both windows wait for the same URL, so matching on the URL alone is not enough.
+        requester.pending_url_fetches.push(url.clone());
+        other.pending_url_fetches.push(url.clone());
+
+        let failed = CoreEvent::ContextAttachmentFailed {
+            window_id: requester.window_id,
+            label: url.clone(),
+            error: "blocked address".into(),
+            source_url: Some(url.clone()),
+        };
+        let _ = requester.apply_core_event(failed.clone());
+        let _ = other.apply_core_event(failed);
+        assert!(requester.pending_url_fetches.is_empty());
+        assert_eq!(requester.notifications.len(), 1);
+        assert_eq!(requester.notifications[0].title, "URL Context Error");
+        assert_eq!(requester.notifications[0].message, "blocked address");
+        assert_eq!(other.pending_url_fetches, vec![url.clone()]);
+        assert!(other.notifications.is_empty());
+
+        requester.pending_url_fetches.push(url.clone());
+        let ready = CoreEvent::ContextAttachmentReady {
+            window_id: requester.window_id,
+            attachment: Attachment {
+                id: AttachmentId::new(),
+                name: "docs".into(),
+                mime_type: "text/plain".into(),
+                kind: AttachmentKind::TextSnippet,
+                size_bytes: 4,
+                path: Some(url.clone()),
+                data_base64: Some("ZG9jcw==".into()),
+            },
+            source_url: Some(url.clone()),
+        };
+        let _ = requester.apply_core_event(ready.clone());
+        let _ = other.apply_core_event(ready);
+        assert!(requester.pending_url_fetches.is_empty());
+        assert_eq!(requester.composer_attachments.len(), 1);
+        assert_eq!(other.pending_url_fetches, vec![url]);
+        assert!(other.composer_attachments.is_empty());
     }
 
     #[test]

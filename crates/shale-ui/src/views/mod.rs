@@ -3674,6 +3674,7 @@ impl ShaleRootView {
             MentionEntry::AttachIndexedFile(file) => {
                 self.strip_active_mention_from_composer(&val, trigger.as_ref(), window, cx);
                 self.emit_command(AppCommand::AttachFiles {
+                    window_id: self.state.window_id,
                     paths: vec![file.absolute_path],
                 });
                 cx.notify();
@@ -3729,7 +3730,10 @@ impl ShaleRootView {
                 if !self.state.pending_url_fetches.contains(&url) {
                     self.state.pending_url_fetches.push(url.clone());
                 }
-                self.emit_command(AppCommand::FetchUrlContext { url });
+                self.emit_command(AppCommand::FetchUrlContext {
+                    window_id: self.state.window_id,
+                    url,
+                });
                 cx.notify();
             }
         }
@@ -3817,6 +3821,7 @@ impl ShaleRootView {
             return;
         }
         self.emit_command(AppCommand::AttachFiles {
+            window_id: self.state.window_id,
             paths: path_strings,
         });
         cx.notify();

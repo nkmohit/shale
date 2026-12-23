@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use shale_app::{EngineConfig, ShaleEngine};
 use shale_core::{
-    AppCommand, AttachmentKind, CoreEvent, MessageStatus, ModelParams, NotificationLevel,
-    ProviderConfig, ProviderKind, SecretKey,
+    AppCommand, AttachmentKind, CoreEvent, MessageStatus, ModelParams, ProviderConfig,
+    ProviderKind, SecretKey, WindowId,
 };
 use shale_store::{MemorySecretStore, Store};
 use tempfile::tempdir;
@@ -78,19 +78,24 @@ async fn attach_files_ingests_text_and_png_rejects_binary_and_asks_before_adding
     );
     wait_bootstrap(&mut rx).await;
 
+    let window_id = WindowId::new();
+
     // 1. Text file ingestion
     let rust_file = dir.path().join("sample.rs");
     std::fs::write(&rust_file, "pub fn answer() -> u32 { 42 }\n").expect("write rust file");
 
     engine
         .send(AppCommand::AttachFiles {
+            window_id,
             paths: vec![rust_file.to_string_lossy().into_owned()],
         })
         .expect("send attach rust file");
     let text_att = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::ContextAttachmentReady { attachment, .. } if attachment.name == "sample.rs" => {
-            Some(attachment)
-        }
+        CoreEvent::ContextAttachmentReady {
+            window_id: target,
+            attachment,
+            ..
+        } if target == window_id && attachment.name == "sample.rs" => Some(attachment),
         _ => None,
     })
     .await;
@@ -111,13 +116,16 @@ async fn attach_files_ingests_text_and_png_rejects_binary_and_asks_before_adding
 
     engine
         .send(AppCommand::AttachFiles {
+            window_id,
             paths: vec![png_file.to_string_lossy().into_owned()],
         })
         .expect("send attach png");
     let img_att = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::ContextAttachmentReady { attachment, .. } if attachment.name == "shot.png" => {
-            Some(attachment)
-        }
+        CoreEvent::ContextAttachmentReady {
+            window_id: target,
+            attachment,
+            ..
+        } if target == window_id && attachment.name == "shot.png" => Some(attachment),
         _ => None,
     })
     .await;
@@ -125,19 +133,23 @@ async fn attach_files_ingests_text_and_png_rejects_binary_and_asks_before_adding
     assert_eq!(img_att.mime_type, "image/png");
     assert_eq!(img_att.size_bytes, png_bytes.len() as u64);
 
-    // 3. Unsupported binary file rejected with ContextAttachmentFailed + warning
+    // 3. Unsupported binary file rejected with a window-scoped ContextAttachmentFailed
     let bin_file = dir.path().join("blob.bin");
     std::fs::write(&bin_file, [0x00, 0xFF, 0xFE, 0x01, 0x00]).expect("write bin");
 
     engine
         .send(AppCommand::AttachFiles {
+            window_id,
             paths: vec![bin_file.to_string_lossy().into_owned()],
         })
         .expect("send attach binary");
     let fail_err = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::ContextAttachmentFailed { label, error, .. } if label == "blob.bin" => {
-            Some(error)
-        }
+        CoreEvent::ContextAttachmentFailed {
+            window_id: target,
+            label,
+            error,
+            ..
+        } if target == window_id && label == "blob.bin" => Some(error),
         _ => None,
     })
     .await;
@@ -157,13 +169,20 @@ async fn attach_files_ingests_text_and_png_rejects_binary_and_asks_before_adding
 
     engine
         .send(AppCommand::AttachFiles {
+            window_id,
             paths: vec![kb_dir.to_string_lossy().into_owned()],
         })
         .expect("send attach folder");
+    // The window that attached the binary file in step 3 raises its own warning toast. A
+    // `Notification` sent along with that failure would show it in every window, and would
+    // arrive here, before the folder is proposed.
     let proposal = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::KnowledgeFolderProposed { proposal } => Some(proposal),
+        CoreEvent::KnowledgeFolderProposed { proposal, .. } => Some(proposal),
         CoreEvent::KnowledgeFolderIndexed { .. } => {
             panic!("a dropped folder must not be indexed before confirmation")
+        }
+        CoreEvent::Notification { title, .. } if title == "Attachment Skipped" => {
+            panic!("a skipped file was announced in every window")
         }
         _ => None,
     })
@@ -262,17 +281,22 @@ async fn dropped_folders_that_cannot_be_added_explain_why_and_change_nothing() {
             "separate drive, mount or subvolume. To index all of it, use Settings > Data > Add folder",
         ));
     }
+    let window_id = WindowId::new();
     for (folder, expected_title, expected_message) in cases {
         engine
             .send(AppCommand::AttachFiles {
+                window_id,
                 paths: vec![folder.to_string_lossy().into_owned()],
             })
             .expect("send attach folder");
         let message = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-            CoreEvent::Notification { title, message, .. } if title == expected_title => {
-                Some(message)
-            }
-            CoreEvent::KnowledgeFolderProposed { proposal } => {
+            CoreEvent::WindowNotification {
+                window_id: target,
+                title,
+                message,
+                ..
+            } if target == window_id && title == expected_title => Some(message),
+            CoreEvent::KnowledgeFolderProposed { proposal, .. } => {
                 panic!("unexpected proposal for {}", proposal.path)
             }
             _ => None,
@@ -287,7 +311,7 @@ async fn dropped_folders_that_cannot_be_added_explain_why_and_change_nothing() {
 }
 
 #[tokio::test]
-async fn fetch_url_context_blocks_ssrf_targets_and_emits_warning() {
+async fn fetch_url_context_blocks_ssrf_targets_and_reports_to_requesting_window() {
     let secrets: Arc<dyn shale_core::SecretStore> = Arc::new(MemorySecretStore::new());
     let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).expect("store"));
     let (engine, mut rx) = ShaleEngine::spawn_on(
@@ -298,6 +322,7 @@ async fn fetch_url_context_blocks_ssrf_targets_and_emits_warning() {
     );
     wait_bootstrap(&mut rx).await;
 
+    let window_id = WindowId::new();
     for blocked in [
         "http://127.0.0.1/admin",
         "http://169.254.169.254/latest/meta-data/",
@@ -306,36 +331,27 @@ async fn fetch_url_context_blocks_ssrf_targets_and_emits_warning() {
     ] {
         engine
             .send(AppCommand::FetchUrlContext {
+                window_id,
                 url: blocked.to_owned(),
             })
             .expect("send fetch url context");
-        let (err, saw_warning) = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut err_msg = None;
-            let mut warning = false;
-            while err_msg.is_none() || !warning {
-                match rx.recv().await.expect("channel open") {
-                    CoreEvent::ContextAttachmentFailed {
-                        error,
-                        source_url: Some(u),
-                        ..
-                    } if u == blocked => {
-                        err_msg = Some(error);
-                    }
-                    CoreEvent::Notification {
-                        level: NotificationLevel::Warning,
-                        ..
-                    } => {
-                        warning = true;
-                    }
-                    _ => {}
-                }
+        // The requesting window raises the warning toast from this event. A `Notification`
+        // would be shown by every window, so the engine must not send one before it.
+        let (target, err) = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::ContextAttachmentFailed {
+                window_id,
+                error,
+                source_url: Some(u),
+                ..
+            } if u == blocked => Some((window_id, error)),
+            CoreEvent::Notification { title, .. } if title == "URL Context Error" => {
+                panic!("URL failure for {blocked} was broadcast to every window")
             }
-            (err_msg.unwrap_or_default(), warning)
+            _ => None,
         })
-        .await
-        .expect("ssrf rejection event");
+        .await;
+        assert_eq!(target, window_id);
         assert!(!err.is_empty(), "expected non-empty error for {blocked}");
-        assert!(saw_warning, "expected warning toast for {blocked}");
     }
 }
 
