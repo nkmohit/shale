@@ -7182,6 +7182,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "dirs 6.0.0",
+ "embed-resource",
  "futures",
  "gpui-kit",
  "serde_json",
