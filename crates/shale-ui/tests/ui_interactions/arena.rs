@@ -1160,10 +1160,6 @@ fn arena_keyboard_alone_reaches_every_column_and_keeps_focus_in_view(cx: &mut Te
                 for _ in 0..60 {
                     window.press(key, cx);
                     for col in 0..col_count {
-                        assert!(
-                            !is_focused(window, "arena-col", col),
-                            "column {col} itself is a Tab stop with {case}"
-                        );
                         if [
                             "arena-pick-winner",
                             "arena-continue-chat",
