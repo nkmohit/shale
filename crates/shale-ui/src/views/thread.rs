@@ -521,20 +521,7 @@ fn render_message_row(
                                 .tooltip("Edit & branch")
                                 .on_click(move |_, window, cx| {
                                     view_edit.update(cx, |this, cx| {
-                                        if let Some(content_for_edit) = this
-                                            .state
-                                            .active_tree
-                                            .as_ref()
-                                            .and_then(|t| t.get(msg_id))
-                                            .map(|m| m.content.clone())
-                                        {
-                                            this.state.editing_message_id = Some(msg_id);
-                                            this.composer_input.update(cx, |s, cx| {
-                                                s.set_value(content_for_edit, window, cx);
-                                                s.focus(window, cx);
-                                            });
-                                            cx.notify();
-                                        }
+                                        this.start_edit_and_branch(msg_id, window, cx);
                                     });
                                 }),
                         ),

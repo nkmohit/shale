@@ -723,6 +723,13 @@ pub struct ToastMessage {
     pub paused: bool,
 }
 
+/// Unsent composer contents set aside while Edit & Branch borrows the shared composer.
+#[derive(Debug, Clone, Default)]
+struct ComposerDraft {
+    text: String,
+    attachments: Vec<Attachment>,
+}
+
 /// Side effects requested by [`ShaleUiState::apply_core_event`] for the view layer.
 #[derive(Debug, Default)]
 pub struct CoreEventEffect {
@@ -744,6 +751,9 @@ pub struct CoreEventEffect {
     pub auto_approve_tool_call: Option<(ConversationId, MessageId, ToolCallId)>,
     pub flush_pending_send: Option<ConversationId>,
     pub open_quick_ask: bool,
+    /// Text the composer must show because the event ended Edit & Branch mode. The matching
+    /// attachments are already back in [`ShaleUiState::composer_attachments`].
+    pub restore_composer_text: Option<String>,
 }
 
 impl CoreEventEffect {
@@ -1660,6 +1670,8 @@ pub struct ShaleUiState {
     pub copied_plain_message_id: Option<MessageId>,
     pub editing_message_id: Option<MessageId>,
     pub composer_attachments: Vec<Attachment>,
+    /// Draft replaced by [`Self::begin_message_edit`], restored by [`Self::end_message_edit`].
+    stashed_composer_draft: Option<ComposerDraft>,
     pub arena_session: Option<ArenaSession>,
     pub arena_slots: Vec<ArenaTarget>,
     pub arena_slots_customized: bool,
@@ -1813,6 +1825,7 @@ impl Default for ShaleUiState {
             copied_plain_message_id: None,
             editing_message_id: None,
             composer_attachments: Vec::new(),
+            stashed_composer_draft: None,
             arena_session: None,
             arena_slots: Vec::new(),
             arena_slots_customized: false,
@@ -2572,6 +2585,57 @@ impl ShaleUiState {
         self.sync_quick_ask_model();
     }
 
+    /// Enters Edit & Branch mode for `target_id`, staging its attachments and setting the
+    /// unsent draft (`current_text` plus the staged attachments) aside.
+    ///
+    /// Returns the text to load into the composer, or `None` when the active conversation has
+    /// no such message. Switching targets while already editing keeps the original draft
+    /// stashed, because the composer then holds edit text rather than a draft.
+    #[must_use]
+    pub fn begin_message_edit(
+        &mut self,
+        target_id: MessageId,
+        current_text: &str,
+    ) -> Option<String> {
+        let target = self.active_tree.as_ref()?.get(target_id)?;
+        let content = target.content.clone();
+        let target_attachments = target.attachments.clone();
+        let previous_attachments =
+            std::mem::replace(&mut self.composer_attachments, target_attachments);
+        if self.editing_message_id.replace(target_id).is_none() {
+            self.stashed_composer_draft = Some(ComposerDraft {
+                text: current_text.to_owned(),
+                attachments: previous_attachments,
+            });
+        }
+        self.reset_composer_transients();
+        Some(content)
+    }
+
+    /// Leaves Edit & Branch mode and puts the stashed attachments back in the composer.
+    ///
+    /// Returns the stashed text to load into the composer, or `None` when no edit was active.
+    #[must_use]
+    pub fn end_message_edit(&mut self) -> Option<String> {
+        self.editing_message_id.take()?;
+        let draft = self.stashed_composer_draft.take().unwrap_or_default();
+        self.composer_attachments = draft.attachments;
+        self.reset_composer_transients();
+        Some(draft.text)
+    }
+
+    /// Closes composer menus, previews, and confirmations that refer to replaced contents.
+    fn reset_composer_transients(&mut self) {
+        self.slash_menu_open = false;
+        self.slash_menu_selected = 0;
+        self.mention_menu_open = false;
+        self.mention_trigger = None;
+        self.mention_selected = 0;
+        self.knowledge_preview_hits.clear();
+        self.preview_attachment_id = None;
+        self.pending_over_budget_confirm = false;
+    }
+
     /// Applies an incoming [`CoreEvent`] from the background engine.
     pub fn apply_core_event(&mut self, event: CoreEvent) -> CoreEventEffect {
         let mut effect = CoreEventEffect::default();
@@ -2623,7 +2687,17 @@ impl ShaleUiState {
                 let target_row = self.pending_scroll_message_id.take().and_then(|target_id| {
                     self.active_row_index(target_id).map(|ix| (target_id, ix))
                 });
-                self.editing_message_id = None;
+                // Reloads of the same conversation (branch switch, finished turn) keep the edit
+                // alive. Otherwise the edit text must leave the composer together with edit
+                // mode, or the next send would post it as a new turn in the loaded chat.
+                let edit_target_exists = self.editing_message_id.is_some_and(|id| {
+                    self.active_tree
+                        .as_ref()
+                        .is_some_and(|tree| tree.get(id).is_some())
+                });
+                if switched_conversation || !edit_target_exists {
+                    effect.restore_composer_text = self.end_message_edit();
+                }
                 if let Some((target_id, row_ix)) = target_row {
                     self.highlighted_message_id = Some(target_id);
                     effect.scroll_to_row = Some(row_ix);
@@ -2701,6 +2775,7 @@ impl ShaleUiState {
                     .is_some_and(|t| t.conversation().id == conversation_id)
                 {
                     self.active_tree = None;
+                    effect.restore_composer_text = self.end_message_edit();
                     self.invalidate_message_text_cache();
                     self.invalidate_active_path_cache();
                     self.artifact_pane.reset_for_conversation_change();
@@ -9119,6 +9194,40 @@ mod tests {
         });
         assert!(!state.compaction_in_progress);
         assert_eq!(state.compacting_conversation_id, None);
+    }
+
+    #[test]
+    fn message_edit_ends_when_a_reload_drops_the_target_message() {
+        let conv = Conversation::new("Edit target");
+        let bare_tree = ConversationTree::new(conv.clone());
+        let msg = Message::user(conv.id, None, "original prompt");
+        let msg_id = msg.id;
+        let mut tree = ConversationTree::new(conv);
+        tree.insert_message(msg).unwrap();
+        let mut state = ShaleUiState {
+            active_tree: Some(tree.clone()),
+            ..ShaleUiState::default()
+        };
+
+        assert_eq!(state.begin_message_edit(MessageId::new(), "draft"), None);
+        assert_eq!(state.editing_message_id, None);
+        assert_eq!(
+            state.begin_message_edit(msg_id, "draft").as_deref(),
+            Some("original prompt")
+        );
+
+        let kept = state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+        assert_eq!(kept.restore_composer_text, None);
+        assert_eq!(state.editing_message_id, Some(msg_id));
+
+        let ended = state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(bare_tree),
+        });
+        assert_eq!(ended.restore_composer_text.as_deref(), Some("draft"));
+        assert_eq!(state.editing_message_id, None);
+        assert_eq!(state.end_message_edit(), None);
     }
 
     #[test]
