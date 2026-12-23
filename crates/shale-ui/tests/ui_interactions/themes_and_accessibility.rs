@@ -897,3 +897,231 @@ fn issue_351_theme_mono_and_prose_fonts_stay_resolved_across_switches_and_diffs(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn issue_358_all_builtin_themes_satisfy_wcag_aa_contrast_on_composited_surfaces(
+    cx: &mut TestAppContext,
+) {
+    const WCAG_AA: f64 = 4.5;
+    const WCAG_AAA: f64 = 7.0;
+
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let themes = shale_ui::builtin_all_themes();
+        assert_eq!(themes.len(), 8, "expected all 8 built-in themes");
+
+        for theme_tokens in themes {
+            let theme_name = theme_tokens.name.clone();
+            let is_high_contrast = shale_ui::is_high_contrast_theme_name(&theme_name);
+
+            view.update(cx, |v, cx| {
+                v.apply_named_theme(theme_tokens.clone(), cx);
+            });
+            window.render_frame(cx);
+
+            let t = cx.theme();
+            let p = shale_ui::ShalePalette::from_app(cx);
+            let surfaces = [
+                ("background", p.background),
+                ("surface/sidebar", p.surface),
+                ("elevated", p.elevated),
+                ("sidebar_hover", p.sidebar_hover),
+                ("popover", p.popover),
+                ("muted/code_bg", p.muted),
+            ];
+
+            // 1. Primary, muted, tertiary, accent, and semantic status text on every UI surface.
+            let palette_foregrounds = [
+                ("foreground", p.foreground),
+                ("muted_foreground", p.muted_foreground),
+                ("tertiary", p.tertiary),
+                ("primary", p.primary),
+                ("success", p.success),
+                ("warning", p.warning),
+                ("danger", p.danger),
+                ("info", p.info),
+            ];
+            for (fg_name, fg) in palette_foregrounds {
+                for (surf_name, surf) in surfaces {
+                    let ratio = shale_ui::hsla_contrast_ratio_over(fg, surf);
+                    assert!(
+                        ratio >= WCAG_AA,
+                        "{theme_name}: {fg_name} ({}) on {surf_name} ({}) contrast {ratio:.2}:1 < {WCAG_AA:.1}:1",
+                        shale_ui::hsla_to_core_rgba(fg),
+                        shale_ui::hsla_to_core_rgba(surf),
+                    );
+                }
+            }
+
+            // 2. JSON / inline syntax palette colors on code/card surfaces.
+            let code_surfaces = [
+                ("background", p.background),
+                ("surface", p.surface),
+                ("muted/code_bg", p.muted),
+                ("elevated", p.elevated),
+            ];
+            let palette_syntax = [
+                ("syntax_key", p.syntax_key),
+                ("syntax_string", p.syntax_string),
+                ("syntax_number", p.syntax_number),
+                ("syntax_punct", p.syntax_punct),
+            ];
+            for (tok_name, fg) in palette_syntax {
+                for (surf_name, surf) in code_surfaces {
+                    let ratio = shale_ui::hsla_contrast_ratio_over(fg, surf);
+                    assert!(
+                        ratio >= WCAG_AA,
+                        "{theme_name}: {tok_name} ({}) on {surf_name} ({}) contrast {ratio:.2}:1 < {WCAG_AA:.1}:1",
+                        shale_ui::hsla_to_core_rgba(fg),
+                        shale_ui::hsla_to_core_rgba(surf),
+                    );
+                }
+            }
+
+            // 3. HighlightTheme syntax tokens (comments, keywords, strings, etc.) on editor & code block surfaces.
+            let hl = &t.highlight_theme.style;
+            let editor_bg = hl.editor_background.unwrap_or(p.surface);
+            let highlight_surfaces = [
+                ("editor.background", editor_bg),
+                ("surface", p.surface),
+                ("muted/code_bg", p.muted),
+                ("background", p.background),
+                ("elevated", p.elevated),
+            ];
+            for token_name in [
+                "comment",
+                "comment.doc",
+                "keyword",
+                "string",
+                "function",
+                "type",
+                "number",
+                "operator",
+                "constant",
+                "variable",
+                "punctuation",
+            ] {
+                let fg = hl
+                    .syntax
+                    .style(token_name)
+                    .and_then(|s| s.color)
+                    .unwrap_or_else(|| {
+                        panic!("{theme_name}: missing highlight syntax color for `{token_name}`")
+                    });
+                for (surf_name, surf) in highlight_surfaces {
+                    let ratio = shale_ui::hsla_contrast_ratio_over(fg, surf);
+                    assert!(
+                        ratio >= WCAG_AA,
+                        "{theme_name}: highlight `{token_name}` ({}) on {surf_name} ({}) contrast {ratio:.2}:1 < {WCAG_AA:.1}:1",
+                        shale_ui::hsla_to_core_rgba(fg),
+                        shale_ui::hsla_to_core_rgba(surf),
+                    );
+                }
+            }
+
+            // 4. Diff text on its translucent tint, composited over the surface the view paints
+            // behind it: the artifact pane uses `surface`, Arena columns use `background`.
+            for (base_name, base) in [
+                ("artifact/surface", p.surface),
+                ("arena/background", p.background),
+            ] {
+                for (row_name, row) in [
+                    ("added", p.diff_row_colors(p.success, base)),
+                    ("removed", p.diff_row_colors(p.danger, base)),
+                    ("active hunk", p.active_hunk_colors(base)),
+                ] {
+                    assert!(row.tint.a < 1.0, "{theme_name}: {row_name} tint is opaque");
+                    let painted = base.blend(row.tint);
+                    for (text_name, text) in [
+                        ("accent text", row.accent_text),
+                        ("line number", row.muted_text),
+                        ("content", p.foreground),
+                    ] {
+                        let ratio = shale_ui::hsla_contrast_ratio_over(text, painted);
+                        assert!(
+                            ratio >= WCAG_AA,
+                            "{theme_name}: {row_name} {text_name} ({}) on {base_name} tint ({}) contrast {ratio:.2}:1 < {WCAG_AA:.1}:1",
+                            shale_ui::hsla_to_core_rgba(text),
+                            shale_ui::hsla_to_core_rgba(painted),
+                        );
+                    }
+                }
+            }
+
+            // 5. Find-in-chat text on the inactive match highlight, over an assistant message,
+            // a user message and a code block, and warning text on its own tints.
+            for (surf_name, base) in [
+                ("background", p.background),
+                ("surface", p.surface),
+                ("popover", p.popover),
+                ("muted/code_bg", p.muted),
+            ] {
+                let mut pairs = vec![("find match", p.foreground, p.find_match_tint())];
+                for opacity in [0.10, 0.12, 0.14] {
+                    pairs.push(("warning badge", p.warning_on_tint, p.warning_tint(opacity)));
+                    // Secondary line of the command palette's "no match" notice.
+                    pairs.push(("warning notice", p.muted_foreground, p.warning_tint(opacity)));
+                }
+                for (pair_name, text, tint) in pairs {
+                    let painted = base.blend(tint);
+                    let ratio = shale_ui::hsla_contrast_ratio_over(text, painted);
+                    assert!(
+                        ratio >= WCAG_AA,
+                        "{theme_name}: {pair_name} text ({}) on {surf_name} tint ({}) contrast {ratio:.2}:1 < {WCAG_AA:.1}:1",
+                        shale_ui::hsla_to_core_rgba(text),
+                        shale_ui::hsla_to_core_rgba(painted),
+                    );
+                }
+            }
+
+            // 6. Primary fill and semantic tag foregrounds on their filled backgrounds. Filled
+            // danger buttons read the separate `button_danger*` tokens, which are not covered here.
+            for (pair_name, fg, bg) in [
+                ("primary_foreground/primary", t.primary_foreground, t.primary),
+                ("success_foreground/success", t.success_foreground, t.success),
+                ("warning_foreground/warning", t.warning_foreground, t.warning),
+                ("danger_foreground/danger", t.danger_foreground, t.danger),
+                ("info_foreground/info", t.info_foreground, t.info),
+            ] {
+                let ratio = shale_ui::hsla_contrast_ratio_over(fg, bg);
+                assert!(
+                    ratio >= WCAG_AA,
+                    "{theme_name}: {pair_name} ({} on {}) contrast {ratio:.2}:1 < {WCAG_AA:.1}:1",
+                    shale_ui::hsla_to_core_rgba(fg),
+                    shale_ui::hsla_to_core_rgba(bg),
+                );
+            }
+
+            // 7. High-contrast themes preserve WCAG AAA primary text & border contrast.
+            if is_high_contrast {
+                for (surf_name, surf) in surfaces {
+                    let ratio = shale_ui::hsla_contrast_ratio_over(p.foreground, surf);
+                    assert!(
+                        ratio >= WCAG_AAA,
+                        "{theme_name}: high-contrast foreground on {surf_name} contrast {ratio:.2}:1 < {WCAG_AAA:.1}:1"
+                    );
+                }
+                let border_ratio = shale_ui::hsla_contrast_ratio_over(p.border, p.background);
+                assert!(
+                    border_ratio >= WCAG_AA,
+                    "{theme_name}: high-contrast border on background contrast {border_ratio:.2}:1 < {WCAG_AA:.1}:1"
+                );
+                for (surf_name, surf) in surfaces {
+                    let ratio = shale_ui::hsla_contrast_ratio_over(p.input_border, surf);
+                    assert!(
+                        ratio >= WCAG_AA,
+                        "{theme_name}: text field border on {surf_name} contrast {ratio:.2}:1 < {WCAG_AA:.1}:1"
+                    );
+                }
+                let primary_fg_ratio =
+                    shale_ui::hsla_contrast_ratio_over(p.primary_foreground, p.primary);
+                assert!(
+                    primary_fg_ratio >= WCAG_AAA,
+                    "{theme_name}: high-contrast primary_foreground on primary contrast {primary_fg_ratio:.2}:1 < {WCAG_AAA:.1}:1"
+                );
+            }
+        }
+    })
+    .unwrap();
+}

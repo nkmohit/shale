@@ -3985,14 +3985,14 @@ impl ShaleUiState {
         });
     }
 
-    /// Makes room for one more toast. Sticky toasts are never evicted, because
-    /// they must stay until the user closes them.
+    /// Makes room for one more toast. The knowledge disclosure is never evicted,
+    /// because it must stay until the user closes it.
     fn evict_oldest_notifications(&mut self) {
         while self.notifications.len() >= 3 {
             let Some(oldest) = self
                 .notifications
                 .iter()
-                .position(|t| t.remaining_ms.is_some())
+                .position(|t| t.key.as_deref() != Some(KNOWLEDGE_DISCLOSURE_TOAST_KEY))
             else {
                 break;
             };

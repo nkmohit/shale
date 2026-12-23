@@ -33,6 +33,7 @@ use tokio::net::TcpListener;
 
 use tokio::sync::mpsc;
 
+mod global_hotkey;
 mod knowledge_scope;
 mod mcp_security;
 mod preferences_and_import_export;

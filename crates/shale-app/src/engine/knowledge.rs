@@ -5,9 +5,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use shale_core::{
     AppPreferences, ConversationId, ConversationKnowledgeOverride, CoreEvent, KnowledgeCitation,
-    KnowledgeFolderSummary, Message, ModelParams, NotificationLevel, ProviderConfig, Role,
+    KnowledgeEmbeddingConfig, KnowledgeFolderSummary, Message, ModelParams, NotificationLevel,
+    ProviderConfig, Role,
 };
-use shale_providers::{OpenAiEmbeddingClient, is_loopback_base_url};
+use shale_providers::{
+    OpenAiEmbeddingClient, ProviderError, is_loopback_base_url, resolve_embeddings_url,
+};
 use shale_store::{KnowledgeEmbedder, format_cited_context};
 use tokio::runtime::Handle as RuntimeHandle;
 use tokio_util::sync::CancellationToken;
@@ -169,79 +172,161 @@ pub(super) fn normalize_embedding_base_url(raw: &str) -> String {
     base.trim_end_matches('/').to_owned()
 }
 
-/// Resolves an optional [`OpenAiEmbeddingClient`] from persisted user
-/// preferences (`ui.preferences.v1`). Returns `None` when semantic embeddings
-/// are disabled, unconfigured, or invalid, triggering automatic lexical fallback.
-pub(super) async fn resolve_knowledge_embedder(
+/// Whether an embedding endpoint and a provider base URL name the same API, so
+/// the provider's stored key applies. Compares the URLs as typed and as they
+/// resolve, because either side may omit the `/v1` that requests are sent to.
+pub(super) fn embedding_endpoint_matches_provider(endpoint: &str, provider_base: &str) -> bool {
+    let provider_norm = normalize_embedding_base_url(provider_base);
+    if provider_norm.is_empty() {
+        return false;
+    }
+    if provider_norm.eq_ignore_ascii_case(&normalize_embedding_base_url(endpoint)) {
+        return true;
+    }
+    match (
+        resolve_embeddings_url(endpoint),
+        resolve_embeddings_url(provider_base),
+    ) {
+        (Ok(endpoint_url), Ok(provider_url)) => endpoint_url.eq_ignore_ascii_case(&provider_url),
+        _ => false,
+    }
+}
+
+/// Builds an embedding client for `config`, attaching the keychain secret of
+/// the first provider that shares its endpoint and has one.
+async fn build_embedding_client(
     state: &Arc<EngineState>,
-) -> Option<Arc<OpenAiEmbeddingClient>> {
+    config: KnowledgeEmbeddingConfig,
+) -> Result<Arc<OpenAiEmbeddingClient>, ProviderError> {
     let store = Arc::clone(&state.store);
     let secrets = Arc::clone(&state.secrets);
-    let http_pool = Arc::clone(&state.http_client_pool);
-
-    let resolved = tokio::task::spawn_blocking(move || {
-        let Ok(Some(mut prefs)) = store.get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
-        else {
-            return None;
-        };
-        prefs.sanitize();
-        if !prefs.knowledge_embeddings.is_configured() {
-            return None;
-        }
-
-        let endpoint_norm = normalize_embedding_base_url(&prefs.knowledge_embeddings.endpoint_url);
-        let api_key = store.list_provider_configs().ok().and_then(|configs| {
+    let endpoint_url = config.endpoint_url.clone();
+    let api_key = tokio::task::spawn_blocking(move || {
+        store.list_provider_configs().ok().and_then(|configs| {
             configs.into_iter().find_map(|cfg| {
-                let raw_base = if cfg.base_url.trim().is_empty() {
+                let provider_base = if cfg.base_url.trim().is_empty() {
                     cfg.kind.default_base_url()
                 } else {
                     cfg.base_url.as_str()
                 };
-                let cfg_base = normalize_embedding_base_url(raw_base);
-                if cfg_base.is_empty() || !cfg_base.eq_ignore_ascii_case(&endpoint_norm) {
+                if !embedding_endpoint_matches_provider(&endpoint_url, provider_base) {
                     return None;
                 }
                 secrets.get(&cfg.keychain_account).ok().flatten()
             })
-        });
+        })
+    })
+    .await
+    .unwrap_or_else(|err| {
+        tracing::error!(error = %err, "embedding key lookup task panicked");
+        None
+    });
 
-        Some((
-            prefs.knowledge_embeddings.endpoint_url,
-            prefs.knowledge_embeddings.model,
-            api_key,
-        ))
+    OpenAiEmbeddingClient::new_with_pool(
+        &config.endpoint_url,
+        &config.model,
+        api_key,
+        &state.http_client_pool,
+    )
+    .map(Arc::new)
+}
+
+/// Builds the embedding client for persisted user preferences
+/// (`ui.preferences.v1`). Returns `Ok(None)` when semantic embeddings are
+/// disabled or unconfigured, and an error when the configuration is invalid.
+async fn configured_knowledge_embedder(
+    state: &Arc<EngineState>,
+) -> Result<Option<Arc<OpenAiEmbeddingClient>>, ProviderError> {
+    let store = Arc::clone(&state.store);
+    let loaded = tokio::task::spawn_blocking(move || {
+        store.get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
     })
     .await;
-
-    let (endpoint_url, model, api_key) = match resolved {
-        Ok(Some(tuple)) => tuple,
-        Ok(None) => return None,
+    let mut config = match loaded {
+        Ok(Ok(Some(prefs))) => prefs.knowledge_embeddings,
+        Ok(_) => return Ok(None),
         Err(err) => {
-            tracing::error!(error = %err, "resolve_knowledge_embedder task panicked");
-            return None;
+            tracing::error!(error = %err, "embedding preferences task panicked");
+            return Ok(None);
         }
     };
+    config.sanitize();
+    if !config.is_configured() {
+        return Ok(None);
+    }
+    build_embedding_client(state, config).await.map(Some)
+}
 
-    match OpenAiEmbeddingClient::new_with_pool(&endpoint_url, &model, api_key, &http_pool) {
-        Ok(client) => Some(Arc::new(client)),
-        Err(err) => {
+/// Resolves the optional embedding client for a chat turn. An invalid
+/// configuration is only logged, triggering automatic lexical fallback.
+pub(super) async fn resolve_knowledge_embedder(
+    state: &Arc<EngineState>,
+) -> Option<Arc<OpenAiEmbeddingClient>> {
+    configured_knowledge_embedder(state)
+        .await
+        .unwrap_or_else(|err| {
             tracing::warn!(
                 error = %err,
-                model = %model,
                 "invalid semantic embedding configuration; falling back to built-in lexical retrieval"
+            );
+            None
+        })
+}
+
+/// Resolves the optional embedder for indexing a folder. Unlike a chat turn,
+/// this is an explicit request for vectors, so an invalid configuration is
+/// reported to the user before indexing continues without them.
+async fn resolve_indexing_embedder(state: &Arc<EngineState>) -> Option<TokioEmbeddingAdapter> {
+    match configured_knowledge_embedder(state).await {
+        Ok(client) => client.map(|client| TokioEmbeddingAdapter {
+            client,
+            handle: RuntimeHandle::current(),
+        }),
+        Err(err) => {
+            state.notify(
+                NotificationLevel::Warning,
+                "Semantic Embeddings Unavailable",
+                format!("Indexing without semantic vectors: {err}"),
             );
             None
         }
     }
 }
 
+/// Embeds one short text with `config` and reports the vector dimensions or the
+/// error, without saving the configuration or touching the index.
+pub(super) async fn handle_test_knowledge_embeddings(
+    state: &Arc<EngineState>,
+    mut config: KnowledgeEmbeddingConfig,
+) {
+    config.sanitize();
+    let outcome = match build_embedding_client(state, config).await {
+        Ok(client) => client
+            .embed(&["Shale embeddings test"])
+            .await
+            .map(|vectors| (vectors.first().map_or(0, Vec::len), client)),
+        Err(err) => Err(err),
+    };
+    match outcome {
+        Ok((dimensions, client)) => state.notify(
+            NotificationLevel::Success,
+            "Embeddings Test Passed",
+            format!(
+                "{} returned {dimensions}-dimensional vectors from {}.",
+                client.model_id(),
+                client.endpoint_url()
+            ),
+        ),
+        Err(err) => state.notify(
+            NotificationLevel::Error,
+            "Embeddings Test Failed",
+            format!("{err}"),
+        ),
+    }
+}
+
 pub(super) async fn handle_add_knowledge_folder(state: &Arc<EngineState>, path: String) {
-    let embedder = resolve_knowledge_embedder(state)
-        .await
-        .map(|client| TokioEmbeddingAdapter {
-            client,
-            handle: RuntimeHandle::current(),
-        });
+    let embedder = resolve_indexing_embedder(state).await;
     let store = Arc::clone(&state.store);
     let res = tokio::task::spawn_blocking(move || {
         let trimmed = path.trim();
@@ -393,12 +478,7 @@ pub(super) async fn handle_acknowledge_knowledge_disclosure(state: &Arc<EngineSt
 }
 
 pub(super) async fn handle_reindex_knowledge_folder(state: &Arc<EngineState>, folder_id: String) {
-    let embedder = resolve_knowledge_embedder(state)
-        .await
-        .map(|client| TokioEmbeddingAdapter {
-            client,
-            handle: RuntimeHandle::current(),
-        });
+    let embedder = resolve_indexing_embedder(state).await;
     let store = Arc::clone(&state.store);
     let fid = folder_id.clone();
     match tokio::task::spawn_blocking(move || {
