@@ -36,7 +36,7 @@ For running headless UI rendering or benchmark tests on a machine without a phys
 
 - Install the **Visual Studio Build Tools** (Desktop development with C++ workload, MSVC `x64` toolchain, Windows 10/11 SDK).
 - Install the Rust `x86_64-pc-windows-msvc` target (default via `rustup`).
-- Optional: install WiX Toolset (`dotnet tool install --global wix`) if you want to build the `.msi` installer locally using `packaging/windows/shale.wxs`.
+- Optional: install WiX Toolset (`dotnet tool install --global wix --version 5.0.2`, the version pinned in `packaging/scripts/install-pinned-wix.ps1`) if you want to build the `.msi` installer locally using `packaging/windows/shale.wxs`.
 - `crates/shale-app/build.rs` embeds `packaging/windows/shale.ico` and the version information into `shale.exe` with the Windows SDK resource compiler. After changing the mark in `packaging/scripts/generate_icons.py`, regenerate the icon with `python packaging/scripts/generate_icons.py --ico packaging/windows/shale.ico`.
 
 ## Vendored GPUI & `gpui-kit` Note
@@ -131,6 +131,21 @@ fix(core): guard RgbaColor::from_hex against non-ASCII UTF-8 input
 perf(store): optimize FTS5 snippet query pagination
 ci: add cross-platform release packaging workflow
 ```
+
+## Release Signing
+
+Tagged releases publish `SHA256SUMS.txt` with a minisign signature that the in-app update checker verifies. Release tags fail before any build starts until the maintainer has done this once:
+
+1. Install [minisign](https://jedisct1.github.io/minisign/) 2.0 or newer and create a password-protected Ed25519 key pair outside the repository: `minisign -G -E -p minisign.pub -s minisign.key`. Keep an offline backup of the secret key.
+2. Commit the public key: replace `crates/shale-providers/release-signing.pub` with `minisign.pub`.
+3. Create a GitHub environment named exactly `release` (**Settings → Environments**), turn on **Required reviewers**, and add the maintainer. Do this before pushing a tag: GitHub creates a missing environment by itself when a job names it, and that one has no reviewer.
+4. Add both secrets to that environment: `MINISIGN_SECRET_KEY` (the full contents of `minisign.key`) and `MINISIGN_PASSWORD`. If either already exists as a repository or organization secret, delete it there. Any workflow run on a pushed tag or branch can read those copies.
+
+Only the `publish` job, which signs the manifest, uses the `release` environment. On a tag push it waits until the reviewer approves it, so a pushed tag alone cannot reach the key. Before approving, check that the tag points at a reviewed commit on `main`, because the tagged commit supplies the workflow and scripts that receive the key.
+
+The first job of a release fails if the public key is missing or if the secrets can be read outside the environment. It cannot see whether the environment holds them. If they are missing there, signing fails in `publish`, before anything is published.
+
+To rotate the key, repeat these steps. Installed builds trust only the key they were compiled with, so they will reject checksums signed by the new key. They still report that a newer version exists, but they do not offer it for download and must be updated by hand once. Build provenance attestations are keyless and need no setup.
 
 ## Licensing & Apache-2.0 Clean-Room Policy
 
