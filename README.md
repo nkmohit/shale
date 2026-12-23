@@ -88,7 +88,7 @@ cargo build --release -p shale-app -p shale-bench --locked
   <tr>
     <td width="50%">
       <img src="docs/screenshots/providers-dark.png" alt="Shale Local Runtime Auto-Discovery and 29 Provider Presets">
-      <p align="center"><strong>Local Runtime Auto-Discovery &amp; 29 Provider Presets</strong><br>Probe localhost for 8 local runtimes (Ollama, LM Studio, llama.cpp, vLLM, Jan, LocalAI, MLX, KoboldCpp) with one-click install alongside 29 cloud presets backed by the OS keychain.</p>
+      <p align="center"><strong>Local Runtime Auto-Discovery &amp; 29 Provider Presets</strong><br>Probe localhost for 8 local runtimes (Ollama, LM Studio, llama.cpp, vLLM, Jan, LocalAI, MLX, KoboldCpp) with one-click install. Shale ships 29 presets (21 cloud + 8 local), with API keys kept in the OS keychain.</p>
     </td>
     <td width="50%">
       <img src="docs/screenshots/empty-state-dark.png" alt="Shale Raycast-Style Empty State and Quick Onboarding">
@@ -235,7 +235,7 @@ SHALE_SCREENSHOT_DIR=/tmp/shale-screenshots cargo test -p shale-ui --test render
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Crate boundaries, threading model, and coalesced GPU streaming pipeline
 - [`docs/KNOWLEDGE.md`](docs/KNOWLEDGE.md) — Local Folder Knowledge Base RAG, built-in lexical BM25 + feature-hashed fallback, optional `/v1/embeddings` semantic retrieval, and `[1]` citations
 - [`docs/MIGRATION.md`](docs/MIGRATION.md) — Switching from ChatGPT, Claude, Cherry Studio, Chatbox, Open WebUI, Claude Desktop, Cursor, VS Code, Zed, and Continue
-- [`docs/PROVIDERS.md`](docs/PROVIDERS.md) — Configuring 29 provider presets and 8 auto-discovered local inference runtimes
+- [`docs/PROVIDERS.md`](docs/PROVIDERS.md) — Configuring 29 presets (21 cloud + 8 local), startup detection of Ollama and LM Studio, and on-demand discovery of 8 local runtimes
 - [`docs/MCP.md`](docs/MCP.md) — Configuring stdio and Streamable HTTP MCP servers and tool approval security
 - [`docs/THEMES.md`](docs/THEMES.md) — 8 built-in themes, design tokens, and live Zed theme JSON import
 - [`docs/KEYBINDINGS.md`](docs/KEYBINDINGS.md) — Complete keyboard shortcuts reference
