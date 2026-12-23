@@ -10,6 +10,8 @@ extern crate gpui_kit as gpui;
 
 mod app_lifecycle;
 mod hotkey_router;
+#[cfg(unix)]
+mod termination_signals;
 mod window_bridge;
 mod windows_console;
 
@@ -19,9 +21,9 @@ use std::time::Duration;
 
 use shale_app::cli::open_store_with_recovery;
 use shale_app::{
-    CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig, HotkeyRequestSender, ShaleEngine,
-    StartupTracer, help_text, parse_args, persisted_quick_ask_shortcut, seed_demo_data,
-    version_text,
+    APP_ID, APP_NAME, CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig,
+    HotkeyRequestSender, ShaleEngine, StartupTracer, help_text, parse_args,
+    persisted_quick_ask_shortcut, seed_demo_data, version_text,
 };
 use shale_core::{AppCommand, ConversationId, SecretStore};
 use shale_store::secrets::DeferredSecretStore;
@@ -29,8 +31,10 @@ use shale_ui::{CommandCallback, NewWindowCallback, apply_shale_dark, register_ke
 use tokio::runtime::Builder as RuntimeBuilder;
 use tokio::sync::mpsc;
 
+#[cfg(unix)]
+use crate::app_lifecycle::quit_on_termination_signal;
 use crate::app_lifecycle::{
-    SHALE_BENCH_READY_FILE_ENV, ShutdownCoordinator, bench_ready_file_path,
+    SHALE_BENCH_READY_FILE_ENV, ShutdownCoordinator, bench_ready_file_path, install_quit_hooks,
 };
 use crate::hotkey_router::HotkeyWindowRouter;
 use crate::window_bridge::{
@@ -65,12 +69,7 @@ fn main() -> ExitCode {
         CliAction::Run(cfg) => cfg,
     };
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    init_logging();
     startup_trace.mark("cli_and_tracing");
 
     if let Err(err) = run_app(config, startup_trace) {
@@ -80,6 +79,20 @@ fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+/// Sends log lines to stdout, filtered by `RUST_LOG` or at `info` by default.
+fn init_logging() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        // By default a failed write is reported with `eprintln!`, which panics
+        // when stderr is gone too. Closing the terminal that launched Shale
+        // breaks both, so any log line would then abort the clean shutdown.
+        .log_internal_errors(false)
+        .init();
 }
 
 fn run_app(config: CliConfig, startup_trace: StartupTracer) -> anyhow::Result<()> {
@@ -101,6 +114,13 @@ fn run_app(config: CliConfig, startup_trace: StartupTracer) -> anyhow::Result<()
         }
     }
     startup_trace.mark("store_open");
+
+    // From here on SIGTERM, SIGINT and SIGHUP drain the engine instead of
+    // killing the process. A signal that arrives before the event loop starts
+    // is kept and handled on its first turn. Failing to set this up is fatal,
+    // since a half-installed handler would swallow the signal.
+    #[cfg(unix)]
+    let termination_signal = termination_signals::watch()?;
 
     let runtime = RuntimeBuilder::new_multi_thread()
         .worker_threads(4)
@@ -175,6 +195,8 @@ fn run_app(config: CliConfig, startup_trace: StartupTracer) -> anyhow::Result<()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             startup_trace.mark("gpui_app_enter");
+            // GPUI requires the process identity to be set before any window opens.
+            cx.set_app_identity(APP_ID, APP_NAME);
             gpui_kit::init(cx);
             startup_trace.mark("gpui_kit_init");
             register_keybindings(cx);
@@ -184,27 +206,9 @@ fn run_app(config: CliConfig, startup_trace: StartupTracer) -> anyhow::Result<()
             apply_shale_dark(cx);
             startup_trace.mark("keybindings_and_theme");
 
-            // Trigger clean engine shutdown and app exit immediately when the
-            // last window closes (even when idle with no incoming CoreEvents).
-            let close_shutdown = Arc::clone(&app_shutdown);
-            cx.on_window_closed(move |cx, _window_id| {
-                if cx.windows().is_empty() {
-                    close_shutdown.begin_shutdown();
-                    cx.quit();
-                }
-            })
-            .detach();
-
-            // Trigger and await clean engine drain + WAL checkpoint on app quit.
-            let quit_shutdown = Arc::clone(&app_shutdown);
-            cx.on_app_quit(move |cx| {
-                quit_shutdown.begin_shutdown();
-                let waiter = Arc::clone(&quit_shutdown);
-                cx.background_executor().spawn(async move {
-                    waiter.wait_finished();
-                })
-            })
-            .detach();
+            install_quit_hooks(cx, &app_shutdown);
+            #[cfg(unix)]
+            quit_on_termination_signal(cx, &app_shutdown, termination_signal);
 
             let hotkey_router = HotkeyWindowRouter::default();
 
@@ -253,8 +257,10 @@ fn run_app(config: CliConfig, startup_trace: StartupTracer) -> anyhow::Result<()
             );
         });
 
-    // Guarantee engine drain and SQLite WAL checkpoint complete cleanly before
-    // process exit even if GPUI's short on_app_quit grace timeout elapsed first.
+    // `run` returns only on Linux and after a normal Windows quit; macOS and a
+    // Windows session end call `exit()` first, so the quit hook above does the
+    // drain. This covers what is left where `run` does return: a hotkey thread
+    // that outlived the hook's budget, or an exit that skipped the hook.
     shutdown.shutdown_and_wait();
 
     Ok(())
