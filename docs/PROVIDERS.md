@@ -57,7 +57,7 @@ Shale connects directly from your machine to cloud APIs and local inference runt
 
 - **Configuration**: Open **Settings → Providers → OpenRouter** and add your key, or set `OPENROUTER_API_KEY`.
 - **Model & Pricing Sync**: Fetches the full catalog from `GET https://openrouter.ai/api/v1/models` off the UI thread, converting OpenRouter's per-token USD strings into Shale's per-million `ModelPricing`.
-- **Cost tracking**: Costs are estimated from the streamed token counts and the synced per-token prices. Shale does not request or read OpenRouter's `usage.cost`, so the amount OpenRouter bills can differ from the estimate.
+- **Cost tracking**: Costs are estimated from the token counts the API reports. For chat replies, the cost shown on a message, the session cost in the inspector, **Usage & Cost**, and the monthly budget use Shale's built-in price table (`default_model_pricing`), not the synced OpenRouter prices. A model missing from that table shows no cost on its messages and adds $0 to the totals and the budget, and a listed model can differ from OpenRouter's current price ([#517](https://github.com/nkmohit/shale/issues/517)). Arena columns are the exception: they use the synced price when there is one, and that amount also counts in **Usage & Cost** and the budget. Shale does not request or read OpenRouter's `usage.cost`, so the amount OpenRouter bills can differ from the estimate.
 - **Keep-Alives & Attribution**: Gracefully ignores `: OPENROUTER PROCESSING` SSE comments and sends `HTTP-Referer: https://github.com/nkmohit/shale` and `X-Title: Shale`.
 
 ---
@@ -188,7 +188,7 @@ ollama serve
 
 First check whether a [preset](#installing-a-preset) covers your server: Fireworks AI has a one-click card, and vLLM and llama.cpp (`llama-server`) can be installed through local runtime discovery when they run on their default ports. For any other server that implements the OpenAI Chat Completions SSE API, such as LiteLLM, a runtime on a non-default port, or an internal corporate gateway, fill in the **OpenAI-Compatible** card in **Settings → Providers** (`ProviderKind::OpenAiCompatible`) and click **Save**:
 
-| Field | Example (LiteLLM on this machine) | Example (corporate gateway) |
+| Field | Example (LiteLLM on this machine) | Example (gateway with a public address) |
 | --- | --- | --- |
 | Base URL | `http://127.0.0.1:4000/v1` | `https://llm.example.com/v1` |
 | API key | *(optional: leave blank to omit the `Authorization` header)* | Your gateway key (stored in the OS keychain) |
@@ -196,6 +196,8 @@ First check whether a [preset](#installing-a-preset) covers your server: Firewor
 **URL & compatibility rules:**
 - Shale uses your `base_url` verbatim (trimming only a trailing `/`) and sends requests to `{base_url}/chat/completions` and `{base_url}/models`.
 - Non-loopback endpoints require `https://` to prevent plaintext credential transmission.
+- A gateway on a private network must use a private IP address, a `.local` or `.lan` name, or a hostname without a dot. Any other name, such as `llm.corp.example.com`, is treated as public, and the request is rejected if it resolves to a private address (`10.x`, `172.16.x` to `172.31.x`, `192.168.x`, or IPv6 `fc00::/7`).
+- The server certificate must chain to a public root. Shale does not use the operating system's certificate store, so a certificate from an internal CA is rejected ([#536](https://github.com/nkmohit/shale/issues/536)).
 - If a server answers HTTP `400` or `422` and the error message names `stream_options`, `reasoning_effort`, `temperature`, or `top_p`, Shale drops the named parameter and retries. This repeats if the next response rejects another one. Each parameter is dropped at most once, so there are at most four such retries. When a message names both `temperature` and `top_p`, `top_p` is dropped first. Any other `400` or `422` is reported as an error. The same rule applies to OpenAI, OpenRouter, Ollama, and LM Studio.
 - Without `stream_options`, a server may not report token usage.
 
@@ -205,7 +207,7 @@ First check whether a [preset](#installing-a-preset) covers your server: Firewor
 
 - **Environment variables only**: Cloud requests honor `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` (or their lowercase forms) from the environment Shale was started with. Shale does not read the proxy configured in macOS, Windows, or Linux desktop settings, and it does not support PAC files. An app started from the Dock, Start menu, or a desktop launcher usually does not see variables set in a shell profile.
 - **Proxy types**: `http://` and `https://` proxy URLs. SOCKS proxies are not supported.
-- **Local traffic is direct**: Startup detection, local runtime discovery, and loopback or private-LAN base URLs (private IP addresses, `.local` and `.lan` names, and hostnames without a dot) always bypass the proxy. Add any other internal hostname to `NO_PROXY`.
+- **Local traffic is direct**: Startup detection, local runtime discovery, and loopback or private-LAN base URLs (private IP addresses, `.local` and `.lan` names, and hostnames without a dot) always bypass the proxy. List any other host that should be reached without the proxy in `NO_PROXY`. This changes only the route: a dotted hostname that resolves to a private address is still rejected, with or without a proxy (see [URL & compatibility rules](#custom-openai-compatible-endpoints)).
 - **DNS must work locally**: Before sending a request through a proxy, Shale resolves the provider hostname itself and rejects blocked addresses. If this machine cannot resolve public hostnames, the request fails even when the proxy could resolve them.
 
 ---
