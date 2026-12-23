@@ -82,7 +82,7 @@ During `index_knowledge_folder`, Shale walks the canonical folder root in determ
 
 | Category | Supported Extensions | Notes |
 | --- | --- | --- |
-| Source code | `rs`, `ts`, `tsx`, `js`, `jsx`, `py`, `go`, `java`, `c`, `cpp`, `h`, `hpp`, `sql`, `sh`, `css`, `html` | Decoded as UTF-8, UTF-16 (with a BOM, or mostly-ASCII text without one), or a detected legacy encoding such as Windows-1252, Shift_JIS, or GBK; byte-order marks are stripped and binary content is rejected |
+| Source code | `rs`, `ts`, `tsx`, `js`, `jsx`, `py`, `go`, `java`, `c`, `cpp`, `h`, `hpp`, `sql`, `sh`, `css`, `html` | Decoded as UTF-8, UTF-16 (with a BOM, or mostly-ASCII text without one), or a detected legacy encoding such as Windows-1252, Shift_JIS, or GBK; byte-order marks are stripped and binary content is rejected. When the encoding is a guess or the text is damaged, a notification names the files |
 | Documentation & config | `md`, `markdown`, `txt`, `rst`, `toml`, `json`, `yaml`, `yml` | Whitespace-only files are skipped |
 | PDF documents | `pdf` | Pure-Rust best-effort text extractor (`extract_pdf_text`): decodes uncompressed and `FlateDecode` content streams (decompression capped at 8 MiB per stream and 8 MiB per document); streams using other filters are skipped; font encodings and `ToUnicode` maps are not applied (see [#553](https://github.com/nkmohit/shale/issues/553)) |
 

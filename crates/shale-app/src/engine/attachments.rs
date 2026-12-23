@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use shale_core::{Attachment, CoreEvent, NotificationLevel};
+use shale_core::{Attachment, CoreEvent, DecodeDoubt, DecodedText, NotificationLevel};
 
 use super::knowledge::handle_add_knowledge_folder;
 use super::*;
@@ -44,11 +44,19 @@ pub(super) async fn handle_attach_files(state: &Arc<EngineState>, paths: Vec<Str
 
         let ingest_path = trimmed.clone();
         match tokio::task::spawn_blocking(move || ingest_local_file(&ingest_path)).await {
-            Ok(Ok(attachment)) => {
+            Ok(Ok(IngestedFile { attachment, doubt })) => {
+                let name = attachment.name.clone();
                 state.emit(CoreEvent::ContextAttachmentReady {
                     attachment,
                     source_url: None,
                 });
+                if let Some(doubt) = doubt {
+                    state.notify(
+                        NotificationLevel::Warning,
+                        "Check Attached Text",
+                        format!("{name}: {doubt}."),
+                    );
+                }
             }
             Ok(Err(err)) => {
                 let label = std::path::Path::new(&trimmed)
@@ -71,12 +79,29 @@ pub(super) async fn handle_attach_files(state: &Arc<EngineState>, paths: Vec<Str
     }
 }
 
+/// A local file read into an attachment.
+#[derive(Debug)]
+pub(super) struct IngestedFile {
+    pub(super) attachment: Attachment,
+    /// Set when the text may not match the file, which the user has to be told.
+    pub(super) doubt: Option<DecodeDoubt>,
+}
+
+impl From<Attachment> for IngestedFile {
+    fn from(attachment: Attachment) -> Self {
+        Self {
+            attachment,
+            doubt: None,
+        }
+    }
+}
+
 /// Reads a local file into an attachment.
 ///
 /// The attachment keeps only the file's name. Its `path` stays empty because
 /// attachments are saved to SQLite, and the full path would record the OS
 /// username and folder layout there.
-pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
+pub(super) fn ingest_local_file(raw_path: &str) -> Result<IngestedFile, String> {
     use std::io::Read as _;
 
     let path = std::path::Path::new(raw_path);
@@ -130,7 +155,8 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
             size_bytes,
             path: None,
             data_base64: Some(data_base64),
-        });
+        }
+        .into());
     }
 
     // 2. PDF documents via shale-store's pure-Rust text extractor
@@ -175,7 +201,8 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
             size_bytes,
             path: None,
             data_base64: Some(data_base64),
-        });
+        }
+        .into());
     }
 
     // 3. Text, code, Markdown, JSON, YAML, TOML, SQL, etc. (bounded at 512 KiB)
@@ -198,7 +225,7 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
         bytes.truncate(max_text);
     }
 
-    let mut text = shale_core::decode_text_bytes(&bytes, truncated).map_err(|_| {
+    let DecodedText { mut text, doubt } = shale_core::decode_text_bytes(&bytes, truncated).map_err(|_| {
         "unsupported binary file (only text, code, Markdown, PDF, and PNG/JPEG/WebP/GIF images are supported)".to_owned()
     })?;
 
@@ -214,7 +241,7 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
 
     let size_bytes = text.len() as u64;
     let data_base64 = shale_core::encode_base64(text.as_bytes());
-    Ok(Attachment {
+    let attachment = Attachment {
         id: shale_core::AttachmentId::new(),
         name,
         mime_type: infer_text_mime_for_extension(&ext).to_owned(),
@@ -222,7 +249,8 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
         size_bytes,
         path: None,
         data_base64: Some(data_base64),
-    })
+    };
+    Ok(IngestedFile { attachment, doubt })
 }
 
 pub(super) fn image_mime_for_extension(ext: &str) -> Option<&'static str> {
@@ -307,7 +335,9 @@ mod tests {
         for (name, bytes) in files {
             let path = dir.path().join(name);
             std::fs::write(&path, bytes).unwrap();
-            let attachment = ingest_local_file(&path.to_string_lossy()).unwrap();
+            let attachment = ingest_local_file(&path.to_string_lossy())
+                .unwrap()
+                .attachment;
             assert_eq!(attachment.name, name);
             assert_eq!(attachment.path, None, "{name}");
         }

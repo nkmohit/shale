@@ -104,7 +104,7 @@ pub use provider::{
     scheduled_model_pricing_at,
 };
 pub use text::{fold_for_match, grapheme_count, normalize_lowercase_char, truncate_graphemes};
-pub use text_encoding::{BinaryContentError, decode_text_bytes};
+pub use text_encoding::{BinaryContentError, DecodeDoubt, DecodedText, decode_text_bytes};
 pub use theme::{
     LayoutTokens, RgbaColor, ShaleThemeTokens, SyntaxColors, ThemeAppearance, TypographyTokens,
     builtin_community_themes, builtin_themes, contrasting_accent_foreground, import_zed_theme_json,

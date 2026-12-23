@@ -704,6 +704,8 @@ fn utf16_bom_and_legacy_encoded_files_are_indexed_as_clean_text() {
     let stats = store.index_knowledge_folder(&folder.id).unwrap();
     assert_eq!(stats.files_indexed, fixtures.len());
     assert_eq!(stats.files_skipped, 2);
+    // Only the legacy encoding is a guess; the others are announced by a mark.
+    assert_eq!(stats.doubtful_files, ["windows1252.md"]);
 
     let hits = store
         .query_knowledge(None, "calibrate turbine valve", 10)

@@ -156,6 +156,7 @@ impl Store {
         let mut pending_writes: Vec<PendingDoc> = Vec::new();
         let mut pending_stat_updates: Vec<(String, String, i64, i64)> = Vec::new();
         let mut files_skipped: usize = 0;
+        let mut doubtful_files: Vec<String> = Vec::new();
         let mut embedder_failed = false;
 
         for file in discovered {
@@ -218,11 +219,11 @@ impl Store {
             }
 
             let content_opt = if file.is_pdf {
-                extract_pdf_text(&bytes)
+                extract_pdf_text(&bytes).map(|text| (text, None))
             } else {
-                extract_plain_text(&bytes)
+                extract_plain_text(&bytes).map(|decoded| (decoded.text, decoded.doubt))
             };
-            let Some(text) = content_opt else {
+            let Some((text, doubt)) = content_opt else {
                 files_skipped += 1;
                 continue;
             };
@@ -236,6 +237,10 @@ impl Store {
             if raw_chunks.is_empty() {
                 files_skipped += 1;
                 continue;
+            }
+
+            if doubt.is_some() {
+                doubtful_files.push(rel_path.clone());
             }
 
             let semantic_blobs = compute_semantic_chunk_blobs(
@@ -488,6 +493,7 @@ impl Store {
         Ok(IndexStats {
             files_indexed,
             files_skipped,
+            doubtful_files,
             files_removed,
             chunks_written,
             elapsed_ms: elapsed_ms(started),

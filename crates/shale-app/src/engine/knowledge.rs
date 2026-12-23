@@ -322,6 +322,25 @@ pub(super) async fn handle_test_knowledge_embeddings(
     }
 }
 
+/// Tells the user which newly indexed files may contain wrong characters.
+fn notify_doubtful_files(state: &Arc<EngineState>, files: &[String]) {
+    const NAMED_FILES: usize = 3;
+    if files.is_empty() {
+        return;
+    }
+    let mut names = files[..files.len().min(NAMED_FILES)].join(", ");
+    if files.len() > NAMED_FILES {
+        names.push_str(&format!(" and {} more", files.len() - NAMED_FILES));
+    }
+    state.notify(
+        NotificationLevel::Warning,
+        "Check Indexed Text",
+        format!(
+            "Some characters may be wrong, because the text encoding was guessed or the text is damaged: {names}."
+        ),
+    );
+}
+
 pub(super) async fn handle_add_knowledge_folder(state: &Arc<EngineState>, path: String) {
     let embedder = resolve_indexing_embedder(state).await;
     let store = Arc::clone(&state.store);
@@ -367,6 +386,7 @@ pub(super) async fn handle_add_knowledge_folder(state: &Arc<EngineState>, path: 
                     folder.name, stats.files_indexed, stats.chunks_written, stats.elapsed_ms
                 ),
             );
+            notify_doubtful_files(state, &stats.doubtful_files);
         }
         Ok(Err(err)) => {
             state.notify(
@@ -438,6 +458,7 @@ pub(super) async fn handle_reindex_knowledge_folder(state: &Arc<EngineState>, fo
                 elapsed_ms: stats.elapsed_ms,
             });
             state.emit_knowledge_folders_updated().await;
+            notify_doubtful_files(state, &stats.doubtful_files);
         }
         Ok(Err(err)) => {
             state.notify(NotificationLevel::Error, "Reindex Failed", format!("{err}"));

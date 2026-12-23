@@ -5,15 +5,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shale_app::{EngineConfig, ShaleEngine};
-use shale_core::{AppCommand, CoreEvent, decode_base64_utf8};
+use shale_core::{AppCommand, CoreEvent, NotificationLevel, decode_base64_utf8};
 use shale_store::{MemorySecretStore, Store};
 use tempfile::tempdir;
 
 const TEXT_LIMIT: usize = 512 * 1024;
 const TRUNCATION_NOTE: &str = "\n\n[Truncated at 512 KiB limit]";
 
-/// Attaches each path in turn and returns the decoded text or the error.
-async fn attach_all(paths: &[&Path]) -> Vec<Result<String, String>> {
+/// Spawns an engine, sends `command` and passes events to `on_event` until it
+/// returns `false`.
+async fn run_command(command: AppCommand, mut on_event: impl FnMut(CoreEvent) -> bool) {
     let secrets: Arc<dyn shale_core::SecretStore> = Arc::new(MemorySecretStore::new());
     let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).expect("store"));
     let (engine, mut rx) = ShaleEngine::spawn_on(
@@ -25,21 +26,28 @@ async fn attach_all(paths: &[&Path]) -> Vec<Result<String, String>> {
             ..EngineConfig::default()
         },
     );
-    engine
-        .send(AppCommand::AttachFiles {
-            paths: paths
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect(),
-        })
-        .expect("send attach files");
-
-    let mut results = Vec::new();
-    while results.len() < paths.len() {
+    engine.send(command).expect("send command");
+    loop {
         let event = tokio::time::timeout(Duration::from_secs(30), rx.recv())
             .await
-            .expect("timed out waiting for an attachment event")
+            .expect("timed out waiting for an engine event")
             .expect("engine event channel closed");
+        if !on_event(event) {
+            break;
+        }
+    }
+}
+
+/// Attaches each path in turn and returns the decoded text or the error.
+async fn attach_all(paths: &[&Path]) -> Vec<Result<String, String>> {
+    let command = AppCommand::AttachFiles {
+        paths: paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+    };
+    let mut results = Vec::new();
+    run_command(command, |event| {
         match event {
             CoreEvent::ContextAttachmentReady { attachment, .. } => {
                 let data = attachment.data_base64.expect("text attachment has data");
@@ -50,8 +58,28 @@ async fn attach_all(paths: &[&Path]) -> Vec<Result<String, String>> {
             CoreEvent::ContextAttachmentFailed { error, .. } => results.push(Err(error)),
             _ => {}
         }
-    }
+        results.len() < paths.len()
+    })
+    .await;
     results
+}
+
+/// Runs `command` until the first warning and returns its message.
+async fn first_warning(command: AppCommand) -> String {
+    let mut warning = String::new();
+    run_command(command, |event| match event {
+        CoreEvent::Notification {
+            level: NotificationLevel::Warning,
+            message,
+            ..
+        } => {
+            warning = message;
+            false
+        }
+        _ => true,
+    })
+    .await;
+    warning
 }
 
 fn utf16le_with_bom(text: &str) -> Vec<u8> {
@@ -115,4 +143,33 @@ async fn text_that_grows_when_decoded_stays_within_the_inline_limit() {
     let body = text.strip_suffix(TRUNCATION_NOTE).expect("truncation note");
     assert_eq!(body.chars().count(), TEXT_LIMIT / 3);
     assert!(body.chars().all(|c| c == '語'));
+}
+
+#[tokio::test]
+async fn guessed_encoding_is_reported_to_the_user() {
+    let dir = tempdir().expect("tempdir");
+    let utf16 = dir.path().join("certain.txt");
+    std::fs::write(&utf16, utf16le_with_bom("Name “quoted”\r\n")).expect("write fixture");
+    let legacy = dir.path().join("legacy.md");
+    std::fs::write(&legacy, b"Name \x93quoted\x94\r\n").expect("write fixture");
+    let path_text = |path: &Path| path.to_string_lossy().into_owned();
+
+    // The marked file comes first, so a warning about it would be seen first.
+    let attached = first_warning(AppCommand::AttachFiles {
+        paths: vec![path_text(&utf16), path_text(&legacy)],
+    })
+    .await;
+    assert!(
+        attached.starts_with("legacy.md: ") && attached.contains("guessed (windows-1252)"),
+        "{attached}"
+    );
+
+    let indexed = first_warning(AppCommand::AttachFiles {
+        paths: vec![path_text(dir.path())],
+    })
+    .await;
+    assert!(
+        indexed.contains("legacy.md") && !indexed.contains("certain.txt"),
+        "{indexed}"
+    );
 }

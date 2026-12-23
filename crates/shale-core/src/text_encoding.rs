@@ -8,6 +8,8 @@
 
 use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
 use encoding_rs::{Encoding, UTF_16BE, UTF_16LE};
+use std::cmp::Ordering;
+use std::fmt;
 use thiserror::Error;
 
 const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
@@ -19,6 +21,45 @@ const UTF16_BE_BOM: &[u8] = &[0xFE, 0xFF];
 #[error("content is binary, not text")]
 pub struct BinaryContentError;
 
+/// Why decoded text may differ from what the author wrote.
+///
+/// Callers must pass this on to the user: a wrong guess produces readable but
+/// wrong characters that nothing later in the pipeline can detect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodeDoubt {
+    /// Nothing in the file states its encoding, so the most likely one was used.
+    GuessedEncoding(&'static str),
+    /// Some bytes are invalid in the file's encoding and could not be read.
+    DamagedCharacters,
+}
+
+impl fmt::Display for DecodeDoubt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::GuessedEncoding(name) => write!(
+                f,
+                "the text encoding was guessed ({name}), so some characters may be wrong"
+            ),
+            Self::DamagedCharacters => {
+                f.write_str("some characters are damaged and could not be read")
+            }
+        }
+    }
+}
+
+/// Text read from a file, with a doubt when it may not be exact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedText {
+    pub text: String,
+    pub doubt: Option<DecodeDoubt>,
+}
+
+impl DecodedText {
+    fn certain(text: String) -> Self {
+        Self { text, doubt: None }
+    }
+}
+
 /// Decodes the bytes of a text file to a `String` without a byte-order mark.
 ///
 /// Encodings are tried from most to least certain: byte-order mark, UTF-16
@@ -26,7 +67,7 @@ pub struct BinaryContentError;
 /// encoding. Set `truncated` when `bytes` is only the beginning of the file, so
 /// that a character cut in half at the end is dropped instead of being treated
 /// as invalid.
-pub fn decode_text_bytes(bytes: &[u8], truncated: bool) -> Result<String, BinaryContentError> {
+pub fn decode_text_bytes(bytes: &[u8], truncated: bool) -> Result<DecodedText, BinaryContentError> {
     if let Some(body) = bytes.strip_prefix(UTF16_LE_BOM) {
         return decode_marked_utf16(UTF_16LE, body, truncated);
     }
@@ -40,10 +81,11 @@ pub fn decode_text_bytes(bytes: &[u8], truncated: bool) -> Result<String, Binary
     }
 
     match std::str::from_utf8(bytes) {
-        Ok(text) => Ok(text.to_owned()),
+        Ok(text) => Ok(DecodedText::certain(text.to_owned())),
         Err(err) if truncated && err.error_len().is_none() => {
             // Everything before the cut is valid, so nothing is replaced here.
-            Ok(String::from_utf8_lossy(&bytes[..err.valid_up_to()]).into_owned())
+            let valid = String::from_utf8_lossy(&bytes[..err.valid_up_to()]);
+            Ok(DecodedText::certain(valid.into_owned()))
         }
         Err(_) => decode_invalid_utf8(bytes, truncated),
     }
@@ -54,58 +96,108 @@ fn decode_marked_utf16(
     encoding: &'static Encoding,
     body: &[u8],
     truncated: bool,
-) -> Result<String, BinaryContentError> {
+) -> Result<DecodedText, BinaryContentError> {
     // A stray odd byte cannot be a code unit; dropping it keeps the rest usable.
     let whole_units = &body[..body.len() & !1];
-    let text = decode_with(encoding, whole_units, truncated);
+    let stray_byte = !truncated && whole_units.len() != body.len();
+    let (text, replaced) = decode_with(encoding, whole_units, truncated);
 
     // The mark is only two bytes, so binary data can start with it by chance.
-    // Such data decodes to NULs, control characters or many lone surrogates,
-    // while real text has at most an isolated damaged character.
-    let replaced = text
-        .chars()
-        .filter(|&c| c == char::REPLACEMENT_CHARACTER)
-        .count();
-    if has_binary_controls(&text) || replaced * 100 > text.chars().count() {
+    // Such data decodes to NULs, or to many control characters or lone
+    // surrogates. Real text can hold a few: a BEL in captured terminal output,
+    // or a C1 control left by an earlier wrong conversion. One is always
+    // allowed, because it exceeds 1% of any short file.
+    let total = text.chars().count();
+    let suspicious = binary_control_count(&text)
+        + text
+            .chars()
+            .filter(|&c| c == char::REPLACEMENT_CHARACTER)
+            .count();
+    if text.contains('\0') || suspicious * 2 > total || (suspicious > 1 && suspicious * 100 > total)
+    {
         return Err(BinaryContentError);
     }
-    Ok(text)
+    Ok(DecodedText {
+        text,
+        doubt: (replaced || stray_byte).then_some(DecodeDoubt::DamagedCharacters),
+    })
 }
 
 /// Recognizes UTF-16 without a byte-order mark by its NUL pattern.
 ///
-/// ASCII characters in UTF-16 have a NUL in the high byte and never in the low
-/// byte. Requiring that for at least half of the code units, plus a clean
-/// decode, keeps executables, archives and numeric arrays classified as binary.
-fn decode_unmarked_utf16(bytes: &[u8], truncated: bool) -> Option<String> {
+/// Every ASCII character in UTF-16 contains a NUL byte. Requiring one in at
+/// least half of the code units, plus a clean decode, keeps executables,
+/// archives and numeric arrays classified as binary.
+fn decode_unmarked_utf16(bytes: &[u8], truncated: bool) -> Option<DecodedText> {
     let units = bytes.len() / 2;
     if units < 2 || (!truncated && !bytes.len().is_multiple_of(2)) {
         return None;
     }
     let whole_units = &bytes[..units * 2];
-    let nuls_at = |offset: usize| {
-        whole_units
-            .iter()
-            .skip(offset)
-            .step_by(2)
-            .filter(|&&byte| byte == 0)
-            .count()
+    let units_with_nul = whole_units
+        .chunks_exact(2)
+        .filter(|unit| unit.contains(&0))
+        .count();
+    if units_with_nul * 2 < units {
+        return None;
+    }
+
+    // The side of the NULs alone does not give the byte order: `─` (U+2500),
+    // `一` (U+4E00) and half of `😀` have theirs on the opposite side to ASCII,
+    // and `─` read in the wrong order is a valid `%`. ASCII whitespace does give
+    // it, because swapped it becomes a character that text almost never uses
+    // (a line feed becomes the unassigned U+0A00). Letters and digits are weaker
+    // evidence, because swapped `一` is an `N`.
+    let little = AsciiEvidence::count(whole_units, u16::from_le_bytes);
+    let big = AsciiEvidence::count(whole_units, u16::from_be_bytes);
+    let (encoding, chosen, other) = match little.cmp(&big) {
+        Ordering::Greater => (UTF_16LE, little, big),
+        Ordering::Less => (UTF_16BE, big, little),
+        Ordering::Equal => return None,
     };
-    let encoding = match (nuls_at(0), nuls_at(1)) {
-        (0, high) if high * 2 >= units => UTF_16LE,
-        (high, 0) if high * 2 >= units => UTF_16BE,
-        _ => return None,
-    };
-    let text = decode_with(encoding, whole_units, truncated);
-    (!has_binary_controls(&text) && !text.contains(char::REPLACEMENT_CHARACTER)).then_some(text)
+    let is_certain =
+        chosen.whitespace > 0 && other.whitespace == 0 && chosen.alphanumeric >= other.alphanumeric;
+
+    let (text, replaced) = decode_with(encoding, whole_units, truncated);
+    if replaced || binary_control_count(&text) > 0 {
+        return None;
+    }
+    Some(DecodedText {
+        text,
+        doubt: (!is_certain).then(|| DecodeDoubt::GuessedEncoding(encoding.name())),
+    })
+}
+
+/// How much a byte order makes UTF-16 look like text. The derived ordering
+/// compares whitespace first, as the stronger evidence.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct AsciiEvidence {
+    whitespace: usize,
+    alphanumeric: usize,
+}
+
+impl AsciiEvidence {
+    fn count(bytes: &[u8], to_unit: fn([u8; 2]) -> u16) -> Self {
+        let mut evidence = Self {
+            whitespace: 0,
+            alphanumeric: 0,
+        };
+        for pair in bytes.chunks_exact(2) {
+            if let Ok(ascii) = u8::try_from(to_unit([pair[0], pair[1]])) {
+                evidence.whitespace += usize::from(matches!(ascii, b' ' | b'\t' | b'\n' | b'\r'));
+                evidence.alphanumeric += usize::from(ascii.is_ascii_alphanumeric());
+            }
+        }
+        evidence
+    }
 }
 
 /// Decodes NUL-free bytes that are not valid UTF-8.
-fn decode_invalid_utf8(bytes: &[u8], truncated: bool) -> Result<String, BinaryContentError> {
+fn decode_invalid_utf8(bytes: &[u8], truncated: bool) -> Result<DecodedText, BinaryContentError> {
     // Short binary payloads may lack a NUL, but text never needs these controls
     // and every supported legacy encoding keeps them at their ASCII positions.
     let lossy = String::from_utf8_lossy(bytes);
-    if has_binary_controls(&lossy) {
+    if binary_control_count(&lossy) > 0 {
         return Err(BinaryContentError);
     }
 
@@ -118,24 +210,30 @@ fn decode_invalid_utf8(bytes: &[u8], truncated: bool) -> Result<String, BinaryCo
         invalid_sequences += usize::from(!chunk.invalid().is_empty());
     }
     if multibyte_chars > invalid_sequences {
-        return Ok(lossy.into_owned());
+        return Ok(DecodedText {
+            text: lossy.into_owned(),
+            doubt: Some(DecodeDoubt::DamagedCharacters),
+        });
     }
 
     let mut detector = EncodingDetector::new(Iso2022JpDetection::Deny);
     detector.feed(bytes, !truncated);
     let encoding = detector.guess(None, Utf8Detection::Deny);
-    let text = decode_with(encoding, bytes, truncated);
+    let (text, _) = decode_with(encoding, bytes, truncated);
     // Bytes that the detected encoding leaves unassigned decode to C1 controls,
     // which do not occur in text.
-    if has_binary_controls(&text) {
+    if binary_control_count(&text) > 0 {
         return Err(BinaryContentError);
     }
-    Ok(text)
+    Ok(DecodedText {
+        text,
+        doubt: Some(DecodeDoubt::GuessedEncoding(encoding.name())),
+    })
 }
 
-/// Decodes `bytes`, replacing malformed sequences. A sequence cut off by
-/// truncation is dropped.
-fn decode_with(encoding: &'static Encoding, bytes: &[u8], truncated: bool) -> String {
+/// Decodes `bytes` and reports whether malformed sequences were replaced. A
+/// sequence cut off by truncation is dropped.
+fn decode_with(encoding: &'static Encoding, bytes: &[u8], truncated: bool) -> (String, bool) {
     let mut decoder = encoding.new_decoder_without_bom_handling();
     // `decode_to_string` never grows its output, so reserve the worst case. The
     // length can only overflow for inputs far larger than addressable memory.
@@ -143,22 +241,24 @@ fn decode_with(encoding: &'static Encoding, bytes: &[u8], truncated: bool) -> St
         .max_utf8_buffer_length(bytes.len())
         .unwrap_or_default();
     let mut text = String::with_capacity(capacity);
-    let _ = decoder.decode_to_string(bytes, &mut text, !truncated);
+    let (_, _, replaced) = decoder.decode_to_string(bytes, &mut text, !truncated);
     text.shrink_to_fit();
-    text
+    (text, replaced)
 }
 
-/// Whether `text` contains control characters that text files do not use.
-fn has_binary_controls(text: &str) -> bool {
+/// Counts the control characters in `text` that text files do not use.
+fn binary_control_count(text: &str) -> usize {
     // DOS tools terminate text files with Ctrl-Z.
     let text = text.strip_suffix('\u{1A}').unwrap_or(text);
-    text.chars().any(|c| {
-        c.is_control()
-            && !matches!(
-                c,
-                '\t' | '\n' | '\r' | '\u{08}' | '\u{0B}' | '\u{0C}' | '\u{1B}'
-            )
-    })
+    text.chars()
+        .filter(|c| {
+            c.is_control()
+                && !matches!(
+                    c,
+                    '\t' | '\n' | '\r' | '\u{08}' | '\u{0B}' | '\u{0C}' | '\u{1B}'
+                )
+        })
+        .count()
 }
 
 #[cfg(test)]
@@ -176,7 +276,11 @@ mod tests {
     }
 
     fn decode(bytes: &[u8]) -> Result<String, BinaryContentError> {
-        decode_text_bytes(bytes, false)
+        decode_text_bytes(bytes, false).map(|decoded| decoded.text)
+    }
+
+    fn doubt(bytes: &[u8]) -> Option<DecodeDoubt> {
+        decode_text_bytes(bytes, false).unwrap().doubt
     }
 
     #[test]
@@ -190,6 +294,69 @@ mod tests {
             utf16(SAMPLE, u16::to_be_bytes),
         ] {
             assert_eq!(decode(&bytes).as_deref(), Ok(SAMPLE));
+            assert_eq!(doubt(&bytes), None);
+        }
+    }
+
+    #[test]
+    fn unmarked_utf16_may_hold_characters_with_a_zero_low_byte() {
+        for text in [
+            "release notes: done 😀",
+            "item 一\n",
+            "wide\u{3000}space here\n",
+            // Mostly `─`, which the opposite byte order reads as a clean `%`.
+            "a ─────────\n",
+            "──────────\n──────────\n",
+        ] {
+            for bytes in [utf16(text, u16::to_le_bytes), utf16(text, u16::to_be_bytes)] {
+                let expected = DecodedText::certain(text.to_owned());
+                assert_eq!(decode_text_bytes(&bytes, false), Ok(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn unmarked_utf16_with_an_unclear_byte_order_is_guessed_openly_or_rejected() {
+        // Without whitespace the letters decide, and the caller hears about it.
+        let guessed = utf16("done😀", u16::to_le_bytes);
+        assert_eq!(decode(&guessed).as_deref(), Ok("done😀"));
+        assert_eq!(
+            doubt(&guessed),
+            Some(DecodeDoubt::GuessedEncoding("UTF-16LE"))
+        );
+        // `─%` in one byte order is `%─` in the other.
+        assert_eq!(
+            decode(&utf16("─%", u16::to_le_bytes)),
+            Err(BinaryContentError)
+        );
+    }
+
+    #[test]
+    fn marked_utf16_tolerates_isolated_control_characters() {
+        for text in ["Build done\u{07}\r\n", "Name\tâ€\u{9D}\r\n", "a\u{07}"] {
+            for bytes in [
+                with_bom(UTF16_LE_BOM, &utf16(text, u16::to_le_bytes)),
+                with_bom(UTF16_BE_BOM, &utf16(text, u16::to_be_bytes)),
+            ] {
+                assert_eq!(decode(&bytes).as_deref(), Ok(text));
+                assert_eq!(doubt(&bytes), None);
+            }
+        }
+        // A NUL is never text, however long the file is.
+        let with_nul = utf16(&format!("{}\0", "long text ".repeat(50)), u16::to_le_bytes);
+        assert_eq!(
+            decode(&with_bom(UTF16_LE_BOM, &with_nul)),
+            Err(BinaryContentError)
+        );
+    }
+
+    #[test]
+    fn damaged_marked_utf16_is_reported() {
+        let intact = with_bom(UTF16_LE_BOM, &utf16("some text", u16::to_le_bytes));
+        let lone_surrogate = [&intact[..], &[0x00, 0xDC]].concat();
+        let stray_byte = [&intact[..], b"x"].concat();
+        for bytes in [lone_surrogate, stray_byte] {
+            assert_eq!(doubt(&bytes), Some(DecodeDoubt::DamagedCharacters));
         }
     }
 
@@ -230,6 +397,10 @@ mod tests {
         ] {
             let (bytes, _, _) = encoding.encode(text);
             assert_eq!(decode(&bytes).as_deref(), Ok(text), "{}", encoding.name());
+            assert_eq!(
+                doubt(&bytes),
+                Some(DecodeDoubt::GuessedEncoding(encoding.name()))
+            );
         }
     }
 
@@ -241,6 +412,7 @@ mod tests {
             decode(&bytes).as_deref(),
             Ok("naïve café – déjà vu \u{FFFD}")
         );
+        assert_eq!(doubt(&bytes), Some(DecodeDoubt::DamagedCharacters));
     }
 
     #[test]
@@ -260,7 +432,8 @@ mod tests {
             (&shift_jis, "古い日本語のテキス"),
         ] {
             let cut = &bytes[..bytes.len() - 1];
-            assert_eq!(decode_text_bytes(cut, true).as_deref(), Ok(expected));
+            let decoded = decode_text_bytes(cut, true).unwrap();
+            assert_eq!(decoded.text, expected);
         }
     }
 

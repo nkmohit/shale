@@ -175,12 +175,15 @@ pub struct KnowledgeFolder {
 }
 
 /// Summary metrics returned by [`Store::index_knowledge_folder`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexStats {
     /// New or modified files parsed and written in this run.
     pub files_indexed: usize,
     /// Unchanged, binary, empty, or oversized eligible files skipped in this run.
     pub files_skipped: usize,
+    /// Relative paths of files indexed in this run whose encoding was guessed or
+    /// whose text is damaged, so their passages may contain wrong characters.
+    pub doubtful_files: Vec<String>,
     /// Previously indexed files deleted from disk and pruned from the index.
     pub files_removed: usize,
     /// Total chunks inserted into SQLite in this run.
