@@ -26,7 +26,7 @@ pub(crate) fn upsert_prompt_template_tx(
         Utc::now().timestamp_millis()
     };
     let use_count = i64::try_from(template.use_count).unwrap_or(i64::MAX);
-    conn.prepare_cached(
+    conn.execute(
         "INSERT INTO prompt_templates
             (id, slug, title, description, category, body, tags_json, is_global, is_builtin, use_count, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
@@ -41,20 +41,20 @@ pub(crate) fn upsert_prompt_template_tx(
             is_builtin = excluded.is_builtin,
             use_count = excluded.use_count,
             updated_at = excluded.updated_at",
-    )?
-    .execute(params![
-        id,
-        slug,
-        template.title,
-        template.description,
-        template.category.to_string(),
-        template.body,
-        tags_json,
-        i64::from(template.is_global),
-        i64::from(template.is_builtin),
-        use_count,
-        updated_at,
-    ])?;
+        params![
+            id,
+            slug,
+            template.title,
+            template.description,
+            template.category.to_string(),
+            template.body,
+            tags_json,
+            i64::from(template.is_global),
+            i64::from(template.is_builtin),
+            use_count,
+            updated_at,
+        ],
+    )?;
     Ok(())
 }
 
@@ -92,7 +92,7 @@ impl Store {
     /// Lists all persisted prompt templates ordered by `use_count DESC, slug ASC`.
     pub fn list_prompt_templates(&self) -> StoreResult<Vec<PromptTemplate>> {
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare_cached(
+            let mut stmt = conn.prepare(
                 "SELECT id, slug, title, description, category, body, tags_json,
                         is_global, is_builtin, use_count, updated_at
                  FROM prompt_templates
@@ -114,7 +114,7 @@ impl Store {
             .trim_start_matches('/')
             .to_ascii_lowercase();
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare_cached(
+            let mut stmt = conn.prepare(
                 "SELECT id, slug, title, description, category, body, tags_json,
                         is_global, is_builtin, use_count, updated_at
                  FROM prompt_templates

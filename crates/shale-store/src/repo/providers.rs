@@ -13,22 +13,22 @@ pub(crate) fn upsert_provider_config_tx(
     cfg: &ProviderConfig,
     sort_order: i64,
 ) -> StoreResult<()> {
-    conn.prepare_cached(
+    conn.execute(
         "INSERT INTO provider_configs (id, kind, display_name, base_url, enabled, keychain_account, sort_order)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(id) DO UPDATE SET
              kind = excluded.kind, display_name = excluded.display_name, base_url = excluded.base_url,
              enabled = excluded.enabled, keychain_account = excluded.keychain_account",
-    )?
-    .execute(params![
-        cfg.id.to_string(),
-        enum_to_string(&cfg.kind)?,
-        cfg.display_name,
-        cfg.base_url,
-        cfg.enabled,
-        cfg.keychain_account,
-        sort_order
-    ])?;
+        params![
+            cfg.id.to_string(),
+            enum_to_string(&cfg.kind)?,
+            cfg.display_name,
+            cfg.base_url,
+            cfg.enabled,
+            cfg.keychain_account,
+            sort_order
+        ],
+    )?;
     Ok(())
 }
 

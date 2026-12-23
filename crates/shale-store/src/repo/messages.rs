@@ -215,8 +215,7 @@ impl Store {
     pub fn get_message(&self, id: MessageId) -> StoreResult<Message> {
         self.with_read_conn(|conn| {
             let sql = format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = ?1");
-            conn.prepare_cached(&sql)?
-                .query_row(params![id.to_string()], MessageRow::read)
+            conn.query_row(&sql, params![id.to_string()], MessageRow::read)
                 .optional()?
                 .ok_or_else(|| StoreError::not_found("message", id))?
                 .into_message()
@@ -329,13 +328,14 @@ impl Store {
     /// Updates a message's lifecycle status.
     pub fn update_message_status(&self, id: MessageId, status: &MessageStatus) -> StoreResult<()> {
         self.with_conn(|conn| {
-            let n = conn
-                .prepare_cached("UPDATE messages SET status_json = ?2, status = ?3 WHERE id = ?1")?
-                .execute(params![
+            let n = conn.execute(
+                "UPDATE messages SET status_json = ?2, status = ?3 WHERE id = ?1",
+                params![
                     id.to_string(),
                     serde_json::to_string(status)?,
                     message_status_kind(status),
-                ])?;
+                ],
+            )?;
             expect_one(n, "message", id)
         })
     }
@@ -348,18 +348,16 @@ impl Store {
     ) -> StoreResult<()> {
         self.with_conn(|conn| {
             let (in_tok, out_tok, reason_tok, cache_tok, cache_create_tok) = usage_columns(usage);
-            let n = conn
-                .prepare_cached(
-                    "UPDATE messages
-                     SET usage_json = ?2,
-                         usage_input_tokens = ?3,
-                         usage_output_tokens = ?4,
-                         usage_reasoning_tokens = ?5,
-                         usage_cached_tokens = ?6,
-                         usage_cache_creation_tokens = ?7
-                     WHERE id = ?1",
-                )?
-                .execute(params![
+            let n = conn.execute(
+                "UPDATE messages
+                 SET usage_json = ?2,
+                     usage_input_tokens = ?3,
+                     usage_output_tokens = ?4,
+                     usage_reasoning_tokens = ?5,
+                     usage_cached_tokens = ?6,
+                     usage_cache_creation_tokens = ?7
+                 WHERE id = ?1",
+                params![
                     id.to_string(),
                     usage.map(serde_json::to_string).transpose()?,
                     in_tok,
@@ -367,7 +365,8 @@ impl Store {
                     reason_tok,
                     cache_tok,
                     cache_create_tok,
-                ])?;
+                ],
+            )?;
             expect_one(n, "message", id)
         })
     }
@@ -379,12 +378,13 @@ impl Store {
         latency: Option<&ResponseLatency>,
     ) -> StoreResult<()> {
         self.with_conn(|conn| {
-            let n = conn
-                .prepare_cached("UPDATE messages SET latency_json = ?2 WHERE id = ?1")?
-                .execute(params![
+            let n = conn.execute(
+                "UPDATE messages SET latency_json = ?2 WHERE id = ?1",
+                params![
                     id.to_string(),
                     latency.map(serde_json::to_string).transpose()?
-                ])?;
+                ],
+            )?;
             expect_one(n, "message", id)
         })
     }
@@ -396,9 +396,10 @@ impl Store {
         tool_calls: &[ToolCallRecord],
     ) -> StoreResult<()> {
         self.with_conn(|conn| {
-            let n = conn
-                .prepare_cached("UPDATE messages SET tool_calls_json = ?2 WHERE id = ?1")?
-                .execute(params![id.to_string(), serde_json::to_string(tool_calls)?])?;
+            let n = conn.execute(
+                "UPDATE messages SET tool_calls_json = ?2 WHERE id = ?1",
+                params![id.to_string(), serde_json::to_string(tool_calls)?],
+            )?;
             expect_one(n, "message", id)
         })
     }

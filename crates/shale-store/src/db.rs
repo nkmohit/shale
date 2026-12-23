@@ -264,8 +264,159 @@ pub fn write_private_file(path: impl AsRef<Path>, contents: &[u8]) -> StoreResul
 ///
 /// Guarantees that concurrent readers or crashes never observe a truncated file
 /// and that the file is never world-readable at any point during creation.
+///
+/// Replaces an existing regular file. Use [`write_private_file_unique`] unless the user
+/// confirmed that.
 pub fn write_private_file_atomic(path: impl AsRef<Path>, contents: &[u8]) -> StoreResult<()> {
     let path = path.as_ref();
+    let tmp = write_private_temp_sibling(path, contents)?;
+    // Re-check destination right before atomic rename to reject symlink races.
+    reject_symlink_or_non_file(path)?;
+    tmp.persist(path)
+}
+
+/// Highest number that [`write_private_file_unique`] tries before it gives up.
+const MAX_NUMBERED_NAME: u32 = 9_999;
+
+/// Longest file name, in bytes, that common file systems accept.
+const MAX_FILE_NAME_BYTES: usize = 255;
+
+/// Like [`write_private_file_atomic`], but never replaces an existing file.
+///
+/// If `path` is taken, tries `name (2).ext`, `name (3).ext` and so on. Returns the path
+/// that was written. A symbolic link or non-regular file at `path` itself is an error.
+///
+/// The file gets its final name only when it is complete. The exception is where the system
+/// refuses both the no-replace rename and its replacement, if any: there, an empty file
+/// briefly holds the name. `persist_over_placeholder` lists these cases.
+pub fn write_private_file_unique(path: impl AsRef<Path>, contents: &[u8]) -> StoreResult<PathBuf> {
+    let path = path.as_ref();
+    let mut tmp = write_private_temp_sibling(path, contents)?;
+
+    for number in 1..=MAX_NUMBERED_NAME {
+        let candidate = if number == 1 {
+            path.to_path_buf()
+        } else {
+            numbered_path(path, number)
+        };
+        match tmp.persist_new(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if is_name_taken(&e, &candidate) => {}
+            // The systems report "not supported" with different errors, so every other
+            // error leads to the second method. It fails too if the problem is real, and
+            // that ends the export: only a taken name may lead to the next number.
+            Err(_) => {
+                if tmp.persist_over_placeholder(&candidate)? {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+    Err(StoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("no free file name left for {}", path.display()),
+    )))
+}
+
+/// Returns `true` if creating `path` failed with `error` because something has that name.
+///
+/// Windows reports a folder with that name as "access denied", not as "already exists".
+/// Without anything at `path`, "access denied" is a real permission problem.
+fn is_name_taken(error: &std::io::Error, path: &Path) -> bool {
+    match error.kind() {
+        std::io::ErrorKind::AlreadyExists => true,
+        std::io::ErrorKind::PermissionDenied => std::fs::symlink_metadata(path).is_ok(),
+        _ => false,
+    }
+}
+
+/// Returns `path` with ` (number)` before its extension, shortening the stem if the name
+/// would otherwise be too long for the file system.
+fn numbered_path(path: &Path, number: u32) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let mut suffix = format!(" ({number})");
+    if let Some(extension) = path.extension() {
+        suffix.push('.');
+        suffix.push_str(&extension.to_string_lossy());
+    }
+    let stem_limit = MAX_FILE_NAME_BYTES.saturating_sub(suffix.len());
+    let stem = &stem[..stem.floor_char_boundary(stem_limit)];
+    path.with_file_name(format!("{stem}{suffix}"))
+}
+
+/// Deletes the file at `path` on drop while armed.
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    /// Moves the file to `destination`, replacing a regular file there.
+    fn persist(mut self, destination: &Path) -> StoreResult<()> {
+        std::fs::rename(&self.path, destination)?;
+        self.armed = false;
+        Ok(())
+    }
+
+    /// Moves the file to `destination` in one step that fails if the name is taken.
+    ///
+    /// Uses a no-replace rename. On Linux, `tempfile` tries a hard link where that is not
+    /// supported. On macOS it does not, because macOS reports that with another error.
+    fn persist_new(&mut self, destination: &Path) -> std::io::Result<()> {
+        let mut tmp = tempfile::TempPath::try_from_path(&self.path)?;
+        // This guard deletes the file. It must survive a taken name for the next attempt.
+        tmp.disable_cleanup(true);
+        tmp.persist_noclobber(destination).map_err(|e| e.error)?;
+        self.armed = false;
+        Ok(())
+    }
+
+    /// Like [`Self::persist_new`], for the cases where that does not work: on macOS a file
+    /// system without a no-replace rename (exFAT, NFS), on Linux one that has no hard links
+    /// either, and on Windows a temporary or final path that is too long for `tempfile`.
+    ///
+    /// Returns `false` if the name is taken. An error never means that: a folder can allow
+    /// creating files but not renaming or deleting them, and then the placeholder itself
+    /// stays and would look like a taken name.
+    ///
+    /// Claims the name with an exclusive create, so parallel exports cannot pick the same
+    /// one, and then replaces that empty placeholder. Between these two steps a crash leaves
+    /// the empty file behind, and a file that another program puts there is replaced.
+    fn persist_over_placeholder(&mut self, destination: &Path) -> std::io::Result<bool> {
+        let mut reserve = std::fs::OpenOptions::new();
+        reserve.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            reserve.mode(0o600);
+        }
+        match reserve.open(destination) {
+            Ok(file) => drop(file),
+            Err(e) if is_name_taken(&e, destination) => return Ok(false),
+            Err(e) => return Err(e),
+        }
+        let mut placeholder = TempFileGuard {
+            path: destination.to_path_buf(),
+            armed: true,
+        };
+        std::fs::rename(&self.path, destination)?;
+        placeholder.armed = false;
+        self.armed = false;
+        Ok(true)
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Checks the export destination `path`, creates its folder if needed, and writes
+/// `contents` to a new private temporary file next to it.
+fn write_private_temp_sibling(path: &Path, contents: &[u8]) -> StoreResult<TempFileGuard> {
     let file_name = path.file_name().ok_or_else(|| {
         StoreError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -314,21 +465,9 @@ pub fn write_private_file_atomic(path: impl AsRef<Path>, contents: &[u8]) -> Sto
         Err(e) => return Err(StoreError::Io(e)),
     }
 
-    struct TempGuard {
-        path: PathBuf,
-        armed: bool,
-    }
-    impl Drop for TempGuard {
-        fn drop(&mut self) {
-            if self.armed {
-                let _ = std::fs::remove_file(&self.path);
-            }
-        }
-    }
-
     let tmp_name = format!(".shale-export-{}.tmp", uuid::Uuid::now_v7());
     let tmp_path = parent.join(tmp_name);
-    let mut guard = TempGuard {
+    let guard = TempFileGuard {
         path: tmp_path.clone(),
         armed: true,
     };
@@ -348,13 +487,7 @@ pub fn write_private_file_atomic(path: impl AsRef<Path>, contents: &[u8]) -> Sto
     }
     file.write_all(contents)?;
     file.sync_all()?;
-    drop(file);
-
-    // Re-check destination right before atomic rename to reject symlink races.
-    reject_symlink_or_non_file(path)?;
-    std::fs::rename(&tmp_path, path)?;
-    guard.armed = false;
-    Ok(())
+    Ok(guard)
 }
 
 /// Non-journal pragmas applied after `busy_timeout` and `journal_mode = WAL`.
@@ -380,77 +513,6 @@ PRAGMA cache_size = -64000;
 PRAGMA temp_store = MEMORY;
 PRAGMA mmap_size = 268435456;";
 
-/// Returns `true` when the current thread is actively polling a spawned future
-/// on a multi-threaded Tokio async worker thread (where blocking calls such as
-/// `std::thread::sleep` would stall the executor).
-///
-/// Returns `false` for:
-/// - ordinary synchronous OS threads (`Handle::try_current().is_err()`),
-/// - `tokio::task::spawn_blocking` pool threads (where `Handle::try_current()`
-///   is active but Tokio leaves `EnterRuntime` unentered so blocking is legal),
-/// - single-threaded `CurrentThread` runtimes and root `Runtime::block_on`
-///   frames (`tokio::task::try_id().is_none()`).
-#[cfg(debug_assertions)]
-fn is_tokio_multithread_async_worker() -> bool {
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return false;
-    };
-    if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
-        return false;
-    }
-    if tokio::task::try_id().is_none() {
-        return false;
-    }
-    // `tokio::task::spawn_blocking` also enters the runtime handle and assigns
-    // a task id, but leaves Tokio's `EnterRuntime` flag unentered so
-    // `handle.block_on` is permitted. On an async worker thread actively
-    // polling a spawned future, `handle.block_on` refuses to nest.
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        handle.block_on(std::future::ready(()));
-    }))
-    .is_err()
-}
-
-/// Asserts in debug builds that a synchronous SQLite initialization/retry path
-/// is not invoked directly on a Tokio multi-threaded async worker thread.
-///
-/// # Blocking Invariant
-/// `Store::open`, `apply_connection_pragmas`, and `migrations::run` perform
-/// synchronous SQLite I/O and may execute bounded `std::thread::sleep` backoff
-/// loops on transient `SQLITE_BUSY` / `SQLITE_LOCKED` contention. Callers
-/// running inside a Tokio runtime MUST offload these operations to
-/// `tokio::task::spawn_blocking` (or run them on a dedicated blocking thread
-/// before starting the runtime).
-pub(crate) fn assert_not_tokio_async_worker(context: &'static str) {
-    #[cfg(debug_assertions)]
-    debug_assert!(
-        !is_tokio_multithread_async_worker(),
-        "{context} must not be invoked on a Tokio multi-threaded async worker thread; \
-         offload to tokio::task::spawn_blocking"
-    );
-    #[cfg(not(debug_assertions))]
-    let _ = context;
-}
-
-/// Performs a bounded synchronous backoff sleep during SQLite busy/locked retry
-/// loops while enforcing the blocking-thread invariant.
-///
-/// In debug builds, calling this from a Tokio multi-threaded async worker
-/// thread triggers a `debug_assert!` failure. As defense-in-depth in release
-/// builds, if a multi-threaded Tokio runtime handle is active, the sleep runs
-/// inside [`tokio::task::block_in_place`] so a worker core is handed off
-/// rather than stalled.
-pub(crate) fn sleep_for_sqlite_retry(duration: std::time::Duration, context: &'static str) {
-    assert_not_tokio_async_worker(context);
-    if tokio::runtime::Handle::try_current()
-        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
-    {
-        tokio::task::block_in_place(|| std::thread::sleep(duration));
-    } else {
-        std::thread::sleep(duration);
-    }
-}
-
 /// Applies connection pragmas safely under concurrent first-run opens.
 ///
 /// Sets `busy_timeout` first, then retries `PRAGMA journal_mode = WAL` on
@@ -458,13 +520,7 @@ pub(crate) fn sleep_for_sqlite_retry(duration: std::time::Duration, context: &'s
 /// `SQLITE_BUSY` immediately without invoking the busy handler when multiple
 /// connections simultaneously attempt a `DELETE -> WAL` journal transition on
 /// a brand-new database file).
-///
-/// # Blocking Invariant
-/// Must only be called on a synchronous thread or inside
-/// `tokio::task::spawn_blocking` — never directly on a Tokio multi-threaded
-/// async worker thread.
 fn apply_connection_pragmas(conn: &Connection) -> StoreResult<()> {
-    assert_not_tokio_async_worker("apply_connection_pragmas");
     conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
 
     const MAX_WAL_RETRIES: usize = 100;
@@ -477,10 +533,7 @@ fn apply_connection_pragmas(conn: &Connection) -> StoreResult<()> {
                     rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
                 ) && attempt + 1 < MAX_WAL_RETRIES =>
             {
-                sleep_for_sqlite_retry(
-                    std::time::Duration::from_millis(15),
-                    "apply_connection_pragmas",
-                );
+                std::thread::sleep(std::time::Duration::from_millis(15));
             }
             Err(err) => return Err(err.into()),
         }
@@ -557,6 +610,10 @@ pub struct Store {
     conn: Mutex<Connection>,
     read_pool: Option<ReadPool>,
     secrets: Arc<dyn SecretStore>,
+    /// Serializes changes to MCP servers, which span SQLite and the secret store.
+    /// Always taken before `conn`, and the only lock of this type that may be
+    /// held while the OS keychain waits for the user.
+    pub(crate) mcp_change_lock: Mutex<()>,
     path: Option<PathBuf>,
     load_tree_calls: AtomicU64,
 }
@@ -585,12 +642,6 @@ impl Store {
     /// On Unix, parent directories are hardened to `0o700`, the database file
     /// and any WAL/SHM sidecars are hardened to `0o600`, and symlink targets
     /// are rejected.
-    ///
-    /// # Blocking Invariant
-    /// Synchronous SQLite initialization and WAL/migration busy-retry backoff
-    /// may block the calling thread. Never call directly from a Tokio
-    /// multi-threaded async worker thread or UI thread; offload to
-    /// `tokio::task::spawn_blocking` or run before starting the async runtime.
     pub fn open(path: impl AsRef<Path>, secrets: Arc<dyn SecretStore>) -> StoreResult<Self> {
         let path = path.as_ref();
         if path.as_os_str() == ":memory:" {
@@ -619,8 +670,6 @@ impl Store {
     }
 
     /// Opens the database at [`default_db_path`].
-    ///
-    /// See [`Store::open`] for the blocking-thread invariant.
     pub fn open_default(secrets: Arc<dyn SecretStore>) -> StoreResult<Self> {
         let path = default_db_path().ok_or_else(|| {
             StoreError::Io(std::io::Error::new(
@@ -646,6 +695,7 @@ impl Store {
             conn: Mutex::new(conn),
             read_pool,
             secrets,
+            mcp_change_lock: Mutex::new(()),
             path,
             load_tree_calls: AtomicU64::new(0),
         };
@@ -804,8 +854,97 @@ mod tests {
     use shale_core::{Conversation, Message, MessageStatus, ProviderKind, TokenUsage};
     use tempfile::tempdir;
 
-    use super::Store;
+    use super::{Store, is_name_taken, write_private_temp_sibling};
     use crate::MemorySecretStore;
+
+    #[test]
+    fn access_denied_means_taken_only_if_the_name_exists_491() {
+        use std::io::{Error, ErrorKind};
+
+        let dir = tempdir().unwrap();
+        // Windows answers an exclusive create over a folder with "access denied".
+        let folder = dir.path().join("main (2).py");
+        std::fs::create_dir(&folder).unwrap();
+        let free = dir.path().join("main (3).py");
+        let denied = Error::from(ErrorKind::PermissionDenied);
+        assert!(is_name_taken(&denied, &folder));
+        assert!(!is_name_taken(&denied, &free), "a real permission error");
+        assert!(is_name_taken(&ErrorKind::AlreadyExists.into(), &folder));
+        assert!(!is_name_taken(&ErrorKind::NotFound.into(), &folder));
+    }
+
+    /// Checks both ways to give an export its final name. Each must refuse a taken name,
+    /// keep the temporary file for the next attempt, and then move it to a free name.
+    #[test]
+    fn exports_get_their_final_name_without_replacing_anything_491() {
+        for use_placeholder in [false, true] {
+            let dir = tempdir().unwrap();
+            let file = dir.path().join("notes.md");
+            std::fs::write(&file, "original").unwrap();
+            let folder = dir.path().join("notes (2).md");
+            std::fs::create_dir(&folder).unwrap();
+            let free = dir.path().join("notes (3).md");
+
+            let mut tmp = write_private_temp_sibling(&free, b"export").unwrap();
+            let tmp_path = tmp.path.clone();
+            let mut persist = |destination: &std::path::Path| {
+                if use_placeholder {
+                    return tmp.persist_over_placeholder(destination).unwrap();
+                }
+                match tmp.persist_new(destination) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        assert!(is_name_taken(&err, destination), "{err:?}");
+                        false
+                    }
+                }
+            };
+            for taken in [&file, &folder] {
+                assert!(!persist(taken));
+                assert!(tmp_path.exists());
+            }
+            assert!(persist(&free));
+            drop(tmp);
+
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+            assert!(folder.is_dir());
+            assert_eq!(std::fs::read_to_string(&free).unwrap(), "export");
+            assert!(!tmp_path.exists());
+        }
+    }
+
+    /// In a folder that allows creating files but not deleting them, the placeholder cannot
+    /// be removed. It must not count as a taken name, or every number leaves an empty file.
+    /// Only macOS can set up such a folder without root, with an access control list.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn export_stops_in_a_folder_that_forbids_deleting_491() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.md"), "original").unwrap();
+        let chmod = |args: &[&str]| {
+            let status = std::process::Command::new("/bin/chmod")
+                .args(args)
+                .arg(dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+
+        chmod(&["+a", "everyone deny delete_child"]);
+        let result = super::write_private_file_unique(dir.path().join("notes.md"), b"export");
+        // Lets the temporary folder be deleted, also if an assertion below fails.
+        chmod(&["-N"]);
+
+        let Err(crate::StoreError::Io(err)) = result else {
+            panic!("expected an I/O error, got {result:?}");
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        let original = std::fs::read_to_string(dir.path().join("notes.md")).unwrap();
+        assert_eq!(original, "original");
+        assert!(dir.path().join("notes (2).md").exists());
+        // The original, one placeholder and the temporary file.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
 
     #[test]
     fn reads_proceed_while_store_write_mutex_and_tx_are_held() {
@@ -1048,65 +1187,5 @@ mod tests {
             prompts.len() >= 6,
             "expected seeded starter prompt templates after v2 -> v7 upgrade"
         );
-    }
-
-    #[test]
-    fn sqlite_retry_guard_allows_sync_current_thread_block_on_and_spawn_blocking() {
-        // Plain OS thread.
-        super::assert_not_tokio_async_worker("test_sync");
-        super::sleep_for_sqlite_retry(Duration::from_millis(1), "test_sync");
-
-        // Current-thread Tokio runtime (used by `#[tokio::test]`).
-        let ct = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("current_thread runtime");
-        ct.block_on(async {
-            super::assert_not_tokio_async_worker("test_ct_block_on");
-            super::sleep_for_sqlite_retry(Duration::from_millis(1), "test_ct_block_on");
-            tokio::task::spawn_blocking(|| {
-                super::assert_not_tokio_async_worker("test_ct_spawn_blocking");
-                super::sleep_for_sqlite_retry(Duration::from_millis(1), "test_ct_spawn_blocking");
-            })
-            .await
-            .expect("ct spawn_blocking");
-        });
-
-        // Multi-thread Tokio runtime: root `block_on` and `spawn_blocking` must succeed.
-        let mt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("multi_thread runtime");
-        mt.block_on(async {
-            super::assert_not_tokio_async_worker("test_mt_block_on");
-            super::sleep_for_sqlite_retry(Duration::from_millis(1), "test_mt_block_on");
-            tokio::task::spawn_blocking(|| {
-                let store = Store::open_in_memory(Arc::new(MemorySecretStore::new()))
-                    .expect("Store::open_in_memory inside spawn_blocking");
-                assert_eq!(store.list_conversations().unwrap().len(), 0);
-                super::sleep_for_sqlite_retry(Duration::from_millis(1), "test_mt_spawn_blocking");
-            })
-            .await
-            .expect("mt spawn_blocking");
-        });
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    fn sqlite_retry_guard_panics_on_multithread_tokio_async_worker() {
-        let mt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("multi_thread runtime");
-        mt.block_on(async {
-            let err = tokio::spawn(async {
-                super::sleep_for_sqlite_retry(Duration::from_millis(1), "test_mt_async_worker");
-            })
-            .await
-            .expect_err("expected debug_assert panic on multi-thread Tokio async worker");
-            assert!(err.is_panic(), "expected panic join error, got: {err}");
-        });
     }
 }

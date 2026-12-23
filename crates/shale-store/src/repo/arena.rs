@@ -1,7 +1,7 @@
 //! Arena session persistence.
 
 use rusqlite::{OptionalExtension, Row, params};
-use shale_core::{ArenaSession, ArenaSessionId};
+use shale_core::{ArenaSession, ArenaSessionId, CoreError};
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
@@ -31,14 +31,45 @@ impl Store {
         })
     }
 
+    /// Records the winning column of a stored arena session.
+    ///
+    /// Leaves the stored columns alone, so a pick made while other columns are
+    /// still streaming cannot replace their final state with an older snapshot.
+    pub fn set_arena_winner(&self, id: ArenaSessionId, column_index: usize) -> StoreResult<()> {
+        self.with_tx(|tx| {
+            let column_count: usize = tx
+                .query_row(
+                    "SELECT json_array_length(columns_json) FROM arena_sessions WHERE id = ?1",
+                    params![id.to_string()],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::not_found("arena session", id))?
+                .try_into()
+                .unwrap_or(0);
+            if column_index >= column_count {
+                return Err(CoreError::InvalidArenaConfig(format!(
+                    "winner index {column_index} out of bounds for {column_count} columns"
+                ))
+                .into());
+            }
+            tx.execute(
+                "UPDATE arena_sessions SET winner = ?2 WHERE id = ?1",
+                params![id.to_string(), column_index as i64],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Loads one arena session.
     pub fn load_arena_session(&self, id: ArenaSessionId) -> StoreResult<ArenaSession> {
         self.with_read_conn(|conn| {
             let row = conn
-                .prepare_cached(
+                .query_row(
                     "SELECT id, prompt, columns_json, winner, created_at FROM arena_sessions WHERE id = ?1",
-                )?
-                .query_row(params![id.to_string()], arena_row)
+                    params![id.to_string()],
+                    arena_row,
+                )
                 .optional()?
                 .ok_or_else(|| StoreError::not_found("arena session", id))?;
             arena_from_row(row)
@@ -48,7 +79,7 @@ impl Store {
     /// Lists arena sessions, newest first, up to `limit`.
     pub fn list_arena_sessions(&self, limit: usize) -> StoreResult<Vec<ArenaSession>> {
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare_cached(
+            let mut stmt = conn.prepare(
                 "SELECT id, prompt, columns_json, winner, created_at FROM arena_sessions
                  ORDER BY created_at DESC, id LIMIT ?1",
             )?;
