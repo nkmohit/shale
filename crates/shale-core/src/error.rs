@@ -65,6 +65,10 @@ pub enum CoreError {
     #[error("secret store unavailable: {0}")]
     SecretStoreUnavailable(String),
 
+    /// The secret or its account name exceeds a length limit of the storage backend.
+    #[error("secret cannot be stored: {0}")]
+    SecretTooLong(String),
+
     /// Requested secret account was not found.
     #[error("secret not found for account: {0}")]
     SecretNotFound(String),

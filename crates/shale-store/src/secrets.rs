@@ -24,6 +24,8 @@ use std::time::{Duration, Instant};
 use shale_core::{CoreError, CoreResult, SecretKey, SecretStore};
 
 use crate::error::{StoreError, StoreResult};
+#[cfg(feature = "system-keyring")]
+use crate::split_secrets::{SplitSecretStore, too_long};
 
 /// Service name under which all Shale secrets are registered with the OS keychain.
 pub const KEYCHAIN_SERVICE: &str = "shale";
@@ -110,8 +112,16 @@ impl SecretStore for MemorySecretStore {
     }
 }
 
+/// Most UTF-16 code units that one OS credential can hold, if the platform has such a
+/// limit. Windows allows `CRED_MAX_CREDENTIAL_BLOB_SIZE` (2,560) bytes, and `keyring`
+/// stores passwords there as UTF-16.
+#[cfg(feature = "system-keyring")]
+const MAX_ENTRY_UTF16_UNITS: Option<usize> = if cfg!(windows) { Some(1280) } else { None };
+
 /// OS keychain-backed [`SecretStore`] (macOS Keychain, Windows Credential
 /// Manager, Linux D-Bus Secret Service).
+///
+/// On Windows, a secret too long for one credential is split across several.
 #[cfg(feature = "system-keyring")]
 #[derive(Debug, Clone)]
 pub struct KeyringSecretStore {
@@ -146,35 +156,70 @@ impl KeyringSecretStore {
         keyring::Entry::new(&self.service, account)
             .map_err(|e| unavailable(format!("keychain entry error: {e}")))
     }
+
+    /// Runs `op` on this service's credentials, splitting long secrets where one
+    /// credential cannot hold them.
+    fn with_entries<T>(&self, op: impl FnOnce(&dyn SecretStore) -> CoreResult<T>) -> CoreResult<T> {
+        let entries = KeychainEntries(self);
+        match MAX_ENTRY_UTF16_UNITS {
+            Some(max_units) => op(&SplitSecretStore::new(&entries, max_units)),
+            None => op(&entries),
+        }
+    }
 }
 
 /// Maps a keyring failure to the [`SecretStore`] contract: `NoEntry` is a
-/// normal "absent" outcome, everything else is an availability error.
+/// normal "absent" outcome, everything else is an error.
 #[cfg(feature = "system-keyring")]
 fn map_keyring_error<T>(res: Result<T, keyring::Error>) -> CoreResult<Option<T>> {
     match res {
         Ok(v) => Ok(Some(v)),
         Err(keyring::Error::NoEntry) => Ok(None),
-        Err(e) => Err(unavailable(format!("keychain error: {e}"))),
+        Err(e) => Err(keyring_error(e)),
+    }
+}
+
+#[cfg(feature = "system-keyring")]
+fn keyring_error(err: keyring::Error) -> CoreError {
+    match err {
+        keyring::Error::TooLong(what, limit) => too_long(&what, limit),
+        err => unavailable(format!("keychain error: {err}")),
     }
 }
 
 #[cfg(feature = "system-keyring")]
 impl SecretStore for KeyringSecretStore {
     fn get(&self, account: &str) -> CoreResult<Option<SecretKey>> {
-        let entry = self.entry(account)?;
+        self.with_entries(|entries| entries.get(account))
+    }
+
+    fn set(&self, account: &str, secret: &SecretKey) -> CoreResult<()> {
+        self.with_entries(|entries| entries.set(account, secret))
+    }
+
+    fn delete(&self, account: &str) -> CoreResult<()> {
+        self.with_entries(|entries| entries.delete(account))
+    }
+}
+
+/// The OS credentials of a [`KeyringSecretStore`], one per account.
+#[cfg(feature = "system-keyring")]
+struct KeychainEntries<'a>(&'a KeyringSecretStore);
+
+#[cfg(feature = "system-keyring")]
+impl SecretStore for KeychainEntries<'_> {
+    fn get(&self, account: &str) -> CoreResult<Option<SecretKey>> {
+        let entry = self.0.entry(account)?;
         Ok(map_keyring_error(entry.get_password())?.map(SecretKey::new))
     }
 
     fn set(&self, account: &str, secret: &SecretKey) -> CoreResult<()> {
-        let entry = self.entry(account)?;
-        entry
-            .set_password(secret.expose())
-            .map_err(|e| unavailable(format!("keychain error: {e}")))
+        let entry = self.0.entry(account)?;
+        entry.set_password(secret.expose()).map_err(keyring_error)
     }
 
     fn delete(&self, account: &str) -> CoreResult<()> {
-        let entry = self.entry(account)?;
+        let entry = self.0.entry(account)?;
         map_keyring_error(entry.delete_credential()).map(|_| ())
     }
 }
