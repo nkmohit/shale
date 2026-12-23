@@ -539,7 +539,7 @@ async fn manual_update_checker_never_pings_on_startup_and_verifies_loopback_rele
     let secrets = Arc::new(MemorySecretStore::new());
     let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
     let cfg = base_test_config()
-        .with_update_endpoint(release_endpoint)
+        .with_update_endpoint(release_endpoint.clone())
         .with_update_public_key(release_key.pk.to_base64());
     let (handle, mut rx) =
         ShaleEngine::spawn_on(&tokio::runtime::Handle::current(), store, secrets, cfg);
@@ -575,6 +575,34 @@ async fn manual_update_checker_never_pings_on_startup_and_verifies_loopback_rele
         other => panic!("expected UpdateAvailable, got {other:?}"),
     }
     assert!(hits.load(Ordering::SeqCst) >= 1);
+    handle.shutdown();
+
+    // A build that trusts another key must still name the newer version, but
+    // must not report it as an available update.
+    let other_key =
+        minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
+            .expect("throwaway key pair");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let cfg = base_test_config()
+        .with_update_endpoint(release_endpoint)
+        .with_update_public_key(other_key.pk.to_base64());
+    let (handle, mut rx) =
+        ShaleEngine::spawn_on(&tokio::runtime::Handle::current(), store, secrets, cfg);
+    wait_bootstrap(&mut rx).await;
+    handle.send(AppCommand::CheckForUpdates).unwrap();
+    let status = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::UpdateCheckCompleted { status } => Some(status),
+        _ => None,
+    })
+    .await;
+    match status {
+        UpdateCheckStatus::Error { message } => assert!(
+            message.contains("Shale v9.9.9") && message.contains("could not be verified"),
+            "unverified update must be named, got `{message}`"
+        ),
+        other => panic!("expected Error, got {other:?}"),
+    }
 
     handle.shutdown();
     srv_task.abort();

@@ -124,6 +124,15 @@ pub enum UpdateError {
     #[error("release checksums could not be authenticated: {0}")]
     UntrustedManifest(String),
 
+    /// A newer release exists, but its checksum manifest could not be
+    /// authenticated. Carries no download URL or digest, so callers can tell the user
+    /// about the version without offering an unverified download.
+    #[error(
+        "Shale v{version} is newer than this version but could not be verified, \
+         so it is not offered for download ({reason})"
+    )]
+    UnverifiedRelease { version: SemVer, reason: String },
+
     /// Local filesystem error while reading an artifact for verification.
     #[error("I/O error while verifying artifact: {0}")]
     Io(String),
@@ -1209,8 +1218,9 @@ impl UpdateChecker {
     /// # Errors
     /// Returns an [`UpdateError`] on invalid versions, HTTP errors (including
     /// blocked redirects or redirect loops), oversized payloads, malformed
-    /// JSON, a missing, unsigned, or wrongly signed `SHA256SUMS.txt`, missing
-    /// checksum entries, or SSRF/HTTPS/allowlist violations in release asset URLs.
+    /// JSON, missing checksum entries, or SSRF/HTTPS/allowlist violations in
+    /// release asset URLs. A newer release whose `SHA256SUMS.txt` is missing,
+    /// unsigned, or wrongly signed yields [`UpdateError::UnverifiedRelease`].
     pub async fn check_latest_release(
         &self,
         current_version: &str,
@@ -1259,7 +1269,8 @@ impl UpdateChecker {
                 .fetch_capped(&sums_url, false, MAX_ASSET_REDIRECTS)
                 .await?;
             self.authenticate_manifest(&payload, sums_asset, &sums_bytes)
-                .await?;
+                .await
+                .map_err(|cause| unverified_release(&latest, &cause))?;
             let sums_text = String::from_utf8(sums_bytes).map_err(|_| {
                 UpdateError::InvalidPayload("SHA256SUMS manifest is not valid UTF-8".to_owned())
             })?;
@@ -1277,9 +1288,10 @@ impl UpdateChecker {
             }
         } else if let Some(name) = asset_name.as_deref() {
             // Deleting the manifest must not be a way around its signature.
-            return Err(UpdateError::UntrustedManifest(format!(
+            let cause = UpdateError::UntrustedManifest(format!(
                 "release has no SHA256SUMS.txt covering `{name}`"
-            )));
+            ));
+            return Err(unverified_release(&latest, &cause));
         } else {
             None
         };
@@ -1524,6 +1536,15 @@ fn select_platform_asset<'a>(
         let name_lower = asset.name.to_ascii_lowercase();
         !is_sidecar_asset(&name_lower) && name_lower.contains(&target_lower)
     })
+}
+
+/// Names the newer release in the error, so that a failed signature check does
+/// not hide from the user that an update exists.
+fn unverified_release(version: &SemVer, cause: &UpdateError) -> UpdateError {
+    UpdateError::UnverifiedRelease {
+        version: version.clone(),
+        reason: cause.to_string(),
+    }
 }
 
 fn find_checksums_asset(assets: &[GitHubReleaseAsset]) -> Option<&GitHubReleaseAsset> {

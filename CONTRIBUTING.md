@@ -139,7 +139,7 @@ Tagged releases publish `SHA256SUMS.txt` with a minisign signature that the in-a
 2. Commit the public key: replace `crates/shale-providers/release-signing.pub` with `minisign.pub`.
 3. Add two GitHub Actions secrets: `MINISIGN_SECRET_KEY` (the full contents of `minisign.key`) and `MINISIGN_PASSWORD`.
 
-To rotate the key, repeat these steps. Installed builds trust only the key they were compiled with, so they will reject checksums signed by the new key and must be updated by hand once. Build provenance attestations are keyless and need no setup.
+To rotate the key, repeat these steps. Installed builds trust only the key they were compiled with, so they will reject checksums signed by the new key. They still report that a newer version exists, but they do not offer it for download and must be updated by hand once. Build provenance attestations are keyless and need no setup.
 
 ## Licensing & Apache-2.0 Clean-Room Policy
 

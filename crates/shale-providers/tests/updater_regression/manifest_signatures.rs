@@ -61,13 +61,29 @@ async fn check(endpoint: String, public_key: &str) -> Result<UpdateStatus, Updat
         .await
 }
 
-fn assert_untrusted(result: Result<UpdateStatus, UpdateError>, expected_reason: &str) {
-    match result {
-        Err(UpdateError::UntrustedManifest(reason)) => assert!(
+/// The newer version must be named, but nothing downloadable may be reported.
+fn assert_unverified(
+    result: Result<UpdateStatus, UpdateError>,
+    expected_tag: &str,
+    expected_reason: &str,
+) {
+    let err = result.expect_err("an unauthenticated release must not be offered");
+    let message = err.to_string();
+    assert!(
+        message.contains(&format!("Shale {expected_tag} is newer"))
+            && message.contains("could not be verified"),
+        "the user must learn that {expected_tag} exists, got `{message}`"
+    );
+    assert!(
+        !message.contains("://"),
+        "an unverified release must not be linked, got `{message}`"
+    );
+    match err {
+        UpdateError::UnverifiedRelease { reason, .. } => assert!(
             reason.contains(expected_reason),
             "expected reason containing `{expected_reason}`, got `{reason}`"
         ),
-        other => panic!("expected UntrustedManifest, got {other:?}"),
+        other => panic!("expected UnverifiedRelease, got {other:?}"),
     }
 }
 
@@ -91,14 +107,15 @@ async fn updater_rejects_missing_manifests_and_missing_signatures() {
     let public_key = signer.public_key();
 
     let unsigned = spawn_release(TAG, Some(manifest(b"genuine")), None).await;
-    assert_untrusted(
+    assert_unverified(
         check(unsigned, &public_key).await,
+        TAG,
         "release has no `SHA256SUMS.txt.minisig`",
     );
 
     // Removing both files must not downgrade to an unverified release either.
     let bare = spawn_release(TAG, None, None).await;
-    assert_untrusted(check(bare, &public_key).await, "no SHA256SUMS.txt");
+    assert_unverified(check(bare, &public_key).await, TAG, "no SHA256SUMS.txt");
 }
 
 #[tokio::test]
@@ -110,17 +127,21 @@ async fn updater_rejects_tampered_manifests_and_signatures() {
 
     let swapped_digest =
         spawn_release(TAG, Some(manifest(b"malicious")), Some(signature.clone())).await;
-    assert_untrusted(check(swapped_digest, &public_key).await, "bad signature");
+    assert_unverified(
+        check(swapped_digest, &public_key).await,
+        TAG,
+        "bad signature",
+    );
 
     // An attacker can sign with their own key, but not with the pinned one.
     let attacker = ReleaseSigner::new();
     let resigned = manifest(b"malicious");
     let attacker_signature = attacker.sign(&resigned, TAG);
     let foreign_key = spawn_release(TAG, Some(resigned), Some(attacker_signature)).await;
-    assert_untrusted(check(foreign_key, &public_key).await, "bad signature");
+    assert_unverified(check(foreign_key, &public_key).await, TAG, "bad signature");
 
     let garbage = spawn_release(TAG, Some(genuine), Some("not a signature".to_owned())).await;
-    assert_untrusted(check(garbage, &public_key).await, "bad signature");
+    assert_unverified(check(garbage, &public_key).await, TAG, "bad signature");
 }
 
 #[tokio::test]
@@ -131,13 +152,17 @@ async fn updater_rejects_a_manifest_replayed_from_another_release() {
     let old_signature = signer.sign(&sums, TAG);
 
     let replayed = spawn_release("v9.9.9", Some(sums.clone()), Some(old_signature.clone())).await;
-    assert_untrusted(check(replayed, &public_key).await, "not made for release");
+    assert_unverified(
+        check(replayed, &public_key).await,
+        "v9.9.9",
+        "not made for release",
+    );
 
     // The tag lives in the trusted comment, which the signature also covers.
     let forged_comment = old_signature.replace(TAG, "v9.9.9");
     assert_ne!(forged_comment, old_signature);
     let forged = spawn_release("v9.9.9", Some(sums), Some(forged_comment)).await;
-    assert_untrusted(check(forged, &public_key).await, "bad signature");
+    assert_unverified(check(forged, &public_key).await, "v9.9.9", "bad signature");
 }
 
 #[tokio::test]
@@ -152,7 +177,7 @@ async fn updater_without_a_matching_pinned_key_never_reports_a_digest() {
         .with_target(TARGET_LINUX_X86_64)
         .check_latest_release("0.1.0")
         .await;
-    assert_untrusted(result, "");
+    assert_unverified(result, TAG, "");
 
     assert!(matches!(
         UpdateChecker::new()
