@@ -39,6 +39,8 @@ The `shale` desktop binary includes a zero-dependency command-line parser (`shal
 | Usage help | `-h`, `--help` | Prints CLI usage text and exits cleanly (`CliAction::PrintHelp`). |
 | Version info | `-V`, `--version` | Prints `shale <CARGO_PKG_VERSION>` and exits (`CliAction::PrintVersion`). |
 
+On Windows, release builds are GUI-subsystem executables, so launching Shale opens no console window. `--help`, `--version`, argument errors and startup failures attach to the launching terminal just before they print. The shell does not wait for a GUI program, so this text can appear after the next prompt. A running app stays detached from the terminal, so that closing it cannot skip the clean shutdown. To capture logs from a release build, redirect stderr, for example `shale.exe 2> shale.log`. Debug builds keep the console.
+
 ---
 
 ## System Data Flow
