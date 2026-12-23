@@ -4,6 +4,7 @@
 //! into a conjunction of quoted phrases so operators and punctuation (`"`, `*`,
 //! `-`, `:`, `OR`, `NEAR(`, parentheses, …) can never raise an FTS5 syntax error.
 
+use std::borrow::Cow;
 use std::time::Instant;
 
 use rusqlite::params;
@@ -132,7 +133,14 @@ impl Store {
         }
         // Tokenize the query the way the index triggers tokenize content. Spaces
         // are only added inside the quoted phrases, so the expression stays valid.
-        let expr = separate_unspaced_scripts(&expr);
+        let expr = match separate_unspaced_scripts(&expr) {
+            // Rows that are not converted yet still hold the text as written, so ask
+            // for that form too. Otherwise the update would hide matches until then.
+            Cow::Owned(separated) if self.search_reindex_progress()?.is_some() => {
+                format!("({expr}) OR ({separated})")
+            }
+            separated => separated.into_owned(),
+        };
         let limit_sql = i64::try_from(limit).unwrap_or(i64::MAX);
 
         let highlight_terms = extract_highlight_terms(query);
@@ -191,6 +199,28 @@ impl Store {
         })?;
 
         Ok((hits, elapsed_ms(started)))
+    }
+
+    /// Returns `None` if [`Self::search_messages`] covers every message, or roughly how
+    /// many percent of the messages stored before schema version 9 are converted while
+    /// [`Self::reindex_unspaced_text_batch`] still has work to do.
+    ///
+    /// Read it before searching, not after: otherwise the conversion may finish in
+    /// between, and an incomplete result would pass for a complete one.
+    pub fn search_reindex_progress(&self) -> StoreResult<Option<u8>> {
+        self.with_read_conn(|conn| {
+            let Some(raw) = get_setting_tx(conn, REINDEX_BEFORE_SETTING_KEY)? else {
+                return Ok(None);
+            };
+            // Rows are visited from the highest `seq` down, so the saved bound also
+            // tells the progress after a restart.
+            let newest: Option<i64> =
+                conn.query_row("SELECT MAX(seq) FROM messages", [], |r| r.get(0))?;
+            let end = newest.unwrap_or(0).max(0).saturating_add(1);
+            let before = raw.parse::<i64>().unwrap_or(end).clamp(0, end);
+            let percent = i128::from(end - before) * 100 / i128::from(end);
+            Ok(Some(u8::try_from(percent).unwrap_or(100)))
+        })
     }
 
     /// Converts the next batch of search index rows written before schema version 9

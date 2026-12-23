@@ -222,15 +222,19 @@ fn interrupted_reindex_resumes_where_it_stopped() {
     let open = || Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap();
     let conv = Conversation::new("Resume");
     // More than one batch of rows.
-    let messages: Vec<Message> = (0..1_200)
+    let mut messages: Vec<Message> = (0..1_200)
         .map(|i| Message::user(conv.id, None, format!("第{i}条编程")))
         .collect();
+    // The oldest message is converted last. Version 8 found its words, because they
+    // are separated by a space.
+    messages.insert(0, Message::user(conv.id, None, "한국어 공부"));
     {
         let store = open();
         store.create_conversation(&conv).unwrap();
         store.insert_messages(&messages).unwrap();
         // A fresh database has nothing to convert.
         assert!(store.reindex_unspaced_text_batch().unwrap().finished);
+        assert_eq!(store.search_reindex_progress().unwrap(), None);
     }
     {
         // Put the index back into the state that version 8 left behind.
@@ -245,21 +249,27 @@ fn interrupted_reindex_resumes_where_it_stopped() {
 
     let first = {
         let store = open();
+        assert_eq!(store.search_reindex_progress().unwrap(), Some(0));
         let batch = store.reindex_unspaced_text_batch().unwrap();
         assert!(!batch.finished);
         assert!(batch.updated > 0 && batch.updated < messages.len());
         // Newest first.
         assert_eq!(snippets(&store, "\"第1199条\"").len(), 1);
         assert!(snippets(&store, "\"第0条\"").is_empty());
+        assert_eq!(snippets(&store, "한국어").len(), 1);
         batch.updated
     };
 
     // Changes made between batches keep the index in sync.
     let store = open();
+    let progress = store.search_reindex_progress().unwrap();
+    assert!(matches!(progress, Some(1..=99)), "{progress:?}");
     store
-        .update_message_content(messages[0].id, "今天天气很好", None)
+        .update_message_content(messages[1].id, "今天天气很好", None)
         .unwrap();
     assert_eq!(first + finish_reindex(&store), messages.len() - 1);
+    assert_eq!(store.search_reindex_progress().unwrap(), None);
+    assert_eq!(snippets(&store, "한국어").len(), 1);
     assert_eq!(snippets(&store, "\"第1条\"").len(), 1);
     assert!(snippets(&store, "\"第0条\"").is_empty());
     assert_eq!(snippets(&store, "天气").len(), 1);

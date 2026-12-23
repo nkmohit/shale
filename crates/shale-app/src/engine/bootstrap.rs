@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use shale_core::{
     AppCommand, AppPreferences, CoreEvent, DiscoveredRuntimeSummary, ModelInfo, NotificationLevel,
-    PresetId, ProviderId, ProviderKind,
+    PresetId, ProviderId, ProviderKind, SearchIndexStatus,
 };
 use shale_providers::detect_local_servers;
 use tokio::sync::{mpsc, watch};
@@ -481,46 +481,63 @@ pub(super) fn spawn_bootstrap(
 }
 
 /// Runs [`shale_store::Store::reindex_unspaced_text_batch`] until nothing is left, and
-/// tells the user that search is incomplete meanwhile if there was anything to convert.
+/// keeps the search index status that every window's Global Search shows up to date.
 async fn reindex_unspaced_text(state: &Arc<EngineState>) {
     /// Gap between batches in which other writers can take the write lock.
     const PAUSE_BETWEEN_BATCHES: Duration = Duration::from_millis(20);
 
+    // Say so before the first batch: it can take a while to reach a message that changes.
+    let store = Arc::clone(&state.store);
+    if let Ok(Ok(Some(percent))) =
+        tokio::task::spawn_blocking(move || store.search_reindex_progress()).await
+    {
+        state.set_search_index_status(SearchIndexStatus::Updating { percent });
+    }
+
     let mut updated = 0;
     while !state.shutdown.is_cancelled() {
         let store = Arc::clone(&state.store);
-        let error =
-            match tokio::task::spawn_blocking(move || store.reindex_unspaced_text_batch()).await {
-                Ok(Ok(batch)) if batch.finished => {
-                    if updated > 0 {
-                        tracing::info!(updated, "search index update finished");
-                        state.notify(
-                            NotificationLevel::Success,
-                            "Search Index Updated",
-                            "Search now covers all your messages again.",
-                        );
-                    }
-                    return;
+        let result = tokio::task::spawn_blocking(move || {
+            let batch = store.reindex_unspaced_text_batch()?;
+            Ok::<_, shale_store::StoreError>((batch, store.search_reindex_progress()?))
+        })
+        .await;
+        let error = match result {
+            Ok(Ok((batch, _))) if batch.finished => {
+                state.set_search_index_status(SearchIndexStatus::Ready);
+                if updated > 0 {
+                    tracing::info!(updated, "search index update finished");
+                    state.notify(
+                        NotificationLevel::Success,
+                        "Search Index Updated",
+                        "Search now covers all your messages again.",
+                    );
                 }
-                Ok(Ok(batch)) => {
-                    if updated == 0 && batch.updated > 0 {
-                        tracing::info!("updating the search index for unspaced scripts");
-                        state.notify(
-                            NotificationLevel::Info,
-                            "Updating Search Index",
-                            "Until this one-time update finishes, searches for Chinese, \
-                             Japanese, Korean, Thai and similar text may miss older messages.",
-                        );
-                    }
-                    updated += batch.updated;
-                    tokio::time::sleep(PAUSE_BETWEEN_BATCHES).await;
-                    continue;
+                return;
+            }
+            Ok(Ok((batch, progress))) => {
+                if let Some(percent) = progress {
+                    state.set_search_index_status(SearchIndexStatus::Updating { percent });
                 }
-                Ok(Err(err)) => err.to_string(),
-                Err(err) => err.to_string(),
-            };
+                if updated == 0 && batch.updated > 0 {
+                    tracing::info!("updating the search index for unspaced scripts");
+                    state.notify(
+                        NotificationLevel::Info,
+                        "Updating Search Index",
+                        "Until this one-time update finishes, searches for Chinese, \
+                         Japanese, Korean, Thai and similar text may miss older messages.",
+                    );
+                }
+                updated += batch.updated;
+                tokio::time::sleep(PAUSE_BETWEEN_BATCHES).await;
+                continue;
+            }
+            Ok(Err(err)) => err.to_string(),
+            Err(err) => err.to_string(),
+        };
         // Progress is saved per batch, so the next launch carries on from here.
         tracing::warn!(error, "search index update stopped");
+        state.set_search_index_status(SearchIndexStatus::Paused);
         state.notify(
             NotificationLevel::Warning,
             "Search Index Update Paused",
@@ -537,6 +554,7 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
         if s.shutdown.is_cancelled() {
             return;
         }
+        s.resend_search_index_status();
         let store = Arc::clone(&s.store);
         let snapshot = tokio::task::spawn_blocking(move || {
             let conversations = store.list_conversations().unwrap_or_default();

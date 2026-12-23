@@ -23,8 +23,8 @@ use shale_core::{
     MentionCategory, MentionTrigger, Message, MessageId, MessageStatus, ModelCostBreakdown,
     ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary, PromptTemplate,
     ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit,
-    ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator, TokenUsage,
-    ToolCallId, ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog,
+    SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator,
+    TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog,
     builtin_presets, calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
     estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
     extract_tree_artifacts,
@@ -744,6 +744,8 @@ pub struct CoreEventEffect {
     pub auto_approve_tool_call: Option<(ConversationId, MessageId, ToolCallId)>,
     pub flush_pending_send: Option<ConversationId>,
     pub open_quick_ask: bool,
+    /// Send [`ShaleUiState::repeat_global_search`], whose results can now be complete.
+    pub repeat_global_search: bool,
 }
 
 impl CoreEventEffect {
@@ -1686,6 +1688,13 @@ pub struct ShaleUiState {
     pub search_request_seq: u64,
     /// Highest Global Search request sequence applied to this window's search results.
     pub last_applied_search_seq: u64,
+    /// Whether the engine's search index covers every message.
+    pub search_index_status: SearchIndexStatus,
+    /// Whether `search_hits` can lack messages because the search index was incomplete.
+    /// Stays set after the index is ready until the repeated search has answered.
+    pub search_results_incomplete: bool,
+    /// The search in flight repeats the shown one, so its answer keeps the selected hit.
+    search_is_repeat: bool,
     pub highlighted_message_id: Option<MessageId>,
     pub pending_scroll_message_id: Option<MessageId>,
     pub is_dark: bool,
@@ -1865,6 +1874,9 @@ impl Default for ShaleUiState {
             search_elapsed_ms: 0,
             search_request_seq: 0,
             last_applied_search_seq: 0,
+            search_index_status: SearchIndexStatus::Ready,
+            search_results_incomplete: false,
+            search_is_repeat: false,
             highlighted_message_id: None,
             pending_scroll_message_id: None,
             is_dark: true,
@@ -3189,10 +3201,34 @@ impl ShaleUiState {
                 {
                     return effect;
                 }
+                let selected = std::mem::take(&mut self.search_is_repeat)
+                    .then(|| self.filtered_search_hits())
+                    .and_then(|shown| Some(shown.get(self.global_search_selected)?.message_id));
                 self.last_applied_search_seq = request_seq;
                 self.search_query = query;
                 self.search_hits = hits;
                 self.search_elapsed_ms = elapsed_ms;
+                self.search_results_incomplete =
+                    self.search_index_status != SearchIndexStatus::Ready;
+                if let Some(selected) = selected {
+                    self.global_search_selected = self
+                        .filtered_search_hits()
+                        .iter()
+                        .position(|hit| hit.message_id == selected)
+                        .unwrap_or(0);
+                }
+            }
+            CoreEvent::SearchIndexStatusChanged { status } => {
+                self.search_index_status = status;
+                if status != SearchIndexStatus::Ready {
+                    self.search_results_incomplete = true;
+                } else if self.search_results_incomplete {
+                    if self.search_query.trim().is_empty() {
+                        self.search_results_incomplete = false;
+                    } else {
+                        effect.repeat_global_search = true;
+                    }
+                }
             }
             CoreEvent::ModelsUpdated {
                 provider_id,
@@ -3941,12 +3977,44 @@ impl ShaleUiState {
         self.search_request_seq = request_seq;
         self.search_query = query.clone();
         self.global_search_selected = 0;
+        self.search_is_repeat = false;
         AppCommand::SearchConversations {
             window_id: self.window_id,
             request_seq,
             query,
             limit,
         }
+    }
+
+    /// Searches for the current query again, keeping the selected hit.
+    #[must_use]
+    pub fn repeat_global_search(&mut self, limit: usize) -> AppCommand {
+        let selected = self.global_search_selected;
+        // A new query still on its way has no answer yet whose selection could be kept.
+        let is_repeat =
+            self.search_is_repeat || self.last_applied_search_seq == self.search_request_seq;
+        let command = self.begin_global_search(self.search_query.clone(), limit);
+        self.global_search_selected = selected;
+        self.search_is_repeat = is_repeat;
+        command
+    }
+
+    /// Text that tells the user why Global Search can miss messages, if it can.
+    #[must_use]
+    pub fn search_incomplete_notice(&self) -> Option<String> {
+        if !self.search_results_incomplete {
+            return None;
+        }
+        Some(match self.search_index_status {
+            SearchIndexStatus::Updating { percent } => format!(
+                "Preparing older messages for search ({percent}% done). Results may be incomplete."
+            ),
+            SearchIndexStatus::Paused => "Some older messages are not prepared for search yet, \
+                 so results may be incomplete. Shale continues the next time it starts."
+                .to_owned(),
+            // The repeated search has not answered yet.
+            SearchIndexStatus::Ready => "These results may be missing older messages.".to_owned(),
+        })
     }
 
     /// Returns global search hits filtered by active role and `Has Code` chips.

@@ -7,6 +7,7 @@ use rusqlite::Connection;
 use shale_app::{EngineConfig, ShaleEngine};
 use shale_core::{Conversation, CoreEvent, Message};
 use shale_store::{MemorySecretStore, Store};
+use shale_ui::ShaleUiState;
 use tempfile::tempdir;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -45,16 +46,36 @@ async fn pending_search_reindex_runs_after_startup_and_notifies() {
         config,
     );
 
+    // A window searches right away and then only follows the engine's events.
+    let mut ui = ShaleUiState::default();
+    handle
+        .send(ui.begin_global_search("编程".to_owned(), 50))
+        .unwrap();
+    let mut announced_incomplete = false;
+
     let mut titles = Vec::new();
     tokio::time::timeout(Duration::from_secs(20), async {
         while titles.last().map(String::as_str) != Some("Search Index Updated") {
-            if let CoreEvent::Notification { title, .. } = event_rx.recv().await.unwrap() {
-                titles.push(title);
+            let event = event_rx.recv().await.unwrap();
+            if let CoreEvent::Notification { title, .. } = &event {
+                titles.push(title.clone());
+            }
+            if ui.apply_core_event(event).repeat_global_search {
+                handle.send(ui.repeat_global_search(50)).unwrap();
+            }
+            announced_incomplete |= ui.search_incomplete_notice().is_some();
+        }
+        while ui.search_hits.is_empty() || ui.search_incomplete_notice().is_some() {
+            let event = event_rx.recv().await.unwrap();
+            if ui.apply_core_event(event).repeat_global_search {
+                handle.send(ui.repeat_global_search(50)).unwrap();
             }
         }
     })
     .await
     .expect("the search index update should finish");
+    assert!(announced_incomplete);
+    assert_eq!(ui.search_hits.len(), 1);
     assert!(titles.iter().any(|t| t == "Updating Search Index"));
     assert_eq!(store.search_messages("编程", 10).unwrap().0.len(), 1);
     handle.shutdown();
