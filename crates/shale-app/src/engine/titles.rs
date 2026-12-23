@@ -4,9 +4,9 @@ use std::time::Duration;
 use futures::StreamExt as _;
 use shale_core::{
     AutoTitleMode, ConversationId, CoreEvent, FALLBACK_CONVERSATION_TITLE, Message, ModelParams,
-    NotificationLevel, ProviderId, ProviderKind, Role,
+    NotificationLevel, ProviderId, ProviderKind, Role, truncate_conversation_title,
 };
-use shale_providers::ChatRequest;
+use shale_providers::{ChatRequest, PromptReuse};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -49,13 +49,7 @@ pub(super) fn derive_conversation_title(content: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let mut chars = trimmed.chars();
-    let head: String = chars.by_ref().take(60).collect();
-    if chars.next().is_some() {
-        Some(format!("{}...", head.trim_end()))
-    } else {
-        Some(head)
-    }
+    Some(truncate_conversation_title(trimmed))
 }
 
 /// Resolves a fast/cheap utility model ID when `AutoTitleMode::FastModel` is active.
@@ -75,7 +69,8 @@ pub(super) fn resolve_fast_utility_model(
 }
 
 /// Sanitizes an LLM-returned conversation title: takes the first non-empty line,
-/// strips surrounding quotes/markdown formatting, and caps length at 60 chars.
+/// strips surrounding quotes/markdown formatting, and caps the length like every other
+/// derived title.
 pub(super) fn sanitize_llm_title(raw: &str) -> Option<String> {
     let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
     let stripped = line
@@ -86,16 +81,7 @@ pub(super) fn sanitize_llm_title(raw: &str) -> Option<String> {
     if stripped.is_empty() {
         return None;
     }
-    let mut out = String::new();
-    for ch in stripped.chars().take(60) {
-        out.push(ch);
-    }
-    let cleaned = out.trim().to_owned();
-    if cleaned.is_empty() {
-        None
-    } else {
-        Some(cleaned)
-    }
+    Some(truncate_conversation_title(stripped))
 }
 
 pub(super) struct CompletionRequest {
@@ -134,7 +120,8 @@ pub(super) async fn collect_provider_completion(
             .ok()?;
         let synthetic_conv = ConversationId::new();
         let user_msg = Message::user(synthetic_conv, None, prompt);
-        let chat_req = ChatRequest::new(model_id, vec![user_msg], params);
+        let chat_req = ChatRequest::new(model_id, vec![user_msg], params)
+            .with_prompt_reuse(PromptReuse::OneOff);
         let mut part_stream = client.stream_chat(chat_req, cancel.clone()).await.ok()?;
         let mut collected = String::new();
         while let Some(item) = part_stream.next().await {
@@ -495,5 +482,24 @@ async fn persist_regenerated_title(
             );
         }
         Err(err) => tracing::error!(error = %err, "regenerate title persist panicked"),
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+
+    #[test]
+    fn derived_and_llm_titles_keep_whole_graphemes_and_share_one_shape() {
+        for cluster in ["👨\u{200d}👩\u{200d}👧\u{200d}👦", "🇯🇵", "e\u{301}"] {
+            let long = cluster.repeat(80);
+            let expected = Some(format!("{}…", cluster.repeat(51)));
+            assert_eq!(derive_conversation_title(&long), expected);
+            assert_eq!(sanitize_llm_title(&long), expected);
+        }
+        assert_eq!(
+            sanitize_llm_title("\"Short title\"").as_deref(),
+            Some("Short title")
+        );
     }
 }
