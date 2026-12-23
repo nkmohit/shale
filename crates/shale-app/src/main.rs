@@ -9,6 +9,7 @@
 extern crate gpui_kit as gpui;
 
 mod app_lifecycle;
+mod hotkey_router;
 mod window_bridge;
 mod windows_console;
 
@@ -30,6 +31,7 @@ use tokio::sync::mpsc;
 use crate::app_lifecycle::{
     SHALE_BENCH_READY_FILE_ENV, ShutdownCoordinator, bench_ready_file_path,
 };
+use crate::hotkey_router::HotkeyWindowRouter;
 use crate::window_bridge::{
     PrimaryWindowBridgeConfig, SecondaryWindowBridgeConfig, spawn_primary_window_bridge,
     spawn_secondary_window_loop,
@@ -107,6 +109,8 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
     };
     let (engine_handle, primary_event_rx) =
         ShaleEngine::spawn_on(runtime.handle(), Arc::clone(&store), secrets, engine_cfg);
+    // Reload credentials if the keychain probe answers after its timeout.
+    engine_handle.follow_secret_store(&deferred_secrets);
 
     let event_broadcaster = engine_handle.event_broadcaster();
     let cmd_tx = engine_handle.command_sender();
@@ -182,6 +186,8 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
             })
             .detach();
 
+            let hotkey_router = HotkeyWindowRouter::default();
+
             spawn_secondary_window_loop(
                 cx,
                 SecondaryWindowBridgeConfig {
@@ -191,6 +197,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                     on_new_window: Arc::clone(&on_new_window),
                     rss_atomic: Arc::clone(&rss_atomic),
                     deferred_secrets: Arc::clone(&deferred_secrets),
+                    hotkey_router: hotkey_router.clone(),
                     ui_stop: app_shutdown.ui_stop_token(),
                 },
             );
@@ -205,6 +212,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                     on_new_window,
                     event_rx: primary_event_rx,
                     hotkey_rx,
+                    hotkey_router,
                     deferred_hotkey_inline,
                     deferred_secrets,
                     rss_atomic,

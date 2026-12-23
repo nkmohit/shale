@@ -620,6 +620,7 @@ impl LlmProvider for OpenAiProvider {
                 },
                 &ctx,
                 &cancel,
+                Some(req.response_header_timeout),
             )
             .await
             {
