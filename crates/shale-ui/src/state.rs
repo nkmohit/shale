@@ -22,10 +22,10 @@ use shale_core::{
     KnowledgePreviewHit, MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus, McpToolSpec,
     McpTransport, MentionCategory, MentionTrigger, Message, MessageId, MessageStatus,
     ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary,
-    PromptTemplate, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency,
-    ReturnedPromptSource, Role, SearchHit, SearchIndexStatus, ShaleThemeTokens, SpendGuardrail,
-    SpendScope, SpendStatus, TokenEstimator, TokenUsage, ToolCallId, ToolCallRecord,
-    UpdateCheckStatus, WindowId, builtin_model_catalog, builtin_presets,
+    PromptTemplate, ProviderChoiceError, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort,
+    ResponseLatency, ReturnedPromptSource, Role, SearchHit, SearchIndexStatus, ShaleThemeTokens,
+    SpendGuardrail, SpendScope, SpendStatus, TokenEstimator, TokenUsage, ToolCallId,
+    ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog, builtin_presets,
     calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
     estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
     extract_tree_artifacts, fold_for_match, normalize_lowercase_char,
@@ -1862,6 +1862,9 @@ pub struct ShaleUiState {
     pub renaming_conversation_id: Option<ConversationId>,
     pub active_tree: Option<ConversationTree>,
     pub active_provider_id: Option<ProviderId>,
+    /// Address of the scanned server behind a selection without a card, see
+    /// [`AppPreferences::active_scanned_url`].
+    pub active_scanned_url: Option<String>,
     pub active_provider: ProviderKind,
     pub active_model_id: String,
     pub model_params: ModelParams,
@@ -2038,6 +2041,7 @@ impl Default for ShaleUiState {
             renaming_conversation_id: None,
             active_tree: None,
             active_provider_id: None,
+            active_scanned_url: None,
             active_provider: ProviderKind::Anthropic,
             active_model_id: DEFAULT_MODEL_ID.into(),
             model_params: ModelParams::default(),
@@ -2831,6 +2835,8 @@ impl ShaleUiState {
     ) {
         let model_id: String = model_id.into();
         self.active_provider_id = self.picked_provider_id(provider_id, provider, &model_id);
+        self.active_scanned_url =
+            self.scanned_url_of_pick(self.active_provider_id, provider, &model_id);
         self.active_provider = provider;
         self.active_model_id = model_id;
         self.sync_quick_ask_model();
@@ -2850,6 +2856,9 @@ impl ShaleUiState {
     /// Applies an [`AssistantPreset`]'s model and parameters to active UI state.
     pub fn apply_preset(&mut self, preset: &AssistantPreset) {
         self.active_preset_id = Some(preset.id);
+        if preset.default_provider.is_some() || preset.default_model.is_some() {
+            self.active_scanned_url = None;
+        }
         if let Some(provider) = preset.default_provider {
             self.active_provider_id = self.provider_id_for_preset(provider);
             self.active_provider = provider;
@@ -3281,7 +3290,7 @@ impl ShaleUiState {
                         .iter()
                         .map(|col| ArenaTarget {
                             provider_id: col.provider_id.or_else(|| {
-                                self.card_for_model(col.provider_kind, &col.model_id)
+                                self.card_for_unnamed_model(col.provider_kind, &col.model_id)
                                     .map(|c| c.id)
                             }),
                             provider_kind: col.provider_kind,
@@ -3520,6 +3529,7 @@ impl ShaleUiState {
                 self.providers_loaded = true;
                 self.configured_keys = configured_keys;
                 self.configured_provider_ids = configured_provider_ids;
+                self.link_scanned_selection();
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
                 effect.sync_provider_urls = true;
@@ -3571,8 +3581,10 @@ impl ShaleUiState {
                     .filter(|k| parse_scoped_tool_key(k).is_some())
                     .collect();
                 self.active_provider_id = preferences.active_provider_id;
+                self.active_scanned_url = preferences.active_scanned_url;
                 self.active_provider = preferences.active_provider;
                 self.active_model_id = preferences.active_model_id;
+                self.link_scanned_selection();
                 self.model_params = preferences.model_params;
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
@@ -4686,6 +4698,7 @@ impl ShaleUiState {
             knowledge_embeddings: self.knowledge_embeddings.clone(),
             always_allow_tools: always_allow,
             active_provider_id: self.active_provider_id,
+            active_scanned_url: self.active_scanned_url.clone(),
             active_provider: self.active_provider,
             active_model_id: self.active_model_id.clone(),
             model_params: self.model_params.clone(),
@@ -4943,8 +4956,13 @@ impl ShaleUiState {
         let active_pid = self.matching_active_provider_id();
         // Another provider must not take over while the card is undecided or while the "Local
         // Private" preset is active.
-        let keeps_chat_model = active_pid == Some(ProviderId::UNRESOLVED)
-            || self.must_stay_local(self.active_provider);
+        let is_undecided = matches!(
+            self.active_request_provider_id(),
+            Err(ProviderChoiceError::NotSetUp(_)
+                | ProviderChoiceError::Unclear(_)
+                | ProviderChoiceError::NoCard(_))
+        );
+        let keeps_chat_model = is_undecided || self.must_stay_local(self.active_provider);
         if !self.active_model_id.trim().is_empty()
             && (keeps_chat_model || self.is_provider_ready(active_pid, self.active_provider))
         {
@@ -5456,7 +5474,7 @@ impl ShaleUiState {
                                 .and_then(|slot| slot.provider_id)
                         })
                         .or_else(|| {
-                            self.card_for_model(col.provider_kind, &col.model_id)
+                            self.card_for_unnamed_model(col.provider_kind, &col.model_id)
                                 .map(|c| c.id)
                         });
                     ArenaTarget {

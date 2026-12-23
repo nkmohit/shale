@@ -67,6 +67,7 @@ impl Drop for InFlightGuard {
 /// Picks the card for a request with [`resolve_provider_card`], and the cache slot of its client.
 ///
 /// Without any card of the kind, a request that names no other card uses the built-in defaults.
+/// OpenAI-compatible endpoints have no default address, so they always need a card.
 pub(super) fn select_provider_config(
     configs: &[ProviderConfig],
     provider_id: Option<ProviderId>,
@@ -74,7 +75,9 @@ pub(super) fn select_provider_config(
 ) -> Result<(ProviderCacheKey, ProviderConfig), ProviderChoiceError> {
     match resolve_provider_card(configs, provider_id, provider_kind) {
         Ok(cfg) => Ok((ProviderCacheKey::ById(cfg.id), cfg.clone())),
-        Err(err @ ProviderChoiceError::NoCard(_)) => {
+        Err(err @ ProviderChoiceError::NoCard(_))
+            if provider_kind != ProviderKind::OpenAiCompatible =>
+        {
             let fallback = ProviderConfig::default_configs()
                 .into_iter()
                 .find(|c| c.kind == provider_kind)

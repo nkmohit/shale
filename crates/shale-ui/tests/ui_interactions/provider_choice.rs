@@ -261,3 +261,68 @@ fn unclear_arena_column_holds_back_only_itself(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn local_private_holds_back_an_arena_column_on_a_hosted_card(cx: &mut TestAppContext) {
+    let mut state = state_with_unclear_model();
+    let mut providers = state.providers.clone();
+    let hosted = providers
+        .iter_mut()
+        .find(|c| c.kind == ProviderKind::Ollama)
+        .unwrap();
+    hosted.base_url = "https://ollama.example.com".into();
+    let hosted = hosted.id;
+    let anthropic = providers
+        .iter()
+        .find(|c| c.kind == ProviderKind::Anthropic)
+        .unwrap()
+        .id;
+    let _ = state.apply_core_event(CoreEvent::ProvidersUpdated {
+        providers,
+        configured_keys: Vec::new(),
+        configured_provider_ids: Vec::new(),
+    });
+    let column = |provider_id, provider_kind| shale_core::ArenaTarget {
+        provider_id: Some(provider_id),
+        provider_kind,
+        model_id: "some-model".into(),
+        params: shale_core::ModelParams::default(),
+    };
+    state.active_preset_id = Some(shale_core::LOCAL_PRIVATE_PRESET_ID);
+    state.mode = AppMode::Arena;
+    state.arena_slots_customized = true;
+    state.arena_slots = vec![
+        column(hosted, ProviderKind::Ollama),
+        column(anthropic, ProviderKind::Anthropic),
+    ];
+    let (handle, view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        let input = view.read(cx).arena_composer_input().clone();
+        input.update(cx, |s, cx| s.set_value("secret", window, cx));
+        window.render_frame(cx);
+        window.click("arena-run-btn", cx);
+        window.render_frame(cx);
+        let commands = commands.lock().unwrap();
+        let ids = commands.iter().find_map(|c| match c {
+            AppCommand::RunArena { targets, .. } => {
+                Some(targets.iter().map(|t| t.provider_id).collect::<Vec<_>>())
+            }
+            _ => None,
+        });
+        // The engine does not know the preset, so the ID of the hosted card must not reach it.
+        assert_eq!(
+            ids,
+            Some(vec![
+                Some(shale_core::ProviderId::UNRESOLVED),
+                Some(anthropic)
+            ])
+        );
+        let notifications = &view.read(cx).state().notifications;
+        assert!(
+            notifications
+                .iter()
+                .any(|n| n.message.contains("Local Private"))
+        );
+    })
+    .unwrap();
+}

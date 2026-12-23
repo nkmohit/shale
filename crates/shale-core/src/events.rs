@@ -232,6 +232,10 @@ pub struct AppPreferences {
     pub always_allow_tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_provider_id: Option<ProviderId>,
+    /// Address of the scanned local server that the model was picked from, if the server had no
+    /// provider card. The selection stays undecided until a card with this address exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_scanned_url: Option<String>,
     pub active_provider: ProviderKind,
     pub active_model_id: String,
     pub model_params: ModelParams,
@@ -264,6 +268,7 @@ impl Default for AppPreferences {
             knowledge_embeddings: KnowledgeEmbeddingConfig::default(),
             always_allow_tools: Vec::new(),
             active_provider_id: None,
+            active_scanned_url: None,
             active_provider: ProviderKind::Anthropic,
             active_model_id: DEFAULT_MODEL_ID.into(),
             model_params: ModelParams::default(),

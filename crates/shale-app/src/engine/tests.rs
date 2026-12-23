@@ -168,7 +168,12 @@ fn resolve_cancelled_usage_estimates_partial_output_and_preserves_provider_usage
 
 #[test]
 fn select_provider_config_default_kind_is_deterministic() {
-    for &kind in ProviderKind::ALL {
+    let compatible = ProviderKind::OpenAiCompatible;
+    assert_eq!(
+        select_provider_config(&[], None, compatible).expect_err("no default address"),
+        shale_core::ProviderChoiceError::NoCard(compatible)
+    );
+    for &kind in ProviderKind::ALL.iter().filter(|k| **k != compatible) {
         let (k1, cfg1) = select_provider_config(&[], None, kind).expect("default fallback config");
         let (k2, cfg2) = select_provider_config(&[], None, kind).expect("default fallback config");
         assert_eq!(k1, ProviderCacheKey::DefaultKind(kind));
@@ -210,6 +215,7 @@ pub(super) fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<
         active_quick_ask: Mutex::new(None),
         model_catalog: Mutex::new(HashMap::new()),
         model_catalog_by_provider: Mutex::new(HashMap::new()),
+        last_runtime_scan: Mutex::new(None),
         provider_cache: Mutex::new(ProviderClientCache::default()),
         http_client_pool: Arc::new(HttpClientPool::new()),
         saved_always_allow: Mutex::new(Vec::new()),

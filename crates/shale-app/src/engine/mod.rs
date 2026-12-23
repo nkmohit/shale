@@ -41,8 +41,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use shale_core::{
-    AppCommand, AppPreferences, ArenaSessionId, ConversationId, CoreEvent, CostPeriod, ModelInfo,
-    NotificationLevel, ProviderId, ProviderKind, SecretStore,
+    AppCommand, AppPreferences, ArenaSessionId, ConversationId, CoreEvent, CostPeriod,
+    DiscoveredRuntimeSummary, ModelInfo, NotificationLevel, ProviderId, ProviderKind, SecretStore,
 };
 use shale_mcp::{McpManager, ToolOutputBudget};
 use shale_providers::{DEFAULT_COALESCE_WINDOW, HttpClientPool, LocalRuntimeTarget};
@@ -415,6 +415,8 @@ struct EngineState {
     active_quick_ask: Mutex<Option<QuickAskRun>>,
     model_catalog: Mutex<HashMap<ProviderKind, Vec<ModelInfo>>>,
     model_catalog_by_provider: Mutex<HashMap<ProviderId, Vec<ModelInfo>>>,
+    /// Result of the last scan for local servers, for windows that open later.
+    last_runtime_scan: Mutex<Option<Vec<DiscoveredRuntimeSummary>>>,
     provider_cache: Mutex<ProviderClientCache>,
     http_client_pool: Arc<HttpClientPool>,
     saved_always_allow: Mutex<Vec<String>>,
@@ -499,6 +501,7 @@ impl ShaleEngine {
             active_quick_ask: Mutex::new(None),
             model_catalog: Mutex::new(initial_model_catalog_map()),
             model_catalog_by_provider: Mutex::new(HashMap::new()),
+            last_runtime_scan: Mutex::new(None),
             provider_cache: Mutex::new(ProviderClientCache::default()),
             http_client_pool: Arc::new(HttpClientPool::new()),
             saved_always_allow: Mutex::new(Vec::new()),

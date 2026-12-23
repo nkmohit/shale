@@ -45,6 +45,7 @@ async fn preferences_roundtrip_across_restart_and_full_folder_preset_crud() {
                 "fs::read_file".into(),
             ],
             active_provider_id: None,
+            active_scanned_url: None,
             active_provider: ProviderKind::OpenAi,
             active_model_id: "gpt-4.1".into(),
             model_params: ModelParams {
@@ -317,6 +318,14 @@ async fn universal_import_auto_local_discovery_and_external_config_secret_isolat
             .iter()
             .any(|m| m.id == "qwen2.5-coder:32b")
     );
+    // A window that opens later receives the addresses too, not only the models.
+    handle.send(AppCommand::SyncWindowState).unwrap();
+    let resent = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::LocalRuntimesDiscovered { runtimes } => Some(runtimes),
+        _ => None,
+    })
+    .await;
+    assert_eq!(resent, runtimes);
 
     // 3. ImportExternalConfig (Zed settings.json with both MCP secret env & provider API key).
     let mcp_secret = "ghp_ZED_MCP_CANARY_SECRET_777777";

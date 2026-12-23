@@ -5555,9 +5555,12 @@ impl ShaleRootView {
             ) {
                 Ok(id) => target.provider_id = id,
                 Err(err) => {
-                    // The engine cannot see which card lists the model and might accept a
-                    // missing ID, so the column must say that it is undecided.
-                    target.provider_id.get_or_insert(ProviderId::UNRESOLVED);
+                    // The engine knows neither the active preset nor which card lists the model
+                    // and might accept the ID, so the column must say that it is undecided. It
+                    // sees a removed card itself, and then names that reason.
+                    if !matches!(err, ProviderChoiceError::Unavailable(_)) {
+                        target.provider_id = Some(ProviderId::UNRESOLVED);
+                    }
                     refused.push(format!("Column {} ({}): {err}", index + 1, target.model_id));
                 }
             }
