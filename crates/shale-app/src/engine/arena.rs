@@ -199,6 +199,7 @@ pub(super) async fn run_arena_column(
     let synthetic_conv = ConversationId::new();
     let user_msg = Message::user(synthetic_conv, None, prompt);
     let req = ChatRequest::new(target.model_id.clone(), vec![user_msg], target.params)
+        .with_response_header_timeout(state.response_header_timeout())
         .with_discovered_max_output_tokens(state.cached_max_output_tokens(
             Some(resolved_cfg.id),
             target.provider_kind,
