@@ -13,12 +13,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::StreamExt;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, redirect};
 use serde_json::Value;
 
 use crate::error::{McpError, McpResult};
 use crate::jsonrpc::{self, Incoming, RequestId};
+use crate::oauth::{BearerChallenge, OAuthSession, TokenSet};
 use crate::proxy_dns::{DnsProxyGuard, PreflightError, ProxyCheck, SystemProxySnapshot};
 use crate::transport::{MAX_MESSAGE_BYTES, Transport, TransportEventSender};
 
@@ -52,7 +53,7 @@ fn authority_has_at(raw: &str) -> bool {
     authority.contains('@')
 }
 
-fn is_loopback_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_loopback_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback(),
         IpAddr::V6(v6) => {
@@ -61,7 +62,7 @@ fn is_loopback_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn is_loopback_host(url: &Url) -> bool {
+pub(crate) fn is_loopback_host(url: &Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
     };
@@ -172,8 +173,78 @@ fn is_reserved_header(name: &HeaderName) -> bool {
     )
 }
 
+/// Applies the endpoint policy shared by MCP servers and OAuth endpoints:
+/// `https://` (or loopback `http://`), no embedded credentials, and no blocked
+/// link-local, unspecified, or metadata host.
+pub(crate) fn validate_endpoint_url(raw_url: &str) -> McpResult<Url> {
+    if has_control_chars(raw_url) {
+        return Err(McpError::InvalidConfig(
+            "server URL must not contain control characters".into(),
+        ));
+    }
+    let trimmed = raw_url.trim();
+    let url = Url::parse(trimmed)
+        .map_err(|_| McpError::InvalidConfig("server URL is not a valid URL".into()))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(McpError::InvalidConfig(
+            "server URL must use http:// or https://".into(),
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() || authority_has_at(trimmed) {
+        return Err(McpError::InvalidConfig(
+            "server URL must not embed credentials; use an Authorization header".into(),
+        ));
+    }
+    if url.host().is_none() {
+        return Err(McpError::InvalidConfig("server URL has no host".into()));
+    }
+    if is_blocked_host(&url) {
+        return Err(McpError::InvalidConfig(
+            "server URL points to a blocked link-local, unspecified, or metadata address".into(),
+        ));
+    }
+    if url.scheme() == "http" && !is_loopback_host(&url) {
+        return Err(McpError::InvalidConfig(
+            "plain http:// is only allowed for loopback endpoints; use https://".into(),
+        ));
+    }
+    Ok(url)
+}
+
+/// Builds a redirect-free HTTP client whose DNS answers are validated both at
+/// connect time and, when a proxy would resolve the name, before the request.
+pub(crate) fn build_guarded_client(
+    url: &Url,
+    resolver: Arc<dyn Resolve>,
+    explicit_proxy: Option<&str>,
+    hermetic_direct: bool,
+) -> McpResult<(Client, DnsProxyGuard)> {
+    let loopback_only = url.scheme() == "http";
+    let validating = Arc::new(ValidatingDnsResolver::with_resolver(
+        resolver,
+        loopback_only,
+    ));
+    let mut builder = Client::builder()
+        .redirect(redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .dns_resolver(Arc::clone(&validating))
+        .user_agent(concat!("shale-mcp/", env!("CARGO_PKG_VERSION")));
+    let check = if let Some(raw_proxy) = explicit_proxy {
+        let proxy = reqwest::Proxy::all(raw_proxy)
+            .map_err(|_| McpError::InvalidConfig("proxy URL is not valid".to_owned()))?;
+        builder = builder.proxy(proxy);
+        ProxyCheck::Always
+    } else if is_loopback_host(url) || hermetic_direct {
+        builder = builder.no_proxy();
+        ProxyCheck::Never
+    } else {
+        ProxyCheck::System(SystemProxySnapshot::from_env())
+    };
+    Ok((builder.build()?, DnsProxyGuard::new(validating, check)))
+}
+
 /// Default system DNS resolver backed by `tokio::net::lookup_host`.
-struct SystemDnsResolver;
+pub(crate) struct SystemDnsResolver;
 
 impl Resolve for SystemDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
@@ -361,6 +432,9 @@ pub struct HttpTransport {
     guard: DnsProxyGuard,
     url: Url,
     base_headers: HeaderMap,
+    /// Source of OAuth bearer tokens. `None` when the user configured their own
+    /// `Authorization` header, which always wins.
+    auth: Option<Arc<OAuthSession>>,
     state: Mutex<SessionState>,
     events: TransportEventSender,
 }
@@ -438,39 +512,7 @@ impl HttpTransport {
         explicit_proxy: Option<&str>,
         hermetic_direct: bool,
     ) -> McpResult<Self> {
-        if has_control_chars(raw_url) {
-            return Err(McpError::InvalidConfig(
-                "server URL must not contain control characters".into(),
-            ));
-        }
-        let trimmed = raw_url.trim();
-        let url = Url::parse(trimmed)
-            .map_err(|_| McpError::InvalidConfig("server URL is not a valid URL".into()))?;
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err(McpError::InvalidConfig(
-                "server URL must use http:// or https://".into(),
-            ));
-        }
-        if !url.username().is_empty() || url.password().is_some() || authority_has_at(trimmed) {
-            return Err(McpError::InvalidConfig(
-                "server URL must not embed credentials; use an Authorization header".into(),
-            ));
-        }
-        if url.host().is_none() {
-            return Err(McpError::InvalidConfig("server URL has no host".into()));
-        }
-        if is_blocked_host(&url) {
-            return Err(McpError::InvalidConfig(
-                "server URL points to a blocked link-local, unspecified, or metadata address"
-                    .into(),
-            ));
-        }
-        let is_loopback = is_loopback_host(&url);
-        if url.scheme() == "http" && !is_loopback {
-            return Err(McpError::InvalidConfig(
-                "plain http:// is only allowed for loopback endpoints; use https://".into(),
-            ));
-        }
+        let url = validate_endpoint_url(raw_url)?;
         let mut base_headers = HeaderMap::new();
         for (name, value) in headers {
             if name.is_empty() || has_control_chars(name) {
@@ -496,36 +538,24 @@ impl HttpTransport {
             value.set_sensitive(true);
             base_headers.insert(name, value);
         }
-        let loopback_only = url.scheme() == "http";
-        let validating = Arc::new(ValidatingDnsResolver::with_resolver(
-            resolver,
-            loopback_only,
-        ));
-        let mut builder = Client::builder()
-            .redirect(redirect::Policy::none())
-            .connect_timeout(CONNECT_TIMEOUT)
-            .dns_resolver(Arc::clone(&validating))
-            .user_agent(concat!("shale-mcp/", env!("CARGO_PKG_VERSION")));
-        let check = if let Some(raw_proxy) = explicit_proxy {
-            let proxy = reqwest::Proxy::all(raw_proxy)
-                .map_err(|_| McpError::InvalidConfig("proxy URL is not valid".to_owned()))?;
-            builder = builder.proxy(proxy);
-            ProxyCheck::Always
-        } else if is_loopback || hermetic_direct {
-            builder = builder.no_proxy();
-            ProxyCheck::Never
-        } else {
-            ProxyCheck::System(SystemProxySnapshot::from_env())
-        };
-        let client = builder.build()?;
+        let (client, guard) =
+            build_guarded_client(&url, resolver, explicit_proxy, hermetic_direct)?;
         Ok(Self {
             client,
-            guard: DnsProxyGuard::new(validating, check),
+            guard,
             url,
             base_headers,
+            auth: None,
             state: Mutex::new(SessionState::default()),
             events,
         })
+    }
+
+    /// Attaches an OAuth session unless an `Authorization` header is configured.
+    #[must_use]
+    pub(crate) fn with_auth(mut self, auth: Option<Arc<OAuthSession>>) -> Self {
+        self.auth = auth.filter(|_| !self.base_headers.contains_key(AUTHORIZATION));
+        self
     }
 
     async fn ensure_target_resolved(&self, timeout: Duration) -> McpResult<()> {
@@ -542,8 +572,11 @@ impl HttpTransport {
         lock(&self.state).session_id.clone()
     }
 
-    fn scrub_secrets(&self, text: &str) -> String {
+    fn scrub_secrets(&self, text: &str, token: Option<&TokenSet>) -> String {
         let mut out = text.to_owned();
+        if let Some(token) = token {
+            out = out.replace(token.access_token.expose(), "[REDACTED]");
+        }
         for value in self.base_headers.values() {
             if let Ok(raw) = value.to_str() {
                 let raw = raw.trim();
@@ -599,7 +632,9 @@ impl HttpTransport {
             .body(body)
     }
 
-    /// Sends a POST and maps non-success statuses to errors.
+    /// Sends a POST and maps non-success statuses to errors. A `401` is retried
+    /// once if the OAuth session can supply a different token; the server did
+    /// not process the rejected request, so repeating it is safe.
     async fn post(
         &self,
         body: String,
@@ -609,11 +644,17 @@ impl HttpTransport {
         self.ensure_target_resolved(timeout.unwrap_or(CONNECT_TIMEOUT))
             .await?;
         let had_session = with_session && lock(&self.state).session_id.is_some();
-        let response = self
-            .post_builder(body, with_session, timeout)
-            .send()
-            .await
-            .map_err(|err| {
+        let mut token = match &self.auth {
+            Some(auth) => auth.bearer().await?,
+            None => None,
+        };
+        let mut retried = false;
+        loop {
+            let mut request = self.post_builder(body.clone(), with_session, timeout);
+            if let Some(token) = &token {
+                request = request.header(AUTHORIZATION, token.header()?);
+            }
+            let response = request.send().await.map_err(|err| {
                 if let Some(limit) = timeout
                     && err.is_timeout()
                 {
@@ -622,19 +663,47 @@ impl HttpTransport {
                     McpError::from(err)
                 }
             })?;
-        let status = response.status();
-        if status.is_success() {
-            return Ok(response);
-        }
-        match status {
-            StatusCode::NOT_FOUND if had_session => Err(McpError::SessionExpired),
-            StatusCode::UNAUTHORIZED => Err(McpError::Unauthorized),
-            _ => {
-                let snippet = self.scrub_secrets(&read_snippet(response).await);
-                Err(McpError::HttpStatus {
-                    status: status.as_u16(),
-                    body: snippet,
-                })
+            let status = response.status();
+            if status.is_success() {
+                return Ok(response);
+            }
+            match (status, &self.auth) {
+                (StatusCode::NOT_FOUND, _) if had_session => return Err(McpError::SessionExpired),
+                (StatusCode::UNAUTHORIZED, Some(auth)) if !retried => {
+                    let challenge = BearerChallenge::from_headers(response.headers());
+                    match auth.recover(token.as_ref(), challenge).await? {
+                        Some(fresh) => {
+                            token = Some(fresh);
+                            retried = true;
+                        }
+                        None => return Err(McpError::Unauthorized),
+                    }
+                }
+                (StatusCode::UNAUTHORIZED, auth) => {
+                    if let (Some(auth), Some(token)) = (auth, &token) {
+                        auth.reject(token).await;
+                    }
+                    return Err(McpError::Unauthorized);
+                }
+                (_, auth) => {
+                    if status == StatusCode::FORBIDDEN
+                        && let (Some(auth), Some(token)) = (auth, &token)
+                        && let Some(challenge) = BearerChallenge::from_headers(response.headers())
+                        && challenge.is_insufficient_scope()
+                    {
+                        let mut scopes = challenge.scopes.join(" ");
+                        // Server-controlled, but limited to ASCII by the parser.
+                        scopes.truncate(200);
+                        if auth.note_insufficient_scope(token, challenge) {
+                            return Err(McpError::InsufficientScope(scopes));
+                        }
+                    }
+                    let snippet = read_snippet(response).await;
+                    return Err(McpError::HttpStatus {
+                        status: status.as_u16(),
+                        body: self.scrub_secrets(&snippet, token.as_deref()),
+                    });
+                }
             }
         }
     }
@@ -878,6 +947,12 @@ impl Transport for HttpTransport {
             && let Ok(value) = HeaderValue::from_str(&version)
         {
             headers.insert(HeaderName::from_static(PROTOCOL_HEADER), value);
+        }
+        if let Some(auth) = &self.auth
+            && let Some(token) = auth.cached_bearer()
+            && let Ok(value) = token.header()
+        {
+            headers.insert(AUTHORIZATION, value);
         }
         // Servers may answer 405 when clients cannot terminate sessions.
         if let Err(err) = builder.headers(headers).send().await {

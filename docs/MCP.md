@@ -64,6 +64,38 @@ Connects to a remote or local MCP server over a single HTTP/HTTPS endpoint.
 | Sessions | Tracks `Mcp-Session-Id` and `MCP-Protocol-Version` headers after `initialize`; handles `202 Accepted` for notifications; re-initializes once on `404` expired session; sends `DELETE` on disconnect |
 | Transport hygiene | Enforces `http://` or `https://` schemes, disables redirects (`redirect::Policy::none()`), and marks configured headers sensitive |
 
+### Signing In to Remote Servers (OAuth 2.1)
+
+Many hosted servers only accept tokens issued through the [MCP Authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) flow. Add such a server with its URL and no `Authorization` header. When it answers `401`, its row in **Settings → MCP Servers** shows **Sign in**. Clicking it opens your browser; when you return, the row shows the account and the server connects.
+
+| Step | Behavior |
+| --- | --- |
+| Discovery | Reads `resource_metadata` from `WWW-Authenticate`, or else probes `/.well-known/oauth-protected-resource`. Then loads RFC 8414 or OpenID Connect metadata. The `resource` must cover the server URL, the `issuer` must match exactly, and PKCE `S256` must be advertised |
+| Client identity | Your own **OAuth client ID** if you entered one, else a Client ID Metadata Document, else Dynamic Client Registration with `application_type: native` |
+| Authorization | Authorization code with PKCE, a random `state`, the `resource` parameter, and a one-time listener on `http://127.0.0.1:<port>/callback`. `iss` is checked before the code is used |
+| Refresh | Shortly before expiry and once after a `401` |
+| More permission | A `403 insufficient_scope` fails that call and shows **Sign in** again. The new request keeps earlier scopes and adds the requested ones |
+| Sign out | Deletes the tokens from the keychain and disconnects. It does not revoke them at the provider |
+
+Shale never opens the browser on its own: a server can only make the button appear. A configured `Authorization` header always wins and turns this flow off.
+
+**Registering a client yourself.** If a provider needs a pre-registered client, create a public (native) client with the redirect URI `http://127.0.0.1:47391/callback` and enter its ID in the server form. Shale uses another free port if that one is taken. Client secrets are not supported here. The ID is tied to the first authorization server it works with.
+
+**Client ID Metadata Document.** This method needs a document hosted at a stable HTTPS URL, so it is off unless a build sets `SHALE_OAUTH_CLIENT_METADATA_URL` at compile time. The document must repeat its own URL as `client_id`:
+
+```json
+{
+  "client_id": "https://example.com/shale/client-metadata.json",
+  "client_name": "Shale",
+  "client_uri": "https://github.com/nkmohit/shale",
+  "redirect_uris": ["http://127.0.0.1/callback", "http://127.0.0.1:47391/callback"],
+  "grant_types": ["authorization_code", "refresh_token"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "none",
+  "application_type": "native"
+}
+```
+
 ### Handshake & Tool Discovery
 
 Shale enforces the strict MCP initialization sequence:
@@ -122,6 +154,7 @@ Shale prevents this at process spawn:
 Values in `McpTransport::Stdio.env` and `McpTransport::Http.headers` often hold sensitive tokens (such as GitHub PATs or bearer auth headers):
 
 - **OS Keychain isolation**: Before writing `McpServerConfig` to SQLite, `shale-store` strips every secret value and stores it in `SecretStore` under `mcp:<server_id>:env:<KEY>` or `mcp:<server_id>:header:<KEY>`. Only the key names remain in SQLite metadata.
+- **OAuth credentials**: Tokens and client registrations are stored only in `SecretStore`, under `mcp:<server_id>:oauth:tokens:<issuer>` and `mcp:<server_id>:oauth:client:<issuer>`, with an index at `mcp:<server_id>:oauth:index`. They are never used with another issuer or server URL, and deleting the server deletes them.
 - **Log redaction**: `McpTransport`'s `Debug` implementation replaces all `env` and `headers` values with `"[REDACTED]"`.
 
 ---

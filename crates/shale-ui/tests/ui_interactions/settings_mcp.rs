@@ -624,3 +624,110 @@ fn settings_keybindings_global_hotkey_recorder_and_portal_diagnostics(cx: &mut T
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn settings_mcp_oauth_row_offers_sign_in_cancel_and_sign_out(cx: &mut TestAppContext) {
+    use shale_core::{
+        CoreEvent, McpAuthStatus, McpServerAuth, McpServerConfig, McpServerStatus, McpTransport,
+    };
+
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Mcp;
+    state.mcp_servers = vec![(
+        McpServerConfig {
+            id: "remote".into(),
+            name: "Remote".into(),
+            transport: McpTransport::Http {
+                url: "https://mcp.example.com/mcp".into(),
+                headers: Default::default(),
+            },
+            enabled: true,
+            tool_timeout_secs: None,
+        },
+        McpServerStatus::Error("server requires authentication".into()),
+    )];
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let set_auth = |status, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::McpAuthUpdated {
+                        servers: vec![McpServerAuth {
+                            server_id: "remote".into(),
+                            status,
+                            client_id: Some("manual-id".into()),
+                        }],
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+        };
+
+        // A server that never asked for OAuth shows no sign-in controls.
+        set_auth(None, window, cx);
+        assert!(window.try_find("settings-mcp-sign-in-0").is_none());
+        assert!(window.try_find("settings-mcp-sign-out-0").is_none());
+
+        set_auth(Some(McpAuthStatus::SignInRequired), window, cx);
+        assert!(window.try_find("settings-mcp-sign-out-0").is_none());
+        window.click("settings-mcp-sign-in-0", cx);
+
+        // While the browser is open the only action is to cancel.
+        set_auth(Some(McpAuthStatus::SigningIn), window, cx);
+        assert!(window.try_find("settings-mcp-sign-in-0").is_none());
+        window.click("settings-mcp-sign-out-0", cx);
+
+        let signed_in = |needs_reauthorization| {
+            Some(McpAuthStatus::SignedIn {
+                account: Some("ada@example.com".into()),
+                issuer: "https://auth.example.com".into(),
+                needs_reauthorization,
+            })
+        };
+        set_auth(signed_in(false), window, cx);
+        assert!(window.try_find("settings-mcp-account-0").is_some());
+        assert!(window.try_find("settings-mcp-sign-in-0").is_none());
+        set_auth(signed_in(true), window, cx);
+        assert!(window.try_find("settings-mcp-sign-in-0").is_some());
+        assert!(window.try_find("settings-mcp-sign-out-0").is_some());
+
+        // The registered client ID is editable, and only a change is sent.
+        let client_id = view.read(cx).new_mcp_client_id_input().clone();
+        window.click("settings-mcp-edit-0", cx);
+        window.render_frame(cx);
+        assert_eq!(client_id.read(cx).value(), "manual-id");
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+        window.click("settings-mcp-edit-0", cx);
+        client_id.update(cx, |s, cx| s.set_value("", window, cx));
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+    })
+    .unwrap();
+
+    let sent: Vec<AppCommand> = commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| !matches!(c, AppCommand::SaveMcpServer { .. }))
+        .cloned()
+        .collect();
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [
+                AppCommand::SignInMcpServer { .. },
+                AppCommand::SignOutMcpServer { .. },
+                AppCommand::SetMcpOAuthClientId {
+                    client_id: None,
+                    ..
+                },
+            ]
+        ),
+        "{sent:?}"
+    );
+}

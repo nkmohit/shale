@@ -7274,11 +7274,16 @@ name = "shale-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
+ "base64 0.23.1",
  "chrono",
  "dirs 7.0.0",
  "futures",
  "gpui-kit",
+ "open",
+ "reqwest",
  "serde_json",
+ "sha2 0.11.3",
  "shale-bench",
  "shale-core",
  "shale-mcp",
@@ -7338,16 +7343,19 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
+ "base64 0.23.1",
  "chrono",
  "futures",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "shale-core",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "url",
  "uuid",
 ]
 

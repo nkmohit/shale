@@ -29,6 +29,7 @@ mod turns;
 #[cfg(test)]
 mod tests;
 
+pub use self::mcp::BrowserOpener;
 pub use mcp::{clear_pause_after_tool_persist, pause_after_tool_persist};
 
 use std::collections::{HashMap, HashSet};
@@ -42,7 +43,7 @@ use shale_core::{
     AppCommand, AppPreferences, ArenaSessionId, ConversationId, CoreEvent, CostPeriod, ModelInfo,
     NotificationLevel, ProviderId, ProviderKind, SecretStore,
 };
-use shale_mcp::{McpManager, ToolOutputBudget};
+use shale_mcp::{ClientOptions, McpManager, OAuthOptions, ToolOutputBudget};
 use shale_providers::{DEFAULT_COALESCE_WINDOW, HttpClientPool, LocalRuntimeTarget};
 use shale_store::{MemorySecretStore, Store, default_secret_store};
 use tokio::runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle, Runtime};
@@ -140,6 +141,9 @@ pub struct EngineConfig {
     /// When `None`, derived from the active model's context window (falling back
     /// to [`ToolOutputBudget::default`]).
     pub tool_output_budget: Option<ToolOutputBudget>,
+    /// Opens OAuth authorization pages for MCP sign-in. Tests replace the
+    /// system browser with a local client.
+    pub browser_opener: BrowserOpener,
 }
 
 impl Default for EngineConfig {
@@ -155,6 +159,7 @@ impl Default for EngineConfig {
             export_dir_override: None,
             quick_ask_mode: false,
             tool_output_budget: None,
+            browser_opener: BrowserOpener::default(),
         }
     }
 }
@@ -454,10 +459,15 @@ impl ShaleEngine {
         };
 
         let (hotkey_daemon, _hotkey_rx) = crate::hotkey::HotkeyDaemon::with_default_backend();
+        let mcp = McpManager::with_oauth(
+            ClientOptions::default(),
+            Arc::clone(&secrets),
+            OAuthOptions::default(),
+        );
         let state = Arc::new(EngineState {
             store,
             secrets,
-            mcp: Arc::new(McpManager::new()),
+            mcp: Arc::new(mcp),
             event_tx,
             event_broadcast_tx: event_broadcast_tx.clone(),
             config,

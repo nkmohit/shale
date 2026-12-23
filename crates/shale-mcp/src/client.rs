@@ -18,6 +18,7 @@ use tokio::sync::{Notify, watch};
 use crate::error::{McpError, McpResult};
 use crate::http::HttpTransport;
 use crate::jsonrpc::{MAX_JSON_DEPTH, exceeds_json_depth};
+use crate::oauth::OAuthSession;
 use crate::output::{error_output, format_tool_result, truncate_utf8};
 use crate::stdio::StdioTransport;
 use crate::transport::{
@@ -180,13 +181,22 @@ impl fmt::Debug for McpClient {
 impl McpClient {
     /// Connects to the server described by `config` and completes the handshake.
     pub async fn connect(config: &McpServerConfig, options: ClientOptions) -> McpResult<Arc<Self>> {
+        Self::connect_with_auth(config, options, None).await
+    }
+
+    /// Like [`Self::connect`], taking bearer tokens for an HTTP server from `auth`.
+    pub(crate) async fn connect_with_auth(
+        config: &McpServerConfig,
+        options: ClientOptions,
+        auth: Option<Arc<OAuthSession>>,
+    ) -> McpResult<Arc<Self>> {
         let (events_tx, events_rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
         let transport: Arc<dyn Transport> = match &config.transport {
             McpTransport::Stdio { command, args, env } => {
                 StdioTransport::spawn(command, args, env, events_tx)?
             }
             McpTransport::Http { url, headers } => {
-                Arc::new(HttpTransport::new(url, headers, events_tx)?)
+                Arc::new(HttpTransport::new(url, headers, events_tx)?.with_auth(auth))
             }
         };
         Self::from_transport(config.id.clone(), transport, events_rx, options).await
@@ -226,7 +236,10 @@ impl McpClient {
             }
             client.transport.shutdown().await;
             return Err(match err {
-                McpError::UnsupportedVersion(_) | McpError::Unauthorized => err,
+                McpError::UnsupportedVersion(_)
+                | McpError::Unauthorized
+                | McpError::InsufficientScope(_)
+                | McpError::Auth(_) => err,
                 McpError::Spawn { .. } | McpError::InvalidConfig(_) => err,
                 _ => McpError::Protocol(message),
             });
@@ -618,6 +631,11 @@ impl McpClient {
         {
             Ok(result) => (format_tool_result(&result), CallHealth::Healthy),
             Err(McpError::Rpc { message, .. }) => (error_output(message), CallHealth::Healthy),
+            // The connection is fine; only this call needs wider consent.
+            Err(err @ McpError::InsufficientScope(_)) => (
+                error_output(format!("tool call failed: {err}")),
+                CallHealth::Healthy,
+            ),
             Err(McpError::Timeout(after)) => {
                 let msg = format!("tool call failed: timed out after {}s", after.as_secs_f32());
                 (error_output(&msg), CallHealth::TransientFailure(msg))

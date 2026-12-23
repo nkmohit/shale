@@ -2,6 +2,7 @@
 //!
 //! * [`jsonrpc`] — explicit JSON-RPC 2.0 message classification and builders.
 //! * [`stdio`] / [`http`] — the two transports behind the [`Transport`] trait.
+//! * `oauth` — OAuth 2.1 discovery, browser sign-in, and token refresh for HTTP.
 //! * [`McpClient`] — handshake, paginated tool discovery, `tools/call`.
 //! * [`McpManager`] + [`approval`] — multi-server management and the explicit
 //!   approval gate: a tool call is executed only after the exact
@@ -13,6 +14,7 @@ pub mod error;
 pub mod http;
 pub mod jsonrpc;
 pub mod manager;
+mod oauth;
 pub mod output;
 mod proxy_dns;
 pub mod stdio;
@@ -26,6 +28,7 @@ pub use client::{
 pub use error::{McpError, McpResult};
 pub use jsonrpc::{MAX_BATCH_SIZE, MAX_JSON_DEPTH, exceeds_json_depth};
 pub use manager::{DEFAULT_CALL_TIMEOUT, MAX_CALL_TIMEOUT, MAX_CONSECUTIVE_FAILURES, McpManager};
+pub use oauth::{BrowserLauncher, DEFAULT_CALLBACK_PORT, DEFAULT_SIGN_IN_TIMEOUT, OAuthOptions};
 pub use output::{
     DEFAULT_MODEL_TOOL_OUTPUT_PER_CALL_BYTES, DEFAULT_MODEL_TOOL_OUTPUT_TOTAL_BYTES,
     MAX_OUTPUT_BYTES, TOOL_OUTPUT_OMITTED_PREFIX, TRUNCATION_MARKER, ToolOutputBudget,

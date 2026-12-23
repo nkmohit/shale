@@ -238,6 +238,34 @@ pub enum McpServerStatus {
     Error(String),
 }
 
+/// OAuth sign-in state of a remote MCP server. Never carries a credential.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum McpAuthStatus {
+    /// The server rejected an anonymous request, or the user signed out.
+    SignInRequired,
+    /// Waiting for the user to finish in the browser.
+    SigningIn,
+    SignedIn {
+        /// Account name, when the authorization server disclosed one.
+        account: Option<String>,
+        /// Issuer identifier of the authorization server.
+        issuer: String,
+        /// The server asked for permissions the current sign-in lacks.
+        needs_reauthorization: bool,
+    },
+}
+
+/// Sign-in state reported for one remote MCP server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerAuth {
+    pub server_id: String,
+    /// `None` until the server is known to use OAuth.
+    pub status: Option<McpAuthStatus>,
+    /// Client ID the user registered by hand, if any.
+    pub client_id: Option<String>,
+}
+
 /// Schema specification of a tool exposed by an MCP server.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct McpToolSpec {

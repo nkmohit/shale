@@ -193,6 +193,7 @@ pub struct ShaleRootView {
     pub(crate) new_mcp_cmd_input: Entity<InputState>,
     pub(crate) new_mcp_args_input: Entity<InputState>,
     pub(crate) new_mcp_timeout_input: Entity<InputState>,
+    pub(crate) new_mcp_client_id_input: Entity<InputState>,
     pub(crate) mcp_secret_rows: Vec<McpSecretRowInput>,
     pub(crate) mcp_form_transport: McpFormTransport,
     pub(crate) editing_mcp_server_id: Option<String>,
@@ -493,6 +494,8 @@ impl ShaleRootView {
             InputState::new(window, cx)
                 .placeholder("Arguments (optional, e.g. -y @modelcontextprotocol/server-memory)")
         });
+        let new_mcp_client_id_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("OAuth client ID"));
         let new_mcp_timeout_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Timeout (s, default 60)"));
         let mcp_secret_rows = vec![Self::make_mcp_secret_row(
@@ -995,6 +998,7 @@ impl ShaleRootView {
             new_mcp_cmd_input,
             new_mcp_args_input,
             new_mcp_timeout_input,
+            new_mcp_client_id_input,
             mcp_secret_rows,
             mcp_form_transport: McpFormTransport::Stdio,
             editing_mcp_server_id: None,
@@ -2719,6 +2723,9 @@ impl ShaleRootView {
             .unwrap_or_default();
         self.new_mcp_timeout_input
             .update(cx, |s, cx| s.set_value(timeout_str, window, cx));
+        let client_id = self.mcp_oauth_client_id(&cfg.id);
+        self.new_mcp_client_id_input
+            .update(cx, |s, cx| s.set_value(client_id, window, cx));
 
         match cfg.transport {
             McpTransport::Stdio { command, args, env } => {
@@ -2772,6 +2779,16 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// Pre-registered OAuth client ID known for `server_id`, or an empty string.
+    fn mcp_oauth_client_id(&self, server_id: &str) -> String {
+        self.state
+            .mcp_auth
+            .iter()
+            .find(|auth| auth.server_id == server_id)
+            .and_then(|auth| auth.client_id.clone())
+            .unwrap_or_default()
+    }
+
     /// Cancels editing an MCP server and clears all form fields.
     pub(crate) fn cancel_edit_mcp_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing_mcp_server_id = None;
@@ -2783,6 +2800,8 @@ impl ShaleRootView {
         self.new_mcp_args_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.new_mcp_timeout_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.new_mcp_client_id_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.mcp_secret_rows = vec![Self::make_mcp_secret_row(
             "",
@@ -2819,6 +2838,12 @@ impl ShaleRootView {
         let raw_args = self.new_mcp_args_input.read(cx).value().trim().to_owned();
         let raw_timeout = self
             .new_mcp_timeout_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let client_id = self
+            .new_mcp_client_id_input
             .read(cx)
             .value()
             .trim()
@@ -2955,6 +2980,8 @@ impl ShaleRootView {
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.new_mcp_timeout_input
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.new_mcp_client_id_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
         self.mcp_secret_rows = vec![Self::make_mcp_secret_row(
             "",
             McpFormTransport::Stdio,
@@ -2973,6 +3000,12 @@ impl ShaleRootView {
         }
 
         self.emit_command(AppCommand::SaveMcpServer { config });
+        if use_http && client_id != self.mcp_oauth_client_id(&id) {
+            self.emit_command(AppCommand::SetMcpOAuthClientId {
+                server_id: id,
+                client_id: (!client_id.is_empty()).then_some(client_id),
+            });
+        }
         if target_changed_with_kept_secrets {
             self.state.push_notification(
                 NotificationLevel::Warning,
@@ -4877,6 +4910,12 @@ impl ShaleRootView {
     #[must_use]
     pub fn new_mcp_args_input(&self) -> &Entity<InputState> {
         &self.new_mcp_args_input
+    }
+
+    /// OAuth client ID input in the MCP server form.
+    #[must_use]
+    pub fn new_mcp_client_id_input(&self) -> &Entity<InputState> {
+        &self.new_mcp_client_id_input
     }
 
     /// Returns the MCP server tool timeout [`InputState`] entity.

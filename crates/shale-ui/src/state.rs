@@ -19,7 +19,7 @@ use shale_core::{
     DEFAULT_DIFF_CONTEXT_LINES, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID,
     DEFAULT_OPENAI_MODEL_ID, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId,
     GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgePreviewHit,
-    MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
+    MAX_ARENA_COLUMNS, McpServerAuth, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
     MentionCategory, MentionTrigger, Message, MessageId, MessageStatus, ModelCostBreakdown,
     ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary, PromptTemplate,
     ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit,
@@ -1639,6 +1639,8 @@ pub struct ShaleUiState {
     pub prompt_library: PromptLibrary,
     pub mcp_servers: Vec<(McpServerConfig, McpServerStatus)>,
     pub mcp_tools: Vec<McpToolSpec>,
+    /// OAuth sign-in state of remote MCP servers.
+    pub mcp_auth: Vec<McpServerAuth>,
     pub mcp_enabled_in_composer: bool,
     pub mcp_previously_enabled_servers: HashSet<String>,
     pub always_allow_tools: HashSet<String>,
@@ -1796,6 +1798,7 @@ impl Default for ShaleUiState {
             prompt_library: PromptLibrary::with_defaults(),
             mcp_servers: Vec::new(),
             mcp_tools: Vec::new(),
+            mcp_auth: Vec::new(),
             mcp_enabled_in_composer: true,
             mcp_previously_enabled_servers: HashSet::new(),
             always_allow_tools: HashSet::new(),
@@ -3032,6 +3035,9 @@ impl ShaleUiState {
             CoreEvent::McpServersUpdated { servers, tools } => {
                 self.mcp_servers = servers;
                 self.mcp_tools = tools;
+            }
+            CoreEvent::McpAuthUpdated { servers } => {
+                self.mcp_auth = servers;
             }
             CoreEvent::SearchResults {
                 query,

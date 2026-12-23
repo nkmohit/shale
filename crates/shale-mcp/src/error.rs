@@ -43,8 +43,16 @@ pub enum McpError {
     #[error("MCP session expired")]
     SessionExpired,
 
-    #[error("server requires authentication — add an Authorization header")]
+    #[error("server requires authentication — sign in or add an Authorization header")]
     Unauthorized,
+
+    /// The access token lacks scopes the server needs for this request.
+    #[error("server needs additional permission ({0}) — sign in again from Settings → MCP Servers")]
+    InsufficientScope(String),
+
+    /// OAuth sign-in or token refresh failure. Never contains a credential.
+    #[error("sign-in failed: {0}")]
+    Auth(String),
 
     #[error("server returned HTTP {status}: {body}")]
     HttpStatus { status: u16, body: String },

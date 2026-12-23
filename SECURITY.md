@@ -29,6 +29,8 @@ Shale is designed as a **local-first** AI desktop client with strict credential 
 - **Bounded Framing & Timeouts:** JSON-RPC line frames, tool argument payloads, and tool output contents enforce hard size limits, `stderr` is drained separately into a bounded debug buffer, and `initialize`, `tools/list`, and `tools/call` requests enforce cancellable timeouts.
 - **HTTP MCP Restrictions:** Streamable HTTP MCP transports enforce `http://`/`https://` schemes, disable automatic redirects, and bound response sizes and request timeouts.
 
+- **OAuth Sign-In for HTTP MCP Servers:** Sign-in starts only when the user clicks **Sign in**. The server chooses the discovery, authorization, and token URLs, so each one must be `https://` (or loopback `http://` for a loopback server), redirects are refused, and the blocked metadata and link-local ranges apply. In addition, a public server cannot send Shale to a loopback or private address. PKCE `S256`, `state`, exact `issuer` and `iss` matching, and the `resource` parameter are enforced. Tokens are stored only in `SecretStore`, keyed by issuer.
+
 ### 3. Local-First Data Handling & Retention
 
 - **Plaintext Local SQLite Storage (Not Encrypted-at-Rest):** Conversations, message trees, preferences, and Local Knowledge Base indexes live in a single local SQLite database (WAL mode, `foreign_keys = ON`) on the user's machine. While API keys and MCP credentials are kept out of SQLite, conversation and indexed document content is stored plaintext on disk; use OS full-disk encryption (FileVault, BitLocker, or LUKS) to protect local data at rest.
