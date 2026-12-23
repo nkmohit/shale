@@ -25,7 +25,10 @@ pub mod secrets;
 #[cfg(feature = "system-keyring")]
 mod split_secrets;
 
-pub use db::{Store, write_private_file, write_private_file_atomic, write_untrusted_file_atomic};
+pub use db::{
+    Store, write_private_file, write_private_file_atomic, write_private_file_unique,
+    write_untrusted_file_unique,
+};
 pub use error::{StoreError, StoreResult};
 pub use export::{export_conversation_json, export_conversation_markdown};
 pub use import_chatgpt::{ImportReport, import_chatgpt_export, import_chatgpt_reader};

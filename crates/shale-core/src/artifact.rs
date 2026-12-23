@@ -15,6 +15,7 @@ use crate::diff::{
     collapse_hunks, compute_line_diff, detect_artifact_kind, extract_fenced_artifacts,
     parse_unified_diff,
 };
+use crate::filename::{is_portable_filename_char, portable_file_name, trim_file_name};
 use crate::ids::MessageId;
 use crate::tree::{ConversationTree, Message};
 
@@ -513,11 +514,16 @@ pub fn format_line_quote(
 ///
 /// The model chooses `raw`, so extensions that are not known to be text or source code get
 /// `.txt` appended. Script and web extensions such as `.js`, which some systems do run, are kept
-/// only where no other extension comes before them. The result never names a Windows device.
-/// Applying this function to its own result changes nothing.
+/// only where no other extension comes before them. Applying this function to its own result
+/// changes nothing.
+///
+/// The result is valid on every desktop OS: letters of every script are kept, Windows
+/// device names such as `con.py` are renamed, and overlong names are shortened.
 #[must_use]
 pub fn sanitize_artifact_filename(raw: &str, language: Option<&str>, kind: ArtifactKind) -> String {
-    rename_windows_device(&neutralize_extension(&clean_artifact_filename(
+    // The name is already shortened when its extension is checked, because shortening can turn
+    // `.pdfxxxx.js` into `.pdf.js`. An added `.txt` can make it too long again.
+    portable_file_name(&neutralize_extension(&clean_artifact_filename(
         raw, language, kind,
     )))
 }
@@ -529,16 +535,19 @@ fn clean_artifact_filename(raw: &str, language: Option<&str>, kind: ArtifactKind
 
     let mut clean = String::with_capacity(base.len());
     for ch in base.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
-            clean.push(ch);
-        } else if ch.is_whitespace() {
+        if ch.is_whitespace() {
             clean.push('-');
+        } else if ch.is_ascii_alphanumeric()
+            || matches!(ch, '.' | '-' | '_')
+            || (!ch.is_ascii() && is_portable_filename_char(ch))
+        {
+            clean.push(ch);
         }
     }
 
-    let trimmed = clean.trim_matches(|c| c == '.' || c == '-');
+    let trimmed = trim_file_name(&clean);
     if !trimmed.is_empty() && trimmed.contains('.') {
-        return trimmed.to_owned();
+        return portable_file_name(trimmed);
     }
 
     let stem = if trimmed.is_empty() {
@@ -547,7 +556,7 @@ fn clean_artifact_filename(raw: &str, language: Option<&str>, kind: ArtifactKind
         trimmed
     };
     let ext = default_extension(language, kind);
-    format!("{stem}.{ext}")
+    portable_file_name(&format!("{stem}.{ext}"))
 }
 
 /// Appends `.txt` to `name` unless its last extension is safe to keep.
@@ -566,23 +575,6 @@ fn neutralize_extension(name: &str) -> String {
         name.to_owned()
     } else {
         format!("{name}.txt")
-    }
-}
-
-/// Renames `con.py` to `con_.py`: Windows reserves device names whatever extension follows.
-fn rename_windows_device(name: &str) -> String {
-    let (stem, rest) = name.split_at(name.find('.').unwrap_or(name.len()));
-    let lower = stem.to_ascii_lowercase();
-    let is_device = matches!(lower.as_str(), "con" | "prn" | "aux" | "nul")
-        || ["com", "lpt"].iter().any(|port| {
-            lower
-                .strip_prefix(port)
-                .is_some_and(|number| matches!(number.as_bytes(), [b'0'..=b'9']))
-        });
-    if is_device {
-        format!("{stem}_{rest}")
-    } else {
-        name.to_owned()
     }
 }
 
@@ -974,6 +966,20 @@ mod tests {
             sanitize_artifact_filename("Mermaid Diagram", None, ArtifactKind::Mermaid),
             "Mermaid-Diagram.mmd"
         );
+        assert_eq!(
+            sanitize_artifact_filename("src/データ.py", None, ArtifactKind::Code),
+            "データ.py"
+        );
+        assert_eq!(
+            sanitize_artifact_filename("con", Some("python"), ArtifactKind::Code),
+            "con_.py"
+        );
+        assert_eq!(
+            sanitize_artifact_filename("\u{200B}", Some("python"), ArtifactKind::Code),
+            "artifact.py"
+        );
+        let long = sanitize_artifact_filename(&"x".repeat(400), None, ArtifactKind::Html);
+        assert!(long.len() < 200 && long.ends_with("x.html"), "{long}");
 
         let quoted = format_line_quote("src/main.rs", Some("rust"), "a\nb\nc\nd", 2, 3);
         assert!(quoted.contains("Regarding `src/main.rs` (L2-L3):"));
@@ -1004,7 +1010,7 @@ mod tests {
             ("photo.heic.js", "photo.heic.js.txt"),
             ("notes.md.js", "notes.md.js.txt"),
             ("Invoice.pdf .js", "Invoice.pdf-.js.txt"),
-            ("Invoice.pdf\u{200b}.js", "Invoice.pdf.js.txt"),
+            ("Invoice.pdf\u{200b}.js", "Invoice.pdf\u{200b}.js.txt"),
             ("Invoice.pdf.test.js", "Invoice.pdf.test.js.txt"),
             ("jquery-3.7.1.min.js", "jquery-3.7.1.min.js"),
             ("vite.config.mjs", "vite.config.mjs"),
