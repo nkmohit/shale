@@ -95,7 +95,7 @@ async fn openai_split_multibyte_utf8_empty_choices_usage_and_parallel_tools() {
             } => calls.push((provider_call_id, name, arguments)),
             StreamPart::Usage(u) => usage = Some(u),
             StreamPart::Finish(f) => finish = Some(f),
-            StreamPart::Reasoning(_) => {}
+            StreamPart::OutputStarted | StreamPart::Reasoning(_) => {}
         }
     }
 
@@ -446,4 +446,48 @@ async fn openai_list_models_excludes_responses_only_models() {
             "o4-mini",
         ]
     );
+}
+
+/// xAI reports reasoning beside `completion_tokens`. The numbers are from its API reference.
+#[tokio::test]
+async fn reasoning_reported_beside_the_completion_counts_as_output() {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            let raw_sse = concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":32,\"completion_tokens\":9,\"total_tokens\":151,\"prompt_tokens_details\":{\"cached_tokens\":8},\"completion_tokens_details\":{\"reasoning_tokens\":110}}}\n\n",
+                "data: [DONE]\n\n",
+            );
+            ([("content-type", "text/event-stream")], raw_sse)
+        }),
+    );
+
+    let base = spawn_mock(app).await;
+    let provider = build_provider(
+        &provider_cfg(ProviderKind::OpenAi, format!("{base}/v1")),
+        Some(SecretKey::new("sk-test-openai-key")),
+    )
+    .expect("build openai");
+
+    let req = ChatRequest::new(
+        "grok-4",
+        vec![sample_user_msg("Hi")],
+        ModelParams::default(),
+    );
+    let mut stream = provider
+        .stream_chat(req, CancellationToken::new())
+        .await
+        .expect("stream_chat");
+    let mut usage = None;
+    while let Some(item) = stream.next().await {
+        if let StreamPart::Usage(u) = item.expect("stream part") {
+            usage = Some(u);
+        }
+    }
+    let usage = usage.expect("usage present");
+    assert_eq!((usage.input_tokens, usage.cached_tokens), (32, 8));
+    assert_eq!((usage.output_tokens, usage.reasoning_tokens), (119, 110));
+    assert_eq!(usage.visible_output_tokens(), 9);
+    assert_eq!(usage.total_tokens(), 151);
 }

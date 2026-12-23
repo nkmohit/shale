@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use futures::{Stream, StreamExt};
 use serde_json::Value;
 use shale_core::provider::{
-    ModelPricing, ProviderKind, ResponseLatency, TokenUsage, estimate_cost_for_model,
+    ModelPricing, ProviderKind, ResponseLatency, TokenUsage, default_model_pricing,
+    estimate_cost_for_model,
 };
 use shale_core::throughput::GenerationMeter;
 
@@ -95,6 +96,9 @@ pub struct StreamSummary {
 /// Output items produced by [`coalesce_stream`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum CoalescedEvent {
+    /// The first token arrived, but its text is still held back
+    /// (see [`StreamPart::OutputStarted`]).
+    OutputStarted,
     /// A coalesced batch of text and/or reasoning deltas.
     Delta(CoalescedDelta),
     /// A complete tool call (flushed immediately after any preceding text).
@@ -193,6 +197,13 @@ impl CoalesceState {
 
     fn handle_item(&mut self, item: Option<Result<StreamPart, ProviderError>>) {
         match item {
+            Some(Ok(StreamPart::OutputStarted)) => {
+                let now_ms = self.elapsed_ms();
+                self.ttft_ms.get_or_insert(now_ms);
+                self.generation.record_output_started(now_ms);
+                self.flush_pending();
+                self.ready.push_back(Ok(CoalescedEvent::OutputStarted));
+            }
             Some(Ok(StreamPart::Text(s))) => {
                 if !s.is_empty() {
                     self.record_delta(true, false);
@@ -258,7 +269,12 @@ impl CoalesceState {
 
 /// Wraps a [`PartStream`] in a frame-coalescing batcher that computes exact
 /// [`ResponseLatency`] and `cost_usd`.
-pub fn coalesce_stream(inner: PartStream, config: CoalesceConfig) -> CoalescedStream {
+pub fn coalesce_stream(inner: PartStream, mut config: CoalesceConfig) -> CoalescedStream {
+    // Fix the rates when the request starts, so a price change during a long stream does
+    // not apply to a request made before it.
+    if config.pricing.is_none() && !config.provider_kind.is_local() {
+        config.pricing = default_model_pricing(&config.model_id);
+    }
     let state = CoalesceState {
         inner,
         config,
@@ -393,5 +409,46 @@ mod tests {
             .measured_tokens_per_sec()
             .expect("streamed text has a rate");
         assert!(rate <= 100.0, "rate={rate}");
+    }
+
+    /// Text held back until a `</think>` must not make the response look slow to
+    /// start and then impossibly fast.
+    #[tokio::test]
+    async fn held_back_output_is_timed_from_its_first_token() {
+        let hold = Duration::from_millis(200);
+        let stream: PartStream = Box::pin(held_reply(hold));
+        let cfg = CoalesceConfig::new(ProviderKind::OpenAiCompatible, "deepseek-r1-0528");
+        let events: Vec<CoalescedEvent> = coalesce_stream(stream, cfg)
+            .map(Result::unwrap)
+            .collect()
+            .await;
+
+        assert_eq!(events[0], CoalescedEvent::OutputStarted);
+        let Some(CoalescedEvent::Finished(summary)) = events.last() else {
+            panic!("missing summary: {events:?}");
+        };
+        let latency = summary.latency;
+        let hold_ms = hold.as_millis() as u64;
+        assert!(latency.total_ms - latency.ttft_ms >= hold_ms, "{latency:?}");
+        // 100 tokens over at least 200 ms.
+        assert!(latency.tokens_per_sec > 0.0, "{latency:?}");
+        assert!(latency.tokens_per_sec <= 500.0, "{latency:?}");
+    }
+
+    fn held_reply(hold: Duration) -> impl Stream<Item = Result<StreamPart, ProviderError>> + Send {
+        let released = futures::stream::once(async move {
+            tokio::time::sleep(hold).await;
+            Ok(StreamPart::Text("Answer".into()))
+        });
+        let usage = TokenUsage {
+            output_tokens: 100,
+            ..TokenUsage::default()
+        };
+        futures::stream::iter([Ok(StreamPart::OutputStarted)])
+            .chain(released)
+            .chain(futures::stream::iter([
+                Ok(StreamPart::Usage(usage)),
+                Ok(StreamPart::Finish(FinishReason::Stop)),
+            ]))
     }
 }

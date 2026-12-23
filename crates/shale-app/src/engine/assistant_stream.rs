@@ -11,7 +11,8 @@ use shale_core::{
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
-    ChatRequest, CoalesceConfig, CoalescedEvent, FinishReason, ProviderError, coalesce_stream,
+    ChatRequest, CoalesceConfig, CoalescedEvent, FinishReason, PromptReuse, ProviderError,
+    coalesce_stream,
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
@@ -23,9 +24,7 @@ use super::mcp::{
 use super::streaming::ActiveStreamGuard;
 use super::titles::maybe_spawn_background_auto_title;
 use super::turn_meter::TurnMeter;
-use super::turns::{
-    combine_usage, fill_partial_output, finalize_cancelled, persist_and_emit_stream_error,
-};
+use super::turns::{combine_usage, finalize_cancelled, persist_and_emit_stream_error};
 use super::{EngineState, FILTERED_TOOL_CALL_REASON, TRUNCATED_TOOL_CALL_REASON};
 
 pub(super) struct AssistantStreamParams {
@@ -201,6 +200,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             }
         };
 
+        let own_system_prompt = params.system_prompt.clone();
         if use_knowledge
             && !inject_knowledge_context(
                 &state,
@@ -224,6 +224,12 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             .await;
             return;
         }
+
+        // Retrieved passages are appended to the system prompt for this turn only.
+        let has_turn_only_context = params.system_prompt != own_system_prompt;
+        let stable_system_bytes = own_system_prompt
+            .filter(|prompt| !prompt.trim().is_empty())
+            .map_or(0, |prompt| prompt.len());
 
         let effective_provider_id = Some(resolved_cfg.id);
         let mut replay_state: HashMap<String, Value> = HashMap::new();
@@ -268,9 +274,21 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             }
 
             let tools = state.mcp.tools();
+            let prompt_reuse = if has_turn_only_context {
+                PromptReuse::Turn {
+                    stable_system_bytes,
+                    // Most turns make no tool call, so wait for the first one before
+                    // paying for a cache write. The last round has no successor.
+                    cache_messages: round > 0 && round + 1 < max_rounds,
+                }
+            } else {
+                PromptReuse::Conversation
+            };
             let chat_req = ChatRequest::new(model_id.clone(), req_history, params.clone())
                 .with_tools(tools)
                 .with_replay_state(replay_state.clone())
+                .with_prompt_reuse(prompt_reuse)
+                .with_response_header_timeout(state.response_header_timeout())
                 .with_discovered_max_output_tokens(state.cached_max_output_tokens(
                     effective_provider_id,
                     provider_kind,
@@ -353,6 +371,9 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     },
                 };
                 match item {
+                    Ok(CoalescedEvent::OutputStarted) => {
+                        turn_meter.record_output_started();
+                    }
                     Ok(CoalescedEvent::Delta(delta)) => {
                         turn_meter.record_delta(&delta.text, delta.reasoning.as_deref());
                         if !delta.text.is_empty() {
@@ -418,11 +439,11 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         round_finish = Some(summary.finish_reason);
                     }
                     Err(ProviderError::Cancelled) => {
-                        turn_meter.finish_round(fill_partial_output(
+                        turn_meter.finish_interrupted_round(
                             round_usage,
                             &round_text,
                             &round_reasoning,
-                        ));
+                        );
                         finalize_cancelled(
                             &state,
                             &mut assistant_msg,
@@ -436,11 +457,11 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     }
                     Err(err) => {
                         if cancel.is_cancelled() {
-                            turn_meter.finish_round(fill_partial_output(
+                            turn_meter.finish_interrupted_round(
                                 round_usage,
                                 &round_text,
                                 &round_reasoning,
-                            ));
+                            );
                             finalize_cancelled(
                                 &state,
                                 &mut assistant_msg,
@@ -469,11 +490,11 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             let round_index = u32::try_from(round).unwrap_or(u32::MAX);
             let round_span = (round_index, round_content_start, round_content_end);
             total_usage = combine_usage(total_usage, round_usage);
-            turn_meter.finish_round(if cancel.is_cancelled() {
-                fill_partial_output(round_usage, &round_text, &round_reasoning)
+            if cancel.is_cancelled() {
+                turn_meter.finish_interrupted_round(round_usage, &round_text, &round_reasoning);
             } else {
-                round_usage
-            });
+                turn_meter.finish_round(round_usage);
+            }
 
             if cancel.is_cancelled() {
                 finalize_cancelled(

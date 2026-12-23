@@ -9,6 +9,12 @@
 //! - Otherwise all output tokens are measured from the first delta of any kind, because the
 //!   provider gives no way to separate reasoning from text.
 //!
+//! Usage that was estimated from the received text and reasoning, because the reply was
+//! stopped early, is measured over all of that output.
+//!
+//! When a provider client holds text back until it knows whether the text is reasoning, the
+//! time starts when the model began to write it, not when it was released.
+//!
 //! A reply that was not really streamed has no measurable rate. That is reported as "no
 //! sample" instead of dividing by a tiny duration.
 
@@ -104,6 +110,12 @@ impl GenerationMeter {
         }
     }
 
+    /// Records that the model is writing text that is held back for now. Whether it is
+    /// reasoning is not known yet, so it does not start the span of visible text.
+    pub fn record_output_started(&mut self, now_ms: u64) {
+        self.all.record(now_ms);
+    }
+
     /// Records a completed tool call. Tool calls arrive whole, so the time spent generating
     /// their arguments is known only when other output came before them.
     pub fn record_tool_call(&mut self, now_ms: u64) {
@@ -111,7 +123,7 @@ impl GenerationMeter {
         self.visible.extend(now_ms);
     }
 
-    /// Time of the first text or reasoning delta.
+    /// Time of the first text or reasoning, including text that was held back.
     #[must_use]
     pub const fn first_delta_ms(&self) -> Option<u64> {
         self.all.first_ms
@@ -122,11 +134,18 @@ impl GenerationMeter {
     #[must_use]
     pub fn sample(&self, usage: &TokenUsage) -> Option<GenerationSample> {
         if usage.reasoning_tokens > 0 {
-            let visible_tokens = usage.output_tokens.saturating_sub(usage.reasoning_tokens);
-            self.visible.sample(visible_tokens)
+            self.visible.sample(usage.visible_output_tokens())
         } else {
             self.all.sample(usage.output_tokens)
         }
+    }
+
+    /// Like [`Self::sample`], for `usage` that was estimated from the output this meter
+    /// recorded. Tokens and time then cover the same text and reasoning, so nothing has to
+    /// be left out, and a reply stopped while still thinking has a rate too.
+    #[must_use]
+    pub fn sample_estimated(&self, usage: &TokenUsage) -> Option<GenerationSample> {
+        self.all.sample(usage.output_tokens)
     }
 }
 
@@ -181,6 +200,28 @@ mod tests {
 
         // Without a reported split, all output is measured over all streaming time.
         assert_eq!(rate(&streamed, &usage(4_500, 0)), Some(500.0));
+    }
+
+    #[test]
+    fn estimated_usage_is_measured_over_text_and_reasoning() {
+        let mut thinking = GenerationMeter::default();
+        thinking.record_delta(1_000, false, true);
+        thinking.record_delta(2_000, false, true);
+        let estimated = usage(100, 100);
+        assert_eq!(thinking.sample(&estimated), None);
+        let sample = thinking.sample_estimated(&estimated).unwrap();
+        assert_eq!(sample.tokens_per_sec(), Some(100.0));
+    }
+
+    #[test]
+    fn held_back_text_is_timed_from_its_start() {
+        let mut held = GenerationMeter::default();
+        held.record_output_started(1_000);
+        held.record_delta(3_000, true, false);
+        assert_eq!(held.first_delta_ms(), Some(1_000));
+        assert_eq!(rate(&held, &usage(100, 0)), Some(50.0));
+        // The visible text itself arrived as one chunk.
+        assert_eq!(held.sample(&usage(100, 40)), None);
     }
 
     #[test]

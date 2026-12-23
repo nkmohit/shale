@@ -19,7 +19,7 @@
 mod chatbox;
 mod cherry;
 mod claude;
-mod common;
+pub(crate) mod common;
 mod detect;
 mod jsonl;
 mod markdown;
@@ -45,6 +45,7 @@ use claude::parse_claude;
 use common::{check_json_depth, strip_utf8_bom, trim_leading_ws};
 use jsonl::parse_jsonl;
 use markdown::parse_markdown;
+pub(crate) use markdown::update_fence_state;
 use materialize::materialize_conversation;
 use openwebui::parse_open_webui;
 use persist::persist_tree_tx;

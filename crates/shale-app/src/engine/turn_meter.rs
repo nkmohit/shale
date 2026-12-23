@@ -5,6 +5,8 @@ use std::time::Instant;
 
 use shale_core::{GenerationMeter, GenerationSample, ResponseLatency, TokenUsage};
 
+use super::turns::resolve_partial_usage;
+
 /// Measures TTFT and total duration over the whole turn, but throughput only over the time
 /// that provider rounds were streaming, so tool execution and approval waits do not count.
 pub(super) struct TurnMeter {
@@ -38,6 +40,13 @@ impl TurnMeter {
         }
     }
 
+    /// Records that the model is writing text that the provider client still holds back.
+    pub(super) fn record_output_started(&mut self) {
+        let now_ms = self.elapsed_ms();
+        self.round.record_output_started(now_ms);
+        self.first_token_ms.get_or_insert(now_ms);
+    }
+
     pub(super) fn record_tool_call(&mut self) {
         let now_ms = self.elapsed_ms();
         self.round.record_tool_call(now_ms);
@@ -48,6 +57,25 @@ impl TurnMeter {
     pub(super) fn finish_round(&mut self, usage: Option<TokenUsage>) {
         let round = std::mem::take(&mut self.round);
         if let Some(sample) = usage.and_then(|u| round.sample(&u)) {
+            self.finished_rounds += sample;
+        }
+    }
+
+    /// Ends a round that was stopped early. When the provider has not reported its output
+    /// yet, the tokens are estimated from the `text` and `reasoning` received so far.
+    pub(super) fn finish_interrupted_round(
+        &mut self,
+        reported: Option<TokenUsage>,
+        text: &str,
+        reasoning: &str,
+    ) {
+        let resolved = resolve_partial_usage(reported, text, Some(reasoning));
+        if resolved == reported {
+            self.finish_round(reported);
+            return;
+        }
+        let round = std::mem::take(&mut self.round);
+        if let Some(sample) = resolved.and_then(|u| round.sample_estimated(&u)) {
             self.finished_rounds += sample;
         }
     }
@@ -64,5 +92,50 @@ impl TurnMeter {
             total_ms,
             Some(self.finished_rounds),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    const THINKING: &str = "Let me break the problem down step by step first.";
+
+    /// A turn whose reasoning arrived in two deltas, 60 ms or more apart.
+    fn thinking_turn() -> TurnMeter {
+        let mut meter = TurnMeter::start();
+        meter.record_delta("", Some(THINKING));
+        std::thread::sleep(Duration::from_millis(60));
+        meter.record_delta("", Some(THINKING));
+        meter
+    }
+
+    #[test]
+    fn a_reply_stopped_while_thinking_keeps_its_speed() {
+        // Anthropic reports the input early, with no output yet.
+        let input_only = TokenUsage {
+            input_tokens: 10,
+            ..TokenUsage::default()
+        };
+        for reported in [None, Some(input_only)] {
+            let mut meter = thinking_turn();
+            meter.finish_interrupted_round(reported, "", &THINKING.repeat(2));
+            let rate = meter.latency().measured_tokens_per_sec();
+            assert!(rate.is_some_and(|r| r > 0.0), "{reported:?}: {rate:?}");
+        }
+    }
+
+    #[test]
+    fn a_stopped_reply_with_reported_reasoning_counts_only_visible_text() {
+        let mut meter = thinking_turn();
+        let reported = TokenUsage {
+            output_tokens: 40,
+            reasoning_tokens: 40,
+            ..TokenUsage::default()
+        };
+        meter.finish_interrupted_round(Some(reported), "", &THINKING.repeat(2));
+        assert_eq!(meter.latency().measured_tokens_per_sec(), None);
     }
 }
