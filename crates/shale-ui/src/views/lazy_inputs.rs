@@ -101,7 +101,7 @@ impl ShaleRootView {
     ) {
         match tab {
             SettingsTab::Providers => {
-                self.sync_provider_url_widgets(window, cx);
+                self.ensure_provider_inputs(window, cx);
             }
             SettingsTab::Mcp => {
                 self.ensure_mcp_editor_inputs(window, cx);
@@ -128,6 +128,29 @@ impl ShaleRootView {
                 self.ensure_export_path_input(window, cx);
             }
             SettingsTab::General | SettingsTab::Keybindings => {}
+        }
+    }
+
+    /// Creates the API key and base URL inputs that configured providers still lack.
+    ///
+    /// Runs on every render of the Providers tab, so it must never write to an existing input:
+    /// that would discard text the user has typed but not saved.
+    pub(crate) fn ensure_provider_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for cfg in &self.state.providers {
+            self.provider_key_inputs.entry(cfg.id).or_insert_with(|| {
+                cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("Enter API key (stored in OS keychain)")
+                        .masked(true)
+                })
+            });
+            self.provider_url_inputs.entry(cfg.id).or_insert_with(|| {
+                cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder(cfg.kind.default_base_url())
+                        .default_value(cfg.base_url.clone())
+                })
+            });
         }
     }
 

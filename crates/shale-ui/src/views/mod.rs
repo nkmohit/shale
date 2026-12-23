@@ -1400,6 +1400,9 @@ impl ShaleRootView {
 
     /// Synchronizes `provider_key_inputs` and `provider_url_inputs` by [`ProviderId`] so multiple
     /// `OpenAiCompatible` provider instances coexist cleanly without clobbering each other.
+    ///
+    /// This replaces typed base URLs with the saved ones, so call it only after the provider list
+    /// changes. Render and tab-open paths use [`Self::ensure_provider_inputs`] instead.
     pub(crate) fn sync_provider_url_widgets(
         &mut self,
         window: &mut Window,
@@ -1410,32 +1413,14 @@ impl ShaleRootView {
             .retain(|id, _| active_ids.contains(id));
         self.provider_url_inputs
             .retain(|id, _| active_ids.contains(id));
+        self.ensure_provider_inputs(window, cx);
 
         for cfg in &self.state.providers {
-            self.provider_key_inputs.entry(cfg.id).or_insert_with(|| {
-                cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .placeholder("Enter API key (stored in OS keychain)")
-                        .masked(true)
-                })
-            });
-
-            if let Some(url_input) = self.provider_url_inputs.get(&cfg.id) {
+            if let Some(url_input) = self.provider_url_inputs.get(&cfg.id)
+                && url_input.read(cx).value().as_ref() != cfg.base_url.as_str()
+            {
                 let target_url = cfg.base_url.clone();
-                if url_input.read(cx).value().as_ref() != target_url.as_str() {
-                    url_input.update(cx, |input, cx| {
-                        input.set_value(target_url, window, cx);
-                    });
-                }
-            } else {
-                let target_url = cfg.base_url.clone();
-                let placeholder = cfg.kind.default_base_url();
-                let url_input = cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .placeholder(placeholder)
-                        .default_value(target_url)
-                });
-                self.provider_url_inputs.insert(cfg.id, url_input);
+                url_input.update(cx, |input, cx| input.set_value(target_url, window, cx));
             }
         }
     }
