@@ -515,3 +515,75 @@ mod oversized_line_isolation {
         transport.shutdown().await;
     }
 }
+
+/// A `SIGKILL`ed or crashed Shale cannot shut its servers down, so on Linux the
+/// kernel does it. The test runs this binary again to have a parent it can kill.
+#[cfg(target_os = "linux")]
+mod parent_death {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    use shale_mcp::stdio::StdioTransport;
+    use shale_mcp::{TRANSPORT_EVENT_QUEUE_CAP, transport_event_channel};
+
+    use crate::support::eventually;
+
+    const PID_FILE_ENV: &str = "SHALE_TEST_PARENT_DEATH_PID_FILE";
+
+    /// Whether `pid` still runs. A zombie that nobody has reaped yet does not count.
+    fn is_running(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            stat.rsplit_once(") ")
+                .is_some_and(|(_, fields)| !fields.starts_with(['Z', 'X']))
+        })
+    }
+
+    fn read_pid(path: &Path) -> Option<u32> {
+        std::fs::read_to_string(path).ok()?.trim().parse().ok()
+    }
+
+    /// Body of the parent process. Does nothing in a normal test run.
+    #[tokio::test]
+    async fn parent_process() {
+        let Some(pid_file) = std::env::var_os(PID_FILE_ENV) else {
+            return;
+        };
+        // `sleep` never reads stdin, so EOF alone does not stop it.
+        let script = format!(
+            "echo $$ > '{}'; exec sleep 300",
+            Path::new(&pid_file).display()
+        );
+        let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
+        let _transport =
+            StdioTransport::spawn("sh", &["-c".to_owned(), script], &BTreeMap::new(), tx).unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+
+    #[tokio::test]
+    async fn server_is_terminated_when_shale_is_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("server.pid");
+        let mut parent = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "parent_death::parent_process", "--nocapture"])
+            .env(PID_FILE_ENV, &pid_file)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let started = eventually(Duration::from_secs(10), || read_pid(&pid_file).is_some()).await;
+        let server = read_pid(&pid_file);
+        let was_running = server.is_some_and(is_running);
+        parent.kill().unwrap();
+        parent.wait().unwrap();
+        assert!(started && was_running, "server did not start");
+
+        let server = server.unwrap();
+        let stopped = eventually(Duration::from_secs(5), || !is_running(server)).await;
+        if !stopped {
+            let _ = Command::new("kill").arg(server.to_string()).status();
+        }
+        assert!(stopped, "server {server} outlived its killed parent");
+    }
+}
