@@ -830,7 +830,7 @@ async fn long_tool_loop_keeps_prompt_prefix_cacheable_after_budget_is_exceeded()
         .collect();
     assert_eq!(rewritten, [5, 8], "requests that rewrote earlier history");
 
-    // Counting only tool outputs, the ten rounds send 1+2+3+4+2+3+4+2+3+4 = 28 of them
+    // Counting only full-size tool outputs, the ten rounds send 1+2+3+4+2+3+4+2+3+4 = 28 of them
     // and 16 are unchanged (57%). Shrinking the oldest output every round gives 17%.
     assert!(
         cached_percent >= 50,
