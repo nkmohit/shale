@@ -38,6 +38,7 @@ mod composer;
 mod cost_and_inspector;
 mod helpers;
 mod layout_and_chrome;
+mod menus;
 mod overlays;
 mod provider_setup;
 mod quick_ask;
