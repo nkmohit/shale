@@ -174,7 +174,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
 
             let close_cmd = Arc::clone(&on_command);
             let close_subscription = cx
-                .update(|cx| report_window_closed(cx, win_handle.into(), win_id, close_cmd));
+                .update(|cx| report_window_closed(cx, win_handle, win_id, close_cmd));
 
             // Hydrate SecretStoreStatus on the secondary window without duplicating
             // the startup warning notification toast.
@@ -407,7 +407,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
 
         // Held until this task ends, which is after the window has closed.
         let _close_subscription = cx.update(|cx| {
-            report_window_closed(cx, window_handle.into(), primary_window_id, close_cmd)
+            report_window_closed(cx, window_handle, primary_window_id, close_cmd)
         });
 
         // Monitor background OS keychain probe, inform the UI of the
