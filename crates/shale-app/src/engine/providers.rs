@@ -147,6 +147,8 @@ pub(super) async fn handle_save_provider_config(
     mut config: ProviderConfig,
 ) {
     let store = Arc::clone(&state.store);
+    let secrets = Arc::clone(&state.secrets);
+    let name = config.display_name.clone();
     match tokio::task::spawn_blocking(move || {
         let existing = store.list_provider_configs()?;
         // Only coalesce onto a seeded singleton default row when the caller passed
@@ -163,13 +165,30 @@ pub(super) async fn handle_save_provider_config(
         {
             config.id = matched.id;
         }
-        store.upsert_provider_config(&config)
+        store.upsert_provider_config(&config)?;
+        // The form keeps an existing key without showing it. If the keychain
+        // rejected that key earlier, it must be written now or reported.
+        Ok::<_, shale_store::StoreError>(secrets.persist_session_change(&config.keychain_account))
     })
     .await
     {
-        Ok(Ok(())) => {
+        Ok(Ok(kept_key)) => {
             state.invalidate_provider_cache();
             state.emit_providers_updated().await;
+            match kept_key {
+                Ok(()) => state.notify(
+                    NotificationLevel::Success,
+                    "Provider Saved",
+                    format!("Updated {name} settings."),
+                ),
+                Err(err) => state.notify(
+                    NotificationLevel::Error,
+                    "Keychain Error",
+                    format!(
+                        "Updated {name} settings, but the last change to its API key could not be saved and will be lost on restart: {err}"
+                    ),
+                ),
+            }
         }
         Ok(Err(err)) => {
             state.notify(
