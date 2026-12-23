@@ -181,7 +181,20 @@ ollama serve
 1. Load a model in LM Studio and enable **Local Server** on port `1234` (default).
 2. Shale detects `http://127.0.0.1:1234/v1/models` automatically, filtering out embedding models.
 3. Reasoning models that emit inline `<think>...</think>` tags (such as DeepSeek-R1 distills) are parsed incrementally across chunk boundaries (`ThinkTagSplitter`) and rendered in collapsible reasoning blocks.
-4. Some chat templates inject the opening tag, so a server without a reasoning parser streams only `reasoning...</think>answer`. On local runtimes and OpenAI-compatible endpoints, Shale recognizes this by name for models that always reason (`*-Thinking*`, DeepSeek-R1, QwQ, MiniMax-M2). For models whose reasoning can be switched off (GLM-4.7, Kimi-K2.5, DeepSeek-V3.1, Nemotron-3-Nano, Qwen3 hybrids) and for custom model aliases, pick a **Reasoning** level (Low, Med or High) in the Inspector to enable it; without a level, their reasoning appears as part of the answer. While it is enabled, text is held back until `</think>`, the end of the response, or 64 KiB, so an answer without reasoning appears all at once.
+4. Some models leave out the opening tag. If a reply starts with reasoning, see [Reasoning shown as part of the answer](#reasoning-shown-as-part-of-the-answer).
+
+### Reasoning shown as part of the answer
+
+Some chat templates inject the opening tag, so a server without a reasoning parser (LM Studio, vLLM, llama.cpp, a gateway) streams only `reasoning...</think>answer`. On local runtimes and OpenAI-compatible endpoints, Shale moves such text into the reasoning block, depending on the model name:
+
+| Model name | What to do |
+| --- | --- |
+| Always reasons: `*-Thinking*`, DeepSeek-R1, DeepSeek-Reasoner, DeepCoder, QwQ, MiniMax-M2 | Nothing. Shale recognizes the name. |
+| Reasoning can be switched off (GLM-4.7, Kimi-K2.5, DeepSeek-V3.1, Nemotron-3-Nano, Qwen3 hybrids), or a custom alias | Pick a **Reasoning** level (Low, Med or High) in the Inspector or in the assistant preset. Without a level, the reasoning appears as part of the answer. |
+| Does not use this format: `*-Instruct*`, other `*coder*` models, `llama*`, `mistral*`, `gemma*`, `phi*`, `qwen2*`, GPT, Claude, Gemini, Grok | Nothing. A level has no effect on how the reply is split. |
+
+- While Shale waits for `</think>`, it holds the text back until the tag, the end of the response, or 64 KiB. An answer without reasoning therefore appears all at once, and **Stop** drops text that is still held back. If replies no longer stream, set **Reasoning** to **Off**.
+- `</think>` ends the reasoning only at the very start of a line or directly after plain text, and only if a line break, or an answer that starts with a letter or digit, follows directly. In code, block quotes, quotations and other unclear places it stays in the answer as text, together with everything before it.
 
 ---
 
@@ -201,6 +214,7 @@ First check whether a [preset](#installing-a-preset) covers your server: Firewor
 - The server certificate must chain to a public root. Shale does not use the operating system's certificate store, so a certificate from an internal CA is rejected ([#536](https://github.com/nkmohit/shale/issues/536)).
 - If a server answers HTTP `400` or `422` and the error message names `stream_options`, `reasoning_effort`, `temperature`, or `top_p`, Shale drops the named parameter and retries. This repeats if the next response rejects another one. Each parameter is dropped at most once, so there are at most four such retries. When a message names both `temperature` and `top_p`, `top_p` is dropped first. Any other `400` or `422` is reported as an error. The same rule applies to OpenAI, OpenRouter, Ollama, and LM Studio.
 - Without `stream_options`, a server may not report token usage.
+- If the model's reasoning appears as part of the answer, see [Reasoning shown as part of the answer](#reasoning-shown-as-part-of-the-answer).
 
 ---
 

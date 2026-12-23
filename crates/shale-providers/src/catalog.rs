@@ -170,14 +170,12 @@ pub(crate) fn uses_implicit_open_think(id: &str, reasoning_requested: bool) -> b
 
 /// Think-tag models that reason in every response. `bare` is a [`bare_model`] id.
 fn always_reasons_inline(bare: &str) -> bool {
-    if bare.starts_with("claude-") || bare.starts_with("gemini-") {
-        return false;
-    }
-    if has_reasoning_disabled(bare) {
+    if reports_reasoning_separately(bare) || has_reasoning_disabled(bare) {
         return false;
     }
     [
         "think",
+        "deepcoder",
         "deepseek-r1",
         "deepseek-reasoner",
         "qwq",
@@ -188,6 +186,15 @@ fn always_reasons_inline(bare: &str) -> bool {
         || bare
             .split(|c: char| !c.is_ascii_alphanumeric())
             .any(|segment| segment == "r1")
+}
+
+/// Hosted families that never put reasoning into the text, also under gateway
+/// aliases such as `gpt-5-thinking`. `bare` is a [`bare_model`] id.
+fn reports_reasoning_separately(bare: &str) -> bool {
+    ["gpt-", "chatgpt-", "claude-", "gemini-", "grok-"]
+        .iter()
+        .any(|prefix| bare.starts_with(prefix))
+        || is_openai_reasoning_model(bare)
 }
 
 /// Returns `true` for served names such as `qwen3-8b-nothink`.
@@ -201,11 +208,6 @@ fn has_reasoning_disabled(bare: &str) -> bool {
 /// they report reasoning in another format. `bare` is a [`bare_model`] id.
 fn never_omits_open_think(bare: &str) -> bool {
     const PLAIN_PREFIXES: &[&str] = &[
-        "gpt-",
-        "chatgpt-",
-        "claude-",
-        "gemini-",
-        "grok-",
         "llama",
         "meta-llama",
         "codellama",
@@ -225,7 +227,7 @@ fn never_omits_open_think(bare: &str) -> bool {
     // The 2507 update split Qwen3 into Thinking and Instruct models, and some
     // hosts drop `Instruct` from the id (`qwen3-235b-a22b-2507`).
     let is_qwen3_instruct = bare.starts_with("qwen3") && bare.contains("2507");
-    is_openai_reasoning_model(bare)
+    reports_reasoning_separately(bare)
         || is_qwen3_instruct
         || has_reasoning_disabled(bare)
         || bare.contains("instruct")

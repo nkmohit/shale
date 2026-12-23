@@ -374,6 +374,7 @@ mod tests {
         let hold_ms = hold.as_millis() as u64;
         assert!(latency.total_ms - latency.ttft_ms >= hold_ms, "{latency:?}");
         // 100 tokens over at least 200 ms.
+        assert!(latency.tokens_per_sec > 0.0, "{latency:?}");
         assert!(latency.tokens_per_sec <= 500.0, "{latency:?}");
     }
 

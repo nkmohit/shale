@@ -458,72 +458,215 @@ enum CloseTagRole {
 
 /// Classifies the first `</think>` of a response from the text around it.
 ///
-/// Models put the closing tag on its own line, directly after a sentence, or
-/// directly after other text and before a line break. Anything else (code,
-/// quotes, mid-sentence, or a line that ends with the tag as a separate word)
-/// reads as a mention and stays visible: showing reasoning is a smaller fault
-/// than hiding part of an answer.
+/// One rule decides. The tag ends reasoning only if both of these hold:
+///
+/// 1. It stands at the very start of a line, or directly after the last
+///    character of a line of plain text (not code, a block quote, or an open
+///    quotation).
+/// 2. A line break, the end of the response, or a letter or digit of the answer
+///    follows directly. After text that does not end a sentence, only a line
+///    break counts.
+///
+/// Anything else stays visible as text, because showing reasoning is a smaller
+/// fault than hiding part of an answer.
 fn close_tag_role(before: &str, after: &str, at_end: bool) -> CloseTagRole {
     let line_start = before.rfind('\n').map_or(0, |pos| pos + 1);
     let (previous_lines, line) = before.split_at(line_start);
 
-    let in_code_span = line.matches('`').count() % 2 == 1;
-    if in_code_span || ends_inside_code_fence(previous_lines) {
-        return CloseTagRole::Literal;
-    }
-    if !line.trim().is_empty() {
-        if line.ends_with(['.', '!', '?', '…', '。', '！', '？']) {
-            return CloseTagRole::Delimiter;
-        }
-        if line.ends_with(char::is_whitespace) {
+    let after_text = !line.is_empty();
+    if after_text {
+        let block = BlockLine::parse(line);
+        if block.is_indented_code || block.quote_depth > 0 || line.ends_with(char::is_whitespace) {
             return CloseTagRole::Literal;
         }
-        return match after.chars().next() {
-            Some('\n' | '\r') => CloseTagRole::Delimiter,
-            None if !at_end => CloseTagRole::Undecided,
-            _ => CloseTagRole::Literal,
-        };
     }
-    // Four spaces or a tab make an indented code block.
-    if line.starts_with("    ") || line.contains('\t') {
+    // The tag belongs to its line: "~~~</think>" does not close a fence.
+    let tagged_line = format!("{line}{CLOSE_TAG}");
+    let lines = || previous_lines.lines().chain([tagged_line.as_str()]);
+    if ends_inside_code_fence(lines(), true)
+        || ends_inside_code_fence(lines(), false)
+        || ends_inside_span(current_paragraph(before))
+    {
         return CloseTagRole::Literal;
     }
+
     let no_reasoning = before.trim().is_empty();
+    let sentence_ended = line.ends_with(['.', '!', '?', '…', '。', '！', '？']);
     match after.chars().next() {
         Some('\n' | '\r') => CloseTagRole::Delimiter,
-        // "</think> is the closing tag" is prose that starts a line.
-        Some(next) if no_reasoning || next.is_whitespace() => CloseTagRole::Literal,
-        Some(_) => CloseTagRole::Delimiter,
         None if !at_end => CloseTagRole::Undecided,
-        // A response of only `</think>` has nothing to hide.
-        None if no_reasoning => CloseTagRole::Literal,
+        // "</think>" alone has nothing to hide, and "</think>is" is prose.
+        _ if no_reasoning => CloseTagRole::Literal,
+        _ if after_text && !sentence_ended => CloseTagRole::Literal,
         None => CloseTagRole::Delimiter,
+        Some(next) if next.is_alphanumeric() => CloseTagRole::Delimiter,
+        Some(_) => CloseTagRole::Literal,
     }
 }
 
-/// Returns `true` when `text` (whole lines) leaves a Markdown code fence open.
-fn ends_inside_code_fence(text: &str) -> bool {
-    let mut open_fence: Option<(char, usize)> = None;
-    for line in text.lines().map(str::trim) {
-        let Some(marker) = line.chars().next().filter(|c| matches!(c, '`' | '~')) else {
-            continue;
+/// A Markdown line without its block quote and list markers.
+#[derive(Debug, Clone, Copy)]
+struct BlockLine<'a> {
+    /// The line after all markers and indentation.
+    content: &'a str,
+    /// Bytes before `content`.
+    indent: usize,
+    quote_depth: usize,
+    is_list_item: bool,
+    /// Indented far enough, somewhere among the markers, to be a code block.
+    is_indented_code: bool,
+}
+
+impl<'a> BlockLine<'a> {
+    fn parse(line: &'a str) -> Self {
+        let mut block = Self {
+            content: line,
+            indent: 0,
+            quote_depth: 0,
+            is_list_item: false,
+            is_indented_code: false,
         };
-        let info = line.trim_start_matches(marker);
-        let marker_len = line.len() - info.len();
-        match open_fence {
-            Some((open_marker, open_len)) => {
-                if marker == open_marker && marker_len >= open_len && info.is_empty() {
+        loop {
+            let content = block.content.trim_start_matches([' ', '\t']);
+            let gap = &block.content[..block.content.len() - content.len()];
+            block.is_indented_code |= gap.len() >= 4 || gap.contains('\t');
+            let rest = if let Some(rest) = content.strip_prefix('>') {
+                block.quote_depth += 1;
+                rest
+            } else if let Some(rest) = strip_list_marker(content) {
+                block.is_list_item = true;
+                rest
+            } else {
+                block.content = content;
+                block.indent = line.len() - content.len();
+                return block;
+            };
+            // One space belongs to the marker itself.
+            block.content = rest.strip_prefix(' ').unwrap_or(rest);
+        }
+    }
+}
+
+/// Removes a leading `-`, `*`, `+`, `1.` or `1)` that starts a list item.
+fn strip_list_marker(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix(['-', '*', '+']).or_else(|| {
+        let after_digits = text.trim_start_matches(|c: char| c.is_ascii_digit());
+        (after_digits.len() < text.len())
+            .then(|| after_digits.strip_prefix(['.', ')']))
+            .flatten()
+    })?;
+    (rest.is_empty() || rest.starts_with([' ', '\t'])).then_some(rest)
+}
+
+/// Length and character of the code fence marker that starts `content`.
+fn fence_marker(content: &str) -> Option<(char, usize)> {
+    let marker = content.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let len = content.len() - content.trim_start_matches(marker).len();
+    (len >= 3).then_some((marker, len))
+}
+
+/// Returns `true` when `lines` leave a Markdown code fence open.
+///
+/// In Markdown, a fence also ends with the list item or block quote that holds
+/// it (`ends_with_container`). Models often forget to indent or quote the code,
+/// so callers check both readings.
+fn ends_inside_code_fence<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    ends_with_container: bool,
+) -> bool {
+    let mut open_fence: Option<(char, usize, BlockLine<'a>)> = None;
+    for line in lines {
+        if let Some((marker, len, opener)) = open_fence {
+            // Only the quote markers of the opener are not part of the code.
+            let mut code = line.trim_start();
+            let mut quote_depth = 0;
+            while quote_depth < opener.quote_depth
+                && let Some(rest) = code.strip_prefix('>')
+            {
+                code = rest.trim_start();
+                quote_depth += 1;
+            }
+            let left_container = quote_depth < opener.quote_depth
+                || (!code.is_empty() && line.len() - code.len() < opener.indent);
+            if !(ends_with_container && left_container) {
+                let closes = fence_marker(code).is_some_and(|(close_marker, close_len)| {
+                    close_marker == marker
+                        && close_len >= len
+                        && code[close_len..].trim().is_empty()
+                });
+                if closes {
                     open_fence = None;
                 }
+                continue;
             }
+            open_fence = None;
+        }
+        let block = BlockLine::parse(line);
+        if let Some((marker, len)) = fence_marker(block.content) {
             // A backtick in the info string means an inline span such as ```x```.
-            None if marker_len >= 3 && !(marker == '`' && info.contains('`')) => {
-                open_fence = Some((marker, marker_len));
+            if marker == '~' || !block.content[len..].contains('`') {
+                open_fence = Some((marker, len, block));
             }
-            None => {}
         }
     }
     open_fence.is_some()
+}
+
+/// Returns the last line of `text` with the lines above it that belong to the
+/// same paragraph. The line is empty if `text` ends with a line break.
+fn current_paragraph(text: &str) -> &str {
+    let mut start = text.rfind('\n').map_or(0, |pos| pos + 1);
+    let mut below = &text[start..];
+    for previous in text[..start].split_inclusive('\n').rev() {
+        let block = BlockLine::parse(previous);
+        if BlockLine::parse(below).is_list_item
+            || block.content.trim().is_empty()
+            || fence_marker(block.content).is_some()
+        {
+            break;
+        }
+        start -= previous.len();
+        below = previous;
+    }
+    &text[start..]
+}
+
+/// Returns `true` when `paragraph` ends inside an inline code span or a
+/// quotation, or has an unmatched delimiter that may have opened one.
+fn ends_inside_span(paragraph: &str) -> bool {
+    let mut open_backticks: Option<usize> = None;
+    let mut closing_quote: Option<char> = None;
+    let mut rest = paragraph;
+    while let Some(c) = rest.chars().next() {
+        let mut len = c.len_utf8();
+        if c == '`' {
+            len = rest.len() - rest.trim_start_matches('`').len();
+            match open_backticks {
+                None => open_backticks = Some(len),
+                Some(open) if open == len => open_backticks = None,
+                Some(_) => {}
+            }
+        } else if open_backticks.is_none() {
+            if c == '\\' {
+                // An escaped character opens nothing.
+                len += rest[len..].chars().next().map_or(0, char::len_utf8);
+            } else if closing_quote == Some(c) {
+                closing_quote = None;
+            } else if closing_quote.is_none() {
+                closing_quote = match c {
+                    '"' => Some('"'),
+                    '“' => Some('”'),
+                    '„' => Some('“'),
+                    '«' => Some('»'),
+                    '「' => Some('」'),
+                    '『' => Some('』'),
+                    _ => None,
+                };
+            }
+        }
+        rest = &rest[len..];
+    }
+    open_backticks.is_some() || closing_quote.is_some()
 }
 
 /// Length of the longest proper suffix of `text` that is a prefix of `tag`.
@@ -768,6 +911,22 @@ mod tests {
                 "Try `x`:\n```rust\nlet x = 1;\n```\nGood.\n",
                 "Use `</think>`.",
             ),
+            (
+                "1. Add.\n2. It is 42.</think>\n\n42",
+                "1. Add.\n2. It is 42.",
+                "42",
+            ),
+            ("- It is 42</think>\n42", "- It is 42", "42"),
+            (
+                "1. Try:\n   ```sh\n   ls\n   ```\n\nGood.</think>\n\nRun `ls`.",
+                "1. Try:\n   ```sh\n   ls\n   ```\n\nGood.",
+                "Run `ls`.",
+            ),
+            (
+                "> ```\n> a\n> ```\n\nThe \"a\" and ``b`` fit.\n</think>\n\nYes",
+                "> ```\n> a\n> ```\n\nThe \"a\" and ``b`` fit.\n",
+                "Yes",
+            ),
             // A complete leading block behaves as it does without the option.
             ("<think>\nPlan.\n</think>\n\nDone", "Plan.\n", "Done"),
         ] {
@@ -795,6 +954,42 @@ mod tests {
             "It ends in x</think>",
             "</think> is the closing tag.",
             "</think>",
+            // A fence that opens on a list item line, indented or not.
+            "1. ```text\n   step 1\n   </think>\n   ```\nDone.",
+            "- ```text\n  step 1.</think>\n  ```\nDone.",
+            "1. ```text\nstep 1\n</think>\n```\nDone.",
+            "1. ```text\nstep 1.</think>\n```\nDone.",
+            "- a\n    - ```\n      step 1.</think>\n      ```\nDone.",
+            // Indented code, with the tag after text.
+            "Example:\n\n    step 1\n    step two</think>\n\nDone.",
+            "Example:\n\n    step two.</think>\n\nDone.",
+            "Example:\n\n\tstep two.</think>\n\nDone.",
+            "-     step two.</think>\n\nDone.",
+            // A block quote, with and without a fence.
+            "> ```\n> step 1.</think>\n> ```\nDone.",
+            "> ```\n> step 1\n> </think>\n> ```\nDone.",
+            "> step 1.</think>\n\nDone.",
+            "- > step 1</think>\n\nDone.",
+            // The quote ends the first fence, so the second one is open.
+            "> ```\n> a\n```\nstep 1.</think>\n```\nDone.",
+            "~~~\nstep 1\n~~~</think>\n~~~\nDone.",
+            // Code spans.
+            "Use ``a.</think>`` here.",
+            "``a.</think>``",
+            "``a ` b.</think>\n`` ends it.",
+            "Use `a\nb.</think>\nc` here.",
+            "Use `a\n</think>\nc` here.",
+            // Quotations.
+            "\"Done.</think>\"",
+            "'Done.</think>'",
+            "“Done.</think>”",
+            "It prints \"Done.</think>\nAnswer\".",
+            "It prints “Done.\n</think>\nAnswer”.",
+            // Emphasis, brackets, and prose that goes on after the tag.
+            "**Done.</think>**",
+            "It ends the block (a.</think>).",
+            "| a.</think> | b |",
+            "Stop at\n</think>, then parse.",
             "Wrap it in <think>\nstep 1\n</think>\ntags.",
             "Plain answer, 1 < 2, ending in </thi",
             "  \n<p>hello</p>",

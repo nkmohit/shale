@@ -1334,6 +1334,8 @@ mod tests {
             ("deepseek-r1-distill-llama-70b", true, true),
             ("MiniMaxAI/MiniMax-M2", true, true),
             ("moonshotai/Kimi-K2-Thinking", true, true),
+            // Its template always opens the block, unlike other coder models.
+            ("agentica-org/DeepCoder-14B-Preview", true, true),
             // Reasoning can be off on the server, so the name is not enough.
             ("zai-org/GLM-4.7", false, true),
             ("moonshotai/Kimi-K2.5", false, true),
@@ -1344,11 +1346,14 @@ mod tests {
             // Never held back, even with a level left over from another model.
             ("qwen/qwen3-235b-a22b-2507", false, false),
             ("Qwen/Qwen3-Coder-30B-A3B-Instruct", false, false),
+            ("qwen3-coder:30b", false, false),
             ("qwen3-8b-nothink", false, false),
             ("llama3.2", false, false),
             ("llama-3.3-70b-versatile", false, false),
             ("mistral-large-latest", false, false),
             ("openai/gpt-5", false, false),
+            ("gpt-5-thinking", false, false),
+            ("grok-4-thinking", false, false),
             ("o3", false, false),
             ("anthropic/claude-sonnet-4", false, false),
             ("anthropic/claude-3.7-sonnet:thinking", false, false),
