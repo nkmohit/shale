@@ -169,9 +169,13 @@ async fn openrouter_reasoning_details_round_trip_across_tool_rounds() {
             assert_eq!(assistant.tool_calls.len(), 2);
             assert!(assistant.tool_calls[1].provider_state.is_none());
         }
-        // Go through JSON, as the persisted history does.
+        // Go through JSON, as the persisted tool calls do. The origin is not part
+        // of the JSON, because the database keeps it in its own column.
         let stored = serde_json::to_string(&assistant).expect("serialize");
-        history.push(serde_json::from_str(&stored).expect("deserialize"));
+        let mut loaded: Message = serde_json::from_str(&stored).expect("deserialize");
+        assert_eq!(loaded.reasoning_origin, None);
+        loaded.reasoning_origin = assistant.reasoning_origin;
+        history.push(loaded);
     }
     // Another model must not receive this model's signed blocks.
     run_round(&base, kind, "google/gemini-3-pro-preview", &history).await;
