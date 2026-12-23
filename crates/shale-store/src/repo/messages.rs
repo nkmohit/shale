@@ -142,8 +142,8 @@ pub(crate) fn insert_message_tx(conn: &Connection, m: &Message) -> StoreResult<(
         "INSERT INTO messages (id, conversation_id, parent_id, role, content, reasoning, model_id,
              provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json,
              created_at, status, usage_input_tokens, usage_output_tokens, usage_reasoning_tokens,
-             usage_cached_tokens, usage_cache_creation_tokens)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+             usage_cached_tokens, usage_cache_creation_tokens, generated_images)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
     )?
     .execute(params![
         m.id.to_string(),
@@ -166,6 +166,7 @@ pub(crate) fn insert_message_tx(conn: &Connection, m: &Message) -> StoreResult<(
         reason_tok,
         cache_tok,
         cache_create_tok,
+        i64::try_from(m.generated_image_count()).unwrap_or(i64::MAX),
     ])?;
     Ok(())
 }
@@ -236,7 +237,7 @@ impl Store {
                          latency_json = ?9, status_json = ?10, status = ?11,
                          usage_input_tokens = ?12, usage_output_tokens = ?13,
                          usage_reasoning_tokens = ?14, usage_cached_tokens = ?15,
-                         usage_cache_creation_tokens = ?16
+                         usage_cache_creation_tokens = ?16, generated_images = ?17
                      WHERE id = ?1",
                 )?
                 .execute(params![
@@ -256,6 +257,7 @@ impl Store {
                     reason_tok,
                     cache_tok,
                     cache_create_tok,
+                    i64::try_from(m.generated_image_count()).unwrap_or(i64::MAX),
                 ])?;
             expect_one(n, "message", m.id)
         })

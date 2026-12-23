@@ -635,6 +635,8 @@ pub enum AppCommand {
     },
     /// Exports an artifact revision's raw content to a file on disk off the UI thread.
     ExportArtifact { filename: String, content: String },
+    /// Saves a generated image to the export folder off the UI thread.
+    SaveImage { attachment: Box<Attachment> },
     /// Imports a ChatGPT `conversations.json` archive into the local SQLite database.
     ImportChatGpt { source_path: String },
     /// Auto-detects and imports any supported 8-format chat archive.
@@ -759,6 +761,12 @@ pub enum CoreEvent {
         text_delta: String,
         reasoning_delta: Option<String>,
     },
+    /// An assistant message received a generated image.
+    MessageAttachmentAdded {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        attachment: Box<Attachment>,
+    },
     /// Streaming finished (completed or cancelled) with final metrics.
     StreamFinished {
         conversation_id: ConversationId,
@@ -781,6 +789,12 @@ pub enum CoreEvent {
         column_index: usize,
         text_delta: String,
         reasoning_delta: Option<String>,
+    },
+    /// One column of an arena session received a generated image.
+    ArenaAttachmentAdded {
+        session_id: ArenaSessionId,
+        column_index: usize,
+        attachment: Box<Attachment>,
     },
     /// One column of an arena session finished streaming.
     ArenaColumnFinished {

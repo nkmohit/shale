@@ -77,8 +77,8 @@ pub use mcp::{
     ToolApprovalState, ToolCallOutput, ToolCallRecord, USER_CANCELLED_REASON,
 };
 pub use mention::{
-    MentionCategory, MentionTrigger, decode_base64_utf8, encode_base64, parse_mention_trigger,
-    strip_mention_trigger,
+    MentionCategory, MentionTrigger, decode_base64, decode_base64_utf8, encode_base64,
+    parse_mention_trigger, strip_mention_trigger,
 };
 pub use mermaid::{
     DiagramKind, EdgeStyle, FlowDirection, LayoutEdge, LayoutGraph, LayoutNode, LayoutPoint,
@@ -96,7 +96,8 @@ pub use provider::{
     DEFAULT_GOOGLE_MODEL_ID, DEFAULT_LOCAL_MODEL_ID, DEFAULT_MODEL_ID, DEFAULT_OPENAI_MODEL_ID,
     DEFAULT_QUICK_ASK_MODEL_ID, ModelInfo, ModelParams, ModelPricing, ProviderConfig, ProviderKind,
     ReasoningEffort, ResponseLatency, SecretKey, SecretStore, TokenUsage, builtin_model_catalog,
-    default_model_pricing, estimate_cost_for_model,
+    default_image_price_usd, default_model_pricing, estimate_cost_for_model,
+    estimate_cost_with_images, is_image_generation_model,
 };
 pub use theme::{
     LayoutTokens, RgbaColor, ShaleThemeTokens, SyntaxColors, ThemeAppearance, TypographyTokens,

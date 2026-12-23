@@ -321,6 +321,7 @@ fn preset_model_for(
         supports_vision,
         supports_tools,
         supports_reasoning,
+        supports_image_output: false,
         pricing,
     }
 }

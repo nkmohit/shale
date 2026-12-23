@@ -3,7 +3,7 @@
 //! Supports `OpenAi`, `OpenRouter`, `OpenAiCompatible`, `Ollama` (with `/v1`
 //! path normalization and `/api/tags` model discovery), and `LmStudio`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,13 +15,13 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use shale_core::provider::{
     ModelInfo, ModelPricing, ProviderConfig, ProviderKind, SecretKey, TokenUsage,
-    default_model_pricing,
+    default_model_pricing, is_image_generation_model,
 };
 use shale_core::tree::{Message, Role};
 use tokio_util::sync::CancellationToken;
 
 use crate::catalog::{
-    compat_meta, emits_inline_think, is_compat_chat_model, is_openai_chat_model,
+    compat_meta, emits_inline_think, image_model, is_compat_chat_model, is_openai_chat_model,
     is_openai_reasoning_model, local_model, openai_meta,
 };
 use crate::convert::{
@@ -35,6 +35,7 @@ use crate::http::{
     build_provider_clients, byte_stream, drive_sse, get_json, join_url, send_request,
     sensitive_header, validate_base_url,
 };
+use crate::images::{ImageEndpoint, generate_images};
 use crate::local_detect::{parse_lm_studio_models, parse_ollama_tags};
 use crate::sse::{SseEvent, ThinkSegment, ThinkTagSplitter};
 use crate::traits::{
@@ -454,7 +455,32 @@ impl LlmProvider for OpenAiProvider {
         let json = get_json(|| self.meta_client.get(&url).headers(headers.clone()), &ctx).await?;
         let models = match self.kind {
             ProviderKind::OpenAi => parse_openai_models(&json),
-            ProviderKind::OpenRouter => parse_openrouter_models(&json),
+            ProviderKind::OpenRouter => {
+                let mut models = parse_openrouter_models(&json);
+                // The default listing leaves out models that only output images. They
+                // are an addition to the picker, so a failure here must not hide the
+                // chat models.
+                let images_url = format!("{url}?output_modalities=image");
+                match get_json(
+                    || self.meta_client.get(&images_url).headers(headers.clone()),
+                    &ctx,
+                )
+                .await
+                {
+                    Ok(json) => {
+                        let known: HashSet<String> = models.iter().map(|m| m.id.clone()).collect();
+                        models.extend(
+                            parse_openrouter_models(&json)
+                                .into_iter()
+                                .filter(|m| m.supports_image_output && !known.contains(&m.id)),
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "could not list OpenRouter image models");
+                    }
+                }
+                models
+            }
             ProviderKind::LmStudio => parse_lm_studio_models(&json),
             ProviderKind::Ollama => parse_ollama_v1_models(&json),
             _ => parse_compat_models(self.kind, &json),
@@ -468,6 +494,22 @@ impl LlmProvider for OpenAiProvider {
         cancel: CancellationToken,
     ) -> Result<PartStream, ProviderError> {
         self.require_key_if_needed(false)?;
+        if req.wants_image_output() {
+            return generate_images(
+                ImageEndpoint {
+                    client: &self.stream_client,
+                    api_base: &self.api_base(),
+                    headers: self.build_headers(false)?,
+                    ctx: ReqCtx {
+                        label: self.label(),
+                        secret: self.api_key.as_ref(),
+                    },
+                },
+                &req,
+                &cancel,
+            )
+            .await;
+        }
         let url = join_url(&self.api_base(), "chat/completions");
         let headers = self.build_headers(true)?;
         let ctx = ReqCtx {
@@ -1022,6 +1064,9 @@ fn parse_openai_models(json: &Value) -> Vec<ModelInfo> {
         .iter()
         .filter_map(|item| {
             let id = item.get("id").and_then(Value::as_str)?.trim();
+            if is_image_generation_model(id) {
+                return Some(image_model(ProviderKind::OpenAi, id, id));
+            }
             if !is_openai_chat_model(id) {
                 return None;
             }
@@ -1043,6 +1088,7 @@ fn parse_openai_models(json: &Value) -> Vec<ModelInfo> {
                 supports_vision: m.vision,
                 supports_tools: true,
                 supports_reasoning: m.reasoning,
+                supports_image_output: false,
                 pricing: default_model_pricing(id),
             })
         })
@@ -1088,6 +1134,17 @@ fn parse_openrouter_models(json: &Value) -> Vec<ModelInfo> {
                     arr.iter()
                         .any(|m| m.as_str().is_some_and(|s| s.eq_ignore_ascii_case("image")))
                 });
+            // Routers such as `openrouter/auto` list every modality they can reach but
+            // are chat models.
+            let supports_image_output = !id.starts_with("openrouter/")
+                && item
+                    .get("architecture")
+                    .and_then(|a| a.get("output_modalities"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .any(|m| m.as_str().is_some_and(|s| s.eq_ignore_ascii_case("image")))
+                    });
             let supported_params = item.get("supported_parameters").and_then(Value::as_array);
             let supports_tools = supported_params
                 .is_none_or(|arr| arr.iter().any(|p| p.as_str().is_some_and(|s| s == "tools")));
@@ -1108,6 +1165,7 @@ fn parse_openrouter_models(json: &Value) -> Vec<ModelInfo> {
                 supports_vision,
                 supports_tools,
                 supports_reasoning,
+                supports_image_output,
                 pricing,
             })
         })
@@ -1178,6 +1236,24 @@ fn parse_compat_models(kind: ProviderKind, json: &Value) -> Vec<ModelInfo> {
         .iter()
         .filter_map(|item| {
             let id = item.get("id").and_then(Value::as_str)?.trim();
+            let display_name = item
+                .get("display_name")
+                .or_else(|| item.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id)
+                .to_owned();
+            // Together labels image models with `type: "image"`; other servers only
+            // give an id.
+            let is_image = match item.get("type").and_then(Value::as_str) {
+                Some(ty) if ty.eq_ignore_ascii_case("image") => true,
+                Some(ty) if ty.eq_ignore_ascii_case("chat") => false,
+                _ => is_image_generation_model(id),
+            };
+            if is_image && !id.is_empty() {
+                return Some(image_model(kind, id, &display_name));
+            }
             if id.is_empty() || !is_compat_chat_model(id) {
                 return None;
             }
@@ -1196,14 +1272,6 @@ fn parse_compat_models(kind: ProviderKind, json: &Value) -> Vec<ModelInfo> {
             {
                 return None;
             }
-            let display_name = item
-                .get("display_name")
-                .or_else(|| item.get("name"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(id)
-                .to_owned();
             let m = compat_meta(id);
             let context_window = positive_u32_field(
                 item,
@@ -1234,6 +1302,7 @@ fn parse_compat_models(kind: ProviderKind, json: &Value) -> Vec<ModelInfo> {
                 supports_vision,
                 supports_tools,
                 supports_reasoning: m.reasoning,
+                supports_image_output: false,
                 pricing: if kind.is_local() {
                     Some(ModelPricing::free())
                 } else {

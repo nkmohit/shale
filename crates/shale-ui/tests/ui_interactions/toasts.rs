@@ -250,6 +250,7 @@ fn settings_refresh_models_toast_resolves_on_models_updated_and_on_error(cx: &mu
                 supports_vision: false,
                 supports_tools: true,
                 supports_reasoning: false,
+                supports_image_output: false,
                 pricing: None,
             })
             .collect();

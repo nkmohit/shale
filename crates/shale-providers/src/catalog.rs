@@ -2,6 +2,7 @@
 
 use shale_core::provider::{
     ModelInfo, ModelPricing, ProviderKind, builtin_model_catalog, default_model_pricing,
+    is_image_generation_model,
 };
 
 use crate::convert::bare_model;
@@ -123,6 +124,29 @@ pub(crate) fn is_compat_chat_model(id: &str) -> bool {
         "e5-",
     ];
     !EXCLUDE.iter().any(|x| lower.contains(x))
+}
+
+/// Builds the listing entry for a model served by `/images/generations`.
+///
+/// Image endpoints take one text prompt, so the entry offers no tools, vision
+/// input, or reasoning. The token limits are only used for the context gauge.
+pub(crate) fn image_model(kind: ProviderKind, id: &str, display_name: &str) -> ModelInfo {
+    ModelInfo {
+        id: id.to_owned(),
+        provider_kind: kind,
+        display_name: display_name.to_owned(),
+        context_window: 32_000,
+        max_output_tokens: 8_192,
+        supports_vision: false,
+        supports_tools: false,
+        supports_reasoning: false,
+        supports_image_output: true,
+        pricing: if kind.is_local() {
+            Some(ModelPricing::free())
+        } else {
+            default_model_pricing(id)
+        },
+    }
 }
 
 /// Returns `true` when `id` belongs to a model family known to emit inline
@@ -419,6 +443,7 @@ pub(crate) fn anthropic_model(id: &str, display_name: &str) -> ModelInfo {
         supports_vision: true,
         supports_tools: true,
         supports_reasoning: anthropic_supports_thinking(id),
+        supports_image_output: false,
         pricing: default_model_pricing(id),
     }
 }
@@ -504,6 +529,7 @@ pub(crate) fn local_model(kind: ProviderKind, id: &str, context_window: Option<u
         supports_vision: vision,
         supports_tools: true,
         supports_reasoning: reasoning,
+        supports_image_output: is_image_generation_model(id),
         pricing: Some(ModelPricing::free()),
     }
 }

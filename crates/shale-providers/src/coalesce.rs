@@ -14,7 +14,9 @@ use futures::{Stream, StreamExt};
 use serde_json::Value;
 use shale_core::provider::{
     ModelPricing, ProviderKind, ResponseLatency, TokenUsage, estimate_cost_for_model,
+    estimate_cost_with_images,
 };
+use shale_core::tree::Attachment;
 
 use crate::error::ProviderError;
 use crate::traits::{FinishReason, PartStream, StreamPart};
@@ -103,6 +105,8 @@ pub enum CoalescedEvent {
         arguments: Value,
         provider_state: Option<Value>,
     },
+    /// A generated image (flushed immediately after any preceding text).
+    Image(Box<Attachment>),
     /// Token usage update (flushed immediately after any preceding text).
     Usage(TokenUsage),
     /// Stream completion with final usage, latency, and estimated USD cost.
@@ -122,6 +126,7 @@ struct CoalesceState {
     timer_active: bool,
     ttft_ms: Option<u64>,
     last_usage: Option<TokenUsage>,
+    image_count: u64,
     ready: VecDeque<Result<CoalescedEvent, ProviderError>>,
     done: bool,
 }
@@ -171,6 +176,15 @@ impl CoalesceState {
 
     fn estimate_cost(&self, usage: Option<TokenUsage>) -> Option<f64> {
         let usage = usage?;
+        if self.image_count > 0 {
+            // The configured pricing is a text token rate and does not cover images.
+            return estimate_cost_with_images(
+                self.config.provider_kind,
+                &self.config.model_id,
+                &usage,
+                self.image_count,
+            );
+        }
         if let Some(pricing) = self.config.pricing {
             Some(pricing.estimate_cost_usd(&usage))
         } else {
@@ -208,6 +222,12 @@ impl CoalesceState {
                     arguments,
                     provider_state,
                 }));
+            }
+            Some(Ok(StreamPart::Image(attachment))) => {
+                self.record_first_token();
+                self.flush_pending();
+                self.image_count = self.image_count.saturating_add(1);
+                self.ready.push_back(Ok(CoalescedEvent::Image(attachment)));
             }
             Some(Ok(StreamPart::Usage(usage))) => {
                 self.flush_pending();
@@ -255,6 +275,7 @@ pub fn coalesce_stream(inner: PartStream, config: CoalesceConfig) -> CoalescedSt
         timer_active: false,
         ttft_ms: None,
         last_usage: None,
+        image_count: 0,
         ready: VecDeque::new(),
         done: false,
     };

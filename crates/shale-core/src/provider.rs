@@ -439,6 +439,10 @@ pub struct ModelInfo {
     pub supports_vision: bool,
     pub supports_tools: bool,
     pub supports_reasoning: bool,
+    /// Whether prompts sent to this model produce images instead of (or next
+    /// to) text. Absent in catalogs written before the capability existed.
+    #[serde(default)]
+    pub supports_image_output: bool,
     pub pricing: Option<ModelPricing>,
 }
 
@@ -496,6 +500,16 @@ pub fn default_model_pricing(model_id: &str) -> Option<ModelPricing> {
 
     // Order more-specific prefixes before general prefixes.
     const TABLE: &[(&str, ModelPricing)] = &[
+        // OpenAI image models: text input and image output token rates. The image
+        // request sends text only, so the image-input rate never applies.
+        ("gpt-image-1-mini", ModelPricing::new(2.00, 8.00)),
+        ("gpt-image-1.5", ModelPricing::new(5.00, 32.00)),
+        ("gpt-image-1", ModelPricing::new(5.00, 40.00)),
+        ("gpt-image-2", ModelPricing::new(5.00, 30.00)),
+        // Gemini image models: text rates only. Images are priced per image by
+        // `default_image_price_usd`.
+        ("gemini-nano-banana", ModelPricing::new(1.50, 7.50)),
+        ("gemini-3.1-flash-image", ModelPricing::new(0.50, 3.00)),
         // OpenAI (December 2026 standard short-context rates).
         // Full ids stay ahead of family prefixes so `gpt-6.2-sol` is not billed as `gpt-5`.
         (
@@ -809,6 +823,89 @@ pub fn estimate_cost_for_model(
     default_model_pricing(model_id).map(|p| p.estimate_cost_usd(usage))
 }
 
+/// Returns `true` when `model_id` names a known image-generation family.
+///
+/// Model listings carry the capability explicitly in
+/// [`ModelInfo::supports_image_output`]. This id check fills it in for APIs that
+/// do not report modalities, and covers a saved model whose listing has not been
+/// refreshed in this session.
+#[must_use]
+pub fn is_image_generation_model(model_id: &str) -> bool {
+    let lower = model_id.trim().to_ascii_lowercase();
+    let bare = lower.rsplit('/').next().unwrap_or(&lower);
+    if bare.starts_with("gemini-") {
+        return bare.contains("-image") || bare.contains("nano-banana");
+    }
+    const PREFIXES: &[&str] = &[
+        "gpt-image",
+        "chatgpt-image",
+        "dall-e",
+        "imagen-",
+        "flux",
+        "stable-diffusion",
+        "sdxl",
+        "seedream",
+        "qwen-image",
+    ];
+    PREFIXES.iter().any(|prefix| bare.starts_with(prefix))
+}
+
+/// Published USD price of one generated image at the model's default size and
+/// quality, for models that are sold per image.
+///
+/// `gpt-image-*` models are absent because OpenAI bills them by output token.
+#[must_use]
+pub fn default_image_price_usd(model_id: &str) -> Option<f64> {
+    let lower = model_id.trim().to_ascii_lowercase();
+    let bare = lower.rsplit('/').next().unwrap_or(&lower);
+    const TABLE: &[(&str, f64)] = &[
+        ("dall-e-3", 0.04),
+        ("dall-e-2", 0.02),
+        ("gemini-nano-banana", 0.0336),
+        ("gemini-3.1-flash-lite-image", 0.0336),
+        ("gemini-3.1-flash-image", 0.067),
+        ("gemini-3-pro-image", 0.134),
+        ("gemini-2.5-flash-image", 0.039),
+    ];
+    TABLE
+        .iter()
+        .find(|(prefix, _)| matches_model_prefix(bare, prefix))
+        .map(|&(_, usd)| usd)
+}
+
+/// Estimates the USD cost of a request that returned `image_count` images.
+///
+/// Models sold per image cost `image_count` times the image price, plus their
+/// input and thinking tokens at the text rate. The output tokens that stand for
+/// the image itself are already covered by the image price. `gpt-image-*` models
+/// are billed by the tokens they report. Returns `None` when neither price is
+/// known, so the request counts as unpriced instead of `$0.00`.
+#[must_use]
+pub fn estimate_cost_with_images(
+    provider: ProviderKind,
+    model_id: &str,
+    usage: &TokenUsage,
+    image_count: u64,
+) -> Option<f64> {
+    if image_count == 0 || provider.is_local() {
+        return estimate_cost_for_model(provider, model_id, usage);
+    }
+    if let Some(per_image) = default_image_price_usd(model_id) {
+        let text_usage = TokenUsage {
+            output_tokens: usage.reasoning_tokens,
+            ..*usage
+        };
+        let text_cost =
+            default_model_pricing(model_id).map_or(0.0, |p| p.estimate_cost_usd(&text_usage));
+        return Some(per_image * image_count as f64 + text_cost);
+    }
+    let lower = model_id.trim().to_ascii_lowercase();
+    let bare = lower.rsplit('/').next().unwrap_or(&lower);
+    (bare.starts_with("gpt-image") && usage.output_tokens > 0)
+        .then(|| estimate_cost_for_model(provider, model_id, usage))
+        .flatten()
+}
+
 /// Fresh-install model. Anthropic's models overview (December 2026) recommends
 /// Claude Opus 5.5 for most workloads.
 pub const DEFAULT_MODEL_ID: &str = "claude-opus-5-5";
@@ -845,6 +942,7 @@ fn curated_model(
         supports_vision,
         supports_tools,
         supports_reasoning,
+        supports_image_output: is_image_generation_model(id),
         pricing: default_model_pricing(id)
             .or_else(|| provider_kind.is_local().then(ModelPricing::free)),
     }
@@ -930,6 +1028,16 @@ pub fn builtin_model_catalog() -> Vec<ModelInfo> {
             true,
         ),
         curated_model(
+            "gpt-image-2.6-flare",
+            ProviderKind::OpenAi,
+            "GPT Image 2.6 Flare",
+            32_000,
+            8_192,
+            false,
+            false,
+            false,
+        ),
+        curated_model(
             "gemini-4-carbon",
             ProviderKind::Google,
             "Gemini 4 Carbon",
@@ -958,6 +1066,16 @@ pub fn builtin_model_catalog() -> Vec<ModelInfo> {
             true,
             true,
             true,
+        ),
+        curated_model(
+            "gemini-nano-banana-3",
+            ProviderKind::Google,
+            "Gemini Nano Banana 3",
+            65_536,
+            32_768,
+            true,
+            false,
+            false,
         ),
         curated_model(
             "anthropic/claude-opus-5.5",
@@ -1000,6 +1118,75 @@ pub fn builtin_model_catalog() -> Vec<ModelInfo> {
             true,
         ),
     ]
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::{
+        ProviderKind, TokenUsage, builtin_model_catalog, estimate_cost_with_images,
+        is_image_generation_model,
+    };
+
+    #[test]
+    fn image_families_are_recognized_and_chat_models_are_not() {
+        for id in [
+            "gpt-image-1",
+            "openai/gpt-image-2.5-flare",
+            "dall-e-3",
+            "black-forest-labs/FLUX.1-schnell",
+            "stabilityai/stable-diffusion-xl-base-1.0",
+            "gemini-2.5-flash-image",
+            "gemini-nano-banana-3",
+        ] {
+            assert!(is_image_generation_model(id), "{id}");
+        }
+        for id in ["gpt-6.2-sol", "gemini-4-neon", "claude-opus-5-5", "llava"] {
+            assert!(!is_image_generation_model(id), "{id}");
+        }
+        assert!(
+            builtin_model_catalog()
+                .iter()
+                .filter(|m| m.supports_image_output)
+                .all(|m| matches!(m.provider_kind, ProviderKind::OpenAi | ProviderKind::Google))
+        );
+    }
+
+    #[test]
+    fn images_are_priced_per_image_or_by_reported_tokens() {
+        let none = TokenUsage::default();
+        let cost = |model: &str, usage: &TokenUsage, images| {
+            estimate_cost_with_images(ProviderKind::OpenAi, model, usage, images)
+        };
+        assert_eq!(cost("dall-e-3", &none, 2), Some(0.08));
+
+        // gpt-image bills output tokens; without a usage report the price is unknown.
+        let tokens = TokenUsage {
+            input_tokens: 1_000,
+            output_tokens: 1_000,
+            ..none
+        };
+        let gpt = cost("gpt-image-1", &tokens, 1).expect("token price");
+        assert!((gpt - 0.045).abs() < 1e-12, "{gpt}");
+        assert_eq!(cost("gpt-image-1", &none, 1), None);
+
+        // The image's own output tokens are not billed again on top of its price.
+        let gemini = TokenUsage {
+            input_tokens: 1_000,
+            output_tokens: 1_390,
+            reasoning_tokens: 100,
+            ..none
+        };
+        let pro = estimate_cost_with_images(ProviderKind::Google, "gemini-3-pro-image", &gemini, 1)
+            .expect("image price");
+        assert!((pro - (0.134 + 0.002 + 0.0012)).abs() < 1e-12, "{pro}");
+
+        // An image model that is not in either table must not borrow a chat price.
+        assert_eq!(cost("openai/gpt-5-image", &tokens, 1), None);
+        assert_eq!(
+            estimate_cost_with_images(ProviderKind::Ollama, "flux", &none, 1),
+            Some(0.0)
+        );
+    }
 }
 
 #[cfg(test)]

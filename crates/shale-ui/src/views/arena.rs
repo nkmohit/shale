@@ -34,6 +34,7 @@ use crate::theme::{
     ShalePalette, format_number, format_usd, platform_shortcut, provider_dot, tabular_mono_features,
 };
 use crate::views::ShaleRootView;
+use crate::views::generated_image::ImageOwner;
 use crate::views::rich_blocks::uuid_element_key;
 use crate::views::thread::{
     build_blockquote_style, build_markdown_style_with_typography, code_block_copy_actions,
@@ -343,8 +344,13 @@ impl ShaleRootView {
                     _ => None,
                 };
                 let is_error = error_message.is_some();
-                let can_select_or_continue =
+                let can_continue =
                     matches!(col.status, MessageStatus::Complete) && !col.content.trim().is_empty();
+                // A column that only holds an image can win, but has no text to continue from.
+                let can_pick_winner =
+                    matches!(col.status, MessageStatus::Complete) && col.has_output();
+                let images_el =
+                    self.render_generated_images(ImageOwner::ArenaColumn(sess_id, idx), cx);
                 let col_badges = badges.get(idx).copied().unwrap_or_default();
                 let is_fastest_ttft = col_badges.fastest_ttft;
                 let is_cheapest = col_badges.lowest_cost;
@@ -869,7 +875,8 @@ impl ShaleRootView {
                                         } else {
                                             md.into_any_element()
                                         }
-                                    }),
+                                    })
+                                    .when_some(images_el, |this, images| this.child(images)),
                             )
                             .child(
                                 div()
@@ -988,7 +995,7 @@ impl ShaleRootView {
                                     .outline()
                                     .xsmall()
                                     .selected(is_winner)
-                                    .disabled(!can_select_or_continue)
+                                    .disabled(!can_pick_winner)
                                     .icon(if is_winner {
                                         IconName::StarFill
                                     } else {
@@ -1006,7 +1013,7 @@ impl ShaleRootView {
                                             && s.id == sess_id
                                             && let Some(c) = s.columns.get(idx)
                                             && matches!(c.status, MessageStatus::Complete)
-                                            && !c.content.trim().is_empty()
+                                            && c.has_output()
                                         {
                                             let _ = s.pick_winner(idx);
                                             this.emit_command(AppCommand::PickArenaWinner {
@@ -1023,7 +1030,7 @@ impl ShaleRootView {
                                 )))
                                 .ghost()
                                 .xsmall()
-                                .disabled(!can_select_or_continue)
+                                .disabled(!can_continue)
                                 .label(if compact_col {
                                     "Chat →"
                                 } else {

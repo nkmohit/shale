@@ -15,7 +15,7 @@ use super::conversations::{
 };
 use super::costs::handle_update_monthly_budget;
 use super::import_export::{
-    dispatch_export_artifact, handle_export_conversation, handle_import_auto,
+    dispatch_export_artifact, dispatch_save_image, handle_export_conversation, handle_import_auto,
     handle_import_chatgpt, handle_import_external_config,
 };
 use super::knowledge::{
@@ -429,6 +429,9 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
         }
         AppCommand::ExportArtifact { filename, content } => {
             dispatch_export_artifact(state, filename, content);
+        }
+        AppCommand::SaveImage { attachment } => {
+            dispatch_save_image(state, attachment);
         }
         AppCommand::ImportChatGpt { source_path } => {
             let s = Arc::clone(state);

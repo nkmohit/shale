@@ -457,6 +457,7 @@ fn command_palette_searches_full_model_conversation_and_preset_lists(cx: &mut Te
                 supports_vision: false,
                 supports_tools: true,
                 supports_reasoning: false,
+                supports_image_output: false,
                 pricing: None,
             }
         } else {
@@ -469,6 +470,7 @@ fn command_palette_searches_full_model_conversation_and_preset_lists(cx: &mut Te
                 supports_vision: false,
                 supports_tools: true,
                 supports_reasoning: false,
+                supports_image_output: false,
                 pricing: None,
             }
         };
@@ -703,6 +705,7 @@ fn command_palette_never_duplicates_section_headers_or_leaks_provider_names(
         supports_vision: false,
         supports_tools: true,
         supports_reasoning: false,
+        supports_image_output: false,
         pricing: None,
     });
 

@@ -37,6 +37,7 @@ mod chat;
 mod composer;
 mod cost_and_inspector;
 mod helpers;
+mod images;
 mod layout_and_chrome;
 mod overlays;
 mod quick_ask;

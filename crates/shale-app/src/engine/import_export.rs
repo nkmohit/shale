@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use shale_core::{
-    ConversationId, CoreEvent, ExportFormat, ImportSummary, McpTransport, NotificationLevel,
+    Attachment, ConversationId, CoreEvent, ExportFormat, ImportSummary, McpTransport,
+    NotificationLevel,
 };
 use shale_providers::{MAX_CONFIG_IMPORT_BYTES, detect_and_import_external_config};
 use shale_store::import_chatgpt::import_chatgpt_export_with_progress_cancellable;
@@ -503,5 +504,59 @@ pub(super) fn dispatch_export_artifact(
             filename = %filename,
             "deduplicated in-flight ExportArtifact request"
         );
+    }
+}
+
+/// Writes a generated image to the export folder.
+pub(super) fn dispatch_save_image(state: &Arc<EngineState>, attachment: Box<Attachment>) {
+    let s = Arc::clone(state);
+    let export_dir_override = state.config.export_dir_override.clone();
+    let task_key = super::scheduler::BackgroundTaskKey::SaveImage(attachment.id);
+    if !state.try_spawn_background_task(task_key, move |_cancel| async move {
+        let res = tokio::task::spawn_blocking(move || {
+            let bytes = attachment
+                .data_base64
+                .as_deref()
+                .filter(|_| attachment.kind == shale_core::AttachmentKind::Image)
+                .and_then(shale_core::decode_base64)
+                .filter(|bytes| !bytes.is_empty())
+                .ok_or_else(|| "the image data is missing or damaged".to_owned())?;
+            // The extension follows the image type, never the stored name: imported
+            // chats can carry any name.
+            let extension = match attachment.mime_type.as_str() {
+                "image/png" => "png",
+                "image/jpeg" => "jpg",
+                "image/webp" => "webp",
+                "image/gif" => "gif",
+                other => return Err(format!("unsupported image type `{other}`")),
+            };
+            let stem = Path::new(&attachment.name)
+                .file_stem()
+                .map_or_else(|| "image".into(), |s| s.to_string_lossy());
+            let safe_name = shale_core::sanitize_artifact_filename(
+                &format!("{stem}.{extension}"),
+                None,
+                shale_core::ArtifactKind::Code,
+            );
+            let target = default_export_dir(export_dir_override.as_deref()).join(safe_name);
+            write_private_file_atomic(&target, &bytes).map_err(|err| err.to_string())?;
+            Ok::<_, String>(target)
+        })
+        .await
+        .unwrap_or_else(|err| Err(format!("image save task failed: {err}")));
+        match res {
+            Ok(path) => s.notify(
+                NotificationLevel::Success,
+                "Image Saved",
+                format!("Saved image to {}", path.display()),
+            ),
+            Err(err) => s.notify(
+                NotificationLevel::Error,
+                "Image Save Failed",
+                format!("Could not save image: {err}"),
+            ),
+        }
+    }) {
+        tracing::debug!("deduplicated in-flight SaveImage request");
     }
 }

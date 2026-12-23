@@ -202,6 +202,11 @@ pub(super) async fn run_arena_column(
             Some(resolved_cfg.id),
             target.provider_kind,
             &target.model_id,
+        ))
+        .with_image_output(state.is_image_output_model(
+            Some(resolved_cfg.id),
+            target.provider_kind,
+            &target.model_id,
         ));
     let started = Instant::now();
 
@@ -285,6 +290,20 @@ pub(super) async fn run_arena_column(
                     column_index,
                     text_delta: delta.text,
                     reasoning_delta: delta.reasoning,
+                });
+            }
+            Ok(CoalescedEvent::Image(attachment)) => {
+                if let Ok(mut arenas) = state.active_arenas.lock()
+                    && let Some(run) = arenas.get_mut(&session_id)
+                {
+                    let _ = run
+                        .session
+                        .push_attachment(column_index, (*attachment).clone());
+                }
+                state.emit(CoreEvent::ArenaAttachmentAdded {
+                    session_id,
+                    column_index,
+                    attachment,
                 });
             }
             Ok(CoalescedEvent::Usage(u)) => {
@@ -437,10 +456,13 @@ async fn finish_arena_column(
     let mut session_has_usage = false;
     if let Some(sess) = snapshot {
         session_has_usage = sess.columns.iter().any(|c| c.usage.is_some());
-        col_cost_meta = sess
-            .columns
-            .get(column_index)
-            .map(|c| (c.provider_kind, c.model_id.clone()));
+        col_cost_meta = sess.columns.get(column_index).map(|c| {
+            (
+                c.provider_kind,
+                c.model_id.clone(),
+                c.generated_image_count(),
+            )
+        });
         let store = Arc::clone(&state.store);
         match tokio::task::spawn_blocking(move || store.save_arena_session(&sess)).await {
             Ok(Ok(())) => {
@@ -466,9 +488,11 @@ async fn finish_arena_column(
     });
 
     if saved_ok {
-        if let (Some(col_usage), Some((provider_kind, model_id))) = (usage, col_cost_meta) {
+        if let (Some(col_usage), Some((provider_kind, model_id, image_count))) =
+            (usage, col_cost_meta)
+        {
             state
-                .record_incremental_cost(provider_kind, &model_id, col_usage, cost_usd)
+                .record_incremental_cost(provider_kind, &model_id, col_usage, image_count, cost_usd)
                 .await;
         } else if is_last_column && session_has_usage {
             state.emit_cost_summary().await;

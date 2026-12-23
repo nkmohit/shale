@@ -23,7 +23,7 @@ Shale connects directly from your machine to cloud APIs and local inference runt
 ### OpenAI
 
 - **Configuration**: Open **Settings → Providers → OpenAI**, paste your API key (saved to the OS keychain), or set `OPENAI_API_KEY` in your shell environment.
-- **Endpoints**: Streams `POST {base}/chat/completions` with `stream_options: { "include_usage": true }`. Refreshes models via `GET {base}/models` (filtering out embedding, audio, image-generation, moderation, and legacy instruct IDs).
+- **Endpoints**: Streams `POST {base}/chat/completions` with `stream_options: { "include_usage": true }`. Refreshes models via `GET {base}/models` (filtering out embedding, audio, moderation, and legacy instruct IDs). `gpt-image-*` and `dall-e-*` are listed as [image models](#image-generation).
 - **Reasoning models (`o1`, `o3`, `o4-mini`, `gpt-5*`, `gpt-6*`)**: Shale automatically switches `max_tokens` → `max_completion_tokens`, omits unsupported `temperature`/`top_p` parameters, and maps Inspector **Reasoning effort** (`low` / `medium` / `high`) to `reasoning_effort`.
 - **Cached token accounting**: `prompt_tokens_details.cached_tokens` is billed at the discounted cached rate in `ModelPricing::estimate_cost_usd`.
 
@@ -41,13 +41,35 @@ Shale connects directly from your machine to cloud APIs and local inference runt
 - **Security**: Authentication is sent strictly via the `x-goog-api-key` HTTP header—**never** as a `?key=` URL query parameter—so credentials cannot appear in proxy logs, error messages, or stack traces.
 - **Endpoints**: Streams `POST {base}/models/{model_id}:streamGenerateContent?alt=sse`.
 - **Thinking & Tool Calling**: Enables `thinkingConfig: { "includeThoughts": true, "thinkingBudget": ... }` for Gemini 2.5+ thinking models (falling back to `thinkingLevel` on Gemini 3.x / 4.x), routes `thought: true` parts to reasoning disclosures, sanitizes MCP JSON Schemas to Gemini's OpenAPI subset, and preserves `thoughtSignature` across tool loops.
-- **Model catalog**: Paginates `GET /v1beta/models?pageSize=1000`, keeping `gemini-*` models supporting `generateContent`, with a built-in fallback catalog (`gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`).
+- **Model catalog**: Paginates `GET /v1beta/models?pageSize=1000`, keeping `gemini-*` models supporting `generateContent` (including [image models](#image-generation)), with a built-in fallback catalog (`gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`).
 
 ### OpenRouter
 
 - **Configuration**: Open **Settings → Providers → OpenRouter** and add your key, or set `OPENROUTER_API_KEY`.
 - **Model & Pricing Sync**: Fetches the full catalog from `GET https://openrouter.ai/api/v1/models` off the UI thread, converting OpenRouter's per-token USD strings into Shale's per-million `ModelPricing` (and honoring `usage.cost` when returned in the stream).
 - **Keep-Alives & Attribution**: Gracefully ignores `: OPENROUTER PROCESSING` SSE comments and sends `HTTP-Referer: https://github.com/nkmohit/shale` and `X-Title: Shale`.
+
+---
+
+### Image Generation
+
+Models that produce images carry a separate capability (`ModelInfo::supports_image_output`) and an **Image** tag in the model picker. There are two ways to use one:
+
+- Select an image model. Every message then generates an image, in Chat and in Arena columns.
+- Type `/image <description>` in the composer. That one prompt goes to an image model and the selected chat model does not change. Shale uses the active provider's first image model, or the first one of another configured provider.
+
+| Provider | Request | How image models are found |
+| --- | --- | --- |
+| OpenAI, Ollama, LM Studio | `POST {base}/images/generations` | Known model families (`gpt-image-*`, `dall-e-*`, `flux*`, `stable-diffusion*`, ...) |
+| OpenAI-compatible (Together, LocalAI, ...) | `POST {base}/images/generations` | `type: "image"` in the listing, or a known family |
+| OpenRouter | `POST {base}/images/generations` | `output_modalities` from `GET {base}/models?output_modalities=image` |
+| Google Gemini | `streamGenerateContent` with `responseModalities: ["TEXT", "IMAGE"]` | `gemini-*-image*` and `gemini-nano-banana-*` |
+
+- **Input**: `/images/generations` receives the text of the latest message only. An attached image is reported as an error, and system prompts, knowledge passages, and MCP tools are not sent.
+- **Limits**: An image may be at most 20 MiB and must be PNG, JPEG, WebP, or GIF, judged by its content. A turn keeps at most 4 images.
+- **Image URLs**: A reply that links to an image is downloaded without credentials, from public hosts only. Every redirect is checked again. The configured endpoint's own origin is also allowed, so local servers can link to files they host.
+- **Storage**: Images are saved with the assistant message in SQLite. **Save image** writes a copy to the export folder.
+- **Cost**: `dall-e-*` and Gemini image models are priced per image at the default size. `gpt-image-*` models are priced by the output tokens they report. Other models count as unpriced.
 
 ---
 

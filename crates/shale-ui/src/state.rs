@@ -27,7 +27,7 @@ use shale_core::{
     ToolCallRecord, UpdateCheckStatus, builtin_model_catalog, builtin_presets,
     calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
     estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
-    extract_tree_artifacts,
+    extract_tree_artifacts, is_image_generation_model,
 };
 
 pub use shale_core::SendMode;
@@ -175,6 +175,13 @@ pub const BUILTIN_SLASH_ACTIONS: &[SlashCommand] = &[
         template: "",
     },
     SlashCommand {
+        name: "/image",
+        description: "Generate an image from a text description",
+        category: "COMMAND",
+        is_action: true,
+        template: "",
+    },
+    SlashCommand {
         name: "/system",
         description: "Edit the active thread's system prompt inline",
         category: "COMMAND",
@@ -209,7 +216,7 @@ pub const BUILTIN_SLASH_ACTIONS: &[SlashCommand] = &[
 pub enum SlashMenuItem {
     /// Reusable prompt template from [`PromptLibrary`].
     Prompt(PromptTemplate),
-    /// Built-in workspace command (`/fork`, `/arena`, `/system`, `/export`, `/theme`, `/clear`).
+    /// Built-in workspace command (`/fork`, `/arena`, `/image`, `/system`, `/export`, `/theme`, `/clear`).
     Action(SlashCommand),
 }
 
@@ -617,6 +624,8 @@ pub struct ModelPickerOption {
     pub display_name: String,
     pub is_configured: bool,
     pub status_label: &'static str,
+    /// Whether prompts sent to this model produce images.
+    pub supports_image_output: bool,
 }
 
 /// Ephemeral state for the Spotlight-style Quick Ask overlay or dedicated window.
@@ -2445,6 +2454,75 @@ impl ShaleUiState {
             .or_else(|| self.models.iter().find(|m| m.id == self.active_model_id))
     }
 
+    /// Returns `true` when prompts sent to this model produce images, according to
+    /// the loaded catalog or, when the model is not listed, its id.
+    #[must_use]
+    pub fn is_image_model(&self, provider: ProviderKind, model_id: &str) -> bool {
+        self.models
+            .iter()
+            .find(|m| m.provider_kind == provider && m.id == model_id)
+            .map_or_else(
+                || is_image_generation_model(model_id),
+                |m| m.supports_image_output,
+            )
+    }
+
+    /// Resolves which model answers `/image`: the active model when it generates
+    /// images, else the first image model of the active provider, else the first one
+    /// of any other configured provider.
+    #[must_use]
+    pub fn image_generation_target(&self) -> Option<(Option<ProviderId>, ProviderKind, String)> {
+        if self.is_image_model(self.active_provider, &self.active_model_id) {
+            return Some((
+                self.active_provider_id,
+                self.active_provider,
+                self.active_model_id.clone(),
+            ));
+        }
+        let options = self.model_picker_options();
+        let usable = || {
+            options
+                .iter()
+                .filter(|opt| opt.supports_image_output && opt.is_configured)
+        };
+        usable()
+            .find(|opt| {
+                opt.provider == self.active_provider
+                    && (self.active_provider_id.is_none()
+                        || opt.provider_id == self.active_provider_id)
+            })
+            .or_else(|| usable().next())
+            .map(|opt| (opt.provider_id, opt.provider, opt.model_id.clone()))
+    }
+
+    /// Resolves the model that regenerates `message`.
+    ///
+    /// This is the active model, except that a reply produced by an image model goes
+    /// back to that model. `/image` does not change the active model, so using it here
+    /// would answer the image prompt with text.
+    #[must_use]
+    pub fn regenerate_target(
+        &self,
+        message: &Message,
+    ) -> (Option<ProviderId>, ProviderKind, String) {
+        if let (Some(provider), Some(model_id)) = (message.provider_id, message.model_id.as_deref())
+            && self.is_image_model(provider, model_id)
+            && !self.is_image_model(self.active_provider, &self.active_model_id)
+        {
+            let provider_id = self
+                .model_picker_options()
+                .into_iter()
+                .find(|opt| opt.provider == provider && opt.model_id == model_id)
+                .and_then(|opt| opt.provider_id);
+            return (provider_id, provider, model_id.to_owned());
+        }
+        (
+            self.active_provider_id,
+            self.active_provider,
+            self.active_model_id.clone(),
+        )
+    }
+
     /// Returns a compact display label for the currently selected model.
     #[must_use]
     pub fn active_model_short_name(&self) -> String {
@@ -2858,6 +2936,32 @@ impl ShaleUiState {
                 }
                 self.push_notification(NotificationLevel::Error, "Stream error", error);
             }
+            CoreEvent::MessageAttachmentAdded {
+                conversation_id,
+                message_id,
+                attachment,
+            } => {
+                let mut token_delta: Option<(usize, usize)> = None;
+                if let Some(tree) = &mut self.active_tree
+                    && tree.conversation().id == conversation_id
+                    && let Some(msg) = tree.get_mut(message_id)
+                    && !msg.attachments.iter().any(|att| att.id == attachment.id)
+                {
+                    let before = estimate_message_tokens(msg);
+                    msg.attachments.push(*attachment);
+                    token_delta = Some((before, estimate_message_tokens(msg)));
+                }
+                if let Some((before, after)) = token_delta
+                    && let Some(ix) = self.active_row_index(message_id)
+                {
+                    let cache = self.active_path_cache.get_mut();
+                    cache.history_tokens = cache
+                        .history_tokens
+                        .saturating_sub(before)
+                        .saturating_add(after);
+                    effect.remeasure_row = Some(ix);
+                }
+            }
             CoreEvent::ArenaStarted { session } => {
                 if self.arena_slots.len() != session.columns.len()
                     || self
@@ -2902,6 +3006,17 @@ impl ShaleUiState {
                     if text_changed {
                         self.mark_arena_column_content_dirty(column_index);
                     }
+                }
+            }
+            CoreEvent::ArenaAttachmentAdded {
+                session_id,
+                column_index,
+                attachment,
+            } => {
+                if let Some(session) = &mut self.arena_session
+                    && session.id == session_id
+                {
+                    let _ = session.push_attachment(column_index, *attachment);
                 }
             }
             CoreEvent::ArenaColumnFinished {
@@ -4365,7 +4480,7 @@ impl ShaleUiState {
         }
     }
 
-    /// Returns the first configured/reachable `(provider_id, provider, model_id)` in the workspace.
+    /// Returns the first configured/reachable chat `(provider_id, provider, model_id)` in the workspace.
     #[must_use]
     pub fn first_configured_model_selection(
         &self,
@@ -4377,7 +4492,7 @@ impl ShaleUiState {
             if let Some(model) = self
                 .models_by_provider_id
                 .get(&cfg.id)
-                .and_then(|list| list.first())
+                .and_then(|list| list.iter().find(|m| !m.supports_image_output))
             {
                 return Some((Some(cfg.id), cfg.kind, model.id.clone()));
             }
@@ -4386,18 +4501,25 @@ impl ShaleUiState {
                     .discovered_runtimes
                     .iter()
                     .find(|r| r.online && r.kind == cfg.kind)
-                    .and_then(|r| r.models.first())
+                    .and_then(|r| r.models.iter().find(|m| !m.supports_image_output))
             {
                 return Some((Some(cfg.id), cfg.kind, model.id.clone()));
             }
             if cfg.kind != ProviderKind::OpenAiCompatible
-                && let Some(model) = self.models.iter().find(|m| m.provider_kind == cfg.kind)
+                && let Some(model) = self
+                    .models
+                    .iter()
+                    .find(|m| m.provider_kind == cfg.kind && !m.supports_image_output)
             {
                 return Some((Some(cfg.id), cfg.kind, model.id.clone()));
             }
         }
         for &kind in &self.configured_keys {
-            if let Some(model) = self.models.iter().find(|m| m.provider_kind == kind) {
+            if let Some(model) = self
+                .models
+                .iter()
+                .find(|m| m.provider_kind == kind && !m.supports_image_output)
+            {
                 let pid = self.providers.iter().find(|c| c.kind == kind).map(|c| c.id);
                 return Some((pid, kind, model.id.clone()));
             }
@@ -4412,6 +4534,8 @@ impl ShaleUiState {
     pub fn resolve_quick_ask_default_model(&self) -> (Option<ProviderId>, ProviderKind, String) {
         let active_pid = self.matching_active_provider_id();
         if !self.active_model_id.trim().is_empty()
+            // Quick Ask shows text only.
+            && !self.is_image_model(self.active_provider, &self.active_model_id)
             && self.is_provider_ready(active_pid, self.active_provider)
         {
             return (
@@ -4473,7 +4597,7 @@ impl ShaleUiState {
         for cfg in &self.providers {
             if let Some(list) = self.models_by_provider_id.get(&cfg.id) {
                 let is_configured = self.is_provider_ready(Some(cfg.id), cfg.kind);
-                for model in list {
+                for model in list.iter().filter(|m| !m.supports_image_output) {
                     let key = (Some(cfg.id), cfg.kind, model.id.clone());
                     if !seen.insert(key) {
                         continue;
@@ -4496,7 +4620,7 @@ impl ShaleUiState {
             }
         }
 
-        for model in &self.models {
+        for model in self.models.iter().filter(|m| !m.supports_image_output) {
             if seen_kind_model.contains(&(model.provider_kind, model.id.clone())) {
                 continue;
             }
@@ -4580,6 +4704,7 @@ impl ShaleUiState {
              provider_label: String,
              model_id: String,
              display_name: String,
+             supports_image_output: bool,
              skip_if_seen_kind: bool,
              readiness_override: Option<(bool, &'static str)>| {
                 if skip_if_seen_kind && seen_kind_model.contains(&(provider, model_id.clone())) {
@@ -4614,6 +4739,7 @@ impl ShaleUiState {
                         display_name,
                         is_configured,
                         status_label,
+                        supports_image_output,
                     });
                 }
             };
@@ -4627,6 +4753,7 @@ impl ShaleUiState {
                         cfg.display_name.clone(),
                         model.id.clone(),
                         model.display_name.clone(),
+                        model.supports_image_output,
                         false,
                         None,
                     );
@@ -4645,6 +4772,7 @@ impl ShaleUiState {
                             cfg.display_name.clone(),
                             model.id.clone(),
                             model.display_name.clone(),
+                            model.supports_image_output,
                             false,
                             Some((true, "Local · Online")),
                         );
@@ -4659,6 +4787,7 @@ impl ShaleUiState {
                         cfg.display_name.clone(),
                         model.id.clone(),
                         model.display_name.clone(),
+                        model.supports_image_output,
                         true,
                         None,
                     );
@@ -4690,6 +4819,7 @@ impl ShaleUiState {
                     provider_label.clone(),
                     model.id.clone(),
                     model.display_name.clone(),
+                    model.supports_image_output,
                     true,
                     Some((true, "Local · Online")),
                 );
@@ -4712,6 +4842,7 @@ impl ShaleUiState {
                 provider_label,
                 model.id.clone(),
                 model.display_name.clone(),
+                model.supports_image_output,
                 true,
                 None,
             );
@@ -4731,7 +4862,8 @@ impl ShaleUiState {
     }
 
     /// Filters [`Self::model_picker_options`] by whitespace-separated case-insensitive tokens,
-    /// matching model display name, model ID, provider label, or readiness status.
+    /// matching model display name, model ID, provider label, readiness status, or the word
+    /// "image" for image models.
     #[must_use]
     pub fn filtered_model_picker_options(&self, query: &str) -> Vec<ModelPickerOption> {
         let trimmed = query.trim().to_lowercase();
@@ -4753,6 +4885,7 @@ impl ShaleUiState {
                         || provider_l.contains(tok)
                         || kind_l.contains(tok)
                         || status_l.contains(tok)
+                        || (opt.supports_image_output && "image".starts_with(tok))
                 })
             })
             .collect()
@@ -4764,8 +4897,10 @@ impl ShaleUiState {
     #[must_use]
     pub fn default_arena_targets(&self) -> Vec<ArenaTarget> {
         let options = self.model_picker_options();
+        // Image models can be picked for a column but are never a default opponent.
+        let chat_options = || options.iter().filter(|opt| !opt.supports_image_output);
         let ready: Vec<&ModelPickerOption> =
-            options.iter().filter(|opt| opt.is_configured).collect();
+            chat_options().filter(|opt| opt.is_configured).collect();
 
         let mut targets: Vec<ArenaTarget> = Vec::new();
         let mut used_providers: HashSet<(Option<ProviderId>, ProviderKind, &str)> = HashSet::new();
@@ -4834,7 +4969,7 @@ impl ShaleUiState {
                     params: ModelParams::default(),
                 });
             }
-            for opt in &options {
+            for opt in chat_options() {
                 if targets.len() >= MIN_ARENA_COLUMNS {
                     break;
                 }
@@ -5476,7 +5611,7 @@ pub fn short_preset_label(name: &str) -> String {
 
 impl ShaleUiState {
     /// Filters both saved [`PromptTemplate`]s (sorted by fuzzy relevance & `use_count`)
-    /// and built-in slash action commands (`/fork`, `/arena`, `/system`, `/export`, `/theme`, `/clear`).
+    /// and built-in slash action commands (`/fork`, `/arena`, `/image`, `/system`, `/export`, `/theme`, `/clear`).
     ///
     /// Returns matches only when `draft` starts with `/` and contains no whitespace yet.
     #[must_use]
@@ -6742,6 +6877,7 @@ mod tests {
             supports_vision: false,
             supports_tools: true,
             supports_reasoning: false,
+            supports_image_output: false,
             pricing: None,
         }
     }
@@ -7062,6 +7198,7 @@ mod tests {
                 supports_vision: true,
                 supports_tools: true,
                 supports_reasoning: false,
+                supports_image_output: false,
                 pricing: None,
             }],
         );
@@ -7108,6 +7245,7 @@ mod tests {
                 supports_vision: false,
                 supports_tools: true,
                 supports_reasoning: false,
+                supports_image_output: false,
                 pricing: None,
             }],
         );
@@ -7152,6 +7290,7 @@ mod tests {
             supports_vision: false,
             supports_tools: true,
             supports_reasoning: false,
+            supports_image_output: false,
             pricing: None,
         };
 
@@ -7443,6 +7582,7 @@ mod tests {
                 supports_vision: false,
                 supports_tools: true,
                 supports_reasoning: false,
+                supports_image_output: false,
                 pricing: None,
             })
             .collect();

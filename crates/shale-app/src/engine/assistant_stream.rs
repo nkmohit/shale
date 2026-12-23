@@ -201,7 +201,12 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             }
         };
 
+        let image_output =
+            state.is_image_output_model(Some(resolved_cfg.id), provider_kind, &model_id);
+
+        // Retrieved passages would become part of the picture, not grounding for an answer.
         if use_knowledge
+            && !image_output
             && !inject_knowledge_context(
                 &state,
                 conversation_id,
@@ -269,7 +274,11 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 );
             }
 
-            let tools = state.mcp.tools();
+            let tools = if image_output {
+                Vec::new()
+            } else {
+                state.mcp.tools()
+            };
             let chat_req = ChatRequest::new(model_id.clone(), req_history, params.clone())
                 .with_tools(tools)
                 .with_replay_state(replay_state.clone())
@@ -277,7 +286,8 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     effective_provider_id,
                     provider_kind,
                     &model_id,
-                ));
+                ))
+                .with_image_output(image_output);
 
             let round_started = Instant::now();
             let part_stream = match client.stream_chat(chat_req.clone(), cancel.clone()).await {
@@ -415,6 +425,13 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                             arguments,
                             provider_state,
                         });
+                    }
+                    Ok(CoalescedEvent::Image(attachment)) => {
+                        if first_token_ms.is_none() {
+                            first_token_ms = Some(overall_started.elapsed().as_millis() as u64);
+                        }
+                        assistant_msg.attachments.push((*attachment).clone());
+                        state.record_stream_image_and_emit(conversation_id, message_id, attachment);
                     }
                     Ok(CoalescedEvent::Usage(u)) => {
                         round_usage = Some(u);

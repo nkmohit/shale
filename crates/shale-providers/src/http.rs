@@ -1209,7 +1209,7 @@ async fn read_error_body_capped(
 /// Mid-body transport errors propagate as [`ProviderError::Network`] via
 /// [`from_reqwest`]. Responses exceeding `limit` fail with an explicit
 /// [`ProviderError::Protocol`] size-limit error instead of truncating.
-async fn read_body_strict(
+pub(crate) async fn read_body_strict(
     mut resp: reqwest::Response,
     limit: usize,
     ctx: &ReqCtx<'_>,
@@ -1260,6 +1260,31 @@ pub(crate) async fn send_request<F>(
 where
     F: Fn() -> HardenedRequest,
 {
+    send_request_inner(make, ctx, cancel, false).await
+}
+
+/// Like [`send_request`], but returns a 3xx response instead of an error so the
+/// caller can validate its `Location` before following it.
+pub(crate) async fn send_request_no_redirect_error<F>(
+    make: F,
+    ctx: &ReqCtx<'_>,
+    cancel: &CancellationToken,
+) -> Result<reqwest::Response, ProviderError>
+where
+    F: Fn() -> HardenedRequest,
+{
+    send_request_inner(make, ctx, cancel, true).await
+}
+
+async fn send_request_inner<F>(
+    make: F,
+    ctx: &ReqCtx<'_>,
+    cancel: &CancellationToken,
+    accept_redirects: bool,
+) -> Result<reqwest::Response, ProviderError>
+where
+    F: Fn() -> HardenedRequest,
+{
     let max_auto_wait = Duration::from_secs(MAX_AUTO_RETRY_WAIT_SECS);
     let mut attempt: u32 = 0;
     loop {
@@ -1278,7 +1303,7 @@ where
             },
         };
         let status = resp.status();
-        if status.is_success() {
+        if status.is_success() || (accept_redirects && status.is_redirection()) {
             return Ok(resp);
         }
         let status_code = status.as_u16();
@@ -1456,9 +1481,22 @@ pub(crate) fn drive_sse<D: SseDecoder>(
     idle: Duration,
     label: &'static str,
 ) -> PartStream {
+    drive_sse_with_parser(bytes, SseParser::new(), decoder, cancel, idle, label)
+}
+
+/// [`drive_sse`] with a caller-supplied parser, for streams whose events may be
+/// larger than the default cap.
+pub(crate) fn drive_sse_with_parser<D: SseDecoder>(
+    bytes: ByteStream,
+    parser: SseParser,
+    decoder: D,
+    cancel: CancellationToken,
+    idle: Duration,
+    label: &'static str,
+) -> PartStream {
     let state = DriveState {
         bytes,
-        parser: SseParser::new(),
+        parser,
         decoder,
         cancel,
         idle,

@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use shale_core::provider::{
     ModelInfo, ProviderConfig, ProviderKind, ReasoningEffort, SecretKey, TokenUsage,
-    default_model_pricing,
+    default_model_pricing, is_image_generation_model,
 };
 use shale_core::tree::{Message, Role};
 use tokio_util::sync::CancellationToken;
@@ -29,10 +29,14 @@ use crate::convert::{
 use crate::error::{ProviderError, redact};
 use crate::http::{
     BaseUrl, DEFAULT_IDLE_TIMEOUT, HardenedClient, HttpClientPool, ReqCtx, SseDecoder,
-    build_provider_clients, byte_stream, drive_sse, get_json, join_url, send_request,
+    build_provider_clients, byte_stream, drive_sse_with_parser, get_json, join_url, send_request,
     sensitive_header, validate_base_url,
 };
-use crate::sse::SseEvent;
+use crate::images::{
+    IMAGE_REQUEST_TIMEOUT, MAX_GENERATED_IMAGES_PER_TURN, MAX_IMAGE_RESPONSE_BYTES,
+    image_from_base64,
+};
+use crate::sse::{SseEvent, SseParser};
 use crate::traits::{
     ChatRequest, FinishReason, LlmProvider, PartStream, StreamPart, finish_reason_for_turn,
 };
@@ -203,7 +207,14 @@ impl GeminiProvider {
         if let Some(max_out) = req.params.max_tokens {
             gen_cfg.insert("maxOutputTokens".into(), json!(max_out.max(1)));
         }
+        // Image models return images only when asked for the modality, and reject
+        // `thinkingConfig` and function declarations.
+        let image_output = req.wants_image_output();
+        if image_output {
+            gen_cfg.insert("responseModalities".into(), json!(["TEXT", "IMAGE"]));
+        }
         if let Some(effort) = req.params.reasoning_effort
+            && !image_output
             && gemini_supports_thinking(&req.model)
         {
             match thinking_mode {
@@ -238,7 +249,7 @@ impl GeminiProvider {
             body.insert("generationConfig".into(), Value::Object(gen_cfg));
         }
 
-        if !req.tools.is_empty() {
+        if !req.tools.is_empty() && !image_output {
             let decls: Vec<Value> = req
                 .wire_tools()
                 .map(|(wire_name, spec)| {
@@ -1042,11 +1053,24 @@ impl LlmProvider for GeminiProvider {
 
         let bytes = byte_stream(resp, self.label(), self.api_key.clone());
         let decoder = GeminiSseDecoder::new(self.api_key.clone());
-        Ok(drive_sse(
+        // A whole image arrives in one event, so image requests need a cap that fits
+        // the largest accepted image. Chat streams keep the smaller default.
+        // Nothing is streamed while the image renders, which can outlast the chat
+        // idle timeout.
+        let (parser, idle_timeout) = if req.wants_image_output() {
+            (
+                SseParser::with_max_event_bytes(MAX_IMAGE_RESPONSE_BYTES),
+                self.idle_timeout.max(IMAGE_REQUEST_TIMEOUT),
+            )
+        } else {
+            (SseParser::new(), self.idle_timeout)
+        };
+        Ok(drive_sse_with_parser(
             bytes,
+            parser,
             decoder,
             cancel,
-            self.idle_timeout,
+            idle_timeout,
             self.label(),
         ))
     }
@@ -1117,7 +1141,6 @@ fn map_gemini_model(item: GeminiModelItem) -> Option<ModelInfo> {
         "imagen",
         "veo",
         "-tts",
-        "-image",
         "live",
         "native-audio",
         "robotics",
@@ -1126,6 +1149,7 @@ fn map_gemini_model(item: GeminiModelItem) -> Option<ModelInfo> {
     if EXCLUDE.iter().any(|x| lower.contains(x)) {
         return None;
     }
+    let image_output = is_image_generation_model(id);
     let display_name = item
         .display_name
         .filter(|s| !s.trim().is_empty())
@@ -1143,10 +1167,11 @@ fn map_gemini_model(item: GeminiModelItem) -> Option<ModelInfo> {
             .filter(|&n| n > 0)
             .unwrap_or_else(|| gemini_max_output(id)),
         supports_vision: true,
-        supports_tools: !lower.starts_with("gemma-"),
+        supports_tools: !lower.starts_with("gemma-") && !image_output,
         supports_reasoning: item
             .thinking
             .unwrap_or_else(|| gemini_supports_thinking(id)),
+        supports_image_output: image_output,
         pricing: default_model_pricing(id),
     })
 }
@@ -1195,9 +1220,20 @@ struct GeminiPart {
     #[serde(default)]
     thought: Option<bool>,
     #[serde(default)]
+    inline_data: Option<GeminiInlineData>,
+    #[serde(default)]
     function_call: Option<GeminiFunctionCall>,
     #[serde(default, alias = "thought_signature")]
     thought_signature: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiInlineData {
+    #[serde(default)]
+    mime_type: String,
+    #[serde(default)]
+    data: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1246,6 +1282,7 @@ struct GeminiSseDecoder {
     finish_reason: Option<FinishReason>,
     saw_tool_calls: bool,
     tool_call_count: usize,
+    image_count: usize,
     /// Function calls held until `finishReason` is known, including when it
     /// arrives in a later SSE chunk.
     buffered_calls: Vec<PendingGeminiCall>,
@@ -1259,6 +1296,7 @@ impl GeminiSseDecoder {
             finish_reason: None,
             saw_tool_calls: false,
             tool_call_count: 0,
+            image_count: 0,
             buffered_calls: Vec::new(),
         }
     }
@@ -1370,6 +1408,16 @@ impl SseDecoder for GeminiSseDecoder {
                         } else {
                             out.push_back(StreamPart::Text(text));
                         }
+                    }
+                    // Thinking models also stream draft images, marked as thoughts.
+                    if let Some(inline) = part.inline_data
+                        && part.thought != Some(true)
+                        && inline.mime_type.starts_with("image/")
+                        && self.image_count < MAX_GENERATED_IMAGES_PER_TURN
+                    {
+                        self.image_count += 1;
+                        let attachment = image_from_base64(&inline.data, "Google Gemini")?;
+                        out.push_back(StreamPart::Image(Box::new(attachment)));
                     }
                     if let Some(fc) = part.function_call {
                         self.tool_call_count += 1;

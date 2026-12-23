@@ -103,10 +103,15 @@ pub(super) async fn collect_provider_completion(
     params: ModelParams,
     timeout: Duration,
 ) -> Option<String> {
-    let (_cfg, client) = state
+    let (cfg, client) = state
         .resolve_provider_client(provider_id, provider)
         .await
         .ok()?;
+    // An image model would answer a title or summary prompt with a billed image.
+    if state.is_image_output_model(Some(cfg.id), provider, model_id) {
+        tracing::debug!(model_id, "skipping text completion on an image model");
+        return None;
+    }
     let cancel = state.shutdown.child_token();
     let synthetic_conv = ConversationId::new();
     let user_msg = Message::user(synthetic_conv, None, prompt);

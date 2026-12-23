@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use chrono::{DateTime, Datelike, Utc};
 use shale_core::{
     CoreEvent, CostPeriod, CostSummary, Message, NotificationLevel, ProviderKind, SpendGuardrail,
-    SpendScope, SpendStatus, TokenUsage, estimate_cost_for_model,
+    SpendScope, SpendStatus, TokenUsage, estimate_cost_with_images,
 };
 
 use super::scheduler::{
@@ -323,6 +323,7 @@ impl EngineState {
         provider_kind: ProviderKind,
         model_id: &str,
         usage: TokenUsage,
+        image_count: u64,
         explicit_cost_usd: Option<f64>,
     ) {
         if model_id.is_empty() {
@@ -335,7 +336,7 @@ impl EngineState {
             .unwrap_or_default();
         let resolved_cost = explicit_cost_usd
             .filter(|usd| usd.is_finite() && *usd >= 0.0)
-            .or_else(|| estimate_cost_for_model(provider_kind, model_id, &usage));
+            .or_else(|| estimate_cost_with_images(provider_kind, model_id, &usage, image_count));
 
         let cached_event = self.cost_cache.lock().ok().and_then(|mut guard| {
             let cache = guard.as_mut()?;
@@ -373,8 +374,14 @@ impl EngineState {
             message.provider_id,
             message.model_id.as_deref(),
         ) {
-            self.record_incremental_cost(provider_kind, model_id, usage, None)
-                .await;
+            self.record_incremental_cost(
+                provider_kind,
+                model_id,
+                usage,
+                message.generated_image_count(),
+                None,
+            )
+            .await;
         }
     }
 
@@ -383,7 +390,7 @@ impl EngineState {
     /// the `messages` table. No-ops when the deleted conversation had no usage.
     pub(super) async fn remove_incremental_cost(
         self: &Arc<Self>,
-        removed: &[(DateTime<Utc>, ProviderKind, String, TokenUsage)],
+        removed: &[shale_store::DeletedUsageEntry],
     ) {
         if removed.is_empty() {
             return;
@@ -404,9 +411,9 @@ impl EngineState {
             let as_of = cache.as_of;
             for (&period, summary) in &mut cache.summaries {
                 let cutoff = period.since(as_of);
-                for (created_at, kind, model, usage) in removed {
+                for (created_at, kind, model, usage, images) in removed {
                     if cutoff.is_none_or(|c| *created_at >= c) {
-                        let cost = estimate_cost_for_model(*kind, model, usage);
+                        let cost = estimate_cost_with_images(*kind, model, usage, *images);
                         summary.remove_entry(*kind, model, *usage, cost);
                     }
                 }

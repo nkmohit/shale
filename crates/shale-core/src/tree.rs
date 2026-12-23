@@ -159,6 +159,14 @@ pub struct Attachment {
     pub data_base64: Option<String>,
 }
 
+/// Counts the image attachments in `attachments`.
+pub(crate) fn count_images(attachments: &[Attachment]) -> u64 {
+    attachments
+        .iter()
+        .filter(|att| att.kind == AttachmentKind::Image)
+        .count() as u64
+}
+
 impl fmt::Debug for Attachment {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let data_summary = self
@@ -387,6 +395,7 @@ impl Message {
     /// Estimates the USD cost for this message using its own recorded
     /// `provider_id`, `model_id`, and `usage`.
     ///
+    /// Generated images are priced per image where the model is sold that way.
     /// Returns `None` when token usage, provider/model metadata, or model
     /// pricing is unavailable.
     #[must_use]
@@ -394,7 +403,23 @@ impl Message {
         let usage = self.usage.as_ref()?;
         let provider = self.provider_id?;
         let model_id = self.model_id.as_deref()?;
-        crate::provider::estimate_cost_for_model(provider, model_id, usage)
+        crate::provider::estimate_cost_with_images(
+            provider,
+            model_id,
+            usage,
+            self.generated_image_count(),
+        )
+    }
+
+    /// Number of images the model generated in this message.
+    ///
+    /// Images on user messages are vision inputs and are not counted.
+    #[must_use]
+    pub fn generated_image_count(&self) -> u64 {
+        if self.role != Role::Assistant {
+            return 0;
+        }
+        count_images(&self.attachments)
     }
 }
 

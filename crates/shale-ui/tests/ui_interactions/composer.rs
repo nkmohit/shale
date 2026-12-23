@@ -720,6 +720,7 @@ fn composer_context_gauge_reacts_to_model_switch_and_surfaces_compact_branch_chi
         supports_vision: false,
         supports_tools: false,
         supports_reasoning: false,
+        supports_image_output: false,
         pricing: Some(shale_core::ModelPricing::free()),
     });
     // Populate enough active-path content (~9k tokens) to be healthy on 200k but >100% on 8k.

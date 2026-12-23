@@ -29,6 +29,7 @@ use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut,
     popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features,
 };
+use crate::views::generated_image::ImageOwner;
 use crate::views::rich_blocks::uuid_element_key;
 use crate::views::{ShaleRootView, approval_args, keyed_focus_handle, tool_output_preview};
 
@@ -239,6 +240,7 @@ fn render_message_row(
         reasoning_info,
         citations_info,
         tool_calls_info,
+        awaiting_image,
     ) = {
         let root = view.read(cx);
         let Some(tree) = root.state.active_tree.as_ref() else {
@@ -899,12 +901,21 @@ fn render_message_row(
                         view_regen.update(cx, |this, _cx| {
                             let use_knowledge = this.state.knowledge_rag_enabled
                                 && this.state.knowledge_folders.iter().any(|f| f.enabled);
+                            let Some((provider_id, provider, model_id)) = this
+                                .state
+                                .active_tree
+                                .as_ref()
+                                .and_then(|t| t.get(msg_id))
+                                .map(|m| this.state.regenerate_target(m))
+                            else {
+                                return;
+                            };
                             this.emit_command(AppCommand::Regenerate {
                                 conversation_id: conv_id,
                                 assistant_message_id: msg_id,
-                                provider_id: this.state.active_provider_id,
-                                provider: this.state.active_provider,
-                                model_id: this.state.active_model_id.clone(),
+                                provider_id,
+                                provider,
+                                model_id,
                                 params: this.state.model_params.clone(),
                                 use_knowledge,
                             });
@@ -1060,6 +1071,14 @@ fn render_message_row(
                 .collect()
         };
 
+        let awaiting_image = is_assistant
+            && is_streaming
+            && msg.attachments.is_empty()
+            && msg
+                .provider_id
+                .zip(msg.model_id.as_deref())
+                .is_some_and(|(provider, model_id)| root.state.is_image_model(provider, model_id));
+
         (
             conv_id,
             msg_id,
@@ -1074,8 +1093,13 @@ fn render_message_row(
             reasoning_info,
             citations_info,
             tool_calls_info,
+            awaiting_image,
         )
     };
+
+    let images_block = view.update(cx, |this, cx| {
+        this.render_generated_images(ImageOwner::Message(msg_id), cx)
+    });
 
     // Optional collapsible reasoning disclosure
     let reasoning_block = reasoning_info.map(|info| {
@@ -1413,6 +1437,15 @@ fn render_message_row(
             .when_some(reasoning_block, |this, block| this.child(block))
             .when(has_tool_calls, |this| this.child(tool_cards))
             .child(body_el)
+            .when(awaiting_image, |this| {
+                this.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(p.muted_foreground)
+                        .child("Generating image…"),
+                )
+            })
+            .when_some(images_block, |this, images| this.child(images))
             .when_some(sources_block, |this, src| this.child(src))
             .when_some(error_banner, |this, err| this.child(err))
             .child(div().pt(px(2.)).child(actions_row))

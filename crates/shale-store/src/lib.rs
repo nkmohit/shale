@@ -46,6 +46,7 @@ pub use knowledge::{
     encode_semantic_vector, extract_pdf_text, format_cited_context, normalize_f32_vector,
     quantize_embedding,
 };
+pub use repo::DeletedUsageEntry;
 pub use search::{SNIPPET_CLOSE, SNIPPET_OPEN};
 pub use secrets::{MemorySecretStore, default_secret_store};
 

@@ -8,8 +8,10 @@ use futures::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use shale_core::mcp::McpToolSpec;
-use shale_core::provider::{ModelInfo, ModelParams, ProviderKind, TokenUsage};
-use shale_core::tree::Message;
+use shale_core::provider::{
+    ModelInfo, ModelParams, ProviderKind, TokenUsage, is_image_generation_model,
+};
+use shale_core::tree::{Attachment, Message};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::ProviderError;
@@ -92,6 +94,8 @@ pub enum StreamPart {
         arguments: Value,
         provider_state: Option<Value>,
     },
+    /// A generated image, already validated against the attachment size and type limits.
+    Image(Box<Attachment>),
     /// Final (cumulative) token usage.
     Usage(TokenUsage),
     /// End of the response.
@@ -120,6 +124,9 @@ pub struct ChatRequest {
     /// `max_tokens` field on every wire request (such as Anthropic) prefer this
     /// over hardcoded family heuristics when `params.max_tokens` is unset.
     pub discovered_max_output_tokens: Option<u32>,
+    /// Whether the model catalog lists `model` as producing images
+    /// ([`ModelInfo::supports_image_output`]). `None` when the model is not listed.
+    pub image_output: Option<bool>,
 }
 
 impl ChatRequest {
@@ -134,7 +141,23 @@ impl ChatRequest {
             tool_names: ToolNameMap::default(),
             replay_state: HashMap::new(),
             discovered_max_output_tokens: None,
+            image_output: None,
         }
+    }
+
+    /// Records whether the model generates images, as known to the caller.
+    #[must_use]
+    pub const fn with_image_output(mut self, image_output: bool) -> Self {
+        self.image_output = Some(image_output);
+        self
+    }
+
+    /// Returns `true` when this request should produce an image: what the caller
+    /// recorded, or else whether the id belongs to a known image family.
+    #[must_use]
+    pub fn wants_image_output(&self) -> bool {
+        self.image_output
+            .unwrap_or_else(|| is_image_generation_model(&self.model))
     }
 
     /// Attaches MCP tools and rebuilds the wire-name map.

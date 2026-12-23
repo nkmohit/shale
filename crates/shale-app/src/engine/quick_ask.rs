@@ -178,6 +178,17 @@ pub(super) async fn run_quick_ask_stream(
         return;
     }
 
+    if state.is_image_output_model(Some(resolved_cfg.id), req.provider, &req.model_id) {
+        state.emit(CoreEvent::QuickAskError {
+            request_id: req.request_id,
+            error: format!(
+                "{} generates images, which Quick Ask cannot show. Use it in Chat or pick another model.",
+                req.model_id
+            ),
+        });
+        return;
+    }
+
     let store = Arc::clone(&state.store);
     let resolved_params = tokio::task::spawn_blocking(move || resolve_active_preset_params(&store))
         .await
@@ -255,7 +266,7 @@ pub(super) async fn run_quick_ask_stream(
                 }
                 final_latency = Some(summary.latency);
             }
-            Ok(CoalescedEvent::ToolCall { .. }) => {}
+            Ok(CoalescedEvent::ToolCall { .. } | CoalescedEvent::Image(_)) => {}
             Err(ProviderError::Cancelled) => {
                 state.emit(CoreEvent::QuickAskCompleted {
                     request_id: req.request_id,

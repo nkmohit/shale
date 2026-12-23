@@ -5,6 +5,7 @@ mod arena;
 mod artifact_pane;
 mod composer;
 mod empty_state;
+mod generated_image;
 mod inspector;
 pub mod overlays;
 mod quick_ask;
@@ -205,6 +206,8 @@ pub struct ShaleRootView {
     arena_diff_cache: RefCell<arena::ArenaDiffCache>,
     /// Bounded cache of decoded composer attachment preview snippets (`SharedString`).
     composer_attachment_preview_cache: RefCell<composer::ComposerAttachmentPreviewCache>,
+    /// Bounded cache of decoded model-generated images.
+    generated_image_cache: RefCell<generated_image::GeneratedImageCache>,
     /// Rolling GPUI frame-interval tracker driving the titlebar perf chip when enabled.
     frame_timing: FrameTimingTracker,
     /// Whether an `on_next_frame` sampling chain is currently active.
@@ -1002,6 +1005,7 @@ impl ShaleRootView {
             tool_output_preview_cache: RefCell::default(),
             arena_diff_cache: RefCell::default(),
             composer_attachment_preview_cache: RefCell::default(),
+            generated_image_cache: RefCell::default(),
             frame_timing: FrameTimingTracker::new(),
             frame_sampler_scheduled: false,
             frame_sampler_generation: 0,
@@ -3278,6 +3282,11 @@ impl ShaleRootView {
                         }
                     }
                     "/arena" => self.set_mode(AppMode::Arena, window, cx),
+                    // Takes an argument, so leave the command in the composer.
+                    "/image" => self.composer_input.update(cx, |s, cx| {
+                        s.set_value("/image ", window, cx);
+                        s.focus(window, cx);
+                    }),
                     "/system" => self.toggle_system_prompt_editor(window, cx),
                     "/export" => {
                         self.state.settings_tab = SettingsTab::Data;
@@ -5077,13 +5086,46 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let content = self.composer_input.read(cx).value().trim().to_owned();
+        let mut content = self.composer_input.read(cx).value().trim().to_owned();
         if content.is_empty() && self.state.composer_attachments.is_empty() {
             return;
         }
+        let mut target = (
+            self.state.active_provider_id,
+            self.state.active_provider,
+            self.state.active_model_id.clone(),
+        );
+        // `/image <description>` sends one prompt to an image model and leaves the
+        // selected chat model as it is.
+        let image_prompt = shale_core::parse_slash_invocation(&content)
+            .filter(|(command, _)| command == "/image")
+            .map(|(_, prompt)| prompt.to_owned());
+        if let Some(prompt) = image_prompt {
+            if prompt.is_empty() {
+                self.state.push_notification(
+                    NotificationLevel::Info,
+                    "Describe the Image",
+                    "Type what to draw after /image, for example: /image a paper boat at sunset",
+                );
+                cx.notify();
+                return;
+            }
+            let Some(image_target) = self.state.image_generation_target() else {
+                self.state.push_notification(
+                    NotificationLevel::Warning,
+                    "No Image Model",
+                    "Add a key for a provider with image models in Settings → Providers, then refresh its models.",
+                );
+                cx.notify();
+                return;
+            };
+            content = prompt;
+            target = image_target;
+        }
+        let (provider_id, provider, model_id) = target;
         if !bypass_budget_confirm
             && self.state.confirm_over_budget_send
-            && !self.state.active_provider.is_local()
+            && !provider.is_local()
             && self.state.monthly_spend_status() == shale_core::SpendStatus::HardLimitReached
         {
             self.state.pending_over_budget_confirm = true;
@@ -5125,9 +5167,9 @@ impl ShaleRootView {
                 target_message_id: target_id,
                 new_content: content,
                 attachments,
-                provider_id: self.state.active_provider_id,
-                provider: self.state.active_provider,
-                model_id: self.state.active_model_id.clone(),
+                provider_id,
+                provider,
+                model_id,
                 params: self.state.model_params.clone(),
                 use_knowledge,
             });
@@ -5145,9 +5187,9 @@ impl ShaleRootView {
                 parent_id,
                 content,
                 attachments,
-                provider_id: self.state.active_provider_id,
-                provider: self.state.active_provider,
-                model_id: self.state.active_model_id.clone(),
+                provider_id,
+                provider,
+                model_id,
                 params: self.state.model_params.clone(),
                 use_knowledge,
             });
@@ -5160,9 +5202,9 @@ impl ShaleRootView {
             self.state.pending_send = Some(PendingSend {
                 content,
                 attachments,
-                provider_id: self.state.active_provider_id,
-                provider: self.state.active_provider,
-                model_id: self.state.active_model_id.clone(),
+                provider_id,
+                provider,
+                model_id,
                 params: self.state.model_params.clone(),
                 use_knowledge,
             });

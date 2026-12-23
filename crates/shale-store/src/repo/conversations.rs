@@ -87,8 +87,8 @@ pub(crate) fn insert_conversation_tx(conn: &Connection, c: &Conversation) -> Sto
     Ok(())
 }
 
-/// Token usage record returned by [`Store::delete_conversation_returning_usage`].
-pub type DeletedUsageEntry = (DateTime<Utc>, ProviderKind, String, TokenUsage);
+/// Token usage and generated-image count returned by [`Store::delete_conversation_returning_usage`].
+pub type DeletedUsageEntry = (DateTime<Utc>, ProviderKind, String, TokenUsage, u64);
 
 type RawConversationSummaryRow = (
     String,
@@ -355,7 +355,7 @@ impl Store {
                 "SELECT created_at, provider_id, model_id,
                         usage_input_tokens, usage_output_tokens,
                         usage_reasoning_tokens, usage_cached_tokens,
-                        usage_cache_creation_tokens
+                        usage_cache_creation_tokens, generated_images
                  FROM messages
                  WHERE conversation_id = ?1
                    AND usage_input_tokens IS NOT NULL
@@ -385,7 +385,8 @@ impl Store {
                     )
                     .unwrap_or(0),
                 };
-                removed.push((created_at, kind, model, usage));
+                let images = u64::try_from(row.get::<_, i64>(8)?).unwrap_or(0);
+                removed.push((created_at, kind, model, usage, images));
             }
             drop(rows);
             drop(stmt);

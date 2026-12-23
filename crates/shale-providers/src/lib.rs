@@ -16,6 +16,7 @@ pub mod embeddings;
 pub mod error;
 pub mod gemini;
 mod http;
+pub mod images;
 pub mod local_detect;
 pub mod openai;
 pub mod presets;
@@ -57,6 +58,7 @@ pub use gemini::{
 pub use http::{
     DnsPolicy, HttpClientPool, ValidatingDnsResolver, is_blocked_ip, is_loopback_ip, is_private_ip,
 };
+pub use images::MAX_GENERATED_IMAGES_PER_TURN;
 pub use local_detect::{
     LM_STUDIO_PROBE_BASE, LOCAL_PROBE_TIMEOUT, LocalDetectionReport, LocalServerProbe,
     OLLAMA_PROBE_BASE, detect_local_servers, detect_local_servers_at,

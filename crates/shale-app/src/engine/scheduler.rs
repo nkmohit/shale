@@ -172,6 +172,7 @@ pub(super) enum BackgroundTaskKey {
     ImportAuto,
     ExportConversation(ConversationId),
     ExportArtifact(u64),
+    SaveImage(shale_core::AttachmentId),
     RefreshModels {
         provider_id: Option<ProviderId>,
         provider: ProviderKind,

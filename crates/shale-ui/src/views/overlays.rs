@@ -1058,8 +1058,15 @@ impl ShaleRootView {
                         .id(SharedString::from(format!("model-picker-option-{idx}")))
                         .test_support()
                         .aria_label(format!(
-                            "{} · {} · {}",
-                            opt.display_name, opt.provider_label, opt.status_label
+                            "{} · {} · {}{}",
+                            opt.display_name,
+                            opt.provider_label,
+                            opt.status_label,
+                            if opt.supports_image_output {
+                                " · Image"
+                            } else {
+                                ""
+                            }
                         ))
                         .cursor_pointer()
                         .h(px(36.))
@@ -1109,12 +1116,26 @@ impl ShaleRootView {
                                     )
                                 }),
                         )
-                        .child(h_flex().gap(px(6.)).items_center().flex_shrink_0().when(
-                            is_active,
-                            |row| {
-                                row.child(Icon::new(IconName::Check).xsmall().text_color(p.primary))
-                            },
-                        )),
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .flex_shrink_0()
+                                .when(opt.supports_image_output, |row| {
+                                    row.child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.muted_foreground)
+                                            .child("Image"),
+                                    )
+                                })
+                                .when(is_active, |row| {
+                                    row.child(
+                                        Icon::new(IconName::Check).xsmall().text_color(p.primary),
+                                    )
+                                }),
+                        ),
                 );
             }
         }
