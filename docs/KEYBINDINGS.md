@@ -24,6 +24,18 @@ Shale is keyboard-first: every panel, mode, preset, search view, and streaming c
 
 > **Exporting conversations:** Export the active thread to Markdown or lossless branched JSON from **Settings → Data & Portability** (`⌘,` / `Ctrl+,`). Individual named themes can also be switched from the Command Palette (`⌘K` / `Ctrl+K`) or **Settings → Appearance**.
 
+### macOS menu bar
+
+On macOS these commands are also in the native menu bar, next to their key equivalents. Items the focused window cannot perform are disabled.
+
+| Menu | Items |
+| --- | --- |
+| Shale | About Shale, Settings… (`⌘,`), Hide Shale (`⌘H`), Hide Others (`⌥⌘H`), Show All, Quit Shale (`⌘Q`) |
+| Edit | Undo (`⌘Z`), Redo (`⇧⌘Z`), Cut (`⌘X`), Copy (`⌘C`), Paste (`⌘V`), Select All (`⌘A`) |
+| View | Toggle Sidebar (`⌘B`), Toggle Inspector (`⌘I`), Zoom In (`⌘=`), Zoom Out (`⌘-`), Actual Size (`⌘0`) |
+| Window | New Window (`⇧⌘N`), Minimize (`⌘M`), Zoom, Bring All to Front |
+| Help | Keyboard Shortcuts (`⌘/`), Shale Documentation |
+
 ---
 
 ## Composer, Streaming & Tool Approvals
@@ -94,6 +106,7 @@ Quick Ask is designed for sub-second single-turn queries without leaving your wo
 Keybindings are registered on GPUI's action dispatch layer in `crates/shale-ui/src/actions.rs` using `gpui_kit::actions!` and `KeyBinding::new` scoped to the `"Shale"` root context, complemented by input and overlay key handlers in `crates/shale-ui/src/views/mod.rs`:
 
 - **`"Shale"`** — Root workspace context handling navigation, mode switching, Settings (`cmd-,` / `ctrl-,`), Edit & Branch (`cmd-e` / `ctrl-e`), theme toggle (`cmd-shift-t` / `ctrl-shift-t`), presets (`1`–`9`), search, `SendPrompt`, and generation cancellation (`cmd-.` / `ctrl-.`).
+- **macOS menu bar (`register_app_menus`)** — `crates/shale-ui/src/menus.rs` binds menu items to the same actions. GPUI reads the key equivalents from the keymap, so it runs after `register_keybindings`.
 - **Input subscriptions (`InputEvent::PressEnter`)** — Composer, Arena composer, Quick Ask, Command Palette, Global Search, and In-Chat Find fields handle `Enter`, `Shift+Enter`, and `Cmd/Ctrl+Enter`.
 - **Capture-phase list navigation (`handle_capture_key_down`)** — Handles plain `Up`, `Down`, `Enter`, and `Esc` inside the Command Palette, Global Search, Quick Ask, In-Chat Find, Edit & Branch mode, and Sidebar thread list.
 
