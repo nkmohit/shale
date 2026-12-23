@@ -11,6 +11,7 @@ use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 
 use super::messages::{MESSAGE_COLUMNS, MessageRow, insert_message_tx};
+use super::settings::{delete_setting_tx, set_setting_tx};
 use super::{
     enum_from_string, expect_one, from_micros, parse_id, parse_opt_id, to_micros,
     validate_message_in_conversation, validate_parent_in_conversation,
@@ -18,6 +19,11 @@ use super::{
 
 const CONVERSATION_COLUMNS: &str =
     "id, title, folder_id, pinned, preset_id, created_at, updated_at, active_leaf";
+
+/// `app_settings` key of a conversation's unsent composer text.
+fn composer_draft_key(id: ConversationId) -> String {
+    format!("composer_draft:{id}")
+}
 
 struct ConversationRow {
     id: String,
@@ -183,6 +189,16 @@ impl Store {
     ///
     /// Useful for forks produced by [`ConversationTree::fork_from`].
     pub fn save_tree(&self, tree: &ConversationTree) -> StoreResult<()> {
+        self.save_tree_with_draft(tree, None)
+    }
+
+    /// Like [`Self::save_tree`], and stores `draft` as the conversation's unsent composer text
+    /// in the same transaction.
+    pub fn save_tree_with_draft(
+        &self,
+        tree: &ConversationTree,
+        draft: Option<&str>,
+    ) -> StoreResult<()> {
         let mut messages: Vec<&Message> = tree.all_messages().collect();
         messages.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
         self.with_tx(|tx| {
@@ -199,8 +215,21 @@ impl Store {
             if let Some(leaf_id) = conv.active_leaf {
                 validate_message_in_conversation(tx, conv.id, leaf_id)?;
             }
+            if let Some(draft) = draft {
+                set_setting_tx(tx, &composer_draft_key(conv.id), draft)?;
+            }
             Ok(())
         })
+    }
+
+    /// Reads the unsent composer text stored with a conversation.
+    pub fn composer_draft(&self, id: ConversationId) -> StoreResult<Option<String>> {
+        self.get_setting(&composer_draft_key(id))
+    }
+
+    /// Forgets the unsent composer text stored with a conversation, if any.
+    pub fn clear_composer_draft(&self, id: ConversationId) -> StoreResult<bool> {
+        self.delete_setting(&composer_draft_key(id))
     }
 
     /// Lists conversations: pinned first, then most recently updated.
@@ -335,8 +364,9 @@ impl Store {
     /// Deletes a conversation; messages and their FTS rows cascade away.
     /// Returns `false` if it did not exist.
     pub fn delete_conversation(&self, id: ConversationId) -> StoreResult<bool> {
-        self.with_conn(|conn| {
-            Ok(conn.execute(
+        self.with_tx(|tx| {
+            delete_setting_tx(tx, &composer_draft_key(id))?;
+            Ok(tx.execute(
                 "DELETE FROM conversations WHERE id = ?1",
                 params![id.to_string()],
             )? > 0)
@@ -390,6 +420,7 @@ impl Store {
             drop(rows);
             drop(stmt);
 
+            delete_setting_tx(tx, &composer_draft_key(id))?;
             let deleted = tx.execute(
                 "DELETE FROM conversations WHERE id = ?1",
                 params![id.to_string()],

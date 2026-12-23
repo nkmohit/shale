@@ -662,6 +662,20 @@ pub struct QuickAskState {
     pub error: Option<String>,
 }
 
+/// Puts `added` below an unsent `draft`, so neither text is lost. Text that is already there
+/// is not repeated.
+#[must_use]
+pub fn join_drafts(draft: &str, added: &str) -> String {
+    let separator_and_added = format!("\n\n{added}");
+    if draft.trim().is_empty() || draft == added {
+        added.to_owned()
+    } else if draft.ends_with(&separator_and_added) {
+        draft.to_owned()
+    } else {
+        format!("{draft}{separator_and_added}")
+    }
+}
+
 impl QuickAskState {
     /// Clears the ephemeral in-place answer, error, latency, usage, and provenance.
     pub fn clear_answer(&mut self) {
@@ -678,6 +692,15 @@ impl QuickAskState {
     #[must_use]
     pub fn was_asked(&self, prompt: &str) -> bool {
         self.answered_prompt.as_deref().map(str::trim) == Some(prompt.trim())
+    }
+
+    /// The question whose answer (finished, partial or failed) the card shows right now. The
+    /// input may already hold something else, because edits do not interrupt a running answer.
+    #[must_use]
+    pub fn question_on_screen(&self) -> Option<&str> {
+        let shows_answer =
+            self.is_streaming || !self.response.trim().is_empty() || self.error.is_some();
+        self.answered_prompt.as_deref().filter(|_| shows_answer)
     }
 
     /// Returns `true` only when the current response is a cleanly completed answer
@@ -2864,6 +2887,17 @@ impl ShaleUiState {
         Some(draft.text)
     }
 
+    /// Adds `text` to the draft that Edit & Branch mode has set aside. Returns `false` when no
+    /// edit is active, so the composer itself holds the draft.
+    #[must_use]
+    pub fn add_to_stashed_draft(&mut self, text: &str) -> bool {
+        let Some(draft) = self.stashed_composer_draft.as_mut() else {
+            return false;
+        };
+        draft.text = join_drafts(&draft.text, text);
+        true
+    }
+
     /// Closes composer menus, previews, and confirmations that refer to replaced contents.
     fn reset_composer_transients(&mut self) {
         self.slash_menu_open = false;
@@ -3295,6 +3329,8 @@ impl ShaleUiState {
                     self.quick_ask.error = Some(error);
                 }
             }
+            // Both are handled by the root view, which owns the composer and the save in progress.
+            CoreEvent::ComposerDraftLoaded { .. } | CoreEvent::QuickAskPromotionFailed { .. } => {}
             CoreEvent::QuickAskTriggered => {
                 effect.open_quick_ask = true;
             }

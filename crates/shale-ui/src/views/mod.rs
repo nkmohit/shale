@@ -56,7 +56,7 @@ use crate::actions::{
 use crate::state::{
     AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, MentionEntry,
     ModelPickerOption, ModelPickerTarget, PendingSend, ProviderPreset, SendMode, SettingsTab,
-    ShaleUiState, SlashMenuItem,
+    ShaleUiState, SlashMenuItem, join_drafts,
 };
 use crate::theme::{
     ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_typography,
@@ -142,6 +142,8 @@ pub struct ShaleRootView {
     quick_ask_previous_focus: Option<FocusHandle>,
     /// Conversation that the standalone Quick Ask window is saving before it closes.
     standalone_save: Option<ConversationId>,
+    /// That save failed, so the answer on screen is the only copy and edits must not clear it.
+    standalone_save_failed: bool,
     pub(crate) sidebar_list_focus: FocusHandle,
     pub(crate) thread_focus: FocusHandle,
     pub(crate) inspector_focus: FocusHandle,
@@ -626,18 +628,7 @@ impl ShaleRootView {
             |this, state, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     let live = state.read(cx).value().to_string();
-                    this.state.quick_ask.prompt = live;
-                    if !this.state.quick_ask.is_streaming
-                        && this
-                            .state
-                            .quick_ask
-                            .answered_prompt
-                            .as_deref()
-                            .map(str::trim)
-                            != Some(this.state.quick_ask.prompt.trim())
-                    {
-                        this.state.quick_ask.clear_answer();
-                    }
+                    this.apply_quick_ask_edit(live);
                     cx.notify();
                 }
                 InputEvent::PressEnter { secondary, .. } => {
@@ -952,6 +943,7 @@ impl ShaleRootView {
             focus_handle,
             quick_ask_previous_focus: None,
             standalone_save: None,
+            standalone_save_failed: false,
             sidebar_list_focus,
             thread_focus,
             inspector_focus,
@@ -1072,17 +1064,31 @@ impl ShaleRootView {
                     return;
                 }
                 // This window draws no toasts. Show the failure next to the answer instead.
-                CoreEvent::Notification {
-                    level: shale_core::NotificationLevel::Error,
-                    message,
-                    ..
-                } => {
+                // Other errors say nothing about this save, which may still succeed.
+                CoreEvent::QuickAskPromotionFailed {
+                    conversation_id,
+                    error,
+                } if *conversation_id == saving => {
                     self.standalone_save = None;
-                    self.state.quick_ask.error = Some(message.clone());
+                    self.standalone_save_failed = self.state.quick_ask.answered_prompt.is_some();
+                    self.state.quick_ask.error = Some(format!("Could not save this chat: {error}"));
                     cx.notify();
                 }
                 _ => {}
             }
+        }
+        // The standalone window has no composer on screen, so it leaves the draft stored.
+        if let CoreEvent::ComposerDraftLoaded {
+            conversation_id,
+            text,
+        } = &event
+            && !self.state.standalone_quick_ask
+            && self.state.active_conversation_id() == Some(*conversation_id)
+        {
+            self.add_unsent_draft(text, window, cx);
+            self.emit_command(AppCommand::ClearComposerDraft {
+                conversation_id: *conversation_id,
+            });
         }
         if matches!(event, CoreEvent::ArenaStarted { .. }) {
             self.bump_arena_entrance_generation();
@@ -3817,6 +3823,10 @@ impl ShaleRootView {
 
     /// Streams an ephemeral Quick Ask answer in place inside the Quick Ask card (#114).
     pub(crate) fn submit_quick_ask(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        // A new question would replace the answer before it is stored.
+        if self.standalone_save.is_some() {
+            return;
+        }
         let typed = self.quick_ask_input.read(cx).value().to_string();
         let prompt = if typed.trim().is_empty() {
             self.state.quick_ask.prompt.clone()
@@ -3846,6 +3856,7 @@ impl ShaleRootView {
         let model_id = self.state.quick_ask.model_id.clone();
         let params = self.state.model_params.clone();
 
+        self.standalone_save_failed = false;
         self.state.quick_ask.clear_answer();
         self.state.quick_ask.prompt = prompt.clone();
         self.state.quick_ask.answered_prompt = Some(prompt.clone());
@@ -3875,23 +3886,34 @@ impl ShaleRootView {
     }
 
     /// Promotes Quick Ask into Chat mode (and triggers generation when no clean matching answer exists) (#29).
+    ///
+    /// The question is the one whose answer is on screen, whatever the input holds by now. Text
+    /// typed since then becomes the unsent draft of the opened chat.
     pub(crate) fn promote_quick_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let typed = self.quick_ask_input.read(cx).value().to_string();
-        let prompt = if typed.trim().is_empty() {
-            self.state.quick_ask.prompt.clone()
-        } else {
-            typed
-        };
-        if prompt.trim().is_empty() {
+        if self.standalone_save.is_some() {
             return;
         }
-        if self.standalone_save.is_some() {
+        let typed = self.quick_ask_input.read(cx).value().to_string();
+        let on_screen = self.state.quick_ask.question_on_screen().map(str::to_owned);
+        let shows_answer = on_screen.is_some();
+        let unsent_draft = on_screen
+            .as_deref()
+            .filter(|question| !typed.trim().is_empty() && question.trim() != typed.trim())
+            .map(|_| typed.clone());
+        let prompt = on_screen.unwrap_or_else(|| {
+            if typed.trim().is_empty() {
+                self.state.quick_ask.prompt.clone()
+            } else {
+                typed
+            }
+        });
+        if prompt.trim().is_empty() {
             return;
         }
         self.state.quick_ask.model_picker_open = false;
         let standalone = self.state.standalone_quick_ask;
         // Only promote the in-place answer when it cleanly completed for this exact prompt.
-        // Mid-stream, cancelled, errored, or edited prompts stream fresh in the new conversation.
+        // Mid-stream, cancelled, or errored answers stream fresh in the new conversation.
         let can_promote_answer = self.state.quick_ask.has_promotable_answer_for(&prompt);
         // Saving text that already arrived needs no key, whatever state it ended in.
         let can_save_partial = standalone
@@ -3902,7 +3924,9 @@ impl ShaleRootView {
             && self.state.is_quick_ask_provider_missing_key()
         {
             let provider_label = self.state.quick_ask_provider_label();
-            self.state.quick_ask.prompt = prompt;
+            if !shows_answer {
+                self.state.quick_ask.prompt = prompt;
+            }
             self.state.quick_ask.error = Some(format!(
                 "{provider_label}: API key is not configured. Switch models or add a key in Settings → Providers."
             ));
@@ -3910,10 +3934,21 @@ impl ShaleRootView {
             return;
         }
         self.cancel_quick_ask(cx);
-        self.state.quick_ask.prompt = prompt.clone();
+        // `quick_ask.prompt` mirrors the input. Writing the question on screen there would look
+        // like an edit on the next render and clear the answer.
+        if !shows_answer {
+            self.state.quick_ask.prompt = prompt.clone();
+        }
         if standalone {
-            self.save_standalone_quick_ask(prompt, cx);
+            self.save_standalone_quick_ask(prompt, unsent_draft, cx);
             return;
+        }
+        if let Some(draft) = unsent_draft {
+            // Moved, not copied, so the text is not asked again when Quick Ask reopens.
+            self.state.quick_ask.prompt.clear();
+            self.quick_ask_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.add_unsent_draft(&draft, window, cx);
         }
         let response = if can_promote_answer {
             self.state.quick_ask.response.clone()
@@ -3966,7 +4001,12 @@ impl ShaleRootView {
     /// Saves the standalone window's exchange as a conversation. The window has no thread to
     /// stream a fresh reply into, so an unfinished answer is kept with its status. It closes
     /// once the engine confirms the save, and until then the answer stays on screen.
-    fn save_standalone_quick_ask(&mut self, prompt: String, cx: &mut Context<Self>) {
+    fn save_standalone_quick_ask(
+        &mut self,
+        prompt: String,
+        unsent_draft: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let quick_ask = &self.state.quick_ask;
         let answer = quick_ask.was_asked(&prompt).then(|| PromotedAnswer {
             text: quick_ask.response.clone(),
@@ -3979,7 +4019,8 @@ impl ShaleRootView {
         });
         let provider = quick_ask.provider;
         let model_id = quick_ask.model_id.clone();
-        self.standalone_save = Some(self.emit_promotion(prompt, provider, model_id, answer));
+        self.standalone_save =
+            Some(self.emit_promotion(prompt, provider, model_id, answer, unsent_draft));
         cx.notify();
     }
 
@@ -4002,7 +4043,7 @@ impl ShaleRootView {
             usage,
             latency,
         };
-        self.emit_promotion(prompt, provider, model_id, Some(answer))
+        self.emit_promotion(prompt, provider, model_id, Some(answer), None)
     }
 
     /// Emits the promotion itself. Without an `answer` the engine asks the prompt.
@@ -4012,6 +4053,7 @@ impl ShaleRootView {
         provider: ProviderKind,
         model_id: String,
         answer: Option<PromotedAnswer>,
+        unsent_draft: Option<String>,
     ) -> ConversationId {
         let conversation_id = ConversationId::new();
         if !self.state.standalone_quick_ask {
@@ -4033,6 +4075,7 @@ impl ShaleRootView {
             prompt,
             response,
             response_status,
+            unsent_draft,
             provider,
             model_id,
             usage,
@@ -4512,6 +4555,19 @@ impl ShaleRootView {
         }
     }
 
+    /// Takes over new Quick Ask input text. An answer to another question is cleared, unless it
+    /// is still arriving or still has to be saved.
+    fn apply_quick_ask_edit(&mut self, live: String) {
+        let needs_answer = self.state.quick_ask.is_streaming
+            || self.standalone_save.is_some()
+            || self.standalone_save_failed;
+        let quick_ask = &mut self.state.quick_ask;
+        quick_ask.prompt = live;
+        if !needs_answer && !quick_ask.was_asked(&quick_ask.prompt) {
+            quick_ask.clear_answer();
+        }
+    }
+
     fn sync_live_input_values(&mut self, cx: &mut Context<Self>) {
         let live_sidebar = self.sidebar_search_input.read(cx).value();
         if live_sidebar.as_ref() != self.state.sidebar_search_query.as_str() {
@@ -4527,18 +4583,7 @@ impl ShaleRootView {
         if self.state.quick_ask_open {
             let live = self.quick_ask_input.read(cx).value().to_string();
             if live != self.state.quick_ask.prompt {
-                self.state.quick_ask.prompt = live;
-                if !self.state.quick_ask.is_streaming
-                    && self
-                        .state
-                        .quick_ask
-                        .answered_prompt
-                        .as_deref()
-                        .map(str::trim)
-                        != Some(self.state.quick_ask.prompt.trim())
-                {
-                    self.state.quick_ask.clear_answer();
-                }
+                self.apply_quick_ask_edit(live);
             }
         }
         if self.state.inspector_system_prompt_open {
@@ -4906,6 +4951,14 @@ impl ShaleRootView {
         if let Some(content) = self.state.begin_message_edit(message_id, &current_text) {
             self.replace_composer_text(content, window, cx);
             self.composer_input.update(cx, |s, cx| s.focus(window, cx));
+        }
+    }
+
+    /// Adds `text` to the unsent chat draft, below anything the user has already written there.
+    fn add_unsent_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.state.add_to_stashed_draft(text) {
+            let joined = join_drafts(&self.composer_input.read(cx).value(), text);
+            self.replace_composer_text(joined, window, cx);
         }
     }
 

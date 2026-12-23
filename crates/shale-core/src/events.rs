@@ -562,6 +562,9 @@ pub enum AppCommand {
         /// Final status of `response`, stored with it. `None` with an empty
         /// `response` means the prompt was never answered, so the engine asks it.
         response_status: Option<MessageStatus>,
+        /// Text the user typed after asking. It is stored with the conversation and comes back
+        /// as [`CoreEvent::ComposerDraftLoaded`] when that conversation is selected.
+        unsent_draft: Option<String>,
         provider: ProviderKind,
         model_id: String,
         usage: Option<TokenUsage>,
@@ -575,6 +578,8 @@ pub enum AppCommand {
         query: String,
         limit: usize,
     },
+    /// Forgets the stored draft of a conversation, once a composer holds its text.
+    ClearComposerDraft { conversation_id: ConversationId },
     /// Loads and selects a conversation tree for display.
     SelectConversation { conversation_id: ConversationId },
     /// Creates a new empty conversation.
@@ -776,6 +781,12 @@ pub enum CoreEvent {
     },
     /// Full conversation tree loaded in response to selection or creation.
     ConversationLoaded { tree: Box<ConversationTree> },
+    /// The selected conversation has a stored unsent draft. It stays stored until
+    /// [`AppCommand::ClearComposerDraft`], so a window that does not show it loses nothing.
+    ComposerDraftLoaded {
+        conversation_id: ConversationId,
+        text: String,
+    },
     /// Conversation metadata (title, pin state, active leaf, timestamp) changed.
     ConversationUpdated { conversation: Conversation },
     /// Incremental sidebar upsert for a single conversation summary.
@@ -850,6 +861,11 @@ pub enum CoreEvent {
     },
     /// An in-place Quick Ask stream failed with an actionable, secret-free error message.
     QuickAskError { request_id: u64, error: String },
+    /// The save asked for by [`AppCommand::PromoteQuickAsk`] failed, and nothing was stored.
+    QuickAskPromotionFailed {
+        conversation_id: ConversationId,
+        error: String,
+    },
     /// A global hotkey or external trigger requested opening and focusing Quick Ask.
     QuickAskTriggered,
     /// An MCP tool call requires explicit user approval before execution.

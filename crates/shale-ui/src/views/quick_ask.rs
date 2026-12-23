@@ -50,6 +50,7 @@ impl ShaleRootView {
         let missing_key = self.state.is_quick_ask_provider_missing_key();
         let model_picker_open = qa.model_picker_open;
         let standalone = self.state.standalone_quick_ask;
+        let saving = self.standalone_save.is_some();
         let model_options = if model_picker_open {
             self.state.quick_ask_model_options()
         } else {
@@ -135,6 +136,9 @@ impl ShaleRootView {
                                 .id("quick-ask-input")
                                 .appearance(false)
                                 .large()
+                                // The window closes when the save is done, so text typed now
+                                // would be lost.
+                                .readonly(saving)
                                 .aria_label("Ask Shale"),
                         ),
                     )
@@ -563,7 +567,11 @@ impl ShaleRootView {
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::ExternalLink)
-                                    .label("Open in full chat")
+                                    .label(if saving {
+                                        "Saving…"
+                                    } else {
+                                        "Open in full chat"
+                                    })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.promote_quick_ask(window, cx);
                                     })),

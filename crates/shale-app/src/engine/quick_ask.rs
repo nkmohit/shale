@@ -303,6 +303,7 @@ pub(super) struct PromoteQuickAskRequest {
     pub(super) prompt: String,
     pub(super) response: String,
     pub(super) response_status: Option<MessageStatus>,
+    pub(super) unsent_draft: Option<String>,
     pub(super) provider: ProviderKind,
     pub(super) model_id: String,
     pub(super) usage: Option<TokenUsage>,
@@ -318,6 +319,7 @@ pub(super) async fn handle_promote_quick_ask(
         prompt,
         response,
         response_status,
+        unsent_draft,
         provider,
         model_id,
         usage,
@@ -360,7 +362,7 @@ pub(super) async fn handle_promote_quick_ask(
             Some((conv_id, assistant_msg, vec![user_msg], params))
         };
 
-        store.save_tree(&tree)?;
+        store.save_tree_with_draft(&tree, unsent_draft.as_deref())?;
         Ok::<_, shale_store::StoreError>((tree, stream_payload))
     })
     .await;
@@ -395,9 +397,23 @@ pub(super) async fn handle_promote_quick_ask(
                 );
             }
         }
-        Ok(Err(err)) => {
-            state.notify(NotificationLevel::Error, "Promote Failed", format!("{err}"));
+        Ok(Err(err)) => report_failed_promotion(state, conversation_id, err.to_string()),
+        Err(err) => {
+            tracing::error!(error = %err, "promote_quick_ask panicked");
+            report_failed_promotion(state, conversation_id, "Unexpected internal error".into());
         }
-        Err(err) => tracing::error!(error = %err, "promote_quick_ask panicked"),
     }
+}
+
+/// Tells the window that asked for this save, and shows a toast in the main windows.
+fn report_failed_promotion(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    error: String,
+) {
+    state.emit(CoreEvent::QuickAskPromotionFailed {
+        conversation_id,
+        error: error.clone(),
+    });
+    state.notify(NotificationLevel::Error, "Promote Failed", error);
 }

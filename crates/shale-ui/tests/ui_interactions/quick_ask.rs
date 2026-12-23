@@ -1681,6 +1681,334 @@ fn standalone_open_in_full_chat_keeps_unfinished_answers_with_their_status(
     }
 }
 
+/// Reports to `view` that the only promotion in `commands` could not be stored.
+fn fail_standalone_save(
+    cx: &mut TestAppContext,
+    win: gpui_kit::AnyWindowHandle,
+    view: &Entity<ShaleRootView>,
+    commands: &Arc<Mutex<Vec<AppCommand>>>,
+) {
+    let (conversation_id, _, _) = only_promotion(commands);
+    cx.update_window(win, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::QuickAskPromotionFailed {
+                    conversation_id,
+                    error: "disk full".into(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+}
+
+fn set_quick_ask_input(
+    view: &Entity<ShaleRootView>,
+    text: &str,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) {
+    let input = view.read(cx).quick_ask_input().clone();
+    input.update(cx, |s, cx| {
+        s.set_value(text, window, cx);
+        s.focus(window, cx);
+    });
+    window.render_frame(cx);
+}
+
+/// The question and unsent draft of the only promotion in `commands`.
+fn promoted_question_and_draft(commands: &Arc<Mutex<Vec<AppCommand>>>) -> (String, Option<String>) {
+    only_promotion(commands);
+    commands
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::PromoteQuickAsk {
+                prompt,
+                unsent_draft,
+                ..
+            } => Some((prompt.clone(), unsent_draft.clone())),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[gpui_kit::test]
+fn standalone_open_in_full_chat_saves_the_answer_on_screen_and_drafts_newer_text(
+    cx: &mut TestAppContext,
+) {
+    // Whether the reply has finished, and what the input holds when the button is used.
+    let cases = [
+        (false, "And checkpoints?", Some("And checkpoints?")),
+        (true, "And checkpoints?", Some("And checkpoints?")),
+        (false, "", None),
+        (true, "Explain WAL", None),
+    ];
+    for (finished, typed, expected_draft) in cases {
+        let label = format!("finished: {finished}, input: {typed:?}");
+        let (handle, view, commands) =
+            mount_standalone_quick_ask(cx, 520.0, 300.0, demo_showcase_state());
+        let win: gpui_kit::AnyWindowHandle = handle.into();
+        let request_id =
+            stream_partial_standalone_answer(cx, win, &view, "Explain WAL", "WAL appends");
+        cx.update_window(win, |_, window, cx| {
+            set_quick_ask_input(&view, typed, window, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(win, |_, window, cx| {
+            if finished {
+                view.update(cx, |v, cx| {
+                    v.apply_core_event(
+                        CoreEvent::QuickAskCompleted {
+                            request_id,
+                            usage: None,
+                            latency: None,
+                            status: MessageStatus::Complete,
+                        },
+                        window,
+                        cx,
+                    );
+                });
+                window.render_frame(cx);
+            }
+            window.click("quick-ask-promote", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let (_, response, status) = only_promotion(&commands);
+        assert_eq!(response, "WAL appends", "{label}");
+        let expected_status = if finished {
+            MessageStatus::Complete
+        } else {
+            MessageStatus::Cancelled
+        };
+        assert_eq!(status, Some(expected_status), "{label}");
+        let (question, draft) = promoted_question_and_draft(&commands);
+        assert_eq!(question, "Explain WAL", "{label}");
+        assert_eq!(draft.as_deref(), expected_draft, "{label}");
+        cx.update_window(win, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                view.read(cx).state().quick_ask.response,
+                "WAL appends",
+                "{label}: the answer stays on screen until it is stored"
+            );
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn standalone_save_ignores_unrelated_errors_and_keeps_the_answer_through_edits(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view, commands) =
+        mount_standalone_quick_ask(cx, 520.0, 300.0, demo_showcase_state());
+    let win: gpui_kit::AnyWindowHandle = handle.into();
+    stream_partial_standalone_answer(cx, win, &view, "Explain WAL", "WAL appends");
+    cx.update_window(win, |_, window, cx| {
+        window.press(&mod_shortcut("enter"), cx);
+        window.render_frame(cx);
+        // Another error does not end the save, so a second press must not store it again.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::Notification {
+                    level: NotificationLevel::Error,
+                    title: "Monthly Spend Cap Reached".into(),
+                    message: "Raise the cap in Settings".into(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("quick-ask-error").is_none());
+        window.press(&mod_shortcut("enter"), cx);
+
+        // Keys are ignored during the save, and a changed input does not clear the answer.
+        window.press("x", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).quick_ask_input().read(cx).value().as_ref(),
+            "Explain WAL"
+        );
+        set_quick_ask_input(&view, "And checkpoints?", window, cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let runs = |commands: &Arc<Mutex<Vec<AppCommand>>>| {
+        commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| matches!(c, AppCommand::RunQuickAsk { .. }))
+            .count()
+    };
+    assert_eq!(runs(&commands), 1, "Enter must not ask during the save");
+    fail_standalone_save(cx, win, &view, &commands);
+
+    // The answer was not stored, so typing on must not clear it, and a retry saves it.
+    cx.update_window(win, |_, window, cx| {
+        set_quick_ask_input(&view, "And checkpoints in WAL?", window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(win, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("quick-ask-error").is_some());
+        assert_eq!(view.read(cx).state().quick_ask.response, "WAL appends");
+        commands.lock().unwrap().clear();
+        window.press(&mod_shortcut("enter"), cx);
+    })
+    .unwrap();
+    let (retry_id, response, _) = only_promotion(&commands);
+    assert_eq!(response, "WAL appends");
+    assert_eq!(
+        promoted_question_and_draft(&commands),
+        (
+            "Explain WAL".to_owned(),
+            Some("And checkpoints in WAL?".to_owned())
+        )
+    );
+
+    // An unrelated error does not keep the window open once the save is confirmed.
+    cx.update_window(win, |_, window, cx| {
+        let mut conversation = Conversation::new("Explain WAL");
+        conversation.id = retry_id;
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::Notification {
+                    level: NotificationLevel::Error,
+                    title: "Unrelated".into(),
+                    message: "Unrelated".into(),
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(ConversationTree::new(conversation)),
+                },
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(cx.update_window(win, |_, _, _| {}).is_err());
+}
+
+#[gpui_kit::test]
+fn overlay_open_in_full_chat_keeps_the_answer_and_moves_newer_text_to_the_composer(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.quick_ask.prompt.clear();
+    state.quick_ask.clear_answer();
+    state.quick_ask_open = true;
+    let (handle, view, commands) = mount_window(cx, state);
+    let win: gpui_kit::AnyWindowHandle = handle.into();
+    let request_id = stream_partial_standalone_answer(cx, win, &view, "Explain WAL", "WAL appends");
+    cx.update_window(win, |_, window, cx| {
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| s.set_value("Older draft", window, cx));
+        set_quick_ask_input(&view, "And checkpoints?", window, cx);
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::QuickAskCompleted {
+                    request_id,
+                    usage: None,
+                    latency: None,
+                    status: MessageStatus::Complete,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        window.press(&mod_shortcut("enter"), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let (_, response, _) = only_promotion(&commands);
+    assert_eq!(response, "WAL appends");
+    // This window has a composer, so nothing needs to be stored for later.
+    assert_eq!(
+        promoted_question_and_draft(&commands),
+        ("Explain WAL".to_owned(), None)
+    );
+    assert!(
+        !commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| matches!(c, AppCommand::SendMessage { .. })),
+        "the newer text is a draft and must not be sent"
+    );
+    cx.update_window(win, |_, _, cx| {
+        assert_eq!(
+            view.read(cx).composer_input().read(cx).value().as_ref(),
+            "Older draft\n\nAnd checkpoints?"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn stored_draft_reaches_the_composer_of_the_window_that_shows_the_chat(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+    let shown = view
+        .read_with(cx, |v, _| v.state().active_conversation_id())
+        .expect("demo state shows a chat");
+    let clears = |commands: &Arc<Mutex<Vec<AppCommand>>>| {
+        commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| matches!(c, AppCommand::ClearComposerDraft { .. }))
+            .count()
+    };
+    cx.update_window(handle.into(), |_, window, cx| {
+        let offer = |conversation_id, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::ComposerDraftLoaded {
+                        conversation_id,
+                        text: "And checkpoints?".into(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        };
+        // A draft of a chat that is not on screen stays stored.
+        offer(shale_core::ConversationId::new(), window, cx);
+        assert_eq!(clears(&commands), 0);
+        assert_eq!(view.read(cx).composer_input().read(cx).value().as_ref(), "");
+
+        // Offered twice before the store has forgotten it, but shown once.
+        offer(shown, window, cx);
+        offer(shown, window, cx);
+        assert_eq!(clears(&commands), 2);
+        assert_eq!(
+            view.read(cx).composer_input().read(cx).value().as_ref(),
+            "And checkpoints?"
+        );
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn standalone_open_in_full_chat_survives_a_failed_save_and_hands_over_unasked_prompts(
     cx: &mut TestAppContext,
@@ -1691,18 +2019,10 @@ fn standalone_open_in_full_chat_survives_a_failed_save_and_hands_over_unasked_pr
     stream_partial_standalone_answer(cx, win, &view, "Explain WAL", "WAL appends");
     cx.update_window(win, |_, window, cx| {
         window.press(&mod_shortcut("enter"), cx);
-        view.update(cx, |v, cx| {
-            v.apply_core_event(
-                CoreEvent::Notification {
-                    level: NotificationLevel::Error,
-                    title: "Promote Failed".into(),
-                    message: "disk full".into(),
-                },
-                window,
-                cx,
-            );
-        });
-        window.render_frame(cx);
+    })
+    .unwrap();
+    fail_standalone_save(cx, win, &view, &commands);
+    cx.update_window(win, |_, window, cx| {
         assert!(window.try_find("quick-ask-error").is_some());
         assert_eq!(view.read(cx).state().quick_ask.response, "WAL appends");
 
