@@ -5,12 +5,14 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use chrono::Utc;
 use shale_core::{CoreEvent, NotificationLevel, SecretStore};
 use shale_store::secrets::{
     IntegrityCheckOutcome, SecretBackendStatus, is_corrupt_store_error, is_locked_store_error,
 };
 use shale_store::{Store, StoreError};
+
+pub use crate::recovery::{DamagedDatabaseError, DbRecoveryNotice, quarantine_corrupt_db};
+use crate::recovery::{HistoryLoss, recover_damaged_database};
 
 /// Application version string reported by `--version`.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -193,95 +195,30 @@ where
     Ok(CliAction::Run(cfg))
 }
 
-/// Details recorded when a corrupt SQLite database is quarantined during startup
-/// and replaced with a fresh database file.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DbRecoveryNotice {
-    /// Original database path that failed integrity verification.
-    pub original_path: PathBuf,
-    /// Timestamped quarantine backup path where the corrupt file was moved.
-    pub quarantine_path: PathBuf,
-    /// Diagnostic reason returned by SQLite / storage verification.
-    pub reason: String,
-}
-
-impl DbRecoveryNotice {
-    /// Formats a user-facing notification message describing the recovery backup.
-    #[must_use]
-    pub fn notification_message(&self) -> String {
-        format!(
-            "The database at {} was corrupt or unreadable ({}) and was quarantined to {}. A fresh local database has been initialized.",
-            self.original_path.display(),
-            self.reason,
-            self.quarantine_path.display()
-        )
-    }
-}
-
 /// Result of opening the application SQLite [`Store`] with startup validation
-/// and automatic corrupt-database quarantine recovery.
+/// and recovery of damaged databases.
 pub struct OpenedStore {
     pub store: Arc<Store>,
     pub recovery_notice: Option<DbRecoveryNotice>,
 }
 
-fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut os = OsString::from(path.as_os_str());
     os.push(suffix);
     PathBuf::from(os)
 }
 
-/// Moves a corrupt SQLite file (along with any `-wal` and `-shm` sidecars) to a
-/// timestamped `.corrupt.<UTC>` quarantine path so no data is silently deleted.
-pub fn quarantine_corrupt_db(db_path: &Path) -> std::io::Result<PathBuf> {
-    if std::fs::symlink_metadata(db_path)?.file_type().is_symlink() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "refusing to quarantine a symlink database path",
-        ));
-    }
-
-    let stamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
-    let mut candidate = append_path_suffix(db_path, &format!(".corrupt.{stamp}"));
-    let mut counter: u32 = 1;
-    while candidate.exists() {
-        candidate = append_path_suffix(db_path, &format!(".corrupt.{stamp}.{counter}"));
-        counter = counter.saturating_add(1);
-    }
-
-    std::fs::rename(db_path, &candidate)?;
-
-    for sidecar in ["-wal", "-shm"] {
-        let src = append_path_suffix(db_path, sidecar);
-        if let Ok(meta) = std::fs::symlink_metadata(&src)
-            && !meta.file_type().is_symlink()
-        {
-            let dst = append_path_suffix(&candidate, sidecar);
-            if let Err(err) = std::fs::rename(&src, &dst) {
-                tracing::warn!(
-                    source = %src.display(),
-                    dest = %dst.display(),
-                    error = %err,
-                    "failed to move corrupt SQLite sidecar during quarantine; removing stale sidecar"
-                );
-                let _ = std::fs::remove_file(&src);
-            }
-        }
-    }
-
-    Ok(candidate)
-}
-
 /// Opens the SQLite [`Store`] at `db_path` with fast O(1) startup validation and
-/// safe recovery:
+/// recovery that keeps the user's data:
 /// - Rejects invalid/directory paths cleanly with an actionable error.
 /// - Checks the 16-byte SQLite file header on regular files before opening.
 /// - Does NOT run a synchronous full-DB `PRAGMA quick_check` on startup (that
 ///   runs throttled in the background after the first frame).
-/// - Quarantines corrupt/non-SQLite files only on an invalid SQLite header or
-///   genuine SQLite on-disk corruption (`SQLITE_CORRUPT`, `SQLITE_NOTADB`) from
-///   `Store::open`, moving `-wal`/`-shm` sidecars to a timestamped backup and
-///   opening a fresh database with a [`DbRecoveryNotice`].
+/// - On an invalid header or genuine on-disk corruption (`SQLITE_CORRUPT`,
+///   `SQLITE_NOTADB`), copies every readable row into a new database, moves the
+///   damaged files aside, and reports both in a [`DbRecoveryNotice`].
+/// - Fails with [`DamagedDatabaseError`], changing nothing, when no history could
+///   be read. Ask the user before calling [`open_store_accepting_history_loss`].
 /// - Surfaces clear recovery instructions for locked, newer-schema,
 ///   permission-denied, or non-corruption errors without destroying user data or
 ///   panicking.
@@ -289,94 +226,48 @@ pub fn open_store_with_recovery(
     db_path: &Path,
     secrets: Arc<dyn SecretStore>,
 ) -> anyhow::Result<OpenedStore> {
+    open_store(db_path, secrets, HistoryLoss::AskFirst)
+}
+
+/// Like [`open_store_with_recovery`], but starts without the old history when it
+/// is unreadable. The damaged files are still kept.
+///
+/// Only call this after the user agreed to it.
+pub fn open_store_accepting_history_loss(
+    db_path: &Path,
+    secrets: Arc<dyn SecretStore>,
+) -> anyhow::Result<OpenedStore> {
+    open_store(db_path, secrets, HistoryLoss::Accepted)
+}
+
+fn open_store(
+    db_path: &Path,
+    secrets: Arc<dyn SecretStore>,
+    history_loss: HistoryLoss,
+) -> anyhow::Result<OpenedStore> {
     validate_db_path(db_path).map_err(|msg| anyhow::anyhow!("{msg}"))?;
 
     let is_memory = db_path.as_os_str() == ":memory:";
 
     // Check the 16-byte SQLite file header on regular files before opening SQLite
-    // so that an obviously non-SQLite file is quarantined together with its
-    // untouched `-wal`/`-shm` sidecars before SQLite can unlink or modify them.
+    // so that an obviously non-SQLite file and its `-wal`/`-shm` sidecars are
+    // recovered before SQLite can unlink or modify them.
     // Symlinks are intentionally skipped here so `Store::open` enforces symlink rejection.
     let is_regular_file = !is_memory
         && std::fs::symlink_metadata(db_path)
             .map(|m| m.file_type().is_file())
             .unwrap_or(false);
-    if is_regular_file {
-        const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
-        if let Ok(mut file) = std::fs::File::open(db_path) {
-            use std::io::Read as _;
-            let mut header = [0u8; 16];
-            if let Ok(bytes_read) = file.read(&mut header)
-                && bytes_read > 0
-                && (bytes_read < SQLITE_HEADER.len() || &header != SQLITE_HEADER)
-            {
-                drop(file);
-                let reason = "file is not a valid SQLite 3 database header".to_owned();
-                tracing::warn!(
-                    path = %db_path.display(),
-                    reason = %reason,
-                    "non-SQLite database file detected at startup; quarantining with sidecars"
-                );
-                let quarantine_path = quarantine_corrupt_db(db_path).map_err(|io_err| {
-                    anyhow::anyhow!(
-                        "database at `{}` is corrupt ({reason}) and could not be quarantined: {io_err}. Move or back up the file manually, or launch with `--db <other-path>`",
-                        db_path.display()
-                    )
-                })?;
-                let fresh = Store::open(db_path, secrets).map_err(|fresh_err| {
-                    anyhow::anyhow!(
-                        "quarantined corrupt database to `{}` but failed to initialize a fresh database at `{}`: {fresh_err}",
-                        quarantine_path.display(),
-                        db_path.display()
-                    )
-                })?;
-                return Ok(OpenedStore {
-                    store: Arc::new(fresh),
-                    recovery_notice: Some(DbRecoveryNotice {
-                        original_path: db_path.to_path_buf(),
-                        quarantine_path,
-                        reason,
-                    }),
-                });
-            }
-        }
+    if is_regular_file && let Some(reason) = invalid_header_reason(db_path) {
+        return recover_damaged_database(db_path, secrets, reason, history_loss);
     }
 
-    let initial_attempt = Store::open(db_path, Arc::clone(&secrets));
-
-    match initial_attempt {
+    match Store::open(db_path, Arc::clone(&secrets)) {
         Ok(store) => Ok(OpenedStore {
             store: Arc::new(store),
             recovery_notice: None,
         }),
         Err(err) if is_regular_file && is_corrupt_store_error(&err) => {
-            let reason = err.to_string();
-            tracing::warn!(
-                path = %db_path.display(),
-                error = %reason,
-                "corrupt SQLite database detected at startup; quarantining and re-initializing"
-            );
-            let quarantine_path = quarantine_corrupt_db(db_path).map_err(|io_err| {
-                anyhow::anyhow!(
-                    "database at `{}` is corrupt ({reason}) and could not be quarantined: {io_err}. Move or back up the file manually, or launch with `--db <other-path>`",
-                    db_path.display()
-                )
-            })?;
-            let fresh = Store::open(db_path, secrets).map_err(|fresh_err| {
-                anyhow::anyhow!(
-                    "quarantined corrupt database to `{}` but failed to initialize a fresh database at `{}`: {fresh_err}",
-                    quarantine_path.display(),
-                    db_path.display()
-                )
-            })?;
-            Ok(OpenedStore {
-                store: Arc::new(fresh),
-                recovery_notice: Some(DbRecoveryNotice {
-                    original_path: db_path.to_path_buf(),
-                    quarantine_path,
-                    reason,
-                }),
-            })
+            recover_damaged_database(db_path, secrets, &err.to_string(), history_loss)
         }
         Err(err) if is_locked_store_error(&err) => Err(anyhow::anyhow!(
             "database at `{}` is currently locked by another process ({err}). Close other Shale instances or launch with `--db <other-path>`",
@@ -391,6 +282,25 @@ pub fn open_store_with_recovery(
             db_path.display()
         )),
     }
+}
+
+/// Explains why the file cannot be a usable SQLite database, judging only by its
+/// first bytes. Unreadable files return `None` so that opening reports the error.
+fn invalid_header_reason(db_path: &Path) -> Option<&'static str> {
+    use std::io::Read as _;
+
+    const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
+    let mut header = [0u8; 16];
+    let bytes_read = std::fs::File::open(db_path)
+        .and_then(|mut file| file.read(&mut header))
+        .ok()?;
+    if bytes_read == 0 {
+        // SQLite treats an empty file as new and deletes the WAL next to it.
+        let wal = append_path_suffix(db_path, "-wal");
+        let has_wal_data = std::fs::metadata(wal).is_ok_and(|meta| meta.len() > 0);
+        return has_wal_data.then_some("file is empty but its write-ahead log is not");
+    }
+    (&header != SQLITE_HEADER).then_some("file is not a valid SQLite 3 database header")
 }
 
 /// Adjusts [`CoreEvent::Notification`] messages when Shale is running with a

@@ -9,6 +9,7 @@ mod messages;
 mod presets;
 mod prompts;
 mod providers;
+mod row_check;
 mod settings;
 
 use std::str::FromStr;
@@ -29,6 +30,7 @@ pub(crate) use messages::insert_message_tx;
 pub(crate) use presets::upsert_preset_tx;
 pub(crate) use prompts::upsert_prompt_template_tx;
 pub(crate) use providers::upsert_provider_config_tx;
+pub(crate) use row_check::{ROW_CHECKS, RowCheck};
 pub(crate) use settings::{get_setting_tx, set_setting_tx};
 
 // ---------------------------------------------------------------------------

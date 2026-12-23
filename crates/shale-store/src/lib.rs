@@ -20,6 +20,7 @@ pub mod knowledge;
 pub mod migrations;
 pub mod pdf;
 pub mod repo;
+pub mod salvage;
 pub mod search;
 pub mod secrets;
 
@@ -46,6 +47,7 @@ pub use knowledge::{
     encode_semantic_vector, extract_pdf_text, format_cited_context, normalize_f32_vector,
     quantize_embedding,
 };
+pub use salvage::{SalvageReport, SalvagedDatabase, salvage_database};
 pub use search::{SNIPPET_CLOSE, SNIPPET_OPEN};
 pub use secrets::{MemorySecretStore, default_secret_store};
 

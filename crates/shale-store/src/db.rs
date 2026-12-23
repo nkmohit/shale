@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use shale_core::SecretStore;
 
@@ -12,7 +13,7 @@ use crate::error::{StoreError, StoreResult};
 use crate::migrations;
 
 /// SQLite sidecar suffixes that may exist alongside the main database file.
-const SQLITE_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+pub(crate) const SQLITE_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
 
 /// Returns the platform-specific `O_NOFOLLOW` open flag on Unix targets so
 /// `OpenOptionsExt::custom_flags` rejects trailing symlinks atomically in the
@@ -71,13 +72,13 @@ pub(crate) const fn o_nofollow_flag() -> i32 {
     }
 }
 
-fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
     let mut os = db_path.as_os_str().to_os_string();
     os.push(suffix);
     PathBuf::from(os)
 }
 
-fn reject_symlink_or_non_file(path: &Path) -> StoreResult<()> {
+pub(crate) fn reject_symlink_or_non_file(path: &Path) -> StoreResult<()> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(StoreError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -410,6 +411,27 @@ fn apply_connection_pragmas(conn: &Connection) -> StoreResult<()> {
     Ok(())
 }
 
+/// Controls whether SQLite may write WAL frames back into the main database file.
+///
+/// While `false`, neither the automatic checkpoint nor closing the last
+/// connection touches the main file or deletes the `-wal`. A failed
+/// [`Store::open`] therefore leaves a damaged database and its WAL as evidence
+/// that recovery can still read.
+fn set_checkpointing(conn: &Connection, enabled: bool) -> StoreResult<()> {
+    // SQLite's compiled-in default for `wal_autocheckpoint`.
+    const DEFAULT_AUTOCHECKPOINT_PAGES: i64 = 1000;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, !enabled)?;
+    let pages = if enabled {
+        DEFAULT_AUTOCHECKPOINT_PAGES
+    } else {
+        0
+    };
+    conn.query_row(&format!("PRAGMA wal_autocheckpoint = {pages}"), [], |_| {
+        Ok(())
+    })?;
+    Ok(())
+}
+
 /// Fixed-size pool of read-only SQLite connections for concurrent WAL reads.
 ///
 /// Checkout starts at a round-robin slot and scans for an uncontended
@@ -458,11 +480,11 @@ impl ReadPool {
 }
 
 /// Setting flag recording that built-in presets were seeded once.
-const SEED_PRESETS_FLAG: &str = "seed.builtin_presets.v1";
+pub(crate) const SEED_PRESETS_FLAG: &str = "seed.builtin_presets.v1";
 /// Setting flag recording that default provider configs were seeded once.
-const SEED_PROVIDERS_FLAG: &str = "seed.default_providers.v1";
+pub(crate) const SEED_PROVIDERS_FLAG: &str = "seed.default_providers.v1";
 /// Setting flag recording that built-in `/` prompt templates were seeded once.
-const SEED_PROMPT_TEMPLATES_FLAG: &str = "seed.prompt_templates.v1";
+pub(crate) const SEED_PROMPT_TEMPLATES_FLAG: &str = "seed.prompt_templates.v1";
 
 /// Handle to the local Shale database.
 ///
@@ -548,20 +570,23 @@ impl Store {
         secrets: Arc<dyn SecretStore>,
         path: Option<PathBuf>,
     ) -> StoreResult<Self> {
+        set_checkpointing(&conn, false)?;
         apply_connection_pragmas(&conn)?;
         migrations::run(&mut conn)?;
-        let read_pool = match &path {
-            Some(db_path) => Some(ReadPool::open(db_path, READ_POOL_SIZE)?),
-            None => None,
-        };
-        let store = Self {
+        let mut store = Self {
             conn: Mutex::new(conn),
-            read_pool,
+            read_pool: None,
             secrets,
             path,
             load_tree_calls: AtomicU64::new(0),
         };
         store.seed_defaults()?;
+        // Opened last so that on every earlier failure `conn`, which must not
+        // checkpoint, is the only connection being closed.
+        if let Some(db_path) = &store.path {
+            store.read_pool = Some(ReadPool::open(db_path, READ_POOL_SIZE)?);
+        }
+        store.with_conn(|conn| set_checkpointing(conn, true))?;
         Ok(store)
     }
 

@@ -135,6 +135,15 @@ All user data—conversations, full branch histories, folders, presets, provider
     - `knowledge_chunks_fts` — External-content FTS5 virtual table (`content='knowledge_chunks'`, `content_rowid='seq'`, `tokenize='porter unicode61'`) indexing both `content` and `relative_path`, synchronized automatically by `INSERT`, `UPDATE`, and `DELETE` triggers. See [Local Knowledge Base Guide](KNOWLEDGE.md) for the full indexing, optional semantic embedding, and lexical fallback RRF retrieval design.
 - User search input is sanitized and quoted before reaching FTS5 so punctuation or operators (`"`, `*`, `-`, `:`, `OR`, `NEAR(`) never trigger `fts5: syntax error`.
 
+### Damaged Database Recovery
+
+When `Store::open` finds on-disk corruption at startup (`crates/shale-app/src/recovery.rs`, `crates/shale-store/src/salvage.rs`), Shale keeps as much data as it can and never deletes the damaged files:
+
+- `Store::open` does not checkpoint until it has succeeded, so a failed open neither writes WAL frames into the damaged file nor deletes the `-wal`.
+- `salvage_database` works on a copy. It reads every table in rowid order without indexes and steps over damaged pages, so a damaged index loses nothing and a damaged table page loses only its own rows. Rows that no longer decode are left out. It then repairs references and rebuilds sidebar summaries and both FTS5 indexes. A damaged knowledge index is cleared, and its folders stay registered for re-indexing.
+- The damaged file and its `-wal`, `-journal`, and `-shm` sidecars are renamed together to `<database>.corrupt.<UTC time>`. If one rename fails, the others are undone and startup reports the error.
+- If the history is damaged and no conversations or no messages are readable, nothing is moved. A window asks whether to quit or to start without the history.
+
 ### OS Keychain Secret Isolation
 
 Credentials never touch SQLite, FTS5, JSON exports, config files, or log output:

@@ -6,6 +6,7 @@ pub mod demo;
 pub mod engine;
 pub mod hotkey;
 pub mod portal_dbus;
+mod recovery;
 pub mod rss;
 
 pub use cli::{

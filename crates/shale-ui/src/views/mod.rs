@@ -4,6 +4,7 @@ mod approval_args;
 mod arena;
 mod artifact_pane;
 mod composer;
+pub mod damaged_database;
 mod empty_state;
 mod inspector;
 pub mod overlays;
