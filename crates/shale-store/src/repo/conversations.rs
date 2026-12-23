@@ -121,6 +121,20 @@ pub(crate) fn insert_conversation_tx(conn: &Connection, c: &Conversation) -> Sto
     Ok(())
 }
 
+/// Marker in `conversations.title_source` for a title typed by the user.
+const USER_TITLE_SOURCE: &str = "user";
+
+/// Where a conversation title came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitleOrigin {
+    /// Not recorded: the title was set on creation or import, or by an older version.
+    Unknown,
+    /// Typed by the user, so it must never be replaced automatically.
+    User,
+    /// Made automatically from this message and possibly the messages above it.
+    Message(MessageId),
+}
+
 /// Moves a stored conversation to `newer`'s active leaf and `updated_at`, unless the
 /// stored one was updated at the same time or later.
 ///
@@ -367,14 +381,56 @@ impl Store {
         })
     }
 
-    /// Renames a conversation.
+    /// Renames a conversation to a title typed by the user ([`TitleOrigin::User`]).
     pub fn rename_conversation(&self, id: ConversationId, title: &str) -> StoreResult<()> {
         self.with_conn(|conn| {
             let n = conn.execute(
-                "UPDATE conversations SET title = ?2 WHERE id = ?1",
-                params![id.to_string(), title],
+                "UPDATE conversations SET title = ?2, title_source = ?3 WHERE id = ?1",
+                params![id.to_string(), title, USER_TITLE_SOURCE],
             )?;
             expect_one(n, "conversation", id)
+        })
+    }
+
+    /// Sets a title generated from `source`, the deepest message whose text went into it.
+    ///
+    /// Returns `false` and changes nothing if `source` is no longer in the conversation, so
+    /// a title that was being generated during a deletion cannot bring deleted text back.
+    pub fn set_automatic_title(
+        &self,
+        id: ConversationId,
+        title: &str,
+        source: MessageId,
+    ) -> StoreResult<bool> {
+        self.with_conn(|conn| {
+            let n = conn.execute(
+                "UPDATE conversations SET title = ?2, title_source = ?3
+                 WHERE id = ?1
+                   AND EXISTS (SELECT 1 FROM messages WHERE id = ?3 AND conversation_id = ?1)",
+                params![id.to_string(), title, source.to_string()],
+            )?;
+            Ok(n > 0)
+        })
+    }
+
+    /// Returns where the current title of a conversation came from.
+    pub fn conversation_title_origin(&self, id: ConversationId) -> StoreResult<TitleOrigin> {
+        self.with_read_conn(|conn| {
+            let source: Option<String> = conn
+                .query_row(
+                    "SELECT title_source FROM conversations WHERE id = ?1",
+                    params![id.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::not_found("conversation", id))?;
+            Ok(match source.as_deref() {
+                None => TitleOrigin::Unknown,
+                Some(USER_TITLE_SOURCE) => TitleOrigin::User,
+                Some(message) => {
+                    TitleOrigin::Message(parse_id("conversation title source", message)?)
+                }
+            })
         })
     }
 

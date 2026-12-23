@@ -4,8 +4,10 @@ use shale_core::{
     Conversation, ConversationId, ConversationTree, CoreEvent, Folder, FolderId, MessageId,
     MessageStatus, NotificationLevel,
 };
+use shale_store::repo::TitleOrigin;
 
 use super::knowledge::{cited_messages, spawn_citation_check};
+use super::titles::{FORK_TITLE_SUFFIX, automatic_title_sources, title_from_remaining_messages};
 use super::*;
 
 pub(super) async fn handle_select_conversation(
@@ -149,9 +151,11 @@ pub(super) async fn handle_rename_conversation(
         match store.rename_conversation(conversation_id, &title) {
             Ok(()) => {}
             Err(shale_store::StoreError::NotFound { .. }) => {
-                let mut conv = Conversation::new(title);
+                let mut conv = Conversation::new(title.clone());
                 conv.id = conversation_id;
                 store.create_conversation(&conv)?;
+                // Records the title as typed by the user.
+                store.rename_conversation(conversation_id, &title)?;
             }
             Err(err) => return Err(err),
         }
@@ -448,6 +452,177 @@ pub(super) async fn handle_reveal_message(
     }
 }
 
+/// Re-reads a conversation header after a storage change and hands it to the cache and the UI.
+async fn emit_stored_conversation(state: &Arc<EngineState>, conversation_id: ConversationId) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || store.get_conversation(conversation_id)).await {
+        Ok(Ok(conversation)) => {
+            state.update_cached_conversation(&conversation);
+            state.emit(CoreEvent::ConversationUpdated { conversation });
+        }
+        Ok(Err(err)) => tracing::error!(error = %err, "could not reload conversation"),
+        Err(err) => tracing::error!(error = %err, "reload conversation task panicked"),
+    }
+}
+
+impl EngineState {
+    /// Tells every window that a deletion is waiting, so that none of them sends a command that
+    /// names a message which may be about to go.
+    pub(super) fn announce_message_deletion(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    ) {
+        if let Ok(mut pending) = self.pending_message_deletions.lock() {
+            pending.insert((conversation_id, message_id));
+            self.emit(CoreEvent::MessageDeletePending {
+                conversation_id,
+                message_id,
+            });
+        }
+    }
+
+    /// Emits the outcome of a deletion and stops announcing it.
+    fn answer_message_deletion(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        answer: CoreEvent,
+    ) {
+        let mut pending = self.pending_message_deletions.lock();
+        if let Ok(pending) = &mut pending {
+            pending.remove(&(conversation_id, message_id));
+        }
+        self.emit(answer);
+    }
+
+    /// Repeats the unanswered deletions for a window that has just opened or missed events.
+    pub(super) fn resend_pending_message_deletions(&self) {
+        if let Ok(pending) = self.pending_message_deletions.lock() {
+            for &(conversation_id, message_id) in pending.iter() {
+                self.emit(CoreEvent::MessageDeletePending {
+                    conversation_id,
+                    message_id,
+                });
+            }
+        }
+    }
+}
+
+pub(super) async fn handle_delete_message(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    message_id: MessageId,
+) {
+    // Streams only start on this conversation's command lane, so none can begin while this
+    // runs. One may still be writing to another branch, though, so work on a clone here and
+    // prune the shared cached tree in place below: taking it out of the cache would lose the
+    // updates that stream makes in the meantime.
+    let streaming_id = state.active_stream_message_id(conversation_id);
+    let cached = state.cached_tree_clone(conversation_id);
+    let auto_title_mode = state.current_preferences().auto_title_mode;
+    let task_state = Arc::clone(state);
+    let deleted = match tokio::task::spawn_blocking(move || {
+        let store = &task_state.store;
+        let mut tree = match cached {
+            Some(tree) => tree,
+            None => task_state.load_tree_blocking(conversation_id)?,
+        };
+        let title_sources =
+            automatic_title_sources(&tree, store.conversation_title_origin(conversation_id)?);
+        let removed = tree.remove_subtree(message_id)?;
+        if streaming_id.is_some_and(|id| removed.contains(&id)) {
+            return Ok(None);
+        }
+        let active_leaf = tree.conversation().active_leaf;
+        // An automatic title repeats the text of the message it came from, so it has to go too.
+        let replacement_title = title_sources
+            .iter()
+            .any(|id| removed.contains(id))
+            .then(|| title_from_remaining_messages(&tree, auto_title_mode));
+        store.delete_message_subtree(
+            message_id,
+            active_leaf,
+            replacement_title
+                .as_ref()
+                .map(|(title, source)| (title.as_str(), *source)),
+        )?;
+        let retitled = replacement_title.map(|(title, _)| title);
+        Ok::<_, shale_store::StoreError>(Some((active_leaf, retitled)))
+    })
+    .await
+    {
+        Ok(Ok(Some((active_leaf, retitled)))) => {
+            state.remove_cached_subtree(conversation_id, message_id);
+            state.answer_message_deletion(
+                conversation_id,
+                message_id,
+                CoreEvent::MessageDeleted {
+                    conversation_id,
+                    message_id,
+                    active_leaf,
+                },
+            );
+            if retitled.is_some() {
+                emit_stored_conversation(state, conversation_id).await;
+            }
+            state
+                .emit_conversation_summary_updated(conversation_id)
+                .await;
+            true
+        }
+        Ok(Ok(None)) => {
+            state.notify(
+                NotificationLevel::Warning,
+                "Response Still Streaming",
+                "Stop the response before deleting this message.",
+            );
+            false
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Delete Failed",
+                format!("Could not delete message: {err}"),
+            );
+            false
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "delete message task panicked");
+            false
+        }
+    };
+    if !deleted {
+        // The UI holds back edits in this conversation until it hears the outcome.
+        state.answer_message_deletion(
+            conversation_id,
+            message_id,
+            CoreEvent::MessageDeleteFailed {
+                conversation_id,
+                message_id,
+            },
+        );
+    }
+}
+
+/// Returns the message in `forked` that stands for `source`, the title source in `tree`: the
+/// copy of the deepest message that the path to `source` and the forked path share.
+fn copied_title_source(
+    tree: &ConversationTree,
+    forked: &ConversationTree,
+    source: MessageId,
+    pivot: MessageId,
+) -> Option<MessageId> {
+    let shared = tree
+        .active_path(source)
+        .iter()
+        .zip(tree.active_path(pivot))
+        .take_while(|(a, b)| a.id == b.id)
+        .count();
+    let copies = forked.active_path(forked.conversation().active_leaf?);
+    Some(copies.get(shared.checked_sub(1)?)?.id)
+}
+
 pub(super) async fn handle_fork_conversation(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,
@@ -466,7 +641,14 @@ pub(super) async fn handle_fork_conversation(
         };
         let source_for_cache = loaded_from_store.then(|| tree.clone());
         task_state.overlay_live_stream_onto_tree(conversation_id, &mut tree);
-        let title = new_title.unwrap_or_else(|| format!("{} (Fork)", tree.conversation().title));
+        let title_origin = match new_title {
+            Some(_) => TitleOrigin::User,
+            None => task_state
+                .store
+                .conversation_title_origin(conversation_id)?,
+        };
+        let title = new_title
+            .unwrap_or_else(|| format!("{}{FORK_TITLE_SUFFIX}", tree.conversation().title));
         let mut forked = tree.fork_from(pivot_message_id, title)?;
         let in_progress_ids: Vec<MessageId> = forked
             .all_messages()
@@ -479,6 +661,24 @@ pub(super) async fn handle_fork_conversation(
             }
         }
         task_state.store.save_fork(&forked, conversation_id)?;
+        let forked_conversation = forked.conversation();
+        match title_origin {
+            TitleOrigin::Unknown => {}
+            TitleOrigin::User => {
+                task_state
+                    .store
+                    .rename_conversation(forked_conversation.id, &forked_conversation.title)?;
+            }
+            TitleOrigin::Message(source) => {
+                if let Some(copy) = copied_title_source(&tree, &forked, source, pivot_message_id) {
+                    task_state.store.set_automatic_title(
+                        forked_conversation.id,
+                        &forked_conversation.title,
+                        copy,
+                    )?;
+                }
+            }
+        }
         Ok::<_, shale_store::StoreError>((source_for_cache, forked))
     })
     .await

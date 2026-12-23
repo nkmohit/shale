@@ -562,6 +562,15 @@ const V14_MESSAGE_CITATIONS: &str = r#"
 ALTER TABLE messages ADD COLUMN citations_json TEXT NOT NULL DEFAULT '[]';
 "#;
 
+/// Schema version 15: where a conversation title came from, so that deleting the message
+/// behind an automatic title can replace the title too.
+///
+/// `NULL` means not recorded (every title written before this version), `user` means typed
+/// by the user, anything else is the id of the deepest message the title was made from.
+const V15_CONVERSATION_TITLE_SOURCE: &str = r#"
+ALTER TABLE conversations ADD COLUMN title_source TEXT;
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -633,6 +642,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 14,
         name: "message_citations",
         sql: V14_MESSAGE_CITATIONS,
+    },
+    Migration {
+        version: 15,
+        name: "conversation_title_source",
+        sql: V15_CONVERSATION_TITLE_SOURCE,
     },
 ];
 

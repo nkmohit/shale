@@ -86,6 +86,8 @@ Built-in presets map to `hotkey_slot` slots `1`–`5`, and custom presets can bi
 
 **Branch navigation:** Click the `< 2/3 >` sibling controls on any branched message (`AppCommand::SwitchBranch`, `O(siblings + depth)`) or click any node in the Inspector's **Branch Map** (`AppCommand::SelectBranchNode`, `O(depth)`) to jump between branches in microseconds. A reply that is still streaming keeps running when you navigate away: the sibling counter shows `generating…` (or `approval needed`), and Stop still ends it. Opening a Global Search hit on an inactive branch also switches to that branch (`AppCommand::RevealMessage`).
 
+**Deleting a message or branch:** Right-click a message (or press `Shift+F10` while focus is inside it) and choose **Delete message…**, then confirm above the composer; `Esc` cancels. The message and every reply below it are removed permanently (`AppCommand::DeleteMessage`), while sibling branches are kept.
+
 ---
 
 ## Quick Ask Mode

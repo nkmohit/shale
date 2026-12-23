@@ -681,6 +681,10 @@ async fn persist_summary(
             Some(tree) => tree,
             None => task_state.load_tree_blocking(conversation_id)?,
         };
+        // A deletion can finish during the provider call. The summary would bring its text back.
+        if leaf_at_start.is_some_and(|leaf| tree.get(leaf).is_none()) {
+            return Ok(None);
+        }
         let current_leaf = tree.conversation().active_leaf;
         let summary_msg = tree.insert_new_message(Message::system(conversation_id, None, text))?;
         let summary_id = summary_msg.id;
@@ -695,12 +699,19 @@ async fn persist_summary(
         }
         let new_path = tree.active_path(summary_id);
         let tokens_after = path_tokens(new_path, image_rule);
-        Ok::<_, shale_store::StoreError>((tree, summary_msg, tokens_after, activated))
+        Ok::<_, shale_store::StoreError>(Some((tree, summary_msg, tokens_after, activated)))
     })
     .await;
 
     let (tree, summary_msg, tokens_after, activated) = match persisted {
-        Ok(Ok(parts)) => parts,
+        Ok(Ok(Some(parts))) => parts,
+        Ok(Ok(None)) => {
+            return Err(CompactionFailure::with_notice(
+                NotificationLevel::Info,
+                "Compaction Stopped",
+                "A message of this branch was deleted while it was being summarized.",
+            ));
+        }
         Ok(Err(err)) => {
             return Err(CompactionFailure::with_notice(
                 NotificationLevel::Error,

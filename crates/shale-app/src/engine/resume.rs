@@ -272,10 +272,10 @@ pub(super) fn push_resume_context(history: &mut Vec<Message>, partial: &Message,
 }
 
 /// Returns the prompt when `history` holds exactly one user turn.
-pub(super) fn only_user_prompt(history: &[Message]) -> Option<String> {
+pub(super) fn only_user_prompt(history: &[Message]) -> Option<Message> {
     let mut prompts = history.iter().filter(|m| m.role == Role::User);
     match (prompts.next(), prompts.next()) {
-        (Some(first), None) => Some(first.content.clone()),
+        (Some(first), None) => Some(first.clone()),
         _ => None,
     }
 }

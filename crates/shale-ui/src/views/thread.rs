@@ -6,6 +6,7 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::ScrollableMask;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::message_scroller::MessageScroller;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
@@ -1068,6 +1069,11 @@ fn render_message_row(
                         .tooltip("Continue generating from where it stopped")
                         .on_click(move |_, window, cx| {
                             view_continue.update(cx, |this, cx| {
+                                if this.state.hold_send_during_deletion() {
+                                    this.ensure_toast_timer(cx);
+                                    cx.notify();
+                                    return;
+                                }
                                 let use_knowledge = this.state.uses_knowledge();
                                 let provider_id = this
                                     .state
@@ -1621,7 +1627,9 @@ fn render_message_row(
 
     let user_py = if compact { px(6.) } else { px(8.) };
     let asst_py = if compact { px(8.) } else { px(10.) };
-    let row_bg = if highlighted {
+    let row_bg = if view.read(cx).state.pending_delete_message_id == Some(msg_id) {
+        p.danger.opacity(0.12)
+    } else if highlighted {
         p.primary.opacity(0.12)
     } else if is_user {
         p.surface
@@ -1642,6 +1650,35 @@ fn render_message_row(
         .border_color(p.border_subtle)
         .bg(row_bg)
         .child(inner)
+        .context_menu({
+            let view = view.downgrade();
+            move |menu, _, cx| {
+                let has_replies = view
+                    .read_with(cx, |this, _| {
+                        this.state
+                            .active_tree
+                            .as_ref()
+                            .is_some_and(|tree| !tree.children_of(Some(msg_id)).is_empty())
+                    })
+                    .unwrap_or(false);
+                let view = view.clone();
+                menu.item(
+                    PopupMenuItem::new(if has_replies {
+                        "Delete message and replies…"
+                    } else {
+                        "Delete message…"
+                    })
+                    .icon(IconName::Delete)
+                    .danger()
+                    .on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.state.pending_delete_message_id = Some(msg_id);
+                            cx.notify();
+                        });
+                    }),
+                )
+            }
+        })
         .into_any_element()
 }
 

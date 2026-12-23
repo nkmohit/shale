@@ -1203,6 +1203,15 @@ pub enum AppCommand {
         conversation_id: ConversationId,
         message_id: MessageId,
     },
+    /// Permanently deletes a message together with every reply below it on all branches.
+    ///
+    /// Refused with a warning notification while a response inside that subtree is streaming.
+    /// Announced to every window with [`CoreEvent::MessageDeletePending`], and always answered
+    /// with [`CoreEvent::MessageDeleted`] or [`CoreEvent::MessageDeleteFailed`].
+    DeleteMessage {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    },
     /// Forks a new conversation from the path ending at `pivot_message_id`.
     ForkConversation {
         conversation_id: ConversationId,
@@ -1523,6 +1532,26 @@ pub enum CoreEvent {
     ConversationBranchesCounted {
         conversation_id: ConversationId,
         branch_count: usize,
+    },
+    /// A message deletion was requested in some window and waits for its turn. Repeated for
+    /// every unanswered deletion after [`AppCommand::SyncWindowState`].
+    MessageDeletePending {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    },
+    /// A message and every reply below it were removed from storage.
+    MessageDeleted {
+        conversation_id: ConversationId,
+        /// Root of the removed subtree.
+        message_id: MessageId,
+        /// Active leaf after the removal, or `None` if the conversation is now empty.
+        active_leaf: Option<MessageId>,
+    },
+    /// A requested message deletion was refused or failed, and nothing was removed. The reason
+    /// arrives as a separate [`CoreEvent::Notification`].
+    MessageDeleteFailed {
+        conversation_id: ConversationId,
+        message_id: MessageId,
     },
     /// A new message node was inserted into the active or background conversation.
     MessageAdded {

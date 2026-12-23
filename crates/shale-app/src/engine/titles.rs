@@ -2,10 +2,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shale_core::{
-    AutoTitleMode, ConversationId, CoreEvent, FALLBACK_CONVERSATION_TITLE, Message, ModelParams,
-    NotificationLevel, ProviderId, ProviderKind, ReasoningEffort, Role, TokenUsage, UsageRecord,
-    UsageSource, truncate_conversation_title,
+    AutoTitleMode, ConversationId, ConversationTree, CoreEvent, FALLBACK_CONVERSATION_TITLE,
+    Message, MessageId, ModelParams, NotificationLevel, ProviderId, ProviderKind, ReasoningEffort,
+    Role, TokenUsage, UsageRecord, UsageSource, truncate_conversation_title,
 };
+use shale_store::repo::TitleOrigin;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -16,7 +17,115 @@ use super::*;
 /// Longest time the provider gets to answer before the heuristic title is used.
 const TITLE_PROVIDER_TIMEOUT: Duration = Duration::from_secs(12);
 
+/// Title of a conversation that has nothing to be named after yet.
+const UNTITLED_CONVERSATION: &str = "New Chat";
+
+/// Suffix that forking appends to the title of the source conversation.
+pub(super) const FORK_TITLE_SUFFIX: &str = " (Fork)";
+
+fn is_placeholder_title(title: &str) -> bool {
+    title.is_empty()
+        || title.eq_ignore_ascii_case(UNTITLED_CONVERSATION)
+        || title.eq_ignore_ascii_case(FALLBACK_CONVERSATION_TITLE)
+}
+
+/// Returns the messages whose deletion must also replace the title of `tree`.
+///
+/// Without a recorded origin, a title counts as automatic only if it is exactly what a
+/// message in the conversation would have produced. Anything else may have been typed by the
+/// user and is left alone.
+pub(super) fn automatic_title_sources(
+    tree: &ConversationTree,
+    origin: TitleOrigin,
+) -> Vec<MessageId> {
+    match origin {
+        TitleOrigin::User => Vec::new(),
+        TitleOrigin::Message(id) => vec![id],
+        TitleOrigin::Unknown => {
+            let title = tree
+                .conversation()
+                .title
+                .trim()
+                .trim_end_matches(FORK_TITLE_SUFFIX)
+                .trim_end();
+            if is_placeholder_title(title) {
+                return Vec::new();
+            }
+            tree.all_messages()
+                .filter(|m| {
+                    is_import_title_of(title, &m.content)
+                        || (m.role == Role::User && is_prompt_title_of(title, &m.content))
+                })
+                .map(|m| m.id)
+                .collect()
+        }
+    }
+}
+
+/// Whether an importer would have given a chat without a title of its own the title `title`
+/// because of the message `content`. Importers use the first prompt, or the first message of
+/// any role if there is no prompt, joined to one line with its punctuation.
+fn is_import_title_of(title: &str, content: &str) -> bool {
+    let line = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_conversation_title(&line) == title
+        || shorten_title_like_older_versions(&line, "…") == title
+}
+
+/// Whether Shale would have named a new chat `title` after the prompt `content`.
+fn is_prompt_title_of(title: &str, content: &str) -> bool {
+    clean_title_line(content).is_some_and(|line| {
+        truncate_conversation_title(&line) == title
+            || shorten_title_like_older_versions(&line, "...") == title
+    }) || shale_core::generate_auto_title(content) == title
+        // Quick Ask, and the composer in older versions, cut the raw prompt.
+        || content.chars().take(48).collect::<String>().trim() == title
+}
+
+/// Names a conversation after what is left in it: the first usable prompt on the active
+/// branch, else the oldest one on any branch, else the untitled placeholder. The prompt used
+/// is returned with the title.
+pub(super) fn title_from_remaining_messages(
+    tree: &ConversationTree,
+    mode: AutoTitleMode,
+) -> (String, Option<MessageId>) {
+    if mode != AutoTitleMode::Off {
+        let active = tree
+            .conversation()
+            .active_leaf
+            .map(|leaf| tree.active_path(leaf))
+            .unwrap_or_default();
+        let mut others: Vec<&Message> = tree.all_messages().collect();
+        others.sort_by_key(|m| m.created_at);
+        let derived = active
+            .into_iter()
+            .chain(others)
+            .filter(|m| m.role == Role::User)
+            .find_map(|m| Some((derive_conversation_title(&m.content)?, Some(m.id))));
+        if let Some(derived) = derived {
+            return derived;
+        }
+    }
+    (UNTITLED_CONVERSATION.to_owned(), None)
+}
+
+/// Shortens a derived title the way versions without a recorded title origin stored it: 60
+/// characters followed by `ellipsis`, which was `...` for prompts and `…` for imports.
+fn shorten_title_like_older_versions(line: &str, ellipsis: &str) -> String {
+    let mut chars = line.chars();
+    let head: String = chars.by_ref().take(60).collect();
+    if chars.next().is_some() {
+        format!("{}{ellipsis}", head.trim_end())
+    } else {
+        head
+    }
+}
+
 pub(super) fn derive_conversation_title(content: &str) -> Option<String> {
+    clean_title_line(content).map(|line| truncate_conversation_title(&line))
+}
+
+/// Returns the first line of prose in `content` without Markdown decoration, at full length.
+fn clean_title_line(content: &str) -> Option<String> {
     let mut in_fence = false;
     let mut first_line = None;
     for raw in content.lines() {
@@ -49,7 +158,7 @@ pub(super) fn derive_conversation_title(content: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    Some(truncate_conversation_title(trimmed))
+    Some(trimmed.to_owned())
 }
 
 /// Output cap for a title request. The title itself needs only a few tokens.
@@ -223,13 +332,17 @@ pub(super) fn maybe_spawn_background_auto_title(
     provider_id: Option<ProviderId>,
     provider: ProviderKind,
     model_id: String,
-    first_user_content: String,
-    first_assistant_content: String,
+    first_user: &Message,
+    first_assistant: &Message,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let mode = state.current_preferences().auto_title_mode;
     if mode == AutoTitleMode::Off || state.is_manually_renamed(conversation_id) {
         return None;
     }
+
+    let first_user_content = first_user.content.clone();
+    let first_assistant_content = first_assistant.content.clone();
+    let assistant_message_id = first_assistant.id;
 
     // Prompts that are already trivially concise (<= 3 words and <= 32 chars) do not
     // need an extra background LLM round-trip on top of the cleaned heuristic title.
@@ -325,46 +438,76 @@ pub(super) fn maybe_spawn_background_auto_title(
             return;
         }
 
-        let store = Arc::clone(&state.store);
-        let title_for_db = refined_title.clone();
-        match tokio::task::spawn_blocking(move || {
-            // The user may have renamed the conversation while the model was answering.
-            let current = store.get_conversation(conversation_id)?;
-            if !is_auto_title_eligible(&current.title, &first_user_content) {
-                return Ok(None);
-            }
-            store.rename_conversation(conversation_id, &title_for_db)?;
-            store.get_conversation(conversation_id).map(Some)
-        })
-        .await
-        {
-            Ok(Ok(None)) => {}
-            Ok(Ok(Some(conversation))) => {
-                if !state.is_manually_renamed(conversation_id)
-                    && !state.is_conversation_deleted(conversation_id)
-                    && state.deletion_count(conversation_id) == deletion_count
-                {
-                    state.update_cached_conversation(&conversation);
-                    state.emit(CoreEvent::ConversationUpdated { conversation });
-                    state
-                        .emit_conversation_summary_updated(conversation_id)
-                        .await;
+        // Store it on the conversation's command lane: a rename or a message deletion that ran
+        // while the model was answering is then either fully done or has not started.
+        let _ = state
+            .run_conversation_step(conversation_id, {
+                let state = Arc::clone(&state);
+                async move {
+                    persist_refined_title(
+                        &state,
+                        conversation_id,
+                        refined_title,
+                        assistant_message_id,
+                        deletion_count,
+                    )
+                    .await;
                 }
-            }
-            Ok(Err(err)) => {
-                tracing::debug!(error = %err, "background auto-title persistence skipped");
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "background auto-title blocking task failed");
-            }
-        }
+            })
+            .await;
     }))
 }
 
-/// Text of the first turn, which the title is generated from.
+/// Stores a title refined by a model, unless the user has typed a title (also before the last
+/// restart) or deleted the conversation or the answer the title was made from.
+pub(super) async fn persist_refined_title(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    title: String,
+    source_message_id: MessageId,
+    deletion_count: u64,
+) {
+    // An import can bring a deleted conversation back under the same id. The count notices it.
+    if state.is_manually_renamed(conversation_id)
+        || state.is_conversation_deleted(conversation_id)
+        || state.deletion_count(conversation_id) != deletion_count
+    {
+        return;
+    }
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        if store.conversation_title_origin(conversation_id)? == TitleOrigin::User
+            || !store.set_automatic_title(conversation_id, &title, source_message_id)?
+        {
+            return Ok(None);
+        }
+        store.get_conversation(conversation_id).map(Some)
+    })
+    .await
+    {
+        Ok(Ok(Some(conversation))) => {
+            state.update_cached_conversation(&conversation);
+            state.emit(CoreEvent::ConversationUpdated { conversation });
+            state
+                .emit_conversation_summary_updated(conversation_id)
+                .await;
+        }
+        Ok(Ok(None)) => {
+            tracing::debug!("background auto-title dropped: typed title or deleted source message");
+        }
+        Ok(Err(err)) => {
+            tracing::debug!(error = %err, "background auto-title persistence skipped");
+        }
+        Err(err) => {
+            tracing::debug!(error = %err, "background auto-title blocking task failed");
+        }
+    }
+}
+
+/// First turn, which the title is generated from.
 struct TitleSource {
-    first_user: String,
-    first_assistant: Option<String>,
+    first_user: (MessageId, String),
+    first_assistant: Option<(MessageId, String)>,
 }
 
 /// Starts a title regeneration. Only reading the first turn and saving the title use the
@@ -424,16 +567,18 @@ async fn load_title_source(
         let first_user = path
             .iter()
             .find(|m| m.role == Role::User)
-            .map(|m| m.content.clone())
+            .map(|m| (m.id, m.content.clone()))
             .or_else(|| {
                 tree.all_messages()
                     .find(|m| m.role == Role::User)
-                    .map(|m| m.content.clone())
+                    .map(|m| (m.id, m.content.clone()))
             });
+        // Only an answer below the prompt: the title then has one deepest source message.
         let first_assistant = path
             .iter()
+            .skip_while(|m| m.role != Role::User)
             .find(|m| m.role == Role::Assistant && !m.content.trim().is_empty())
-            .map(|m| m.content.clone());
+            .map(|m| (m.id, m.content.clone()));
         Ok::<_, shale_store::StoreError>((first_user, first_assistant))
     })
     .await
@@ -483,11 +628,11 @@ async fn run_title_regeneration(
     let mode = state.current_preferences().auto_title_mode;
     let target_model = mode.title_model_id(provider, &model_id);
 
-    let user_snippet: String = source.first_user.chars().take(600).collect();
+    let user_snippet: String = source.first_user.1.chars().take(600).collect();
     let assistant_snippet: String = source
         .first_assistant
-        .as_deref()
-        .unwrap_or("")
+        .as_ref()
+        .map_or("", |(_, content)| content.as_str())
         .chars()
         .take(400)
         .collect();
@@ -518,18 +663,34 @@ async fn run_title_regeneration(
     if cancel.is_cancelled() {
         return;
     }
-    let new_title = completion
+    let (first_user_id, first_user) = source.first_user;
+    let refined_title = completion
         .text
         .ok()
-        .and_then(|raw| sanitize_llm_title(&raw))
-        .or_else(|| derive_conversation_title(&source.first_user))
-        .unwrap_or_else(|| FALLBACK_CONVERSATION_TITLE.to_owned());
+        .and_then(|raw| sanitize_llm_title(&raw));
+    let (new_title, source_message_id) = match refined_title {
+        Some(title) => (
+            title,
+            source.first_assistant.map_or(first_user_id, |(id, _)| id),
+        ),
+        None => (
+            derive_conversation_title(&first_user)
+                .unwrap_or_else(|| FALLBACK_CONVERSATION_TITLE.to_owned()),
+            first_user_id,
+        ),
+    };
 
     // Waiting for the step keeps the task registered, and so cancellable, until the title is saved.
     let _ = state
         .run_conversation_step(
             conversation_id,
-            persist_regenerated_title(Arc::clone(&state), conversation_id, new_title, cancel),
+            persist_regenerated_title(
+                Arc::clone(&state),
+                conversation_id,
+                new_title,
+                source_message_id,
+                cancel,
+            ),
         )
         .await;
 }
@@ -539,6 +700,7 @@ async fn persist_regenerated_title(
     state: Arc<EngineState>,
     conversation_id: ConversationId,
     new_title: String,
+    source_message_id: MessageId,
     cancel: CancellationToken,
 ) {
     // Stop, Delete or a manual rename may have arrived while this step was queued.
@@ -548,12 +710,19 @@ async fn persist_regenerated_title(
     let store = Arc::clone(&state.store);
     let title_for_db = new_title.clone();
     match tokio::task::spawn_blocking(move || {
-        store.rename_conversation(conversation_id, &title_for_db)?;
-        store.get_conversation(conversation_id)
+        if !store.set_automatic_title(conversation_id, &title_for_db, source_message_id)? {
+            return Ok(None);
+        }
+        store.get_conversation(conversation_id).map(Some)
     })
     .await
     {
-        Ok(Ok(conversation)) => {
+        Ok(Ok(None)) => state.notify(
+            NotificationLevel::Info,
+            "Title Not Changed",
+            "The message that the new title was made from has been deleted.",
+        ),
+        Ok(Ok(Some(conversation))) => {
             state.update_cached_conversation(&conversation);
             state.emit(CoreEvent::ConversationUpdated { conversation });
             state
@@ -579,6 +748,60 @@ async fn persist_regenerated_title(
 #[cfg(test)]
 mod title_tests {
     use super::*;
+
+    #[test]
+    fn long_titles_stored_by_older_versions_are_traced_to_their_prompt() {
+        let prompt =
+            "Please rotate the staging key sk-zebra1234567890 before the release on Friday";
+        let older = "Please rotate the staging key sk-zebra1234567890 before the...";
+        let sources = |title: &str| {
+            let mut tree = ConversationTree::new(shale_core::Conversation::new(title));
+            let message = Message::user(tree.conversation().id, None, prompt);
+            let id = tree.insert_message(message).expect("insert prompt");
+            let sources = automatic_title_sources(&tree, TitleOrigin::Unknown);
+            assert!(sources.is_empty() || sources == [id]);
+            !sources.is_empty()
+        };
+        assert!(sources(older));
+        assert!(sources(&derive_conversation_title(prompt).expect("title")));
+        assert!(sources(&shale_core::generate_auto_title(prompt)));
+        // Quick Ask cuts the raw prompt after 48 characters.
+        assert!(sources("Please rotate the staging key sk-zebra1234567890"));
+        // Similar wording is not enough: the user may have typed it.
+        assert!(!sources("Please rotate the staging key"));
+    }
+
+    #[test]
+    fn titles_that_importers_made_are_traced_to_their_message() {
+        let long = "- Rotate sk-zebra1234567890\nbefore the release on Friday, \
+                    then tell the whole team about it.";
+        let older = "- Rotate sk-zebra1234567890 before the release on Friday, th…";
+        let newer = "- Rotate sk-zebra1234567890 before the release on F…";
+        for (role, content, title) in [
+            (Role::User, "Is sk-zebra1234567890 still valid?", None),
+            (Role::User, long, Some(newer)),
+            (Role::User, long, Some(older)),
+            // A chat without any prompt is named after its first message.
+            (
+                Role::Assistant,
+                "Your key is\nsk-zebra1234567890.",
+                Some("Your key is sk-zebra1234567890."),
+            ),
+        ] {
+            let title = title.unwrap_or(content);
+            for title in [title.to_owned(), format!("{title}{FORK_TITLE_SUFFIX}")] {
+                let mut tree = ConversationTree::new(shale_core::Conversation::new(&title));
+                let mut message = Message::user(tree.conversation().id, None, content);
+                message.role = role;
+                let id = tree.insert_message(message).expect("insert message");
+                assert_eq!(
+                    automatic_title_sources(&tree, TitleOrigin::Unknown),
+                    [id],
+                    "{title}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn derived_and_llm_titles_keep_whole_graphemes_and_share_one_shape() {

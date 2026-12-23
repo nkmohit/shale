@@ -1011,8 +1011,8 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                             provider_id,
                             provider_kind,
                             model_id.clone(),
-                            prompt,
-                            assistant_msg.content.clone(),
+                            &prompt,
+                            &assistant_msg,
                         );
                     }
                 }

@@ -303,10 +303,12 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
                             skipped = lagged_skipped,
                             "secondary window CoreEvent broadcast receiver lagged; resyncing workspace state"
                         );
-                        (resync_cmd)(AppCommand::SyncWindowState);
+                        // Before the resync, which announces deletions that still wait.
                         let active_conv = win_handle.update(cx, |_, _, cx| {
+                            win_view.update(cx, |v, cx| v.forget_after_missed_events(cx));
                             win_view.read(cx).state().active_conversation_id()
                         });
+                        (resync_cmd)(AppCommand::SyncWindowState);
                         match active_conv {
                             Ok(Some(conv_id)) => {
                                 (resync_cmd)(AppCommand::SelectConversation {

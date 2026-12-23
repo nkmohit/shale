@@ -243,6 +243,17 @@ impl EngineState {
             .is_ok_and(|reg| reg.active.contains_key(&conversation_id))
     }
 
+    /// Returns the assistant message currently being streamed into `conversation_id`, if any.
+    pub(super) fn active_stream_message_id(
+        &self,
+        conversation_id: ConversationId,
+    ) -> Option<MessageId> {
+        let reg = self.streams.lock().ok()?;
+        reg.active
+            .get(&conversation_id)
+            .map(|active| active.message_id)
+    }
+
     /// Final state of a recently finished stream message, if it is still retained.
     pub(super) fn terminal_message(
         &self,

@@ -32,6 +32,9 @@ enum TreeOp {
     ForkAt {
         node_ix: usize,
     },
+    RemoveSubtree {
+        node_ix: usize,
+    },
     RoundtripFromMessages,
 }
 
@@ -53,6 +56,7 @@ fn tree_op_strategy() -> impl Strategy<Value = TreeOp> {
         ),
         4 => (0usize..64).prop_map(|node_ix| TreeOp::SwitchToBranch { node_ix }),
         2 => (0usize..64).prop_map(|node_ix| TreeOp::ForkAt { node_ix }),
+        1 => (0usize..64).prop_map(|node_ix| TreeOp::RemoveSubtree { node_ix }),
         2 => Just(TreeOp::RoundtripFromMessages),
     ]
 }
@@ -175,6 +179,19 @@ proptest! {
                         for m in forked.all_messages() {
                             prop_assert!(m.usage.is_none());
                             prop_assert!(m.latency.is_none());
+                        }
+                    }
+                }
+                TreeOp::RemoveSubtree { node_ix } => {
+                    if !known_ids.is_empty() {
+                        let target = known_ids[node_ix % known_ids.len()];
+                        let len_before = tree.len();
+                        let removed = tree.remove_subtree(target).expect("remove_subtree");
+                        prop_assert_eq!(tree.len(), len_before - removed.len());
+                        known_ids.retain(|id| !removed.contains(id));
+                        prop_assert_eq!(known_ids.len(), tree.len());
+                        if let Some(leaf) = tree.conversation().active_leaf {
+                            prop_assert!(tree.children_of(Some(leaf)).is_empty());
                         }
                     }
                 }

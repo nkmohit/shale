@@ -471,6 +471,16 @@ impl TreeCache {
         }
     }
 
+    fn remove_subtree(&mut self, conversation_id: ConversationId, message_id: MessageId) {
+        self.bump_version(conversation_id);
+        if let Some(entry) = self.entries.get_mut(&conversation_id)
+            && entry.tree.remove_subtree(message_id).is_err()
+        {
+            // The cached tree disagrees with SQLite: reload it on next use.
+            self.entries.remove(&conversation_id);
+        }
+    }
+
     fn clear_folder(&mut self, folder_id: FolderId) {
         self.global_epoch = self.global_epoch.saturating_add(1);
         for entry in self.entries.values_mut() {
@@ -775,6 +785,16 @@ impl EngineState {
     ) {
         if let Ok(mut cache) = self.tree_cache.lock() {
             cache.update_message_citations(conversation_id, message_id, citations);
+        }
+    }
+
+    pub(super) fn remove_cached_subtree(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    ) {
+        if let Ok(mut cache) = self.tree_cache.lock() {
+            cache.remove_subtree(conversation_id, message_id);
         }
     }
 

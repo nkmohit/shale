@@ -2712,6 +2712,243 @@ fn conversation_switch_clears_view_preview_caches_and_resets_scroller(cx: &mut T
 }
 
 #[gpui_kit::test]
+fn message_context_menu_deletes_only_after_confirmation(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    let mut tree = ConversationTree::new(Conversation::new("Delete message"));
+    let conv_id = tree.conversation().id;
+    let prompt_id = tree
+        .insert_message(Message::user(conv_id, None, "Prompt"))
+        .expect("insert prompt");
+    let [first, second] = ["First answer", "Second answer"].map(|text| {
+        tree.insert_message(Message::assistant(
+            conv_id,
+            Some(prompt_id),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            text,
+            MessageStatus::Complete,
+        ))
+        .expect("insert answer")
+    });
+    state.active_tree = Some(tree);
+    let (handle, view, commands) = mount_window(cx, state);
+
+    let open_confirmation = |row: usize, cx: &mut TestAppContext| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.right_click(("msg-row", row), cx);
+        })
+        .unwrap();
+        // The menu is built in a deferred callback, after this update ends.
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.within("popup-menu").click(0usize, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+
+    // The prompt has replies on two branches; Cancel and Escape leave everything alone.
+    open_confirmation(0, cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let banner = window.find("composer-delete-message-banner");
+        assert_eq!(
+            banner.label(),
+            Some(
+                "Permanently delete the highlighted message and the 2 messages below it on all branches?"
+            )
+        );
+        window.click("composer-delete-message-cancel", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("composer-delete-message-banner").is_none());
+    })
+    .unwrap();
+    open_confirmation(0, cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("composer-delete-message-banner").is_none());
+    })
+    .unwrap();
+    // Switching branches takes the message in question off the screen, and the question with it.
+    open_confirmation(1, cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("composer-delete-message-banner").is_some());
+        window.click("branch-prev", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("branch-counter").label(), Some("1/2"));
+        assert!(window.try_find("composer-delete-message-banner").is_none());
+        window.click("branch-next", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(
+        !commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| matches!(c, AppCommand::DeleteMessage { .. }))
+    );
+
+    // Confirming on the second answer sends exactly one command for it.
+    open_confirmation(1, cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("composer-delete-message-confirm", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("composer-delete-message-banner").is_none());
+        let deleted: Vec<_> = commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|c| match c {
+                AppCommand::DeleteMessage {
+                    conversation_id,
+                    message_id,
+                } => Some((*conversation_id, *message_id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deleted, vec![(conv_id, second)]);
+
+        // An ordinary message does not name its parent: it waits behind the deletion in the
+        // engine and then replies to the branch that is left.
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |input, cx| {
+            input.set_value("My next question", window, cx);
+        });
+        window.render_frame(cx);
+        window.click("composer-send-btn", cx);
+        assert!(matches!(
+            commands.lock().unwrap().last(),
+            Some(AppCommand::SendMessage { parent_id: None, content, .. })
+                if content == "My next question"
+        ));
+
+        // The row waits for the engine, then the sibling branch takes its place.
+        assert_eq!(window.find("branch-counter").label(), Some("2/2"));
+        view.update(cx, |view, cx| {
+            view.apply_core_event(
+                CoreEvent::MessageDeleted {
+                    conversation_id: conv_id,
+                    message_id: second,
+                    active_leaf: Some(first),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let path: Vec<_> = view
+            .read(cx)
+            .state()
+            .active_messages()
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(path, vec![prompt_id, first]);
+        assert!(window.try_find("branch-counter").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn deleting_the_message_being_edited_holds_the_edit_and_restores_the_draft(
+    cx: &mut TestAppContext,
+) {
+    let mut state = shale_ui::ShaleUiState::default();
+    let mut tree = ConversationTree::new(Conversation::new("Delete while editing"));
+    let conv_id = tree.conversation().id;
+    let kept = tree
+        .insert_message(Message::user(conv_id, None, "Kept prompt"))
+        .expect("insert kept prompt");
+    let edited = tree
+        .insert_message(Message::user(conv_id, Some(kept), "Edited prompt"))
+        .expect("insert edited prompt");
+    state.active_tree = Some(tree);
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |input, cx| {
+            input.set_value("Unsent draft", window, cx);
+        });
+        window.hover(("msg-row", 1usize), cx);
+        window.click(("msg-edit-branch", 1usize), cx);
+        assert_eq!(view.read(cx).state().editing_message_id, Some(edited));
+        composer.update(cx, |input, cx| {
+            input.set_value("Reworked prompt", window, cx);
+        });
+
+        // Submitting while the deletion is unanswered would lose the text with the message. The
+        // deletion can come from another window.
+        view.update(cx, |view, cx| {
+            let pending = CoreEvent::MessageDeletePending {
+                conversation_id: conv_id,
+                message_id: edited,
+            };
+            view.apply_core_event(pending, window, cx);
+        });
+        commands.lock().unwrap().clear();
+        window.render_frame(cx);
+        window.click("composer-send-btn", cx);
+        assert!(commands.lock().unwrap().is_empty());
+        assert_eq!(view.read(cx).state().editing_message_id, Some(edited));
+        assert_eq!(composer.read(cx).value().as_ref(), "Reworked prompt");
+
+        view.update(cx, |view, cx| {
+            view.apply_core_event(
+                CoreEvent::MessageDeleted {
+                    conversation_id: conv_id,
+                    message_id: edited,
+                    active_leaf: Some(kept),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        // The edit is over, and the draft that it had replaced is back.
+        assert_eq!(view.read(cx).state().editing_message_id, None);
+        assert_eq!(composer.read(cx).value().as_ref(), "Unsent draft");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn an_open_rename_box_does_not_keep_a_title_that_was_replaced(cx: &mut TestAppContext) {
+    let state = demo_showcase_state();
+    let summary = state.conversations[0].clone();
+    let (handle, view, _commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        let input = view.read(cx).rename_input().clone();
+        input.update(cx, |s, cx| s.set_value(summary.title.clone(), window, cx));
+        let retitle = |title: &str, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+            let mut conversation = Conversation::new(title);
+            conversation.id = summary.id;
+            view.update(cx, |view, cx| {
+                view.state_mut().renaming_conversation_id = Some(summary.id);
+                let event = CoreEvent::ConversationUpdated { conversation };
+                view.apply_core_event(event, window, cx);
+            });
+        };
+        retitle("Plan a garden", window, cx);
+        assert_eq!(input.read(cx).value().as_ref(), "Plan a garden");
+
+        // What the user has typed stays.
+        input.update(cx, |s, cx| s.set_value("My title", window, cx));
+        retitle("New Chat", window, cx);
+        assert_eq!(input.read(cx).value().as_ref(), "My title");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn message_header_timestamps_render_in_local_timezone_and_preserve_utc(cx: &mut TestAppContext) {
     use chrono::{FixedOffset, TimeZone as _, Utc};
 
