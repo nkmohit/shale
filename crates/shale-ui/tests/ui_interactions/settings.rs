@@ -596,30 +596,6 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
         });
         window.render_frame(cx);
         assert!(window.try_find("settings-import-summary").is_some());
-        assert!(window.try_find("settings-import-warnings").is_none());
-
-        // Warnings of a run are listed under its summary, and long lists are cut.
-        view.update(cx, |v, cx| {
-            v.apply_core_event(
-                CoreEvent::ImportCompleted {
-                    summary: shale_core::ImportSummary {
-                        format: "Claude".into(),
-                        conversations_imported: 1,
-                        messages_imported: 2,
-                        skipped: 0,
-                        warnings: (1..=7).map(|n| format!("warning {n}")).collect(),
-                    },
-                },
-                window,
-                cx,
-            );
-        });
-        window.render_frame(cx);
-        let warnings = window.find("settings-import-warnings");
-        assert_eq!(
-            warnings.label().unwrap_or_default(),
-            "Import warnings: warning 1; warning 2; warning 3; warning 4; warning 5; and 2 more"
-        );
 
         // 3. External IDE / App Config Import
         let ext_input = view.read(cx).external_config_path_input().clone();
@@ -678,6 +654,71 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
         AppCommand::ExportConversation { format: shale_core::ExportFormat::Json, destination_path, .. }
         if destination_path == "gpui-virtualized-scroll-mcp-tools.json"
     )));
+}
+
+#[gpui_kit::test]
+fn chatgpt_import_card_lists_every_warning_and_scrolls_long_lists(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Data;
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let import_with_warnings =
+            |count: usize, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+                let warnings: Vec<String> = (0..count)
+                    .map(|n| format!("chat {n} lost a file"))
+                    .collect();
+                let summary: shale_core::ImportSummary = serde_json::from_value(json!({
+                    "format": "ChatGPT",
+                    "conversations_imported": 1,
+                    "messages_imported": 2,
+                    "skipped": 0,
+                    "warnings": warnings,
+                }))
+                .unwrap();
+                view.update(cx, |v, cx| {
+                    v.apply_core_event(CoreEvent::ImportCompleted { summary }, window, cx);
+                });
+                window.render_frame(cx);
+            };
+
+        import_with_warnings(0, window, cx);
+        assert!(window.try_find("settings-import-summary").is_some());
+        assert!(window.try_find("settings-import-warnings").is_none());
+
+        // A short list is shown in full.
+        import_with_warnings(2, window, cx);
+        assert!(window.try_find("settings-import-warnings-scroll").is_none());
+        assert_eq!(
+            window
+                .find("settings-import-warning-1")
+                .label()
+                .unwrap_or_default(),
+            "chat 1 lost a file"
+        );
+
+        // A long list draws only the visible rows, and scrolling reaches the last one.
+        import_with_warnings(300, window, cx);
+        scroll_settings_until_visible(window, "settings-import-warnings-scroll", cx);
+        assert!(window.try_find("settings-import-warning-0").is_some());
+        assert!(window.try_find("settings-import-warning-299").is_none());
+        for _ in 0..10 {
+            window.scroll(
+                "settings-import-warnings-scroll",
+                gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+                cx,
+            );
+        }
+        assert_eq!(
+            window
+                .find("settings-import-warning-299")
+                .label()
+                .unwrap_or_default(),
+            "chat 299 lost a file"
+        );
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]

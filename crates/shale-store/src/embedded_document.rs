@@ -2,8 +2,15 @@
 //! Artifacts, extracted attachment text) as Markdown message content, which
 //! keeps them readable in the timeline and searchable through FTS5.
 
+use std::collections::HashMap;
+
+use shale_core::Conversation;
+
 /// Longest document name kept in headings and fence titles, in characters.
 const MAX_NAME_CHARS: usize = 200;
+
+/// Longest chat title repeated in an import warning, in characters.
+const MAX_WARNING_TITLE_CHARS: usize = 80;
 
 /// Name shown for a document whose export entry carries no usable title.
 const UNTITLED: &str = "Untitled";
@@ -67,21 +74,66 @@ pub(crate) fn render_document(label: &str, name: &str, language: &str, body: &st
     )
 }
 
+/// Numbers the edit fragments of one conversation, separately for each document.
+#[derive(Default)]
+pub(crate) struct EditNumbers {
+    /// Fragments seen so far by lowercase document name, because the artifact pane
+    /// compares titles without regard to ASCII case.
+    seen: HashMap<String, usize>,
+}
+
+impl EditNumbers {
+    fn next_title(&mut self, name: &str) -> String {
+        let number = self.seen.entry(name.to_ascii_lowercase()).or_insert(0);
+        *number += 1;
+        format!("{name} (edit {number})")
+    }
+}
+
 /// Renders the replacement text of an edit that cannot be replayed against the
-/// full document. The blocks are untitled so that the artifact pane does not
-/// mistake a fragment for a complete revision of the document.
+/// full document. Every fragment gets a title of its own, so that the artifact
+/// pane shows it neither as a revision of the document nor, as it does for
+/// untitled blocks of one kind, as a revision of an unrelated fragment.
 pub(crate) fn render_partial_edit(
     label: &str,
     name: &str,
     language: &str,
     replacements: &[&str],
+    edit_numbers: &mut EditNumbers,
 ) -> String {
     let mut out = format!("**{label} edit: {name}**");
     for replacement in replacements.iter().filter(|r| !r.trim().is_empty()) {
+        let title = edit_numbers.next_title(name);
         out.push_str("\n\n");
-        out.push_str(&fenced(language, replacement));
+        out.push_str(&fenced(
+            &format!("{language} title=\"{title}\""),
+            replacement,
+        ));
     }
     out
+}
+
+/// Words a warning about one imported chat.
+///
+/// `conversation` is the chat as it is stored, so an untitled one appears under
+/// the title that the sidebar shows. Titles can repeat, so the ID is named too.
+pub(crate) fn conversation_warning(
+    source: &str,
+    conversation: &Conversation,
+    what: &str,
+) -> String {
+    let mut title: String = conversation
+        .title
+        .chars()
+        .take(MAX_WARNING_TITLE_CHARS)
+        .collect();
+    if title.len() < conversation.title.len() {
+        title.push('…');
+    }
+    format!(
+        "{source} conversation {title:?}: {what} (id {})",
+        conversation.id
+    )
 }
 
 /// Wraps `body` in a code fence that the body itself cannot close.

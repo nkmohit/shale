@@ -249,13 +249,11 @@ fn import_directory(
                 options.skip_existing,
                 max_messages,
                 combined.messages_imported,
+                &mut |warning| combined.push_warning(warning),
             )?;
             combined.conversations_imported += part.imported_conversations;
             combined.messages_imported += part.imported_messages;
             combined.skipped += part.skipped;
-            for w in part.warnings {
-                combined.push_warning(w);
-            }
         }
         Ok(combined)
     })?;
@@ -298,14 +296,18 @@ fn import_bytes(
 
     if format == ImportSourceFormat::ChatGpt {
         let report = store.with_tx(|tx| {
-            let part = import_chatgpt_in_tx(tx, bytes, options.skip_existing, max_messages, 0)?;
             let mut report = ImportReport::new(ImportSourceFormat::ChatGpt);
+            let part = import_chatgpt_in_tx(
+                tx,
+                bytes,
+                options.skip_existing,
+                max_messages,
+                0,
+                &mut |warning| report.push_warning(warning),
+            )?;
             report.conversations_imported = part.imported_conversations;
             report.messages_imported = part.imported_messages;
             report.skipped = part.skipped;
-            for w in part.warnings {
-                report.push_warning(w);
-            }
             Ok(report)
         })?;
         if report.messages_imported > 0 && options.optimize_fts {
@@ -339,10 +341,21 @@ fn import_bytes(
 
     for mut parsed in parsed_conversations {
         let warnings = std::mem::take(&mut parsed.warnings);
+        let exported_name = format!(
+            "{:?} (id {})",
+            parsed.title.as_deref().unwrap_or("Untitled"),
+            parsed.source_id.as_deref().unwrap_or("unknown")
+        );
         let tree = match materialize_conversation(format, parsed, &mut report) {
             Some(tree) => tree,
             None => {
                 report.skipped += 1;
+                // Nothing was stored, so the export's own title and ID have to do.
+                for warning in warnings {
+                    report.push_warning(format!(
+                        "skipped {format} conversation {exported_name}: {warning}"
+                    ));
+                }
                 continue;
             }
         };

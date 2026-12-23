@@ -19,8 +19,10 @@ pub const MAX_IMPORT_JSON_DEPTH: usize = 128;
 /// Maximum prefix size inspected by [`super::detect_import_format`] (256 KiB).
 pub const FORMAT_SNIFF_PREFIX_BYTES: usize = 256 * 1024;
 
-/// Maximum diagnostic warning strings stored in a single [`ImportReport`].
-const MAX_REPORT_WARNINGS: usize = 256;
+/// Maximum diagnostic warning strings stored in a single [`ImportReport`]. High
+/// enough to list every affected chat of a real archive, while a damaged file with
+/// millions of bad entries cannot fill the memory.
+const MAX_REPORT_WARNINGS: usize = 10_000;
 
 /// Supported source formats for universal chat history migration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -127,7 +129,11 @@ pub struct ImportReport {
     pub messages_imported: u64,
     /// Number of conversations or records skipped (existing duplicates, empty, or malformed).
     pub skipped: u64,
-    /// Non-fatal warnings recorded while parsing or normalizing the archive.
+    /// Number of warnings beyond the limit of [`Self::warnings`].
+    #[serde(default)]
+    pub warnings_not_listed: u64,
+    /// Non-fatal warnings recorded while parsing or normalizing the archive. When
+    /// some are not listed, the last entry says how many.
     pub warnings: Vec<String>,
 }
 
@@ -138,6 +144,7 @@ impl ImportReport {
             conversations_imported: 0,
             messages_imported: 0,
             skipped: 0,
+            warnings_not_listed: 0,
             warnings: Vec::new(),
         }
     }
@@ -145,9 +152,13 @@ impl ImportReport {
     pub(super) fn push_warning(&mut self, msg: impl Into<String>) {
         if self.warnings.len() < MAX_REPORT_WARNINGS {
             self.warnings.push(msg.into());
-        } else if self.warnings.len() == MAX_REPORT_WARNINGS {
-            self.warnings
-                .push("additional warnings omitted (limit reached)".to_owned());
+        } else {
+            self.warnings_not_listed += 1;
+            self.warnings.truncate(MAX_REPORT_WARNINGS);
+            self.warnings.push(format!(
+                "{} more warning(s) not listed",
+                self.warnings_not_listed
+            ));
         }
     }
 
@@ -245,5 +256,30 @@ impl From<File> for ImportInput<'_> {
 impl<'a, T: AsRef<[u8]> + 'a> From<Cursor<T>> for ImportInput<'a> {
     fn from(cursor: Cursor<T>) -> Self {
         Self::Reader(Box::new(cursor))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_says_how_many_warnings_are_not_listed() {
+        let mut report = ImportReport::new(ImportSourceFormat::Claude);
+        for n in 0..MAX_REPORT_WARNINGS {
+            report.push_warning(format!("warning {n}"));
+        }
+        assert_eq!(report.warnings.len(), MAX_REPORT_WARNINGS);
+        assert_eq!(report.warnings_not_listed, 0);
+
+        for _ in 0..3 {
+            report.push_warning("one too many");
+        }
+        assert_eq!(report.warnings.len(), MAX_REPORT_WARNINGS + 1);
+        assert_eq!(report.warnings_not_listed, 3);
+        assert_eq!(
+            report.warnings.last().map(String::as_str),
+            Some("3 more warning(s) not listed")
+        );
     }
 }

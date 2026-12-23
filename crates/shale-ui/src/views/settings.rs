@@ -3,7 +3,7 @@
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, Textarea};
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
@@ -11,8 +11,9 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Window, div, prelude::*, px, relative,
+    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ListAlignment,
+    ListState, ParentElement as _, SharedString, Styled as _, Window, div, list, prelude::*, px,
+    relative,
 };
 use shale_core::{
     AppCommand, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat, GlobalHotkeyState,
@@ -32,8 +33,8 @@ use crate::theme::{
 };
 use crate::views::{McpExternalImportSource, McpFormTransport, ShaleRootView, keyed_focus_handle};
 
-/// Import warnings listed on the import card before the rest is summed up as a count.
-const MAX_IMPORT_WARNINGS_SHOWN: usize = 5;
+/// Import warnings shown at full height. Longer lists scroll inside the import card.
+const MAX_UNSCROLLED_IMPORT_WARNINGS: usize = 5;
 
 impl ShaleRootView {
     pub(crate) fn render_settings(
@@ -4887,6 +4888,96 @@ impl ShaleRootView {
             })
     }
 
+    /// Lists every warning of the last import, or nothing when there was none.
+    ///
+    /// An import can produce thousands of warnings, so a long list is virtualized.
+    fn render_import_warnings(
+        &self,
+        p: ShalePalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let warnings = &self.state.last_import_summary.as_ref()?.warnings;
+        if warnings.is_empty() {
+            return None;
+        }
+
+        let rows = if warnings.len() <= MAX_UNSCROLLED_IMPORT_WARNINGS {
+            v_flex()
+                .children(
+                    warnings
+                        .iter()
+                        .enumerate()
+                        .map(|(index, warning)| import_warning_row(index, warning)),
+                )
+                .into_any_element()
+        } else {
+            let count = warnings.len();
+            // The count is part of the key, so another import starts at the top.
+            let list_state = window
+                .use_keyed_state(("settings-import-warnings-list", count), cx, |_, _| {
+                    ListState::new(count, ListAlignment::Top, px(120.))
+                        // An estimate for rows that were not drawn yet.
+                        .with_uniform_item_height(px(36.))
+                })
+                .read(cx)
+                .clone();
+            let view = cx.entity();
+            div()
+                .id("settings-import-warnings-scroll")
+                .test_support()
+                .relative()
+                .w_full()
+                .h(px(160.))
+                .overflow_hidden()
+                .child(
+                    list(list_state.clone(), move |index, _, cx| {
+                        view.read(cx)
+                            .state
+                            .last_import_summary
+                            .as_ref()
+                            .and_then(|summary| summary.warnings.get(index))
+                            .map_or_else(
+                                || div().into_any_element(),
+                                |warning| import_warning_row(index, warning),
+                            )
+                    })
+                    .size_full(),
+                )
+                .child(
+                    div().absolute().inset_0().child(
+                        Scrollbar::vertical(&list_state)
+                            .id("settings-import-warnings-scrollbar")
+                            .viewport_from_layout(),
+                    ),
+                )
+                .into_any_element()
+        };
+
+        Some(
+            v_flex()
+                .id("settings-import-warnings")
+                .test_support()
+                .aria_label("Import warnings")
+                .px(px(10.))
+                .py(px(6.))
+                .gap(px(4.))
+                .rounded(px(6.))
+                .bg(p.warning.opacity(0.12))
+                .border_1()
+                .border_color(p.warning.opacity(0.4))
+                .text_size(px(11.5))
+                .text_color(p.foreground)
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Not everything could be imported"),
+                )
+                .child(rows)
+                .into_any_element(),
+        )
+    }
+
     fn render_settings_data(
         &self,
         window: &mut Window,
@@ -5232,6 +5323,7 @@ impl ShaleRootView {
         };
 
         let last_import = self.state.last_import_summary.clone();
+        let import_warnings = self.render_import_warnings(p, window, cx);
         let import_card = v_flex()
             .id("settings-universal-import-card")
             .test_support()
@@ -5292,7 +5384,6 @@ impl ShaleRootView {
                     ),
             )
             .when_some(last_import, |this, summary| {
-                let warnings = summary.warnings;
                 this.child(
                     div()
                         .id("settings-import-summary")
@@ -5317,32 +5408,7 @@ impl ShaleRootView {
                             summary.format
                         )),
                 )
-                .when(!warnings.is_empty(), |this| {
-                    let hidden = warnings.len().saturating_sub(MAX_IMPORT_WARNINGS_SHOWN);
-                    let mut lines: Vec<String> = warnings
-                        .into_iter()
-                        .take(MAX_IMPORT_WARNINGS_SHOWN)
-                        .collect();
-                    if hidden > 0 {
-                        lines.push(format!("and {hidden} more"));
-                    }
-                    this.child(
-                        v_flex()
-                            .id("settings-import-warnings")
-                            .test_support()
-                            .aria_label(format!("Import warnings: {}", lines.join("; ")))
-                            .px(px(10.))
-                            .py(px(6.))
-                            .gap(px(4.))
-                            .rounded(px(6.))
-                            .bg(p.warning.opacity(0.12))
-                            .border_1()
-                            .border_color(p.warning.opacity(0.4))
-                            .text_size(px(11.5))
-                            .text_color(p.foreground)
-                            .children(lines.into_iter().map(|line| div().child(line))),
-                    )
-                })
+                .children(import_warnings)
             });
 
         // 3. External IDE & App Config Import
@@ -5543,6 +5609,21 @@ impl ShaleRootView {
             .child(migration_cards)
             .child(export_card)
     }
+}
+
+fn import_warning_row(index: usize, warning: &str) -> AnyElement {
+    div()
+        .id(SharedString::from(format!(
+            "settings-import-warning-{index}"
+        )))
+        .test_support()
+        .aria_label(warning.to_owned())
+        .w_full()
+        .py(px(2.))
+        // Leaves room for the scrollbar.
+        .pr(px(12.))
+        .child(warning.to_owned())
+        .into_any_element()
 }
 
 fn theme_tile_id(name: &str) -> &'static str {

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use rusqlite::OptionalExtension;
 use shale_core::{ConversationId, ConversationTree, Message, MessageId};
 
+use crate::embedded_document::conversation_warning;
 use crate::error::StoreResult;
 use crate::repo::{conversation_exists_tx, insert_conversation_tx, insert_message_tx};
 
@@ -78,7 +79,7 @@ pub(super) fn persist_tree_tx(
     }
 
     for warning in warnings {
-        report.push_warning(warning);
+        report.push_warning(conversation_warning(format.display_name(), &conv, &warning));
     }
     report.conversations_imported += 1;
     report.messages_imported += messages.len() as u64;

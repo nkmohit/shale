@@ -6,7 +6,7 @@ use serde_json::Value;
 use shale_core::{Attachment, AttachmentId, AttachmentKind, ProviderKind, Role};
 
 use crate::embedded_document::{
-    clean_document_name, clean_language, language_for_document_type, render_document,
+    EditNumbers, clean_document_name, clean_language, language_for_document_type, render_document,
     render_partial_edit,
 };
 use crate::error::{StoreError, StoreResult};
@@ -79,10 +79,11 @@ pub(super) fn parse_claude(
         let mut children_map: HashMap<String, Vec<String>> = HashMap::new();
         let mut artifacts = ArtifactRenderer::default();
         let mut attachment_names = AttachmentNames::default();
+        let mut skipped_messages = SkippedMessages::default();
 
         for (idx, rm) in raw_msgs.iter().enumerate() {
             let Some(mobj) = rm.as_object() else {
-                report.push_warning("skipped malformed message in Claude conversation");
+                skipped_messages.malformed += 1;
                 continue;
             };
             let role_raw = mobj
@@ -91,9 +92,7 @@ pub(super) fn parse_claude(
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let Some(role) = parse_role(role_raw) else {
-                report.push_warning(format!(
-                    "skipped Claude message with unknown sender {role_raw:?}"
-                ));
+                skipped_messages.add_unknown_sender(role_raw);
                 continue;
             };
 
@@ -119,9 +118,20 @@ pub(super) fn parse_claude(
             };
             sections.extend(attached_text_sections(mobj, &mut attachment_names));
             sections.retain(|section| !section.trim().is_empty());
-            let content = sections.join("\n\n");
 
             let msg_source_id = extract_str(mobj, &["uuid", "id"]);
+            let attachments = parse_claude_attachments(mobj, msg_source_id.as_deref(), idx);
+            // A blank message would be dropped when the tree is built, together with
+            // the file names or the thinking that it carries.
+            if sections.is_empty() {
+                if !attachments.is_empty() {
+                    sections.push(attachment_placeholder(&attachments));
+                } else if reasoning.is_some() {
+                    sections.push("*[thinking without an answer]*".to_owned());
+                }
+            }
+            let content = sections.join("\n\n");
+
             let model_id = if role == Role::Assistant {
                 extract_model_name(mobj.get("model")).or_else(|| conv_model.clone())
             } else {
@@ -131,7 +141,6 @@ pub(super) fn parse_claude(
                 infer_provider(role, model_id.as_deref(), Some(ProviderKind::Anthropic));
             let msg_time =
                 parse_timestamp(mobj.get("created_at").or_else(|| mobj.get("updated_at")));
-            let attachments = parse_claude_attachments(mobj, msg_source_id.as_deref(), idx);
 
             let pm = ParsedMessage {
                 source_id: msg_source_id.clone(),
@@ -165,7 +174,8 @@ pub(super) fn parse_claude(
             }
         }
 
-        let warnings = artifacts.warnings(title.as_deref());
+        let mut warnings = artifacts.warnings();
+        warnings.extend(skipped_messages.warnings());
 
         if has_tree_links {
             for node in &mut parsed_nodes {
@@ -200,23 +210,78 @@ pub(super) fn parse_claude(
     Ok(out)
 }
 
-/// Renders the `artifacts` tool calls of one conversation.
+/// Counts the messages of one conversation that cannot be read at all.
+#[derive(Default)]
+struct SkippedMessages {
+    malformed: usize,
+    unknown_sender: usize,
+    /// First unknown sender that has a name, shown as an example.
+    example_sender: Option<String>,
+}
+
+impl SkippedMessages {
+    fn add_unknown_sender(&mut self, sender: &str) {
+        if self.example_sender.is_none() && !sender.trim().is_empty() {
+            self.example_sender = Some(clean_document_name(sender));
+        }
+        self.unknown_sender += 1;
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if self.malformed > 0 {
+            warnings.push(format!("{} malformed message(s) skipped", self.malformed));
+        }
+        if self.unknown_sender > 0 {
+            let example = self
+                .example_sender
+                .as_ref()
+                .map(|sender| format!(", such as {sender:?}"))
+                .unwrap_or_default();
+            warnings.push(format!(
+                "{} message(s) from an unknown sender skipped{example}",
+                self.unknown_sender
+            ));
+        }
+        warnings
+    }
+}
+
+/// Artifact type that says only "code", without naming the language.
+const CODE_ARTIFACT_TYPE: &str = "application/vnd.ant.code";
+
+/// Renders the `artifacts` tool calls of one conversation and counts the calls of
+/// other tools, which are not imported.
 #[derive(Default)]
 struct ArtifactRenderer {
     /// Name and fence language by artifact id, for calls that omit them.
     identities: HashMap<String, (String, String)>,
+    edit_numbers: EditNumbers,
     partial_edits: usize,
     without_content: usize,
+    dropped_tool_calls: usize,
 }
 
 impl ArtifactRenderer {
     fn render(&mut self, block: &serde_json::Map<String, Value>) -> Option<String> {
-        let is_artifact = block.get("type").and_then(Value::as_str) == Some("tool_use")
-            && block.get("name").and_then(Value::as_str) == Some("artifacts");
-        if !is_artifact {
+        // Besides `tool_use` there are variants such as `server_tool_use`. Results
+        // are separate blocks and belong to a call that is counted here.
+        let is_tool_call = block
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|block_type| block_type.ends_with("tool_use"));
+        if !is_tool_call {
             return None;
         }
-        let input = block.get("input").and_then(Value::as_object)?;
+        let is_artifact = block.get("name").and_then(Value::as_str) == Some("artifacts");
+        let Some(input) = block
+            .get("input")
+            .and_then(Value::as_object)
+            .filter(|_| is_artifact)
+        else {
+            self.dropped_tool_calls += 1;
+            return None;
+        };
 
         let id = extract_str(input, &["id"]);
         let known = id.as_ref().and_then(|id| self.identities.get(id)).cloned();
@@ -227,7 +292,11 @@ impl ArtifactRenderer {
             .unwrap_or_else(|| clean_document_name(id.as_deref().unwrap_or("")));
         let language = extract_str(input, &["language"])
             .map(|language| clean_language(&language))
-            .or_else(|| extract_str(input, &["type"]).map(|t| language_for_document_type(&t)))
+            .or_else(|| {
+                extract_str(input, &["type"])
+                    .filter(|t| !t.eq_ignore_ascii_case(CODE_ARTIFACT_TYPE))
+                    .map(|t| language_for_document_type(&t))
+            })
             .or(known_language)
             .unwrap_or_else(|| "text".to_owned());
         if let Some(id) = id {
@@ -252,6 +321,7 @@ impl ArtifactRenderer {
                 &name,
                 &language,
                 &[replacement],
+                &mut self.edit_numbers,
             ));
         }
         self.without_content += 1;
@@ -259,18 +329,21 @@ impl ArtifactRenderer {
     }
 
     /// Describes what could not be imported in full, at most one line per kind.
-    fn warnings(&self, title: Option<&str>) -> Vec<String> {
-        let title = title.unwrap_or("Untitled");
+    fn warnings(&self) -> Vec<String> {
         [
             (
                 self.partial_edits,
                 "partial artifact edit(s) imported as changed text only",
             ),
             (self.without_content, "artifact(s) without document content"),
+            (
+                self.dropped_tool_calls,
+                "tool call(s) and their output not imported",
+            ),
         ]
         .into_iter()
         .filter(|(count, _)| *count > 0)
-        .map(|(count, what)| format!("Claude conversation {title:?}: {count} {what}"))
+        .map(|(count, what)| format!("{count} {what}"))
         .collect()
     }
 }
@@ -332,6 +405,26 @@ fn attached_text_sections(
         .collect()
 }
 
+/// Stands in for the text of a message that consists only of files, whose content
+/// is not part of the export.
+fn attachment_placeholder(attachments: &[Attachment]) -> String {
+    let mut names: Vec<String> = Vec::with_capacity(attachments.len());
+    let mut listed: HashSet<String> = HashSet::with_capacity(attachments.len());
+    for attachment in attachments {
+        // An export can list one file under both `attachments` and `files`.
+        let name = clean_document_name(&attachment.name);
+        if listed.insert(name.clone()) {
+            names.push(name);
+        }
+    }
+    let label = if names.len() == 1 {
+        "attachment"
+    } else {
+        "attachments"
+    };
+    format!("*[{label}: {}]*", names.join(", "))
+}
+
 fn parse_claude_attachments(
     mobj: &serde_json::Map<String, Value>,
     msg_id: Option<&str>,
@@ -374,9 +467,9 @@ fn parse_claude_attachments(
 
     if let Some(files) = mobj.get("files").and_then(Value::as_array) {
         for (i, f) in files.iter().enumerate() {
-            if let Some(fo) = f.as_object()
-                && let Some(name) = extract_str(fo, &["file_name", "name"])
-            {
+            if let Some(fo) = f.as_object() {
+                let name = extract_str(fo, &["file_name", "name"])
+                    .unwrap_or_else(|| "attachment".to_owned());
                 let mime_type = resolve_mime_type(fo, &name);
                 attachments.push(Attachment {
                     id: AttachmentId::from_uuid(derive_uuid(

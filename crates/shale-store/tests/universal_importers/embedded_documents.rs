@@ -116,7 +116,9 @@ fn chatgpt_canvas_and_generated_image_survive_import() {
     assert_eq!(path[4].role, Role::Assistant);
     assert_eq!(
         report.warnings,
-        ["ChatGPT conversation \"Canvas chat\": 1 generated image(s) omitted"]
+        [
+            "ChatGPT conversation \"Canvas chat\": 1 generated image(s) omitted (id d1111111-1111-4111-8111-111111111111)"
+        ]
     );
     assert_searchable(&store, "zephyrcanvas");
 }
@@ -149,12 +151,12 @@ fn chatgpt_canvas_updates_keep_the_document_identity() {
     );
     assert_eq!(
         path[5].content,
-        "**Canvas edit: tool.py**\n\n```python\nprint('partialedit')\n```"
+        "**Canvas edit: tool.py**\n\n```python title=\"tool.py (edit 1)\"\nprint('partialedit')\n```"
     );
     assert_eq!(
         report.warnings,
         [
-            "ChatGPT conversation \"Canvas chat\": 1 partial canvas edit(s) imported as changed text only"
+            "ChatGPT conversation \"Canvas chat\": 1 partial canvas edit(s) imported as changed text only (id d1111111-1111-4111-8111-111111111111)"
         ]
     );
     assert_searchable(&store, "partialedit");
@@ -162,9 +164,11 @@ fn chatgpt_canvas_updates_keep_the_document_identity() {
     // The fragment must not become a third revision of the document.
     let messages: Vec<&Message> = path.iter().collect();
     let artifacts = extract_branch_artifacts(&messages);
-    assert_eq!(artifacts.len(), 1);
-    assert_eq!(artifacts[0].title, "tool.py");
-    assert_eq!(artifacts[0].revisions.len(), 2);
+    let revisions: Vec<(&str, usize)> = artifacts
+        .iter()
+        .map(|a| (a.title.as_str(), a.revisions.len()))
+        .collect();
+    assert_eq!(revisions, [("tool.py", 2), ("tool.py (edit 1)", 1)]);
 }
 
 #[test]
@@ -189,7 +193,7 @@ fn chatgpt_unreadable_canvas_warns_and_source_page_scans_stay_hidden() {
     assert_eq!(
         report.warnings,
         [
-            "ChatGPT conversation \"Canvas chat\": 2 canvas document(s) without readable document content"
+            "ChatGPT conversation \"Canvas chat\": 2 canvas document(s) without readable document content (id d1111111-1111-4111-8111-111111111111)"
         ]
     );
     assert_searchable(&store, "truncatedtoken");
@@ -265,15 +269,15 @@ fn claude_artifacts_and_extracted_attachments_survive_import() {
     assert_eq!(
         path[2].content,
         "Prose kept in the message text\n\n\
-         **Artifact edit: Landing Page**\n\n```html\nedittoken\n```\n\n\
+         **Artifact edit: Landing Page**\n\n```html title=\"Landing Page (edit 1)\"\nedittoken\n```\n\n\
          **Artifact: Landing Page**\n\n```html title=\"Landing Page\"\n<p>final</p>\n```\n\n\
          *[artifact: Lost]*"
     );
     assert_eq!(
         report.warnings,
         [
-            "Claude conversation \"Artifact chat\": 1 partial artifact edit(s) imported as changed text only",
-            "Claude conversation \"Artifact chat\": 1 artifact(s) without document content",
+            "Claude conversation \"Artifact chat\": 1 partial artifact edit(s) imported as changed text only (id d2222222-2222-4222-8222-222222222222)",
+            "Claude conversation \"Artifact chat\": 1 artifact(s) without document content (id d2222222-2222-4222-8222-222222222222)",
         ]
     );
     for token in ["pastedtoken", "artifacttoken", "edittoken"] {
@@ -332,4 +336,261 @@ fn claude_pastes_with_the_same_name_stay_separate_documents() {
     for message in &path {
         assert!(shale_core::estimate_message_tokens(message) < 100);
     }
+}
+
+/// Builds a one-conversation Claude export with a chat title of choice.
+fn claude_chat(name: &str, messages: Value) -> String {
+    json!([{
+        "uuid": "d4444444-4444-4444-8444-444444444444",
+        "name": name,
+        "chat_messages": messages,
+    }])
+    .to_string()
+}
+
+fn claude_artifact(input: Value) -> Value {
+    json!({ "type": "tool_use", "name": "artifacts", "input": input })
+}
+
+#[test]
+fn claude_messages_that_hold_only_a_file_are_kept_and_name_it() {
+    let messages = |linked: bool| {
+        let mut messages = json!([
+            { "uuid": "m1", "sender": "human", "text": "",
+              "attachments": [{ "file_name": "scan.pdf", "extracted_content": "" }] },
+            { "uuid": "m2", "sender": "assistant", "text": "A scan." },
+            { "uuid": "m3", "sender": "human", "content": [],
+              "files": [{ "file_name": "photo.png" }, { "file_name": "photo.png" },
+                        { "file_uuid": "nameless" }] },
+            { "uuid": "m4", "sender": "assistant",
+              "content": [{ "type": "thinking", "thinking": "Only thoughts" }] },
+        ]);
+        if linked {
+            for index in 1..4 {
+                messages[index]["parent_message_uuid"] = json!(format!("m{index}"));
+            }
+        }
+        messages
+    };
+    for linked in [false, true] {
+        let store = mem_store();
+        let (path, _) = import_single(&store, &claude_chat("Files", messages(linked)));
+        let contents: Vec<&str> = path.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(
+            contents,
+            [
+                "*[attachment: scan.pdf]*",
+                "A scan.",
+                "*[attachments: photo.png, attachment]*",
+                "*[thinking without an answer]*",
+            ],
+            "linked: {linked}"
+        );
+        assert_eq!(path[0].attachments[0].name, "scan.pdf");
+        assert_eq!(path[3].reasoning.as_deref(), Some("Only thoughts"));
+        assert_searchable(&store, "photo");
+    }
+}
+
+#[test]
+fn claude_warnings_use_the_title_and_id_of_the_stored_chat() {
+    let store = mem_store();
+    let payload = claude_chat(
+        "",
+        json!([
+            { "uuid": "m1", "sender": "human", "text": "Plan my garden" },
+            "not a message",
+            { "uuid": "m2", "sender": "alien", "text": "lost" },
+            { "uuid": "m3", "sender": "alien", "text": "lost too" },
+            { "uuid": "m4", "sender": "assistant", "content": [
+                claude_artifact(json!({ "command": "create", "title": "Beds" })) ] },
+        ]),
+    );
+    let (_, report) = import_single(&store, &payload);
+
+    let stored = &store.list_conversations().unwrap()[0];
+    assert_eq!(stored.title, "Plan my garden");
+    let warning = |what: &str| {
+        format!(
+            "Claude conversation \"Plan my garden\": {what} (id {})",
+            stored.id
+        )
+    };
+    assert_eq!(
+        report.warnings,
+        [
+            warning("1 artifact(s) without document content"),
+            warning("1 malformed message(s) skipped"),
+            warning("2 message(s) from an unknown sender skipped, such as \"alien\""),
+        ]
+    );
+    let again = store
+        .import_auto(payload.as_bytes(), ImportOptions::default())
+        .unwrap();
+    assert_eq!(again.warnings, Vec::<String>::new());
+}
+
+#[test]
+fn claude_chat_without_readable_messages_says_which_one_and_why() {
+    let store = mem_store();
+    let payload = claude_chat("Odd", json!([{ "sender": "alien", "text": "lost" }]));
+    let report = store
+        .import_auto(payload.as_bytes(), ImportOptions::default())
+        .unwrap();
+    assert_eq!((report.conversations_imported, report.skipped), (0, 1));
+    assert!(
+        report.warnings.contains(
+            &"skipped Claude conversation \"Odd\" (id d4444444-4444-4444-8444-444444444444): \
+          1 message(s) from an unknown sender skipped, such as \"alien\""
+                .to_owned()
+        )
+    );
+}
+
+#[test]
+fn claude_edits_of_a_page_are_not_revisions_of_each_other() {
+    let store = mem_store();
+    let edit = |id: &str, text: &str| {
+        json!({ "uuid": id, "sender": "assistant", "content": [claude_artifact(
+            json!({ "command": "update", "id": "page", "old_str": "x", "new_str": text })) ] })
+    };
+    let payload = claude_chat(
+        "Page",
+        json!([
+            { "uuid": "m1", "sender": "assistant", "content": [claude_artifact(
+                json!({ "command": "create", "id": "page", "title": "Landing Page",
+                    "type": "text/html", "content": "<p>x</p>" })) ] },
+            edit("m2", "<h1>Title</h1>"),
+            edit("m3", "<footer>End</footer>"),
+        ]),
+    );
+    let (path, _) = import_single(&store, &payload);
+
+    let messages: Vec<&Message> = path.iter().collect();
+    let artifacts = extract_branch_artifacts(&messages);
+    let mut titles: Vec<&str> = artifacts.iter().map(|a| a.title.as_str()).collect();
+    titles.sort_unstable();
+    assert_eq!(
+        titles,
+        [
+            "Landing Page",
+            "Landing Page (edit 1)",
+            "Landing Page (edit 2)"
+        ]
+    );
+    assert!(artifacts.iter().all(|a| a.revisions.len() == 1));
+}
+
+#[test]
+fn claude_code_artifact_keeps_its_language_when_a_later_call_omits_it() {
+    let store = mem_store();
+    let code = |id: &str, input: Value| json!({ "uuid": id, "sender": "assistant", "content": [claude_artifact(input)] });
+    let code_type = "application/vnd.ant.code";
+    let payload = claude_chat(
+        "Code",
+        json!([
+            code(
+                "m1",
+                json!({ "id": "a", "title": "tool", "type": code_type,
+                "language": "python", "content": "print(1)" })
+            ),
+            code(
+                "m2",
+                json!({ "id": "a", "type": code_type, "content": "print(2)" })
+            ),
+            code("m3", json!({ "id": "a", "content": "print(3)" })),
+            code(
+                "m4",
+                json!({ "id": "a", "type": "text/html", "content": "<p>4</p>" })
+            ),
+        ]),
+    );
+    let (path, _) = import_single(&store, &payload);
+    for (message, language) in path.iter().zip(["python", "python", "python", "html"]) {
+        let fence = format!("```{language} title=\"tool\"");
+        assert!(message.content.contains(&fence), "{}", message.content);
+    }
+}
+
+#[test]
+fn dropped_tool_calls_are_counted_once_per_chat() {
+    let store = mem_store();
+    let payload = claude_chat(
+        "Tools",
+        json!([
+            { "uuid": "m1", "sender": "human", "text": "Search it" },
+            { "uuid": "m2", "sender": "assistant", "content": [
+                { "type": "tool_use", "name": "web_search", "input": { "query": "a" } },
+                { "type": "tool_result", "name": "web_search", "content": [] },
+                { "type": "server_tool_use", "name": "repl", "input": {} },
+                { "type": "text", "text": "Found it" } ] },
+        ]),
+    );
+    let (path, report) = import_single(&store, &payload);
+    assert_eq!(path[1].content, "Found it");
+    assert_eq!(
+        report.warnings,
+        [
+            "Claude conversation \"Tools\": 2 tool call(s) and their output not imported (id d4444444-4444-4444-8444-444444444444)"
+        ]
+    );
+
+    let store = mem_store();
+    let mut python_call = text_node("assistant", "print(1)");
+    python_call["recipient"] = json!("python");
+    let payload = chatgpt_chain(vec![
+        text_node("user", "Compute it"),
+        python_call,
+        text_node("tool", "1"),
+        canvas_node("comment_textdoc", &json!({ "comments": [] })),
+        text_node("assistant", "It is 1"),
+    ]);
+    let (path, report) = import_single(&store, &payload);
+    assert_eq!(path.len(), 2);
+    assert_eq!(
+        report.warnings,
+        [
+            "ChatGPT conversation \"Canvas chat\": 2 tool call(s) and their output not imported (id d1111111-1111-4111-8111-111111111111)"
+        ]
+    );
+}
+
+#[test]
+fn chatgpt_oversized_canvas_payload_is_kept_as_text() {
+    let store = mem_store();
+    let payload_with = |values: usize| {
+        canvas_node(
+            "create_textdoc",
+            &json!({ "name": "Big", "content": "body", "extra": vec![0; values] }),
+        )
+    };
+    let (path, report) = import_single(
+        &store,
+        &chatgpt_chain(vec![payload_with(100), payload_with(20_000)]),
+    );
+    assert!(path[0].content.starts_with("**Canvas: Big**"));
+    assert!(path[1].content.starts_with("*[canvas: Untitled]*"));
+    assert!(path[1].content.contains("\"name\":\"Big\""));
+    assert_eq!(report.warnings.len(), 1);
+    assert!(report.warnings[0].contains("1 canvas document(s) without readable"));
+}
+
+#[test]
+fn warnings_name_every_affected_chat() {
+    let store = mem_store();
+    let chats: Vec<Value> = (0..300)
+        .map(|n| {
+            json!({ "uuid": format!("chat-{n}"), "name": format!("Chat {n}"), "chat_messages": [
+                { "sender": "human", "text": "Hi" }, "not a message" ] })
+        })
+        .collect();
+    let report = store
+        .import_auto(
+            json!(chats).to_string().as_bytes(),
+            ImportOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(report.warnings.len(), 300);
+    assert_eq!(report.warnings_not_listed, 0);
+    assert!(report.warnings[299].starts_with("Claude conversation \"Chat 299\": "));
 }

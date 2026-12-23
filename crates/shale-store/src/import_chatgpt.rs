@@ -44,7 +44,8 @@ use uuid::Uuid;
 
 use crate::db::Store;
 use crate::embedded_document::{
-    clean_document_name, fenced, language_for_document_type, render_document, render_partial_edit,
+    EditNumbers, clean_document_name, conversation_warning, fenced, language_for_document_type,
+    render_document, render_partial_edit,
 };
 use crate::error::{StoreError, StoreResult};
 use crate::repo::{conversation_exists_tx, insert_conversation_tx, insert_message_tx};
@@ -100,6 +101,10 @@ pub const MAX_CONVERSATION_NODES: usize = 10_000;
 
 /// Maximum number of JSON values buffered while decoding one conversation.
 pub const MAX_CONVERSATION_JSON_VALUES: usize = 500_000;
+
+/// Maximum number of JSON values buffered while decoding one Canvas tool call,
+/// which holds a handful of fields or a list of edits.
+const MAX_CANVAS_JSON_VALUES: usize = 20_000;
 
 /// Maximum total UTF-8 string bytes buffered while decoding one conversation.
 pub const MAX_CONVERSATION_TEXT_BYTES: usize = 32 * 1024 * 1024;
@@ -316,6 +321,13 @@ impl ValueBudget {
     const fn new() -> Self {
         Self {
             remaining_values: MAX_CONVERSATION_JSON_VALUES,
+            remaining_bytes: MAX_CONVERSATION_TEXT_BYTES,
+        }
+    }
+
+    const fn for_canvas_call() -> Self {
+        Self {
+            remaining_values: MAX_CANVAS_JSON_VALUES,
             remaining_bytes: MAX_CONVERSATION_TEXT_BYTES,
         }
     }
@@ -724,10 +736,13 @@ fn import_one(store: &Store, raw: &RawConversation) -> StoreResult<Outcome> {
     match written {
         Ok(None) => Ok(Outcome::SkippedExisting),
         Ok(Some(Ok(n))) => {
-            // This entry point's report has no warning list; the affected
-            // messages carry a visible placeholder either way.
-            for warning in warnings {
-                tracing::info!(%warning, "ChatGPT import omitted content");
+            // This entry point's report has no warning list. The warnings name the
+            // chat, so only their number may go to the log.
+            if !warnings.is_empty() {
+                tracing::info!(
+                    warnings = warnings.len(),
+                    "ChatGPT conversation imported without some of its content"
+                );
             }
             Ok(Outcome::Imported(n))
         }
@@ -749,51 +764,36 @@ pub(crate) struct ChatGptTxReport {
     pub imported_conversations: u64,
     pub imported_messages: u64,
     pub skipped: u64,
-    pub warnings: Vec<String>,
 }
 
 /// Streams a ChatGPT JSON export slice inside an existing SQLite transaction
 /// with a hard cumulative message bound so oversized or truncated exports roll
-/// back atomically.
+/// back atomically. `on_warning` receives every non-fatal warning.
 pub(crate) fn import_chatgpt_in_tx(
     tx: &rusqlite::Transaction<'_>,
     bytes: &[u8],
     skip_existing: bool,
     max_messages: usize,
     existing_messages: u64,
+    on_warning: &mut dyn FnMut(String),
 ) -> StoreResult<ChatGptTxReport> {
-    const MAX_WARNINGS: usize = 256;
-
     let mut report = ChatGptTxReport {
         imported_conversations: 0,
         imported_messages: 0,
         skipped: 0,
-        warnings: Vec::new(),
     };
     let max_messages_u64 = u64::try_from(max_messages).unwrap_or(u64::MAX);
-
-    let push_warning = |warnings: &mut Vec<String>, msg: String| {
-        if warnings.len() < MAX_WARNINGS {
-            warnings.push(msg);
-        }
-    };
 
     let mut process_raw = |raw: Option<RawConversation>| -> StoreResult<()> {
         let Some(raw) = raw else {
             report.skipped += 1;
-            push_warning(
-                &mut report.warnings,
-                "skipped malformed ChatGPT conversation entry".to_owned(),
-            );
+            on_warning("skipped malformed ChatGPT conversation entry".to_owned());
             return Ok(());
         };
 
         let Some(orig_conv_id) = conversation_id_for(&raw) else {
             report.skipped += 1;
-            push_warning(
-                &mut report.warnings,
-                "skipped ChatGPT conversation without id".to_owned(),
-            );
+            on_warning("skipped ChatGPT conversation without id".to_owned());
             return Ok(());
         };
 
@@ -811,10 +811,9 @@ pub(crate) fn import_chatgpt_in_tx(
             Ok(converted) => converted,
             Err(reason) => {
                 report.skipped += 1;
-                push_warning(
-                    &mut report.warnings,
-                    format!("skipped ChatGPT conversation {orig_conv_id}: {reason}"),
-                );
+                on_warning(format!(
+                    "skipped ChatGPT conversation {orig_conv_id}: {reason}"
+                ));
                 return Ok(());
             }
         };
@@ -850,10 +849,9 @@ pub(crate) fn import_chatgpt_in_tx(
                     Ok((t, _)) => t,
                     Err(reason) => {
                         report.skipped += 1;
-                        push_warning(
-                            &mut report.warnings,
-                            format!("skipped ChatGPT conversation {orig_conv_id}: {reason}"),
-                        );
+                        on_warning(format!(
+                            "skipped ChatGPT conversation {orig_conv_id}: {reason}"
+                        ));
                         return Ok(());
                     }
                 };
@@ -869,7 +867,7 @@ pub(crate) fn import_chatgpt_in_tx(
         report.imported_conversations += 1;
         report.imported_messages += messages.len() as u64;
         for warning in content_warnings {
-            push_warning(&mut report.warnings, warning);
+            on_warning(warning);
         }
         Ok(())
     };
@@ -917,6 +915,8 @@ enum Class {
     Keep(Kept),
     /// Dropped from the tree, but its text is reasoning for the next assistant answer.
     Thoughts(String),
+    /// Dropped tool call, counted so that the user learns about it.
+    ToolCall,
     Drop,
 }
 
@@ -1183,6 +1183,21 @@ fn canvas_payload_text(content: &Value) -> String {
         .unwrap_or_default()
 }
 
+/// Decodes the JSON arguments of a Canvas tool call. The surrounding conversation
+/// counted them as one string, so they need limits of their own.
+fn parse_canvas_payload(raw: &str) -> Option<Value> {
+    let mut budget = ValueBudget::for_canvas_call();
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    let payload = BoundedValueSeed {
+        depth: 0,
+        budget: &mut budget,
+    }
+    .deserialize(&mut deserializer)
+    .ok()?;
+    deserializer.end().ok()?;
+    Some(payload)
+}
+
 fn canvas_identity(payload: &Value, inherited: Option<&CanvasIdentity>) -> CanvasIdentity {
     CanvasIdentity {
         name: match (payload.get("name").and_then(Value::as_str), inherited) {
@@ -1229,7 +1244,7 @@ fn edited_canvas<'a>(
             found = message
                 .content
                 .as_ref()
-                .and_then(|c| serde_json::from_str::<Value>(&canvas_payload_text(c)).ok())
+                .and_then(|c| parse_canvas_payload(&canvas_payload_text(c)))
                 .map(|payload| canvas_identity(&payload, None));
             break;
         }
@@ -1245,15 +1260,13 @@ fn edited_canvas<'a>(
 fn canvas_text(
     content: &Value,
     inherited: Option<&CanvasIdentity>,
+    edit_numbers: &mut EditNumbers,
 ) -> Option<(String, Option<Omission>)> {
     let raw = canvas_payload_text(content);
     if raw.trim().is_empty() {
         return None;
     }
-    let Some(payload) = serde_json::from_str::<Value>(&raw)
-        .ok()
-        .filter(Value::is_object)
-    else {
+    let Some(payload) = parse_canvas_payload(&raw).filter(Value::is_object) else {
         // An interrupted generation leaves truncated JSON: keep the text as is.
         let CanvasIdentity { name, .. } = canvas_identity(&Value::Null, inherited);
         return Some((
@@ -1296,7 +1309,7 @@ fn canvas_text(
         // that the export does not contain, so only the new text is kept.
         let replacements: Vec<&str> = updates.iter().map(|(_, text)| *text).collect();
         return Some((
-            render_partial_edit("Canvas", &name, &language, &replacements),
+            render_partial_edit("Canvas", &name, &language, &replacements, edit_numbers),
             Some(Omission::PartialCanvasEdit),
         ));
     }
@@ -1333,6 +1346,7 @@ fn classify(
     msg: &RawMessage,
     default_model: Option<&str>,
     edited_canvas: Option<&CanvasIdentity>,
+    edit_numbers: &mut EditNumbers,
 ) -> Class {
     let Some(content) = msg.content.as_ref() else {
         return Class::Drop;
@@ -1381,7 +1395,7 @@ fn classify(
         );
     let image_count = generated_image_count(&msg.author, content);
     let embedded = if is_canvas_call {
-        canvas_text(content, edited_canvas)
+        canvas_text(content, edited_canvas, edit_numbers)
     } else if image_count > 0 {
         Some((
             vec!["*[generated image omitted]*"; image_count].join("\n"),
@@ -1413,7 +1427,7 @@ fn classify(
         .as_deref()
         .is_none_or(|r| r.is_empty() || r == "all");
     if role == Role::Assistant && !recipient_visible {
-        return Class::Drop;
+        return Class::ToolCall;
     }
     match msg.channel.as_deref() {
         Some("analysis") if role == Role::Assistant => {
@@ -1457,7 +1471,11 @@ fn classify(
 }
 
 /// Summarizes the omissions of one conversation, at most one line per kind.
-fn omission_warnings<'a>(title: &str, kept: impl Iterator<Item = &'a Kept>) -> Vec<String> {
+fn omission_warnings<'a>(
+    conversation: &Conversation,
+    kept: impl Iterator<Item = &'a Kept>,
+    dropped_tool_calls: usize,
+) -> Vec<String> {
     let (mut images, mut partial_edits, mut unreadable) = (0usize, 0usize, 0usize);
     for omission in kept.filter_map(|k| k.omission) {
         match omission {
@@ -1476,10 +1494,14 @@ fn omission_warnings<'a>(title: &str, kept: impl Iterator<Item = &'a Kept>) -> V
             unreadable,
             "canvas document(s) without readable document content",
         ),
+        (
+            dropped_tool_calls,
+            "tool call(s) and their output not imported",
+        ),
     ]
     .into_iter()
     .filter(|(count, _)| *count > 0)
-    .map(|(count, what)| format!("ChatGPT conversation {title:?}: {count} {what}"))
+    .map(|(count, what)| conversation_warning("ChatGPT", conversation, &format!("{count} {what}")))
     .collect()
 }
 
@@ -1613,32 +1635,7 @@ fn convert(
     let hop_cap = mapping.len() + 1;
     let default_model = raw.default_model_slug.as_deref().filter(|s| !s.is_empty());
 
-    // 1. Classify every node.
-    let mut kept: HashMap<&str, Kept> = HashMap::new();
-    let mut thoughts: HashMap<&str, String> = HashMap::new();
-    let mut canvas_memo: HashMap<&str, Option<CanvasIdentity>> = HashMap::new();
-    for (key, node) in mapping {
-        let Some(msg) = node.message.as_ref() else {
-            continue;
-        };
-        let edited = (msg.recipient.as_deref() == Some(CANVAS_UPDATE))
-            .then(|| edited_canvas(mapping, key, &mut canvas_memo))
-            .flatten();
-        match classify(msg, default_model, edited.as_ref()) {
-            Class::Keep(k) => {
-                kept.insert(key.as_str(), k);
-            }
-            Class::Thoughts(t) => {
-                thoughts.insert(key.as_str(), t);
-            }
-            Class::Drop => {}
-        }
-    }
-    if kept.is_empty() {
-        return Err("no visible messages".into());
-    }
-
-    // 2. Original traversal order (pre-order over `children` arrays) so sibling
+    // 1. Original traversal order (pre-order over `children` arrays) so sibling
     //    order matches ChatGPT even across dropped intermediate nodes.
     let mut roots: Vec<&str> = mapping
         .iter()
@@ -1667,6 +1664,36 @@ fn convert(
                 }
             }
         }
+    }
+
+    // 2. Classify every node, in that order so that edit numbers follow it.
+    let mut kept: HashMap<&str, Kept> = HashMap::new();
+    let mut thoughts: HashMap<&str, String> = HashMap::new();
+    let mut canvas_memo: HashMap<&str, Option<CanvasIdentity>> = HashMap::new();
+    let mut edit_numbers = EditNumbers::default();
+    let mut dropped_tool_calls = 0usize;
+    let mut ordered_keys: Vec<&str> = visit_index.keys().copied().collect();
+    ordered_keys.sort_unstable_by_key(|key| visit_index[key]);
+    for key in ordered_keys {
+        let Some(msg) = mapping[key].message.as_ref() else {
+            continue;
+        };
+        let edited = (msg.recipient.as_deref() == Some(CANVAS_UPDATE))
+            .then(|| edited_canvas(mapping, key, &mut canvas_memo))
+            .flatten();
+        match classify(msg, default_model, edited.as_ref(), &mut edit_numbers) {
+            Class::Keep(k) => {
+                kept.insert(key, k);
+            }
+            Class::Thoughts(t) => {
+                thoughts.insert(key, t);
+            }
+            Class::ToolCall => dropped_tool_calls += 1,
+            Class::Drop => {}
+        }
+    }
+    if kept.is_empty() {
+        return Err("no visible messages".into());
     }
 
     // 3. Re-parent through dropped nodes; collect reasoning along the way.
@@ -1833,7 +1860,6 @@ fn convert(
         }
     });
 
-    let warnings = omission_warnings(&title, kept.values());
     let conversation = Conversation {
         id: conv_id,
         title,
@@ -1844,6 +1870,7 @@ fn convert(
         updated_at: micros_to_dt(raw.update_time.and_then(secs_to_micros).unwrap_or(max_time)),
         active_leaf: active_leaf.map(&message_id),
     };
+    let warnings = omission_warnings(&conversation, kept.values(), dropped_tool_calls);
 
     ConversationTree::from_messages(conversation, messages)
         .map(|tree| (tree, warnings))
