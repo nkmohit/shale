@@ -25,7 +25,8 @@ use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, args_object, assistant_has_payload,
     assistant_replay_rounds, attachment_text, bare_model, call_id, has_origin, inline_image,
     message_matches_provider_model, next_synthetic_call_id, object_schema, parse_tool_arguments,
-    reasoning_origin, system_text, tool_replay_state, tool_result,
+    reasoning_origin, system_text, tool_message_as_user, tool_message_is_empty, tool_replay_state,
+    tool_result,
 };
 use crate::error::{ProviderError, redact, truncate_message};
 use crate::http::{
@@ -624,7 +625,12 @@ fn serialize_messages(
 
     for (msg_idx, msg) in req.messages.iter().enumerate() {
         match msg.role {
-            Role::System | Role::Tool => {}
+            Role::System => {}
+            Role::Tool if tool_message_is_empty(msg) => {}
+            Role::Tool => {
+                let blocks = build_user_blocks(&tool_message_as_user(msg))?;
+                push_turn(&mut turns, "user", blocks);
+            }
             Role::User => {
                 let blocks = build_user_blocks(msg)?;
                 push_turn(&mut turns, "user", blocks);
@@ -1757,6 +1763,7 @@ impl SseDecoder for AnthropicSseDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::convert::tool_row_fixtures;
     use shale_core::{ConversationId, ModelParams, ProviderConfig};
 
     #[test]
@@ -1811,5 +1818,46 @@ mod tests {
         let messages = built.body["messages"].as_array().expect("messages array");
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0]["role"], "user");
+    }
+
+    fn serialized(history: Vec<Message>) -> Vec<Value> {
+        let req = ChatRequest::new("claude-sonnet-4-20250514", history, ModelParams::default());
+        serialize_messages(&req, RequestOptions::default(), "")
+            .expect("serialize messages")
+            .messages
+    }
+
+    #[test]
+    fn imported_tool_row_reaches_the_model_as_user_text() {
+        let messages = serialized(tool_row_fixtures::imported_history());
+        let roles: Vec<_> = messages.iter().filter_map(|m| m["role"].as_str()).collect();
+        assert_eq!(roles, ["user", "assistant", "user"]);
+        assert_eq!(messages[0]["content"][1]["type"], "text");
+        tool_row_fixtures::assert_framed(
+            messages[0]["content"][1]["text"]
+                .as_str()
+                .expect("tool text"),
+        );
+        let blocks = messages
+            .iter()
+            .filter_map(|m| m["content"].as_array())
+            .flatten();
+        assert!(blocks.into_iter().all(|b| b["type"] == "text"));
+    }
+
+    #[test]
+    fn imported_tool_row_never_becomes_an_unpaired_tool_result() {
+        let messages = serialized(tool_row_fixtures::native_call_then_tool_row());
+        assert_eq!(messages.len(), 3);
+        let blocks = messages[2]["content"].as_array().expect("user blocks");
+        let types: Vec<_> = blocks.iter().filter_map(|b| b["type"].as_str()).collect();
+        assert_eq!(types, ["tool_result", "text", "text"]);
+        assert_eq!(blocks[0]["tool_use_id"], "call_native");
+        assert_eq!(blocks[0]["content"], "native output");
+        assert!(
+            blocks[1]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("imported output"))
+        );
     }
 }
