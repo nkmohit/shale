@@ -24,6 +24,7 @@ pub(super) async fn handle_select_conversation(
         return;
     }
 
+    state.mark_conversation_shown(conversation_id);
     let pre_load_terminal_seq = state.current_terminal_seq();
     if let Some(tree) = state.cached_tree_clone(conversation_id) {
         state.overlay_and_emit_selected_conversation(
@@ -73,6 +74,7 @@ pub(super) async fn handle_create_conversation(state: &Arc<EngineState>, conv: C
     match tokio::task::spawn_blocking(move || store.create_conversation(&conv_clone)).await {
         Ok(Ok(())) => {
             let tree = ConversationTree::new(conv);
+            state.mark_conversation_shown(conv_id);
             state.cache_tree_if_fresh(tree.clone(), epoch);
             state.emit(CoreEvent::ConversationLoaded {
                 tree: Box::new(tree),
@@ -331,6 +333,7 @@ pub(super) async fn handle_fork_conversation(
             if let Some(source) = source_for_cache {
                 state.cache_loaded_tree_if_fresh(source, source_stamp);
             }
+            state.mark_conversation_shown(forked_id);
             state.cache_tree_if_fresh(forked.clone(), epoch);
             state.emit(CoreEvent::ConversationLoaded {
                 tree: Box::new(forked),

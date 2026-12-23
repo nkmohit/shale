@@ -51,6 +51,14 @@ impl HotkeyWindowRouter {
         });
     }
 
+    /// The window registered or activated last, for tests that open windows through the bridge.
+    #[cfg(test)]
+    pub(crate) fn newest_window(&self) -> Option<(AnyWindowHandle, WeakEntity<ShaleRootView>)> {
+        let windows = self.windows.borrow();
+        let entry = windows.last()?;
+        Some((entry.handle, entry.view.clone()))
+    }
+
     fn mark_most_recent(&self, window_id: WindowId) {
         let mut windows = self.windows.borrow_mut();
         if let Some(index) = windows
@@ -259,9 +267,7 @@ mod tests {
     }
 
     fn newest_window(router: &HotkeyWindowRouter) -> OpenWindow {
-        let windows = router.windows.borrow();
-        let entry = windows.last().expect("a registered window");
-        (entry.handle, entry.view.clone())
+        router.newest_window().expect("a registered window")
     }
 
     fn activate(window: &OpenWindow, cx: &mut TestAppContext) {

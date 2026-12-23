@@ -23,10 +23,13 @@ mod scheduler;
 mod secret_upgrade;
 mod settings;
 mod streaming;
+mod terminal_snapshots;
 mod titles;
 mod tree_cache;
 mod turns;
 
+#[cfg(test)]
+mod memory_bounds_tests;
 #[cfg(test)]
 mod tests;
 
@@ -84,8 +87,19 @@ const STREAM_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Maximum number of recently finished stream snapshots retained for load-tree overlay.
 const MAX_TERMINAL_SNAPSHOTS: usize = 64;
 
+/// Byte budget of those snapshots. Tool output makes a single reply several MiB large.
+/// The newest snapshot is kept even if it exceeds the budget alone.
+const MAX_TERMINAL_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
+
+/// How long a finished stream snapshot is kept. A tree read that began before the reply
+/// was saved needs it, and such a read takes far less time than this.
+const TERMINAL_SNAPSHOT_TTL: Duration = Duration::from_secs(60);
+
 /// Maximum number of conversation trees retained in the in-memory LRU cache.
 const MAX_CACHED_TREES: usize = 8;
+
+/// Byte budget of that cache. Trees that are shown or still being written stay regardless.
+const MAX_CACHED_TREE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Key in `app_settings` storing the active assistant preset id.
 const ACTIVE_PRESET_SETTING_KEY: &str = "ui.active_preset_id";
@@ -486,7 +500,7 @@ impl ShaleEngine {
             config,
             shutdown: shutdown.clone(),
             streams: Mutex::new(StreamRegistry::new()),
-            tree_cache: Mutex::new(TreeCache::new(MAX_CACHED_TREES)),
+            tree_cache: Mutex::new(TreeCache::new(MAX_CACHED_TREES, MAX_CACHED_TREE_BYTES)),
             #[cfg(test)]
             after_tree_load_hook: Mutex::new(None),
             lanes: Arc::new(KeyedLaneMap::new()),
@@ -532,6 +546,11 @@ impl ShaleEngine {
         rt.spawn(async move {
             run_search_worker(search_state).await;
         });
+
+        // Releases finished replies once no pending tree read can need them.
+        rt.spawn(terminal_snapshots::run_terminal_snapshot_expiry(
+            Arc::clone(&state),
+        ));
 
         // Main command loop + startup bootstrap.
         let loop_state = Arc::clone(&state);

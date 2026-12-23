@@ -194,7 +194,7 @@ pub(super) fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<
         config: EngineConfig::default(),
         shutdown: CancellationToken::new(),
         streams: Mutex::new(StreamRegistry::new()),
-        tree_cache: Mutex::new(TreeCache::new(MAX_CACHED_TREES)),
+        tree_cache: Mutex::new(TreeCache::new(MAX_CACHED_TREES, MAX_CACHED_TREE_BYTES)),
         after_tree_load_hook: Mutex::new(None),
         lanes: Arc::new(KeyedLaneMap::new()),
         background_tasks: Mutex::new(BackgroundTaskRegistry::new()),
