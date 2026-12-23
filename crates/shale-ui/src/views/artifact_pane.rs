@@ -2106,6 +2106,7 @@ mod tests {
             selection: c,
             success: gpui_kit::hsla(0.35, 0.7, 0.5, 1.0),
             warning: gpui_kit::hsla(0.12, 0.8, 0.55, 1.0),
+            warning_on_tint: c,
             danger: gpui_kit::hsla(0.0, 0.8, 0.55, 1.0),
             info: c,
             syntax_key: c,

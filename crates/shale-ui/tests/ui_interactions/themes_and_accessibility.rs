@@ -632,7 +632,33 @@ fn issue_358_all_builtin_themes_satisfy_wcag_aa_contrast_on_composited_surfaces(
                 }
             }
 
-            // 5. Primary fill and semantic tag foregrounds on their filled backgrounds. Filled
+            // 5. Find-in-chat text on the inactive match highlight, over an assistant message,
+            // a user message and a code block, and warning text on its own tints.
+            for (surf_name, base) in [
+                ("background", p.background),
+                ("surface", p.surface),
+                ("popover", p.popover),
+                ("muted/code_bg", p.muted),
+            ] {
+                let mut pairs = vec![("find match", p.foreground, p.find_match_tint())];
+                for opacity in [0.10, 0.12, 0.14] {
+                    pairs.push(("warning badge", p.warning_on_tint, p.warning_tint(opacity)));
+                    // Secondary line of the command palette's "no match" notice.
+                    pairs.push(("warning notice", p.muted_foreground, p.warning_tint(opacity)));
+                }
+                for (pair_name, text, tint) in pairs {
+                    let painted = base.blend(tint);
+                    let ratio = shale_ui::hsla_contrast_ratio_over(text, painted);
+                    assert!(
+                        ratio >= WCAG_AA,
+                        "{theme_name}: {pair_name} text ({}) on {surf_name} tint ({}) contrast {ratio:.2}:1 < {WCAG_AA:.1}:1",
+                        shale_ui::hsla_to_core_rgba(text),
+                        shale_ui::hsla_to_core_rgba(painted),
+                    );
+                }
+            }
+
+            // 6. Primary fill and semantic tag foregrounds on their filled backgrounds. Filled
             // danger buttons read the separate `button_danger*` tokens, which are not covered here.
             for (pair_name, fg, bg) in [
                 ("primary_foreground/primary", t.primary_foreground, t.primary),
@@ -650,7 +676,7 @@ fn issue_358_all_builtin_themes_satisfy_wcag_aa_contrast_on_composited_surfaces(
                 );
             }
 
-            // 6. High-contrast themes preserve WCAG AAA primary text & border contrast.
+            // 7. High-contrast themes preserve WCAG AAA primary text & border contrast.
             if is_high_contrast {
                 for (surf_name, surf) in surfaces {
                     let ratio = shale_ui::hsla_contrast_ratio_over(p.foreground, surf);

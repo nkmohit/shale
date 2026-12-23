@@ -165,6 +165,9 @@ pub struct ShalePalette {
     pub selection: Hsla,
     pub success: Hsla,
     pub warning: Hsla,
+    /// `warning` text for use on a [`ShalePalette::warning_tint`] fill. Plain `warning` is only
+    /// tuned for opaque surfaces and can miss WCAG AA on a tint of itself.
+    pub warning_on_tint: Hsla,
     pub danger: Hsla,
     pub info: Hsla,
     pub syntax_key: Hsla,
@@ -182,6 +185,13 @@ const DIFF_ROW_TINT_OPACITY: f32 = 0.14;
 
 /// Opacity of the accent tint behind the active diff hunk header.
 const ACTIVE_HUNK_TINT_OPACITY: f32 = 0.16;
+
+/// Strongest `warning` tint that small `warning_on_tint` text is painted on.
+const WARNING_TINT_MAX_OPACITY: f32 = 0.14;
+
+/// Opacity of the `warning` highlight behind inactive find-in-chat matches. Message text sits
+/// on it, so it must stay light enough for WCAG AA in themes with a dark `warning`.
+const FIND_MATCH_TINT_OPACITY: f32 = 0.25;
 
 /// Colors of a row painted with a translucent tint, with small text kept readable on the
 /// tint as composited over the opaque surface behind it.
@@ -224,58 +234,120 @@ pub fn set_high_contrast_theme_global(enabled: bool, cx: &mut App) {
     cx.set_global(cfg);
 }
 
+/// Theme colors that the derived text colors depend on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DerivedTextInputs {
+    is_dark: bool,
+    background: Hsla,
+    surface: Hsla,
+    elevated: Hsla,
+    sidebar_hover: Hsla,
+    popover: Hsla,
+    muted: Hsla,
+    foreground: Hsla,
+    muted_foreground: Hsla,
+    warning: Hsla,
+}
+
+impl DerivedTextInputs {
+    fn from_theme(t: &Theme) -> Self {
+        Self {
+            is_dark: t.is_dark(),
+            background: t.background,
+            surface: t.sidebar,
+            elevated: t.secondary,
+            sidebar_hover: t.sidebar_accent,
+            popover: t.popover,
+            muted: t.muted,
+            foreground: t.foreground,
+            muted_foreground: t.muted_foreground,
+            warning: t.warning,
+        }
+    }
+}
+
+/// Text colors found by a contrast search. [`ShalePalette::from_app`] runs for every rendered
+/// row, so the search runs once when a theme is applied and the result is stored globally.
+#[derive(Debug, Clone, Copy)]
+struct DerivedTextColors {
+    inputs: DerivedTextInputs,
+    tertiary: Hsla,
+    warning_on_tint: Hsla,
+}
+
+impl gpui_kit::Global for DerivedTextColors {}
+
+impl DerivedTextColors {
+    fn derive(inputs: DerivedTextInputs) -> Self {
+        // Every opaque surface the views paint a warning tint over.
+        let warning_tinted_surfaces = [
+            inputs.background,
+            inputs.surface,
+            inputs.popover,
+            inputs.muted,
+        ]
+        .map(|surface| surface.blend(inputs.warning.opacity(WARNING_TINT_MAX_OPACITY)));
+
+        Self {
+            inputs,
+            tertiary: derive_theme_tertiary(&inputs),
+            warning_on_tint: strengthen_toward_foreground(
+                inputs.warning,
+                inputs.foreground,
+                &warning_tinted_surfaces,
+            ),
+        }
+    }
+}
+
+/// Resolves the `tertiary` metadata color of a theme.
+///
+/// The default Shale themes use explicit WCAG AA tokens: dark `#838896` (>= 4.59:1 on elevated /
+/// 5.19:1 on surface / 5.36:1 on bg) and light `#65645E` (>= 4.88:1 / 5.49:1 / 5.94:1). All other
+/// built-in and imported themes derive the softest hue-faithful blend that still clears WCAG AA
+/// (>= 4.5:1) against every painted surface.
+fn derive_theme_tertiary(inputs: &DerivedTextInputs) -> Hsla {
+    let (default_background, default_surface, default_tertiary) = if inputs.is_dark {
+        (rgb(0x0F_10_13), rgb(0x13_14_18), rgb(0x83_88_96))
+    } else {
+        (rgb(0xFF_FF_FF), rgb(0xF6_F6_F4), rgb(0x65_64_5E))
+    };
+    if approx_hsla_eq(inputs.background, default_background.into())
+        && approx_hsla_eq(inputs.surface, default_surface.into())
+    {
+        return default_tertiary.into();
+    }
+
+    derive_wcag_aa_tertiary(
+        inputs.background,
+        inputs.muted_foreground,
+        inputs.foreground,
+        &[
+            inputs.background,
+            inputs.surface,
+            inputs.elevated,
+            inputs.sidebar_hover,
+            inputs.popover,
+            inputs.muted,
+        ],
+        inputs.is_dark,
+    )
+}
+
 impl ShalePalette {
     /// Derives the Shale palette from the active GPUI theme with WCAG AA `tertiary` contrast.
     #[must_use]
     pub fn from_app(cx: &App) -> Self {
         let t = cx.theme();
         let is_dark = t.is_dark();
-        let default_dark_bg: Hsla = rgb(0x0F_10_13).into();
-        let default_dark_surface: Hsla = rgb(0x13_14_18).into();
-        let default_light_bg: Hsla = rgb(0xFF_FF_FF).into();
-        let default_light_surface: Hsla = rgb(0xF6_F6_F4).into();
-
-        let surfaces = [
-            t.background,
-            t.sidebar,
-            t.secondary,
-            t.sidebar_accent,
-            t.popover,
-            t.muted,
-        ];
-
-        // Explicit WCAG AA tertiary tokens for default Shale themes:
-        // Dark `#838896` (>= 4.59:1 on elevated / 5.19:1 on surface / 5.36:1 on bg),
-        // Light `#65645E` (>= 4.88:1 on elevated / 5.49:1 on surface / 5.94:1 on bg).
-        // All other built-in and imported themes derive the softest hue-faithful blend
-        // that still clears WCAG AA (>= 4.5:1) against every painted surface.
-        let tertiary = if is_dark {
-            if approx_hsla_eq(t.background, default_dark_bg)
-                && approx_hsla_eq(t.sidebar, default_dark_surface)
-            {
-                rgb(0x83_88_96).into()
-            } else {
-                derive_wcag_aa_tertiary(
-                    t.background,
-                    t.muted_foreground,
-                    t.foreground,
-                    &surfaces,
-                    true,
-                )
-            }
-        } else if approx_hsla_eq(t.background, default_light_bg)
-            && approx_hsla_eq(t.sidebar, default_light_surface)
-        {
-            rgb(0x65_64_5E).into()
-        } else {
-            derive_wcag_aa_tertiary(
-                t.background,
-                t.muted_foreground,
-                t.foreground,
-                &surfaces,
-                false,
-            )
-        };
+        let inputs = DerivedTextInputs::from_theme(t);
+        // The stored colors belong to one theme. If something else changed the theme since,
+        // derive them here rather than return stale ones.
+        let derived = cx
+            .try_global::<DerivedTextColors>()
+            .copied()
+            .filter(|stored| stored.inputs == inputs)
+            .unwrap_or_else(|| DerivedTextColors::derive(inputs));
 
         let (default_key, default_string, default_number, default_punct): (Hsla, Hsla, Hsla, Hsla) =
             if is_dark {
@@ -332,7 +404,7 @@ impl ShalePalette {
             input_border: t.input,
             foreground: t.foreground,
             muted_foreground: t.muted_foreground,
-            tertiary,
+            tertiary: derived.tertiary,
             primary: t.primary,
             primary_hover: t.primary_hover,
             primary_foreground: t.primary_foreground,
@@ -340,6 +412,7 @@ impl ShalePalette {
             selection: t.selection,
             success: t.success,
             warning: t.warning,
+            warning_on_tint: derived.warning_on_tint,
             danger: t.danger,
             info: t.info,
             syntax_key,
@@ -376,6 +449,19 @@ impl ShalePalette {
                 &painted,
             ),
         }
+    }
+
+    /// Returns a `warning` background tint. `warning_on_tint` text stays readable on it, so the
+    /// opacity is capped at the strongest tint that color is derived for.
+    #[must_use]
+    pub fn warning_tint(self, opacity: f32) -> Hsla {
+        self.warning.opacity(opacity.min(WARNING_TINT_MAX_OPACITY))
+    }
+
+    /// Returns the highlight behind inactive find-in-chat matches, for `foreground` text.
+    #[must_use]
+    pub fn find_match_tint(self) -> Hsla {
+        self.warning.opacity(FIND_MATCH_TINT_OPACITY)
     }
 
     /// Returns a hue-consistent modal overlay backdrop color.
@@ -865,6 +951,9 @@ pub fn apply_shale_theme_with_typography(
             theme.highlight_theme = hl;
         }
     });
+
+    let derived = DerivedTextColors::derive(DerivedTextInputs::from_theme(cx.theme()));
+    cx.set_global(derived);
 }
 
 /// Parses a Zed theme JSON document and live-applies its first variant to GPUI's [`Theme`].
@@ -1181,5 +1270,35 @@ mod tests {
                 "derived tertiary must meet WCAG AA on every surface, got {ratio:.2}:1"
             );
         }
+    }
+
+    #[gpui_kit::test]
+    fn derived_text_colors_are_stored_once_per_theme(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::component::init(cx);
+
+            for theme in builtin_all_themes() {
+                apply_shale_theme(&theme, cx);
+                let inputs = DerivedTextInputs::from_theme(cx.theme());
+                let mut stored = *cx.global::<DerivedTextColors>();
+                assert_eq!(stored.inputs, inputs, "{}: stale colors", theme.name);
+
+                // A marker color shows that `from_app` reads the stored value, not a new search.
+                let marker = hsla(0.5, 1.0, 0.5, 1.0);
+                stored.tertiary = marker;
+                stored.warning_on_tint = marker;
+                cx.set_global(stored);
+                let p = ShalePalette::from_app(cx);
+                assert_eq!(p.tertiary, marker, "{}: tertiary", theme.name);
+                assert_eq!(p.warning_on_tint, marker, "{}: warning", theme.name);
+            }
+
+            // A theme changed behind Shale's back must not get the stored colors.
+            Theme::update(cx, |theme| theme.colors.background = rgb(0x20_20_20).into());
+            let expected = DerivedTextColors::derive(DerivedTextInputs::from_theme(cx.theme()));
+            let p = ShalePalette::from_app(cx);
+            assert_eq!(p.tertiary, expected.tertiary);
+            assert_eq!(p.warning_on_tint, expected.warning_on_tint);
+        });
     }
 }

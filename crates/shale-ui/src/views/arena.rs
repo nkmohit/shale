@@ -1070,12 +1070,12 @@ impl ShaleRootView {
                 let status_label = self
                     .state
                     .provider_readiness_label(slot.provider_id, slot.provider_kind);
-                let status_color = if is_ready {
-                    p.success
+                let (status_color, status_text) = if is_ready {
+                    (p.success, p.success)
                 } else if slot.provider_kind.is_local() {
-                    p.tertiary
+                    (p.tertiary, p.tertiary)
                 } else {
-                    p.warning
+                    (p.warning, p.warning_on_tint)
                 };
                 let provider_label = slot
                     .provider_id
@@ -1215,7 +1215,7 @@ impl ShaleRootView {
                                             .text_size(px(10.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .font_family(mono.clone())
-                                            .text_color(status_color)
+                                            .text_color(status_text)
                                             .whitespace_nowrap()
                                             .child(status_label),
                                     ),
