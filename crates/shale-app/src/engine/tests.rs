@@ -188,6 +188,7 @@ fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>)
         active_quick_ask: Mutex::new(None),
         model_catalog: Mutex::new(HashMap::new()),
         model_catalog_by_provider: Mutex::new(HashMap::new()),
+        tool_less_models: Mutex::new(HashSet::new()),
         provider_cache: Mutex::new(ProviderClientCache::default()),
         http_client_pool: Arc::new(HttpClientPool::new()),
         saved_always_allow: Mutex::new(Vec::new()),
