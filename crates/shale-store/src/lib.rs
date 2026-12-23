@@ -13,6 +13,7 @@
 pub mod db;
 pub mod error;
 pub mod export;
+mod fts_text;
 pub mod import_chatgpt;
 pub mod importers;
 pub mod integrity;

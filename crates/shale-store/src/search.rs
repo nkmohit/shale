@@ -11,6 +11,7 @@ use shale_core::SearchHit;
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
+use crate::fts_text::{is_unspaced_script, separate_unspaced_scripts};
 use crate::repo::{enum_from_string, from_micros};
 
 /// Marker inserted before a matched term in [`SearchHit::snippet`].
@@ -20,6 +21,10 @@ pub const SNIPPET_CLOSE: &str = "</mark>";
 
 /// Maximum number of terms honoured in a single query.
 const MAX_TERMS: usize = 16;
+/// Maximum number of unspaced-script characters honoured in a single query. Each
+/// one is its own index token and costs a posting list scan, so a pasted
+/// paragraph would otherwise take seconds.
+const MAX_UNSPACED_CHARS: usize = 64;
 /// Maximum number of snippet tokens.
 const SNIPPET_TOKENS: u32 = 18;
 /// Maximum number of Unicode scalar values in [`SearchHit::snippet`],
@@ -97,15 +102,23 @@ impl Store {
     /// Searches message content, returning up to `limit` hits ranked by BM25
     /// (best first) with highlighted snippets, plus the elapsed milliseconds.
     ///
+    /// Text in scripts written without spaces between words (Chinese, Japanese,
+    /// Thai, …) matches at any position inside a sentence. Of such text, only the
+    /// first 64 characters of the query are used; anything after is ignored.
+    ///
     /// Empty or punctuation-only queries return no hits.
     pub fn search_messages(&self, query: &str, limit: usize) -> StoreResult<(Vec<SearchHit>, u64)> {
         let started = Instant::now();
+        let query = truncate_unspaced_query(query);
         let Some(expr) = sanitize_fts_query(query) else {
             return Ok((Vec::new(), elapsed_ms(started)));
         };
         if limit == 0 {
             return Ok((Vec::new(), elapsed_ms(started)));
         }
+        // Tokenize the query the way the index triggers tokenize content. Spaces
+        // are only added inside the quoted phrases, so the expression stays valid.
+        let expr = separate_unspaced_scripts(&expr);
         let limit_sql = i64::try_from(limit).unwrap_or(i64::MAX);
 
         let highlight_terms = extract_highlight_terms(query);
@@ -178,6 +191,16 @@ impl Store {
     }
 }
 
+/// Cuts `query` before its unspaced-script character number
+/// `MAX_UNSPACED_CHARS + 1`. A shorter query can only match more, never miss.
+fn truncate_unspaced_query(query: &str) -> &str {
+    query
+        .char_indices()
+        .filter(|&(_, c)| is_unspaced_script(c))
+        .nth(MAX_UNSPACED_CHARS)
+        .map_or(query, |(end, _)| &query[..end])
+}
+
 fn extract_highlight_terms(query: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw in query.split_whitespace() {
@@ -209,6 +232,12 @@ fn token_matches_terms(token: &str, terms: &[String], max_term_chars: usize) -> 
         .take(max_term_chars + 1)
         .flat_map(char::to_lowercase)
         .collect();
+    if cleaned.chars().any(is_unspaced_script) {
+        // A run of unspaced script is a sentence, not a word: only an exact match
+        // may highlight all of it. Otherwise `find_substring_match_bytes` locates
+        // the term inside the run.
+        return terms.contains(&cleaned);
+    }
     !cleaned.is_empty() && word_matches_terms(&cleaned, terms)
 }
 
