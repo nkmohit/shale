@@ -2514,3 +2514,67 @@ async fn reinstalling_a_preset_keeps_the_users_saved_model_choice() {
     let reinstalled = state.store.list_provider_configs().expect("configs");
     assert_eq!(reinstalled, installed);
 }
+
+#[tokio::test]
+async fn live_spend_total_prices_a_tool_loop_like_the_stored_message() {
+    let (state, mut event_rx) = test_engine_state();
+    let conversation = Conversation::new("Tool loop spend");
+    state
+        .store
+        .create_conversation(&conversation)
+        .expect("create conversation");
+    *state.active_cost_period.lock().expect("period") = CostPeriod::Last30Days;
+    // Fill the summary cache so the next update is incremental.
+    state
+        .emit_cost_summary_for_period(CostPeriod::Last30Days)
+        .await;
+    while event_rx.try_recv().is_ok() {}
+
+    // Two 200k-token requests: neither reaches gpt-6.2-sol's 272k long-prompt threshold.
+    let mut turn = Message::assistant(
+        conversation.id,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-6.2-sol",
+        "done",
+        MessageStatus::Complete,
+    );
+    let mut call = shale_core::ToolCallRecord::pending("fs", "read", serde_json::json!({}));
+    call.round_index = Some(0);
+    turn.tool_calls.push(call);
+    turn.usage = Some(TokenUsage {
+        input_tokens: 400_000,
+        output_tokens: 1_000,
+        ..TokenUsage::default()
+    });
+    state.store.insert_message(&turn).expect("insert turn");
+    state.record_message_cost(&turn).await;
+
+    let live = loop {
+        match event_rx.recv().await.expect("cost update") {
+            CoreEvent::CostSummaryUpdated { summary, .. } => break summary,
+            _ => continue,
+        }
+    };
+    assert!(
+        (live.total_cost_usd - 0.81).abs() < 1e-9,
+        "got {}",
+        live.total_cost_usd
+    );
+    let stored = state.store.compute_cost_summary().expect("stored summary");
+    assert!((live.total_cost_usd - stored.total_cost_usd).abs() < 1e-9);
+
+    let (_, removed) = state
+        .store
+        .delete_conversation_returning_usage(conversation.id)
+        .expect("delete");
+    state.remove_incremental_cost(&removed).await;
+    let after_delete = loop {
+        match event_rx.recv().await.expect("cost update") {
+            CoreEvent::CostSummaryUpdated { summary, .. } => break summary,
+            _ => continue,
+        }
+    };
+    assert_eq!(after_delete.total_requests, 0);
+    assert!(after_delete.total_cost_usd.abs() < 1e-9);
+}

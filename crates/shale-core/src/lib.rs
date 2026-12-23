@@ -101,11 +101,12 @@ pub use prompts::{
 pub use provider::{
     DEFAULT_ANTHROPIC_FAST_MODEL_ID, DEFAULT_GOOGLE_FAST_MODEL_ID, DEFAULT_GOOGLE_MODEL_ID,
     DEFAULT_LOCAL_MODEL_ID, DEFAULT_MODEL_ID, DEFAULT_OPENAI_FAST_MODEL_ID,
-    DEFAULT_OPENAI_MODEL_ID, DEFAULT_QUICK_ASK_MODEL_ID, ModelInfo, ModelParams, ModelPricing,
-    ProviderConfig, ProviderKind, ReasoningEffort, ResponseLatency, SecretKey, SecretStore,
-    SecretTransaction, TokenUsage, builtin_model_catalog, default_model_pricing,
-    default_model_pricing_at, estimate_cost_for_model, estimate_cost_for_model_at,
-    pricing_change_instants, scheduled_model_pricing_at,
+    DEFAULT_OPENAI_MODEL_ID, DEFAULT_QUICK_ASK_MODEL_ID, LongContextPricing, ModelInfo,
+    ModelParams, ModelPricing, ProviderConfig, ProviderKind, ReasoningEffort, ResponseLatency,
+    SecretKey, SecretStore, SecretTransaction, TokenUsage, builtin_model_catalog,
+    default_model_pricing, default_model_pricing_at, estimate_cost_for_model,
+    estimate_cost_for_model_at, pricing_change_instants, pricing_for_model_at,
+    scheduled_model_pricing_at,
 };
 pub use text::{fold_for_match, grapheme_count, normalize_lowercase_char, truncate_graphemes};
 pub use theme::{
@@ -119,7 +120,7 @@ pub use tokens::{
 };
 pub use tree::{
     Attachment, AttachmentKind, Conversation, ConversationTree, Folder, InChatMatch, Message,
-    MessageStatus, Role, StopReason, SubtreeNode,
+    MessageStatus, Role, StopReason, SubtreeNode, turn_request_count,
 };
 pub use web_search::{
     BUILTIN_WEB_SERVER_ID, WEB_FETCH_TOOL, WEB_SEARCH_TOOL, WebSearchBackend, WebSearchConfig,

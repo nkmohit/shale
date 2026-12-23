@@ -26,6 +26,7 @@ Shale connects directly from your machine to cloud APIs and local inference runt
 - **Endpoints**: Streams `POST {base}/chat/completions` with `stream_options: { "include_usage": true }`. Refreshes models via `GET {base}/models` (filtering out embedding, audio, image-generation, moderation, and legacy instruct IDs).
 - **Reasoning models (`o1`, `o3`, `o4-mini`, `gpt-5*`, `gpt-6*`)**: Shale automatically switches `max_tokens` → `max_completion_tokens`, omits unsupported `temperature`/`top_p` parameters, and maps Inspector **Reasoning effort** (`low` / `medium` / `high`) to `reasoning_effort`.
 - **Cached token accounting**: `prompt_tokens_details.cached_tokens` is billed at the discounted cached rate in `ModelPricing::estimate_cost_usd`.
+- **Reasoning token accounting**: OpenAI and OpenRouter include reasoning tokens in `completion_tokens`, xAI reports them separately. When `total_tokens` shows that they are separate, Shale adds them to the output tokens, so they are billed once on every server.
 
 ### Anthropic
 
@@ -60,6 +61,7 @@ Shale connects directly from your machine to cloud APIs and local inference runt
 - **Configuration**: Open **Settings → Providers → OpenRouter** and add your key, or set `OPENROUTER_API_KEY`.
 - **Model & Pricing Sync**: Fetches the full catalog from `GET https://openrouter.ai/api/v1/models` off the UI thread, converting OpenRouter's per-token USD strings into Shale's per-million `ModelPricing`.
 - **Cost tracking**: Costs are estimated from the token counts the API reports. For chat replies, the cost shown on a message, the session cost in the inspector, **Usage & Cost**, and the monthly budget use Shale's built-in price table (`default_model_pricing`), not the synced OpenRouter prices. A model missing from that table shows no cost on its messages and adds $0 to the totals and the budget, and a listed model can differ from OpenRouter's current price ([#517](https://github.com/nkmohit/shale/issues/517)). Arena columns are the exception: they use the synced price when there is one, and that amount also counts in **Usage & Cost** and the budget. Shale does not request or read OpenRouter's `usage.cost`, so the amount OpenRouter bills can differ from the estimate.
+- **Prompt-length tiers**: `pricing.overrides` entries whose only condition is `min_prompt_tokens` become `ModelPricing::long_context`, which Arena columns use. Chat replies through OpenRouter, like those of every other provider, take the tier from the built-in table (GPT-6 and GPT-5.4 to 5.6 above 272K prompt tokens, Claude Haiku 5.5 above 100K, Gemini 3.1 Pro above 200K, Grok 4.x from 200K).
 - **Keep-Alives & Attribution**: Gracefully ignores `: OPENROUTER PROCESSING` SSE comments and sends `HTTP-Referer: https://github.com/nkmohit/shale` and `X-Title: Shale`.
 
 ---
