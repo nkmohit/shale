@@ -29,4 +29,4 @@ pub use hotkey::{
 };
 pub use rss::{format_rss_mb, sample_process_rss_bytes, sample_process_rss_mb};
 pub use shale_mcp::ToolOutputBudget;
-pub use voice::{AudioBackend, AudioClip, AudioError, native_audio_backend};
+pub use voice::{AudioBackend, AudioClip, AudioError, Recording, native_audio_backend};

@@ -11,7 +11,8 @@ use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    AudioBackend, AudioClip, AudioError, DICTATION_SAMPLE_RATE, MAX_RECORDING, STOP_POLL_INTERVAL,
+    AudioBackend, AudioClip, AudioError, DICTATION_SAMPLE_RATE, MAX_RECORDING, Recording,
+    STOP_POLL_INTERVAL,
 };
 
 /// A program and its arguments.
@@ -47,6 +48,9 @@ impl Default for CommandAudioBackend {
                     "--format=s16le",
                     "--channels=1",
                     &record_rate,
+                    // Without this PipeWire delivers audio only in complete blocks
+                    // of 2 seconds, and stopping would lose the unfinished one.
+                    "--latency-msec=30",
                 ]),
                 command_line(&[
                     "arecord", "-q", "-t", "raw", "-f", "S16_LE", "-c", "1", "-r", &alsa_rate,
@@ -129,7 +133,7 @@ impl AudioBackend for CommandAudioBackend {
         &self,
         stop: &CancellationToken,
         on_started: &mut dyn FnMut(),
-    ) -> Result<AudioClip, AudioError> {
+    ) -> Result<Recording, AudioError> {
         let mut child = spawn_first(&self.recorders, |command| {
             command.stdout(Stdio::piped());
         })?
@@ -170,12 +174,9 @@ impl AudioBackend for CommandAudioBackend {
         let pcm = reader
             .join()
             .map_err(|_| AudioError::new("The recording thread failed."))?;
-        if let Some(status) = early_exit.filter(|status| !status.success()) {
-            return Err(AudioError::new(format!(
-                "The microphone could not be opened ({status}). Check your sound input settings."
-            )));
-        }
-        Ok(AudioClip {
+        // The reader stops at the limit, which also ends the recorder.
+        let reached_limit = pcm.len() as u64 >= max_bytes;
+        let clip = AudioClip {
             sample_rate: DICTATION_SAMPLE_RATE,
             samples: pcm
                 .as_chunks::<2>()
@@ -183,7 +184,23 @@ impl AudioBackend for CommandAudioBackend {
                 .iter()
                 .map(|raw| i16::from_le_bytes(*raw))
                 .collect(),
-        })
+        };
+        match early_exit.filter(|_| !reached_limit) {
+            Some(status) => {
+                let problem = if clip.samples.is_empty() {
+                    "could not be opened"
+                } else {
+                    "stopped working"
+                };
+                Recording::cut_short(
+                    clip,
+                    AudioError::new(format!(
+                        "The microphone {problem} ({status}). Check your sound input settings."
+                    )),
+                )
+            }
+            None => Ok(Recording::complete(clip)),
+        }
     }
 
     fn play(&self, clip: &AudioClip, stop: &CancellationToken) -> Result<(), AudioError> {
@@ -268,14 +285,35 @@ mod tests {
     fn recording_falls_back_to_an_installed_program_and_keeps_audio_on_stop() {
         let backend = scripted("printf '\\001\\000\\377\\377'; exec sleep 30", "", "");
         let mut started = 0;
-        let clip = backend
+        let recording = backend
             .record(&stop_after(Duration::from_millis(400)), &mut || {
                 started += 1
             })
             .expect("record");
+        assert_eq!(recording.failure, None);
+        let clip = recording.clip;
         assert_eq!(started, 1);
         assert_eq!(clip.samples, [1, -1]);
         assert_eq!(clip.sample_rate, DICTATION_SAMPLE_RATE);
+    }
+
+    #[test]
+    fn a_microphone_that_disappears_keeps_what_was_recorded() {
+        let backend = scripted("printf '\\001\\000\\377\\377'; exit 1", "", "");
+        let recording = backend
+            .record(&CancellationToken::new(), &mut || {})
+            .expect("the captured audio survives");
+        assert_eq!(recording.clip.samples, [1, -1]);
+        let failure = recording.failure.expect("the failure is reported too");
+        assert!(failure.to_string().contains("stopped working"), "{failure}");
+    }
+
+    #[test]
+    fn parecord_asks_for_small_blocks_so_stopping_keeps_the_last_words() {
+        let backend = CommandAudioBackend::default();
+        let parecord = &backend.recorders[0];
+        assert_eq!(parecord[0], "parecord");
+        assert!(parecord.iter().any(|arg| arg == "--latency-msec=30"));
     }
 
     #[test]

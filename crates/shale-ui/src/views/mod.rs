@@ -220,6 +220,7 @@ pub struct ShaleRootView {
 
 impl Drop for ShaleRootView {
     fn drop(&mut self) {
+        self.cancel_dictation();
         if self.state.quick_ask.is_streaming || self.state.quick_ask.active_request_id.is_some() {
             let request_id = self.state.quick_ask.active_request_id.take();
             self.state.quick_ask.is_streaming = false;
@@ -506,6 +507,16 @@ impl ShaleRootView {
         )];
 
         let mut subscriptions = Vec::new();
+
+        // A recording ends with its window. `Drop` alone is too late: the event
+        // bridge holds this view until its next event or tick.
+        let this_window = window.window_handle().window_id();
+        let this_view = cx.weak_entity();
+        subscriptions.push(cx.on_window_closed(move |cx, closed_window| {
+            if closed_window == this_window {
+                let _ = this_view.update(cx, |this, _| this.cancel_dictation());
+            }
+        }));
 
         // Sidebar filter sync
         subscriptions.push(cx.subscribe_in(
@@ -1059,7 +1070,13 @@ impl ShaleRootView {
         if matches!(event, CoreEvent::ArenaStarted { .. }) {
             self.bump_arena_entrance_generation();
         }
+        let previous_chat = self.state.active_conversation_id();
         let effect = self.state.apply_core_event(event);
+        // Covers every way to end up in another chat, including deletion. A window
+        // without a chat that gets its first one keeps its draft and dictation.
+        if previous_chat.is_some() && self.state.active_conversation_id() != previous_chat {
+            self.cancel_dictation();
+        }
         if let Some(ref edit_id) = self.editing_mcp_server_id
             && !self.state.mcp_servers.iter().any(|(c, _)| c.id == *edit_id)
         {
@@ -3948,6 +3965,7 @@ impl ShaleRootView {
     ) -> ConversationId {
         let conversation_id = ConversationId::new();
         if !self.state.standalone_quick_ask {
+            self.discard_dictation_when_leaving_chat(Some(conversation_id));
             self.state.pending_conversation_id = Some(conversation_id);
             self.state.highlighted_message_id = None;
             self.active_prompt_vars = None;
@@ -4541,6 +4559,7 @@ impl ShaleRootView {
             self.state.highlighted_message_id = None;
             self.active_prompt_vars = None;
         }
+        self.discard_dictation_when_leaving_chat(Some(conv_id));
         self.emit_command(AppCommand::SelectConversation {
             conversation_id: conv_id,
         });
@@ -5111,6 +5130,7 @@ impl ShaleRootView {
 
     pub(crate) fn create_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_quick_ask_state(cx);
+        self.discard_dictation_when_leaving_chat(None);
         self.active_prompt_vars = None;
         self.state.mode = AppMode::Chat;
         self.state.active_tree = None;

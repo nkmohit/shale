@@ -968,6 +968,7 @@ fn render_sidebar_row(
                             this.state.mode = AppMode::Chat;
                             this.state.sidebar_focused_index = Some(row_idx);
                             this.sidebar_list_focus.focus(window, cx);
+                            this.discard_dictation_when_leaving_chat(Some(conv_id));
                             this.state.pending_conversation_id = Some(conv_id);
                             this.emit_command(AppCommand::SelectConversation {
                                 conversation_id: conv_id,
@@ -1209,6 +1210,7 @@ fn render_sidebar_row(
                                     .as_ref()
                                     .is_some_and(|t| t.conversation().id == conv_id)
                                 {
+                                    this.discard_dictation_when_leaving_chat(None);
                                     this.state.active_tree = None;
                                     this.state.invalidate_active_path_cache();
                                     this.scroller.update(cx, |s, cx| s.reset(0, cx));

@@ -12,7 +12,9 @@ use axum::http::HeaderMap;
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::json;
-use shale_app::{AudioBackend, AudioClip, AudioError, EngineConfig, EngineHandle, ShaleEngine};
+use shale_app::{
+    AudioBackend, AudioClip, AudioError, EngineConfig, EngineHandle, Recording, ShaleEngine,
+};
 use shale_core::{
     AppCommand, AppPreferences, CoreEvent, DictationStatus, MessageId, ProviderConfig,
     ProviderKind, ReadAloudStatus, SecretKey, SecretStore, SpeechEngine, VoiceConfig,
@@ -31,6 +33,8 @@ struct FakeAudio {
     played: Mutex<Vec<AudioClip>>,
     /// When set, `speak` blocks until it is stopped.
     speak_forever: bool,
+    /// When set, the recording ends by itself, with this device failure if any.
+    ends_early: Option<Option<AudioError>>,
 }
 
 impl FakeAudio {
@@ -44,6 +48,7 @@ impl FakeAudio {
             spoken: Mutex::default(),
             played: Mutex::default(),
             speak_forever: false,
+            ends_early: None,
         }
     }
 }
@@ -59,11 +64,16 @@ impl AudioBackend for FakeAudio {
         &self,
         stop: &CancellationToken,
         on_started: &mut dyn FnMut(),
-    ) -> Result<AudioClip, AudioError> {
+    ) -> Result<Recording, AudioError> {
         self.recordings.fetch_add(1, Ordering::SeqCst);
         on_started();
-        wait_for(stop);
-        Ok(self.recording.clone())
+        let clip = self.recording.clone();
+        match &self.ends_early {
+            Some(Some(failure)) => return Recording::cut_short(clip, failure.clone()),
+            Some(None) => {}
+            None => wait_for(stop),
+        }
+        Ok(Recording::complete(clip))
     }
 
     fn play(&self, clip: &AudioClip, _stop: &CancellationToken) -> Result<(), AudioError> {
@@ -335,6 +345,89 @@ async fn cancelled_silent_and_short_recordings_are_never_uploaded() {
         }
     }
     assert!(requests.lock().expect("lock").is_empty());
+}
+
+#[tokio::test]
+async fn an_interrupted_recording_is_kept_until_the_user_decides() {
+    let unplugged = AudioError::new("The microphone was unplugged.");
+    for (failure, hint) in [(Some(unplugged), "unplugged"), (None, "10 minutes")] {
+        let (endpoint, requests) = spawn_audio_server().await;
+        let mut audio = FakeAudio::new(vec![321; 16_000]);
+        audio.ends_early = Some(failure);
+        let mut harness = Harness::start(audio, voice_at(&endpoint)).await;
+
+        let discarded = harness.start_dictation();
+        harness.dictation_status(discarded).await;
+        match harness.dictation_status(discarded).await {
+            DictationStatus::Interrupted { reason } => assert!(reason.contains(hint), "{reason}"),
+            other => panic!("expected an interruption, got {other:?}"),
+        }
+        harness.send(AppCommand::CancelDictation {
+            session_id: discarded,
+        });
+        assert_eq!(
+            harness.dictation_status(discarded).await,
+            DictationStatus::Cancelled
+        );
+        assert!(
+            requests.lock().expect("lock").is_empty(),
+            "nothing is uploaded unless the user finishes the recording"
+        );
+
+        let kept = harness.start_dictation();
+        harness.dictation_status(kept).await;
+        harness.dictation_status(kept).await;
+        harness.send(AppCommand::StopDictation { session_id: kept });
+        assert_eq!(
+            harness.dictation_status(kept).await,
+            DictationStatus::Transcribing
+        );
+        assert!(matches!(
+            harness.dictation_status(kept).await,
+            DictationStatus::Completed { .. }
+        ));
+        let requests = requests.lock().expect("lock");
+        assert_eq!(requests.len(), 1);
+        assert!(contains(&requests[0].1, &harness.audio.recording.to_wav()));
+    }
+}
+
+#[tokio::test]
+async fn speech_and_an_open_microphone_never_overlap() {
+    let mut audio = FakeAudio::new(vec![321; 16_000]);
+    audio.speak_forever = true;
+    // Discarded before any upload, so nothing has to listen here.
+    let mut harness = Harness::start(audio, voice_at("http://127.0.0.1:9/v1")).await;
+
+    let reading = harness.read_aloud("Spoken before");
+    harness.read_aloud_status(reading).await;
+    let dictation = harness.start_dictation();
+    assert_eq!(
+        harness.read_aloud_status(reading).await,
+        ReadAloudStatus::Finished
+    );
+
+    let refused = harness.read_aloud("Spoken during");
+    match harness.read_aloud_status(refused).await {
+        ReadAloudStatus::Failed { error } => assert!(error.contains("microphone"), "{error}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+
+    harness.send(AppCommand::CancelDictation {
+        session_id: dictation,
+    });
+    let after = harness.read_aloud("Spoken after");
+    assert_eq!(
+        harness.read_aloud_status(after).await,
+        ReadAloudStatus::Speaking
+    );
+    harness.send(AppCommand::StopReadAloud { session_id: after });
+    harness.read_aloud_status(after).await;
+    let spoken = harness.audio.spoken.lock().expect("lock");
+    assert!(
+        spoken.iter().all(|text| !text.contains("during")),
+        "{spoken:?}"
+    );
 }
 
 #[tokio::test]

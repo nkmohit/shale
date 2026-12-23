@@ -65,6 +65,9 @@ pub enum DictationPhase {
     Starting,
     /// The microphone is on.
     Recording,
+    /// The microphone went away or the limit was reached. The audio waits for the
+    /// user to transcribe or discard it.
+    Interrupted,
     /// Recording ended and a transcript is on its way.
     Transcribing,
 }
@@ -75,6 +78,10 @@ pub enum DictationPhase {
 pub struct DictationSession {
     pub session_id: VoiceSessionId,
     pub phase: DictationPhase,
+    /// The recording was thrown away and only waits for the engine to confirm
+    /// that the microphone is closed. A transcript that was already on its way
+    /// is dropped.
+    pub discarded: bool,
 }
 
 /// Message being read aloud. Playback is shared by all windows.
@@ -4434,9 +4441,23 @@ impl ShaleUiState {
         match status {
             DictationStatus::Recording => session.phase = DictationPhase::Recording,
             DictationStatus::Transcribing => session.phase = DictationPhase::Transcribing,
+            DictationStatus::Interrupted { reason } => {
+                session.phase = DictationPhase::Interrupted;
+                if !session.discarded {
+                    self.push_notification(
+                        NotificationLevel::Warning,
+                        "Recording stopped",
+                        format!(
+                            "{reason} What you said so far is kept: press the microphone button to transcribe it, or Esc to discard it."
+                        ),
+                    );
+                }
+            }
             DictationStatus::Completed { text } => {
+                if !session.discarded {
+                    effect.insert_dictation = Some(text);
+                }
                 self.dictation = None;
-                effect.insert_dictation = Some(text);
             }
             DictationStatus::Cancelled => self.dictation = None,
             DictationStatus::Failed { error } => {

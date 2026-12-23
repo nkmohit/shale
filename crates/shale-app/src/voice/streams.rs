@@ -9,7 +9,7 @@ use cpal::{ErrorKind, FromSample, Sample, SampleFormat, SizedSample, StreamConfi
 use tokio_util::sync::CancellationToken;
 
 use super::clip::CaptureBuffer;
-use super::{AudioClip, AudioError, MAX_RECORDING, STOP_POLL_INTERVAL};
+use super::{AudioClip, AudioError, MAX_RECORDING, Recording, STOP_POLL_INTERVAL};
 
 /// Time left for the device to drain its own buffer after the last sample.
 const OUTPUT_DRAIN: Duration = Duration::from_millis(250);
@@ -56,7 +56,7 @@ fn check_failure(failure: &StreamFailure, action: &str) -> Result<(), AudioError
 pub(super) fn record(
     stop: &CancellationToken,
     on_started: &mut dyn FnMut(),
-) -> Result<AudioClip, AudioError> {
+) -> Result<Recording, AudioError> {
     const ACTION: &str = "Could not record from the microphone";
     let device = cpal::default_host()
         .default_input_device()
@@ -88,9 +88,14 @@ pub(super) fn record(
     stream.play().map_err(|err| describe(ACTION, &err))?;
     on_started();
 
+    let mut cut_short = None;
     while !stop.is_cancelled() {
         std::thread::sleep(STOP_POLL_INTERVAL);
-        check_failure(&failure, ACTION)?;
+        if let Err(err) = check_failure(&failure, ACTION) {
+            // An unplugged microphone must not cost the user what they said.
+            cut_short = Some(err);
+            break;
+        }
         if buffer
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -101,7 +106,10 @@ pub(super) fn record(
     }
     drop(stream);
     let clip = buffer.lock().unwrap_or_else(PoisonError::into_inner).take();
-    Ok(clip)
+    match cut_short {
+        Some(err) => Recording::cut_short(clip, err),
+        None => Ok(Recording::complete(clip)),
+    }
 }
 
 fn input_stream<T>(

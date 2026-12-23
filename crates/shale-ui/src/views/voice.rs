@@ -16,7 +16,7 @@ use gpui_kit::{
     Window, div, prelude::*, px,
 };
 use shale_core::{
-    AppCommand, AudioCapability, DEFAULT_SPEECH_MODEL, DEFAULT_SPEECH_VOICE,
+    AppCommand, AudioCapability, ConversationId, DEFAULT_SPEECH_MODEL, DEFAULT_SPEECH_VOICE,
     DEFAULT_TRANSCRIPTION_MODEL, MessageId, NotificationLevel, SpeechEngine, VoiceConfig,
     VoiceSessionId, dictation_insertion,
 };
@@ -112,7 +112,7 @@ impl ShaleRootView {
         if let Some(session) = &self.state.dictation {
             let session_id = session.session_id;
             match session.phase {
-                DictationPhase::Recording => {
+                DictationPhase::Recording | DictationPhase::Interrupted => {
                     self.emit_command(AppCommand::StopDictation { session_id });
                 }
                 DictationPhase::Starting | DictationPhase::Transcribing => {
@@ -122,7 +122,7 @@ impl ShaleRootView {
             return;
         }
         if self.state.mode != AppMode::Chat || self.state.quick_ask_open {
-            // Never record without the button that shows the microphone is on.
+            // The transcript goes into the chat composer, so it must be in view.
             self.state.push_notification(
                 NotificationLevel::Info,
                 "Dictation",
@@ -145,6 +145,7 @@ impl ShaleRootView {
         self.state.dictation = Some(DictationSession {
             session_id,
             phase: DictationPhase::Starting,
+            discarded: false,
         });
         self.emit_command(AppCommand::StartDictation { session_id });
         cx.notify();
@@ -152,13 +153,62 @@ impl ShaleRootView {
 
     /// Discards the running dictation. Returns `false` when there is none.
     pub(crate) fn cancel_dictation(&mut self) -> bool {
-        let Some(session) = &self.state.dictation else {
+        let Some(session) = &mut self.state.dictation else {
             return false;
         };
+        session.discarded = true;
+        let session = *session;
         self.emit_command(AppCommand::CancelDictation {
             session_id: session.session_id,
         });
         true
+    }
+
+    /// Discards the running dictation when this window moves on to a chat other
+    /// than the open one. `next` is `None` for a chat that does not exist yet.
+    pub(crate) fn discard_dictation_when_leaving_chat(&mut self, next: Option<ConversationId>) {
+        if next.is_none() || next != self.state.active_conversation_id() {
+            self.cancel_dictation();
+        }
+    }
+
+    /// Titlebar sign that the microphone is on. The composer button is hidden in
+    /// Arena and Settings, and nobody should be recorded without seeing it.
+    pub(crate) fn render_microphone_indicator(
+        &self,
+        icon_only: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Button> {
+        let (text, label, tooltip) = match self.state.dictation?.phase {
+            DictationPhase::Starting => (
+                "Opening microphone",
+                "Opening microphone. Cancel dictation",
+                "Opening microphone. Click to cancel",
+            ),
+            DictationPhase::Recording => (
+                "Recording",
+                "Microphone is on. Stop dictation and transcribe",
+                "The microphone is on. Click to transcribe, Esc to discard",
+            ),
+            DictationPhase::Interrupted => (
+                "Recording stopped",
+                "Recording stopped. Transcribe what was recorded",
+                "The recording was interrupted. Click to transcribe it, Esc to discard",
+            ),
+            DictationPhase::Transcribing => return None,
+        };
+        Some(
+            Button::new("titlebar-microphone")
+                .danger()
+                .xsmall()
+                .icon(Icon::default().data(MICROPHONE_SVG))
+                .when(!icon_only, |button| button.label(text))
+                .accessibility_label(label)
+                .tooltip(tooltip)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_dictation(window, cx);
+                })),
+        )
     }
 
     /// Inserts a transcript at the composer cursor. Sending stays with the user.
@@ -247,6 +297,10 @@ impl ShaleRootView {
                 "Stop dictation, recording",
                 format!("Recording. Click to transcribe ({shortcut}), Esc to discard"),
             ),
+            Some(DictationPhase::Interrupted) => (
+                "Transcribe interrupted recording",
+                format!("Recording stopped. Click to transcribe it ({shortcut}), Esc to discard"),
+            ),
             Some(DictationPhase::Transcribing) => (
                 "Cancel dictation, transcribing",
                 "Transcribing… Click to cancel".into(),
@@ -259,7 +313,9 @@ impl ShaleRootView {
             Some(_) => p.primary,
         };
         let icon = match phase {
-            None | Some(DictationPhase::Starting) => Icon::default().data(MICROPHONE_SVG),
+            None | Some(DictationPhase::Starting | DictationPhase::Interrupted) => {
+                Icon::default().data(MICROPHONE_SVG)
+            }
             Some(DictationPhase::Recording) => Icon::new(IconName::Square),
             Some(DictationPhase::Transcribing) => Icon::new(IconName::LoaderCircle),
         };

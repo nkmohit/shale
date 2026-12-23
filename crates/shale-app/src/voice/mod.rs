@@ -57,6 +57,40 @@ impl fmt::Display for AudioError {
 
 impl std::error::Error for AudioError {}
 
+/// Audio captured by [`AudioBackend::record`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recording {
+    /// What was captured, also when the device failed part-way.
+    pub clip: AudioClip,
+    /// Why the device stopped before it was asked to, if it did.
+    pub failure: Option<AudioError>,
+}
+
+impl Recording {
+    /// A recording that ended because it was stopped or reached the limit.
+    #[must_use]
+    pub fn complete(clip: AudioClip) -> Self {
+        Self {
+            clip,
+            failure: None,
+        }
+    }
+
+    /// A recording cut short by `failure`. Keeps the audio captured before it.
+    ///
+    /// # Errors
+    /// Returns `failure` when nothing was captured, so there is nothing to keep.
+    pub fn cut_short(clip: AudioClip, failure: AudioError) -> Result<Self, AudioError> {
+        if clip.samples.is_empty() {
+            return Err(failure);
+        }
+        Ok(Self {
+            clip,
+            failure: Some(failure),
+        })
+    }
+}
+
 /// Audio devices and OS speech used by the engine.
 ///
 /// Every method blocks until the work is done or `stop` is cancelled, so callers
@@ -64,15 +98,16 @@ impl std::error::Error for AudioError {}
 pub trait AudioBackend: fmt::Debug + Send + Sync {
     /// Records from the default microphone until `stop` fires or
     /// [`MAX_RECORDING`] elapses, then returns what was captured. Calls
-    /// `on_started` once the device is open.
+    /// `on_started` once the device is open. A device that fails part-way still
+    /// returns the audio captured before that, with [`Recording::failure`] set.
     ///
     /// # Errors
-    /// Returns [`AudioError`] when no microphone can be opened or it fails.
+    /// Returns [`AudioError`] when the microphone fails before capturing anything.
     fn record(
         &self,
         stop: &CancellationToken,
         on_started: &mut dyn FnMut(),
-    ) -> Result<AudioClip, AudioError>;
+    ) -> Result<Recording, AudioError>;
 
     /// Plays `clip` on the default output. Returns early without error when
     /// `stop` fires.
@@ -129,7 +164,7 @@ impl AudioBackend for NativeAudioBackend {
         &self,
         stop: &CancellationToken,
         on_started: &mut dyn FnMut(),
-    ) -> Result<AudioClip, AudioError> {
+    ) -> Result<Recording, AudioError> {
         streams::record(stop, on_started)
     }
 
@@ -162,7 +197,7 @@ impl AudioBackend for UnsupportedAudioBackend {
         &self,
         _stop: &CancellationToken,
         _on_started: &mut dyn FnMut(),
-    ) -> Result<AudioClip, AudioError> {
+    ) -> Result<Recording, AudioError> {
         Err(AudioError::new("This build of Shale has no audio support."))
     }
 

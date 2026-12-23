@@ -147,6 +147,180 @@ fn escape_discards_a_recording(cx: &mut TestAppContext) {
     .unwrap();
 }
 
+/// Clicks the microphone button and lets the engine report an open microphone.
+fn record_in(
+    handle: gpui_kit::WindowHandle<Root>,
+    view: &Entity<ShaleRootView>,
+    captured: &Arc<Mutex<Vec<AppCommand>>>,
+    cx: &mut TestAppContext,
+) -> VoiceSessionId {
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("composer-dictate-btn", cx);
+        let session_id = started_dictation(captured);
+        view.update(cx, |v, cx| {
+            let status = DictationStatus::Recording;
+            v.apply_core_event(
+                CoreEvent::DictationUpdated { session_id, status },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        session_id
+    })
+    .unwrap()
+}
+
+fn was_cancelled(captured: &Arc<Mutex<Vec<AppCommand>>>, session: VoiceSessionId) -> bool {
+    captured.lock().unwrap().iter().any(
+        |cmd| matches!(cmd, AppCommand::CancelDictation { session_id } if *session_id == session),
+    )
+}
+
+#[gpui_kit::test]
+fn closing_the_dictating_window_discards_the_recording_at_once(cx: &mut TestAppContext) {
+    let (dictating, view, captured) = mount_window(cx, dictation_ready_state());
+    let (other, _other_view, _) = mount_window(cx, dictation_ready_state());
+    let session_id = record_in(dictating, &view, &captured, cx);
+
+    cx.update_window(other.into(), |_, window, _| window.remove_window())
+        .unwrap();
+    assert!(
+        !was_cancelled(&captured, session_id),
+        "closing another window leaves the recording alone"
+    );
+
+    // `view` stays alive, like the clone that the event bridge holds.
+    cx.update_window(dictating.into(), |_, window, _| window.remove_window())
+        .unwrap();
+    assert!(was_cancelled(&captured, session_id));
+}
+
+#[gpui_kit::test]
+fn switching_chats_discards_the_recording_and_a_late_transcript(cx: &mut TestAppContext) {
+    let (handle, view, captured) = mount_window(cx, dictation_ready_state());
+    let session_id = record_in(handle, &view, &captured, cx);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |input, cx| input.set_value("", window, cx));
+        window.press(&mod_shortcut("n"), cx);
+        assert!(was_cancelled(&captured, session_id));
+        view.update(cx, |v, cx| {
+            let status = DictationStatus::Completed {
+                text: "for the old chat".into(),
+            };
+            v.apply_core_event(
+                CoreEvent::DictationUpdated { session_id, status },
+                window,
+                cx,
+            );
+        });
+        assert_eq!(composer.read(cx).value().as_ref(), "");
+        assert!(view.read(cx).state().dictation.is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_chat_that_the_engine_opens_also_ends_the_recording(cx: &mut TestAppContext) {
+    let (handle, view, captured) = mount_window(cx, dictation_ready_state());
+    let session_id = record_in(handle, &view, &captured, cx);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let current = view
+            .read(cx)
+            .state()
+            .active_tree
+            .clone()
+            .expect("open chat");
+        let mut load = |tree: ConversationTree| {
+            view.update(cx, |v, cx| {
+                let tree = Box::new(tree);
+                v.apply_core_event(CoreEvent::ConversationLoaded { tree }, window, cx);
+            });
+        };
+        load(current);
+        assert!(
+            !was_cancelled(&captured, session_id),
+            "reloading the same chat is not a switch"
+        );
+        load(ConversationTree::new(Conversation::new("Another chat")));
+        assert!(was_cancelled(&captured, session_id));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn the_microphone_sign_stays_visible_in_every_mode(cx: &mut TestAppContext) {
+    let (handle, view, captured) = mount_window(cx, dictation_ready_state());
+    let session_id = record_in(handle, &view, &captured, cx);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        for mode in [AppMode::Chat, AppMode::Arena, AppMode::Settings] {
+            view.update(cx, |v, cx| v.set_mode(mode, window, cx));
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("titlebar-microphone").label(),
+                Some("Microphone is on. Stop dictation and transcribe")
+            );
+        }
+        window.click("titlebar-microphone", cx);
+        assert!(captured.lock().unwrap().iter().any(
+            |cmd| matches!(cmd, AppCommand::StopDictation { session_id: id } if *id == session_id)
+        ));
+
+        view.update(cx, |v, cx| {
+            let status = DictationStatus::Transcribing;
+            v.apply_core_event(
+                CoreEvent::DictationUpdated { session_id, status },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("titlebar-microphone").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn an_interrupted_recording_tells_the_user_and_can_be_transcribed(cx: &mut TestAppContext) {
+    let (handle, view, captured) = mount_window(cx, dictation_ready_state());
+    let session_id = record_in(handle, &view, &captured, cx);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let status = DictationStatus::Interrupted {
+                reason: "The microphone was unplugged.".into(),
+            };
+            v.apply_core_event(
+                CoreEvent::DictationUpdated { session_id, status },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(
+            view.read(cx)
+                .state()
+                .notifications
+                .iter()
+                .any(|toast| toast.message.contains("The microphone was unplugged."))
+        );
+        assert!(!was_cancelled(&captured, session_id));
+        let button = window.find("composer-dictate-btn");
+        assert_eq!(button.label(), Some("Transcribe interrupted recording"));
+        assert_eq!(button.checked(), Some(false));
+        window.click("composer-dictate-btn", cx);
+        assert!(captured.lock().unwrap().iter().any(
+            |cmd| matches!(cmd, AppCommand::StopDictation { session_id: id } if *id == session_id)
+        ));
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn dictation_without_an_endpoint_opens_voice_settings_instead_of_recording(
     cx: &mut TestAppContext,
@@ -176,7 +350,8 @@ fn voice_settings_fill_from_preferences_and_accept_a_listed_model(cx: &mut TestA
     let mut state = demo_showcase_state();
     state.mode = AppMode::Settings;
     state.settings_tab = SettingsTab::General;
-    let (handle, view, captured) = mount_window(cx, state);
+    // Tall enough to show the whole Voice card below the other General settings.
+    let (handle, view, captured) = mount_window_with_size(cx, state, size(px(1440.), px(2000.)));
 
     cx.update_window(handle.into(), |_, window, cx| {
         let mut preferences = view.read(cx).state().to_preferences();

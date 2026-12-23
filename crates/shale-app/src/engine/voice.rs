@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::EngineState;
 use super::providers::resolve_env_api_key;
-use crate::voice::AudioClip;
+use crate::voice::{AudioClip, MAX_RECORDING};
 
 /// Shorter recordings are accidental clicks, and transcription APIs reject them.
 const MIN_RECORDING: Duration = Duration::from_millis(100);
@@ -33,11 +33,20 @@ struct DictationRun {
     session_id: VoiceSessionId,
     /// Closes the microphone.
     stop_recording: CancellationToken,
+    /// Set only when the user finishes the dictation. Without it nothing is
+    /// uploaded, whatever else ended the recording.
+    finished: CancellationToken,
     /// Throws the session away, including a transcription in flight.
     discard: CancellationToken,
 }
 
 impl DictationRun {
+    fn finish(&self) {
+        // Order matters: the session checks `finished` once recording has stopped.
+        self.finished.cancel();
+        self.stop_recording.cancel();
+    }
+
     fn discard(&self) {
         // Order matters: the session checks `discard` once recording has stopped.
         self.discard.cancel();
@@ -114,6 +123,7 @@ impl EngineState {
 
 pub(super) fn dispatch_start_dictation(state: &Arc<EngineState>, session_id: VoiceSessionId) {
     let stop_recording = state.shutdown.child_token();
+    let finished = CancellationToken::new();
     let discard = state.shutdown.child_token();
     state.with_voice_runs(|runs| {
         // Speech output would otherwise be picked up by the microphone.
@@ -123,6 +133,7 @@ pub(super) fn dispatch_start_dictation(state: &Arc<EngineState>, session_id: Voi
         let previous = runs.dictation.replace(DictationRun {
             session_id,
             stop_recording: stop_recording.clone(),
+            finished: finished.clone(),
             discard: discard.clone(),
         });
         if let Some(previous) = previous {
@@ -132,7 +143,7 @@ pub(super) fn dispatch_start_dictation(state: &Arc<EngineState>, session_id: Voi
 
     let state = Arc::clone(state);
     tokio::spawn(async move {
-        let outcome = run_dictation(&state, session_id, stop_recording, &discard).await;
+        let outcome = run_dictation(&state, session_id, stop_recording, &finished, &discard).await;
         state.with_voice_runs(|runs| {
             if runs
                 .dictation
@@ -158,7 +169,7 @@ pub(super) fn dispatch_stop_dictation(state: &Arc<EngineState>, session_id: Voic
         if let Some(run) = &runs.dictation
             && run.session_id == session_id
         {
-            run.stop_recording.cancel();
+            run.finish();
         }
     });
 }
@@ -177,6 +188,7 @@ async fn run_dictation(
     state: &Arc<EngineState>,
     session_id: VoiceSessionId,
     stop_recording: CancellationToken,
+    finished: &CancellationToken,
     discard: &CancellationToken,
 ) -> Result<String, VoiceFailure> {
     let voice = state.current_preferences().voice;
@@ -196,8 +208,9 @@ async fn run_dictation(
     }
 
     let recorder = Arc::clone(state);
-    let clip = tokio::task::spawn_blocking(move || {
-        recorder.audio.record(&stop_recording, &mut || {
+    let stop = stop_recording.clone();
+    let recording = tokio::task::spawn_blocking(move || {
+        recorder.audio.record(&stop, &mut || {
             recorder.emit(CoreEvent::DictationUpdated {
                 session_id,
                 status: DictationStatus::Recording,
@@ -207,10 +220,47 @@ async fn run_dictation(
     .await
     .map_err(|err| VoiceFailure::Error(format!("Recording stopped unexpectedly: {err}")))?
     .map_err(|err| VoiceFailure::Error(err.to_string()))?;
+    // The device is closed now, whoever closed it.
+    let stopped = stop_recording.is_cancelled();
+    stop_recording.cancel();
     if discard.is_cancelled() {
         return Err(VoiceFailure::Cancelled);
     }
-    check_recording(&clip).map_err(|message| VoiceFailure::Error(message.into()))?;
+    let clip = recording.clip;
+    check_recording(&clip).map_err(|message| {
+        VoiceFailure::Error(
+            recording
+                .failure
+                .as_ref()
+                .map_or_else(|| message.to_owned(), ToString::to_string),
+        )
+    })?;
+    if !finished.is_cancelled() {
+        if stopped {
+            // Only shutdown closes the microphone without finishing or discarding.
+            return Err(VoiceFailure::Cancelled);
+        }
+        // The microphone went away or the limit was reached. Keep the audio, but
+        // leave it to the user whether it is uploaded.
+        let reason = recording.failure.map_or_else(
+            || {
+                format!(
+                    "The recording reached the limit of {} minutes.",
+                    MAX_RECORDING.as_secs() / 60
+                )
+            },
+            |failure| failure.to_string(),
+        );
+        state.emit(CoreEvent::DictationUpdated {
+            session_id,
+            status: DictationStatus::Interrupted { reason },
+        });
+        tokio::select! {
+            biased;
+            () = discard.cancelled() => return Err(VoiceFailure::Cancelled),
+            () = finished.cancelled() => {}
+        }
+    }
 
     state.emit(CoreEvent::DictationUpdated {
         session_id,
@@ -251,7 +301,15 @@ pub(super) fn dispatch_read_aloud(
     content: String,
 ) {
     let cancel = state.shutdown.child_token();
-    state.with_voice_runs(|runs| {
+    let microphone_open = state.with_voice_runs(|runs| {
+        // The microphone would pick the speech up and put it in the transcript.
+        if runs
+            .dictation
+            .as_ref()
+            .is_some_and(|run| !run.stop_recording.is_cancelled())
+        {
+            return true;
+        }
         let previous = runs.read_aloud.replace(ReadAloudRun {
             session_id,
             cancel: cancel.clone(),
@@ -259,7 +317,18 @@ pub(super) fn dispatch_read_aloud(
         if let Some(previous) = previous {
             previous.cancel.cancel();
         }
+        false
     });
+    if microphone_open {
+        state.emit(CoreEvent::ReadAloudUpdated {
+            session_id,
+            message_id,
+            status: ReadAloudStatus::Failed {
+                error: "The microphone is on. Finish or discard the dictation first.".into(),
+            },
+        });
+        return;
+    }
 
     let state = Arc::clone(state);
     tokio::spawn(async move {

@@ -624,6 +624,7 @@ impl ShaleRootView {
         self.active_prompt_vars = None;
         self.state.highlighted_message_id = Some(msg_id);
         self.state.pending_scroll_message_id = Some(msg_id);
+        self.discard_dictation_when_leaving_chat(Some(conv_id));
         self.state.pending_conversation_id = Some(conv_id);
         self.emit_command(AppCommand::SelectConversation {
             conversation_id: conv_id,
@@ -1981,6 +1982,7 @@ impl ShaleRootView {
                 self.close_quick_ask_state(cx);
                 self.active_prompt_vars = None;
                 self.state.mode = AppMode::Chat;
+                self.discard_dictation_when_leaving_chat(Some(conversation_id));
                 self.state.pending_conversation_id = Some(conversation_id);
                 self.emit_command(AppCommand::SelectConversation { conversation_id });
             }

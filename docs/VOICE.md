@@ -10,7 +10,11 @@ Shale can turn speech into draft text and read messages aloud. Both are off the 
 2. Press the microphone button in the composer, or `⌘⇧L` / `Ctrl+Shift+L`, and speak.
 3. Press it again to transcribe, or `Esc` to discard the recording.
 
-The transcript is inserted at the cursor of the draft. Shale never sends it for you. One recording can last up to 10 minutes.
+The transcript is inserted at the cursor of the draft. Shale never sends it for you.
+
+While the microphone is on, the window's title bar shows a red microphone sign in every view. A recording belongs to the window and chat you started it in: closing the window, opening another chat or quitting Shale closes the microphone and discards the audio.
+
+One recording can last up to 10 minutes. If that limit is reached or the microphone is disconnected, Shale keeps what was recorded and tells you. Press the microphone button to transcribe it, or `Esc` to discard it. Nothing is uploaded until you do.
 
 | Endpoint | Base URL | Model |
 | --- | --- | --- |
@@ -37,7 +41,7 @@ macOS dictation (`Fn` `Fn`, or the microphone key) is a separate feature that ne
 
 ## Read aloud
 
-Choose **Read aloud** under a response, or **Read Last Response Aloud or Stop** in the Command Palette (`⌘K` / `Ctrl+K`). Code blocks are announced instead of read, and links are reduced to their label. Starting a dictation stops playback.
+Choose **Read aloud** under a response, or **Read Last Response Aloud or Stop** in the Command Palette (`⌘K` / `Ctrl+K`). Code blocks are announced instead of read, and links are reduced to their label. Starting a dictation stops playback, and nothing is read aloud while the microphone is on.
 
 System voices are the default and work offline:
 
