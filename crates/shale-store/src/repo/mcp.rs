@@ -220,6 +220,28 @@ fn rollback_secret_ops(secrets: &dyn SecretStore, rollback: Vec<(String, Option<
     }
 }
 
+/// Result of [`Store::import_mcp_server`]. Carries the stored configuration
+/// with its secrets rehydrated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpServerImport {
+    /// A new row was created. Its id differs from the requested one when that
+    /// id already belonged to another server.
+    Added(McpServerConfig),
+    /// A server with the same name, transport and secrets already existed, so
+    /// nothing was written.
+    AlreadyPresent(McpServerConfig),
+}
+
+/// Whether two transports of server `server_id` would be persisted identically,
+/// including their secret values.
+fn same_stored_transport(
+    server_id: &str,
+    left: &McpTransport,
+    right: &McpTransport,
+) -> StoreResult<bool> {
+    Ok(strip_transport(server_id, left)? == strip_transport(server_id, right)?)
+}
+
 /// MCP server configurations. Secret env/header values are stripped before
 /// anything touches SQLite and are kept in the [`shale_core::SecretStore`]
 /// under `mcp:<id>:env:<KEY>` / `mcp:<id>:header:<KEY>`.
@@ -337,6 +359,61 @@ impl Store {
     /// mutating secrets, and rolls back both SQLite and secret-store mutations
     /// if either side fails so the two stores cannot diverge.
     pub fn upsert_mcp_server(&self, server: &McpServerConfig) -> StoreResult<()> {
+        self.write_mcp_server(server, true).map(|_| ())
+    }
+
+    /// Adds an MCP server that came from an external file, never replacing an
+    /// existing server.
+    ///
+    /// The requested id is only a suggestion: when another server owns it, the
+    /// import gets the next free `<id>-2`, `<id>-3`, ... suffix. Imported files
+    /// are untrusted (a cloned repository can ship one), and replacing a row
+    /// would hand that server's stored credentials to a command or URL the file
+    /// chose, because [`Self::upsert_mcp_server`] keeps secrets for empty values.
+    /// For the same reason an empty imported value means "no secret" here, and
+    /// any stale secret-store entry under the new id is deleted.
+    ///
+    /// Importing the same definition again returns
+    /// [`McpServerImport::AlreadyPresent`] instead of accumulating copies.
+    pub fn import_mcp_server(&self, server: &McpServerConfig) -> StoreResult<McpServerImport> {
+        let mut candidate = server.clone();
+        let mut suffix = 2usize;
+        loop {
+            match self.get_mcp_server(&candidate.id) {
+                Ok(existing) => {
+                    if existing.name == candidate.name
+                        && same_stored_transport(
+                            &existing.id,
+                            &existing.transport,
+                            &candidate.transport,
+                        )?
+                    {
+                        return Ok(McpServerImport::AlreadyPresent(existing));
+                    }
+                }
+                Err(StoreError::NotFound { .. }) => {
+                    // The insert re-checks the id inside its transaction, so a row
+                    // created since the lookup is skipped rather than replaced.
+                    if self.write_mcp_server(&candidate, false)? {
+                        return self
+                            .get_mcp_server(&candidate.id)
+                            .map(McpServerImport::Added);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+            candidate.id = format!("{}-{suffix}", server.id);
+            suffix += 1;
+        }
+    }
+
+    /// Shared write path. Returns `false` without changing anything when the id
+    /// is taken and `replace_existing` is not set.
+    fn write_mcp_server(
+        &self,
+        server: &McpServerConfig,
+        replace_existing: bool,
+    ) -> StoreResult<bool> {
         let (stripped, secrets) = strip_transport(&server.id, &server.transport)?;
         let transport_json = serde_json::to_string(&stripped)?;
         let persisted_timeout = server.tool_timeout_secs.and_then(|secs| {
@@ -353,6 +430,9 @@ impl Store {
                     |r| r.get(0),
                 )
                 .optional()?;
+            if previous.is_some() && !replace_existing {
+                return Ok(false);
+            }
             let previous_accounts = match previous {
                 Some(json) => {
                     let t: McpTransport = parse_json("mcp transport", &json)?;
@@ -400,7 +480,7 @@ impl Store {
                 rollback_secret_ops(self.secrets().as_ref(), rollback);
                 return Err(err.into());
             }
-            Ok(())
+            Ok(true)
         })
     }
 

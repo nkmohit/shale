@@ -8,11 +8,13 @@ use shale_core::{
 };
 use shale_providers::{MAX_CONFIG_IMPORT_BYTES, detect_and_import_external_config};
 use shale_store::import_chatgpt::import_chatgpt_export_with_progress_cancellable;
+use shale_store::repo::McpServerImport;
 use shale_store::{
     ImportOptions, export_conversation_json, export_conversation_markdown,
     write_private_file_atomic,
 };
 
+use super::mcp::prune_saved_always_allow_for_server;
 use super::scheduler::BackgroundTaskCancel;
 use super::*;
 
@@ -357,12 +359,15 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
             .map_err(|e| shale_store::StoreError::Import(e.to_string()))?;
 
         let source_app = imported.source.display_name().to_owned();
-        let mut rehydrated_servers = Vec::with_capacity(imported.mcp_servers.len());
+        let mut added_servers = Vec::with_capacity(imported.mcp_servers.len());
+        let mut unchanged_servers = Vec::new();
+        // `(requested id, assigned id)` for servers whose id was already taken.
+        let mut renamed_servers = Vec::new();
 
         for srv in imported.mcp_servers {
             let mut full_cfg = srv.to_mcp_server_config();
             // Merge extracted secret env/headers transiently ONLY to hand them to
-            // `Store::upsert_mcp_server`, which writes all values exclusively into
+            // `Store::import_mcp_server`, which writes all values exclusively into
             // `SecretStore` and strips every secret from SQLite `transport_json`.
             match &mut full_cfg.transport {
                 McpTransport::Stdio { env, .. } => {
@@ -376,9 +381,15 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
                     }
                 }
             }
-            store.upsert_mcp_server(&full_cfg)?;
-            let rehydrated = store.get_mcp_server(&full_cfg.id)?;
-            rehydrated_servers.push(rehydrated);
+            match store.import_mcp_server(&full_cfg)? {
+                McpServerImport::Added(added) => {
+                    if added.id != full_cfg.id {
+                        renamed_servers.push((full_cfg.id, added.id.clone()));
+                    }
+                    added_servers.push(added);
+                }
+                McpServerImport::AlreadyPresent(existing) => unchanged_servers.push(existing),
+            }
         }
 
         let mut providers_imported = 0usize;
@@ -407,17 +418,43 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
             }
         }
 
-        Ok::<_, shale_store::StoreError>((source_app, rehydrated_servers, providers_imported))
+        Ok::<_, shale_store::StoreError>((
+            source_app,
+            added_servers,
+            unchanged_servers,
+            renamed_servers,
+            providers_imported,
+        ))
     })
     .await;
 
     match res {
-        Ok(Ok((source_app, rehydrated_servers, providers_imported))) => {
-            let mcp_servers_imported = rehydrated_servers.len();
-            for srv in rehydrated_servers {
+        Ok(Ok((
+            source_app,
+            added_servers,
+            unchanged_servers,
+            renamed_servers,
+            providers_imported,
+        ))) => {
+            let mcp_servers_imported = added_servers.len();
+            let mcp_servers_unchanged = unchanged_servers.len();
+            for srv in added_servers {
+                // Drop grants left over from an earlier server with this id, so
+                // the imported one always starts without "Always allow" tools.
+                prune_saved_always_allow_for_server(state, &srv.id).await;
                 state.mcp.upsert_server(srv).await;
             }
-            if mcp_servers_imported > 0 {
+            let mut registered_unchanged = false;
+            for srv in unchanged_servers {
+                // Already running servers keep their connection and grants. One can
+                // be stored but unknown to the manager if an earlier import of the
+                // same file failed partway through.
+                if state.mcp.status(&srv.id).is_none() {
+                    state.mcp.upsert_server(srv).await;
+                    registered_unchanged = true;
+                }
+            }
+            if mcp_servers_imported > 0 || registered_unchanged {
                 state.emit_mcp_snapshot();
             }
             if providers_imported > 0 {
@@ -429,15 +466,35 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
                 mcp_servers_imported,
                 providers_imported,
             });
-            state.notify(
-                NotificationLevel::Success,
-                format!("Imported {source_app} Config"),
-                format!(
-                    "Imported {mcp_servers_imported} MCP server{} and {providers_imported} provider{}.",
-                    if mcp_servers_imported == 1 { "" } else { "s" },
-                    if providers_imported == 1 { "" } else { "s" },
-                ),
+            let mut message = format!(
+                "Imported {mcp_servers_imported} MCP server{} and {providers_imported} provider{}.",
+                if mcp_servers_imported == 1 { "" } else { "s" },
+                if providers_imported == 1 { "" } else { "s" },
             );
+            if mcp_servers_unchanged > 0 {
+                message.push_str(&format!(
+                    " {mcp_servers_unchanged} MCP server{} already configured and left unchanged.",
+                    if mcp_servers_unchanged == 1 {
+                        " was"
+                    } else {
+                        "s were"
+                    },
+                ));
+            }
+            let level = if renamed_servers.is_empty() {
+                NotificationLevel::Success
+            } else {
+                let renames = renamed_servers
+                    .iter()
+                    .map(|(requested, assigned)| format!("`{requested}` as `{assigned}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                message.push_str(&format!(
+                    " Existing servers were not replaced; added {renames}. Imported servers do not reuse stored secrets or tool approvals."
+                ));
+                NotificationLevel::Warning
+            };
+            state.notify(level, format!("Imported {source_app} Config"), message);
         }
         Ok(Err(err)) => {
             state.invalidate_provider_cache();
