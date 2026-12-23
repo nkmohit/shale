@@ -296,22 +296,37 @@ pub(super) async fn run_quick_ask_stream(
     }
 }
 
+pub(super) struct PromoteQuickAskRequest {
+    pub(super) conversation_id: ConversationId,
+    pub(super) prompt: String,
+    pub(super) response: String,
+    pub(super) provider: ProviderKind,
+    pub(super) model_id: String,
+    pub(super) usage: Option<TokenUsage>,
+    pub(super) latency: Option<ResponseLatency>,
+}
+
 pub(super) async fn handle_promote_quick_ask(
     state: &Arc<EngineState>,
-    prompt: String,
-    response: String,
-    provider: ProviderKind,
-    model_id: String,
-    usage: Option<TokenUsage>,
-    latency: Option<ResponseLatency>,
+    req: PromoteQuickAskRequest,
 ) {
+    let PromoteQuickAskRequest {
+        conversation_id,
+        prompt,
+        response,
+        provider,
+        model_id,
+        usage,
+        latency,
+    } = req;
     let store = Arc::clone(&state.store);
     let should_stream = response.trim().is_empty();
     let model_clone = model_id.clone();
 
     let res = tokio::task::spawn_blocking(move || {
         let title = derive_conversation_title(&prompt).unwrap_or_else(|| "Quick Ask".into());
-        let conv = Conversation::new(title);
+        let mut conv = Conversation::new(title);
+        conv.id = conversation_id;
         let conv_id = conv.id;
         let mut tree = shale_core::ConversationTree::new(conv);
         let user_msg = Message::user(conv_id, None, prompt);
