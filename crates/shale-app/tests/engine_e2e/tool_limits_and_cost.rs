@@ -680,6 +680,8 @@ async fn arena_run_updates_cost_summary_and_continue_winner_does_not_double_coun
             conversation_id: None,
             prompt,
             response: col0_text,
+            response_status: None,
+            unsent_draft: None,
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4o".into(),
             usage: None,

@@ -148,6 +148,8 @@ async fn promote_quick_ask_and_import_zed_theme_work_end_to_end() {
             conversation_id: None,
             prompt: "What is the complexity of Vec::push?".into(),
             response: "Amortized O(1) time.".into(),
+            response_status: None,
+            unsent_draft: None,
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4.1".into(),
             usage: None,
@@ -706,6 +708,8 @@ async fn quick_ask_streams_in_place_cancels_cleanly_and_promotes_without_re_stre
             conversation_id: None,
             prompt: "Explain Rust Pin in one sentence.".into(),
             response: streamed.clone(),
+            response_status: None,
+            unsent_draft: None,
             provider: ProviderKind::OpenAiCompatible,
             model_id: model,
             usage: Some(expected_usage),
@@ -823,6 +827,8 @@ async fn quick_asks_in_two_windows_run_independently() {
                         conversation_id: None,
                         prompt: "Earlier question".into(),
                         response: "Earlier answer".into(),
+                        response_status: None,
+                        unsent_draft: None,
                         provider: ProviderKind::OpenAiCompatible,
                         model_id: MOCK_ARENA_MODELS[0].0.to_owned(),
                         usage: None,
@@ -1131,6 +1137,8 @@ async fn promote_quick_ask_and_arena_continue_switch_initiating_window_and_persi
             prompt: "Compare lock-free queues and mutex queues".into(),
             response: "Lock-free queues avoid blocking but require careful memory reclamation."
                 .into(),
+            response_status: None,
+            unsent_draft: None,
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4.1".into(),
             usage: None,
@@ -1199,6 +1207,8 @@ async fn promote_quick_ask_and_arena_continue_switch_initiating_window_and_persi
             conversation_id: Some(qa_conv_id),
             prompt: "How does SQLite FTS5 tokenize text?".into(),
             response: "FTS5 defaults to the unicode61 tokenizer with prefix indexing.".into(),
+            response_status: None,
+            unsent_draft: None,
             provider: ProviderKind::Anthropic,
             model_id: "claude-sonnet-4-20250514".into(),
             usage: None,
@@ -1316,4 +1326,181 @@ async fn promote_quick_ask_and_arena_continue_switch_initiating_window_and_persi
     );
 
     reopened_handle.shutdown_and_wait().await;
+}
+
+/// A reply that was stopped or failed is saved as it is. It is neither marked complete nor
+/// asked again, even when no text had arrived.
+#[tokio::test]
+async fn promote_quick_ask_keeps_the_status_of_an_unfinished_reply() {
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    for (response, status) in [
+        ("Half an answer", MessageStatus::Cancelled),
+        (
+            "Half an answer",
+            MessageStatus::Error("upstream 502".into()),
+        ),
+        ("", MessageStatus::Cancelled),
+    ] {
+        let conversation_id = shale_core::ConversationId::new();
+        handle
+            .send(AppCommand::PromoteQuickAsk {
+                window_id: WindowId::new(),
+                conversation_id: Some(conversation_id),
+                prompt: "Explain WAL".into(),
+                response: response.into(),
+                response_status: Some(status.clone()),
+                unsent_draft: None,
+                provider: ProviderKind::OpenAi,
+                model_id: "gpt-4.1".into(),
+                usage: None,
+                latency: None,
+            })
+            .unwrap();
+        recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+            CoreEvent::ConversationLoaded { tree } if tree.conversation().id == conversation_id => {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+
+        // The standalone window closes on this event, so the row must already be stored.
+        let stored = store.load_tree(conversation_id).unwrap();
+        let path = stored.current_active_path();
+        assert_eq!(path.len(), 2);
+        assert_eq!(path[1].content, response);
+        assert_eq!(path[1].status, status);
+    }
+    handle.shutdown();
+}
+
+/// The standalone window quits the app after saving, so the text typed since the question has to
+/// survive in the store until a main window shows it.
+#[tokio::test]
+async fn promote_quick_ask_offers_the_unsent_draft_until_a_window_takes_it() {
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    let conversation_id = shale_core::ConversationId::new();
+    let promotion = AppCommand::PromoteQuickAsk {
+        window_id: WindowId::new(),
+        conversation_id: Some(conversation_id),
+        prompt: "Explain WAL".into(),
+        response: "WAL appends frames".into(),
+        response_status: Some(MessageStatus::Complete),
+        unsent_draft: Some("And checkpoints?".into()),
+        provider: ProviderKind::OpenAi,
+        model_id: "gpt-4.1".into(),
+        usage: None,
+        latency: None,
+    };
+    handle.send(promotion).unwrap();
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } if tree.conversation().id == conversation_id => {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    let stored = store.load_tree(conversation_id).unwrap();
+    assert_eq!(
+        stored.current_active_path().len(),
+        2,
+        "the draft must not be stored as a message"
+    );
+
+    // Offered on every selection, because the first window may have moved on before it arrived.
+    for _ in 0..2 {
+        handle
+            .send(AppCommand::SelectConversation { conversation_id })
+            .unwrap();
+        let text = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+            CoreEvent::ComposerDraftLoaded {
+                conversation_id: id,
+                text,
+            } if id == conversation_id => Some(text),
+            _ => None,
+        })
+        .await;
+        assert_eq!(text, "And checkpoints?");
+    }
+
+    handle
+        .send(AppCommand::ClearComposerDraft { conversation_id })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while store.composer_draft(conversation_id).unwrap().is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a draft that a composer holds must be forgotten");
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn failed_quick_ask_promotion_names_the_conversation_it_could_not_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shale.db");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open(&path, secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    // A conversation with this id exists, so the insert is rejected.
+    let existing = shale_core::Conversation::new("Existing");
+    let conversation_id = existing.id;
+    store
+        .save_tree(&shale_core::ConversationTree::new(existing))
+        .unwrap();
+    handle
+        .send(AppCommand::PromoteQuickAsk {
+            window_id: WindowId::new(),
+            conversation_id: Some(conversation_id),
+            prompt: "Explain WAL".into(),
+            response: "WAL appends frames".into(),
+            response_status: Some(MessageStatus::Complete),
+            unsent_draft: Some("And checkpoints?".into()),
+            provider: ProviderKind::OpenAi,
+            model_id: "gpt-4.1".into(),
+            usage: None,
+            latency: None,
+        })
+        .unwrap();
+    let error = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::QuickAskPromotionFailed {
+            conversation_id: id,
+            error,
+        } if id == conversation_id => Some(error),
+        _ => None,
+    })
+    .await;
+    assert!(!error.is_empty());
+    assert_eq!(
+        store.composer_draft(conversation_id).unwrap(),
+        None,
+        "a failed save must store nothing, the draft included"
+    );
+    handle.shutdown();
 }

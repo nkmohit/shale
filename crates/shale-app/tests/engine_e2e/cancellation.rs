@@ -197,6 +197,8 @@ async fn provider_save_deduplicates_stop_reconciles_stuck_streaming_and_empty_qu
             conversation_id: None,
             prompt: "What does Pin guarantee in Rust?".into(),
             response: String::new(),
+            response_status: None,
+            unsent_draft: None,
             provider: ProviderKind::OpenAiCompatible,
             model_id: model.clone(),
             usage: None,

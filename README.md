@@ -108,7 +108,7 @@ cargo build --release -p shale-app -p shale-bench --locked
     </td>
     <td width="33%">
       <img src="docs/screenshots/quick-ask-dark.png" alt="Shale Quick Ask Floating Window">
-      <p align="center"><strong>Quick Ask (<code>--quick-ask</code>)</strong><br>Spotlight-style 680 px borderless floating launcher with global hotkey support, instant streaming, and one-keystroke thread or Arena promotion.</p>
+      <p align="center"><strong>Quick Ask (<code>--quick-ask</code>)</strong><br>Spotlight-style 680 px borderless floating launcher with global hotkey support, instant streaming, and one-keystroke thread promotion (plus Arena from the in-app overlay).</p>
     </td>
     <td width="33%">
       <img src="docs/screenshots/settings-cost-dark.png" alt="Shale Usage, Cost Analytics, and Monthly Spend Guardrails">
