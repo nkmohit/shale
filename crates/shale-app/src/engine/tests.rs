@@ -2671,7 +2671,7 @@ async fn live_spend_total_prices_a_tool_loop_like_the_stored_message() {
 async fn live_totals_price_and_place_requests_by_their_own_date() {
     let (state, _events) = test_engine_state();
     let change = Utc
-        .with_ymd_and_hms(2027, 1, 1, 0, 0, 0)
+        .with_ymd_and_hms(2026, 12, 1, 0, 0, 0)
         .single()
         .expect("valid UTC date");
     let last_month = CostPeriod::ThisMonth
@@ -2686,7 +2686,7 @@ async fn live_totals_price_and_place_requests_by_their_own_date() {
     let record = |occurred_at| shale_core::UsageRecord {
         source: shale_core::UsageSource::Title,
         provider_kind: ProviderKind::Google,
-        model_id: "gemini-3.8-flash".into(),
+        model_id: "gemini-2.5-pro".into(),
         occurred_at,
         usage: TokenUsage {
             input_tokens: 1_000_000,
@@ -2701,8 +2701,8 @@ async fn live_totals_price_and_place_requests_by_their_own_date() {
         let cache = state.cost_cache.lock().unwrap();
         cache.as_ref().unwrap().summaries[&period].clone()
     };
-    // One request at $0.75 and one at $1.50.
-    assert!((live(CostPeriod::AllTime).total_cost_usd - 2.25).abs() < 1e-9);
+    // One request at $1.25 and one at $0.75.
+    assert!((live(CostPeriod::AllTime).total_cost_usd - 2.00).abs() < 1e-9);
 
     let this_month = live(CostPeriod::ThisMonth);
     state.record_ledger_usage(record(last_month)).await;

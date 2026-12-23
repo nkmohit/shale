@@ -114,7 +114,8 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
 
         let mut user_msg = Message::user(conversation_id, effective_parent, stored_content);
         user_msg.attachments = attachments;
-        let user_id = tree.insert_message(user_msg.clone())?;
+        let user_msg = tree.insert_new_message(user_msg)?;
+        let user_id = user_msg.id;
         store.insert_message(&user_msg)?;
 
         // Auto-title brand new conversations from the first user prompt.
@@ -142,9 +143,9 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             "",
             MessageStatus::Streaming,
         );
-        let assistant_id = tree.insert_message(assistant_msg.clone())?;
-        store.insert_message(&assistant_msg)?;
-        store.set_active_leaf(conversation_id, Some(assistant_id))?;
+        let assistant_msg = tree.insert_new_message(assistant_msg)?;
+        tree.conversation_mut().updated_at = store.insert_message(&assistant_msg)?;
+        store.set_active_leaf(conversation_id, Some(assistant_msg.id))?;
 
         Ok::<_, shale_store::StoreError>((
             tree,
@@ -258,9 +259,9 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
             "",
             MessageStatus::Streaming,
         );
-        let assistant_id = tree.insert_message(assistant_msg.clone())?;
-        store.insert_message(&assistant_msg)?;
-        store.set_active_leaf(conversation_id, Some(assistant_id))?;
+        let assistant_msg = tree.insert_new_message(assistant_msg)?;
+        tree.conversation_mut().updated_at = store.insert_message(&assistant_msg)?;
+        store.set_active_leaf(conversation_id, Some(assistant_msg.id))?;
 
         Ok::<_, shale_store::StoreError>((tree, assistant_msg, history, omitted_images))
     })
@@ -356,9 +357,9 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
             "",
             MessageStatus::Streaming,
         );
-        let assistant_id = tree.insert_message(assistant_msg.clone())?;
-        store.insert_message(&assistant_msg)?;
-        store.set_active_leaf(conversation_id, Some(assistant_id))?;
+        let assistant_msg = tree.insert_new_message(assistant_msg)?;
+        tree.conversation_mut().updated_at = store.insert_message(&assistant_msg)?;
+        store.set_active_leaf(conversation_id, Some(assistant_msg.id))?;
 
         Ok::<_, shale_store::StoreError>((tree, assistant_msg, history))
     })
@@ -464,14 +465,15 @@ pub(super) async fn record_discarded_usage(
     if let (Some(usage), Some(provider_kind), Some(model_id)) =
         (usage, message.provider_id, message.model_id.clone())
     {
-        let cost_usd = pricing_for_model_at(provider_kind, &model_id, message.created_at)
+        let occurred_at = message.created_at.min(chrono::Utc::now());
+        let cost_usd = pricing_for_model_at(provider_kind, &model_id, occurred_at)
             .map(|pricing| pricing.estimate_turn_cost_usd(&usage, requests));
         state
             .record_ledger_usage(UsageRecord {
                 source: UsageSource::Chat,
                 provider_kind,
                 model_id,
-                occurred_at: message.created_at,
+                occurred_at,
                 usage,
                 cost_usd,
             })

@@ -104,14 +104,34 @@ pub(super) fn next_sort(conn: &Connection, table: &'static str) -> StoreResult<i
     Ok(conn.query_row(&sql, [], |r| r.get(0))?)
 }
 
-pub(super) fn bump_updated_at(
-    conn: &Connection,
-    id: ConversationId,
-    at: DateTime<Utc>,
-) -> StoreResult<()> {
-    conn.prepare_cached("UPDATE conversations SET updated_at = MAX(updated_at, ?2) WHERE id = ?1")?
-        .execute(params![id.to_string(), to_micros(at)])?;
-    Ok(())
+/// Marks a conversation as active now and returns the `updated_at` it stored.
+///
+/// Deliberately not `MAX(updated_at, now)`: if the clock was ahead and has been
+/// corrected, the old value is in the future and would pin the conversation above
+/// newer activity until the clock caught up.
+///
+/// Writing to a conversation must not move it down in the sidebar either. If its old
+/// value is later than now, it therefore stays just above the next conversation that
+/// sorted below it (pinned and unpinned ones are listed apart), and gets the current
+/// time as soon as that is enough. Conversations above it are ignored, so one that is
+/// dated far ahead does not pull the others with it.
+pub(super) fn bump_updated_at(conn: &Connection, id: ConversationId) -> StoreResult<DateTime<Utc>> {
+    let updated_at = conn
+        .prepare_cached(
+            "UPDATE conversations SET updated_at = CASE
+                 WHEN updated_at <= ?2 THEN ?2
+                 ELSE MAX(?2, 1 + COALESCE((
+                     SELECT MAX(other.updated_at) FROM conversations AS other
+                     WHERE other.pinned = conversations.pinned
+                       AND other.updated_at <= conversations.updated_at
+                       AND other.id <> conversations.id
+                 ), 0))
+             END
+             WHERE id = ?1
+             RETURNING updated_at",
+        )?
+        .query_row(params![id.to_string(), to_micros(Utc::now())], |r| r.get(0))?;
+    from_micros("conversation updated_at", updated_at)
 }
 
 pub(super) fn expect_one(

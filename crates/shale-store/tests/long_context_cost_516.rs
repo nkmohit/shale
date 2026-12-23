@@ -119,28 +119,28 @@ fn stored_tool_loops_cost_the_same_as_the_message_itself() {
 }
 
 /// One summary and one deletion price every message by its own date and prompt length:
-/// Gemini 3.8 Flash doubles on 2027-01-01, and GPT-6.2 Sol costs more above 272k tokens.
+/// Gemini Carbon doubles on 2026-12-01, and GPT-6.2 Sol costs more above 272k tokens.
 #[test]
 fn date_and_prompt_length_both_decide_the_stored_price() {
     let (store, conversation) = open_store();
-    let change = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
+    let change = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
     let before = change - Duration::microseconds(1);
     let mut messages = Vec::new();
     let mut expected = 0.0;
     for (provider, model, input_tokens, created_at, usd) in [
         (
             ProviderKind::Google,
-            "gemini-3.8-flash",
+            "gemini-4-carbon",
             1_000_000,
             before,
-            0.7875,
+            2.10,
         ),
         (
             ProviderKind::Google,
-            "gemini-3.8-flash",
+            "gemini-4-carbon",
             1_000_000,
             change,
-            1.575,
+            4.20,
         ),
         (ProviderKind::OpenAi, "gpt-6.2-sol", 272_000, before, 0.644),
         (
@@ -168,7 +168,7 @@ fn date_and_prompt_length_both_decide_the_stored_price() {
     store.insert_messages(&messages).unwrap();
 
     assert_usd(total_since(&store, None), expected);
-    assert_usd(total_since(&store, Some(change)), 1.575 + 0.644 + 1.238004);
+    assert_usd(total_since(&store, Some(change)), 4.20 + 0.644 + 1.238004);
     store.delete_conversation(conversation).unwrap();
     assert_usd(total_since(&store, None), expected);
 }

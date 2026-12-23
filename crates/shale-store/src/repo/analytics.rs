@@ -21,8 +21,10 @@ impl Store {
     /// compaction, including those whose conversation has since been deleted.
     ///
     /// Entries with a recorded `cost_usd` use it; the rest are priced one by one with
-    /// [`shale_core::pricing_for_model_at`] at the rates in effect when they occurred. Models without known pricing contribute tokens and increment
-    /// `unpriced_requests` instead of silently counting as `$0.00`.
+    /// [`shale_core::pricing_for_model_at`] at the rates in effect when they occurred, or at
+    /// today's rates if they are dated in the future (see
+    /// [`shale_core::Message::estimated_cost_usd`]). Models without known pricing contribute
+    /// tokens and increment `unpriced_requests` instead of silently counting as `$0.00`.
     pub fn compute_cost_summary(&self) -> StoreResult<CostSummary> {
         self.compute_cost_summary_since(None)
     }
@@ -34,7 +36,7 @@ impl Store {
         period: CostPeriod,
         now: DateTime<Utc>,
     ) -> StoreResult<CostSummary> {
-        self.compute_cost_summary_since(period.since(now))
+        self.compute_cost_summary_as_of(period.since(now), now)
     }
 
     /// Aggregates request counts, token usage, and USD cost per provider/model
@@ -44,7 +46,17 @@ impl Store {
         &self,
         since: Option<DateTime<Utc>>,
     ) -> StoreResult<CostSummary> {
-        let price_changes = pricing_change_instants();
+        self.compute_cost_summary_as_of(since, Utc::now())
+    }
+
+    fn compute_cost_summary_as_of(
+        &self,
+        since: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> StoreResult<CostSummary> {
+        // Without the changes still to come, usage dated in the future gets today's rates.
+        let mut price_changes = pricing_change_instants();
+        price_changes.retain(|&change| change <= now);
         self.with_read_conn(|conn| {
             let mut acc: HashMap<(ProviderKind, String), (u64, u64, TokenUsage, f64)> =
                 HashMap::new();
@@ -82,7 +94,8 @@ impl Store {
                 };
                 let requests = count(7)?;
                 let at = DateTime::from_timestamp_micros(row.get(8)?)
-                    .unwrap_or(DateTime::<Utc>::MIN_UTC);
+                    .unwrap_or(DateTime::<Utc>::MIN_UTC)
+                    .min(now);
                 let cost = row.get::<_, Option<f64>>(9)?.or_else(|| {
                     let period = price_changes.partition_point(|change| *change <= at);
                     prices
