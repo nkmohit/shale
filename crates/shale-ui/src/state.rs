@@ -27,7 +27,7 @@ use shale_core::{
     ToolCallId, ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog,
     builtin_presets, calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
     estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
-    extract_tree_artifacts, is_builtin_theme_name,
+    extract_tree_artifacts, fold_for_match, is_builtin_theme_name, normalize_lowercase_char,
 };
 
 pub use shale_core::SendMode;
@@ -1716,6 +1716,13 @@ impl ArtifactPaneState {
     }
 }
 
+/// Names of one indexed file, folded with [`fold_for_match`] for `@` mention filtering.
+#[derive(Debug, Clone)]
+struct IndexedFileMatchKeys {
+    relative_path: String,
+    folder_name: String,
+}
+
 /// Complete presentation state for [`crate::ShaleRootView`].
 #[derive(Debug, Clone)]
 pub struct ShaleUiState {
@@ -1745,7 +1752,12 @@ pub struct ShaleUiState {
     pub mention_menu_open: bool,
     pub mention_trigger: Option<MentionTrigger>,
     pub mention_selected: usize,
-    pub indexed_files: Vec<IndexedFileEntry>,
+    /// Written only by the [`CoreEvent::IndexedFilesLoaded`] reducer, which keeps
+    /// `indexed_file_match_keys` in step.
+    pub(crate) indexed_files: Vec<IndexedFileEntry>,
+    /// Folded names of `indexed_files`, index for index, computed once per load because
+    /// [`Self::mention_entries`] runs on every composer render.
+    indexed_file_match_keys: Vec<IndexedFileMatchKeys>,
     pub knowledge_preview_hits: Vec<KnowledgePreviewHit>,
     pub pending_url_fetches: Vec<String>,
     pub preview_attachment_id: Option<AttachmentId>,
@@ -1935,6 +1947,7 @@ impl Default for ShaleUiState {
             mention_trigger: None,
             mention_selected: 0,
             indexed_files: Vec::new(),
+            indexed_file_match_keys: Vec::new(),
             knowledge_preview_hits: Vec::new(),
             pending_url_fetches: Vec::new(),
             preview_attachment_id: None,
@@ -3567,6 +3580,13 @@ impl ShaleUiState {
                 }
             }
             CoreEvent::IndexedFilesLoaded { files } => {
+                self.indexed_file_match_keys = files
+                    .iter()
+                    .map(|file| IndexedFileMatchKeys {
+                        relative_path: fold_for_match(&file.relative_path),
+                        folder_name: fold_for_match(&file.folder_name),
+                    })
+                    .collect();
                 self.indexed_files = files;
             }
             CoreEvent::ContextAttachmentReady {
@@ -4324,39 +4344,28 @@ impl ShaleUiState {
         let Some(trigger) = self.mention_trigger.as_ref() else {
             return Vec::new();
         };
-        let filter_lower = trigger.filter.trim().to_ascii_lowercase();
+        let filter_key = fold_for_match(trigger.filter.trim());
 
         match trigger.category {
             None => {
                 let mut entries: Vec<MentionEntry> = MentionCategory::ALL
                     .into_iter()
                     .filter(|cat| {
-                        filter_lower.is_empty()
-                            || cat.keyword().contains(&filter_lower)
-                            || cat
-                                .description()
-                                .to_ascii_lowercase()
-                                .contains(&filter_lower)
+                        filter_key.is_empty()
+                            || cat.keyword().contains(&filter_key)
+                            || cat.description().to_ascii_lowercase().contains(&filter_key)
                     })
                     .map(MentionEntry::SelectCategory)
                     .collect();
 
-                if !filter_lower.is_empty() {
-                    for file in self
-                        .indexed_files
-                        .iter()
-                        .filter(|f| {
-                            f.relative_path.to_ascii_lowercase().contains(&filter_lower)
-                                || f.folder_name.to_ascii_lowercase().contains(&filter_lower)
-                        })
-                        .take(6)
-                    {
+                if !filter_key.is_empty() {
+                    for file in self.indexed_files_matching(&filter_key).take(6) {
                         entries.push(MentionEntry::AttachIndexedFile(file.clone()));
                     }
                     for folder in self
                         .knowledge_folders
                         .iter()
-                        .filter(|f| f.name.to_ascii_lowercase().contains(&filter_lower))
+                        .filter(|f| fold_for_match(&f.name).contains(&filter_key))
                         .take(4)
                     {
                         entries.push(MentionEntry::AttachKnowledgeFolder {
@@ -4371,13 +4380,7 @@ impl ShaleUiState {
             }
             Some(MentionCategory::File) => {
                 let mut entries: Vec<MentionEntry> = self
-                    .indexed_files
-                    .iter()
-                    .filter(|f| {
-                        filter_lower.is_empty()
-                            || f.relative_path.to_ascii_lowercase().contains(&filter_lower)
-                            || f.folder_name.to_ascii_lowercase().contains(&filter_lower)
-                    })
+                    .indexed_files_matching(&filter_key)
                     .take(8)
                     .cloned()
                     .map(MentionEntry::AttachIndexedFile)
@@ -4390,9 +4393,9 @@ impl ShaleUiState {
                     .knowledge_folders
                     .iter()
                     .filter(|f| {
-                        filter_lower.is_empty()
-                            || f.name.to_ascii_lowercase().contains(&filter_lower)
-                            || f.path.to_ascii_lowercase().contains(&filter_lower)
+                        filter_key.is_empty()
+                            || fold_for_match(&f.name).contains(&filter_key)
+                            || fold_for_match(&f.path).contains(&filter_key)
                     })
                     .take(8)
                     .map(|f| MentionEntry::AttachKnowledgeFolder {
@@ -4424,6 +4427,21 @@ impl ShaleUiState {
                 vec![MentionEntry::FetchUrl(url)]
             }
         }
+    }
+
+    /// Iterates indexed files whose relative path or folder name contains `filter_key`,
+    /// which must already be folded with [`fold_for_match`]. An empty key matches every file.
+    fn indexed_files_matching<'a>(
+        &'a self,
+        filter_key: &'a str,
+    ) -> impl Iterator<Item = &'a IndexedFileEntry> {
+        self.indexed_files
+            .iter()
+            .zip(&self.indexed_file_match_keys)
+            .filter(move |(_, keys)| {
+                keys.relative_path.contains(filter_key) || keys.folder_name.contains(filter_key)
+            })
+            .map(|(file, _)| file)
     }
 
     /// Cycles the model assigned to an Arena column through the loaded model catalog.
@@ -6062,13 +6080,6 @@ pub fn word_count(text: &str) -> usize {
     text.split_whitespace().count()
 }
 
-/// Normalizes Greek final sigma (`'ς'`, U+03C2) to standard lowercase sigma (`'σ'`, U+03C3)
-/// so `"ΟΔΟΣ"`, `"οδος"`, and `"οδοσ"` all match each other under per-character lowercasing.
-#[inline]
-fn normalize_lowercase_char(c: char) -> char {
-    if c == 'ς' { 'σ' } else { c }
-}
-
 /// Lowercases a trimmed search query consistently per character (matching the haystack
 /// lowercasing path) with Greek final-sigma normalization (`ς` → `σ`).
 fn lowercase_find_needle(trimmed_query: &str) -> String {
@@ -7163,6 +7174,63 @@ mod tests {
             supports_reasoning: false,
             pricing: None,
         }
+    }
+
+    fn mention_names(state: &mut ShaleUiState, draft: &str) -> Vec<String> {
+        state.mention_trigger = shale_core::parse_mention_trigger(draft, draft.len());
+        state
+            .mention_entries()
+            .into_iter()
+            .filter_map(|entry| match entry {
+                MentionEntry::AttachIndexedFile(file) => Some(file.relative_path),
+                MentionEntry::AttachKnowledgeFolder { name, .. } => Some(name),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mention_entries_ignore_unicode_case_and_normalization_form() {
+        let mut state = ShaleUiState::default();
+        let file = |relative_path: &str| IndexedFileEntry {
+            folder_id: "docs".into(),
+            folder_name: "Über".into(),
+            relative_path: relative_path.into(),
+            absolute_path: format!("docs/{relative_path}"),
+            size_bytes: 1,
+        };
+        state.apply_core_event(CoreEvent::IndexedFilesLoaded {
+            files: vec![
+                file("Résumé.md"),
+                file("cafe\u{301}.md"),
+                file("ОТЧЁТ.md"),
+                file("plain.md"),
+            ],
+        });
+        state.knowledge_folders = vec![KnowledgeFolder {
+            id: "docs".into(),
+            name: "U\u{308}ber".into(),
+            path: "docs".into(),
+            indexed_files: 4,
+            chunk_count: 4,
+            enabled: true,
+        }];
+
+        assert_eq!(mention_names(&mut state, "@file résumé"), ["Résumé.md"]);
+        assert_eq!(mention_names(&mut state, "@file café"), ["cafe\u{301}.md"]);
+        assert_eq!(mention_names(&mut state, "@file отчёт"), ["ОТЧЁТ.md"]);
+        assert_eq!(mention_names(&mut state, "@résumé"), ["Résumé.md"]);
+        assert_eq!(mention_names(&mut state, "@file über").len(), 4);
+        assert_eq!(mention_names(&mut state, "@file").len(), 4);
+        assert_eq!(mention_names(&mut state, "@folder über"), ["U\u{308}ber"]);
+        assert!(mention_names(&mut state, "@folder uber").is_empty());
+
+        // A reload replaces the cached keys together with the files.
+        state.apply_core_event(CoreEvent::IndexedFilesLoaded {
+            files: vec![file("Ärger.md")],
+        });
+        assert_eq!(mention_names(&mut state, "@file ärger"), ["Ärger.md"]);
+        assert!(mention_names(&mut state, "@file résumé").is_empty());
     }
 
     #[test]
