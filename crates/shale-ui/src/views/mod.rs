@@ -419,7 +419,7 @@ impl ShaleRootView {
         });
         let web_search_key_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Enter API key (stored in OS keychain)")
+                .placeholder("Enter API key")
                 .masked(true)
         });
         let import_path_input = cx.new(|cx| {

@@ -285,6 +285,7 @@ pub(super) async fn execute_round_tool_calls(
         record.round_index = Some(round_index);
         record.round_content_start = Some(round_content_start);
         record.round_content_end = Some(round_content_end);
+        record.destination = builtin_web.and_then(|web| web.destination(&record.tool_name));
 
         match state
             .mcp

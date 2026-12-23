@@ -1813,6 +1813,24 @@ fn render_tool_call_card(
                         .whitespace_normal()
                         .child(size_label),
                 );
+            if let Some(destination) = &tc.destination {
+                let text = format!(
+                    "Sends this query to {}.",
+                    approval_args::visible_label(destination)
+                );
+                block = block.child(
+                    div()
+                        .id(("mcp-destination", row_ix * 16 + tc_idx))
+                        .test_support()
+                        .aria_label(text.clone())
+                        .w_full()
+                        .min_w_0()
+                        .text_size(px(11.5))
+                        .text_color(p.foreground)
+                        .whitespace_normal()
+                        .child(text),
+                );
+            }
             if let Some(note) = hidden_label.clone() {
                 block = block.child(approval_note(hidden_id, note, p, mono.clone()));
             }

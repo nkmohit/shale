@@ -261,6 +261,14 @@ impl WebTurn {
         }
     }
 
+    /// Search service that will receive a call to `tool_name`, for the approval card.
+    /// `None` for `web_fetch`, whose destination is the address in its arguments.
+    pub(super) fn destination(&self, tool_name: &str) -> Option<String> {
+        (tool_name == WEB_SEARCH_TOOL)
+            .then(|| self.search.as_ref().map(WebSearchClient::destination))
+            .flatten()
+    }
+
     /// Runs an approved built-in tool call.
     pub(super) async fn execute(
         &self,

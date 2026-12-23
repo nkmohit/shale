@@ -979,6 +979,18 @@ fn web_search_toggle_backend_key_and_citation_flow(cx: &mut TestAppContext) {
         let brave = shale_core::WebSearchBackend::Brave;
         window.click(("settings-web-search-backend", brave as usize), cx);
         window.render_frame(cx);
+        let storage_hint = |window: &mut gpui_kit::Window| {
+            let hint = window.find("settings-web-search-key-storage");
+            hint.label().unwrap_or_default().to_string()
+        };
+        assert!(storage_hint(window).contains("stored in the OS keychain"));
+        view.update(cx, |v, cx| {
+            v.state_mut().secret_store_volatile = true;
+            v.state_mut().web_search_keys = vec![brave];
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(storage_hint(window).contains("this session only"));
         let key_input = view.read(cx).web_search_key_input().clone();
         key_input.update(cx, |s, cx| s.set_value("brave-test-key", window, cx));
         window.render_frame(cx);

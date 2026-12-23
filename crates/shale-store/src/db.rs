@@ -463,6 +463,13 @@ const SEED_PRESETS_FLAG: &str = "seed.builtin_presets.v1";
 const SEED_PROVIDERS_FLAG: &str = "seed.default_providers.v1";
 /// Setting flag recording that built-in `/` prompt templates were seeded once.
 const SEED_PROMPT_TEMPLATES_FLAG: &str = "seed.prompt_templates.v1";
+/// Setting flag recording that the seeded "Local Private" text was corrected once.
+const LOCAL_PRIVATE_TEXT_FLAG: &str = "seed.local_private_text.v2";
+/// "Local Private" text seeded by earlier versions. It promised offline use, which
+/// is wrong while web search is on.
+const OLD_LOCAL_PRIVATE_DESCRIPTION: &str =
+    "100% offline assistant running against a local Ollama model.";
+const OLD_LOCAL_PRIVATE_PROMPT: &str = "You are a fast, private, local assistant running completely offline. Keep answers concise, practical, and directly actionable.";
 
 /// Handle to the local Shale database.
 ///
@@ -708,8 +715,37 @@ impl Store {
                 crate::repo::set_setting_tx(tx, SEED_PROMPT_TEMPLATES_FLAG, "1")
             })?;
         }
+        if self.get_setting(LOCAL_PRIVATE_TEXT_FLAG)?.is_none() {
+            self.with_tx(correct_local_private_text)?;
+        }
         Ok(())
     }
+}
+
+/// Replaces the old "Local Private" text in databases seeded by earlier versions.
+/// Text that the user changed is kept.
+fn correct_local_private_text(tx: &rusqlite::Transaction<'_>) -> StoreResult<()> {
+    for current in shale_core::builtin_presets() {
+        for (field, old, new) in [
+            (
+                "$.description",
+                OLD_LOCAL_PRIVATE_DESCRIPTION,
+                &current.description,
+            ),
+            (
+                "$.system_prompt",
+                OLD_LOCAL_PRIVATE_PROMPT,
+                &current.system_prompt,
+            ),
+        ] {
+            tx.execute(
+                "UPDATE presets SET data_json = json_set(data_json, ?1, ?2)
+                 WHERE id = ?3 AND json_extract(data_json, ?1) = ?4",
+                rusqlite::params![field, new, current.id.to_string(), old],
+            )?;
+        }
+    }
+    crate::repo::set_setting_tx(tx, LOCAL_PRIVATE_TEXT_FLAG, "1")
 }
 
 #[cfg(test)]
@@ -916,6 +952,37 @@ mod tests {
         // Delete removes it cleanly.
         assert!(store.delete_prompt_template("/standup").unwrap());
         assert!(store.get_prompt_template("/standup").is_err());
+    }
+
+    #[test]
+    fn local_private_offline_claim_is_corrected_once_and_user_text_is_kept() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("shale.db");
+        let open = || Store::open(&path, Arc::new(MemorySecretStore::new())).unwrap();
+        let builtin = shale_core::builtin_presets()
+            .into_iter()
+            .find(|p| p.name == "Local Private")
+            .unwrap();
+
+        let store = open();
+        let mut old = builtin.clone();
+        old.description = super::OLD_LOCAL_PRIVATE_DESCRIPTION.into();
+        old.system_prompt = "My own prompt".into();
+        store.upsert_preset(&old).unwrap();
+        store
+            .with_tx(|tx| {
+                tx.execute(
+                    "DELETE FROM app_settings WHERE key = ?1",
+                    [super::LOCAL_PRIVATE_TEXT_FLAG],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+
+        let corrected = open().get_preset(builtin.id).unwrap();
+        assert_eq!(corrected.description, builtin.description);
+        assert_eq!(corrected.system_prompt, "My own prompt");
     }
 
     #[test]

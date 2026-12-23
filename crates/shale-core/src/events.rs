@@ -672,7 +672,7 @@ pub enum AppCommand {
         provider: ProviderKind,
         account: String,
     },
-    /// Stores a web search backend API key in the OS keychain.
+    /// Stores a web search backend API key in the secret store (OS keychain, or memory for this session when it is unavailable).
     SaveWebSearchKey {
         backend: WebSearchBackend,
         api_key: SecretKey,
@@ -928,7 +928,7 @@ pub enum CoreEvent {
         chunks_indexed: usize,
         elapsed_ms: u64,
     },
-    /// Search backends that currently have an API key in the keychain.
+    /// Search backends that currently have a stored API key.
     WebSearchKeysUpdated { configured: Vec<WebSearchBackend> },
     /// Complete list of knowledge and web citations for an assistant message,
     /// replacing any list sent earlier for the same message.

@@ -91,7 +91,7 @@ If you run Open WebUI locally for Ollama, vLLM, or LiteLLM and want a single nat
    - **LiteLLM, or a runtime on a non-default port**: Enter its endpoint (e.g., `http://127.0.0.1:4000/v1`) in the **OpenAI-Compatible** card in **Settings → Providers**.
 3. **Replace Open WebUI Documents / RAG Collections**:
    - Register the underlying local directories in **Settings → Data → Local Knowledge Base (RAG)** (see [Local Folder Knowledge Base](KNOWLEDGE.md)). Incremental 128-bit FNV-1a hashing re-indexes only modified files, and hybrid BM25 + 256-dim `i8` RRF search runs directly in SQLite WAL.
-4. **Modelfile System Prompts → Assistant Presets**: Copy workspace prompts and sampling parameters (`temperature`, `top_p`, `max_tokens`) into `AssistantPreset` profiles; use `⌘5` / `Ctrl+5` (**Local Private**) for instant 100% offline Ollama sessions.
+4. **Modelfile System Prompts → Assistant Presets**: Copy workspace prompts and sampling parameters (`temperature`, `top_p`, `max_tokens`) into `AssistantPreset` profiles; use `⌘5` / `Ctrl+5` (**Local Private**) for instant local Ollama sessions (offline while web search and remote MCP servers are off).
 5. **Keep Credentials Out of `.env` Files**: Move cloud API keys from Open WebUI's Docker environment variables into Shale's OS Keychain (`Settings → Providers`).
 
 ---

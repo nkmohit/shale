@@ -11,7 +11,19 @@ Shale can offer web tools to any model that supports tool calls, without an MCP 
 
 Both tools go through the same [approval gate](MCP.md#explicit-approve--deny-gate) as MCP tools: every call waits for your approval unless you grant `Always allow` for that tool. To withdraw that grant, use **Ask every time** in the Web Search settings card. Outputs count against the same model-facing tool-output budget. Pages the model read or found appear as `[1]` citation pills and in the `Sources` drawer. Numbers continue after the web sources of earlier messages in the chat.
 
+> **Warning:** Think twice before you grant `Always allow` to `web_fetch`. Text on a hostile page can lead the model to request an address that contains parts of your chat. Without the approval step, that request is sent and you see it only afterwards.
+
 The server id `shale_web` is reserved for these tools. An MCP server configured with that id cannot connect.
+
+## What Leaves Your Computer
+
+These tools go online even when the model itself runs locally, including with the **Local Private** preset.
+
+- `web_search` sends the query, which the model writes from the chat, to the selected search service. The approval card names that service.
+- `web_fetch` connects directly from your computer to the address on the approval card, and to any public address it redirects to.
+- Provider search (below) runs on Anthropic's servers.
+
+Turn web search off to keep a local model offline.
 
 ## Search Backends
 
@@ -22,7 +34,7 @@ The server id `shale_web` is reserved for these tools. An MCP server configured 
 | Tavily | API key |
 | Kagi | API key |
 
-API keys are stored only in the OS keychain (accounts `web-search:brave`, `web-search:tavily`, and `web-search:kagi`) and sent only in request headers. They are never written to SQLite or included in events.
+API keys are stored in the OS keychain (accounts `web-search:brave`, `web-search:tavily`, and `web-search:kagi`) and sent only in request headers. If the keychain is unavailable, for example on Linux without a Secret Service, a key is kept only in memory for this session and is lost when Shale quits. The settings card says so. They are never written to SQLite or included in events.
 
 If web search is on but the selected backend is not configured, Shale shows a warning and offers only `web_fetch`. If the selected model does not support tools, Shale shows a warning and sends the message without web tools.
 

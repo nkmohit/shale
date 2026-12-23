@@ -413,6 +413,11 @@ async fn web_tools_follow_the_toggle_approval_gate_ssrf_guard_and_key_hygiene() 
             })
             .await;
         assert_eq!(call.tool_name, expected_tool);
+        assert_eq!(
+            call.destination.as_deref(),
+            (expected_tool == "web_search").then_some("Brave"),
+            "the approval card must name the search service"
+        );
         if expected_tool == "web_search" {
             assert_eq!(
                 paths(&log),

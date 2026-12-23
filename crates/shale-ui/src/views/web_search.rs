@@ -20,9 +20,23 @@ use crate::views::{ShaleRootView, keyed_focus_handle};
 /// Explains what the composer toggle does, including who pays and who approves.
 fn web_toggle_hint(provider_search: bool) -> &'static str {
     if provider_search {
-        "Provider search is on: Claude 4.5 and later search through Anthropic. Anthropic bills each search and runs it without asking you. Turn it off in Settings → MCP Servers → Web Search."
+        "Provider search is on: Claude 4.5 and later search through Anthropic. Anthropic bills each search and runs it without asking you. Shale's cost figures do not include these charges. Turn it off in Settings → MCP Servers → Web Search."
     } else {
         "Lets the model search the web and open pages. Each call asks for your approval unless you chose Always allow."
+    }
+}
+
+/// Says where the selected service's API key is, or would be, kept.
+fn key_storage_hint(has_key: bool, session_only: bool) -> &'static str {
+    match (has_key, session_only) {
+        (true, false) => "API key stored in the OS keychain.",
+        (true, true) => {
+            "API key kept in memory for this session only. The OS keychain is unavailable, so the key is lost when Shale quits."
+        }
+        (false, false) => "No API key stored yet. It will be stored in the OS keychain.",
+        (false, true) => {
+            "No API key stored yet. The OS keychain is unavailable, so a key is kept for this session only."
+        }
     }
 }
 
@@ -281,15 +295,20 @@ impl ShaleRootView {
                     }),
             )
             .when(needs_key, |card| {
+                let session_only = self.state.secret_store_volatile;
+                let hint = key_storage_hint(has_key, session_only);
                 card.child(
                     div()
+                        .id("settings-web-search-key-storage")
+                        .test_support()
+                        .aria_label(hint)
                         .text_size(px(11.5))
-                        .text_color(p.muted_foreground)
-                        .child(if has_key {
-                            "API key stored in the OS keychain."
+                        .text_color(if session_only {
+                            p.warning
                         } else {
-                            "No API key stored yet."
-                        }),
+                            p.muted_foreground
+                        })
+                        .child(hint),
                 )
             })
             .children(granted_tools)
@@ -328,6 +347,7 @@ mod tests {
     fn toggle_hint_says_when_searches_are_billed_and_unapproved() {
         let provider = web_toggle_hint(true);
         assert!(provider.contains("bills each search") && provider.contains("without asking"));
+        assert!(provider.contains("cost figures do not include"));
         assert!(web_toggle_hint(false).contains("asks for your approval"));
     }
 }

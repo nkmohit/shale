@@ -1855,7 +1855,7 @@ pub struct ShaleUiState {
     pub knowledge_rag_enabled: bool,
     pub knowledge_embeddings: shale_core::KnowledgeEmbeddingConfig,
     pub web_search: shale_core::WebSearchConfig,
-    /// Search backends with an API key in the keychain.
+    /// Search backends with a stored API key.
     pub web_search_keys: Vec<shale_core::WebSearchBackend>,
     pub knowledge_folders: Vec<KnowledgeFolder>,
     pub message_citations: HashMap<MessageId, Vec<KnowledgeCitation>>,

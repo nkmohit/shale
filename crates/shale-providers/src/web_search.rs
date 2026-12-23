@@ -92,6 +92,20 @@ impl WebSearchClient {
         })
     }
 
+    /// Names the service that receives the queries. A SearXNG instance is shown with
+    /// its host, because anyone can run one.
+    #[must_use]
+    pub fn destination(&self) -> String {
+        let label = self.backend.label();
+        let host = Url::parse(&self.base_url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned));
+        match (self.backend, host) {
+            (WebSearchBackend::Searxng, Some(host)) => format!("{label} ({host})"),
+            _ => label.to_owned(),
+        }
+    }
+
     /// Runs one search and returns at most `max_results` (capped at
     /// [`MAX_WEB_SEARCH_RESULTS`]) HTTP(S) results.
     ///
