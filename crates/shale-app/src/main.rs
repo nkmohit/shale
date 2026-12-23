@@ -38,7 +38,10 @@ use shale_app::{
 use shale_core::{AppCommand, ConversationId, CoreEvent, SecretStore};
 use shale_store::Store;
 use shale_store::secrets::DeferredSecretStore;
-use shale_ui::{CommandCallback, NewWindowCallback, apply_shale_dark, register_keybindings};
+use shale_ui::{
+    CommandCallback, NativeLatencyBenchConfig, NewWindowCallback, apply_shale_dark,
+    register_keybindings,
+};
 use tokio::sync::{broadcast, mpsc, watch};
 
 #[cfg(unix)]
@@ -199,6 +202,7 @@ struct PreparedApp {
     location_notices: Vec<DatabaseLocationNotice>,
     folder_warning: Option<String>,
     bench_ready_file: Option<PathBuf>,
+    bench_latency: Option<(PathBuf, NativeLatencyBenchConfig)>,
     event_broadcaster: broadcast::Sender<CoreEvent>,
     primary_event_rx: mpsc::UnboundedReceiver<CoreEvent>,
     new_window_rx: mpsc::UnboundedReceiver<Option<ConversationId>>,
@@ -284,6 +288,17 @@ impl PreparedApp {
         let rss_update_rx = engine_handle.subscribe_rss();
         let quick_ask = config.quick_ask;
         let bench_ready_file = bench_ready_file_path(std::env::var_os(SHALE_BENCH_READY_FILE_ENV));
+        let bench_latency = if let Some(out_path) = shale_app::resolve_bench_latency_out(
+            config.bench_latency_out.as_deref(),
+            std::env::var_os(shale_app::BENCH_LATENCY_OUT_ENV),
+        ) {
+            let raw_cfg = std::env::var(shale_app::BENCH_LATENCY_CONFIG_ENV).ok();
+            let latency_cfg = shale_app::parse_bench_latency_config(raw_cfg.as_deref())
+                .map_err(|msg| anyhow::anyhow!("{msg}"))?;
+            Some((out_path, latency_cfg))
+        } else {
+            None
+        };
         let integrity_store = Arc::downgrade(&store);
         let integrity_db_path = database.path;
 
@@ -317,6 +332,7 @@ impl PreparedApp {
             location_notices,
             folder_warning,
             bench_ready_file,
+            bench_latency,
             event_broadcaster,
             primary_event_rx,
             new_window_rx,
@@ -388,6 +404,7 @@ impl PreparedApp {
                 location_notices: self.location_notices,
                 folder_warning: self.folder_warning,
                 bench_ready_file: self.bench_ready_file,
+                bench_latency: self.bench_latency,
                 on_command: self.on_command,
                 on_new_window: self.on_new_window,
                 event_rx: self.primary_event_rx,

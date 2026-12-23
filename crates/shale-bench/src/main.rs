@@ -5,7 +5,8 @@
 //! - `shale-bench soak`        — run long-running memory & SQLite WAL stability soak benchmark
 //! - `shale-bench seed`        — export deterministic 1k/10k/100k SQLite, JSON, & ChatGPT datasets
 //! - `shale-bench mock-server` — run standalone OpenAI-compatible SSE server (`80 tok/s` default)
-//! - `shale-bench compare`     — run N cold-launch process-tree RSS/PSS cross-app comparisons
+//! - `shale-bench compare`        — run N cold-launch process-tree RSS/PSS cross-app comparisons
+//! - `shale-bench native-latency` — measure native-window keystroke-to-present & 10k-thread scroll latency
 
 use std::collections::HashMap;
 use std::fs;
@@ -15,12 +16,16 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use shale_bench::{
     AppTargetSpec, CacheDropPolicy, CiRunConfig, CompareConfig, CompareDataset, CompareRunMode,
-    DEFAULT_SEED, EngineSoakConfig, MIN_ENGINE_SOAK_WARMUP, MockFaultInjection, MockServerConfig,
-    SeedConfig, SeedPreset, SoakConfig, compare::apply_target_overrides, export_chatgpt_json,
-    export_portable_json, format_ci_csv, format_ci_markdown, format_compare_csv,
-    format_compare_markdown, format_engine_soak_json, format_engine_soak_markdown,
-    format_soak_json, format_soak_markdown, run_chat_switch_rss_probe, run_ci_suite,
-    run_comparison, run_engine_soak, run_soak_benchmark, run_standalone_mock_server,
+    DEFAULT_SEED, DesktopBudgets, EngineSoakConfig, MIN_CONTINUOUS_SCROLL_FRAMES,
+    MIN_DISCRETE_SCROLL_SAMPLES, MIN_ENGINE_SOAK_WARMUP, MIN_KEYSTROKE_SAMPLES,
+    MIN_THREAD_MESSAGES, MockFaultInjection, MockServerConfig, NativeLatencyHarnessConfig,
+    SCROLL_P50_LIMIT_EXPLANATION, SLOW_RUN_FAILS_EXPLANATION, SeedConfig, SeedPreset, SoakConfig,
+    compare::apply_target_overrides, export_chatgpt_json, export_portable_json, format_ci_csv,
+    format_ci_markdown, format_compare_csv, format_compare_markdown, format_engine_soak_json,
+    format_engine_soak_markdown, format_native_latency_json, format_native_latency_markdown,
+    format_soak_json, format_soak_markdown, load_and_evaluate_capture_file,
+    run_chat_switch_rss_probe, run_ci_suite, run_comparison, run_engine_soak,
+    run_native_latency_benchmark, run_soak_benchmark, run_standalone_mock_server,
     run_working_set_probe, seed_sqlite_database,
 };
 
@@ -48,6 +53,7 @@ async fn main() -> Result<()> {
         "seed" => cmd_seed(&args[1..]),
         "mock-server" => cmd_mock_server(&args[1..]).await,
         "compare" => cmd_compare(&args[1..]),
+        "native-latency" => cmd_native_latency(&args[1..]),
         "working-set-probe" => cmd_working_set_probe(&args[1..]),
         "chat-switch-rss-probe" => cmd_chat_switch_rss_probe(&args[1..]),
         other => bail!("unknown subcommand '{other}'. Run `shale-bench --help` for usage."),
@@ -863,6 +869,143 @@ fn cmd_compare(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn cmd_native_latency(args: &[String]) -> Result<()> {
+    let mut cfg = NativeLatencyHarnessConfig::default();
+    let mut explicit_per_chat: Option<usize> = None;
+    let mut explicit_min_messages: Option<usize> = None;
+    let mut from_capture: Option<PathBuf> = None;
+    let mut out_json: Option<PathBuf> = None;
+    let mut out_md: Option<PathBuf> = None;
+    let mut fail_on_budget = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_native_latency_help();
+                return Ok(());
+            }
+            "--binary" => {
+                cfg.binary_path = Some(PathBuf::from(next_arg(args, &mut i, "--binary")?));
+            }
+            "--db" => {
+                cfg.db_path = Some(PathBuf::from(next_arg(args, &mut i, "--db")?));
+            }
+            "--messages" => {
+                cfg.messages = parse_next_usize(args, &mut i, "--messages")?.max(1);
+            }
+            "--per-chat" => {
+                explicit_per_chat = Some(parse_next_usize(args, &mut i, "--per-chat")?.max(1));
+            }
+            "--min-messages" => {
+                explicit_min_messages =
+                    Some(parse_next_usize(args, &mut i, "--min-messages")?.max(1));
+            }
+            "--seed" => {
+                cfg.seed = parse_u64_radix(next_arg(args, &mut i, "--seed")?)?;
+            }
+            "--keystrokes" => {
+                cfg.probe.keystroke_samples =
+                    parse_next_usize(args, &mut i, "--keystrokes")?.max(1);
+            }
+            "--keystroke-warmup" => {
+                cfg.probe.keystroke_warmup = parse_next_usize(args, &mut i, "--keystroke-warmup")?;
+            }
+            "--discrete-scrolls" => {
+                cfg.probe.discrete_scroll_steps =
+                    parse_next_usize(args, &mut i, "--discrete-scrolls")?.max(1);
+            }
+            "--scroll-warmup" => {
+                cfg.probe.scroll_warmup_steps = parse_next_usize(args, &mut i, "--scroll-warmup")?;
+            }
+            "--continuous-frames" => {
+                cfg.probe.continuous_scroll_frames =
+                    parse_next_usize(args, &mut i, "--continuous-frames")?.max(2);
+            }
+            "--scroll-px" => {
+                cfg.probe.continuous_scroll_px_per_frame =
+                    parse_next_f64(args, &mut i, "--scroll-px")? as f32;
+            }
+            "--discrete-gap-ms" => {
+                cfg.probe.discrete_input_gap_ms =
+                    parse_next_u64(args, &mut i, "--discrete-gap-ms")?;
+            }
+            "--stall-threshold-ms" => {
+                cfg.probe.stall_threshold_ms =
+                    parse_next_f64(args, &mut i, "--stall-threshold-ms")?;
+            }
+            "--timeout-ms" => {
+                cfg.timeout_ms = parse_next_u64(args, &mut i, "--timeout-ms")?.max(1_000);
+            }
+            "--from-capture" => {
+                from_capture = Some(PathBuf::from(next_arg(args, &mut i, "--from-capture")?));
+            }
+            "--out" | "--out-json" => {
+                out_json = Some(PathBuf::from(next_arg(args, &mut i, "--out-json")?));
+            }
+            "--out-md" => {
+                out_md = Some(PathBuf::from(next_arg(args, &mut i, "--out-md")?));
+            }
+            "--fail-on-budget" => {
+                fail_on_budget = true;
+            }
+            unknown => bail!("unknown flag '{unknown}' for `shale-bench native-latency`"),
+        }
+        i += 1;
+    }
+
+    if let Some(per_chat) = explicit_per_chat {
+        cfg.per_chat = per_chat;
+    } else if cfg.db_path.is_none() {
+        cfg.per_chat = cfg.messages;
+    }
+    cfg.probe.min_messages = match explicit_min_messages {
+        Some(min_msgs) => min_msgs,
+        None if cfg.db_path.is_some() => 1,
+        None => cfg.per_chat.min(cfg.messages),
+    };
+
+    let report = if let Some(capture_path) = from_capture {
+        load_and_evaluate_capture_file(&capture_path, DesktopBudgets::default())?
+    } else {
+        run_native_latency_benchmark(&cfg)?
+    };
+
+    let json = format_native_latency_json(&report)?;
+    let markdown = format_native_latency_markdown(&report);
+    println!("{markdown}");
+
+    if let Some(json_path) = out_json {
+        write_file_creating_parent(&json_path, json.as_bytes())?;
+        println!(
+            "Wrote native-latency JSON report to {}",
+            json_path.display()
+        );
+    }
+    if let Some(md_path) = out_md {
+        write_file_creating_parent(&md_path, markdown.as_bytes())?;
+        println!(
+            "Wrote native-latency Markdown report to {}",
+            md_path.display()
+        );
+    }
+
+    if fail_on_budget && !report.evaluation.passed {
+        bail!(
+            "native-latency hardware targets not met ({}): {}",
+            report.evaluation.verdict.label(),
+            [
+                report.evaluation.failure_reasons.as_slice(),
+                report.evaluation.incomplete_reasons.as_slice(),
+            ]
+            .concat()
+            .join("; ")
+        );
+    }
+
+    Ok(())
+}
+
 fn write_file_creating_parent(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -919,11 +1062,12 @@ USAGE:
     shale-bench <SUBCOMMAND> [OPTIONS]
 
 SUBCOMMANDS:
-    ci            Run deterministic CI performance gates & generate BENCHMARKS.md / CSV
-    soak          Run long-running memory & SQLite WAL stability soak benchmark
-    seed          Generate deterministic 1k / 10k / 100k SQLite, JSON, & ChatGPT datasets
-    mock-server   Run standalone OpenAI-compatible mock SSE server (default 80 tok/s)
-    compare       Run N cold launches & walk full child-process tree RSS/PSS across apps
+    ci              Run deterministic CI performance gates & generate BENCHMARKS.md / CSV
+    soak            Run long-running memory & SQLite WAL stability soak benchmark
+    seed            Generate deterministic 1k / 10k / 100k SQLite, JSON, & ChatGPT datasets
+    mock-server     Run standalone OpenAI-compatible mock SSE server (default 80 tok/s)
+    compare         Run N cold launches & walk full child-process tree RSS/PSS across apps
+    native-latency  Measure native-window keystroke-to-present & 10k-thread scroll latency
 
 Run `shale-bench <SUBCOMMAND> --help` for detailed subcommand options."
     );
@@ -1054,5 +1198,50 @@ OPTIONS:
     --strict                    Fail if any requested application binary is not found
     --out <PATH>                Write 13-column per-run comparison CSV
     --out-md <PATH>             Write Markdown disclosure & side-by-side summary report"
+    );
+}
+
+fn print_native_latency_help() {
+    println!(
+        "USAGE:
+    shale-bench native-latency [OPTIONS]
+
+OPTIONS:
+    --binary <PATH>             Explicit path to the `shale` binary (defaults to release build)
+    --db <PATH>                 Existing SQLite database to measure (default: seed fresh 10k thread).
+                                Works on a copy with all saved MCP servers turned off
+    --messages <N>              Total messages to seed when --db is omitted [default: 10000]
+    --per-chat <M>              Messages per conversation when seeding [default: matches --messages]
+    --min-messages <N>          Active thread messages to wait for before measuring
+                                [default: the seeded thread size, or 1 with --db]
+    --seed <U64>                Deterministic PRNG seed for generated SQLite thread
+    --keystrokes <N>            Single-character ordinary keystrokes to measure [default: 20]
+    --keystroke-warmup <N>      Discarded warmup keystrokes before measuring [default: 4]
+    --discrete-scrolls <N>      Discrete one-page scroll inputs to measure [default: 30]
+    --scroll-warmup <N>         Discarded warmup scroll steps before measuring [default: 4]
+    --continuous-frames <N>     Uninterrupted consecutive scroll frames to drive [default: 120]
+    --scroll-px <PX>            Vertical scroll pixels per continuous frame
+                                (another value is not a budget run, never a PASS) [default: 48]
+    --discrete-gap-ms <MS>      Minimum delay between discrete inputs, plus a varying phase offset
+                                (0 = on the display tick, never a PASS) [default: 13]
+    --stall-threshold-ms <MS>   Active continuous-scroll stall threshold in ms
+                                (another value is not a budget run, never a PASS) [default: 12.0]
+    --timeout-ms <MS>           Max wall-clock wait for capture completion [default: 60000]
+    --from-capture <PATH>       Evaluate an existing `SHALE_BENCH_LATENCY_OUT` JSON file offline.
+                                The report describes the capture, not this computer
+    --out, --out-json <PATH>    Write full native-latency JSON report
+    --out-md <PATH>             Write publication-grade Markdown latency & stall report
+    --fail-on-budget            Exit non-zero unless the verdict is PASS (FAIL and INCOMPLETE both fail)
+
+VERDICT:
+    INCOMPLETE below {MIN_THREAD_MESSAGES} messages, when a limit was changed (not a budget run), when the display
+    refresh rate is unknown, and when the system held back frames (window in the background, Low
+    Power Mode, heat).
+    Fewer than {MIN_KEYSTROKE_SAMPLES} keystrokes, {MIN_DISCRETE_SCROLL_SAMPLES} one-page scrolls or {MIN_CONTINUOUS_SCROLL_FRAMES} scroll frames make only that part
+    INCOMPLETE; another part can still be a FAIL.
+    {SLOW_RUN_FAILS_EXPLANATION}
+    Typed text that comes out wrong is a FAIL in every run.
+    The scroll median may be up to 8.5 ms for the 8.3 ms target:
+    {SCROLL_P50_LIMIT_EXPLANATION}"
     );
 }

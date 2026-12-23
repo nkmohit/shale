@@ -24,12 +24,14 @@ use shale_bench::{
     ChatSwitchRssProbeResult, CiBudgets, CiRunConfig, CompareConfig, CompareDataset,
     CompareRunMode, DEFAULT_KNOWLEDGE_BENCH_QUERIES, DEFAULT_KNOWLEDGE_DOC_COUNT, DEFAULT_SEED,
     DesktopBudgets, GateStatus, KnowledgeBenchConfig, MOCK_ARENA_MODELS, MockFaultInjection,
-    MockServerConfig, PortableSeedCorpus, SeedConfig, bench_app_runtime_gates_with_binary,
-    bench_headless_ui_gates, consume_arena_streams, execute_fts5_search, export_chatgpt_json,
-    export_portable_json, format_ci_csv, format_ci_markdown, format_compare_csv,
-    format_compare_markdown, generate_knowledge_corpus, generate_single_branching_tree,
-    open_configured_sqlite, read_self_rss_kb, run_ci_suite, run_comparison, run_knowledge_gate,
-    seed_sqlite_database, spawn_mock_server,
+    MockServerConfig, NativeLatencyHarnessConfig, NativeLatencyReport, PortableSeedCorpus,
+    SeedConfig, bench_app_runtime_gates_with_binary, bench_headless_ui_gates,
+    consume_arena_streams, execute_fts5_search, export_chatgpt_json, export_portable_json,
+    format_ci_csv, format_ci_markdown, format_compare_csv, format_compare_markdown,
+    format_native_latency_json, format_native_latency_markdown, generate_knowledge_corpus,
+    generate_single_branching_tree, load_and_evaluate_capture_file, open_configured_sqlite,
+    read_self_rss_kb, run_ci_suite, run_comparison, run_knowledge_gate,
+    run_native_latency_with_binary, seed_sqlite_database, spawn_mock_server,
 };
 #[cfg(unix)]
 use shale_bench::{LaunchPhase, ProfileDatasetStatus};

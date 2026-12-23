@@ -8,6 +8,7 @@ pub mod engine_soak;
 pub mod hardware;
 pub mod knowledge;
 pub mod mock_server;
+pub mod native_latency;
 pub mod runner;
 pub mod seed;
 pub mod soak;
@@ -47,6 +48,15 @@ pub use mock_server::{
     IncrementalSseParser, MOCK_ARENA_MODELS, MockFaultInjection, MockServerConfig,
     MockServerHandle, compute_token_emit_offsets, consume_arena_streams, expected_response_tokens,
     run_standalone_mock_server, spawn_mock_server,
+};
+pub use native_latency::{
+    DEFAULT_NATIVE_LATENCY_TIMEOUT_MS, MIN_CONTINUOUS_SCROLL_FRAMES, MIN_DISCRETE_SCROLL_SAMPLES,
+    MIN_KEYSTROKE_SAMPLES, MIN_THREAD_MESSAGES, NativeLatencyBudgetEvaluation,
+    NativeLatencyHarnessConfig, NativeLatencyMetrics, NativeLatencyReport, NativeLatencyVerdict,
+    SCROLL_P50_LIMIT_EXPLANATION, SHALE_BENCH_LATENCY_CONFIG_ENV, SHALE_BENCH_LATENCY_OUT_ENV,
+    SHALE_BENCH_READY_FILE_ENV, SLOW_RUN_FAILS_EXPLANATION, evaluate_native_latency_capture,
+    format_native_latency_json, format_native_latency_markdown, load_and_evaluate_capture_file,
+    run_native_latency_benchmark, run_native_latency_with_binary, scroll_p50_limit_ms,
 };
 pub use runner::{
     CiRunConfig, CiSuiteReport, WorkingSetProbeResult, format_ci_csv, format_ci_markdown,

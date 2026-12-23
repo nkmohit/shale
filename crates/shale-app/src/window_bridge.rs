@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 use shale_app::cli::{
     DatabaseLocationNotice, RestoreNotice, StartupNotice, adjust_event_for_secret_status,
-    integrity_check_notification, secret_store_status_event,
+    integrity_check_notification, secret_store_status_event, write_bench_latency_capture,
 };
 use shale_app::{
     APP_ID, DeferredHotkeyDaemon, HotkeyEvent, HotkeyRequest, RssDemandTracker, RssSnapshot,
@@ -25,8 +25,8 @@ use shale_store::secrets::{
     run_throttled_integrity_check_weak,
 };
 use shale_ui::{
-    CommandCallback, NewWindowCallback, RssVisibilityCallback, STANDALONE_QUICK_ASK_MIN_SIZE,
-    ShaleRootView, ShaleUiState,
+    CommandCallback, NativeLatencyBenchConfig, NewWindowCallback, RssVisibilityCallback,
+    STANDALONE_QUICK_ASK_MIN_SIZE, ShaleRootView, ShaleUiState,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -227,6 +227,8 @@ pub(crate) struct PrimaryWindowBridgeConfig {
     /// Shown once when other users can write to the database folder.
     pub(crate) folder_warning: Option<String>,
     pub(crate) bench_ready_file: Option<PathBuf>,
+    /// Opt-in native-window latency probe output path & config (`None` in normal launches).
+    pub(crate) bench_latency: Option<(PathBuf, NativeLatencyBenchConfig)>,
     pub(crate) on_command: CommandCallback,
     pub(crate) on_new_window: NewWindowCallback,
     pub(crate) event_rx: mpsc::UnboundedReceiver<CoreEvent>,
@@ -507,6 +509,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         location_notices,
         folder_warning,
         bench_ready_file,
+        bench_latency,
         on_command,
         on_new_window,
         mut event_rx,
@@ -563,6 +566,13 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         );
     }
 
+    let (bench_done_tx, bench_done_rx) = if bench_latency.is_some() {
+        let (tx, rx) = mpsc::unbounded_channel::<()>();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+
     let options = primary_window_options(quick_ask, cx);
     let primary_rss_slot = (!quick_ask).then(|| rss_coordinator.allocate_slot());
     let primary_rss_cb = primary_rss_slot.map(|slot| rss_coordinator.visibility_callback(slot));
@@ -593,6 +603,31 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
                 }
             });
         }
+        if let Some((out_path, latency_cfg)) = bench_latency {
+            // Ensure the benchmark window is active so GPUI runs at full foreground
+            // display refresh rate rather than inactive-window frame throttling.
+            cx.activate(true);
+            window.activate_window();
+            view.update(cx, |v, cx| {
+                v.attach_native_latency_probe(
+                    latency_cfg,
+                    Arc::new(move |capture| {
+                        if let Err(err) = write_bench_latency_capture(&out_path, &capture) {
+                            tracing::error!(
+                                path = %out_path.display(),
+                                error = %err,
+                                "failed to write native latency capture JSON"
+                            );
+                        }
+                        if let Some(tx) = &bench_done_tx {
+                            let _ = tx.send(());
+                        }
+                    }),
+                    window,
+                    cx,
+                );
+            });
+        }
         if let Some(hotkey_starter) = deferred_hotkey_inline {
             window.on_next_frame(move |_window, app| {
                 app.spawn(async move |_cx| {
@@ -603,6 +638,23 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         }
         view
     });
+
+    if let Some(mut done_rx) = bench_done_rx {
+        let bench_shutdown = Arc::clone(&shutdown);
+        let bench_stop = shutdown.ui_stop_token();
+        cx.spawn(async move |cx| {
+            let completed = tokio::select! {
+                biased;
+                () = bench_stop.cancelled() => false,
+                res = done_rx.recv() => res.is_some(),
+            };
+            if completed {
+                bench_shutdown.begin_shutdown();
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+    }
 
     // Bridge CoreEvents and off-thread keychain probe status into the primary
     // ShaleRootView without blocking the UI thread.

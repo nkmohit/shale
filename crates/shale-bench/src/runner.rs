@@ -1589,7 +1589,7 @@ pub fn format_ci_markdown(report: &CiSuiteReport) -> String {
     );
     let _ = writeln!(
         md,
-        "| 10,000-message GPU scroll frame pacing | `p50 < {:.1} ms` (`p95 < {:.1} ms`) | Not yet measured on hardware GPU (headless GPUI CPU proxy in `gate8a_scroll_10k_frame_pacing`) | Run on hardware Metal/Vulkan display | Seed identical corpus via `shale-bench seed --preset 10k` |",
+        "| 10,000-message GPU scroll frame pacing | `p50 < {:.1} ms` (`p95 < {:.1} ms`) | Not yet measured on hardware GPU (headless GPUI CPU proxy in `gate8a_scroll_10k_frame_pacing`) | Run on hardware Metal/Vulkan/DirectX display | `cargo run --release -p shale-bench -- native-latency --messages 10000 --per-chat 10000 --out-json native_latency.json --out-md native_latency.md` |",
         report.desktop_budgets.scroll_frame_p50_ms, report.desktop_budgets.scroll_frame_p95_ms
     );
     let _ = writeln!(
@@ -1599,7 +1599,7 @@ pub fn format_ci_markdown(report: &CiSuiteReport) -> String {
     );
     let _ = writeln!(
         md,
-        "| Keystroke to glyph | `p95 < {:.1} ms` | Not yet measured on hardware GPU (headless GPUI CPU proxy in `gate8c_keystroke_to_glyph`) | Not yet measured | `cargo run --release -p shale-bench -- ci --fail-on-budget` |",
+        "| Keystroke to glyph | `p95 < {:.1} ms` | Not yet measured on hardware GPU (headless GPUI CPU proxy in `gate8c_keystroke_to_glyph`) | Not yet measured | `cargo run --release -p shale-bench -- native-latency --out-json native_latency.json --out-md native_latency.md` |",
         report.desktop_budgets.keystroke_to_glyph_p95_ms
     );
     let _ = writeln!(
@@ -1622,7 +1622,9 @@ pub fn format_ci_markdown(report: &CiSuiteReport) -> String {
         "cargo run --release -p shale-bench -- mock-server --port 11499 --tps 80 --ttft-ms 120\n\n",
     );
     md.push_str("# 4. Run 20-iteration cold-launch & full process-tree RSS/PSS comparison\n");
-    md.push_str("cargo run --release -p shale-bench -- compare --apps shale,cherry-studio,chatbox --runs 20 --out compare.csv\n");
+    md.push_str("cargo run --release -p shale-bench -- compare --apps shale,cherry-studio,chatbox --runs 20 --out compare.csv\n\n");
+    md.push_str("# 5. Measure native-window keystroke-to-present & 10k-thread scroll presentation latency\n");
+    md.push_str("cargo run --release -p shale-bench -- native-latency --messages 10000 --per-chat 10000 --out-json native_latency.json --out-md native_latency.md\n");
     md.push_str("```\n");
 
     md

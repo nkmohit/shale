@@ -84,7 +84,7 @@ fn describe_failed_launches(launches: &[FailedLaunch], include_output: bool) -> 
 }
 
 /// Reads the last [`APP_LOG_TAIL_LINES`] lines of an app log without loading all of it.
-fn read_log_tail(log_path: &Path) -> std::io::Result<String> {
+pub(crate) fn read_log_tail(log_path: &Path) -> std::io::Result<String> {
     let mut file = File::open(log_path)?;
     let start = file.metadata()?.len().saturating_sub(APP_LOG_TAIL_BYTES);
     file.seek(SeekFrom::Start(start))?;
