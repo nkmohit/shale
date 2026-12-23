@@ -1074,10 +1074,16 @@ fn is_transient_busy(err: &rusqlite::Error) -> bool {
 /// Also registers the SQL function used by the `messages_fts` triggers on
 /// `conn`. A connection that has not been passed here cannot insert messages or
 /// update their content or status.
+///
+/// # Blocking Invariant
+/// Synchronous DDL execution and busy-retry backoff may block the calling
+/// thread. Never call directly on a Tokio multi-threaded async worker thread;
+/// run on a dedicated blocking thread or inside `tokio::task::spawn_blocking`.
 pub fn run(conn: &mut Connection) -> StoreResult<()> {
     const MAX_BUSY_RETRIES: usize = 100;
     const BUSY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(15);
 
+    crate::db::assert_not_tokio_async_worker("migrations::run");
     fts_text::register_sql_function(conn)?;
 
     let latest = latest_version();
@@ -1090,7 +1096,7 @@ pub fn run(conn: &mut Connection) -> StoreResult<()> {
                     if is_transient_busy(&err) && attempt + 1 < MAX_BUSY_RETRIES =>
                 {
                     attempt += 1;
-                    std::thread::sleep(BUSY_BACKOFF);
+                    crate::db::sleep_for_sqlite_retry(BUSY_BACKOFF, "migrations::run");
                 }
                 Err(err) => return Err(err),
             }
@@ -1143,7 +1149,7 @@ pub fn run(conn: &mut Connection) -> StoreResult<()> {
             }
             Err(err) if is_transient_busy(&err) && attempt + 1 < MAX_BUSY_RETRIES => {
                 attempt += 1;
-                std::thread::sleep(BUSY_BACKOFF);
+                crate::db::sleep_for_sqlite_retry(BUSY_BACKOFF, "migrations::run");
             }
             Err(err) => return Err(err.into()),
         }

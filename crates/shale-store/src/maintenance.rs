@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
-use crate::db::{MemoryMapPause, Store, sidecar_path};
+use crate::db::{MemoryMapPause, Store, sidecar_path, sleep_for_sqlite_retry};
 use crate::error::{StoreError, StoreResult};
 use crate::integrity::{IntegrityCheckCancel, is_interrupted_store_error, is_locked_store_error};
 
@@ -480,7 +480,7 @@ fn sqlite_temp_dir() -> PathBuf {
 /// Lets a blocked writer proceed before maintenance takes the connection again.
 fn yield_to_writers(store: &Store) {
     if store.waiting_writers().load(Ordering::SeqCst) > 0 {
-        std::thread::sleep(WRITER_YIELD);
+        sleep_for_sqlite_retry(WRITER_YIELD, "yield_to_writers");
     }
 }
 

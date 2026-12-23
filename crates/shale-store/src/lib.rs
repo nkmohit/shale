@@ -26,6 +26,8 @@ pub mod maintenance;
 pub mod migrations;
 pub mod pdf;
 mod profile;
+#[cfg(test)]
+mod query_plans;
 mod redaction;
 pub mod relocate;
 pub mod repo;

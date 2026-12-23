@@ -618,7 +618,7 @@ fn acquire_move_lock(target: &Path, timeout: Duration) -> StoreResult<File> {
         match file.try_lock() {
             Ok(()) => return Ok(file),
             Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
+                crate::db::sleep_for_sqlite_retry(Duration::from_millis(50), "acquire_move_lock");
             }
             Err(TryLockError::WouldBlock) => {
                 return Err(StoreError::DatabaseMoveInProgress {
