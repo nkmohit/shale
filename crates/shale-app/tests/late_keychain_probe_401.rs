@@ -10,7 +10,7 @@ use std::time::Duration;
 use shale_app::{EngineConfig, ShaleEngine};
 use shale_core::{
     AppCommand, CoreError, CoreEvent, CoreResult, McpServerConfig, McpTransport, NotificationLevel,
-    ProviderConfig, ProviderKind, SecretKey, SecretStore,
+    ProviderConfig, ProviderKind, SecretKey, SecretStore, WebSearchBackend,
 };
 use shale_store::secrets::DeferredSecretStore;
 use shale_store::{MemorySecretStore, Store, StoreError};
@@ -96,6 +96,12 @@ async fn late_keychain_probe_reloads_provider_and_mcp_credentials() {
         keychain
             .set(&provider.keychain_account, &SecretKey::new("sk-saved"))
             .unwrap();
+        keychain
+            .set(
+                WebSearchBackend::Brave.keychain_account().unwrap(),
+                &SecretKey::new("brave-saved"),
+            )
+            .unwrap();
     }
 
     // In this session the probe answers only after its timeout.
@@ -150,6 +156,14 @@ async fn late_keychain_probe_reloads_provider_and_mcp_credentials() {
     })
     .await;
     recv_until(&mut events, |event| is_configured(event) == Some(true)).await;
+    recv_until(&mut events, |event| {
+        matches!(
+            event,
+            CoreEvent::WebSearchKeysUpdated { configured }
+                if configured.contains(&WebSearchBackend::Brave)
+        )
+    })
+    .await;
     tokio::time::timeout(TEST_DEADLINE, async {
         loop {
             let request = mcp_requests.recv().await.expect("endpoint is running");

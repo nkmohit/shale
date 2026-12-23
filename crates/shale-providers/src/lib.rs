@@ -27,6 +27,7 @@ pub mod tool_names;
 pub mod traits;
 pub mod updater;
 pub mod url_context;
+pub mod web_search;
 
 use std::sync::Arc;
 
@@ -78,7 +79,9 @@ pub use sse::{
     MAX_EVENT_BYTES, MAX_LINE_BYTES, SseEvent, SseParser, ThinkSegment, ThinkTagSplitter,
 };
 pub use tool_names::{ToolNameMap, ToolRef, is_valid_wire_name, sanitize_tool_name};
-pub use traits::{ChatRequest, FinishReason, LlmProvider, PartStream, PromptReuse, StreamPart};
+pub use traits::{
+    ChatRequest, FinishReason, LlmProvider, PAUSED_TURN_REASON, PartStream, PromptReuse, StreamPart,
+};
 pub use updater::{
     DEFAULT_GITHUB_RELEASE_URL, MAX_UPDATE_RESPONSE_BYTES, ReleaseUpdateInfo, SemVer, Sha256,
     TARGET_LINUX_X86_64, TARGET_MACOS_ARM64, TARGET_WINDOWS_X86_64, UPDATE_CHECK_TIMEOUT,
@@ -89,6 +92,7 @@ pub use url_context::{
     FetchedUrlContext, MAX_URL_CONTEXT_BYTES, MAX_URL_DOWNLOAD_BYTES, MAX_URL_REDIRECTS,
     URL_CONTEXT_TIMEOUT, fetch_url_context, validate_context_url,
 };
+pub use web_search::{DEFAULT_WEB_SEARCH_RESULTS, MAX_WEB_SEARCH_RESULTS, WebSearchClient};
 
 /// Builds a concrete [`LlmProvider`] for any [`ProviderKind`].
 ///

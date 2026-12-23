@@ -975,3 +975,105 @@ fn long_mcp_error_wraps_below_the_row_and_keeps_its_controls_in_bounds(cx: &mut 
         AppCommand::SetMcpServerEnabled { enabled, .. } if *enabled != was_enabled
     )));
 }
+
+#[gpui_kit::test]
+fn web_search_toggle_backend_key_and_citation_flow(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Chat;
+    assert!(
+        !state.web_search.enabled,
+        "web search must be off by default"
+    );
+    let conversation_id = state.active_tree.as_ref().unwrap().conversation().id;
+    let message_id = state
+        .active_messages()
+        .iter()
+        .find(|m| m.role == shale_core::Role::Assistant)
+        .map(|m| m.id)
+        .unwrap();
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("composer-web-toggle", cx);
+        assert!(view.read(cx).state().web_search.enabled);
+        assert!(
+            !view.read(cx).state().web_search.prefer_native,
+            "the toggle must not opt into billed provider searches"
+        );
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::KnowledgeCitationsLoaded {
+                    conversation_id,
+                    message_id,
+                    citations: vec![shale_core::KnowledgeCitation {
+                        citation_index: 1,
+                        folder_id: shale_core::BUILTIN_WEB_SERVER_ID.into(),
+                        folder_name: "Web".into(),
+                        relative_path: "Example page".into(),
+                        start_line: 1,
+                        end_line: 1,
+                        excerpt: "Snippet".into(),
+                        score: 0.0,
+                        url: Some("https://example.com/a".into()),
+                    }],
+                },
+                window,
+                cx,
+            );
+            assert_eq!(
+                v.state().message_citations[&message_id][0].location(),
+                "Example page"
+            );
+            v.state_mut().mode = AppMode::Settings;
+            v.state_mut().settings_tab = SettingsTab::Mcp;
+            v.state_mut()
+                .always_allow_tools
+                .insert("shale_web::web_fetch".into());
+            cx.notify();
+        });
+        window.render_frame(cx);
+
+        window.click(("settings-web-search-revoke", 1usize), cx);
+        assert!(view.read(cx).state().always_allow_tools.is_empty());
+
+        let brave = shale_core::WebSearchBackend::Brave;
+        window.click(("settings-web-search-backend", brave as usize), cx);
+        window.render_frame(cx);
+        let storage_hint = |window: &mut gpui_kit::Window| {
+            let hint = window.find("settings-web-search-key-storage");
+            hint.label().unwrap_or_default().to_string()
+        };
+        assert!(storage_hint(window).contains("stored in the OS keychain"));
+        view.update(cx, |v, cx| {
+            v.state_mut().secret_store_volatile = true;
+            v.state_mut().web_search_keys = vec![brave];
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(storage_hint(window).contains("this session only"));
+        let key_input = view.read(cx).web_search_key_input().clone();
+        key_input.update(cx, |s, cx| s.set_value("brave-test-key", window, cx));
+        window.render_frame(cx);
+        window.click("settings-web-search-save-btn", cx);
+        assert_eq!(key_input.read(cx).value().as_ref(), "");
+    })
+    .unwrap();
+
+    let commands = commands.lock().unwrap();
+    assert!(commands.iter().any(
+        |c| matches!(c, AppCommand::SavePreferences { preferences } if preferences.web_search.enabled)
+    ));
+    assert!(commands.iter().any(|c| matches!(
+        c,
+        AppCommand::SaveWebSearchKey { backend: shale_core::WebSearchBackend::Brave, api_key }
+            if api_key.expose() == "brave-test-key"
+    )));
+    assert!(!format!("{commands:?}").contains("brave-test-key"));
+    assert!(commands.iter().any(|c| matches!(
+        c,
+        AppCommand::SetToolAlwaysAllow { server_id, tool_name, allowed: false }
+            if server_id == "shale_web" && tool_name == "web_fetch"
+    )));
+}
