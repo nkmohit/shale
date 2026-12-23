@@ -1175,7 +1175,7 @@ impl ShaleRootView {
                 self.emit_command(AppCommand::SetConversationKnowledgeFolder {
                     conversation_id,
                     folder_id,
-                    enabled,
+                    enabled: Some(enabled),
                 });
             }
         }

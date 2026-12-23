@@ -53,7 +53,7 @@ fn overrides_are_isolated_follow_defaults_and_cascade() {
     let second = new_conversation(&store);
 
     store
-        .set_conversation_knowledge_folder(first, &alpha, false)
+        .set_conversation_knowledge_folder(first, &alpha, Some(false))
         .unwrap();
     assert_eq!(retrieved_paths(&store, first), ["beta.md"]);
     assert_eq!(retrieved_paths(&store, second), ["alpha.md", "beta.md"]);
@@ -62,14 +62,23 @@ fn overrides_are_isolated_follow_defaults_and_cascade() {
     // A conversation can use a folder that is off by default.
     store.toggle_knowledge_folder(&beta, false).unwrap();
     store
-        .set_conversation_knowledge_folder(second, &beta, true)
+        .set_conversation_knowledge_folder(second, &beta, Some(true))
         .unwrap();
     assert!(retrieved_paths(&store, first).is_empty());
     assert_eq!(retrieved_paths(&store, second), ["alpha.md", "beta.md"]);
 
-    // Choosing the default again drops the override, so later default changes apply.
+    // A choice equal to the current default is still stored, so a later change of
+    // the default cannot widen what the conversation searches.
     store
-        .set_conversation_knowledge_folder(first, &alpha, true)
+        .set_conversation_knowledge_folder(first, &beta, Some(false))
+        .unwrap();
+    store.toggle_knowledge_folder(&beta, true).unwrap();
+    assert!(retrieved_paths(&store, first).is_empty());
+    store.toggle_knowledge_folder(&beta, false).unwrap();
+
+    // Removing the choice makes later default changes apply again.
+    store
+        .set_conversation_knowledge_folder(first, &alpha, None)
         .unwrap();
     store.toggle_knowledge_folder(&alpha, false).unwrap();
     assert!(retrieved_paths(&store, first).is_empty());
@@ -83,8 +92,8 @@ fn overrides_are_isolated_follow_defaults_and_cascade() {
     // Deleting either side removes its overrides.
     store.delete_conversation(second).unwrap();
     let left = store.list_conversation_knowledge_overrides().unwrap();
-    assert_eq!(left.len(), 1);
-    assert_eq!(left[0].conversation_id, copy);
+    assert_eq!(left.len(), 2);
+    assert!(left.iter().all(|o| o.conversation_id != second));
     store.remove_knowledge_folder(&beta).unwrap();
     assert!(
         store
@@ -94,11 +103,11 @@ fn overrides_are_isolated_follow_defaults_and_cascade() {
     );
 
     assert!(matches!(
-        store.set_conversation_knowledge_folder(ConversationId::new(), &alpha, true),
+        store.set_conversation_knowledge_folder(ConversationId::new(), &alpha, Some(true)),
         Err(StoreError::NotFound { .. })
     ));
     assert!(matches!(
-        store.set_conversation_knowledge_folder(first, "missing", true),
+        store.set_conversation_knowledge_folder(first, "missing", Some(true)),
         Err(StoreError::NotFound { .. })
     ));
 }
@@ -107,38 +116,66 @@ fn overrides_are_isolated_follow_defaults_and_cascade() {
 fn upgraded_conversations_keep_retrieving_from_the_same_folders() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("upgrade.db");
-    let open = || Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap();
-
-    let (conversation_id, beta) = {
-        let store = open();
-        let (_, beta) = index_two_folders(&store, dir.path());
-        store.toggle_knowledge_folder(&beta, false).unwrap();
-        (new_conversation(&store), beta)
-    };
-    // Rewind to the schema before per-conversation overrides existed.
+    let conversation_id = ConversationId::new();
+    // Build the previous schema from the migrations before this one. Rewinding a
+    // current database instead would break as soon as another migration follows.
     {
-        let migration = migrations::MIGRATIONS
-            .iter()
-            .find(|m| m.name == "conversation_knowledge_folders")
-            .unwrap();
         let conn = Connection::open(&db_path).unwrap();
-        conn.execute_batch("DROP TABLE conversation_knowledge_folders;")
-            .unwrap();
-        conn.execute(
-            "DELETE FROM schema_migrations WHERE version >= ?1",
-            params![migration.version],
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (
+                 version    INTEGER PRIMARY KEY NOT NULL,
+                 name       TEXT NOT NULL,
+                 applied_at INTEGER NOT NULL
+             );",
         )
         .unwrap();
+        for m in migrations::MIGRATIONS
+            .iter()
+            .take_while(|m| m.name != "conversation_knowledge_folders")
+        {
+            conn.execute_batch(m.sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, 0)",
+                params![m.version, m.name],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO conversations (id, title, created_at, updated_at) VALUES (?1, 'Chat', 0, 0)",
+            params![conversation_id.to_string()],
+        )
+        .unwrap();
+        for (name, enabled) in [("alpha", true), ("beta", false)] {
+            let folder_dir = dir.path().join(name);
+            fs::create_dir_all(&folder_dir).unwrap();
+            fs::write(
+                folder_dir.join(format!("{name}.md")),
+                format!("SHARED_TOKEN notes from {name}\n"),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO knowledge_folders (id, name, root_path, enabled) VALUES (?1, ?1, ?2, ?3)",
+                params![
+                    name,
+                    fs::canonicalize(&folder_dir).unwrap().to_string_lossy(),
+                    enabled
+                ],
+            )
+            .unwrap();
+        }
     }
 
-    let store = open();
+    let store = Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap();
     assert_eq!(
         store.schema_version().unwrap(),
         migrations::latest_version()
     );
+    for folder_id in ["alpha", "beta"] {
+        store.index_knowledge_folder(folder_id).unwrap();
+    }
     assert_eq!(retrieved_paths(&store, conversation_id), ["alpha.md"]);
     // The folder default still reaches the upgraded conversation, as before.
-    store.toggle_knowledge_folder(&beta, true).unwrap();
+    store.toggle_knowledge_folder("beta", true).unwrap();
     assert_eq!(
         retrieved_paths(&store, conversation_id),
         ["alpha.md", "beta.md"]

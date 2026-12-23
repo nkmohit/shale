@@ -19,9 +19,10 @@ use super::import_export::{
     handle_import_chatgpt, handle_import_external_config,
 };
 use super::knowledge::{
-    handle_add_knowledge_folder, handle_list_indexed_files, handle_reindex_knowledge_folder,
-    handle_remove_knowledge_folder, handle_search_knowledge_preview,
-    handle_set_conversation_knowledge_folder, handle_toggle_knowledge_folder,
+    handle_acknowledge_knowledge_disclosure, handle_add_knowledge_folder,
+    handle_list_indexed_files, handle_reindex_knowledge_folder, handle_remove_knowledge_folder,
+    handle_search_knowledge_preview, handle_set_conversation_knowledge_folder,
+    handle_toggle_knowledge_folder,
 };
 use super::mcp::{
     dispatch_approve_tool_call, dispatch_deny_tool_call, handle_delete_mcp_server,
@@ -520,6 +521,12 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             state.enqueue_conversation_task(conversation_id, async move {
                 handle_set_conversation_knowledge_folder(&s, conversation_id, folder_id, enabled)
                     .await;
+            });
+        }
+        AppCommand::AcknowledgeKnowledgeDisclosure => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Preferences, async move {
+                handle_acknowledge_knowledge_disclosure(&s).await;
             });
         }
         AppCommand::ReindexKnowledgeFolder { folder_id } => {

@@ -9,41 +9,40 @@ use crate::repo::conversations::conversation_exists_tx;
 use crate::repo::parse_id;
 
 impl Store {
-    /// Turns a knowledge folder on or off for one conversation.
+    /// Turns a knowledge folder on or off for one conversation, or removes that
+    /// choice when `enabled` is `None`, so the conversation follows the default.
     ///
-    /// Choosing the folder's current default removes the override instead of
-    /// storing a redundant one, so the conversation follows later changes to the
-    /// default again.
+    /// A choice is stored even if it equals the current default. The default may be
+    /// about to change, and dropping the choice would then widen what is searched.
     pub fn set_conversation_knowledge_folder(
         &self,
         conversation_id: ConversationId,
         folder_id: &str,
-        enabled: bool,
+        enabled: Option<bool>,
     ) -> StoreResult<()> {
         self.with_tx(|tx| {
             if !conversation_exists_tx(tx, conversation_id)? {
                 return Err(StoreError::not_found("conversation", conversation_id));
             }
-            let default_enabled: bool = tx
-                .query_row(
-                    "SELECT enabled FROM knowledge_folders WHERE id = ?1",
-                    params![folder_id],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .ok_or_else(|| StoreError::not_found("knowledge folder", folder_id))?;
-            if enabled == default_enabled {
-                tx.execute(
-                    "DELETE FROM conversation_knowledge_folders
-                     WHERE conversation_id = ?1 AND folder_id = ?2",
-                    params![conversation_id.to_string(), folder_id],
-                )?;
-            } else {
+            tx.query_row(
+                "SELECT 1 FROM knowledge_folders WHERE id = ?1",
+                params![folder_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::not_found("knowledge folder", folder_id))?;
+            if let Some(enabled) = enabled {
                 tx.execute(
                     "INSERT INTO conversation_knowledge_folders (conversation_id, folder_id, enabled)
                      VALUES (?1, ?2, ?3)
                      ON CONFLICT(conversation_id, folder_id) DO UPDATE SET enabled = excluded.enabled",
                     params![conversation_id.to_string(), folder_id, enabled],
+                )?;
+            } else {
+                tx.execute(
+                    "DELETE FROM conversation_knowledge_folders
+                     WHERE conversation_id = ?1 AND folder_id = ?2",
+                    params![conversation_id.to_string(), folder_id],
                 )?;
             }
             Ok(())

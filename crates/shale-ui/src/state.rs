@@ -698,6 +698,9 @@ pub const TOAST_ERROR_DURATION_MS: u64 = 15_000;
 /// Fallback timeout for in-progress keyed toasts (e.g. model refresh) if no resolution arrives.
 pub const TOAST_PROGRESS_DURATION_MS: u64 = 15_000;
 
+/// Correlation key of the sticky notice that knowledge excerpts leave this device.
+const KNOWLEDGE_DISCLOSURE_TOAST_KEY: &str = "knowledge-disclosure";
+
 /// Returns the default auto-dismiss duration in milliseconds for a notification level.
 #[must_use]
 pub const fn default_toast_duration_ms(level: NotificationLevel) -> u64 {
@@ -3343,6 +3346,18 @@ impl ShaleUiState {
                         .insert(entry.folder_id, entry.enabled);
                 }
             }
+            CoreEvent::KnowledgeDisclosureRequired { provider_name } => {
+                // No timeout: this stays until the user closes it.
+                self.upsert_keyed_notification(
+                    KNOWLEDGE_DISCLOSURE_TOAST_KEY,
+                    NotificationLevel::Warning,
+                    "Knowledge Excerpts Leave This Device",
+                    format!(
+                        "Matching excerpts from the knowledge folders enabled in this chat are sent to {provider_name} with your messages. Turn folders off in the composer, or turn off Knowledge RAG, to stop this."
+                    ),
+                    None,
+                );
+            }
             CoreEvent::KnowledgeFolderIndexed {
                 folder_id,
                 files_indexed,
@@ -3767,9 +3782,7 @@ impl ShaleUiState {
             self.notifications.push(existing);
             return;
         }
-        while self.notifications.len() >= 3 {
-            self.notifications.remove(0);
-        }
+        self.evict_oldest_notifications();
         let id = self.next_toast_id;
         self.next_toast_id = self.next_toast_id.saturating_add(1);
         self.notifications.push(ToastMessage {
@@ -3782,6 +3795,21 @@ impl ShaleUiState {
             remaining_ms: duration,
             paused: false,
         });
+    }
+
+    /// Makes room for one more toast. Sticky toasts are never evicted, because
+    /// they must stay until the user closes them.
+    fn evict_oldest_notifications(&mut self) {
+        while self.notifications.len() >= 3 {
+            let Some(oldest) = self
+                .notifications
+                .iter()
+                .position(|t| t.remaining_ms.is_some())
+            else {
+                break;
+            };
+            self.notifications.remove(oldest);
+        }
     }
 
     /// Inserts or replaces a keyed progress notification toast in place.
@@ -3811,9 +3839,7 @@ impl ShaleUiState {
             self.notifications.push(existing);
             return;
         }
-        while self.notifications.len() >= 3 {
-            self.notifications.remove(0);
-        }
+        self.evict_oldest_notifications();
         let id = self.next_toast_id;
         self.next_toast_id = self.next_toast_id.saturating_add(1);
         self.notifications.push(ToastMessage {
@@ -3954,9 +3980,14 @@ impl ShaleUiState {
         self.notifications.len() != before
     }
 
-    /// Dismisses a single toast notification by its monotonic identifier.
-    pub fn dismiss_notification(&mut self, id: u64) {
-        self.notifications.retain(|t| t.id != id);
+    /// Dismisses a single toast notification by its monotonic identifier. Returns
+    /// a command to send when closing the toast has to be recorded.
+    #[must_use]
+    pub fn dismiss_notification(&mut self, id: u64) -> Option<AppCommand> {
+        let idx = self.notifications.iter().position(|t| t.id == id)?;
+        let dismissed = self.notifications.remove(idx);
+        (dismissed.key.as_deref() == Some(KNOWLEDGE_DISCLOSURE_TOAST_KEY))
+            .then_some(AppCommand::AcknowledgeKnowledgeDisclosure)
     }
 
     /// Returns conversation IDs in exact sidebar display order (Pinned -> open Folders -> Today -> Yesterday -> Earlier).
@@ -4379,17 +4410,20 @@ impl ShaleUiState {
             Some(id) => self.conversation_knowledge_overrides.entry(id).or_default(),
             None => &mut self.draft_knowledge_overrides,
         };
-        // Matches the store: choosing the default means following it again.
-        if enabled == default_enabled {
-            overrides.remove(folder_id);
-        } else {
-            overrides.insert(folder_id.to_owned(), enabled);
-        }
+        // Only turning a folder on can mean "follow the default again". Turning it
+        // off is always stored: the default shown here may not be saved yet, and
+        // following an older default could search a folder the user turned off.
+        let follows_default = enabled && default_enabled;
+        let choice = (!follows_default).then_some(enabled);
+        match choice {
+            Some(enabled) => overrides.insert(folder_id.to_owned(), enabled),
+            None => overrides.remove(folder_id),
+        };
         conversation_id.map(
             |conversation_id| AppCommand::SetConversationKnowledgeFolder {
                 conversation_id,
                 folder_id: folder_id.to_owned(),
-                enabled,
+                enabled: choice,
             },
         )
     }

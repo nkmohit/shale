@@ -687,14 +687,19 @@ pub enum AppCommand {
     /// Sets whether a knowledge folder is used by default, in every conversation
     /// without its own override.
     ToggleKnowledgeFolder { folder_id: String, enabled: bool },
-    /// Turns a knowledge folder on or off for one conversation only. Choosing the
-    /// folder's current default removes the override, so the conversation follows
-    /// the default again.
+    /// Turns a knowledge folder on or off for one conversation only.
+    ///
+    /// `Some` stores the choice even if it equals the stored default, because a
+    /// default change the user already sees may still be waiting to be saved.
+    /// `None` removes the choice, so the conversation follows the default.
     SetConversationKnowledgeFolder {
         conversation_id: ConversationId,
         folder_id: String,
-        enabled: bool,
+        enabled: Option<bool>,
     },
+    /// Records that the user closed the [`CoreEvent::KnowledgeDisclosureRequired`]
+    /// notice, so it is not shown again.
+    AcknowledgeKnowledgeDisclosure,
     /// Incrementally re-indexes an existing knowledge folder.
     ReindexKnowledgeFolder { folder_id: String },
     /// Ingests local files (text, code, Markdown, PDF, images) or indexes dropped
@@ -920,6 +925,10 @@ pub enum CoreEvent {
     ConversationKnowledgeOverridesUpdated {
         overrides: Vec<ConversationKnowledgeOverride>,
     },
+    /// Knowledge excerpts are about to be sent to a provider outside this device.
+    /// Repeated for each such turn until [`AppCommand::AcknowledgeKnowledgeDisclosure`]
+    /// is saved.
+    KnowledgeDisclosureRequired { provider_name: String },
     /// A knowledge folder finished incremental indexing.
     KnowledgeFolderIndexed {
         folder_id: String,

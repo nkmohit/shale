@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use shale_core::{
-    AppPreferences, ConversationId, CoreEvent, KnowledgeCitation, KnowledgeFolderSummary, Message,
-    ModelParams, NotificationLevel, ProviderConfig, Role,
+    AppPreferences, ConversationId, ConversationKnowledgeOverride, CoreEvent, KnowledgeCitation,
+    KnowledgeFolderSummary, Message, ModelParams, NotificationLevel, ProviderConfig, Role,
 };
 use shale_providers::{OpenAiEmbeddingClient, is_loopback_base_url};
 use shale_store::{KnowledgeEmbedder, format_cited_context};
@@ -247,31 +247,55 @@ pub(super) async fn handle_set_conversation_knowledge_folder(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,
     folder_id: String,
-    enabled: bool,
+    enabled: Option<bool>,
 ) {
     let store = Arc::clone(&state.store);
-    match tokio::task::spawn_blocking(move || {
-        store.set_conversation_knowledge_folder(conversation_id, &folder_id, enabled)
+    let fid = folder_id.clone();
+    let error = match tokio::task::spawn_blocking(move || {
+        store.set_conversation_knowledge_folder(conversation_id, &fid, enabled)
     })
     .await
     {
-        Ok(Ok(())) => {}
+        Ok(Ok(())) => None,
         Ok(Err(shale_store::StoreError::NotFound { .. }))
             if state.is_conversation_deleted(conversation_id) =>
         {
             return;
         }
-        Ok(Err(err)) => {
-            state.notify(
-                NotificationLevel::Error,
-                "Knowledge Folder Error",
-                format!("Could not update this conversation's folders: {err}"),
-            );
-        }
-        Err(err) => tracing::error!(error = %err, "set_conversation_knowledge_folder panicked"),
+        Ok(Err(err)) => Some(err.to_string()),
+        Err(err) => Some(err.to_string()),
+    };
+    state.track_unsaved_knowledge_exclusion(conversation_id, folder_id, enabled, error.is_none());
+    if let Some(error) = error {
+        let consequence = if enabled == Some(false) {
+            " The folder stays off in this chat until Shale closes."
+        } else {
+            ""
+        };
+        state.notify(
+            NotificationLevel::Error,
+            "Knowledge Folder Error",
+            format!("Could not save this conversation's folder choice: {error}.{consequence}"),
+        );
     }
-    // Also after a failure, so the UI drops its optimistic change.
+    // Also after a failure, so the UI shows the folders that retrieval will use.
     state.emit_knowledge_overrides_updated().await;
+}
+
+pub(super) async fn handle_acknowledge_knowledge_disclosure(state: &Arc<EngineState>) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        store.set_setting(KNOWLEDGE_DISCLOSURE_SETTING_KEY, "true")
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        // The notice then appears again, which is better than never being seen.
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "failed to record knowledge disclosure");
+        }
+        Err(err) => tracing::error!(error = %err, "knowledge disclosure task panicked"),
+    }
 }
 
 pub(super) async fn handle_reindex_knowledge_folder(state: &Arc<EngineState>, folder_id: String) {
@@ -386,7 +410,18 @@ impl EngineState {
         match tokio::task::spawn_blocking(move || store.list_conversation_knowledge_overrides())
             .await
         {
-            Ok(Ok(overrides)) => {
+            Ok(Ok(mut overrides)) => {
+                for (conversation_id, folder_id) in self.lock_unsaved_knowledge_exclusions().iter()
+                {
+                    overrides.retain(|o| {
+                        o.conversation_id != *conversation_id || o.folder_id != *folder_id
+                    });
+                    overrides.push(ConversationKnowledgeOverride {
+                        conversation_id: *conversation_id,
+                        folder_id: folder_id.clone(),
+                        enabled: false,
+                    });
+                }
                 self.emit(CoreEvent::ConversationKnowledgeOverridesUpdated { overrides });
             }
             Ok(Err(err)) => {
@@ -402,42 +437,88 @@ impl EngineState {
         }
     }
 
-    /// Tells the user, once per profile, that knowledge excerpts are about to be
-    /// sent to a provider outside this device. Does nothing for loopback providers.
+    /// Remembers a folder that was turned off for a conversation but could not be
+    /// saved, and forgets it once a later choice for that folder is saved.
+    pub(super) fn track_unsaved_knowledge_exclusion(
+        &self,
+        conversation_id: ConversationId,
+        folder_id: String,
+        enabled: Option<bool>,
+        saved: bool,
+    ) {
+        let mut exclusions = self.lock_unsaved_knowledge_exclusions();
+        if saved {
+            exclusions.remove(&(conversation_id, folder_id));
+        } else if enabled == Some(false) {
+            exclusions.insert((conversation_id, folder_id));
+        }
+    }
+
+    /// Gives a fork the unsaved exclusions of its source.
+    pub(super) fn copy_unsaved_knowledge_exclusions(
+        &self,
+        source: ConversationId,
+        target: ConversationId,
+    ) {
+        let mut exclusions = self.lock_unsaved_knowledge_exclusions();
+        let copied: Vec<_> = exclusions
+            .iter()
+            .filter(|(id, _)| *id == source)
+            .map(|(_, folder_id)| (target, folder_id.clone()))
+            .collect();
+        exclusions.extend(copied);
+    }
+
+    fn lock_unsaved_knowledge_exclusions(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashSet<(ConversationId, String)>> {
+        // Each update is a single set operation, so a poisoned set is still valid,
+        // and ignoring it could send excerpts from an excluded folder.
+        self.unsaved_knowledge_exclusions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Folders the conversation retrieves from, without those it turned off but
+    /// could not save. Reads SQLite, so call it on a blocking thread.
+    pub(super) fn selected_knowledge_folder_ids_blocking(
+        &self,
+        conversation_id: ConversationId,
+    ) -> Result<Vec<String>, shale_store::StoreError> {
+        let mut ids = self
+            .store
+            .conversation_knowledge_folder_ids(conversation_id)?;
+        let exclusions = self.lock_unsaved_knowledge_exclusions();
+        if !exclusions.is_empty() {
+            ids.retain(|id| !exclusions.contains(&(conversation_id, id.clone())));
+        }
+        Ok(ids)
+    }
+
+    /// Tells the user that knowledge excerpts are about to be sent to a provider
+    /// outside this device, on every such turn until they have closed the notice.
+    /// Does nothing for loopback providers.
     async fn disclose_remote_knowledge_use(self: &Arc<Self>, provider: &ProviderConfig) {
         if is_loopback_base_url(provider.kind, &provider.base_url) {
             return;
         }
-        let _once = self.knowledge_disclosure_lock.lock().await;
         let store = Arc::clone(&self.store);
-        let recorded = tokio::task::spawn_blocking(move || {
-            if store
-                .get_setting(KNOWLEDGE_DISCLOSURE_SETTING_KEY)?
-                .is_some()
-            {
-                return Ok(true);
-            }
-            store.set_setting(KNOWLEDGE_DISCLOSURE_SETTING_KEY, "true")?;
-            Ok::<_, shale_store::StoreError>(false)
+        let acknowledged = tokio::task::spawn_blocking(move || {
+            store.get_setting(KNOWLEDGE_DISCLOSURE_SETTING_KEY)
         })
         .await;
-        match recorded {
-            Ok(Ok(true)) => return,
-            Ok(Ok(false)) => {}
+        match acknowledged {
+            Ok(Ok(Some(_))) => return,
+            Ok(Ok(None)) => {}
             // Showing the notice again is better than never showing it.
             Ok(Err(err)) => {
-                tracing::warn!(error = %err, "failed to record knowledge disclosure");
+                tracing::warn!(error = %err, "failed to read knowledge disclosure state");
             }
             Err(err) => tracing::error!(error = %err, "knowledge disclosure task panicked"),
         }
-        self.notify(
-            NotificationLevel::Info,
-            "Knowledge Excerpts Leave This Device",
-            format!(
-                "Matching excerpts from the knowledge folders enabled in this chat are sent to {} with your messages. Turn folders off in the composer, or turn off Knowledge RAG, to stop this.",
-                provider.display_name
-            ),
-        );
+        self.emit(CoreEvent::KnowledgeDisclosureRequired {
+            provider_name: provider.display_name.clone(),
+        });
     }
 
     pub(super) async fn emit_knowledge_folders_updated(self: &Arc<Self>) {
@@ -500,10 +581,10 @@ pub(super) async fn inject_knowledge_context(
     }
 
     // Resolve the selection once so every query below uses the same folders.
-    let store_check = Arc::clone(&state.store);
+    let state_check = Arc::clone(state);
     let selected = tokio::task::spawn_blocking(move || {
-        let ids = store_check.conversation_knowledge_folder_ids(conversation_id)?;
-        let has_chunks = store_check.has_enabled_knowledge_chunks(Some(&ids))?;
+        let ids = state_check.selected_knowledge_folder_ids_blocking(conversation_id)?;
+        let has_chunks = state_check.store.has_enabled_knowledge_chunks(Some(&ids))?;
         Ok::<_, shale_store::StoreError>(has_chunks.then_some(ids))
     })
     .await;

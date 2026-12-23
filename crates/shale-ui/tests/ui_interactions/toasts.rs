@@ -615,3 +615,56 @@ fn toast_hover_pause_and_resume_survives_eviction_coalesce_and_expiry_shifts(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn issue_460_knowledge_disclosure_stays_until_closed_and_records_it(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.notifications.clear();
+    let (handle, view, commands) = mount_window(cx, state);
+    let notice = |provider_name: &str| CoreEvent::KnowledgeDisclosureRequired {
+        provider_name: provider_name.into(),
+    };
+    let acknowledgements = || {
+        let commands = commands.lock().unwrap();
+        commands
+            .iter()
+            .filter(|c| matches!(c, AppCommand::AcknowledgeKnowledgeDisclosure))
+            .count()
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            // Repeated for a second message: still one notice.
+            v.apply_core_event(notice("First"), window, cx);
+            v.apply_core_event(notice("Second"), window, cx);
+            assert_eq!(v.state().notifications.len(), 1);
+            assert!(v.state().notifications[0].message.contains("Second"));
+
+            // Neither time nor newer toasts remove it.
+            assert!(!v.state_mut().advance_notification_timers(3_600_000));
+            for n in 0..4 {
+                v.state_mut().push_notification(
+                    NotificationLevel::Info,
+                    format!("Other {n}"),
+                    "message",
+                );
+            }
+            cx.notify();
+        });
+        window.render_frame(cx);
+        let notifications = &view.read(cx).state().notifications;
+        assert_eq!(notifications.len(), 3);
+        assert_eq!(
+            notifications[0].title,
+            "Knowledge Excerpts Leave This Device"
+        );
+
+        // Closing another toast does not count as closing the notice.
+        window.click("toast-dismiss-2", cx);
+        assert_eq!(acknowledgements(), 0);
+        window.click("toast-dismiss-0", cx);
+        assert_eq!(view.read(cx).state().notifications.len(), 1);
+    })
+    .unwrap();
+    assert_eq!(acknowledgements(), 1);
+}

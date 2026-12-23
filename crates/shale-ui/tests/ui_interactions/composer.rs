@@ -832,7 +832,7 @@ fn issue_460_knowledge_pill_changes_only_the_open_conversation(cx: &mut TestAppC
     let cmds = commands.lock().unwrap();
     assert!(cmds.iter().any(|c| matches!(
         c,
-        AppCommand::SetConversationKnowledgeFolder { conversation_id, folder_id: fid, enabled: false }
+        AppCommand::SetConversationKnowledgeFolder { conversation_id, folder_id: fid, enabled: Some(false) }
             if *conversation_id == conv_id && *fid == folder_id
     )));
     assert!(
@@ -840,6 +840,29 @@ fn issue_460_knowledge_pill_changes_only_the_open_conversation(cx: &mut TestAppC
             .iter()
             .any(|c| matches!(c, AppCommand::ToggleKnowledgeFolder { .. }))
     );
+}
+
+#[test]
+fn issue_460_turning_a_folder_off_is_always_stored_and_only_on_can_follow_the_default() {
+    let mut state = demo_showcase_state();
+    let folder_id = state.knowledge_folders[0].id.clone();
+    let choose = |state: &mut shale_ui::ShaleUiState, default_enabled, enabled| {
+        state.knowledge_folders[0].enabled = default_enabled;
+        let command = state.set_knowledge_folder_active(&folder_id, enabled);
+        assert_eq!(
+            state.is_knowledge_folder_active(&state.knowledge_folders[0]),
+            enabled
+        );
+        match command {
+            Some(AppCommand::SetConversationKnowledgeFolder { enabled, .. }) => enabled,
+            other => panic!("expected a folder choice, got {other:?}"),
+        }
+    };
+    assert_eq!(choose(&mut state, true, false), Some(false));
+    assert_eq!(choose(&mut state, true, true), None);
+    assert_eq!(choose(&mut state, false, true), Some(true));
+    // The stored default can still be "on" here, so "off" must be explicit.
+    assert_eq!(choose(&mut state, false, false), Some(false));
 }
 
 #[gpui_kit::test]
@@ -884,7 +907,7 @@ fn issue_460_new_chat_folder_choice_is_persisted_before_its_first_message(cx: &m
         .position(|c| {
             matches!(
                 c,
-                AppCommand::SetConversationKnowledgeFolder { folder_id, enabled: false, .. }
+                AppCommand::SetConversationKnowledgeFolder { folder_id, enabled: Some(false), .. }
                     if *folder_id == off_folder
             )
         })
