@@ -5,7 +5,8 @@ use std::time::Instant;
 use futures::StreamExt as _;
 use shale_core::{
     ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget, ConversationId, CoreEvent,
-    MAX_ARENA_COLUMNS, Message, MessageStatus, NotificationLevel, ResponseLatency, TokenUsage,
+    MAX_ARENA_COLUMNS, Message, MessageStatus, NotificationLevel, ResponseLatency,
+    ReturnedPromptSource, TokenUsage,
 };
 use shale_providers::{
     ChatRequest, CoalesceConfig, CoalescedEvent, PromptReuse, ProviderError, coalesce_stream,
@@ -45,7 +46,7 @@ pub(super) fn dispatch_stop_arena(state: &Arc<EngineState>, session_id: ArenaSes
 pub(super) async fn handle_run_arena(
     state: &Arc<EngineState>,
     prompt: String,
-    targets: Vec<ArenaTarget>,
+    mut targets: Vec<ArenaTarget>,
 ) {
     if targets.is_empty() || targets.len() > MAX_ARENA_COLUMNS {
         state.notify(
@@ -56,9 +57,31 @@ pub(super) async fn handle_run_arena(
         return;
     }
 
+    // One unclear column holds back the whole comparison, so no column runs without the others.
+    for target in &mut targets {
+        match state
+            .choose_provider(target.provider_id, target.provider_kind)
+            .await
+        {
+            Ok(id) => target.provider_id = id,
+            Err(reason) => {
+                state.emit(CoreEvent::PromptReturned {
+                    source: ReturnedPromptSource::Arena,
+                    content: prompt,
+                    attachments: Vec::new(),
+                });
+                state.ask_for_provider(reason);
+                return;
+            }
+        }
+    }
+
     let columns: Vec<ArenaColumn> = targets
         .iter()
-        .map(|t| ArenaColumn::new(t.provider_kind, t.model_id.clone(), t.params.clone()))
+        .map(|t| ArenaColumn {
+            provider_id: t.provider_id,
+            ..ArenaColumn::new(t.provider_kind, t.model_id.clone(), t.params.clone())
+        })
         .collect();
 
     let session = match ArenaSession::new(prompt.clone(), columns) {

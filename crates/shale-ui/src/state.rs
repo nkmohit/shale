@@ -22,12 +22,12 @@ use shale_core::{
     MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
     MentionCategory, MentionTrigger, Message, MessageId, MessageStatus, ModelCostBreakdown,
     ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary, PromptTemplate,
-    ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit,
-    ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator, TokenUsage,
-    ToolCallId, ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog,
-    builtin_presets, calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
-    estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
-    extract_tree_artifacts,
+    ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency,
+    ReturnedPromptSource, Role, SearchHit, ShaleThemeTokens, SpendGuardrail, SpendScope,
+    SpendStatus, TokenEstimator, TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus,
+    WindowId, builtin_model_catalog, builtin_presets, calculate_context_budget_from_history_tokens,
+    estimate_attachment_tokens, estimate_cost_for_model, estimate_message_tokens,
+    estimate_turn_cost_usd, extract_tree_artifacts, only_card_of_kind,
 };
 
 pub use shale_core::SendMode;
@@ -778,6 +778,16 @@ pub struct CoreEventEffect {
     /// Text the composer must show because the event ended Edit & Branch mode. The matching
     /// attachments are already back in [`ShaleUiState::composer_attachments`].
     pub restore_composer_text: Option<String>,
+    /// Prompt of this window that the engine did not send and that belongs back in its composer.
+    pub returned_prompt: Option<ReturnedPrompt>,
+}
+
+/// An unsent prompt to put back into a composer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReturnedPrompt {
+    pub source: ReturnedPromptSource,
+    pub content: String,
+    pub attachments: Vec<Attachment>,
 }
 
 impl CoreEventEffect {
@@ -1826,6 +1836,12 @@ pub struct ShaleUiState {
     pub models: Vec<ModelInfo>,
     pub models_by_provider_id: HashMap<ProviderId, Vec<ModelInfo>>,
     pub providers: Vec<ProviderConfig>,
+    /// Whether `providers` holds the stored cards rather than the built-in defaults.
+    pub providers_loaded: bool,
+    /// Text last submitted from this window's Chat composer, to recognise it if it is returned.
+    pub submitted_chat_prompt: Option<String>,
+    /// Text last submitted from this window's Arena composer.
+    pub submitted_arena_prompt: Option<String>,
     pub configured_keys: Vec<ProviderKind>,
     pub configured_provider_ids: Vec<ProviderId>,
     pub discovered_runtimes: Vec<DiscoveredRuntimeSummary>,
@@ -1992,6 +2008,9 @@ impl Default for ShaleUiState {
             models: builtin_model_catalog(),
             models_by_provider_id: HashMap::new(),
             providers: ProviderConfig::default_configs(),
+            providers_loaded: false,
+            submitted_chat_prompt: None,
+            submitted_arena_prompt: None,
             configured_keys: Vec::new(),
             configured_provider_ids: Vec::new(),
             discovered_runtimes: Vec::new(),
@@ -2758,18 +2777,14 @@ impl ShaleUiState {
             .position(|m| m.id == self.active_model_id && m.provider_kind == self.active_provider)
             .unwrap_or(0);
         let next = &self.models[(idx + 1) % self.models.len()];
-        self.active_provider = next.provider_kind;
-        self.active_model_id = next.id.clone();
-        self.sync_quick_ask_model();
+        let (provider, model_id) = (next.provider_kind, next.id.clone());
+        self.select_model(provider, model_id);
     }
 
     /// Selects a specific model by provider and model ID.
     pub fn select_model(&mut self, provider: ProviderKind, model_id: impl Into<String>) {
-        let provider_id = self
-            .providers
-            .iter()
-            .find(|c| c.kind == provider)
-            .map(|c| c.id);
+        let model_id: String = model_id.into();
+        let provider_id = self.card_for_model(provider, &model_id).map(|c| c.id);
         self.select_model_with_provider(provider_id, provider, model_id);
     }
 
@@ -3170,6 +3185,25 @@ impl ShaleUiState {
                 }
                 self.push_notification(NotificationLevel::Error, "Stream error", error);
             }
+            CoreEvent::PromptReturned {
+                source,
+                content,
+                attachments,
+            } => {
+                // The event goes to every window. Only the one that submitted the text takes it.
+                let submitted = match source {
+                    ReturnedPromptSource::Chat { .. } => &mut self.submitted_chat_prompt,
+                    ReturnedPromptSource::Arena => &mut self.submitted_arena_prompt,
+                };
+                if submitted.as_ref() == Some(&content) {
+                    *submitted = None;
+                    effect.returned_prompt = Some(ReturnedPrompt {
+                        source,
+                        content,
+                        attachments,
+                    });
+                }
+            }
             CoreEvent::ArenaStarted { session } => {
                 if self.arena_slots.len() != session.columns.len()
                     || self
@@ -3177,18 +3211,19 @@ impl ShaleUiState {
                         .iter()
                         .zip(session.columns.iter())
                         .any(|(s, c)| {
-                            s.provider_kind != c.provider_kind || s.model_id != c.model_id
+                            s.provider_kind != c.provider_kind
+                                || s.model_id != c.model_id
+                                || (c.provider_id.is_some() && s.provider_id != c.provider_id)
                         })
                 {
                     self.arena_slots = session
                         .columns
                         .iter()
                         .map(|col| ArenaTarget {
-                            provider_id: self
-                                .providers
-                                .iter()
-                                .find(|c| c.kind == col.provider_kind)
-                                .map(|c| c.id),
+                            provider_id: col.provider_id.or_else(|| {
+                                self.card_for_model(col.provider_kind, &col.model_id)
+                                    .map(|c| c.id)
+                            }),
                             provider_kind: col.provider_kind,
                             model_id: col.model_id.clone(),
                             params: col.params.clone(),
@@ -3398,6 +3433,7 @@ impl ShaleUiState {
                 configured_provider_ids,
             } => {
                 self.providers = providers;
+                self.providers_loaded = true;
                 self.configured_keys = configured_keys;
                 self.configured_provider_ids = configured_provider_ids;
                 self.sync_quick_ask_model();
@@ -4404,10 +4440,10 @@ impl ShaleUiState {
         if self.models.is_empty() {
             return;
         }
-        let Some(session) = &mut self.arena_session else {
+        let Some(session) = &self.arena_session else {
             return;
         };
-        let Some(col) = session.columns.get_mut(col_idx) else {
+        let Some(col) = session.columns.get(col_idx) else {
             return;
         };
         let current_idx = self
@@ -4416,8 +4452,18 @@ impl ShaleUiState {
             .position(|m| m.id == col.model_id && m.provider_kind == col.provider_kind)
             .unwrap_or(0);
         let next = &self.models[(current_idx + 1) % self.models.len()];
-        col.provider_kind = next.provider_kind;
-        col.model_id = next.id.clone();
+        let (provider, model_id) = (next.provider_kind, next.id.clone());
+        let provider_id = self.card_for_model(provider, &model_id).map(|c| c.id);
+        let Some(col) = self
+            .arena_session
+            .as_mut()
+            .and_then(|session| session.columns.get_mut(col_idx))
+        else {
+            return;
+        };
+        col.provider_id = provider_id;
+        col.provider_kind = provider;
+        col.model_id = model_id;
         self.mark_arena_column_model_dirty(col_idx);
     }
 
@@ -4756,7 +4802,7 @@ impl ShaleUiState {
         }
         for &kind in &self.configured_keys {
             if let Some(model) = self.models.iter().find(|m| m.provider_kind == kind) {
-                let pid = self.providers.iter().find(|c| c.kind == kind).map(|c| c.id);
+                let pid = self.card_for_model(kind, &model.id).map(|c| c.id);
                 return Some((pid, kind, model.id.clone()));
             }
         }
@@ -4858,32 +4904,35 @@ impl ShaleUiState {
             if seen_kind_model.contains(&(model.provider_kind, model.id.clone())) {
                 continue;
             }
-            let matched_cfg = self
-                .providers
-                .iter()
-                .find(|c| c.kind == model.provider_kind);
-            let provider_id = matched_cfg.map(|c| c.id);
-            let provider_label = matched_cfg.map_or_else(
-                || model.provider_kind.display_name().to_owned(),
-                |c| c.display_name.clone(),
-            );
-            let is_configured = self.is_provider_ready(provider_id, model.provider_kind);
-            let key = (provider_id, model.provider_kind, model.id.clone());
-            if !seen.insert(key) {
-                continue;
-            }
-            let option = QuickAskModelOption {
-                provider_id,
-                provider: model.provider_kind,
-                provider_label,
-                model_id: model.id.clone(),
-                display_name: model.display_name.clone(),
-                is_configured,
-            };
-            if is_configured {
-                ready.push(option);
+            let cards = self.cards_offering_model(model.provider_kind, &model.id);
+            let cards: Vec<Option<&ProviderConfig>> = if cards.is_empty() {
+                vec![None]
             } else {
-                unready.push(option);
+                cards.into_iter().map(Some).collect()
+            };
+            for card in cards {
+                let provider_id = card.map(|c| c.id);
+                let is_configured = self.is_provider_ready(provider_id, model.provider_kind);
+                let key = (provider_id, model.provider_kind, model.id.clone());
+                if !seen.insert(key) {
+                    continue;
+                }
+                let option = QuickAskModelOption {
+                    provider_id,
+                    provider: model.provider_kind,
+                    provider_label: card.map_or_else(
+                        || model.provider_kind.display_name().to_owned(),
+                        |c| c.display_name.clone(),
+                    ),
+                    model_id: model.id.clone(),
+                    display_name: model.display_name.clone(),
+                    is_configured,
+                };
+                if is_configured {
+                    ready.push(option);
+                } else {
+                    unready.push(option);
+                }
             }
         }
 
@@ -5010,6 +5059,8 @@ impl ShaleUiState {
                 }
             }
             if cfg.kind != ProviderKind::OpenAiCompatible {
+                // Another card of this kind must not hide the built-in models of this one.
+                let has_own_list = self.models_by_provider_id.contains_key(&cfg.id);
                 for model in self.models.iter().filter(|m| m.provider_kind == cfg.kind) {
                     push_option(
                         Some(cfg.id),
@@ -5017,7 +5068,7 @@ impl ShaleUiState {
                         cfg.display_name.clone(),
                         model.id.clone(),
                         model.display_name.clone(),
-                        true,
+                        has_own_list,
                         None,
                     );
                 }
@@ -5036,7 +5087,7 @@ impl ShaleUiState {
                     })
                 }
             } else {
-                self.providers.iter().find(|c| c.kind == runtime.kind)
+                only_card_of_kind(&self.providers, runtime.kind)
             };
             let provider_id = matched_cfg.map(|c| c.id);
             let provider_label = matched_cfg
@@ -5054,11 +5105,19 @@ impl ShaleUiState {
             }
         }
 
+        // Only models that the cards above did not offer are left. Skip the rest before looking
+        // for a card, because catalogs can hold hundreds of models.
+        let listed: HashSet<(ProviderKind, &str)> = self
+            .providers
+            .iter()
+            .filter_map(|cfg| Some((cfg.kind, self.models_by_provider_id.get(&cfg.id)?)))
+            .flat_map(|(kind, list)| list.iter().map(move |m| (kind, m.id.as_str())))
+            .collect();
         for model in &self.models {
-            let matched_cfg = self
-                .providers
-                .iter()
-                .find(|c| c.kind == model.provider_kind);
+            if listed.contains(&(model.provider_kind, model.id.as_str())) {
+                continue;
+            }
+            let matched_cfg = self.card_for_model(model.provider_kind, &model.id);
             let provider_id = matched_cfg.map(|c| c.id);
             let provider_label = matched_cfg.map_or_else(
                 || model.provider_kind.display_name().to_owned(),
@@ -5175,9 +5234,7 @@ impl ShaleUiState {
         if targets.is_empty() {
             if !self.active_model_id.trim().is_empty() {
                 let active_pid = self.matching_active_provider_id().or_else(|| {
-                    self.providers
-                        .iter()
-                        .find(|c| c.kind == self.active_provider)
+                    self.card_for_model(self.active_provider, &self.active_model_id)
                         .map(|c| c.id)
                 });
                 used_models.insert((
@@ -5240,17 +5297,19 @@ impl ShaleUiState {
                 .iter()
                 .enumerate()
                 .map(|(idx, col)| {
-                    let matched_pid = self
-                        .arena_slots
-                        .get(idx)
-                        .filter(|slot| {
-                            slot.provider_kind == col.provider_kind && slot.model_id == col.model_id
-                        })
-                        .and_then(|slot| slot.provider_id)
+                    let matched_pid = col
+                        .provider_id
                         .or_else(|| {
-                            self.providers
-                                .iter()
-                                .find(|c| c.kind == col.provider_kind)
+                            self.arena_slots
+                                .get(idx)
+                                .filter(|slot| {
+                                    slot.provider_kind == col.provider_kind
+                                        && slot.model_id == col.model_id
+                                })
+                                .and_then(|slot| slot.provider_id)
+                        })
+                        .or_else(|| {
+                            self.card_for_model(col.provider_kind, &col.model_id)
                                 .map(|c| c.id)
                         });
                     ArenaTarget {
@@ -5399,6 +5458,7 @@ impl ShaleUiState {
         if let Some(sess) = &mut self.arena_session
             && let Some(col) = sess.columns.get_mut(idx)
         {
+            col.provider_id = provider_id;
             col.provider_kind = provider;
             col.model_id = model_id;
             self.mark_arena_column_model_dirty(idx);
@@ -6025,7 +6085,7 @@ fn strip_inline_markdown_links(input: &str) -> String {
 }
 
 /// Normalizes an HTTP endpoint URL for case-insensitive, trailing-slash-agnostic comparison.
-fn normalize_endpoint_url(url: &str) -> String {
+pub(crate) fn normalize_endpoint_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 

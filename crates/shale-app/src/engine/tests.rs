@@ -157,6 +157,10 @@ fn select_provider_config_default_kind_is_deterministic() {
             cfg1, cfg2,
             "DefaultKind fallback config must be deterministic so cache lookups hit"
         );
+        let (by_id, _) = select_provider_config(&[], Some(cfg1.id), kind).expect("default ID");
+        assert_eq!(by_id, k1);
+        select_provider_config(&[], Some(shale_core::ProviderId::new()), kind)
+            .expect_err("a deleted card must not turn into the defaults");
     }
 }
 

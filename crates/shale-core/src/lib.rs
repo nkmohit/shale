@@ -19,6 +19,7 @@ pub mod mermaid;
 pub mod preset;
 pub mod prompts;
 pub mod provider;
+pub mod provider_choice;
 pub mod proxy_env;
 pub mod theme;
 pub mod tokens;
@@ -56,7 +57,7 @@ pub use events::{
     DiscoveredRuntimeSummary, ExportFormat, GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary,
     IndexedFileEntry, KnowledgeCitation, KnowledgeEmbeddingConfig, KnowledgeFolderSummary,
     KnowledgePreviewHit, MAX_RESPONSE_HEADER_TIMEOUT_SECS, MIN_RESPONSE_HEADER_TIMEOUT_SECS,
-    NotificationLevel, SendMode, UpdateCheckStatus,
+    NotificationLevel, ReturnedPromptSource, SendMode, UpdateCheckStatus,
 };
 pub use ids::{
     ArenaSessionId, AttachmentId, ConversationId, FolderId, MessageId, PresetId, ProviderId,
@@ -98,6 +99,9 @@ pub use provider::{
     DEFAULT_QUICK_ASK_MODEL_ID, ModelInfo, ModelParams, ModelPricing, ProviderConfig, ProviderKind,
     ReasoningEffort, ResponseLatency, SecretKey, SecretStore, SecretTransaction, TokenUsage,
     builtin_model_catalog, default_model_pricing, estimate_cost_for_model,
+};
+pub use provider_choice::{
+    EndpointClass, ProviderChoiceError, endpoint_class, only_card_of_kind, resolve_provider_card,
 };
 pub use theme::{
     LayoutTokens, RgbaColor, ShaleThemeTokens, SyntaxColors, ThemeAppearance, TypographyTokens,

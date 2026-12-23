@@ -8,6 +8,7 @@ extern crate gpui_kit as gpui;
 pub mod actions;
 pub mod menus;
 pub mod motion;
+mod provider_choice;
 pub mod state;
 pub mod theme;
 pub mod views;

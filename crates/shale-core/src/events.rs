@@ -763,6 +763,18 @@ pub enum AppCommand {
     },
 }
 
+/// Where a prompt in [`CoreEvent::PromptReturned`] was submitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReturnedPromptSource {
+    /// The chat composer, with the message that was being edited, if any.
+    Chat {
+        conversation_id: ConversationId,
+        editing_message_id: Option<MessageId>,
+    },
+    /// The Arena composer.
+    Arena,
+}
+
 /// Events emitted by the background engine and consumed by the UI thread.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CoreEvent {
@@ -808,6 +820,14 @@ pub enum CoreEvent {
         conversation_id: ConversationId,
         message_id: MessageId,
         error: String,
+    },
+    /// A prompt was not sent because it is unclear which provider card it is meant for.
+    ///
+    /// Nothing was stored or sent. The window that submitted it puts the text back.
+    PromptReturned {
+        source: ReturnedPromptSource,
+        content: String,
+        attachments: Vec<Attachment>,
     },
     /// A new multi-model arena session has started.
     ArenaStarted { session: Box<ArenaSession> },

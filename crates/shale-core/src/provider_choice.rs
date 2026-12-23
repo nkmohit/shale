@@ -1,0 +1,313 @@
+//! The one rule that decides which provider card a request goes to.
+//!
+//! A card can point at this machine, at a server on the local network or at a hosted service.
+//! Two cards can share a [`ProviderKind`], so the kind alone does not say where a prompt ends
+//! up. Every request therefore names its card by [`ProviderId`]. Without a usable ID the rule
+//! accepts a card only if no other card can be meant. It never prefers the first or last one,
+//! because that could send a chat that ran on a local model to a hosted service.
+
+use std::net::IpAddr;
+
+use thiserror::Error;
+
+use crate::ids::ProviderId;
+use crate::provider::{ProviderConfig, ProviderKind};
+
+/// Where an endpoint sends a prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EndpointClass {
+    /// This machine or a private network.
+    Local,
+    /// Anything else, including URLs that are not plainly local.
+    Hosted,
+}
+
+/// Why no provider card was chosen. The text is shown to the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum ProviderChoiceError {
+    /// Several cards of this kind could be meant, or the model belongs to none of them.
+    #[error(
+        "Shale cannot tell which {} provider this model belongs to, so nothing was sent. Choose the model again in the model picker. If it is not listed under a provider, add or refresh that provider in Settings → Providers.",
+        .0.display_name()
+    )]
+    Unclear(ProviderKind),
+    /// The request names a card that was deleted or that has another kind.
+    #[error(
+        "The {} provider chosen for this model is no longer available, so nothing was sent. Choose a model again in the model picker.",
+        .0.display_name()
+    )]
+    Unavailable(ProviderKind),
+    /// No card of this kind exists.
+    #[error(
+        "No {} provider is set up, so nothing was sent. Add one in Settings → Providers.",
+        .0.display_name()
+    )]
+    NoCard(ProviderKind),
+}
+
+/// Resolves the card for a request.
+///
+/// - An ID that names a card of the right kind always wins.
+/// - Without an ID, the only card of that kind is used (settings and messages saved before
+///   cards had IDs).
+/// - An ID that is unknown or belongs to another kind is stale. The only card of the kind may
+///   then stand in, unless that could move a local chat to a hosted service.
+///
+/// # Errors
+/// Returns [`ProviderChoiceError`] when it is unclear which card is meant. Nothing may be sent
+/// in that case.
+pub fn resolve_provider_card(
+    cards: &[ProviderConfig],
+    provider_id: Option<ProviderId>,
+    kind: ProviderKind,
+) -> Result<&ProviderConfig, ProviderChoiceError> {
+    if let Some(card) = provider_id.and_then(|id| cards.iter().find(|c| c.id == id))
+        && card.kind == kind
+    {
+        return Ok(card);
+    }
+    if !cards.iter().any(|c| c.kind == kind) {
+        return Err(ProviderChoiceError::NoCard(kind));
+    }
+    let card = only_card_of_kind(cards, kind).ok_or(ProviderChoiceError::Unclear(kind))?;
+    // The stale ID may have named a local card. Only the kinds below can be local.
+    let may_have_been_local = kind.is_local() || kind == ProviderKind::OpenAiCompatible;
+    if provider_id.is_some()
+        && may_have_been_local
+        && card.endpoint_class() == EndpointClass::Hosted
+    {
+        return Err(ProviderChoiceError::Unavailable(kind));
+    }
+    Ok(card)
+}
+
+/// Returns the card of `kind` if there is exactly one that can receive requests.
+///
+/// Cards without a URL, such as the untouched OpenAI-compatible one, do not count unless there
+/// is nothing else. [`ProviderConfig::enabled`] is ignored on purpose: Settings has no switch
+/// for it, and the built-in OpenAI-compatible card stays `false` even after the user has given
+/// it the URL of a local server.
+#[must_use]
+pub fn only_card_of_kind(cards: &[ProviderConfig], kind: ProviderKind) -> Option<&ProviderConfig> {
+    let of_kind = || cards.iter().filter(move |c| c.kind == kind);
+    if of_kind().any(ProviderConfig::has_endpoint) {
+        only(of_kind().filter(|c| c.has_endpoint()))
+    } else {
+        only(of_kind())
+    }
+}
+
+fn only<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
+    let first = items.next()?;
+    items.next().is_none().then_some(first)
+}
+
+impl ProviderConfig {
+    /// The URL requests go to: the configured one, or the default of the kind if it is blank.
+    #[must_use]
+    pub fn effective_base_url(&self) -> &str {
+        match self.base_url.trim() {
+            "" => self.kind.default_base_url(),
+            url => url,
+        }
+    }
+
+    /// Whether the card has any URL to send requests to.
+    #[must_use]
+    pub fn has_endpoint(&self) -> bool {
+        !self.effective_base_url().is_empty()
+    }
+
+    /// Whether prompts sent to this card stay on this machine or the local network.
+    #[must_use]
+    pub fn endpoint_class(&self) -> EndpointClass {
+        endpoint_class(self.effective_base_url())
+    }
+}
+
+/// Classifies an endpoint URL.
+///
+/// Host names follow the rules in `shale-providers`: `localhost`, `.local`, `.lan` and names
+/// without a dot are local. Whatever is not plainly local counts as hosted. That includes
+/// malformed URLs such as `https:/api.example.com`: URL parsers accept them and reach the public
+/// host, while a naive reading would take `https` for a host name without a dot.
+#[must_use]
+pub fn endpoint_class(url: &str) -> EndpointClass {
+    if url_names_local_host(url) {
+        EndpointClass::Local
+    } else {
+        EndpointClass::Hosted
+    }
+}
+
+fn url_names_local_host(url: &str) -> bool {
+    let url = url.trim().to_ascii_lowercase();
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    let host = match host_port.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => host_port.split(':').next().unwrap_or_default(),
+    };
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private(),
+        Ok(IpAddr::V6(ip)) => {
+            ip.is_loopback()
+                || ip.is_unique_local()
+                || ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_loopback() || v4.is_private())
+        }
+        Err(_) => is_local_host_name(host.strip_suffix('.').unwrap_or(host)),
+    }
+}
+
+fn is_local_host_name(host: &str) -> bool {
+    // URL parsers decode escapes such as `%2e` and drop tabs, so accept plain characters only.
+    if !host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return false;
+    }
+    if host.contains('.') {
+        return [".localhost", ".local", ".lan"]
+            .iter()
+            .any(|suffix| host.ends_with(suffix));
+    }
+    // `134744072` and `0x8080808` are other spellings of the public address 8.8.8.8.
+    !host.is_empty() && !host.chars().all(|c| c.is_ascii_digit()) && !host.starts_with("0x")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn card(kind: ProviderKind, base_url: &str) -> ProviderConfig {
+        ProviderConfig {
+            base_url: base_url.to_owned(),
+            ..ProviderConfig::for_kind(kind)
+        }
+    }
+
+    const COMPATIBLE: ProviderKind = ProviderKind::OpenAiCompatible;
+    const LOCAL_URL: &str = "http://127.0.0.1:8000/v1";
+    const HOSTED_URL: &str = "https://api.example.com/v1";
+
+    #[test]
+    fn two_cards_of_a_kind_are_told_apart_only_by_id_in_either_order() {
+        let local = card(COMPATIBLE, LOCAL_URL);
+        // `enabled` must not tip the balance: the hosted card is the only enabled one.
+        let hosted = ProviderConfig {
+            enabled: true,
+            ..card(COMPATIBLE, HOSTED_URL)
+        };
+        for cards in [
+            vec![local.clone(), hosted.clone()],
+            vec![hosted.clone(), local.clone()],
+        ] {
+            for wanted in [&local, &hosted] {
+                assert_eq!(
+                    resolve_provider_card(&cards, Some(wanted.id), COMPATIBLE),
+                    Ok(wanted)
+                );
+            }
+            for unclear in [None, Some(ProviderId::new())] {
+                assert_eq!(
+                    resolve_provider_card(&cards, unclear, COMPATIBLE),
+                    Err(ProviderChoiceError::Unclear(COMPATIBLE))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn missing_id_still_finds_the_only_card() {
+        // The untouched OpenAI-compatible card has no URL and cannot be meant.
+        let mut cards = ProviderConfig::default_configs();
+        let hosted = card(COMPATIBLE, HOSTED_URL);
+        cards.push(hosted.clone());
+        assert_eq!(resolve_provider_card(&cards, None, COMPATIBLE), Ok(&hosted));
+        for &kind in ProviderKind::ALL.iter().filter(|k| **k != COMPATIBLE) {
+            let found = resolve_provider_card(&cards, None, kind).expect("only card");
+            assert_eq!(found.kind, kind);
+        }
+        assert_eq!(
+            resolve_provider_card(&[], None, COMPATIBLE),
+            Err(ProviderChoiceError::NoCard(COMPATIBLE))
+        );
+    }
+
+    #[test]
+    fn stale_id_never_leads_from_a_local_to_a_hosted_card() {
+        let deleted = Some(ProviderId::new());
+        let hosted = card(COMPATIBLE, HOSTED_URL);
+        let anthropic = card(ProviderKind::Anthropic, "");
+        let cards = [hosted.clone(), anthropic.clone()];
+        assert_eq!(
+            resolve_provider_card(&cards, deleted, COMPATIBLE),
+            Err(ProviderChoiceError::Unavailable(COMPATIBLE))
+        );
+        // Anthropic is always hosted, so its only card is a safe reading, also when the ID
+        // belongs to a card of another kind.
+        for stale in [deleted, Some(hosted.id)] {
+            assert_eq!(
+                resolve_provider_card(&cards, stale, ProviderKind::Anthropic),
+                Ok(&anthropic)
+            );
+        }
+
+        let ollama = card(ProviderKind::Ollama, "");
+        assert_eq!(
+            resolve_provider_card(
+                &[hosted.clone(), ollama.clone()],
+                Some(hosted.id),
+                ProviderKind::Ollama
+            ),
+            Ok(&ollama)
+        );
+        let remote_ollama = card(ProviderKind::Ollama, "https://ollama.example.com");
+        assert_eq!(
+            resolve_provider_card(&[remote_ollama], deleted, ProviderKind::Ollama),
+            Err(ProviderChoiceError::Unavailable(ProviderKind::Ollama))
+        );
+    }
+
+    #[test]
+    fn only_plainly_local_urls_count_as_local() {
+        for url in [
+            "http://localhost:11434",
+            "http://LOCALHOST:1234/v1/",
+            "http://127.0.0.1:8000/v1",
+            "http://[::1]:8000/v1",
+            "https://192.168.1.20/v1",
+            "https://[fd00::1]/v1",
+            "https://gpu-box/v1",
+            "https://gpu.lan/v1",
+            "https://studio.local./v1",
+        ] {
+            assert_eq!(endpoint_class(url), EndpointClass::Local, "{url}");
+        }
+        for url in [
+            "",
+            "https:/api.example.com/v1",
+            "https:api.example.com/v1",
+            "https:///api.example.com/v1",
+            "https:\\\\api.example.com",
+            "localhost:8000",
+            "https://api.example.com/v1",
+            "https://localhost@api.example.com/v1",
+            "https://api.example.com#.local",
+            "https://localhost.example.com",
+            "https://8.8.8.8/v1",
+            "https://[2606:4700::1111]/v1",
+            "https://134744072/v1",
+            "https://0x8080808/v1",
+            "https://api%2eexample%2ecom/v1",
+        ] {
+            assert_eq!(endpoint_class(url), EndpointClass::Hosted, "{url}");
+        }
+    }
+}

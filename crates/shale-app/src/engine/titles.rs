@@ -264,6 +264,13 @@ pub(super) async fn handle_regenerate_title(
     provider: ProviderKind,
     model_id: String,
 ) {
+    let provider_id = match state.choose_provider(provider_id, provider).await {
+        Ok(id) => id,
+        Err(reason) => {
+            state.ask_for_provider(reason);
+            return;
+        }
+    };
     state.flush_dirty_active_streams().await;
     let cached = state.cached_tree_clone(conversation_id);
     let store = Arc::clone(&state.store);
