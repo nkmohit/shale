@@ -167,11 +167,13 @@ pub struct ShaleRootView {
     pub(crate) import_path_input: Entity<InputState>,
     pub(crate) external_config_path_input: Entity<InputState>,
     pub(crate) export_path_input: Entity<InputState>,
-    /// The conversation whose export destination in `export_path_input` came from the save panel.
+    /// The save panel destination that `export_path_input` currently shows.
     ///
-    /// The panel's replace confirmation covers one export of that conversation only, so the path
-    /// is dropped once it is used or another conversation becomes active.
-    picked_export_path_for: Option<ConversationId>,
+    /// The panel's replace confirmation covers one export of one conversation only, so this is
+    /// dropped once it is used or another conversation becomes active.
+    picked_export: Option<PickedExport>,
+    /// The latest click on an export button, used to ignore repeated clicks.
+    last_export_click: Option<ExportClick>,
     pub(crate) monthly_budget_input: Entity<InputState>,
     pub(crate) editing_preset_id: Option<PresetId>,
     pub(crate) new_preset_name_input: Entity<InputState>,
@@ -982,7 +984,8 @@ impl ShaleRootView {
             import_path_input,
             external_config_path_input,
             export_path_input,
-            picked_export_path_for: None,
+            picked_export: None,
+            last_export_click: None,
             monthly_budget_input,
             editing_preset_id: None,
             new_preset_name_input,
@@ -3614,10 +3617,10 @@ impl ShaleRootView {
         cx.spawn_in(window, async move |weak, cx| {
             let Ok(selection) = rx.await else { return };
             let _ = weak.update_in(cx, |this, window, cx| {
-                let picked = matches!(selection, Ok(Some(_)));
+                let picked = selection.as_ref().ok().cloned().flatten();
                 // The panel does not block the app, so the active thread can change while it is
                 // open. The choice was made for the previous thread and must not reach this one.
-                if picked && this.state.active_conversation_id() != Some(conversation_id) {
+                if picked.is_some() && this.state.active_conversation_id() != Some(conversation_id) {
                     this.state.push_notification(
                         NotificationLevel::Info,
                         "Export destination not used",
@@ -3627,8 +3630,14 @@ impl ShaleRootView {
                     return;
                 }
                 this.apply_picked_path(&input, selection, window, cx);
-                if picked {
-                    this.picked_export_path_for = Some(conversation_id);
+                if let Some(path) = picked {
+                    this.picked_export = Some(PickedExport {
+                        conversation_id,
+                        path,
+                        shown: this.export_path_input.read(cx).value().to_string(),
+                    });
+                    // A new choice is a new request, not a repeat of the previous export.
+                    this.last_export_click = None;
                 }
             });
         })
@@ -3637,10 +3646,12 @@ impl ShaleRootView {
 
     /// Clears a save panel destination that was chosen for a conversation that is no longer active.
     fn expire_picked_export_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.picked_export_path_for.is_some()
-            && self.picked_export_path_for != self.state.active_conversation_id()
+        if self
+            .picked_export
+            .as_ref()
+            .is_some_and(|p| Some(p.conversation_id) != self.state.active_conversation_id())
         {
-            self.picked_export_path_for = None;
+            self.picked_export = None;
             self.export_path_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
         }
@@ -3650,25 +3661,61 @@ impl ShaleRootView {
     ///
     /// A destination from the save panel is used once and then cleared, even if it was edited, so
     /// that a later export cannot silently replace the file. A path the user typed stays.
+    ///
+    /// Repeated clicks are ignored. The first click clears a picked destination, so the second
+    /// one would write the default name, which the user never chose and which may already exist.
     pub(crate) fn export_conversation(
         &mut self,
         conversation_id: ConversationId,
         format: shale_core::ExportFormat,
         default_name: &str,
+        click: &gpui_kit::ClickEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let custom = self.export_path_input.read(cx).value().trim().to_owned();
-        let picked_for = self.picked_export_path_for.take();
-        if picked_for.is_some() {
+        let now = cx.background_executor().now();
+        // Ignored clicks count too, so a held key or a run of clicks stays one request.
+        let previous = self.last_export_click.replace(ExportClick {
+            conversation_id,
+            format,
+            at: now,
+        });
+        let repeated = previous.is_some_and(|p| {
+            p.conversation_id == conversation_id
+                && p.format == format
+                && now.saturating_duration_since(p.at) < EXPORT_REPEAT_INTERVAL
+        });
+        // The system's double-click interval can be longer than ours.
+        if repeated || click.click_count() > 1 {
+            return;
+        }
+
+        let text = self.export_path_input.read(cx).value().to_string();
+        let picked = self.picked_export.take();
+        if picked.is_some() {
             self.export_path_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
         }
-        let picked_for_other = picked_for.is_some_and(|id| id != conversation_id);
+        let picked_for_other = picked
+            .as_ref()
+            .is_some_and(|p| p.conversation_id != conversation_id);
+        if let Some(picked) = picked
+            && !picked_for_other
+            && picked.shown == text
+        {
+            self.emit_command(AppCommand::ExportConversationToConfirmedPath {
+                conversation_id,
+                format,
+                destination: picked.path,
+            });
+            cx.notify();
+            return;
+        }
+        let custom = text.trim();
         let destination_path = if custom.is_empty() || picked_for_other {
             default_name.to_owned()
         } else {
-            custom
+            custom.to_owned()
         };
         self.emit_command(AppCommand::ExportConversation {
             conversation_id,
@@ -6136,6 +6183,26 @@ impl Render for ShaleRootView {
 
         root.into_any_element()
     }
+}
+
+/// How long after a click on an export button another click on it counts as a repeat.
+const EXPORT_REPEAT_INTERVAL: Duration = Duration::from_secs(1);
+
+/// An export destination that the user confirmed in the save panel.
+struct PickedExport {
+    conversation_id: ConversationId,
+    /// Exactly what the panel returned.
+    path: std::path::PathBuf,
+    /// The field text after it was filled. The field can drop or replace characters of `path`,
+    /// so this only serves to notice that the user edited it.
+    shown: String,
+}
+
+/// A click on one of the export buttons.
+struct ExportClick {
+    conversation_id: ConversationId,
+    format: shale_core::ExportFormat,
+    at: std::time::Instant,
 }
 
 /// Returns the user's home directory from the environment, without any filesystem I/O.

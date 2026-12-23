@@ -637,6 +637,15 @@ pub enum AppCommand {
         format: ExportFormat,
         destination_path: String,
     },
+    /// Exports a conversation to the exact file that the user confirmed in a save dialog.
+    ///
+    /// The path is not text: trimming it or converting it to a `String` could name another
+    /// existing file that the dialog never asked about.
+    ExportConversationToConfirmedPath {
+        conversation_id: ConversationId,
+        format: ExportFormat,
+        destination: std::path::PathBuf,
+    },
     /// Exports an artifact revision's raw content to a file on disk off the UI thread.
     ExportArtifact { filename: String, content: String },
     /// Imports a ChatGPT `conversations.json` archive into the local SQLite database.

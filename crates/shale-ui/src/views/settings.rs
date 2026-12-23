@@ -5435,12 +5435,13 @@ impl ShaleRootView {
                             .small()
                             .label("Export Markdown")
                             .disabled(active_id.is_none())
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            .on_click(cx.listener(move |this, click, window, cx| {
                                 if let Some(cid) = active_id {
                                     this.export_conversation(
                                         cid,
                                         ExportFormat::Markdown,
                                         &default_md_for_click,
+                                        click,
                                         window,
                                         cx,
                                     );
@@ -5453,12 +5454,13 @@ impl ShaleRootView {
                             .small()
                             .label("Export JSON")
                             .disabled(active_id.is_none())
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            .on_click(cx.listener(move |this, click, window, cx| {
                                 if let Some(cid) = active_id {
                                     this.export_conversation(
                                         cid,
                                         ExportFormat::Json,
                                         &default_json_for_click,
+                                        click,
                                         window,
                                         cx,
                                     );

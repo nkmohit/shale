@@ -16,11 +16,40 @@ use shale_store::{
 use super::scheduler::BackgroundTaskCancel;
 use super::*;
 
-pub(super) async fn handle_export_conversation(
+/// Where a conversation export is written.
+pub(super) enum ExportDestination {
+    /// A typed path or default file name, resolved by [`resolve_export_path`].
+    Requested(String),
+    /// The path a save dialog returned, used unchanged.
+    Confirmed(PathBuf),
+}
+
+/// Starts a conversation export unless one is already running for the same conversation.
+pub(super) fn dispatch_export_conversation(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,
     format: ExportFormat,
-    destination_path: String,
+    destination: ExportDestination,
+) {
+    let s = Arc::clone(state);
+    if !state.try_spawn_background_task(
+        super::scheduler::BackgroundTaskKey::ExportConversation(conversation_id),
+        move |cancel| async move {
+            handle_export_conversation(&s, conversation_id, format, destination, cancel).await;
+        },
+    ) {
+        tracing::debug!(
+            %conversation_id,
+            "deduplicated in-flight ExportConversation request"
+        );
+    }
+}
+
+async fn handle_export_conversation(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    format: ExportFormat,
+    destination: ExportDestination,
     cancel: BackgroundTaskCancel,
 ) {
     if cancel.is_cancelled() {
@@ -47,12 +76,15 @@ pub(super) async fn handle_export_conversation(
             return Ok(None);
         }
         state_for_overlay.overlay_live_stream_onto_tree(conversation_id, &mut tree);
-        let resolved = resolve_export_path(
-            &destination_path,
-            &tree.conversation().title,
-            format,
-            export_dir_override.as_deref(),
-        )?;
+        let resolved = match destination {
+            ExportDestination::Requested(raw) => resolve_export_path(
+                &raw,
+                &tree.conversation().title,
+                format,
+                export_dir_override.as_deref(),
+            )?,
+            ExportDestination::Confirmed(path) => path,
+        };
         let payload = match format {
             ExportFormat::Markdown => export_conversation_markdown(&tree),
             ExportFormat::Json => export_conversation_json(&tree)?,

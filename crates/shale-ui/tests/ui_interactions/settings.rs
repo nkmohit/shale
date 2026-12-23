@@ -674,6 +674,7 @@ fn data_settings_browse_buttons_fill_paths_from_native_pickers_426(cx: &mut Test
             AppCommand::ImportAuto { .. }
                 | AppCommand::ImportExternalConfig { .. }
                 | AppCommand::ExportConversation { .. }
+                | AppCommand::ExportConversationToConfirmedPath { .. }
         )
     };
     assert!(!commands.lock().unwrap().iter().any(is_submit));
@@ -683,7 +684,7 @@ fn data_settings_browse_buttons_fill_paths_from_native_pickers_426(cx: &mut Test
     let cmds = commands.lock().unwrap();
     assert!(cmds.iter().any(|c| matches!(c, AppCommand::ImportAuto { source_path } if source_path == "/tmp/picked/conversations.json")));
     assert!(cmds.iter().any(|c| matches!(c, AppCommand::ImportExternalConfig { source_path } if source_path == "/tmp/picked/mcp.json")));
-    assert!(cmds.iter().any(|c| matches!(c, AppCommand::ExportConversation { destination_path, .. } if destination_path == export_path)));
+    assert!(cmds.iter().any(|c| matches!(c, AppCommand::ExportConversationToConfirmedPath { destination, .. } if destination.as_os_str() == export_path)));
 }
 
 /// A destination confirmed in the save panel is valid for one export of one thread. Reusing it
@@ -739,6 +740,9 @@ fn picked_export_destination_is_used_for_one_export_only_426(cx: &mut TestAppCon
                 AppCommand::ExportConversation {
                     destination_path, ..
                 } => Some(destination_path),
+                AppCommand::ExportConversationToConfirmedPath { destination, .. } => {
+                    Some(format!("confirmed {}", destination.display()))
+                }
                 _ => None,
             })
             .collect()
@@ -751,13 +755,18 @@ fn picked_export_destination_is_used_for_one_export_only_426(cx: &mut TestAppCon
     click(cx, "export-md-btn");
     assert_eq!(field(cx), "");
     click(cx, "export-json-btn");
-    assert_eq!(exported_paths(), ["/tmp/picked/a.md", "thread-a.json"]);
+    assert_eq!(
+        exported_paths(),
+        ["confirmed /tmp/picked/a.md", "thread-a.json"]
+    );
 
     // Editing a picked path does not make it reusable.
     click(cx, "settings-export-browse-btn");
     answer_save_panel(cx, "/tmp/picked/a.md");
     set_export_path(cx, "/tmp/picked/a2.md");
     click(cx, "export-md-btn");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
     click(cx, "export-md-btn");
     assert_eq!(exported_paths(), ["/tmp/picked/a2.md", "thread-a.md"]);
 
@@ -786,9 +795,129 @@ fn picked_export_destination_is_used_for_one_export_only_426(cx: &mut TestAppCon
 
     // A path the user typed never went through the panel and stays as before.
     set_export_path(cx, "/tmp/typed/c.md");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
     click(cx, "export-md-btn");
     assert_eq!(field(cx), "/tmp/typed/c.md");
     assert_eq!(exported_paths(), ["/tmp/typed/c.md"]);
+}
+
+/// The first click uses up a picked destination, so a repeated click would write the default
+/// name instead and could replace a file that the user never chose.
+#[gpui_kit::test]
+fn repeated_export_clicks_write_the_picked_destination_only_426(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Data;
+    let (handle, _view, commands) = mount_window(cx, state);
+    let exports = || {
+        let is_export = |c: &AppCommand| {
+            matches!(
+                c,
+                AppCommand::ExportConversation { .. }
+                    | AppCommand::ExportConversationToConfirmedPath { .. }
+            )
+        };
+        let mut commands = commands.lock().unwrap();
+        commands.drain(..).filter(is_export).collect::<Vec<_>>()
+    };
+    let click = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .unwrap();
+    };
+    // A mouse click with a chosen click count: 2 is the second click of a double click, however
+    // long the interval in the system settings is.
+    let click_with_count = |cx: &mut TestAppContext, id: &'static str, click_count: usize| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let position = window.find(id).bounds().center();
+            let down = gpui_kit::MouseDownEvent {
+                position,
+                click_count,
+                ..Default::default()
+            };
+            let up = gpui_kit::MouseUpEvent {
+                position,
+                click_count,
+                ..Default::default()
+            };
+            window.dispatch_event(gpui_kit::PlatformInput::MouseDown(down), cx);
+            window.render_frame(cx);
+            window.dispatch_event(gpui_kit::PlatformInput::MouseUp(up), cx);
+        })
+        .unwrap();
+    };
+
+    for button in ["export-md-btn", "export-json-btn"] {
+        // The trailing space is part of the name: without it, this is another file.
+        let picked = std::path::PathBuf::from("/tmp/picked/report ");
+        click(cx, "settings-export-browse-btn");
+        cx.simulate_new_path_selection(|_| Some(picked.clone()));
+        cx.run_until_parked();
+
+        click(cx, button);
+        // Separate clicks, as from a key press, each within the interval of the one before.
+        for _ in 0..3 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(700));
+            click(cx, button);
+        }
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        click_with_count(cx, button, 2);
+
+        let written = exports();
+        assert!(
+            matches!(
+                written.as_slice(),
+                [AppCommand::ExportConversationToConfirmedPath { destination, .. }]
+                    if *destination == picked
+            ),
+            "{button}: {written:?}"
+        );
+
+        // A later single click is a new request.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        click_with_count(cx, button, 1);
+        assert!(matches!(
+            exports().as_slice(),
+            [AppCommand::ExportConversation { .. }]
+        ));
+    }
+}
+
+/// A file name that is not UTF-8 cannot be shown exactly, but it must still be used exactly.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn picked_export_destination_keeps_non_utf8_bytes_426(cx: &mut TestAppContext) {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Data;
+    let (handle, _view, commands) = mount_window(cx, state);
+    let picked = std::path::PathBuf::from(std::ffi::OsString::from_vec(
+        b"/tmp/a\tb\nc\xff.md".to_vec(),
+    ));
+    let click = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .unwrap();
+    };
+    click(cx, "settings-export-browse-btn");
+    cx.simulate_new_path_selection(|_| Some(picked.clone()));
+    cx.run_until_parked();
+    click(cx, "export-md-btn");
+    assert!(commands.lock().unwrap().iter().any(|c| matches!(
+        c,
+        AppCommand::ExportConversationToConfirmedPath { destination, .. } if *destination == picked
+    )));
 }
 
 #[gpui_kit::test]

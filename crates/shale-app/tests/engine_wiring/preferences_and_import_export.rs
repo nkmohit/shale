@@ -563,6 +563,31 @@ async fn safe_atomic_private_export_resolves_relative_paths_and_rejects_symlinks
         })
         .await;
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me");
+
+        // 5. A path confirmed in a save dialog is used unchanged. Trimming the trailing space
+        // would replace a different file.
+        let neighbor = export_dir.path().join("report");
+        std::fs::write(&neighbor, "keep-me").unwrap();
+        let confirmed = export_dir.path().join("report ");
+        handle
+            .send(AppCommand::ExportConversationToConfirmedPath {
+                conversation_id: conv_id,
+                format: ExportFormat::Markdown,
+                destination: confirmed.clone(),
+            })
+            .unwrap();
+        recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+            CoreEvent::Notification {
+                level: NotificationLevel::Success,
+                title,
+                ..
+            } if title == "Export Complete" => Some(()),
+            _ => None,
+        })
+        .await;
+        assert_eq!(std::fs::read_to_string(&neighbor).unwrap(), "keep-me");
+        let exported = std::fs::read_to_string(&confirmed).unwrap();
+        assert!(exported.contains("Privacy Audit Report"));
     }
 
     handle.shutdown();

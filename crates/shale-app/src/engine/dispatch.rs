@@ -15,7 +15,7 @@ use super::conversations::{
 };
 use super::costs::handle_update_monthly_budget;
 use super::import_export::{
-    dispatch_export_artifact, handle_export_conversation, handle_import_auto,
+    ExportDestination, dispatch_export_artifact, dispatch_export_conversation, handle_import_auto,
     handle_import_chatgpt, handle_import_external_config,
 };
 use super::knowledge::{
@@ -420,27 +420,22 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             conversation_id,
             format,
             destination_path,
-        } => {
-            let s = Arc::clone(state);
-            if !state.try_spawn_background_task(
-                BackgroundTaskKey::ExportConversation(conversation_id),
-                move |cancel| async move {
-                    handle_export_conversation(
-                        &s,
-                        conversation_id,
-                        format,
-                        destination_path,
-                        cancel,
-                    )
-                    .await;
-                },
-            ) {
-                tracing::debug!(
-                    %conversation_id,
-                    "deduplicated in-flight ExportConversation request"
-                );
-            }
-        }
+        } => dispatch_export_conversation(
+            state,
+            conversation_id,
+            format,
+            ExportDestination::Requested(destination_path),
+        ),
+        AppCommand::ExportConversationToConfirmedPath {
+            conversation_id,
+            format,
+            destination,
+        } => dispatch_export_conversation(
+            state,
+            conversation_id,
+            format,
+            ExportDestination::Confirmed(destination),
+        ),
         AppCommand::ExportArtifact { filename, content } => {
             dispatch_export_artifact(state, filename, content);
         }
