@@ -40,10 +40,10 @@ use super::quick_ask::{
 };
 use super::scheduler::{BackgroundTaskKey, LaneKey};
 use super::settings::{
-    dispatch_hotkey_command, handle_check_for_updates, handle_delete_preset,
-    handle_delete_prompt_template, handle_import_prompt_templates, handle_import_zed_theme,
-    handle_record_prompt_template_use, handle_save_preferences, handle_save_preset,
-    handle_save_prompt_template, handle_select_preset,
+    dispatch_hotkey_command, handle_acknowledge_startup_notice, handle_check_for_updates,
+    handle_delete_preset, handle_delete_prompt_template, handle_import_prompt_templates,
+    handle_import_zed_theme, handle_record_prompt_template_use, handle_save_preferences,
+    handle_save_preset, handle_save_prompt_template, handle_select_preset,
 };
 use super::streaming::dispatch_stop_generation;
 use super::titles::handle_regenerate_title;
@@ -586,6 +586,12 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Preferences, async move {
                 handle_save_preferences(&s, preferences).await;
+            });
+        }
+        AppCommand::AcknowledgeStartupNotice { id } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Preferences, async move {
+                handle_acknowledge_startup_notice(&s, id).await;
             });
         }
         AppCommand::SelectPreset { preset_id } => {
