@@ -35,6 +35,7 @@ Shale's **Universal Chat Import** (`shale_store::import_auto_file` / `AppCommand
    - Under **Universal Chat Import (8 Formats)**, enter the path to `conversations.json` (or the extracted folder) and click **Import** (`AppCommand::ImportAuto`).
    - Shale streams one conversation at a time (`serde` `Visitor::visit_seq`), commits each conversation in its own SQLite transaction, re-parents surviving messages across hidden system/tool nodes, preserves reasoning summaries (`thoughts` / `analysis` channels), strips ChatGPT private-use citation markers (`U+E200..U+E2FF`), and optimizes the SQLite FTS5 index automatically.
    - **Idempotent re-imports**: Conversation UUIDs are deterministic—re-running an import skips conversations that already exist locally without overwriting them.
+   - **No archive size limit**: Only a short prefix is read to detect the format, so exports of several hundred megabytes work, as a single file or as shards. Progress is shown during the import. If an import is interrupted, the conversations saved so far are kept; run it again to import the rest. The other chat formats are limited to 128 MiB per file.
 4. **Connect OpenAI**: Open **Settings → Providers → OpenAI** and save your OpenAI API key (stored exclusively in your OS Keychain), or export `OPENAI_API_KEY` in your shell.
 
 ---

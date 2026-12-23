@@ -1,7 +1,8 @@
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use shale_core::{
     ConversationId, CoreEvent, ExportFormat, ImportSummary, McpTransport, NotificationLevel,
@@ -261,12 +262,21 @@ pub(super) async fn handle_import_auto(
         return;
     }
     let store = Arc::clone(&state.store);
+    let progress_state = Arc::clone(state);
     let path = PathBuf::from(&source_path);
     let cancel_flag = cancel.flag();
     let bridge_cancel = cancel.clone();
     let bridge = tokio::spawn(async move {
         bridge_cancel.cancelled().await;
     });
+    // Large exports report every few conversations; limit how often that turns
+    // into a toast so progress stays visible without flooding the UI.
+    const PROGRESS_NOTIFY_INTERVAL: Duration = Duration::from_secs(2);
+    let mut last_notified: Option<Instant> = None;
+    // Conversations committed so far, shared so that a failure can report them.
+    let committed = Arc::new(AtomicU64::new(0));
+    let committed_by_import = Arc::clone(&committed);
+
     let res = tokio::task::spawn_blocking(move || {
         if cancel_flag.load(Ordering::Acquire) {
             return Ok(None);
@@ -285,17 +295,45 @@ pub(super) async fn handle_import_auto(
             return Ok(None);
         }
         store
-            .import_auto_path(&path, ImportOptions::default())
+            .import_auto_path_with_progress_cancellable(
+                &path,
+                ImportOptions::default(),
+                &cancel_flag,
+                |report| {
+                    committed_by_import.store(report.conversations_imported, Ordering::Release);
+                    if last_notified.is_some_and(|at| at.elapsed() < PROGRESS_NOTIFY_INTERVAL) {
+                        return;
+                    }
+                    last_notified = Some(Instant::now());
+                    progress_state.notify(
+                        NotificationLevel::Info,
+                        format!("Importing {} Export", report.format),
+                        report.summary(),
+                    );
+                },
+            )
             .map(Some)
     })
     .await;
 
     bridge.abort();
 
-    if cancel.is_cancelled() {
-        return;
-    }
     match res {
+        Ok(Ok(Some(report))) if report.cancelled => {
+            state.clear_tree_cache();
+            state.notify(
+                NotificationLevel::Warning,
+                "Import Cancelled",
+                format!(
+                    "Import cancelled before completion (partially imported): {}",
+                    report.summary()
+                ),
+            );
+            if !state.shutdown.is_cancelled() {
+                state.emit_conversations_loaded().await;
+                state.emit_cost_summary().await;
+            }
+        }
         Ok(Ok(Some(report))) => {
             state.clear_tree_cache();
             let summary_text = report.summary();
@@ -306,14 +344,29 @@ pub(super) async fn handle_import_auto(
                 skipped: report.skipped,
                 warnings: report.warnings,
             };
-            state.emit_conversations_loaded().await;
-            state.emit_cost_summary().await;
+            if !state.shutdown.is_cancelled() {
+                state.emit_conversations_loaded().await;
+                state.emit_cost_summary().await;
+            }
             state.emit(CoreEvent::ImportCompleted { summary });
             state.notify(NotificationLevel::Success, "Import Complete", summary_text);
         }
         Ok(Ok(None)) => {}
         Ok(Err(err)) => {
-            state.notify(NotificationLevel::Error, "Import Failed", format!("{err}"));
+            // Streamed imports commit as they go, so conversations read before the
+            // error are already saved and must show up in the sidebar.
+            let committed = committed.load(Ordering::Acquire);
+            let message = if committed > 0 {
+                state.clear_tree_cache();
+                if !state.shutdown.is_cancelled() {
+                    state.emit_conversations_loaded().await;
+                    state.emit_cost_summary().await;
+                }
+                format!("{err} ({committed} conversations imported before the error were kept)")
+            } else {
+                format!("{err}")
+            };
+            state.notify(NotificationLevel::Error, "Import Failed", message);
         }
         Err(err) => tracing::error!(error = %err, "import_auto task panicked"),
     }

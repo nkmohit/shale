@@ -15,7 +15,7 @@ use shale_core::{
     TokenUsage,
 };
 use shale_store::secrets::checkpoint_store_wal;
-use shale_store::{MemorySecretStore, Store};
+use shale_store::{MAX_IMPORT_BYTES, MemorySecretStore, Store};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, mpsc};
@@ -668,4 +668,172 @@ fn spawn_dedicated_sync_shutdown_drains_engine_teardown_cleanly() {
 
     let wal = checkpoint_store_wal(&store).expect("checkpoint WAL");
     assert_eq!(wal.busy, 0, "WAL checkpoint must not encounter busy writer");
+}
+
+/// Streams a synthetic ChatGPT export larger than the 128 MiB whole-file limit to
+/// disk. The bulk is hidden tool output, which the importer reads but drops, so
+/// the test exercises input size without a huge database.
+fn write_oversized_chatgpt_export(dir: &std::path::Path, count: usize) -> std::path::PathBuf {
+    use std::io::Write as _;
+
+    let padding = "x".repeat(MAX_IMPORT_BYTES / count + 1);
+    let path = dir.join("conversations.json");
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&path).expect("create export"));
+    for i in 0..count {
+        let (user, tool, asst) = (format!("u-{i}"), format!("t-{i}"), format!("a-{i}"));
+        let node = |parent: Option<&str>, child: Option<&str>, role: &str, text: &str| {
+            json!({
+                "parent": parent,
+                "children": child.into_iter().collect::<Vec<_>>(),
+                "message": {
+                    "author": { "role": role },
+                    "create_time": 1_700_000_000.0 + i as f64,
+                    "content": { "content_type": "text", "parts": [text] }
+                }
+            })
+        };
+        let conversation = json!({
+            "conversation_id": format!("large-{i}"),
+            "title": format!("Large #{i}"),
+            "create_time": 1_700_000_000.0 + i as f64,
+            "current_node": asst,
+            "mapping": {
+                user.clone(): node(None, Some(&tool), "user", &format!("Question {i}")),
+                tool.clone(): node(Some(&user), Some(&asst), "tool", &padding),
+                asst: node(Some(&tool), None, "assistant", &format!("Answer {i}")),
+            }
+        });
+        out.write_all(if i == 0 { b"[" } else { b"," })
+            .expect("write separator");
+        serde_json::to_writer(&mut out, &conversation).expect("write conversation");
+    }
+    out.write_all(b"]").expect("close array");
+    out.flush().expect("flush export");
+    let size = std::fs::metadata(&path).expect("export metadata").len();
+    assert!(
+        size > MAX_IMPORT_BYTES as u64,
+        "export is only {size} bytes"
+    );
+    path
+}
+
+const OVERSIZED_EXPORT_CONVERSATIONS: usize = 400;
+
+/// Waits for the first `ImportAuto` progress notification, failing on any error.
+async fn wait_for_import_progress(rx: &mut mpsc::UnboundedReceiver<CoreEvent>) {
+    recv_until(rx, Duration::from_secs(60), |ev| match ev {
+        CoreEvent::Notification {
+            level: NotificationLevel::Info,
+            title,
+            ..
+        } if title == "Importing ChatGPT Export" => Some(()),
+        CoreEvent::Notification {
+            level: NotificationLevel::Error,
+            message,
+            ..
+        } => panic!("ImportAuto failed: {message}"),
+        _ => None,
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn import_auto_streams_chatgpt_export_above_whole_file_limit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let export_path = write_oversized_chatgpt_export(dir.path(), OVERSIZED_EXPORT_CONVERSATIONS);
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(
+        Store::open(dir.path().join("shale.db"), secrets.clone()).expect("open file store"),
+    );
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    handle
+        .send(AppCommand::ImportAuto {
+            source_path: export_path.to_string_lossy().into_owned(),
+        })
+        .expect("send import");
+
+    wait_for_import_progress(&mut rx).await;
+    let summary = recv_until(&mut rx, Duration::from_secs(120), |ev| match ev {
+        CoreEvent::ImportCompleted { summary } => Some(summary),
+        CoreEvent::Notification {
+            level: NotificationLevel::Error,
+            message,
+            ..
+        } => panic!("ImportAuto failed: {message}"),
+        _ => None,
+    })
+    .await;
+    let expected = OVERSIZED_EXPORT_CONVERSATIONS as u64;
+    assert_eq!(summary.format, "ChatGPT");
+    assert_eq!(summary.conversations_imported, expected);
+    assert_eq!(summary.messages_imported, expected * 2);
+    assert_eq!(summary.skipped, 0);
+
+    handle.shutdown_and_wait().await;
+}
+
+#[tokio::test]
+async fn cancelling_import_auto_keeps_committed_chatgpt_conversations_consistent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let export_path = write_oversized_chatgpt_export(dir.path(), OVERSIZED_EXPORT_CONVERSATIONS);
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(
+        Store::open(dir.path().join("shale.db"), secrets.clone()).expect("open file store"),
+    );
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    handle
+        .send(AppCommand::ImportAuto {
+            source_path: export_path.to_string_lossy().into_owned(),
+        })
+        .expect("send import");
+    wait_for_import_progress(&mut rx).await;
+
+    // Engine shutdown is what cancels tracked background tasks.
+    tokio::time::timeout(Duration::from_secs(10), handle.shutdown_and_wait())
+        .await
+        .expect("shutdown must stop the import between conversations");
+
+    let mut cancelled_notice = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let CoreEvent::Notification { title, message, .. } = ev {
+            cancelled_notice |=
+                title == "Import Cancelled" && message.contains("partially imported");
+        }
+    }
+    assert!(cancelled_notice, "expected a partial-import notification");
+
+    let committed = store.list_conversations().expect("list conversations");
+    assert!(
+        (25..OVERSIZED_EXPORT_CONVERSATIONS).contains(&committed.len()),
+        "expected a partial import, got {} conversations",
+        committed.len()
+    );
+    for conversation in &committed {
+        let tree = store.load_tree(conversation.id).expect("load tree");
+        assert_eq!(tree.len(), 2, "every committed conversation is complete");
+    }
+
+    // Running the same import again picks up exactly where it stopped.
+    let resumed = store
+        .import_auto_path(&export_path, shale_store::ImportOptions::default())
+        .expect("resume import");
+    assert_eq!(resumed.skipped, committed.len() as u64);
+    assert_eq!(
+        resumed.conversations_imported,
+        (OVERSIZED_EXPORT_CONVERSATIONS - committed.len()) as u64
+    );
 }

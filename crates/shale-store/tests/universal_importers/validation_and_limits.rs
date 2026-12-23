@@ -1,3 +1,7 @@
+use std::sync::atomic::AtomicBool;
+
+use shale_store::MAX_IMPORT_BYTES;
+
 use super::*;
 
 #[test]
@@ -419,4 +423,130 @@ fn reimporting_shale_json_does_not_double_count_usage_or_cost() {
     assert_eq!(after_collide.total_requests, 1);
     assert_eq!(after_collide.total_usage.input_tokens, 1_000_000);
     assert!((after_collide.total_cost_usd - 2.5).abs() < 1e-9);
+}
+
+/// A minimal ChatGPT conversation with one visible user message.
+fn chatgpt_conversation(index: usize) -> serde_json::Value {
+    json!({
+        "conversation_id": format!("stream-conv-{index:04}"),
+        "title": format!("Streamed #{index}"),
+        "create_time": 1_700_000_000.0 + index as f64,
+        "mapping": {
+            format!("stream-node-{index:04}"): {
+                "parent": null,
+                "children": [],
+                "message": {
+                    "author": { "role": "user" },
+                    "create_time": 1_700_000_001.0 + index as f64,
+                    "content": { "content_type": "text", "parts": [format!("Prompt {index}")] }
+                }
+            }
+        }
+    })
+}
+
+/// Creates a sparse file one byte over the limit that starts with `prefix`.
+fn write_oversized(path: &std::path::Path, prefix: &str) {
+    std::fs::write(path, prefix).unwrap();
+    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_len(MAX_IMPORT_BYTES as u64 + 1).unwrap();
+}
+
+#[test]
+fn byte_cap_still_rejects_oversized_whole_file_formats() {
+    let store = mem_store();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("transcript.md");
+    write_oversized(&path, "# Title\n\n## User\nHello\n");
+
+    let err = store
+        .import_auto_path(&path, ImportOptions::default())
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Import(msg) if msg.contains("exceeds maximum")));
+}
+
+#[test]
+fn chatgpt_path_keeps_conversations_committed_before_a_truncated_tail() {
+    let store = mem_store();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("conversations.json");
+    let mut complete: Vec<_> = (0..30).map(chatgpt_conversation).collect();
+    // Push the damage past the sniffed prefix so detection cannot see it.
+    complete[29]["padding"] = json!("x".repeat(FORMAT_SNIFF_PREFIX_BYTES));
+    let mut body = serde_json::to_string(&complete).unwrap();
+    body.pop();
+    body.push_str(",{\"conversation_id\":\"cut");
+    std::fs::write(&path, body).unwrap();
+
+    let mut last_progress = None;
+    let err = store
+        .import_auto_path_with_progress_cancellable(
+            &path,
+            ImportOptions::default(),
+            &AtomicBool::new(false),
+            |report| last_progress = Some(report.conversations_imported),
+        )
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Import(msg) if msg.contains("invalid conversations JSON")));
+    assert_eq!(last_progress, Some(30));
+    assert_eq!(store.list_conversations().unwrap().len(), 30);
+}
+
+#[test]
+fn chatgpt_path_accepts_bom_blank_shards_single_objects_and_reports_skips() {
+    let dir = tempdir().unwrap();
+    let write = |name: &str, body: String| std::fs::write(dir.path().join(name), body).unwrap();
+    write("conversations-000.json", " \r\n".to_owned());
+    write(
+        "conversations-001.json",
+        format!("\u{feff}\n{}", json!([chatgpt_conversation(1), 7])),
+    );
+    write(
+        "conversations-002.json",
+        chatgpt_conversation(2).to_string(),
+    );
+
+    let store = mem_store();
+    let report = store
+        .import_auto_path(dir.path(), ImportOptions::default())
+        .unwrap();
+    assert_eq!(report.format, ImportSourceFormat::ChatGpt);
+    assert_eq!(report.conversations_imported, 2);
+    assert_eq!(report.skipped, 1);
+    assert_eq!(
+        report.warnings,
+        ["skipped malformed ChatGPT conversation entry"]
+    );
+    assert!(!report.cancelled);
+
+    // Re-importing one bare conversation file finds it already present.
+    let again = store
+        .import_auto_path(
+            dir.path().join("conversations-002.json"),
+            ImportOptions::default(),
+        )
+        .unwrap();
+    assert_eq!((again.conversations_imported, again.skipped), (0, 1));
+}
+
+#[test]
+fn chatgpt_path_with_tightened_limits_stays_bounded_and_atomic() {
+    let store = mem_store();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("conversations.json");
+    let body = json!([chatgpt_conversation(0), chatgpt_conversation(1)]).to_string();
+    std::fs::write(&path, body).unwrap();
+
+    let import = |options| store.import_auto_path(&path, options).unwrap_err();
+    let err = import(ImportOptions {
+        max_messages: 1,
+        ..ImportOptions::default()
+    });
+    assert!(matches!(err, StoreError::Import(msg) if msg.contains("message count")));
+    let err = import(ImportOptions {
+        max_bytes: 64,
+        ..ImportOptions::default()
+    });
+    assert!(matches!(err, StoreError::Import(msg) if msg.contains("exceeds maximum")));
+    assert!(store.list_conversations().unwrap().is_empty());
 }

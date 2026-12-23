@@ -7,10 +7,15 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// Hard upper bound on total input bytes read during a single import (128 MiB).
+/// Hard upper bound on total input bytes buffered during a single import (128 MiB).
+///
+/// ChatGPT files and directories are streamed one conversation at a time, so by
+/// default this bound does not apply to them (see [`ImportOptions::max_bytes`]).
 pub const MAX_IMPORT_BYTES: usize = 128 * 1024 * 1024;
 
 /// Hard upper bound on total messages imported in a single import run (200,000).
+///
+/// Like [`MAX_IMPORT_BYTES`], this does not apply to streamed ChatGPT paths.
 pub const MAX_IMPORT_MESSAGES: usize = 200_000;
 
 /// Hard upper bound on JSON nesting depth checked before deserialization.
@@ -79,6 +84,11 @@ pub struct ImportOptions {
     /// when the content itself carries no title.
     pub default_title: Option<String>,
     /// Maximum input bytes accepted; always clamped to [`MAX_IMPORT_BYTES`].
+    ///
+    /// ChatGPT files and directories are exempt while `skip_existing` is set and
+    /// `max_bytes`, `max_json_depth`, and `max_messages` keep their defaults:
+    /// they are streamed with per-conversation bounds and commits. Tightening any
+    /// of them selects the bounded, all-or-nothing import instead.
     pub max_bytes: usize,
     /// Maximum JSON nesting depth accepted; always clamped to [`MAX_IMPORT_JSON_DEPTH`].
     pub max_json_depth: usize,
@@ -103,6 +113,15 @@ impl Default for ImportOptions {
 }
 
 impl ImportOptions {
+    /// Whether a ChatGPT path may use the streaming importer, which enforces
+    /// per-conversation limits only and always skips existing conversations.
+    pub(super) fn allows_chatgpt_streaming(&self) -> bool {
+        self.skip_existing
+            && self.max_bytes >= MAX_IMPORT_BYTES
+            && self.max_json_depth >= MAX_IMPORT_JSON_DEPTH
+            && self.max_messages >= MAX_IMPORT_MESSAGES
+    }
+
     pub(super) fn effective_max_bytes(&self) -> usize {
         self.max_bytes.min(MAX_IMPORT_BYTES)
     }
@@ -129,6 +148,10 @@ pub struct ImportReport {
     pub skipped: u64,
     /// Non-fatal warnings recorded while parsing or normalizing the archive.
     pub warnings: Vec<String>,
+    /// Whether the import stopped early due to a cancellation request. The counts
+    /// then describe the conversations that were already committed.
+    #[serde(default)]
+    pub cancelled: bool,
 }
 
 impl ImportReport {
@@ -139,7 +162,16 @@ impl ImportReport {
             messages_imported: 0,
             skipped: 0,
             warnings: Vec::new(),
+            cancelled: false,
         }
+    }
+
+    /// Copies the running totals of the streaming ChatGPT importer.
+    pub(super) fn set_chatgpt_totals(&mut self, totals: &crate::import_chatgpt::ImportReport) {
+        self.conversations_imported = totals.imported_conversations;
+        self.messages_imported = totals.imported_messages;
+        self.skipped = totals.skipped_existing + totals.skipped_invalid;
+        self.cancelled = totals.cancelled;
     }
 
     pub(super) fn push_warning(&mut self, msg: impl Into<String>) {

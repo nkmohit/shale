@@ -25,7 +25,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -73,14 +73,14 @@ impl ImportReport {
             self.imported_conversations, self.imported_messages
         )
     }
+}
 
-    fn merge(&mut self, other: Self) {
-        self.imported_conversations += other.imported_conversations;
-        self.imported_messages += other.imported_messages;
-        self.skipped_existing += other.skipped_existing;
-        self.skipped_invalid += other.skipped_invalid;
-        self.cancelled |= other.cancelled;
-    }
+/// Notifications delivered while a streaming import runs.
+pub(crate) enum StreamEvent<'a> {
+    /// Running totals of everything committed or skipped so far.
+    Progress(&'a ImportReport),
+    /// One conversation was skipped as invalid, with a human-readable reason.
+    SkippedInvalid(String),
 }
 
 /// How often (in processed conversations) the progress callback fires.
@@ -140,33 +140,102 @@ pub fn import_chatgpt_export_with_progress_cancellable(
     }
 
     let files = collect_input_files(path)?;
+    let total = stream_export_files(store, &files, cancel, true, &mut |event| {
+        if let StreamEvent::Progress(report) = event {
+            progress(report);
+        }
+    })?;
+    progress(&total);
+    Ok(total)
+}
+
+/// Streams already-resolved export `files` in order, one SQLite transaction per
+/// conversation.
+///
+/// Conversations committed before an error stay in the database, so when anything
+/// was processed the totals are delivered as a last [`StreamEvent::Progress`]
+/// before the error is returned.
+pub(crate) fn stream_export_files(
+    store: &Store,
+    files: &[PathBuf],
+    cancel: &AtomicBool,
+    optimize_fts: bool,
+    on_event: &mut dyn FnMut(StreamEvent<'_>),
+) -> StoreResult<ImportReport> {
     let mut total = ImportReport::default();
+    let mut result = Ok(());
     for file in files {
         if cancel.load(Ordering::Acquire) {
             total.cancelled = true;
             break;
         }
-        let reader = BufReader::with_capacity(256 * 1024, open_regular_file_nofollow(&file)?);
-        let report = run_import(store, reader, Some(cancel), &mut |partial| {
-            let mut running = total;
-            running.merge(*partial);
-            progress(&running);
-        })?;
-        total.merge(report);
-        if total.cancelled {
+        // A blank shard next to real ones is harmless; a blank lone file is not
+        // an export and must fail to parse.
+        let allow_blank = files.len() > 1;
+        result = stream_export_file(store, file, allow_blank, cancel, &mut total, on_event);
+        if result.is_err() || total.cancelled {
             break;
         }
     }
-    if !total.cancelled && total.imported_messages > 0 {
-        store.optimize_fts()?;
+    if result.is_ok() && optimize_fts && !total.cancelled && total.imported_messages > 0 {
+        result = store.optimize_fts();
     }
-    progress(&total);
-    Ok(total)
+    if result.is_err() && total.processed() > 0 {
+        on_event(StreamEvent::Progress(&total));
+    }
+    result.map(|()| total)
+}
+
+fn stream_export_file(
+    store: &Store,
+    file: &Path,
+    allow_blank: bool,
+    cancel: &AtomicBool,
+    total: &mut ImportReport,
+    on_event: &mut dyn FnMut(StreamEvent<'_>),
+) -> StoreResult<()> {
+    let mut reader = BufReader::with_capacity(256 * 1024, open_regular_file_nofollow(file)?);
+    let layout = match skip_bom_and_whitespace(&mut reader)? {
+        None if allow_blank => return Ok(()),
+        Some(b'{') => JsonLayout::SingleConversation,
+        _ => JsonLayout::Array,
+    };
+    run_import(store, reader, layout, Some(cancel), total, on_event)
+}
+
+/// Advances `reader` past a UTF-8 byte order mark and leading ASCII whitespace,
+/// returning the first significant byte without consuming it, or `None` at end
+/// of input.
+pub(crate) fn skip_bom_and_whitespace(reader: &mut impl BufRead) -> io::Result<Option<u8>> {
+    const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+    if reader.fill_buf()?.starts_with(UTF8_BOM) {
+        reader.consume(UTF8_BOM.len());
+    }
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(None);
+        }
+        let blank = buf.iter().take_while(|b| b.is_ascii_whitespace()).count();
+        let first = buf.get(blank).copied();
+        reader.consume(blank);
+        if first.is_some() {
+            return Ok(first);
+        }
+    }
 }
 
 /// Imports from any reader producing a `conversations.json` array.
 pub fn import_chatgpt_reader<R: Read>(store: &Store, reader: R) -> StoreResult<ImportReport> {
-    let report = run_import(store, reader, None, &mut |_| {})?;
+    let mut report = ImportReport::default();
+    run_import(
+        store,
+        reader,
+        JsonLayout::Array,
+        None,
+        &mut report,
+        &mut |_| {},
+    )?;
     if report.imported_messages > 0 {
         store.optimize_fts()?;
     }
@@ -211,7 +280,7 @@ fn is_conversations_shard_name(path: &Path) -> bool {
         .is_some_and(|n| n.starts_with("conversations") && n.ends_with(".json"))
 }
 
-fn collect_input_files(path: &Path) -> StoreResult<Vec<PathBuf>> {
+pub(crate) fn collect_input_files(path: &Path) -> StoreResult<Vec<PathBuf>> {
     let meta = std::fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
         return Err(StoreError::Import(format!(
@@ -271,16 +340,33 @@ fn collect_input_files(path: &Path) -> StoreResult<Vec<PathBuf>> {
 // Streaming
 // ---------------------------------------------------------------------------
 
+/// Top-level shape of an export file.
+#[derive(Clone, Copy)]
+enum JsonLayout {
+    /// The standard `[conversation, ...]` export.
+    Array,
+    /// One bare conversation object, as produced by per-chat export tools.
+    SingleConversation,
+}
+
+/// Imports every conversation from `reader`, accumulating into `report` so the
+/// totals stay accurate even when an error is returned part-way through.
 fn run_import<R: Read>(
     store: &Store,
     reader: R,
+    layout: JsonLayout,
     cancel: Option<&AtomicBool>,
-    progress: &mut dyn FnMut(&ImportReport),
-) -> StoreResult<ImportReport> {
-    let mut report = ImportReport::default();
-    let cancelled = stream_conversations(reader, cancel, |raw| {
+    report: &mut ImportReport,
+    on_event: &mut dyn FnMut(StreamEvent<'_>),
+) -> StoreResult<()> {
+    let mut import_conversation = |raw: Option<RawConversation>| -> StoreResult<()> {
         match raw {
-            None => report.skipped_invalid += 1,
+            None => {
+                report.skipped_invalid += 1;
+                on_event(StreamEvent::SkippedInvalid(
+                    "skipped malformed ChatGPT conversation entry".to_owned(),
+                ));
+            }
             Some(raw) => match import_one(store, &raw)? {
                 Outcome::Imported(n) => {
                     report.imported_conversations += 1;
@@ -290,16 +376,36 @@ fn run_import<R: Read>(
                 Outcome::Invalid(reason) => {
                     tracing::debug!(%reason, "skipped ChatGPT conversation");
                     report.skipped_invalid += 1;
+                    on_event(StreamEvent::SkippedInvalid(
+                        match conversation_id_for(&raw) {
+                            Some(id) => format!("skipped ChatGPT conversation {id}: {reason}"),
+                            None => format!("skipped ChatGPT conversation: {reason}"),
+                        },
+                    ));
                 }
             },
         }
-        if report.processed() % PROGRESS_INTERVAL == 0 {
-            progress(&report);
+        if report.processed().is_multiple_of(PROGRESS_INTERVAL) {
+            on_event(StreamEvent::Progress(report));
         }
         Ok(())
-    })?;
-    report.cancelled = cancelled;
-    Ok(report)
+    };
+
+    match layout {
+        JsonLayout::Array => {
+            let cancelled = stream_conversations(reader, cancel, import_conversation)?;
+            report.cancelled |= cancelled;
+        }
+        JsonLayout::SingleConversation => {
+            let invalid = |e| StoreError::Import(format!("invalid ChatGPT conversation JSON: {e}"));
+            let mut de = serde_json::Deserializer::from_reader(reader);
+            let LenientConversation(raw) =
+                LenientConversation::deserialize(&mut de).map_err(invalid)?;
+            de.end().map_err(invalid)?;
+            import_conversation(raw)?;
+        }
+    }
+    Ok(())
 }
 
 struct ValueBudget {
