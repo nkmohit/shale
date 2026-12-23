@@ -13,8 +13,8 @@ use super::conversations::{
     handle_count_conversation_branches, handle_create_conversation, handle_create_folder,
     handle_delete_conversation, handle_delete_folder, handle_fork_conversation,
     handle_move_conversation_to_folder, handle_pin_conversation, handle_rename_conversation,
-    handle_rename_folder, handle_select_branch_node, handle_select_conversation,
-    handle_switch_branch,
+    handle_rename_folder, handle_reveal_message, handle_select_branch_node,
+    handle_select_conversation, handle_switch_branch,
 };
 use super::costs::handle_update_monthly_budget;
 use super::import_export::{
@@ -349,6 +349,16 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             let s = Arc::clone(state);
             state.enqueue_branch_switch_task(conversation_id, async move {
                 handle_select_branch_node(&s, conversation_id, message_id).await;
+            });
+        }
+        AppCommand::RevealMessage {
+            conversation_id,
+            message_id,
+        } => {
+            let selection_seq = state.next_selection_seq();
+            let s = Arc::clone(state);
+            state.enqueue_branch_switch_task(conversation_id, async move {
+                handle_reveal_message(&s, conversation_id, message_id, selection_seq).await;
             });
         }
         AppCommand::ForkConversation {

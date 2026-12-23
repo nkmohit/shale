@@ -970,7 +970,7 @@ fn render_sidebar_row(
                             this.sidebar_list_focus.focus(window, cx);
                             this.state.pending_conversation_id = Some(conv_id);
                             this.state.pending_create_request_id = None;
-                            this.emit_command(AppCommand::SelectConversation {
+                            this.emit_navigation(AppCommand::SelectConversation {
                                 conversation_id: conv_id,
                             });
                             if this.state.active_tree.as_ref().map(|t| t.conversation().id)
