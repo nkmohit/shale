@@ -7,7 +7,7 @@ use shale_core::{
     NotificationLevel, PresetId, ProviderId, ProviderKind, ResponseLatency, TokenUsage,
 };
 use shale_providers::{
-    ChatRequest, CoalesceConfig, CoalescedEvent, ProviderError, coalesce_stream,
+    ChatRequest, CoalesceConfig, CoalescedEvent, PromptReuse, ProviderError, coalesce_stream,
 };
 use shale_store::Store;
 use tokio_util::sync::CancellationToken;
@@ -189,6 +189,7 @@ pub(super) async fn run_quick_ask_stream(
     let synthetic_conv = ConversationId::new();
     let user_msg = Message::user(synthetic_conv, None, req.prompt);
     let chat_req = ChatRequest::new(req.model_id.clone(), vec![user_msg], resolved_params)
+        .with_prompt_reuse(PromptReuse::OneOff)
         .with_response_header_timeout(state.response_header_timeout());
     let started = Instant::now();
 
@@ -256,6 +257,8 @@ pub(super) async fn run_quick_ask_stream(
                 }
                 final_latency = Some(summary.latency);
             }
+            // The summary's latency already accounts for it.
+            Ok(CoalescedEvent::OutputStarted) => {}
             Ok(CoalescedEvent::ToolCall { .. }) => {}
             Err(ProviderError::Cancelled) => {
                 state.emit(CoreEvent::QuickAskCompleted {

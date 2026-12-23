@@ -228,12 +228,13 @@ fn deferred_hotkey_daemon_spawn_error_emits_one_actionable_fallback_event() {
     let factory_called = Arc::new(AtomicBool::new(false));
     let factory_flag = Arc::clone(&factory_called);
 
-    let (deferred, mut rx) = DeferredHotkeyDaemon::spawn_with_factory_and_spawner(
+    let (deferred, mut rx) = DeferredHotkeyDaemon::spawn_configured(
         move || {
             factory_flag.store(true, Ordering::SeqCst);
             let (backend, _) = MockHotkeyBackend::new(Platform::current());
             Box::new(backend)
         },
+        shale_core::DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT,
         |_task| {
             Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
