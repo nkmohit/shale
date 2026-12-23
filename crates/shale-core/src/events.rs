@@ -1200,6 +1200,9 @@ pub enum CoreEvent {
         configured_keys: Vec<ProviderKind>,
         #[serde(default)]
         configured_provider_ids: Vec<ProviderId>,
+        /// Providers whose key is held in memory only. See [`crate::SecretStore::is_session_only`].
+        #[serde(default)]
+        session_only_provider_ids: Vec<ProviderId>,
     },
     /// Assistant presets updated.
     PresetsUpdated {
@@ -1234,7 +1237,13 @@ pub enum CoreEvent {
         elapsed_ms: u64,
     },
     /// Search backends that currently have a stored API key.
-    WebSearchKeysUpdated { configured: Vec<WebSearchBackend> },
+    WebSearchKeysUpdated {
+        configured: Vec<WebSearchBackend>,
+        /// The configured ones whose key is held in memory only. See
+        /// [`crate::SecretStore::is_session_only`].
+        #[serde(default)]
+        session_only: Vec<WebSearchBackend>,
+    },
     /// Complete list of knowledge and web citations for an assistant message,
     /// replacing any list sent earlier for the same message.
     KnowledgeCitationsLoaded {

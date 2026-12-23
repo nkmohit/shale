@@ -28,8 +28,13 @@ fn web_toggle_hint(provider_search: bool) -> &'static str {
 }
 
 /// Says where the selected service's API key is, or would be, kept.
-fn key_storage_hint(has_key: bool, session_only: bool) -> &'static str {
-    match (has_key, session_only) {
+///
+/// `volatile` tells that the OS keychain is not in use at all.
+fn key_storage_hint(has_key: bool, session_only: bool, volatile: bool) -> &'static str {
+    match (has_key, volatile) {
+        (true, false) if session_only => {
+            "API key kept in memory for this session only, because no default keyring was created. It is lost when Shale quits. Save it again to create one."
+        }
         (true, false) => "API key stored in the OS keychain.",
         (true, true) => {
             concat!(
@@ -305,8 +310,10 @@ impl ShaleRootView {
                     }),
             )
             .when(needs_key, |card| {
-                let session_only = self.state.secret_store_volatile;
-                let hint = key_storage_hint(has_key, session_only);
+                let volatile = self.state.secret_store_volatile;
+                let session_only =
+                    volatile || self.state.session_only_web_search_keys.contains(&selected);
+                let hint = key_storage_hint(has_key, session_only, volatile);
                 card.child(
                     div()
                         .id("settings-web-search-key-storage")

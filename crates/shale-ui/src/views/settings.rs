@@ -470,13 +470,14 @@ impl ShaleRootView {
                 let kind = cfg.kind;
                 let provider_id = cfg.id;
                 let has_key = self.state.is_provider_configured(cfg);
+                let key_is_session_only = self.state.is_provider_key_session_only(cfg);
                 let is_active = if kind.is_local() {
                     self.state.is_local_provider_online(kind)
                 } else {
                     has_key
                 };
                 let status_color = if is_active {
-                    if !kind.is_local() && self.state.secret_store_volatile {
+                    if !kind.is_local() && key_is_session_only {
                         p.warning
                     } else {
                         p.success
@@ -561,7 +562,7 @@ impl ShaleRootView {
                             ),
                     )
                     .when(kind.requires_api_key(), |this| {
-                        let key_storage_label = self.state.provider_key_storage_label();
+                        let key_storage_label = self.state.provider_key_storage_label(cfg);
                         this.child(
                             v_flex()
                                 .gap(px(5.))
@@ -583,7 +584,7 @@ impl ShaleRootView {
                                                 .aria_label(key_storage_label)
                                                 .text_size(px(11.))
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(if self.state.secret_store_volatile {
+                                                .text_color(if key_is_session_only {
                                                     p.warning
                                                 } else {
                                                     p.tertiary

@@ -25,7 +25,10 @@ pub mod relocate;
 pub mod repo;
 pub mod search;
 pub mod secrets;
-#[cfg(feature = "system-keyring")]
+#[cfg(all(
+    feature = "system-keyring",
+    not(any(target_os = "linux", target_os = "freebsd"))
+))]
 mod split_secrets;
 
 pub use db::{Store, write_private_file, write_private_file_atomic, write_private_file_unique};

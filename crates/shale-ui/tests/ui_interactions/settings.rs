@@ -150,6 +150,7 @@ fn provider_url_sync_preset_sliders_ollama_detection_and_theme_bootstrap(cx: &mu
                     providers: custom_providers,
                     configured_keys: vec![],
                     configured_provider_ids: vec![],
+                    session_only_provider_ids: Vec::new(),
                 },
                 window,
                 cx,
@@ -923,12 +924,19 @@ fn issue_150_honest_local_detection_session_only_badges_and_pluralization(cx: &m
                 pricing: None,
             })
             .collect();
+        let session_only_event = CoreEvent::ProvidersUpdated {
+            providers: providers.clone(),
+            configured_keys: vec![ProviderKind::OpenAiCompatible],
+            configured_provider_ids: vec![custom_id],
+            session_only_provider_ids: vec![custom_id],
+        };
         view.update(cx, |v, cx| {
             v.apply_core_event(
                 CoreEvent::ProvidersUpdated {
                     providers,
                     configured_keys: vec![ProviderKind::OpenAiCompatible],
                     configured_provider_ids: vec![custom_id],
+                    session_only_provider_ids: Vec::new(),
                 },
                 window,
                 cx,
@@ -962,8 +970,8 @@ fn issue_150_honest_local_detection_session_only_badges_and_pluralization(cx: &m
             Some("Session only · 4 models")
         );
         assert_eq!(
-            window.find(storage_id).label(),
-            Some("Session only (volatile memory)")
+            window.find(storage_id.clone()).label(),
+            Some("Session only")
         );
 
         // Switching to 1 model confirms exact singular "Session only · 1 model".
@@ -990,8 +998,32 @@ fn issue_150_honest_local_detection_session_only_badges_and_pluralization(cx: &m
         });
         window.render_frame(cx);
         assert_eq!(
+            window.find(status_id.clone()).label(),
+            Some("Session only · 1 model")
+        );
+
+        // A key that stayed in memory beside a working keychain says so too, and only
+        // that key: OpenAI shares the store but not the label.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::SecretStoreStatusChanged {
+                    volatile: false,
+                    reason: None,
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(session_only_event, window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
             window.find(status_id).label(),
             Some("Session only · 1 model")
+        );
+        assert_eq!(window.find(storage_id).label(), Some("Session only"));
+        assert_eq!(
+            window.find("provider-storage-OpenAI").label(),
+            Some("Stored in OS Keychain")
         );
     })
     .unwrap();
@@ -1076,7 +1108,7 @@ fn settings_provider_and_empty_state_hints_reflect_secret_store_backend(cx: &mut
         assert!(volatile_subtitle.contains("cleared on restart"));
         assert_eq!(
             window.find("provider-storage-OpenAI").label(),
-            Some("Session only (volatile memory)")
+            Some("Session only")
         );
         assert_eq!(
             window.find("provider-key-OpenAI").placeholder(),
@@ -1102,7 +1134,7 @@ fn settings_provider_and_empty_state_hints_reflect_secret_store_backend(cx: &mut
         let groq_key_id = gpui_kit::SharedString::from(format!("provider-key-Groq-{groq_idx}"));
         assert_eq!(
             window.find(groq_storage_id).label(),
-            Some("Session only (volatile memory)")
+            Some("Session only")
         );
         assert_eq!(
             window.find(groq_key_id).placeholder(),
@@ -1231,7 +1263,7 @@ fn settings_initial_volatile_secret_store_shows_session_only_hints_from_first_fr
         assert!(subtitle.contains("this session only"));
         assert_eq!(
             window.find("provider-storage-Anthropic").label(),
-            Some("Session only (volatile memory)")
+            Some("Session only")
         );
         assert_eq!(
             window.find("provider-key-Anthropic").placeholder(),
@@ -1576,6 +1608,7 @@ fn clearing_a_key_shows_it_until_the_engine_confirms_the_removal(cx: &mut TestAp
                     providers,
                     configured_keys: Vec::new(),
                     configured_provider_ids: Vec::new(),
+                    session_only_provider_ids: Vec::new(),
                 },
                 window,
                 cx,

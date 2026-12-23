@@ -429,7 +429,8 @@ impl Store {
     ///
     /// A preserved secret that the OS keychain rejected earlier in this session
     /// is written again, so success means that no secret is left behind in memory
-    /// while the keychain is in use.
+    /// while the keychain is in use, unless the user declined to create a keyring.
+    /// [`Self::mcp_server_has_session_only_secret`] tells those cases apart.
     ///
     /// If either SQLite or the secret store fails, the changes to both are rolled
     /// back so they cannot diverge.
