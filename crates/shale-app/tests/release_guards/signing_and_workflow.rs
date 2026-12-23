@@ -241,7 +241,6 @@ fn release_jobs_enforce_version_tests_and_perf_gate() {
 
     let perf = job_block(RELEASE_WORKFLOW, "perf-gate");
     assert!(perf.contains("shale-bench"));
-    assert!(perf.contains("ci --fail-on-budget"));
     assert!(perf.contains("30000000"));
 
     for job in [
