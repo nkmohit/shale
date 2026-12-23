@@ -18,8 +18,11 @@ use crate::motion::{INSPECTOR_COLLAPSED_WIDTH, INSPECTOR_EXPANDED_WIDTH, panel_s
 use crate::state::{ShaleUiState, format_branch_preview};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, tabular_mono_features,
+    text_tooltip,
 };
-use crate::views::{ShaleRootView, arrow_key_step, keyed_focus_handle, wrapping_step};
+use crate::views::{
+    REASONING_LEVEL_HINT, ShaleRootView, arrow_key_step, keyed_focus_handle, wrapping_step,
+};
 
 /// Segments of the reasoning-effort control, in display order.
 const EFFORT_OPTIONS: [(&str, Option<ReasoningEffort>); 4] = [
@@ -266,8 +269,10 @@ impl ShaleRootView {
                     .gap(px(8.))
                     .child(
                         div()
+                            .id("inspector-reasoning-label")
                             .text_size(px(11.5))
                             .text_color(p.muted_foreground)
+                            .tooltip(text_tooltip(REASONING_LEVEL_HINT))
                             .child("Reasoning"),
                     )
                     .child(

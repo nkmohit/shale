@@ -9,5 +9,5 @@ Icon=shale
 Terminal=false
 Categories=Development;Network;Utility;Chat;
 Keywords=AI;LLM;Chat;MCP;Assistant;Developer;
-StartupWMClass=shale
+StartupWMClass=dev.shale.app
 StartupNotify=true

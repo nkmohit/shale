@@ -159,7 +159,7 @@ impl ShaleRootView {
                         .px(px(18.))
                         .py(px(8.))
                         .gap(px(8.))
-                        .bg(p.warning.opacity(0.10))
+                        .bg(p.warning_tint(0.10))
                         .border_t_1()
                         .border_color(p.warning.opacity(0.35))
                         .items_center()
@@ -180,7 +180,7 @@ impl ShaleRootView {
                                         .flex_1()
                                         .min_w_0()
                                         .text_size(px(12.))
-                                        .text_color(p.warning)
+                                        .text_color(p.warning_on_tint)
                                         .child(format!(
                                             "{provider_label} has no API key configured. Switch models or add a key in Settings."
                                         )),
