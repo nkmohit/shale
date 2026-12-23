@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
@@ -101,8 +101,16 @@ const MIN_SEMANTIC_SIMILARITY: f32 = 0.25;
 const EMBED_BATCH_SIZE: usize = 32;
 /// Short input used to tell an unavailable embedding endpoint from a rejected chunk.
 const EMBED_PROBE_TEXT: &str = "ping";
-/// Failed single-chunk requests in a row before the endpoint is probed again.
+/// Failed single-chunk requests in a row before the endpoint is probed again, and
+/// [`EmbedError::Unavailable`] failures in a row before a run gives up on it.
 const MAX_CONSECUTIVE_EMBED_FAILURES: usize = 4;
+/// Failed embedding requests at least this slow count against
+/// [`EMBED_STALL_BUDGET`]. Refusals such as HTTP 400 return well before this.
+const EMBED_STALL_AFTER: Duration = Duration::from_secs(5);
+/// Total time one indexing run may lose to slow failed embedding requests. At the
+/// app's 30 s request timeout, the third timeout uses it up, so one chunk that times
+/// out in its batch and again on its own does not.
+const EMBED_STALL_BUDGET: Duration = Duration::from_secs(75);
 /// Automatically scan all enabled vectors alongside FTS5 up to this chunk count.
 const VECTOR_FULL_SCAN_THRESHOLD: i64 = 4_000;
 /// Upper bound on rows scanned during pure-vector fallback for very large indexes.
@@ -144,14 +152,32 @@ const STOP_WORDS: &[&str] = &[
 /// Errors returned by [`KnowledgeEmbedder::embed_batch`] never abort indexing or
 /// retrieval: [`Store`] logs a warning and falls back cleanly to its built-in
 /// lexical BM25 + 256-dim feature-hashed vectors. While indexing, a failed batch
-/// is retried chunk by chunk unless a short probe input fails as well.
+/// is retried chunk by chunk unless a short probe input fails as well, and a run
+/// stops calling an endpoint whose requests keep timing out or losing connection.
 pub trait KnowledgeEmbedder: Send + Sync {
     /// Stable model identifier stored alongside semantic vectors in SQLite so
     /// queries only compare vectors produced in the same embedding space.
     fn model_id(&self) -> &str;
 
     /// Computes one dense `f32` embedding vector per input text in order.
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, String>;
+    ///
+    /// # Errors
+    /// Returns [`EmbedError::Rejected`] if the endpoint answered but refused the
+    /// input, and [`EmbedError::Unavailable`] if it gave no usable answer.
+    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError>;
+}
+
+/// Why a [`KnowledgeEmbedder`] request failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EmbedError {
+    /// The endpoint answered and refused this input, for example because it is
+    /// longer than the model's context window. Other inputs may still succeed.
+    #[error("{0}")]
+    Rejected(String),
+    /// The request timed out, lost its connection, or found the service
+    /// overloaded or down. Further requests are likely to fail as well.
+    #[error("{0}")]
+    Unavailable(String),
 }
 
 /// Retrieval backend actually used to score a [`KnowledgeSearchResult`].

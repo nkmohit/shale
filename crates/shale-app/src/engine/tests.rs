@@ -827,3 +827,38 @@ fn rejected_tree_insert_drops_outdated_cache_entry() {
     state.cache_loaded_tree_if_fresh(tree, stamp);
     assert!(state.cached_tree_clone(conversation_id).is_none());
 }
+
+#[test]
+fn embedding_refusals_are_told_apart_from_unavailable_endpoints() {
+    use shale_providers::ProviderError;
+    use shale_store::EmbedError;
+
+    let http = |status| ProviderError::Http {
+        status,
+        message: "failed".into(),
+    };
+    for refused in [
+        http(400),
+        http(413),
+        http(500),
+        ProviderError::Protocol("empty embedding".into()),
+    ] {
+        let error = super::knowledge::embed_error(&refused);
+        assert!(matches!(error, EmbedError::Rejected(_)), "{refused:?}");
+    }
+    for unavailable in [
+        ProviderError::Network("request timed out".into()),
+        ProviderError::Network("connection refused".into()),
+        http(503),
+        ProviderError::RateLimit {
+            retry_after_secs: None,
+            message: "slow down".into(),
+        },
+    ] {
+        let error = super::knowledge::embed_error(&unavailable);
+        assert!(
+            matches!(error, EmbedError::Unavailable(_)),
+            "{unavailable:?}"
+        );
+    }
+}

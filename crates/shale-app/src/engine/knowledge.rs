@@ -6,8 +6,8 @@ use shale_core::{
     AppPreferences, ConversationId, CoreEvent, KnowledgeCitation, KnowledgeFolderSummary, Message,
     MessageId, ModelParams, NotificationLevel, Role,
 };
-use shale_providers::OpenAiEmbeddingClient;
-use shale_store::{KnowledgeEmbedder, format_cited_context};
+use shale_providers::{OpenAiEmbeddingClient, ProviderError};
+use shale_store::{EmbedError, KnowledgeEmbedder, format_cited_context};
 use tokio::runtime::Handle as RuntimeHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -51,13 +51,29 @@ impl KnowledgeEmbedder for TokioEmbeddingAdapter {
         self.client.model_id()
     }
 
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
+    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
         let owned: Vec<String> = texts.iter().map(|s| (*s).to_owned()).collect();
         let client = Arc::clone(&self.client);
         self.handle.block_on(async move {
             let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-            client.embed(&refs).await.map_err(|e| e.to_string())
+            client.embed(&refs).await.map_err(|e| embed_error(&e))
         })
+    }
+}
+
+/// Separates an endpoint that refused the input from one that gave no usable
+/// answer, which decides whether indexing keeps calling it.
+///
+/// HTTP 500 counts as a refusal because some servers report an oversized input
+/// that way.
+pub(super) fn embed_error(err: &ProviderError) -> EmbedError {
+    let message = err.to_string();
+    match err {
+        ProviderError::Protocol(_) => EmbedError::Rejected(message),
+        ProviderError::Http { status, .. } if !matches!(status, 408 | 502..=504 | 529) => {
+            EmbedError::Rejected(message)
+        }
+        _ => EmbedError::Unavailable(message),
     }
 }
 

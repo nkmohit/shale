@@ -7,17 +7,19 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use shale_store::{IndexStats, KnowledgeEmbedder, MemorySecretStore, Store};
+use shale_store::{EmbedError, IndexStats, KnowledgeEmbedder, MemorySecretStore, Store};
 use tempfile::TempDir;
 
 const MODEL: &str = "length-limited";
 const MAX_INPUT_CHARS: usize = 6_000;
 
 /// Rejects any request holding an input over [`MAX_INPUT_CHARS`], fails the
-/// first `transient_failures` requests, and rejects everything while `offline`.
+/// first `transient_failures` requests, and fails everything while `offline`, or
+/// everything but short inputs such as the probe while `overloaded`.
 #[derive(Default)]
 struct LimitedEmbedder {
     offline: AtomicBool,
+    overloaded: AtomicBool,
     transient_failures: Mutex<usize>,
     requests: Mutex<Vec<usize>>,
 }
@@ -27,18 +29,23 @@ impl KnowledgeEmbedder for LimitedEmbedder {
         MODEL
     }
 
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
+    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
         self.requests.lock().expect("requests").push(texts.len());
         if self.offline.load(Ordering::SeqCst) {
-            return Err("connection refused".into());
+            return Err(EmbedError::Unavailable("connection refused".into()));
+        }
+        if self.overloaded.load(Ordering::SeqCst) && texts.iter().any(|t| t.len() > 10) {
+            return Err(EmbedError::Unavailable("request timed out".into()));
         }
         let mut remaining = self.transient_failures.lock().expect("failures");
         if *remaining > 0 {
             *remaining -= 1;
-            return Err("request timed out".into());
+            return Err(EmbedError::Unavailable("request timed out".into()));
         }
         if texts.iter().any(|t| t.chars().count() > MAX_INPUT_CHARS) {
-            return Err("HTTP 400: input exceeds the token limit".into());
+            return Err(EmbedError::Rejected(
+                "HTTP 400: input exceeds the token limit".into(),
+            ));
         }
         Ok(texts.iter().map(|_| vec![1.0, 0.5]).collect())
     }
@@ -182,4 +189,32 @@ fn outage_trips_breaker_keeps_stored_vectors_and_recovers() {
     let recovered = fixture.index(&embedder);
     assert_eq!(recovered.files_indexed, 1);
     assert_eq!(fixture.semantic_chunks(), stored + 1);
+}
+
+#[test]
+fn real_chunks_that_keep_timing_out_trip_the_breaker_although_probes_succeed() {
+    let fixture = Fixture::new(|root| {
+        for i in 0..100 {
+            fs::write(
+                root.join(format!("doc_{i:03}.md")),
+                format!("Document {i}.\n"),
+            )
+            .expect("write");
+        }
+    });
+    let embedder = LimitedEmbedder::default();
+    embedder.overloaded.store(true, Ordering::SeqCst);
+
+    let stats = fixture.index(&embedder);
+    assert_eq!(stats.files_indexed, 100, "all files stay searchable");
+    assert_eq!(stats.semantic_chunks_failed, 100);
+    assert_eq!(
+        embedder.requests.lock().expect("requests").len(),
+        6,
+        "two files with a batch, a probe and a retry each, then no more requests"
+    );
+
+    embedder.overloaded.store(false, Ordering::SeqCst);
+    let recovered = fixture.index(&embedder);
+    assert_eq!(recovered.semantic_chunks_embedded, 100);
 }

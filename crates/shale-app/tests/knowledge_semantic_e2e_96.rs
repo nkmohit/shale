@@ -332,6 +332,19 @@ async fn rejected_chunk_is_reported_and_later_files_keep_semantic_vectors() {
     let store = Arc::new(
         Store::open(dir.path().join("shale.db"), Arc::clone(&secrets)).expect("open store"),
     );
+    let preferences = |enabled| AppPreferences {
+        knowledge_embeddings: KnowledgeEmbeddingConfig {
+            enabled,
+            endpoint_url: embed_url.clone(),
+            model: "mock-embed-v1".into(),
+        },
+        ..AppPreferences::default()
+    };
+    // Stored before the engine starts: saving through the engine would queue a
+    // folder refresh that could run at any point relative to the commands below.
+    store
+        .set_setting_json("ui.preferences.v1", &preferences(true))
+        .expect("store preferences");
     let (handle, mut rx) = ShaleEngine::spawn_on(
         &tokio::runtime::Handle::current(),
         Arc::clone(&store),
@@ -347,23 +360,6 @@ async fn rejected_chunk_is_reported_and_later_files_keep_semantic_vectors() {
         _ => None,
     })
     .await;
-
-    let save_embeddings = |enabled| {
-        handle
-            .send(AppCommand::SavePreferences {
-                preferences: AppPreferences {
-                    knowledge_embeddings: KnowledgeEmbeddingConfig {
-                        enabled,
-                        endpoint_url: embed_url.clone(),
-                        model: "mock-embed-v1".into(),
-                    },
-                    ..AppPreferences::default()
-                },
-            })
-            .expect("send SavePreferences");
-    };
-    save_embeddings(true);
-    wait_for_preferences_endpoint(&store, &embed_url).await;
 
     handle
         .send(AppCommand::AddKnowledgeFolder {
@@ -408,7 +404,11 @@ async fn rejected_chunk_is_reported_and_later_files_keep_semantic_vectors() {
     );
 
     // Turning embeddings off refreshes the cards without a reindex.
-    save_embeddings(false);
+    handle
+        .send(AppCommand::SavePreferences {
+            preferences: preferences(false),
+        })
+        .expect("send SavePreferences");
     let coverage = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
         CoreEvent::KnowledgeFoldersUpdated { folders } => {
             folders.first().map(|f| f.semantic_chunk_count)

@@ -15,7 +15,7 @@ use crate::repo::to_micros;
 
 use super::chunking::chunk_document;
 use super::embeddings::{
-    compute_semantic_chunk_blobs, content_hash_hex, embed_chunk, quantize_embedding,
+    EmbedRun, compute_semantic_chunk_blobs, content_hash_hex, embed_chunk, quantize_embedding,
 };
 use super::ingestion::{
     ExistingDoc, PendingDoc, PreparedChunk, extract_utf8_text, metadata_modified_unix,
@@ -45,7 +45,8 @@ impl Store {
     ///
     /// Embedder failures never fail the run. A failed batch is retried chunk by
     /// chunk, so only chunks the endpoint rejects fall back to the built-in lexical
-    /// vectors. If the endpoint is unavailable, the rest of the run is lexical-only.
+    /// vectors. If the endpoint is unavailable or its requests keep timing out, the
+    /// rest of the run is lexical-only.
     /// [`IndexStats`] reports how many chunks were embedded and how many failed.
     pub fn index_knowledge_folder_with_embedder(
         &self,
@@ -167,7 +168,7 @@ impl Store {
         let mut pending_writes: Vec<PendingDoc> = Vec::new();
         let mut pending_stat_updates: Vec<(String, String, i64, i64)> = Vec::new();
         let mut files_skipped: usize = 0;
-        let mut embedder_failed = false;
+        let mut embed_run = EmbedRun::default();
         let mut semantic_chunks_embedded: usize = 0;
         let mut semantic_chunks_failed: usize = 0;
 
@@ -185,7 +186,7 @@ impl Store {
             // semantic vectors, re-index it so semantic vectors are populated —
             // unless the embedder already failed during this run (circuit breaker).
             if let Some(prev) = existing_docs.get(&rel_path)
-                && (prev.has_matching_semantic || embedder_failed)
+                && (prev.has_matching_semantic || embed_run.endpoint_unavailable())
                 && let Some((byte_size, modified_unix)) = stat_file_safely_within_root(
                     &canonical_root,
                     &file.path,
@@ -213,7 +214,7 @@ impl Store {
             // inside the same-second window or with touched mtime skip parsing.
             let content_hash = content_hash_hex(&bytes);
             if let Some(prev) = existing_docs.get(&rel_path)
-                && (prev.has_matching_semantic || embedder_failed)
+                && (prev.has_matching_semantic || embed_run.endpoint_unavailable())
                 && prev.content_hash == content_hash
             {
                 semantic_chunks_failed += prev.missing_semantic_chunks;
@@ -253,12 +254,8 @@ impl Store {
                 continue;
             }
 
-            let semantic_blobs = compute_semantic_chunk_blobs(
-                &rel_path,
-                &raw_chunks,
-                embedder,
-                &mut embedder_failed,
-            );
+            let semantic_blobs =
+                compute_semantic_chunk_blobs(&rel_path, &raw_chunks, embedder, &mut embed_run);
 
             if requested_semantic_model.is_some() {
                 let embedded = semantic_blobs.iter().flatten().count();
