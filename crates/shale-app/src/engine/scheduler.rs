@@ -577,9 +577,11 @@ impl EngineState {
         hits: Vec<shale_core::SearchHit>,
         elapsed_ms: u64,
     ) {
-        let Ok(mut queue) = self.search.state.lock() else {
+        let Ok(mut guard) = self.search.state.lock() else {
             return;
         };
+        // Reborrowed so that its fields can be used independently.
+        let queue = &mut *guard;
         let window_id = req.window_id;
         let Some(slot) = queue
             .slots

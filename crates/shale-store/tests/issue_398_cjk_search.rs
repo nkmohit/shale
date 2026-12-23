@@ -240,7 +240,8 @@ fn interrupted_reindex_resumes_where_it_stopped() {
         // Put the index back into the state that version 8 left behind.
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
-            "UPDATE messages_fts SET content = replace(content, ' ', '');
+            "UPDATE messages_fts SET content =
+                 (SELECT content FROM messages WHERE seq = messages_fts.rowid);
              INSERT INTO app_settings (key, value)
              SELECT 'search.unspaced_reindex_before', MAX(seq) + 1 FROM messages;",
         )

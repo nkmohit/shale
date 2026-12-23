@@ -1302,11 +1302,11 @@ fn global_search_says_when_results_are_incomplete_and_repeats_itself(cx: &mut Te
     let first_seq = searches().last().expect("a search was sent").0;
 
     cx.update_window(handle.into(), |_, window, cx| {
-        let apply = |event, window: &mut Window, cx: &mut gpui_kit::App| {
+        let apply = |event, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
             view.update(cx, |v, cx| v.apply_core_event(event, window, cx));
             window.render_frame(cx);
         };
-        let notice = |window: &Window| {
+        let notice = |window: &gpui_kit::Window| {
             window
                 .try_find("search-incomplete-notice")
                 .and_then(|n| n.label().map(str::to_owned))
