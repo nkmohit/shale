@@ -10,6 +10,7 @@ crates/
 ├── shale-store      # SQLite + FTS5 persistence, OS keychain SecretStore, export/import
 ├── shale-providers  # Streaming LLM clients (OpenAI, Anthropic, Google, OpenRouter, Ollama, LM Studio, OpenAI-compatible)
 ├── shale-mcp        # Model Context Protocol (MCP) client over stdio and HTTP transports
+├── shale-rss        # Native in-process RSS sampler shared by shale-app and shale-bench (no dependencies)
 ├── shale-ui         # GPUI views, virtualized chat timeline, arena, inspector, command palette (NO network, NO disk)
 ├── shale-app        # Desktop binary wiring GPUI event loop to Tokio runtime & engine
 └── shale-bench      # Performance benchmarks, mock SSE provider server, headless Vulkan screenshot harness
@@ -21,6 +22,7 @@ crates/
 2. `shale-ui` must NEVER perform network requests, SQLite queries, or filesystem I/O. All side effects cross the boundary via `shale_core::events::AppCommand` and `shale_core::events::CoreEvent`.
 3. Never block the GPUI UI thread. All storage, streaming HTTP, and MCP process I/O run on background Tokio tasks.
 4. Depend on `gpui-kit` (not `gpui` directly) so the workspace resolves a single `gpui 0.3.0` crate in `Cargo.lock`.
+5. `clippy.toml` and `crates/shale-app/tests/workspace_boundaries.rs` enforce these boundaries; every `unsafe` needs its own `// SAFETY:` comment, and `unwrap()`/`expect()` are denied outside tests (integration test crates opt out with `#![allow(clippy::expect_used, clippy::unwrap_used)]`).
 
 ## GPUI & `gpui-kit` Conventions
 

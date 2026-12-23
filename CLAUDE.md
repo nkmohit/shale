@@ -10,10 +10,12 @@ This file provides Claude Code guidance for working in the **Shale** (`nkmohit/s
 - `crates/shale-store` — SQLite (WAL + FTS5) persistence, OS keychain `SecretStore`, export/import, and local knowledge indexing.
 - `crates/shale-providers` — Streaming LLM HTTP/SSE clients (OpenAI, Anthropic, Google Gemini, OpenRouter, Ollama, LM Studio, OpenAI-compatible).
 - `crates/shale-mcp` — Model Context Protocol (MCP) client over `stdio` and Streamable HTTP transports.
+- `crates/shale-rss` — Native in-process RSS sampler shared by `shale-app` and `shale-bench`. No dependencies.
 - `crates/shale-ui` — GPUI views, virtualized chat timeline, arena, inspector, and command palette. **Zero** network, SQLite, or disk I/O; all side effects cross via `shale_core::events::AppCommand` and `shale_core::events::CoreEvent`.
 - `crates/shale-app` — Desktop binary (`shale`) wiring the GPUI event loop to the Tokio runtime and engine.
 - `crates/shale-bench` — Deterministic CI performance benchmarks, mock SSE provider server, and headless Vulkan screenshot harness.
 - **Single GPUI graph:** Workspace crates must depend on `gpui-kit` (via `[workspace.dependencies]`), never directly on `gpui`, so `Cargo.lock` resolves a single `gpui` crate.
+- **Enforcement:** `clippy.toml` and `crates/shale-app/tests/workspace_boundaries.rs` enforce these boundaries; every `unsafe` needs its own `// SAFETY:` comment, and `unwrap()`/`expect()` are denied outside tests (integration test crates opt out with `#![allow(clippy::expect_used, clippy::unwrap_used)]`).
 
 ## UI-Thread & GPUI Rules
 
