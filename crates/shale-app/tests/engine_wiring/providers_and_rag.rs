@@ -279,20 +279,19 @@ async fn retrieved_passages_stay_outside_the_anthropic_prompt_cache() {
     wait_bootstrap(&mut rx).await;
 
     let mut cfg = ProviderConfig::for_kind(ProviderKind::Anthropic);
-    cfg.base_url = mock_url;
+    cfg.base_url = mock_url.clone();
     cfg.enabled = true;
-    let provider_id = cfg.id;
     let account = cfg.keychain_account.clone();
     handle
         .send(AppCommand::SaveProviderConfig { config: cfg })
         .unwrap();
-    // Provider and key saves run in separate lanes, so wait for each of them.
-    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ProvidersUpdated { providers, .. }
-            if providers.iter().any(|p| p.id == provider_id) =>
-        {
-            Some(())
-        }
+    // Provider and key saves run in separate lanes, so wait for each of them. The store
+    // may keep an existing row's id for this kind, so take the id from the event.
+    let provider_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ProvidersUpdated { providers, .. } => providers
+            .iter()
+            .find(|p| p.kind == ProviderKind::Anthropic && p.base_url == mock_url)
+            .map(|p| p.id),
         _ => None,
     })
     .await;
@@ -359,7 +358,7 @@ async fn retrieved_passages_stay_outside_the_anthropic_prompt_cache() {
         .filter_map(|r| serde_json::from_str::<serde_json::Value>(&r.body).ok())
         .filter(|body| body["system"].is_array())
         .collect();
-    assert_eq!(chats.len(), 2);
+    assert_eq!(chats.len(), 2, "both turns must reach the mock");
 
     let with_passages = &chats[0];
     assert_eq!(with_passages["system"][0]["text"], "You are concise.");
