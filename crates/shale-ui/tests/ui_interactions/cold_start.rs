@@ -54,6 +54,8 @@ fn startup_events_create_no_inputs_and_first_open_shows_newest_values(cx: &mut T
             monthly_budget_usd: 42.5,
             ..Default::default()
         };
+        // The embedding fields are only shown while semantic search is on.
+        preferences.knowledge_embeddings.enabled = true;
         preferences.knowledge_embeddings.endpoint_url = "http://127.0.0.1:33333/v1".into();
         preferences.knowledge_embeddings.model = "saved-embed-model".into();
         view.update(cx, |v, cx| {
