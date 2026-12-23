@@ -6,7 +6,10 @@ use std::sync::atomic::Ordering;
 use shale_core::{
     ConversationId, CoreEvent, ExportFormat, ImportSummary, McpTransport, NotificationLevel,
 };
-use shale_providers::{MAX_CONFIG_IMPORT_BYTES, detect_and_import_external_config};
+use shale_providers::{
+    MAX_CONFIG_IMPORT_BYTES, detect_and_import_external_config, endpoint_keychain_account,
+    is_same_endpoint,
+};
 use shale_store::import_chatgpt::import_chatgpt_export_with_progress_cancellable;
 use shale_store::{
     ImportOptions, export_conversation_json, export_conversation_markdown,
@@ -320,35 +323,70 @@ pub(super) async fn handle_import_auto(
 }
 
 /// Saves one imported provider entry, reusing the row in `existing` that has the same
-/// endpoint and key slot. If only its key could not be stored, the entry is still saved and
-/// that error is returned in `Ok`.
+/// endpoint and key slot. If only its key could not be stored, the entry is still saved.
+///
+/// Problems with the key are added to `warnings`. `refused_accounts` keeps the accounts
+/// already reported, because the models of one provider share a key.
 fn import_provider_model(
     store: &shale_store::Store,
     secrets: &dyn shale_core::SecretStore,
     existing: &mut Vec<shale_core::ProviderConfig>,
     model: &shale_providers::ImportedProviderModel,
-) -> shale_store::StoreResult<Option<shale_core::CoreError>> {
+    refused_accounts: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) -> shale_store::StoreResult<()> {
     let mut config = model
         .to_provider_config()
         .ok_or_else(|| shale_store::StoreError::Import("it has no base URL".to_owned()))?;
-    let matched = existing.iter().find(|c| {
-        c.kind == config.kind
-            && c.base_url == config.base_url
-            && c.keychain_account == config.keychain_account
-    });
-    let is_new = matched.is_none();
-    if let Some(matched) = matched {
-        config.id = matched.id;
+    let find_row = |config: &shale_core::ProviderConfig| {
+        existing
+            .iter()
+            .find(|c| {
+                c.kind == config.kind
+                    && c.base_url == config.base_url
+                    && c.keychain_account == config.keychain_account
+            })
+            .map(|c| c.id)
+    };
+    let mut row_id = find_row(&config);
+    // The user may have pointed a built-in provider at another address. The key in its slot
+    // then belongs to that address, so this entry needs a slot of its own.
+    let slot_is_taken = row_id.is_none()
+        && existing.iter().any(|c| {
+            c.keychain_account == config.keychain_account
+                && !is_same_endpoint(&c.base_url, &config.base_url)
+        });
+    if slot_is_taken {
+        config.keychain_account = endpoint_keychain_account(config.kind, &config.base_url);
+        row_id = find_row(&config);
+    }
+    let api_key = model.api_key.as_ref().filter(|key| !key.is_empty());
+    match row_id {
+        Some(id) => config.id = id,
+        None if slot_is_taken && api_key.is_none() && config.kind.requires_api_key() => {
+            warnings.push(format!(
+                "Model `{}`: imported without an API key, because the stored key belongs to a provider with another base URL; enter one in Shale settings",
+                model.title
+            ));
+        }
+        None => {}
     }
     store.upsert_provider_config(&config)?;
-    if is_new {
+    if row_id.is_none() {
         existing.push(config.clone());
     }
 
-    let Some(api_key) = model.api_key.as_ref().filter(|key| !key.is_empty()) else {
-        return Ok(None);
-    };
-    Ok(secrets.set(&config.keychain_account, api_key).err())
+    if let Some(api_key) = api_key
+        && let Err(err) = secrets.set(&config.keychain_account, api_key)
+        && !refused_accounts.contains(&config.keychain_account)
+    {
+        warnings.push(format!(
+            "Model `{}`: its API key could not be saved ({err}); enter it in Shale settings",
+            model.title
+        ));
+        refused_accounts.push(config.keychain_account);
+    }
+    Ok(())
 }
 
 pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, source_path: String) {
@@ -429,22 +467,17 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
         if !imported.provider_models.is_empty() {
             match store.list_provider_configs() {
                 Ok(mut existing) => {
-                    // Models of one provider share a key, so report a refused key once.
-                    let mut refused_accounts: Vec<String> = Vec::new();
-                    for pm in imported.provider_models {
-                        match import_provider_model(&store, secrets.as_ref(), &mut existing, &pm) {
-                            Ok(key_error) => {
-                                providers_imported += 1;
-                                if let Some(err) = key_error
-                                    && !refused_accounts.contains(&pm.keychain_account)
-                                {
-                                    warnings.push(format!(
-                                        "Model `{}`: its API key could not be saved ({err}); enter it in Shale settings",
-                                        pm.title
-                                    ));
-                                    refused_accounts.push(pm.keychain_account);
-                                }
-                            }
+                    let mut refused_accounts = Vec::new();
+                    for pm in &imported.provider_models {
+                        match import_provider_model(
+                            &store,
+                            secrets.as_ref(),
+                            &mut existing,
+                            pm,
+                            &mut refused_accounts,
+                            &mut warnings,
+                        ) {
+                            Ok(()) => providers_imported += 1,
                             Err(err) => warnings
                                 .push(format!("Model `{}` was not imported: {err}", pm.title)),
                         }

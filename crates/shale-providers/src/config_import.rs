@@ -520,6 +520,24 @@ fn endpoint_identity(base_url: &str) -> String {
     }
 }
 
+/// Returns `true` if two base URLs are the same address, so that one key fits both.
+#[must_use]
+pub fn is_same_endpoint(first: &str, second: &str) -> bool {
+    endpoint_identity(first) == endpoint_identity(second)
+}
+
+/// Keychain account that belongs to `base_url` alone, for a provider of `kind`.
+#[must_use]
+pub fn endpoint_keychain_account(kind: ProviderKind, base_url: &str) -> String {
+    let kind_slug = kind
+        .default_keychain_account()
+        .trim_start_matches("provider:");
+    format!(
+        "{ENDPOINT_ACCOUNT_PREFIX}{kind_slug}:{}",
+        sha256_hex(endpoint_identity(base_url).as_bytes())
+    )
+}
+
 /// Selects the keychain account for an imported provider entry.
 ///
 /// A key belongs to one endpoint. `built_in` is the `(account, base URL)` of the matching
@@ -531,7 +549,6 @@ fn keychain_account_for_endpoint(
     built_in: Option<(&str, &str)>,
     base_url: &str,
 ) -> String {
-    let endpoint = endpoint_identity(base_url);
     if let Some((account, built_in_url)) = built_in {
         // Ollama and LM Studio have two spellings: `127.0.0.1` in the preset and
         // `localhost` in the provider default.
@@ -542,18 +559,12 @@ fn keychain_account_for_endpoint(
         };
         if [built_in_url, default_url]
             .into_iter()
-            .any(|url| !url.is_empty() && endpoint_identity(url) == endpoint)
+            .any(|url| !url.is_empty() && is_same_endpoint(url, base_url))
         {
             return account.to_owned();
         }
     }
-    let kind_slug = kind
-        .default_keychain_account()
-        .trim_start_matches("provider:");
-    format!(
-        "{ENDPOINT_ACCOUNT_PREFIX}{kind_slug}:{}",
-        sha256_hex(endpoint.as_bytes())
-    )
+    endpoint_keychain_account(kind, base_url)
 }
 
 /// Validates an imported provider base URL. Like an MCP `url`, it cannot be used while it

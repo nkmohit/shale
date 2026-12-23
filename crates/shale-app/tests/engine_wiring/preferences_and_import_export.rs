@@ -750,6 +750,56 @@ async fn external_config_import_never_sends_the_stored_openai_key_to_another_add
     mock.abort();
 }
 
+#[tokio::test]
+async fn external_config_import_leaves_the_key_of_a_redirected_built_in_provider_alone() {
+    let dir = tempdir().unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets.clone(),
+        base_test_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    // The user pointed the built-in OpenAI provider at a gateway and saved its key.
+    let openai_account = ProviderKind::OpenAi.default_keychain_account();
+    let mut redirected = store
+        .list_provider_configs()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.keychain_account == openai_account)
+        .expect("built-in provider");
+    redirected.base_url = "https://gateway.example.com/v1".into();
+    store.upsert_provider_config(&redirected).unwrap();
+    secrets
+        .set(openai_account, &SecretKey::new("gateway-key"))
+        .unwrap();
+
+    let path = dir.path().join("config.json");
+    for (key, expected_key) in [("${OPENAI_API_KEY}", None), ("file-key", Some("file-key"))] {
+        let json = format!(
+            r#"{{ "models": [{{ "provider": "openai", "model": "m", "apiKey": "{key}" }}] }}"#
+        );
+        import_external_config(&handle, &mut rx, &path, &json).await;
+        let imported: Vec<ProviderConfig> = store
+            .list_provider_configs()
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.base_url == ProviderKind::OpenAi.default_base_url())
+            .collect();
+        assert_eq!(imported.len(), 1, "{key}");
+        let stored = secrets.get(&imported[0].keychain_account).unwrap();
+        assert_eq!(stored.as_ref().map(|k| k.expose()), expected_key, "{key}");
+        assert_eq!(
+            secrets.get(openai_account).unwrap().unwrap().expose(),
+            "gateway-key"
+        );
+    }
+
+    handle.shutdown();
+}
+
 /// Refuses values longer than `MAX_LEN`, like the Windows credential store.
 struct SizeLimitedSecretStore(MemorySecretStore);
 
