@@ -1338,7 +1338,8 @@ fn native_latency_harness_seeds_isolated_db_passes_env_vars_and_evaluates_captur
             min_messages: 100,
             ..Default::default()
         },
-        timeout_ms: 10_000,
+        // Only a safety limit: the run ends when the mock exits, but a busy machine starts it late.
+        timeout_ms: 30_000,
         ..Default::default()
     };
 
@@ -1394,7 +1395,8 @@ fn native_latency_harness_errors_honestly_when_capture_is_missing() {
             min_messages: 20,
             ..Default::default()
         },
-        timeout_ms: 5_000,
+        // Only a safety limit: the run ends when the mock exits, but a busy machine starts it late.
+        timeout_ms: 30_000,
         ..Default::default()
     };
 
