@@ -850,3 +850,107 @@ fn titlebar_and_composer_model_pickers_open_filterable_grouped_popover(cx: &mut 
     })
     .unwrap();
 }
+
+/// Opens the palette, types `query`, checks the first row, and clicks it.
+fn run_palette_command(
+    view: &Entity<ShaleRootView>,
+    query: &str,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) {
+    window.press(&mod_shortcut("k"), cx);
+    let palette_input = view.read(cx).palette_input().clone();
+    palette_input.update(cx, |input, cx| input.set_value(query, window, cx));
+    window.render_frame(cx);
+    assert_eq!(window.find("palette-row-0").label(), Some(query));
+    window.click("palette-row-0", cx);
+}
+
+#[gpui_kit::test]
+fn command_palette_runs_gpui_actions(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        run_palette_command(&view, "Zoom In", window, cx);
+    })
+    .unwrap();
+    // The palette defers the action, so it runs once the window update above has finished.
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert!(!view.read(cx).state().command_palette_open);
+        assert!((view.read(cx).state().ui_font_scale - 1.05).abs() < 0.001);
+        run_palette_command(&view, "Open Settings", window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_eq!(view.read(cx).state().mode, AppMode::Settings);
+        run_palette_command(&view, "Export Conversation", window, cx);
+        assert_eq!(view.read(cx).state().settings_tab, SettingsTab::Data);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn keyboard_cheatsheet_fits_a_small_window(cx: &mut TestAppContext) {
+    let (handle, _, _) = mount_window(cx, demo_showcase_state());
+    cx.simulate_window_resize(handle.into(), size(px(900.), px(600.)));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press(&mod_shortcut("/"), cx);
+        let card = window.find("cheatsheet-modal-card").bounds();
+        assert!(card.bottom() <= window.viewport_size().height);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn command_palette_paste_raw_targets_the_composer(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, shale_ui::ShaleUiState::default());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("raw text".into()));
+        run_palette_command(&view, "Paste Raw Text", window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, _, cx| {
+        let composer = view.read(cx).composer_input().clone();
+        assert_eq!(composer.read(cx).value().as_ref(), "raw text");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn command_palette_offers_approval_only_while_a_tool_call_is_pending(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(
+        cx,
+        pending_approval_state(serde_json::json!({ "cmd": "ls" })),
+    );
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        run_palette_command(&view, "Approve Tool Call", window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(
+        commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| matches!(c, AppCommand::ApproveToolCall { .. }))
+    );
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.press(&mod_shortcut("k"), cx);
+        let palette_input = view.read(cx).palette_input().clone();
+        palette_input.update(cx, |input, cx| {
+            input.set_value("Approve Tool Call", window, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("palette-row-0").is_none());
+    })
+    .unwrap();
+}
