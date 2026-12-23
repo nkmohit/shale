@@ -6,7 +6,8 @@
 //! Features:
 //! - Inline `$...$` detection that is safe against escaped `\$` and currency strings
 //!   such as `$100` or `$50 and $100`.
-//! - Display `$$...$$` and `\[...\]` detection.
+//! - Inline `\(...\)` and display `$$...$$` / `\[...\]` detection that leaves CommonMark
+//!   escaped brackets such as `\[1\]` alone.
 //! - Structured [`MathNode`] AST supporting superscripts (`^`), subscripts (`_`),
 //!   fractions (`\frac{a}{b}`), roots (`\sqrt{x}`, `\sqrt[n]{x}`), Greek letters
 //!   (`\alpha`..`\Omega`), calculus/logic/set operators (`\sum`, `\int`, `\prod`,
@@ -17,6 +18,8 @@
 //!   `matrix`, `cases`, `aligned`).
 //! - Strict input, token, nesting-depth, and matrix-cell bounds with zero panics on
 //!   malformed or adversarial input.
+
+use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
@@ -169,7 +172,8 @@ pub struct ParsedMath {
 /// Byte span of a detected inline or display math region inside prose text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MathSpan {
-    /// `true` for display math (`$$...$$`, `\[...\]`), `false` for inline (`$...$`).
+    /// `true` for display math (`$$...$$`, `\[...\]`), `false` for inline (`$...$`,
+    /// `\(...\)`).
     pub display: bool,
     /// Inclusive UTF-8 byte start of the opening delimiter.
     pub start: usize,
@@ -197,55 +201,68 @@ impl MathSpan {
 pub enum MathSegment {
     /// Plain non-math text (including escaped `\$` and currency values).
     Text(String),
-    /// Parsed inline `$...$` expression.
+    /// Parsed inline `$...$` or `\(...\)` expression.
     InlineMath { raw: String, parsed: MathNode },
     /// Parsed display `$$...$$` or `\[...\]` expression.
     DisplayMath { raw: String, parsed: MathNode },
 }
 
-/// Scans `text` in `O(N)` time and locates inline (`$...$`) and display (`$$...$$`, `\[...\]`)
-/// math spans while skipping backtick code spans, escaped `\$`, and currency literals such as
-/// `$100` or `$50 and $100`.
+/// Scans `text` in `O(N)` time and locates inline (`$...$`, `\(...\)`) and display (`$$...$$`,
+/// `\[...\]`) math spans while skipping code spans, fenced code, escaped `\$`, and currency
+/// literals such as `$100` or `$50 and $100`.
+///
+/// `\[` and `\(` are also CommonMark escapes for literal brackets. A `\[...\]` pair counts as
+/// math only when it stands alone on its line(s) or its content looks like LaTeX, and a
+/// `\(...\)` pair counts unless its content reads as ordinary words.
 #[must_use]
 pub fn find_math_spans(text: &str) -> Vec<MathSpan> {
+    scan_math_and_code(text).math
+}
+
+/// Result of one scan over prose: math spans and code regions, each in source order.
+/// The two sets never overlap.
+struct ProseScan {
+    math: Vec<MathSpan>,
+    /// Byte ranges of code spans and fenced code, delimiters included.
+    code: Vec<Range<usize>>,
+}
+
+fn scan_math_and_code(text: &str) -> ProseScan {
     let bytes = text.as_bytes();
     let n = bytes.len();
     let mut spans = Vec::new();
+    let mut code = Vec::new();
     let mut i = 0usize;
 
     while i < n {
+        // Skip fenced code nested in a list or blockquote (top-level fences are separate blocks).
+        if matches!(bytes[i], b'`' | b'~')
+            && let Some(fence_end) = fenced_code_end(text, i)
+        {
+            code.push(i..fence_end);
+            i = fence_end;
+            continue;
+        }
+
         // Skip inline code spans (`...` or ```...```) so `$x$` inside backticks is untouched.
         if bytes[i] == b'`' {
             let tick_start = i;
-            let mut tick_len = 0usize;
-            while i < n && bytes[i] == b'`' {
-                tick_len += 1;
-                i += 1;
-            }
+            let tick_len = byte_run_len(bytes, i);
+            i += tick_len;
+            // An unclosed backtick run is plain text; advance past just the opening run.
             if let Some(close_end) = find_closing_backticks(bytes, i, tick_len) {
+                code.push(tick_start..close_end);
                 i = close_end;
-            } else {
-                // Unclosed backtick run; advance past just the opening run.
-                i = tick_start + tick_len;
             }
             continue;
         }
 
-        // Handle backslash escapes and `\[...\]` display math.
+        // Handle backslash escapes, `\[...\]` display math, and `\(...\)` inline math.
+        // Escapes are consumed in pairs, so a backslash seen here is never itself escaped.
         if bytes[i] == b'\\' {
-            if i + 1 < n
-                && bytes[i + 1] == b'['
-                && !is_escaped(bytes, i)
-                && let Some((content_end, close_end)) = find_closing_bracket_math(bytes, i + 2)
-            {
-                spans.push(MathSpan {
-                    display: true,
-                    start: i,
-                    end: close_end,
-                    content_start: i + 2,
-                    content_end,
-                });
-                i = close_end;
+            if let Some(span) = match_backslash_math(text, i) {
+                i = span.end;
+                spans.push(span);
                 continue;
             }
             // Skip escaped byte (if ASCII) or just the backslash.
@@ -259,7 +276,8 @@ pub fn find_math_spans(text: &str) -> Vec<MathSpan> {
         // Handle `$$...$$` display math or `$...$` inline math.
         if bytes[i] == b'$' {
             if i + 1 < n && bytes[i + 1] == b'$' {
-                if let Some((content_end, close_end)) = find_closing_double_dollar(bytes, i + 2) {
+                if let Some(content_end) = find_closing_double_dollar(bytes, i + 2) {
+                    let close_end = content_end + 2;
                     spans.push(MathSpan {
                         display: true,
                         start: i,
@@ -306,7 +324,7 @@ pub fn find_math_spans(text: &str) -> Vec<MathSpan> {
         i = next_char_boundary(text, i);
     }
 
-    spans
+    ProseScan { math: spans, code }
 }
 
 /// Splits `text` into alternating [`MathSegment::Text`], [`MathSegment::InlineMath`], and
@@ -352,20 +370,53 @@ pub fn split_inline_math(text: &str) -> Vec<MathSegment> {
     out
 }
 
-/// Renders prose containing inline/display LaTeX math into crisp Unicode text,
-/// unescaping `\$` to literal `$` outside math while leaving currency strings untouched.
+/// Renders Markdown prose containing inline/display LaTeX math into Markdown whose math is
+/// crisp Unicode text.
+///
+/// The result is meant to be parsed as Markdown again, so Markdown-significant characters in
+/// the math output are backslash-escaped (`$f * g$` becomes `f\*g`). Outside math, `\$`
+/// becomes a literal `$`, while currency strings and code are left untouched.
+///
+/// When math output needed an escape, literal dollars in the surrounding prose are written as
+/// `\$` instead. Otherwise two prices around the formula could pair up as a dollar math span
+/// in the Markdown parser, which does not process the escapes inside such a span.
 #[must_use]
 pub fn render_inline_math_unicode(text: &str) -> String {
-    let segments = split_inline_math(text);
+    let scan = scan_math_and_code(text);
+    let mut any_escaped = false;
+    let rendered: Vec<String> = scan
+        .math
+        .iter()
+        .map(|span| {
+            let plain = parse_latex(span.content(text)).render_unicode();
+            let escaped = escape_markdown(&plain);
+            any_escaped |= escaped.len() != plain.len();
+            escaped
+        })
+        .collect();
+
     let mut out = String::with_capacity(text.len());
-    for seg in segments {
-        match seg {
-            MathSegment::Text(t) => out.push_str(&unescape_dollar_text(&t)),
-            MathSegment::InlineMath { parsed, .. } | MathSegment::DisplayMath { parsed, .. } => {
-                out.push_str(&parsed.render_unicode());
-            }
+    let mut code = scan.code.iter().peekable();
+    let mut cursor = 0usize;
+    let mut copy_text = |out: &mut String, start: usize, end: usize| {
+        let mut pos = start;
+        while let Some(range) = code.next_if(|range| range.end <= end) {
+            push_prose(out, &text[pos..range.start], any_escaped);
+            out.push_str(&text[range.clone()]);
+            pos = range.end;
         }
+        push_prose(out, &text[pos..end], any_escaped);
+    };
+
+    for (span, math) in scan.math.iter().zip(&rendered) {
+        copy_text(&mut out, cursor, span.start);
+        if starts_markdown_construct(&out, math) {
+            out.push('\\');
+        }
+        out.push_str(math);
+        cursor = span.end;
     }
+    copy_text(&mut out, cursor, text.len());
     out
 }
 
@@ -1070,28 +1121,187 @@ fn find_closing_backticks(bytes: &[u8], start: usize, tick_len: usize) -> Option
     None
 }
 
-fn find_closing_double_dollar(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
-    let n = bytes.len();
+fn find_closing_double_dollar(bytes: &[u8], start: usize) -> Option<usize> {
     let mut i = start;
-    while i + 1 < n {
-        if bytes[i] == b'$' && bytes[i + 1] == b'$' && !is_escaped(bytes, i) {
-            return Some((i, i + 2));
+    while i + 1 < bytes.len() {
+        match bytes[i] {
+            // Code spans bind tighter than math, so math never reaches into one.
+            b'`' => return None,
+            b'\\' => i += 2,
+            b'$' if bytes[i + 1] == b'$' => return Some(i),
+            _ => i += 1,
         }
-        i += 1;
     }
     None
 }
 
-fn find_closing_bracket_math(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
-    let n = bytes.len();
+/// Length of the run of bytes equal to `bytes[start]` beginning at `start`.
+fn byte_run_len(bytes: &[u8], start: usize) -> usize {
+    bytes[start..]
+        .iter()
+        .take_while(|&&b| b == bytes[start])
+        .count()
+}
+
+/// Returns `true` if only indentation, blockquote markers, and list markers precede `idx` on
+/// its line.
+fn has_only_container_prefix(bytes: &[u8], idx: usize) -> bool {
+    let is_prefix_byte = |b: &u8| {
+        b.is_ascii_digit() || matches!(b, b' ' | b'\t' | b'>' | b'-' | b'+' | b'*' | b'.' | b')')
+    };
+    bytes[..idx]
+        .iter()
+        .rev()
+        .take_while(|&&b| b != b'\n')
+        .all(is_prefix_byte)
+}
+
+/// If a code fence opens at `start`, returns the end of the fenced code (the end of `text`
+/// when the fence is unclosed, as in a message that is still streaming).
+fn fenced_code_end(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let fence = bytes[start];
+    let fence_len = byte_run_len(bytes, start);
+    if fence_len < 3 {
+        return None;
+    }
+    if !has_only_container_prefix(bytes, start) {
+        return None;
+    }
+    let mut lines = text[start + fence_len..].split_inclusive('\n');
+    let info = lines.next().unwrap_or("");
+    // A backtick after a backtick fence means this is an inline code span instead.
+    if fence == b'`' && info.contains('`') {
+        return None;
+    }
+    let mut end = start + fence_len + info.len();
+    for line in lines {
+        end += line.len();
+        let body = line
+            .trim_start_matches([' ', '\t', '>'])
+            .trim_end()
+            .as_bytes();
+        if body.len() >= fence_len && body.iter().all(|&b| b == fence) {
+            break;
+        }
+    }
+    Some(end)
+}
+
+/// Matches `\[...\]` or `\(...\)` math opening at the backslash at `start`.
+fn match_backslash_math(text: &str, start: usize) -> Option<MathSpan> {
+    let bytes = text.as_bytes();
+    let (display, close) = match bytes.get(start + 1) {
+        Some(b'[') => (true, b']'),
+        Some(b'(') => (false, b')'),
+        _ => return None,
+    };
+    let content_start = start + 2;
+    let content_end = find_closing_backslash_delimiter(bytes, content_start, close)?;
+    let end = content_end + 2;
+    let content = &text[content_start..content_end];
+    if content.trim().is_empty() {
+        return None;
+    }
+    let is_math = if display {
+        stands_alone(bytes, start, end)
+            || has_latex_syntax(content)
+            || (content.contains('=') && !has_prose_word(content))
+    } else {
+        has_latex_syntax(content) || content.contains('=') || !has_prose_word(content)
+    };
+    is_math.then_some(MathSpan {
+        display,
+        start,
+        end,
+        content_start,
+        content_end,
+    })
+}
+
+/// Finds the backslash of the `\]` or `\)` that closes math whose content begins at `start`.
+///
+/// The search gives up at the next `\[` or `\(`: these cannot nest, and stopping there keeps
+/// the whole scan linear because every opener only looks as far as the one after it. It also
+/// gives up at a backtick, since code binds tighter than math, and inline math ends at a
+/// blank line just like `$...$`.
+fn find_closing_backslash_delimiter(bytes: &[u8], start: usize, close: u8) -> Option<usize> {
     let mut i = start;
-    while i + 1 < n {
-        if bytes[i] == b'\\' && bytes[i + 1] == b']' && !is_escaped(bytes, i) {
-            return Some((i, i + 2));
+    while i + 1 < bytes.len() {
+        match bytes[i] {
+            b'`' => return None,
+            b'\\' => match bytes[i + 1] {
+                next if next == close => return Some(i),
+                b'[' | b'(' => return None,
+                _ => i += 2,
+            },
+            b'\n'
+                if close == b')'
+                    && (bytes[i + 1] == b'\n' || bytes[i + 1..].starts_with(b"\r\n")) =>
+            {
+                return None;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Returns `true` if `start..end` is a block of its own: nothing but whitespace shares its
+/// first and last line. A block of several lines may also begin right after a list marker,
+/// whereas a single line there is more likely an escaped checkbox (`- \[x\]`).
+fn stands_alone(bytes: &[u8], start: usize, end: usize) -> bool {
+    let is_inline_space = |b: &&u8| matches!(b, b' ' | b'\t' | b'\r');
+    let before = bytes[..start].iter().rev().find(|b| !is_inline_space(b));
+    let after = bytes[end..].iter().find(|b| !is_inline_space(b));
+    let opens_block = matches!(before, None | Some(b'\n'))
+        || (bytes[start..end].contains(&b'\n') && has_only_container_prefix(bytes, start));
+    opens_block && matches!(after, None | Some(b'\n'))
+}
+
+/// Returns `true` if `content` holds a LaTeX command, superscript, or subscript, as opposed to
+/// escaped punctuation (`\_`), a footnote label (`^1`), a URL, or a `snake_case` name.
+fn has_latex_syntax(content: &str) -> bool {
+    // Dollar math inside escaped brackets is its own span, unless it sits in a `\text{...}`.
+    if content.contains("://") || (content.contains('$') && !content.contains(r"\text")) {
+        return false;
+    }
+    let bytes = content.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let next = bytes.get(i + 1);
+        let has_base = i > 0 && !bytes[i - 1].is_ascii_whitespace();
+        let has_script = next.is_some_and(|b| !b.is_ascii_whitespace());
+        match bytes[i] {
+            b'\\' => {
+                if next.is_some_and(u8::is_ascii_alphabetic) {
+                    return true;
+                }
+                i += 2;
+                continue;
+            }
+            b'^' if has_base && has_script => return true,
+            b'_' if has_base && has_script => {
+                let is_word = |b: &&u8| b.is_ascii_alphanumeric();
+                let base_len = bytes[..i].iter().rev().take(3).take_while(is_word).count();
+                let sub_len = bytes[i + 1..].iter().take(3).take_while(is_word).count();
+                if next == Some(&b'{') || (base_len < 3 && sub_len < 3) {
+                    return true;
+                }
+            }
+            _ => {}
         }
         i += 1;
     }
-    None
+    false
+}
+
+/// Returns `true` if `content` has a run of three or more letters that is not all uppercase.
+/// Products of variables (`xy`) and point names (`ABC`) do not count as words.
+fn has_prose_word(content: &str) -> bool {
+    content
+        .split(|c: char| !c.is_alphabetic())
+        .any(|run| run.chars().count() >= 3 && !run.chars().all(char::is_uppercase))
 }
 
 fn can_open_inline_dollar(text: &str, idx: usize) -> bool {
@@ -1150,6 +1360,11 @@ fn scan_closing_inline_dollar(text: &str, start: usize) -> InlineScanOutcome {
             continue;
         }
 
+        // Code spans bind tighter than math, so math never reaches into one.
+        if bytes[i] == b'`' {
+            return InlineScanOutcome::Unclosed;
+        }
+
         if bytes[i] == b'$' {
             // Double dollar `$$` aborts an open single-dollar candidate so `$$...$$` can match.
             if bytes.get(i + 1) == Some(&b'$') {
@@ -1169,18 +1384,56 @@ fn scan_closing_inline_dollar(text: &str, start: usize) -> InlineScanOutcome {
     InlineScanOutcome::Unclosed
 }
 
-fn unescape_dollar_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+/// Appends non-math, non-code Markdown, writing every literal dollar as `$`, or as `\$` when
+/// `escape_dollars` is set. All other escapes are kept for the Markdown parser.
+fn push_prose(out: &mut String, text: &str, escape_dollars: bool) {
+    let dollar = if escape_dollars { r"\$" } else { "$" };
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '\\' && chars.peek() == Some(&'$') {
-            chars.next();
-            out.push('$');
-        } else {
-            out.push(ch);
+        match ch {
+            '$' => out.push_str(dollar),
+            '\\' => {
+                if chars.next_if_eq(&'$').is_some() {
+                    out.push_str(dollar);
+                } else {
+                    out.push('\\');
+                    // Consume the pair so that `\\$` stays an escaped backslash and a dollar.
+                    out.extend(chars.next_if_eq(&'\\'));
+                }
+            }
+            _ => out.push(ch),
         }
     }
+}
+
+/// Backslash-escapes every character that inline Markdown (GFM plus dollar math) could
+/// interpret, so that rendered math survives Markdown parsing as literal text.
+fn escape_markdown(plain: &str) -> String {
+    let mut out = String::with_capacity(plain.len());
+    for ch in plain.chars() {
+        if matches!(
+            ch,
+            '*' | '_' | '[' | ']' | '<' | '>' | '\\' | '`' | '~' | '|' | '&' | '$'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
     out
+}
+
+/// Returns `true` if appending `math` to `out` would form Markdown from a character that is
+/// harmless elsewhere: a list, heading, or setext underline at the start of a line, or a link
+/// target straight after a closing bracket.
+fn starts_markdown_construct(out: &str, math: &str) -> bool {
+    match math.chars().next() {
+        Some('+' | '-' | '#' | '=') => {
+            let line_prefix = out.trim_end_matches([' ', '\t']);
+            line_prefix.is_empty() || line_prefix.ends_with('\n')
+        }
+        Some('(') => out.ends_with(']'),
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------

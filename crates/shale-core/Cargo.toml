@@ -20,4 +20,5 @@ thiserror.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+markdown = "1.0.0"
 proptest = "1.12.0"

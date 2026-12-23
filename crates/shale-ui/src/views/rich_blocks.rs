@@ -442,7 +442,7 @@ thread_local! {
 }
 
 fn may_contain_inline_math(text: &str) -> bool {
-    text.contains('$') || text.contains("\\[")
+    text.contains('$') || text.contains(r"\[") || text.contains(r"\(")
 }
 
 fn render_inline_math_block(raw: &str) -> Option<SharedString> {
@@ -2050,7 +2050,7 @@ mod tests {
         assert!(has_inline_math);
         // 3 non-code-fence blocks (plain, inline math, currency); code fence is skipped.
         assert_eq!(per_block_calls, 3);
-        // Plain prose has no `$` or `\[` and bypasses the cache; only the 2 `$`-bearing blocks miss.
+        // Plain prose has no `$`, `\[`, or `\(` and bypasses the cache; only the 2 `$`-bearing blocks miss.
         assert_eq!(cache_misses, 2);
         assert_eq!(cache.inner.len(), 2);
         assert!(rendered.iter().flatten().count() == 1);
@@ -2076,5 +2076,18 @@ mod tests {
             assert!(cache.inner.len() <= cache.inner.max_entries());
         }
         assert!(cache.inner.len() <= cache.inner.max_entries());
+    }
+
+    #[test]
+    fn inline_math_block_renders_paren_delimiters_and_keeps_escaped_brackets() {
+        let render = |raw: &str| {
+            InlineMathCache::with_gen_cap(4).get_or_render_with(raw, render_inline_math_block)
+        };
+        assert_eq!(
+            render(r"The area is \(\pi r^2\).").as_deref(),
+            Some("The area is πr².")
+        );
+        // `None` leaves the block to the Markdown parser, which shows `[1]`.
+        assert_eq!(render(r"See \[1\] for details."), None);
     }
 }
