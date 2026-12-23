@@ -7342,6 +7342,7 @@ name = "shale-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ashpd 0.13.13",
  "base64 0.23.1",
  "chrono",
  "dirs 7.0.0",
@@ -7350,6 +7351,7 @@ dependencies = [
  "gpui-kit",
  "image",
  "minisign",
+ "rusqlite",
  "serde_json",
  "sha2 0.11.3",
  "shale-bench",
@@ -7364,6 +7366,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "x11rb",
+ "zbus 5.19.0",
 ]
 
 [[package]]
