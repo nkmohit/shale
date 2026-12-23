@@ -37,6 +37,16 @@ pub enum ProviderError {
     #[error("HTTP {status}: {message}")]
     Http { status: u16, message: String },
 
+    /// The provider is temporarily unavailable (HTTP 503, 529 or a similar
+    /// transient status) and said how long to wait. Without a stated wait the
+    /// same statuses are reported as [`ProviderError::Http`].
+    #[error("HTTP {status}{}: {message}", fmt_retry_after(Some(*.retry_after_secs)))]
+    Overloaded {
+        status: u16,
+        retry_after_secs: u64,
+        message: String,
+    },
+
     /// The provider configuration (base URL, model id, key format) is invalid.
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
@@ -63,13 +73,56 @@ fn fmt_retry_after(secs: Option<u64>) -> String {
         .unwrap_or_default()
 }
 
+/// Statuses that usually clear up on their own, so the request is worth repeating.
+pub(crate) const fn is_transient_status(status: u16) -> bool {
+    matches!(status, 429 | 500 | 502 | 503 | 504 | 529)
+}
+
 impl ProviderError {
+    /// Builds the error for an upstream status that is not an auth failure,
+    /// keeping the provider's requested wait where the status is transient.
+    pub(crate) fn from_upstream_status(
+        status: u16,
+        retry_after_secs: Option<u64>,
+        message: String,
+    ) -> Self {
+        match (status, retry_after_secs) {
+            (429, _) => Self::RateLimit {
+                retry_after_secs,
+                message,
+            },
+            (_, Some(retry_after_secs)) if is_transient_status(status) => Self::Overloaded {
+                status,
+                retry_after_secs,
+                message,
+            },
+            _ => Self::Http { status, message },
+        }
+    }
+
+    /// Seconds the provider asked callers to wait before trying again.
+    #[must_use]
+    pub const fn retry_after_secs(&self) -> Option<u64> {
+        match self {
+            Self::RateLimit {
+                retry_after_secs, ..
+            } => *retry_after_secs,
+            Self::Overloaded {
+                retry_after_secs, ..
+            } => Some(*retry_after_secs),
+            _ => None,
+        }
+    }
+
     /// Returns `true` for transient failures that may succeed on retry.
     #[must_use]
     pub fn is_transient(&self) -> bool {
         match self {
-            Self::RateLimit { .. } | Self::Network(_) | Self::Truncated(_) => true,
-            Self::Http { status, .. } => matches!(status, 500 | 502 | 503 | 504 | 529),
+            Self::RateLimit { .. }
+            | Self::Overloaded { .. }
+            | Self::Network(_)
+            | Self::Truncated(_) => true,
+            Self::Http { status, .. } => is_transient_status(*status),
             _ => false,
         }
     }
@@ -297,14 +350,11 @@ pub(crate) fn status_error(
         401 | 403 => ProviderError::Auth {
             message: format!("{provider}: HTTP {status}: {msg} (check API key)"),
         },
-        429 => ProviderError::RateLimit {
-            retry_after_secs,
-            message: format!("{provider}: {msg}"),
-        },
-        _ => ProviderError::Http {
+        _ => ProviderError::from_upstream_status(
             status,
-            message: format!("{provider}: {msg}"),
-        },
+            retry_after_secs,
+            format!("{provider}: {msg}"),
+        ),
     }
 }
 

@@ -27,7 +27,7 @@ use crate::convert::{
 use crate::error::{ProviderError, redact};
 use crate::http::{
     BaseUrl, DEFAULT_IDLE_TIMEOUT, HardenedClient, HttpClientPool, ReqCtx, SseDecoder,
-    build_provider_clients, byte_stream, drive_sse, get_json, join_url, send_request,
+    StreamRequest, build_provider_clients, drive_sse, get_json, join_url, send_request,
     sensitive_header, validate_base_url,
 };
 use crate::sse::SseEvent;
@@ -733,7 +733,8 @@ impl LlmProvider for AnthropicProvider {
         };
 
         let mut opts = RequestOptions::default();
-        let resp = loop {
+        let mut attempts = 0;
+        let (resp, body) = loop {
             let built = self.build_request_body(&req, opts)?;
             let sent_thinking = built.body.get("thinking").is_some();
             let sent_display = built
@@ -754,10 +755,11 @@ impl LlmProvider for AnthropicProvider {
                 },
                 &ctx,
                 &cancel,
+                &mut attempts,
             )
             .await
             {
-                Ok(r) => break r,
+                Ok(r) => break (r, built.body),
                 Err(ProviderError::Http {
                     status: 400,
                     ref message,
@@ -858,14 +860,22 @@ impl LlmProvider for AnthropicProvider {
             }
         };
 
-        let bytes = byte_stream(resp, self.label(), self.api_key.clone());
-        let decoder = AnthropicSseDecoder::new(self.api_key.clone());
+        let request = StreamRequest {
+            client: self.stream_client.clone(),
+            url,
+            headers,
+            body,
+            label: self.label(),
+            secret: self.api_key.clone(),
+            attempts,
+        };
+        let secret = self.api_key.clone();
         Ok(drive_sse(
-            bytes,
-            decoder,
+            resp,
+            request,
+            move || AnthropicSseDecoder::new(secret.clone()),
             cancel,
             self.idle_timeout,
-            self.label(),
         ))
     }
 
@@ -962,6 +972,7 @@ struct AnthropicSseDecoder {
     saw_usage: bool,
     stop_reason: Option<FinishReason>,
     saw_message_stop: bool,
+    saw_output: bool,
 }
 
 impl AnthropicSseDecoder {
@@ -980,6 +991,7 @@ impl AnthropicSseDecoder {
             saw_usage: false,
             stop_reason: None,
             saw_message_stop: false,
+            saw_output: false,
         }
     }
 
@@ -1103,6 +1115,12 @@ impl SseDecoder for AnthropicSseDecoder {
             .and_then(Value::as_str)
             .or(event.event.as_deref())
             .unwrap_or("");
+
+        // `message_start` reports a placeholder `output_tokens` before anything is
+        // generated, so output begins with the first content block.
+        if event_type.starts_with("content_block") || event_type == "message_delta" {
+            self.saw_output = true;
+        }
 
         match event_type {
             "ping" => {}
@@ -1382,6 +1400,10 @@ impl SseDecoder for AnthropicSseDecoder {
                 "Anthropic: stream ended before message_stop".into(),
             ))
         }
+    }
+
+    fn saw_output(&self) -> bool {
+        self.saw_output
     }
 }
 

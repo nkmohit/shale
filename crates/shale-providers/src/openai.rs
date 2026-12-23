@@ -32,8 +32,8 @@ use crate::convert::{
 use crate::error::{ProviderError, redact};
 use crate::http::{
     BaseUrl, DEFAULT_IDLE_TIMEOUT, HardenedClient, HttpClientPool, ReqCtx, SseDecoder,
-    build_provider_clients, byte_stream, drive_sse, get_json, join_url, send_request,
-    sensitive_header, validate_base_url,
+    StreamRequest, build_provider_clients, drive_sse, get_json, join_url, retry_info_secs,
+    send_request, sensitive_header, validate_base_url,
 };
 use crate::local_detect::{parse_lm_studio_models, parse_ollama_tags};
 use crate::sse::{SseEvent, ThinkSegment, ThinkTagSplitter};
@@ -476,7 +476,8 @@ impl LlmProvider for OpenAiProvider {
         };
 
         let mut opts = OpenAiRequestOptions::default();
-        let resp = loop {
+        let mut attempts = 0;
+        let (resp, body) = loop {
             let body = self.build_request_body(&req, opts)?;
             let sent_stream_options = body.get("stream_options").is_some();
             let sent_reasoning_effort = body.get("reasoning_effort").is_some();
@@ -492,10 +493,11 @@ impl LlmProvider for OpenAiProvider {
                 },
                 &ctx,
                 &cancel,
+                &mut attempts,
             )
             .await
             {
-                Ok(r) => break r,
+                Ok(r) => break (r, body),
                 Err(ProviderError::Http {
                     status: status @ (400 | 422),
                     ref message,
@@ -555,18 +557,23 @@ impl LlmProvider for OpenAiProvider {
             }
         };
 
-        let bytes = byte_stream(resp, self.label(), self.api_key.clone());
-        let decoder = OpenAiSseDecoder::new(
-            self.label(),
-            self.api_key.clone(),
-            should_split_inline_think(self.kind, &req.model),
-        );
+        let request = StreamRequest {
+            client: self.stream_client.clone(),
+            url,
+            headers,
+            body,
+            label: self.label(),
+            secret: self.api_key.clone(),
+            attempts,
+        };
+        let (label, secret) = (self.label(), self.api_key.clone());
+        let split_think = should_split_inline_think(self.kind, &req.model);
         Ok(drive_sse(
-            bytes,
-            decoder,
+            resp,
+            request,
+            move || OpenAiSseDecoder::new(label, secret.clone(), split_think),
             cancel,
             self.idle_timeout,
-            self.label(),
         ))
     }
 
@@ -820,6 +827,7 @@ struct OpenAiSseDecoder {
     last_usage: Option<TokenUsage>,
     finish_reason: Option<FinishReason>,
     finished: bool,
+    saw_output: bool,
 }
 
 impl OpenAiSseDecoder {
@@ -832,6 +840,7 @@ impl OpenAiSseDecoder {
             last_usage: None,
             finish_reason: None,
             finished: false,
+            saw_output: false,
         }
     }
 
@@ -887,6 +896,10 @@ impl SseDecoder for OpenAiSseDecoder {
             return Ok(crate::http::Flow::Done);
         }
 
+        // Parsing twice is limited to the few chunks before the first output.
+        if !self.saw_output {
+            self.saw_output = chunk_has_output(data);
+        }
         let chunk: ChunkEnvelope = serde_json::from_str(data).map_err(|e| {
             ProviderError::Protocol(format!(
                 "{}: malformed SSE JSON chunk ({})",
@@ -914,14 +927,12 @@ impl SseDecoder for OpenAiSseDecoder {
                 Some(401 | 403) => ProviderError::Auth {
                     message: format!("{}: {clean}", self.label),
                 },
-                Some(429) => ProviderError::RateLimit {
-                    retry_after_secs: None,
-                    message: format!("{}: {clean}", self.label),
-                },
-                Some(code) => ProviderError::Http {
-                    status: code,
-                    message: format!("{}: {clean}", self.label),
-                },
+                Some(code) => ProviderError::from_upstream_status(
+                    code,
+                    // Gemini's OpenAI-compatible endpoint also sends `RetryInfo`.
+                    retry_info_secs(&err_val),
+                    format!("{}: {clean}", self.label),
+                ),
                 None => ProviderError::Protocol(format!("{}: {clean}", self.label)),
             });
         }
@@ -1007,6 +1018,49 @@ impl SseDecoder for OpenAiSseDecoder {
         }
         self.finalize(out);
         Ok(())
+    }
+
+    fn saw_output(&self) -> bool {
+        self.saw_output
+    }
+}
+
+/// Whether a raw chunk carries model output or billed output tokens.
+///
+/// Reads the raw JSON instead of [`ChunkDelta`] so that fields Shale does not
+/// display, such as `refusal` or encrypted reasoning, also count as output.
+fn chunk_has_output(data: &str) -> bool {
+    let Ok(chunk) = serde_json::from_str::<Value>(data) else {
+        return false;
+    };
+    let billed = chunk
+        .pointer("/usage/completion_tokens")
+        .and_then(Value::as_u64)
+        .is_some_and(|tokens| tokens > 0);
+    let choices = chunk.get("choices").and_then(Value::as_array);
+    billed
+        || choices.into_iter().flatten().any(|choice| {
+            // OpenRouter ends a failed stream with `finish_reason: "error"`.
+            let finished = choice
+                .get("finish_reason")
+                .and_then(Value::as_str)
+                .is_some_and(|reason| !reason.is_empty() && reason != "error");
+            let delta = choice.get("delta").and_then(Value::as_object);
+            finished
+                || delta
+                    .into_iter()
+                    .flatten()
+                    .any(|(field, value)| field != "role" && !is_blank_json(value))
+        })
+}
+
+fn is_blank_json(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(s) => s.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        Value::Object(map) => map.is_empty(),
+        Value::Bool(_) | Value::Number(_) => false,
     }
 }
 

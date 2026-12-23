@@ -203,6 +203,17 @@ First check whether a [preset](#installing-a-preset) covers your server: Firewor
 
 ---
 
+## Automatic Retries & Response Checks
+
+These rules apply to every provider:
+
+- **What is retried**: HTTP `429`, `500`, `502`, `503`, `504`, and `529`, a connection that times out while connecting or drops before a response arrives, and a stream that fails with one of those errors, or is cut off, before the model has produced anything. One request is retried at most three times in total.
+- **What is never retried**: A reply that fails after any text, reasoning, tool call, or billed output token has arrived, and a stream that goes silent until the idle timeout. Repeating either could duplicate the reply or bill it twice. A refused connection, a DNS failure, and a rejected certificate are also reported at once.
+- **How long Shale waits**: The provider's own delay, taken from `retry-after-ms`, `Retry-After`, or Google's `RetryInfo.retryDelay`. If that is longer than 10 seconds, Shale does not wait and shows it in the error, for example `rate limited (retry after 37s)`. Without a stated delay, the waits start at about 250 ms and double each time.
+- **Responses that are not a stream**: If the server answers `200` with a web page, plain JSON, or a complete reply that ignores `stream: true`, the error says so and includes the server's own message when it sent one. A web page usually means that the base URL is wrong or lacks `/v1`.
+
+---
+
 ## Network Proxies
 
 - **Environment variables only**: Cloud requests honor `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` (or their lowercase forms) from the environment Shale was started with. Shale does not read the proxy configured in macOS, Windows, or Linux desktop settings, and it does not support PAC files. An app started from the Dock, Start menu, or a desktop launcher usually does not see variables set in a shell profile.

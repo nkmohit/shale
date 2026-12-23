@@ -31,8 +31,8 @@ use crate::convert::{
 use crate::error::{ProviderError, redact};
 use crate::http::{
     BaseUrl, DEFAULT_IDLE_TIMEOUT, HardenedClient, HttpClientPool, ReqCtx, SseDecoder,
-    build_provider_clients, byte_stream, drive_sse, get_json, join_url, send_request,
-    sensitive_header, validate_base_url,
+    StreamRequest, build_provider_clients, drive_sse, get_json, join_url, retry_info_secs,
+    send_request, sensitive_header, validate_base_url,
 };
 use crate::sse::SseEvent;
 use crate::traits::{
@@ -969,7 +969,8 @@ impl LlmProvider for GeminiProvider {
             ThinkingMode::Budget
         };
 
-        let resp = loop {
+        let mut attempts = 0;
+        let (resp, body) = loop {
             let body = self.build_request_body(&req, mode)?;
             let sent_thinking = body
                 .get("generationConfig")
@@ -985,10 +986,11 @@ impl LlmProvider for GeminiProvider {
                 },
                 &ctx,
                 &cancel,
+                &mut attempts,
             )
             .await
             {
-                Ok(r) => break r,
+                Ok(r) => break (r, body),
                 Err(ProviderError::Http {
                     status: 400,
                     ref message,
@@ -1038,14 +1040,22 @@ impl LlmProvider for GeminiProvider {
             }
         };
 
-        let bytes = byte_stream(resp, self.label(), self.api_key.clone());
-        let decoder = GeminiSseDecoder::new(self.api_key.clone());
+        let request = StreamRequest {
+            client: self.stream_client.clone(),
+            url,
+            headers,
+            body,
+            label: self.label(),
+            secret: self.api_key.clone(),
+            attempts,
+        };
+        let secret = self.api_key.clone();
         Ok(drive_sse(
-            bytes,
-            decoder,
+            resp,
+            request,
+            move || GeminiSseDecoder::new(secret.clone()),
             cancel,
             self.idle_timeout,
-            self.label(),
         ))
     }
 
@@ -1162,6 +1172,21 @@ struct GeminiStreamChunk {
     error: Option<Value>,
 }
 
+impl GeminiStreamChunk {
+    /// Whether this chunk carries model output or billed output tokens.
+    fn has_output(&self) -> bool {
+        let billed = self.usage_metadata.as_ref().is_some_and(|usage| {
+            usage.candidates_token_count.unwrap_or(0) > 0
+                || usage.thoughts_token_count.unwrap_or(0) > 0
+        });
+        billed
+            || self.candidates.iter().any(|cand| {
+                cand.finish_reason.as_deref().is_some_and(|r| !r.is_empty())
+                    || cand.content.as_ref().is_some_and(|c| !c.parts.is_empty())
+            })
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GeminiPromptFeedback {
@@ -1247,6 +1272,7 @@ struct GeminiSseDecoder {
     /// Function calls held until `finishReason` is known, including when it
     /// arrives in a later SSE chunk.
     buffered_calls: Vec<PendingGeminiCall>,
+    saw_output: bool,
 }
 
 impl GeminiSseDecoder {
@@ -1258,6 +1284,7 @@ impl GeminiSseDecoder {
             saw_tool_calls: false,
             tool_call_count: 0,
             buffered_calls: Vec::new(),
+            saw_output: false,
         }
     }
 
@@ -1305,6 +1332,8 @@ impl SseDecoder for GeminiSseDecoder {
             ))
         })?;
 
+        self.saw_output |= chunk.has_output();
+
         if let Some(err_val) = chunk.error {
             let msg = err_val
                 .get("message")
@@ -1319,14 +1348,11 @@ impl SseDecoder for GeminiSseDecoder {
                 Some(401 | 403) => ProviderError::Auth {
                     message: format!("Google Gemini: {clean}"),
                 },
-                Some(429) => ProviderError::RateLimit {
-                    retry_after_secs: None,
-                    message: format!("Google Gemini: {clean}"),
-                },
-                Some(status) => ProviderError::Http {
+                Some(status) => ProviderError::from_upstream_status(
                     status,
-                    message: format!("Google Gemini: {clean}"),
-                },
+                    retry_info_secs(&err_val),
+                    format!("Google Gemini: {clean}"),
+                ),
                 None => ProviderError::Protocol(format!("Google Gemini: {clean}")),
             });
         }
@@ -1429,6 +1455,10 @@ impl SseDecoder for GeminiSseDecoder {
         let reason = finish_reason_for_turn(self.finish_reason.take(), self.saw_tool_calls);
         out.push_back(StreamPart::Finish(reason));
         Ok(())
+    }
+
+    fn saw_output(&self) -> bool {
+        self.saw_output
     }
 }
 
