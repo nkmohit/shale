@@ -1149,6 +1149,58 @@ fn message_context_menu_deletes_only_after_confirmation(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
+fn deleting_the_message_being_edited_ends_the_edit_and_keeps_the_text(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    let mut tree = ConversationTree::new(Conversation::new("Delete while editing"));
+    let conv_id = tree.conversation().id;
+    let kept = tree
+        .insert_message(Message::user(conv_id, None, "Kept prompt"))
+        .expect("insert kept prompt");
+    let edited = tree
+        .insert_message(Message::user(conv_id, Some(kept), "Edited prompt"))
+        .expect("insert edited prompt");
+    state.active_tree = Some(tree);
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.hover(("msg-row", 1usize), cx);
+        window.click(("msg-edit-branch", 1usize), cx);
+        assert_eq!(view.read(cx).state().editing_message_id, Some(edited));
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |input, cx| {
+            input.set_value("Reworked prompt", window, cx);
+        });
+
+        view.update(cx, |view, cx| {
+            view.apply_core_event(
+                CoreEvent::MessageDeleted {
+                    conversation_id: conv_id,
+                    message_id: edited,
+                    active_leaf: Some(kept),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().editing_message_id, None);
+        assert_eq!(composer.read(cx).value().as_ref(), "Reworked prompt");
+
+        // The text is now an ordinary draft, not an edit of a message that is gone.
+        commands.lock().unwrap().clear();
+        window.click("composer-send-btn", cx);
+        let commands = commands.lock().unwrap();
+        assert!(matches!(
+            commands.as_slice(),
+            [AppCommand::SendMessage { parent_id, content, .. }]
+                if *parent_id == Some(kept) && content == "Reworked prompt"
+        ));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn message_header_timestamps_render_in_local_timezone_and_preserve_utc(cx: &mut TestAppContext) {
     use chrono::{FixedOffset, TimeZone as _, Utc};
 
