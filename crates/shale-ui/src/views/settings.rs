@@ -4819,7 +4819,7 @@ impl ShaleRootView {
                                             .text_size(px(12.))
                                             .text_color(p.muted_foreground)
                                             .child(
-                                                "Stop a request if the server has not started its response in this time. Slow local models may need longer.",
+                                                "Stop a request if the server has not started its response in this time. Slow local models may need longer. Once a response has started, 60 seconds without data still stops it.",
                                             ),
                                     ),
                             )
