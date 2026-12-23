@@ -618,3 +618,299 @@ fn quick_ask_in_two_windows_keeps_each_answer_in_its_own_window(cx: &mut TestApp
         assert!(!b.is_streaming);
     });
 }
+
+#[gpui_kit::test]
+fn quick_ask_open_in_full_chat_switches_initiating_window_and_preserves_second_window(
+    cx: &mut TestAppContext,
+) {
+    // Window 1 starts on a blank chat with `multi_window_scoped = true`, matching real app startup.
+    let mut win1_state = demo_showcase_state();
+    win1_state.multi_window_scoped = true;
+    win1_state.accept_initial_conversation = false;
+    win1_state.active_tree = None;
+    win1_state.conversations.clear();
+    win1_state.quick_ask.prompt.clear();
+    win1_state.quick_ask.clear_answer();
+
+    // Window 2 displays its own existing conversation and must never be hijacked.
+    let mut win2_state = demo_showcase_state();
+    win2_state.multi_window_scoped = true;
+    win2_state.accept_initial_conversation = false;
+    let win2_conv_id = win2_state
+        .active_conversation_id()
+        .expect("window 2 has initial active conversation");
+
+    let (handle1, view1, commands1) = mount_window(cx, win1_state);
+    let (handle2, view2, _commands2) = mount_window(cx, win2_state);
+
+    // 1. From a blank chat in Window 1, complete Quick Ask and click "Open in full chat".
+    let promoted_id_1 = cx
+        .update_window(handle1.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("titlebar-quick-ask", cx);
+            let qa_input = view1.read(cx).quick_ask_input().clone();
+            qa_input.update(cx, |s, cx| {
+                s.set_value("How does SQLite WAL mode work?", window, cx);
+                s.focus(window, cx);
+            });
+            view1.update(cx, |v, cx| {
+                v.state_mut().quick_ask.answered_prompt =
+                    Some("How does SQLite WAL mode work?".into());
+                v.state_mut().quick_ask.response =
+                    "WAL appends frames to a sidecar log so readers never block writers.".into();
+                v.state_mut().quick_ask.is_streaming = false;
+                v.state_mut().quick_ask.response_status = Some(MessageStatus::Complete);
+                cx.notify();
+            });
+            window.render_frame(cx);
+
+            commands1.lock().unwrap().clear();
+            window.click("quick-ask-promote", cx);
+            window.render_frame(cx);
+
+            assert!(!view1.read(cx).state().quick_ask_open);
+            assert_eq!(view1.read(cx).state().mode, AppMode::Chat);
+            let promoted_id = commands1
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|c| match c {
+                    AppCommand::PromoteQuickAsk {
+                        conversation_id: Some(id),
+                        prompt,
+                        response,
+                        ..
+                    } if prompt == "How does SQLite WAL mode work?"
+                        && response.contains("readers never block writers") =>
+                    {
+                        Some(*id)
+                    }
+                    _ => None,
+                })
+                .expect("Open in full chat must emit PromoteQuickAsk with pre-allocated conversation_id");
+            assert_eq!(
+                view1.read(cx).state().pending_conversation_id,
+                Some(promoted_id)
+            );
+            promoted_id
+        })
+        .unwrap();
+
+    let mut conv1 = Conversation::new("How does SQLite WAL mode work?");
+    conv1.id = promoted_id_1;
+    let mut tree1 = ConversationTree::new(conv1);
+    let u1 = tree1
+        .insert_message(Message::user(
+            promoted_id_1,
+            None,
+            "How does SQLite WAL mode work?",
+        ))
+        .unwrap();
+    tree1
+        .insert_message(Message::assistant(
+            promoted_id_1,
+            Some(u1),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            "WAL appends frames to a sidecar log so readers never block writers.",
+            MessageStatus::Complete,
+        ))
+        .unwrap();
+    let summary1 = shale_core::ConversationSummary {
+        id: promoted_id_1,
+        title: "How does SQLite WAL mode work?".into(),
+        folder_id: None,
+        pinned: false,
+        preset_id: None,
+        created_at: tree1.conversation().created_at,
+        updated_at: tree1.conversation().updated_at,
+        message_count: 2,
+        preview: Some("WAL appends frames to a sidecar log".into()),
+    };
+
+    // Broadcast the engine events to BOTH windows.
+    cx.update_window(handle1.into(), |_, window, cx| {
+        view1.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(tree1.clone()),
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ConversationSummaryUpdated {
+                    summary: summary1.clone(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let st = view1.read(cx).state();
+        assert_eq!(st.active_conversation_id(), Some(promoted_id_1));
+        assert_eq!(st.pending_conversation_id, None);
+        assert_eq!(st.active_message_count(), 2);
+        assert_eq!(
+            st.active_tree.as_ref().unwrap().current_active_path()[1].content,
+            "WAL appends frames to a sidecar log so readers never block writers."
+        );
+        assert!(st.conversations.iter().any(|c| c.id == promoted_id_1));
+        assert!(window.try_find("sidebar-thread-0").is_some());
+    })
+    .unwrap();
+
+    cx.update_window(handle2.into(), |_, window, cx| {
+        view2.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(tree1),
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ConversationSummaryUpdated { summary: summary1 },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let st = view2.read(cx).state();
+        assert_eq!(
+            st.active_conversation_id(),
+            Some(win2_conv_id),
+            "second window must retain its own conversation when Window 1 opens Quick Ask in full chat"
+        );
+        assert!(st.conversations.iter().any(|c| c.id == promoted_id_1));
+    })
+    .unwrap();
+
+    // 2. From a non-blank chat in Window 1 (now showing `promoted_id_1`), promote a second
+    //    Quick Ask exchange via Cmd/Ctrl+Enter and confirm the visible thread switches.
+    let promoted_id_2 = cx
+        .update_window(handle1.into(), |_, window, cx| {
+            window.click("titlebar-quick-ask", cx);
+            let qa_input = view1.read(cx).quick_ask_input().clone();
+            qa_input.update(cx, |s, cx| {
+                s.set_value("What is zero-copy parsing?", window, cx);
+                s.focus(window, cx);
+            });
+            view1.update(cx, |v, cx| {
+                v.state_mut().quick_ask.answered_prompt = Some("What is zero-copy parsing?".into());
+                v.state_mut().quick_ask.response =
+                    "Zero-copy parsing borrows slices directly from the input buffer.".into();
+                v.state_mut().quick_ask.is_streaming = false;
+                v.state_mut().quick_ask.response_status = Some(MessageStatus::Complete);
+                cx.notify();
+            });
+            window.render_frame(cx);
+
+            commands1.lock().unwrap().clear();
+            window.press(&mod_shortcut("enter"), cx);
+            window.render_frame(cx);
+
+            commands1
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|c| match c {
+                    AppCommand::PromoteQuickAsk {
+                        conversation_id: Some(id),
+                        prompt,
+                        ..
+                    } if prompt == "What is zero-copy parsing?" => Some(*id),
+                    _ => None,
+                })
+                .expect(
+                    "Cmd/Ctrl+Enter must emit PromoteQuickAsk with pre-allocated conversation_id",
+                )
+        })
+        .unwrap();
+    assert_ne!(promoted_id_2, promoted_id_1);
+
+    let mut conv2 = Conversation::new("What is zero-copy parsing?");
+    conv2.id = promoted_id_2;
+    let mut tree2 = ConversationTree::new(conv2);
+    let u2 = tree2
+        .insert_message(Message::user(
+            promoted_id_2,
+            None,
+            "What is zero-copy parsing?",
+        ))
+        .unwrap();
+    tree2
+        .insert_message(Message::assistant(
+            promoted_id_2,
+            Some(u2),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            "Zero-copy parsing borrows slices directly from the input buffer.",
+            MessageStatus::Complete,
+        ))
+        .unwrap();
+    let summary2 = shale_core::ConversationSummary {
+        id: promoted_id_2,
+        title: "What is zero-copy parsing?".into(),
+        folder_id: None,
+        pinned: false,
+        preset_id: None,
+        created_at: tree2.conversation().created_at,
+        updated_at: tree2.conversation().updated_at,
+        message_count: 2,
+        preview: Some("Zero-copy parsing borrows slices".into()),
+    };
+
+    cx.update_window(handle1.into(), |_, window, cx| {
+        view1.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(tree2.clone()),
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ConversationSummaryUpdated {
+                    summary: summary2.clone(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let st = view1.read(cx).state();
+        assert_eq!(
+            st.active_conversation_id(),
+            Some(promoted_id_2),
+            "second Quick Ask promotion must replace the old visible thread"
+        );
+        assert_eq!(st.pending_conversation_id, None);
+        assert_eq!(st.active_message_count(), 2);
+    })
+    .unwrap();
+
+    cx.update_window(handle2.into(), |_, window, cx| {
+        view2.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(tree2),
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ConversationSummaryUpdated { summary: summary2 },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view2.read(cx).state().active_conversation_id(),
+            Some(win2_conv_id),
+            "second window must still retain its own selection"
+        );
+    })
+    .unwrap();
+}

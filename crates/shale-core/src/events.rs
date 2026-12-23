@@ -535,6 +535,10 @@ pub enum AppCommand {
     /// Also cancels `window_id`'s own in-flight Quick Ask stream, if any.
     PromoteQuickAsk {
         window_id: WindowId,
+        /// Optional pre-allocated conversation ID so the initiating window can
+        /// correlate the resulting `ConversationLoaded` event without hijacking
+        /// other open windows.
+        conversation_id: Option<ConversationId>,
         prompt: String,
         response: String,
         provider: ProviderKind,

@@ -193,6 +193,7 @@ async fn provider_save_deduplicates_stop_reconciles_stuck_streaming_and_empty_qu
     handle
         .send(AppCommand::PromoteQuickAsk {
             window_id: WindowId::new(),
+            conversation_id: None,
             prompt: "What does Pin guarantee in Rust?".into(),
             response: String::new(),
             provider: ProviderKind::OpenAiCompatible,
