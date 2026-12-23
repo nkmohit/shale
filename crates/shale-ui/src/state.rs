@@ -5176,8 +5176,7 @@ pub fn compute_arena_badges(session: &ArenaSession) -> Vec<ArenaColumnBadges> {
         .columns
         .iter()
         .filter(|c| is_eligible(c))
-        .filter_map(|c| c.latency.map(|l| l.tokens_per_sec))
-        .filter(|t| t.is_finite() && *t > 0.0)
+        .filter_map(|c| c.latency.and_then(|l| l.measured_tokens_per_sec()))
         .max_by(|a, b| a.total_cmp(b));
 
     session
@@ -5194,9 +5193,9 @@ pub fn compute_arena_badges(session: &ArenaSession) -> Vec<ArenaColumnBadges> {
                         .is_some_and(|c| c.is_finite() && (c - m).abs() < 1e-9)
                 }),
                 highest_tps: max_tps.is_some_and(|m| {
-                    col.latency.is_some_and(|l| {
-                        l.tokens_per_sec.is_finite() && (l.tokens_per_sec - m).abs() < 0.05
-                    })
+                    col.latency
+                        .and_then(|l| l.measured_tokens_per_sec())
+                        .is_some_and(|t| (t - m).abs() < 0.05)
                 }),
             }
         })

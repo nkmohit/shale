@@ -5,7 +5,8 @@ use std::time::Instant;
 use futures::StreamExt as _;
 use shale_core::{
     ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget, ConversationId, CoreEvent,
-    MAX_ARENA_COLUMNS, Message, MessageStatus, NotificationLevel, ResponseLatency, TokenUsage,
+    GenerationMeter, MAX_ARENA_COLUMNS, Message, MessageStatus, NotificationLevel, ResponseLatency,
+    TokenUsage,
 };
 use shale_providers::{
     ChatRequest, CoalesceConfig, CoalescedEvent, ProviderError, coalesce_stream,
@@ -259,6 +260,7 @@ pub(super) async fn run_arena_column(
     let mut final_usage = None;
     let mut final_latency = None;
     let mut final_cost = None;
+    let mut generation = GenerationMeter::default();
 
     loop {
         let item = tokio::select! {
@@ -271,6 +273,11 @@ pub(super) async fn run_arena_column(
         };
         match item {
             Ok(CoalescedEvent::Delta(delta)) => {
+                generation.record_delta(
+                    started.elapsed().as_millis() as u64,
+                    !delta.text.is_empty(),
+                    delta.reasoning.as_deref().is_some_and(|r| !r.is_empty()),
+                );
                 if let Ok(mut arenas) = state.active_arenas.lock()
                     && let Some(run) = arenas.get_mut(&session_id)
                 {
@@ -344,12 +351,13 @@ pub(super) async fn run_arena_column(
         MessageStatus::Complete
     };
 
+    // The stream ended without a summary, so use what this loop observed.
     let latency = final_latency.unwrap_or_else(|| {
         let total_ms = started.elapsed().as_millis() as u64;
-        ResponseLatency::from_metrics(
+        ResponseLatency::from_generation(
+            generation.first_delta_ms().unwrap_or(total_ms),
             total_ms,
-            total_ms,
-            final_usage.map_or(0, |u| u.output_tokens),
+            final_usage.and_then(|u| generation.sample(&u)),
         )
     });
 

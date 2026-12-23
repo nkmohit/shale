@@ -20,6 +20,7 @@ use crate::theme::{
 use crate::views::ShaleRootView;
 use crate::views::thread::{
     build_blockquote_style, build_markdown_style_with_typography, code_block_copy_actions,
+    format_tokens_per_sec,
 };
 
 impl ShaleRootView {
@@ -56,9 +57,13 @@ impl ShaleRootView {
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
-        let latency_label = qa
-            .latency
-            .map(|l| format!("{}ms · {:.0} tok/s", l.ttft_ms, l.tokens_per_sec));
+        let latency_label = qa.latency.map(|l| {
+            let ttft = format!("{}ms", l.ttft_ms);
+            match format_tokens_per_sec(l.tokens_per_sec) {
+                Some(rate) => format!("{ttft} · {rate}"),
+                None => ttft,
+            }
+        });
 
         v_flex()
             .id("shale-quick-ask-card")

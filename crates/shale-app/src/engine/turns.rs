@@ -1,17 +1,17 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
 
 use shale_core::{
     Attachment, AutoTitleMode, Conversation, ConversationId, ConversationTree, CoreEvent,
     FALLBACK_CONVERSATION_TITLE, Message, MessageId, MessageStatus, ModelParams, NotificationLevel,
-    ProviderId, ProviderKind, ResponseLatency, TokenUsage,
+    ProviderId, ProviderKind, TokenUsage,
 };
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
 use super::titles::derive_conversation_title;
 use super::tree_cache::reconcile_tree_in_progress_messages;
+use super::turn_meter::TurnMeter;
 use super::*;
 
 pub(super) struct SendMessageParams {
@@ -399,11 +399,22 @@ pub(super) fn resolve_cancelled_usage(
     provider_usage: Option<TokenUsage>,
     assistant_msg: &Message,
 ) -> Option<TokenUsage> {
-    let est_content = shale_core::estimate_tokens(&assistant_msg.content) as u64;
-    let est_reasoning = assistant_msg
-        .reasoning
-        .as_deref()
-        .map_or(0, |r| shale_core::estimate_tokens(r) as u64);
+    fill_partial_output(
+        provider_usage,
+        &assistant_msg.content,
+        assistant_msg.reasoning.as_deref().unwrap_or_default(),
+    )
+}
+
+/// Returns `provider_usage`, with output tokens estimated from the received `content` and
+/// `reasoning` when the provider has not reported any.
+pub(super) fn fill_partial_output(
+    provider_usage: Option<TokenUsage>,
+    content: &str,
+    reasoning: &str,
+) -> Option<TokenUsage> {
+    let est_content = shale_core::estimate_tokens(content) as u64;
+    let est_reasoning = shale_core::estimate_tokens(reasoning) as u64;
     let est_output = est_content.saturating_add(est_reasoning);
 
     match provider_usage {
@@ -431,8 +442,7 @@ pub(super) async fn finalize_cancelled(
     state: &Arc<EngineState>,
     assistant_msg: &mut Message,
     usage: Option<TokenUsage>,
-    first_token_ms: Option<u64>,
-    started: Instant,
+    turn_meter: &TurnMeter,
     suppress_events: &AtomicBool,
     persist_lock: &AsyncMutex<()>,
 ) {
@@ -444,16 +454,7 @@ pub(super) async fn finalize_cancelled(
 
     let resolved_usage = resolve_cancelled_usage(usage, assistant_msg);
     let out_tokens = resolved_usage.map_or(0, |u| u.output_tokens);
-    let total_ms = started.elapsed().as_millis() as u64;
-    let latency = if first_token_ms.is_some() || out_tokens > 0 {
-        Some(ResponseLatency::from_metrics(
-            first_token_ms.unwrap_or(total_ms),
-            total_ms,
-            out_tokens,
-        ))
-    } else {
-        None
-    };
+    let latency = (turn_meter.received_output() || out_tokens > 0).then(|| turn_meter.latency());
     assistant_msg.status = MessageStatus::Cancelled;
     assistant_msg.usage = resolved_usage;
     assistant_msg.latency = latency;

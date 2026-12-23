@@ -24,6 +24,7 @@ mod settings;
 mod streaming;
 mod titles;
 mod tree_cache;
+mod turn_meter;
 mod turns;
 
 #[cfg(test)]
