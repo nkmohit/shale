@@ -828,6 +828,341 @@ async fn external_config_import_leaves_the_key_of_a_redirected_built_in_provider
     handle.shutdown();
 }
 
+/// What happened in Shale to the entry that a file describes, before the file is imported.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Address {
+    Same,
+    /// The user pointed it at another address, and any stored key is for that one.
+    Changed,
+    /// As `Changed`, and then removed. Its key stays in the keychain.
+    ChangedAndRemoved,
+}
+
+const STORED_KEY: &str = "key-stored-in-shale";
+const FILE_KEY: &str = "key-from-the-file";
+
+/// The key field of an imported entry; `None` leaves it out.
+const FILE_KEYS: [Option<&str>; 3] = [Some(FILE_KEY), Some("${SOME_KEY}"), None];
+
+#[derive(Debug, Clone, Copy)]
+struct ImportCase {
+    address: Address,
+    has_stored_key: bool,
+    file_key: Option<&'static str>,
+    /// Whether the entry was imported before.
+    repeated: bool,
+}
+
+impl ImportCase {
+    fn all() -> Vec<Self> {
+        let mut cases = Vec::new();
+        for address in [Address::Same, Address::Changed, Address::ChangedAndRemoved] {
+            for has_stored_key in [true, false] {
+                for file_key in FILE_KEYS {
+                    for repeated in [false, true] {
+                        cases.push(Self {
+                            address,
+                            has_stored_key,
+                            file_key,
+                            repeated,
+                        });
+                    }
+                }
+            }
+        }
+        cases
+    }
+
+    /// Whether the file has a readable key.
+    fn is_usable(&self) -> bool {
+        self.file_key == Some(FILE_KEY)
+    }
+}
+
+#[tokio::test]
+async fn imported_provider_keys_stay_with_their_address_and_are_never_replaced() {
+    let dir = tempdir().unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets.clone(),
+        base_test_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    let key_in = |account: &str| {
+        let key = secrets.get(account).unwrap();
+        key.map(|key| key.expose().to_owned())
+    };
+    let providers_at = |url: &str| -> Vec<ProviderConfig> {
+        let configs = store.list_provider_configs().unwrap();
+        configs.into_iter().filter(|c| c.base_url == url).collect()
+    };
+
+    for (app, file_name) in [("zed", "zed.json"), ("continue", "continue.json")] {
+        for (index, import_case) in ImportCase::all().into_iter().enumerate() {
+            let is_usable = import_case.is_usable();
+            let ImportCase {
+                address,
+                has_stored_key,
+                file_key,
+                repeated,
+            } = import_case;
+            let case = format!("{app}: {import_case:?}");
+            let url = format!("https://{app}-{index}.example.com/v1");
+            let other_url = format!("https://other-{app}-{index}.example.com/v1");
+            let mut entry = serde_json::json!({});
+            let (url_field, key_field) = if app == "zed" {
+                entry["available_models"] = serde_json::json!([{ "name": "m" }]);
+                ("api_url", "api_key")
+            } else {
+                entry["provider"] = "openai".into();
+                entry["model"] = "m".into();
+                ("apiBase", "apiKey")
+            };
+            entry[url_field] = url.clone().into();
+            if let Some(key) = file_key {
+                entry[key_field] = key.into();
+            }
+            let json = if app == "zed" {
+                serde_json::json!({ "language_models": { "openai": entry } })
+            } else {
+                serde_json::json!({ "models": [entry] })
+            }
+            .to_string();
+            let path = dir.path().join(file_name);
+
+            // The provider exists from an earlier import, or because the user made one that
+            // happens to use the same key slot as the import would.
+            let mut provider = if repeated {
+                import_external_config(&handle, &mut rx, &path, &json).await;
+                providers_at(&url).remove(0)
+            } else {
+                let parsed =
+                    shale_providers::detect_and_import_external_config(None, &json).unwrap();
+                let provider = parsed.provider_models[0].to_provider_config().unwrap();
+                store.upsert_provider_config(&provider).unwrap();
+                provider
+            };
+            if address != Address::Same {
+                provider.base_url.clone_from(&other_url);
+                handle
+                    .send(AppCommand::SaveProviderConfig {
+                        config: provider.clone(),
+                    })
+                    .unwrap();
+                recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+                    CoreEvent::Notification { title, .. } if title == "Provider Saved" => Some(()),
+                    _ => None,
+                })
+                .await;
+            }
+            let slot = provider.keychain_account.clone();
+            if has_stored_key {
+                secrets.set(&slot, &SecretKey::new(STORED_KEY)).unwrap();
+            } else {
+                secrets.delete(&slot).unwrap();
+            }
+            if address == Address::ChangedAndRemoved {
+                assert!(store.delete_provider_config(provider.id).unwrap());
+            }
+
+            let (_, message) = import_external_config(&handle, &mut rx, &path, &json).await;
+
+            // The file adds its key where there was none, and only for its own address.
+            let file_key = is_usable.then(|| FILE_KEY.to_owned());
+            let stored_key = has_stored_key.then(|| STORED_KEY.to_owned());
+            let is_same = address == Address::Same;
+            let expected_key = if is_same && has_stored_key {
+                stored_key.clone()
+            } else {
+                file_key
+            };
+            let imported = providers_at(&url);
+            assert_eq!(imported.len(), 1, "{case}");
+            assert_eq!(
+                key_in(&imported[0].keychain_account),
+                expected_key,
+                "{case}"
+            );
+            assert_eq!(
+                message.contains("kept the API key stored in Shale"),
+                is_same && has_stored_key && is_usable,
+                "{case}: {message}"
+            );
+            match address {
+                Address::Same => assert_eq!(imported[0], provider, "{case}"),
+                Address::Changed => {
+                    assert_eq!(providers_at(&other_url), [provider], "{case}");
+                    assert_ne!(imported[0].keychain_account, slot, "{case}");
+                    assert_eq!(key_in(&slot), stored_key, "{case}");
+                }
+                Address::ChangedAndRemoved => {
+                    assert!(providers_at(&other_url).is_empty(), "{case}");
+                    if has_stored_key {
+                        assert_eq!(key_in(&slot), stored_key, "{case}");
+                    }
+                }
+            }
+
+            // Importing the file once more changes nothing.
+            import_external_config(&handle, &mut rx, &path, &json).await;
+            assert_eq!(providers_at(&url), imported, "{case}");
+            assert_eq!(
+                key_in(&imported[0].keychain_account),
+                expected_key,
+                "{case}"
+            );
+        }
+    }
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn imported_server_keys_stay_with_their_server_and_are_never_replaced() {
+    let dir = tempdir().unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets.clone(),
+        base_test_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    let providers_before = store.list_provider_configs().unwrap();
+    let env_of = |server: &McpServerConfig| match &server.transport {
+        McpTransport::Stdio { env, .. } => env.clone(),
+        McpTransport::Http { .. } => panic!("stdio server expected"),
+    };
+
+    for (app, file_name, root) in [
+        ("claude", "claude_desktop_config.json", "mcpServers"),
+        ("cursor", "cursor.json", "mcpServers"),
+        ("vscode", "vscode.json", "servers"),
+    ] {
+        for (index, import_case) in ImportCase::all().into_iter().enumerate() {
+            let is_usable = import_case.is_usable();
+            let ImportCase {
+                address,
+                has_stored_key,
+                file_key,
+                repeated,
+            } = import_case;
+            let case = format!("{app}: {import_case:?}");
+            let name = format!("{app}-{index}");
+            // Disabled, so that the engine does not try to launch it.
+            let mut entry = serde_json::json!({
+                "command": "shale-test-no-such-command", "args": ["original"], "disabled": true
+            });
+            if let Some(key) = file_key {
+                entry["env"] = serde_json::json!({ "API_TOKEN": key });
+            }
+            let json = serde_json::json!({ root: { &name: entry } }).to_string();
+            let path = dir.path().join(file_name);
+            let servers = || -> Vec<McpServerConfig> {
+                let servers = store.list_mcp_servers().unwrap();
+                servers.into_iter().filter(|s| s.name == name).collect()
+            };
+
+            if repeated {
+                import_external_config(&handle, &mut rx, &path, &json).await;
+            }
+            let args = if address == Address::Same {
+                "original"
+            } else {
+                "changed"
+            };
+            let env = has_stored_key.then(|| ("API_TOKEN".to_owned(), STORED_KEY.to_owned()));
+            let server = McpServerConfig {
+                id: name.clone(),
+                name: name.clone(),
+                transport: McpTransport::Stdio {
+                    command: "shale-test-no-such-command".into(),
+                    args: vec![args.into()],
+                    env: env.into_iter().collect(),
+                },
+                enabled: false,
+                tool_timeout_secs: None,
+            };
+            store.upsert_mcp_server(&server).unwrap();
+            let is_removed = address == Address::ChangedAndRemoved;
+            if is_removed {
+                store.delete_mcp_server(&server.id).unwrap();
+            }
+
+            import_external_config(&handle, &mut rx, &path, &json).await;
+
+            let after = servers();
+            let mut added = after.clone();
+            if !is_removed {
+                // The user's server is still there, with its own command and key.
+                assert!(after.contains(&server), "{case}");
+                added.retain(|s| s.id != server.id);
+            }
+            // The file describes this very server if nothing but an unset value differs.
+            let is_known =
+                address == Address::Same && !is_usable && (!has_stored_key || file_key.is_some());
+            assert_eq!(added.len(), usize::from(!is_known), "{case}");
+            for server in &added {
+                let expected = is_usable.then_some(FILE_KEY);
+                let env = env_of(server);
+                assert_eq!(env.get("API_TOKEN").map(String::as_str), expected, "{case}");
+            }
+
+            // Importing the file once more changes nothing.
+            import_external_config(&handle, &mut rx, &path, &json).await;
+            assert_eq!(servers(), after, "{case}");
+        }
+    }
+    assert_eq!(store.list_provider_configs().unwrap(), providers_before);
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn external_config_import_does_not_replace_a_key_it_cannot_see() {
+    let dir = tempdir().unwrap();
+    // Without the OS keychain, a key that is stored there looks absent.
+    let secrets = shale_store::secrets::DeferredSecretStore::volatile("test");
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets.clone(),
+        base_test_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    let json = r#"{ "models": [
+        { "provider": "openai", "model": "m", "apiKey": "key-from-the-file" },
+        { "provider": "openai", "model": "m", "apiKey": "key-from-the-file", "apiBase": "https://llm.example.com/v1" }
+    ] }"#;
+    let path = dir.path().join("config.json");
+    let (level, message) = import_external_config(&handle, &mut rx, &path, json).await;
+    assert_eq!(level, NotificationLevel::Warning, "{message}");
+    assert_eq!(message.lines().count(), 2, "{message}");
+    assert!(message.contains("Provider `OpenAI`"), "{message}");
+    assert!(
+        message.contains("cannot check whether one is stored"),
+        "{message}"
+    );
+
+    let openai_account = ProviderKind::OpenAi.default_keychain_account();
+    assert!(secrets.get(openai_account).unwrap().is_none());
+    // The new provider has a slot that cannot hold an older key, so its key is saved.
+    let imported = store
+        .list_provider_configs()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.base_url == "https://llm.example.com/v1")
+        .expect("imported provider");
+    let key = secrets.get(&imported.keychain_account).unwrap();
+    assert_eq!(key.unwrap().expose(), FILE_KEY);
+
+    handle.shutdown();
+}
+
 /// Refuses values longer than `MAX_LEN`, like the Windows credential store.
 struct SizeLimitedSecretStore(MemorySecretStore);
 
