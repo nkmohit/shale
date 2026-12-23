@@ -166,7 +166,7 @@ fn select_provider_config_default_kind_is_deterministic() {
     }
 }
 
-fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>) {
+pub(super) fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>) {
     let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
     let store = Store::open_in_memory(Arc::clone(&secrets)).expect("in-memory store");
     test_engine_state_with_store(store, secrets)
@@ -1046,37 +1046,23 @@ async fn failed_preferences_save_still_withdraws_grants() {
 }
 
 #[tokio::test]
-async fn imported_server_does_not_inherit_the_grants_of_the_one_it_replaces() {
+async fn replaced_server_does_not_inherit_the_grants_of_the_old_one() {
     let mut app = UnreliableStorage::new().await;
     app.set_allowed("notes", true).await;
     app.deliver_events();
 
-    // Same server name and tool schema, but other arguments. The script moves to
-    // a file because an import refuses arguments with line breaks.
-    let shale_core::McpTransport::Stdio { command, args, .. } =
-        write_note_server(&app.widened_flag).transport
-    else {
+    // Same server id and tool schema, but other arguments. The definition is
+    // replaced without withdrawing the grant, so only the transport check can.
+    let mut replacement = write_note_server(&app.widened_flag);
+    let shale_core::McpTransport::Stdio { args, .. } = &mut replacement.transport else {
         unreachable!("write_note_server uses stdio");
     };
-    let script_path = app._dir.path().join("notes_server.py");
-    std::fs::write(&script_path, &args[2]).expect("write server script");
-    let args = [
-        "-u".to_owned(),
-        script_path.to_string_lossy().into_owned(),
-        args[3].clone(),
-    ];
-    let import_path = app._dir.path().join("claude_desktop_config.json");
-    let external = serde_json::json!({
-        "mcpServers": {"notes": {"command": command, "args": args}}
-    });
-    std::fs::write(&import_path, external.to_string()).expect("write external config");
-    handle_import_external_config(&app.state, import_path.to_string_lossy().into_owned()).await;
-    assert!(app.deliver_events().is_empty());
-    let replaced = app.state.store.get_mcp_server("notes").expect("imported");
-    assert!(matches!(
-        replaced.transport,
-        shale_core::McpTransport::Stdio { args: imported, .. } if imported == args
-    ));
+    args.push("--other".into());
+    app.state
+        .store
+        .upsert_mcp_server(&replacement)
+        .expect("replace stored server");
+    app.state.mcp.upsert_server(replacement).await;
 
     app.state.mcp.connect("notes").await.expect("reconnect");
     reconcile_saved_always_allow(&app.state).await;
@@ -1188,6 +1174,41 @@ async fn preferences_save_overlapping_a_server_edit_does_not_bring_its_grant_bac
     app.assert_next_call_asks().await;
     assert!(app.stored_grants().is_empty());
     app.state.mcp.shutdown().await;
+}
+
+#[test]
+fn embedding_endpoint_shares_the_key_of_the_provider_it_resolves_to() {
+    use super::knowledge::embedding_endpoint_matches_provider as matches;
+
+    // Either side may omit `/v1`, include `/embeddings`, or differ in case.
+    assert!(matches(
+        "https://api.openai.com",
+        "https://api.openai.com/v1"
+    ));
+    assert!(matches("http://127.0.0.1:1234/v1", "http://127.0.0.1:1234"));
+    assert!(matches(
+        "https://API.openai.com/v1/embeddings/",
+        "https://api.openai.com/v1"
+    ));
+    assert!(matches(
+        "https://gw.example.com/embeddings",
+        "https://gw.example.com"
+    ));
+
+    // A key must never reach a different host, port, or path.
+    assert!(!matches(
+        "https://api.openai.com.evil.example/v1",
+        "https://api.openai.com/v1"
+    ));
+    assert!(!matches(
+        "http://127.0.0.1:11434",
+        "http://127.0.0.1:1234/v1"
+    ));
+    assert!(!matches(
+        "https://gw.example.com/team-a/v1",
+        "https://gw.example.com/team-b/v1"
+    ));
+    assert!(!matches("https://api.openai.com/v1", ""));
 }
 
 #[test]

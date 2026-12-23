@@ -670,8 +670,8 @@ async fn run_on_preferences_lane(
     let _ = done_rx.await;
 }
 
-/// Withdraws every grant for a server that was edited or deleted. Resolves once
-/// that is finished.
+/// Withdraws every grant for a server that was edited, deleted or imported.
+/// Resolves once that is finished.
 ///
 /// The caller announces it with [`EngineState::begin_always_allow_revocation`]
 /// before it changes the server. Older work on the lane could otherwise restore a
@@ -951,7 +951,7 @@ impl EngineState {
 
     /// Blocks grants for `scope`, a scoped tool key or a server id, until
     /// [`Self::finish_always_allow_revocation`] is called for it.
-    fn begin_always_allow_revocation(&self, scope: &str) {
+    pub(super) fn begin_always_allow_revocation(&self, scope: &str) {
         *self
             .pending_always_allow_revocations()
             .entry(scope.to_owned())

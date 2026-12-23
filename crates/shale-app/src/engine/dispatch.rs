@@ -23,7 +23,7 @@ use super::import_export::{
 use super::knowledge::{
     handle_add_knowledge_folder, handle_list_indexed_files, handle_reindex_knowledge_folder,
     handle_remove_knowledge_folder, handle_search_knowledge_preview,
-    handle_toggle_knowledge_folder,
+    handle_test_knowledge_embeddings, handle_toggle_knowledge_folder,
 };
 use super::mcp::{
     dispatch_approve_tool_call, dispatch_deny_tool_call, dispatch_set_tool_always_allow,
@@ -512,6 +512,13 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Knowledge, async move {
                 handle_reindex_knowledge_folder(&s, folder_id).await;
+            });
+        }
+        AppCommand::TestKnowledgeEmbeddings { config } => {
+            // Not on the Knowledge lane: a long reindex must not delay the result.
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                handle_test_knowledge_embeddings(&s, config).await;
             });
         }
         AppCommand::AttachFiles { paths } => {
