@@ -442,7 +442,7 @@ async fn finish_arena_column(
         col_cost_meta = sess
             .columns
             .get(column_index)
-            .map(|c| (c.provider_kind, c.model_id.clone()));
+            .map(|c| (c.provider_kind, c.model_id.clone(), sess.created_at));
         let store = Arc::clone(&state.store);
         match tokio::task::spawn_blocking(move || store.save_arena_session(&sess)).await {
             Ok(Ok(())) => {
@@ -468,9 +468,11 @@ async fn finish_arena_column(
     });
 
     if saved_ok {
-        if let (Some(col_usage), Some((provider_kind, model_id))) = (usage, col_cost_meta) {
+        if let (Some(col_usage), Some((provider_kind, model_id, created_at))) =
+            (usage, col_cost_meta)
+        {
             state
-                .record_incremental_cost(provider_kind, &model_id, col_usage, cost_usd)
+                .record_incremental_cost(provider_kind, &model_id, col_usage, cost_usd, created_at)
                 .await;
         } else if is_last_column && session_has_usage {
             state.emit_cost_summary().await;
