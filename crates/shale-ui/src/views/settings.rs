@@ -3,7 +3,7 @@
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, Textarea};
+use gpui_kit::component::input::{Input, InputState, Textarea};
 use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
@@ -36,7 +36,9 @@ use crate::theme::{
     platform_shortcut, provider_dot, provider_dot_color, tabular_mono_features,
 };
 use crate::views::overlays::shortcut_reference_rows;
-use crate::views::{McpFormTransport, REASONING_LEVEL_HINT, ShaleRootView, keyed_focus_handle};
+use crate::views::{
+    MIN_POINTER_TARGET, McpFormTransport, REASONING_LEVEL_HINT, ShaleRootView, keyed_focus_handle,
+};
 
 /// Import warnings shown at full height. Longer lists scroll inside the import card.
 const MAX_UNSCROLLED_IMPORT_WARNINGS: usize = 5;
@@ -609,7 +611,8 @@ impl ShaleRootView {
                                                 "provider-key-{id_slug}"
                                             )))
                                             .small()
-                                            .mask_toggle()
+                                            .min_h(MIN_POINTER_TARGET)
+                                            .suffix(secret_visibility_toggle(&input_state, cx))
                                             .aria_label(format!("{} API key", cfg.display_name)),
                                     )
                                 }),
@@ -1225,7 +1228,8 @@ impl ShaleRootView {
                             Input::new(&row.value_input)
                                 .id(SharedString::from(format!("settings-mcp-secret-val-{idx}")))
                                 .small()
-                                .mask_toggle()
+                                .min_h(MIN_POINTER_TARGET)
+                                .suffix(secret_visibility_toggle(&row.value_input, cx))
                                 .aria_label(val_aria),
                         ),
                     )
@@ -3161,6 +3165,8 @@ impl ShaleRootView {
                 Button::new(SharedString::from(format!("settings-preset-slot-{slot}")))
                     .outline()
                     .xsmall()
+                    .min_w(MIN_POINTER_TARGET)
+                    .min_h(MIN_POINTER_TARGET)
                     .selected(is_sel)
                     .label(format!("{slot}"))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -6168,6 +6174,30 @@ fn secret_storage_text(
                 .text_color(color)
                 .child(text),
         )
+}
+
+/// Button inside a masked field that shows or hides its value.
+///
+/// Replaces `Input::mask_toggle()`, whose 10.5px button leaves the rest of the field, which is a
+/// target of its own, right next to the icon.
+fn secret_visibility_toggle(input: &gpui_kit::Entity<InputState>, cx: &gpui_kit::App) -> Button {
+    let masked = input.read(cx).presentation().is_masked();
+    let input = input.clone();
+    Button::new("toggle-secret-visibility")
+        .ghost()
+        .xsmall()
+        .min_w(MIN_POINTER_TARGET)
+        .min_h(MIN_POINTER_TARGET)
+        .tab_stop(false)
+        .icon(if masked {
+            IconName::Eye
+        } else {
+            IconName::EyeOff
+        })
+        .accessibility_label(if masked { "Show secret" } else { "Hide secret" })
+        .on_click(move |_, window, cx| {
+            input.update(cx, |input, cx| input.toggle_masked(window, cx));
+        })
 }
 
 fn settings_page_heading(

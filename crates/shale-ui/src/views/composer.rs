@@ -14,21 +14,23 @@ use gpui_kit::component::input::Textarea;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    ClickEvent, Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, Styled as _, Window, div, prelude::*, px, relative,
+    ClickEvent, Context, FocusHandle, Focusable as _, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, SharedString, Styled as _, Window, div, prelude::*, px,
+    relative,
 };
 
 use shale_core::{Attachment, AttachmentId, AttachmentKind, MentionCategory, decode_base64_utf8};
 
 use crate::state::{
-    MentionEntry, PendingSend, SendMode, ShaleUiState, SlashMenuItem, short_preset_label,
+    AppMode, MentionEntry, PendingSend, SendMode, ShaleUiState, SlashMenuItem, short_preset_label,
 };
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_bytes, format_number,
     format_usd, kbd_chip, platform_shortcut, popover_shadow, provider_dot, tabular_mono_features,
     text_tooltip,
 };
-use crate::views::{ShaleRootView, keyed_focus_handle};
+use crate::views::rich_blocks::uuid_element_key;
+use crate::views::{MIN_POINTER_TARGET, ShaleRootView, keyed_focus_handle};
 
 /// Center pane width below which the composer toolbar uses compact pill widths.
 const COMPACT_TOOLBAR_WIDTH: f32 = 680.0;
@@ -445,6 +447,22 @@ impl ShaleRootView {
                             })),
                     ),
             )
+    }
+
+    /// Closes the attachment preview and returns the focus handle of the chip that opened it.
+    ///
+    /// Returns `None` when that chip is not on screen: focusing an element that is not rendered
+    /// would send key presses to the window root, where no Shale shortcut works.
+    pub(crate) fn close_attachment_preview(&mut self) -> Option<FocusHandle> {
+        let opener = self.attachment_preview_opener.take();
+        let preview_id = self.state.preview_attachment_id.take()?;
+        let chip_is_rendered = self.state.mode == AppMode::Chat
+            && self
+                .state
+                .composer_attachments
+                .iter()
+                .any(|attachment| attachment.id == preview_id);
+        opener.filter(|_| chip_is_rendered)
     }
 
     pub(crate) fn render_composer(
@@ -1384,6 +1402,17 @@ impl ShaleRootView {
                     };
                 let remove_label = format!("Remove {name}");
                 let remove_focus = keyed_focus_handle(("focus-remove-att", idx), window, cx);
+                // Keyed by attachment, not index, so the handle stays with its chip when an earlier
+                // attachment is removed. The tab stop is set on the handle because GPUI ignores the
+                // element's own `.tab_stop(..)` once it tracks a given handle.
+                let chip_focus = keyed_focus_handle(
+                    ("focus-composer-att", uuid_element_key(att_id.as_uuid(), 0)),
+                    window,
+                    cx,
+                )
+                .tab_index(0)
+                .tab_stop(true);
+                let opener_focus = chip_focus.clone();
                 chip_row = chip_row.child(
                     h_flex()
                         .id(SharedString::from(format!("composer-att-{idx}")))
@@ -1392,9 +1421,13 @@ impl ShaleRootView {
                         .when(is_unsupported, |chip| {
                             chip.tooltip(text_tooltip("The selected model does not accept images"))
                         })
+                        .track_focus(&chip_focus)
                         .cursor_pointer()
                         .h(px(24.))
-                        .px(px(8.))
+                        .pl(px(8.))
+                        // The remove button is as tall as the chip and sits flush with its right
+                        // edge, so no strip of "open preview" is left around it.
+                        .pr(px(0.))
                         .gap(px(6.))
                         .rounded(px(6.))
                         .bg(if is_unsupported {
@@ -1415,11 +1448,13 @@ impl ShaleRootView {
                         .items_center()
                         .whitespace_nowrap()
                         .flex_shrink_0()
+                        .focus_visible(|s| s.border_color(p.primary))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.state.preview_attachment_id == Some(att_id) {
-                                this.state.preview_attachment_id = None;
+                                this.close_attachment_preview();
                             } else {
                                 this.state.preview_attachment_id = Some(att_id);
+                                this.attachment_preview_opener = Some(opener_focus.clone());
                             }
                             cx.notify();
                         }))
@@ -1455,8 +1490,10 @@ impl ShaleRootView {
                                     .aria_label("Expand inline")
                                     .tooltip(text_tooltip("Expand snippet inline into composer"))
                                     .cursor_pointer()
+                                    .h(MIN_POINTER_TARGET)
+                                    .flex()
+                                    .items_center()
                                     .px(px(4.))
-                                    .py(px(1.))
                                     .rounded(px(3.))
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::MEDIUM)
@@ -1478,6 +1515,11 @@ impl ShaleRootView {
                                 .tab_index(0)
                                 .tab_stop(true)
                                 .cursor_pointer()
+                                .size(MIN_POINTER_TARGET)
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
                                 .rounded(px(3.))
                                 .border_1()
                                 .border_color(gpui_kit::transparent_black())
@@ -1550,6 +1592,7 @@ impl ShaleRootView {
         {
             let preview_body =
                 cached_attachment_preview_body(&self.composer_attachment_preview_cache, att);
+            let close_focus = keyed_focus_handle("focus-composer-att-preview-close", window, cx);
             card = card.child(
                 v_flex()
                     .id("composer-att-preview")
@@ -1575,16 +1618,30 @@ impl ShaleRootView {
                                     .child(att.name.clone()),
                             )
                             .child(
-                                div()
-                                    .id("composer-att-preview-close")
-                                    .cursor_pointer()
-                                    .text_color(p.muted_foreground)
-                                    .hover(|s| s.text_color(p.foreground))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.preview_attachment_id = None;
+                                Button::new("composer-att-preview-close")
+                                    .track_focus(&close_focus)
+                                    .ghost()
+                                    .xsmall()
+                                    .min_w(MIN_POINTER_TARGET)
+                                    .min_h(MIN_POINTER_TARGET)
+                                    .icon(IconName::Close)
+                                    .accessibility_label("Close attachment preview")
+                                    .tooltip("Close preview")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let opener = this.close_attachment_preview();
+                                        // The button disappears with the preview, so it must not
+                                        // keep the focus. A mouse click leaves focus elsewhere.
+                                        if close_focus.is_focused(window) {
+                                            if let Some(opener) = opener {
+                                                opener.focus(window, cx);
+                                            } else {
+                                                this.composer_input.update(cx, |input, cx| {
+                                                    input.focus(window, cx);
+                                                });
+                                            }
+                                        }
                                         cx.notify();
-                                    }))
-                                    .child(Icon::new(IconName::Close).xsmall()),
+                                    })),
                             ),
                     )
                     .child(

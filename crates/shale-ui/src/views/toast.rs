@@ -12,7 +12,7 @@ use shale_core::NotificationLevel;
 
 use crate::state::AppMode;
 use crate::theme::{ShalePalette, popover_shadow, tabular_mono_features};
-use crate::views::ShaleRootView;
+use crate::views::{MIN_POINTER_TARGET, ShaleRootView};
 
 /// Maximum number of notification pills rendered simultaneously in the stack.
 const MAX_VISIBLE_TOASTS: usize = 3;
@@ -189,6 +189,8 @@ impl ShaleRootView {
                             Button::new(SharedString::from(format!("toast-dismiss-{idx}")))
                                 .ghost()
                                 .xsmall()
+                                .min_w(MIN_POINTER_TARGET)
+                                .min_h(MIN_POINTER_TARGET)
                                 .icon(IconName::Close)
                                 .accessibility_label(format!("Dismiss notification {idx}"))
                                 .on_click(cx.listener(move |this, _, _, cx| {

@@ -20,7 +20,7 @@ use shale_core::{AppCommand, BranchMapRow, McpServerStatus, ReasoningEffort, Rol
 use crate::motion::{INSPECTOR_COLLAPSED_WIDTH, INSPECTOR_EXPANDED_WIDTH, panel_spring};
 use crate::state::{DeleteTarget, ShaleUiState, format_branch_preview};
 use crate::theme::{ShalePalette, format_number, format_usd, tabular_mono_features, text_tooltip};
-use crate::views::{REASONING_LEVEL_HINT, ShaleRootView};
+use crate::views::{MIN_POINTER_TARGET, REASONING_LEVEL_HINT, ShaleRootView};
 
 impl ShaleRootView {
     pub(crate) fn render_inspector(
@@ -661,7 +661,7 @@ impl ShaleRootView {
                         )
                         .child(
                             h_flex()
-                                .gap(px(3.))
+                                .gap(px(4.))
                                 .items_center()
                                 .flex_shrink_0()
                                 .child(if progress.is_some() {
@@ -671,6 +671,8 @@ impl ShaleRootView {
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::Close)
+                                    .min_w(MIN_POINTER_TARGET)
+                                    .min_h(MIN_POINTER_TARGET)
                                     .accessibility_label(format!("Cancel indexing folder {idx}"))
                                     .tooltip("Cancel indexing")
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -685,6 +687,8 @@ impl ShaleRootView {
                                     )))
                                     .ghost()
                                     .xsmall()
+                                    .min_w(MIN_POINTER_TARGET)
+                                    .min_h(MIN_POINTER_TARGET)
                                     .icon(IconName::RefreshCw)
                                     .disabled(folder.is_being_indexed())
                                     .accessibility_label(format!("Reindex folder {idx}"))
@@ -702,6 +706,8 @@ impl ShaleRootView {
                                     )))
                                     .ghost()
                                     .xsmall()
+                                    .min_w(MIN_POINTER_TARGET)
+                                    .min_h(MIN_POINTER_TARGET)
                                     .icon(IconName::Delete)
                                     .accessibility_label(format!("Remove folder {idx}"))
                                     .tooltip("Remove folder")

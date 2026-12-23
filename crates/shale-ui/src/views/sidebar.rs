@@ -20,7 +20,7 @@ use crate::state::{AppMode, SettingsTab, SidebarDisplayRow, SidebarEmptyState};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_usd, tabular_mono_features,
 };
-use crate::views::{ShaleRootView, SidebarListSyncKey, keyed_focus_handle};
+use crate::views::{MIN_POINTER_TARGET, ShaleRootView, SidebarListSyncKey, keyed_focus_handle};
 
 impl ShaleRootView {
     pub(crate) fn sync_sidebar_list_state(&mut self, row_count: usize) {
@@ -527,6 +527,8 @@ fn render_sidebar_row(
                     Button::new("sidebar-create-folder-confirm")
                         .ghost()
                         .xsmall()
+                        .min_w(MIN_POINTER_TARGET)
+                        .min_h(MIN_POINTER_TARGET)
                         .icon(IconName::Check)
                         .accessibility_label("Confirm create folder")
                         .on_click(move |_, window, cx| {
@@ -539,6 +541,8 @@ fn render_sidebar_row(
                     Button::new("sidebar-create-folder-cancel")
                         .ghost()
                         .xsmall()
+                        .min_w(MIN_POINTER_TARGET)
+                        .min_h(MIN_POINTER_TARGET)
                         .icon(IconName::Close)
                         .accessibility_label("Cancel create folder")
                         .on_click(move |_, _, cx| {
@@ -637,6 +641,8 @@ fn render_sidebar_row(
                         Button::new("sidebar-folder-rename-confirm")
                             .ghost()
                             .xsmall()
+                            .min_w(MIN_POINTER_TARGET)
+                            .min_h(MIN_POINTER_TARGET)
                             .icon(IconName::Check)
                             .accessibility_label("Confirm folder rename")
                             .on_click(move |_, window, cx| {
@@ -715,7 +721,7 @@ fn render_sidebar_row(
                 )
                 .child(
                     h_flex()
-                        .gap(px(2.))
+                        .gap(px(4.))
                         .items_center()
                         .flex_shrink_0()
                         .child(
@@ -727,8 +733,8 @@ fn render_sidebar_row(
                                 .tab_index(0)
                                 .tab_stop(true)
                                 .cursor_pointer()
-                                .w(px(16.))
-                                .h(px(16.))
+                                .w(MIN_POINTER_TARGET)
+                                .h(MIN_POINTER_TARGET)
                                 .rounded(px(4.))
                                 .flex()
                                 .items_center()
@@ -768,8 +774,8 @@ fn render_sidebar_row(
                                 .tab_index(0)
                                 .tab_stop(true)
                                 .cursor_pointer()
-                                .w(px(16.))
-                                .h(px(16.))
+                                .w(MIN_POINTER_TARGET)
+                                .h(MIN_POINTER_TARGET)
                                 .rounded(px(4.))
                                 .flex()
                                 .items_center()
@@ -894,6 +900,8 @@ fn render_sidebar_row(
                         Button::new("sidebar-rename-confirm")
                             .ghost()
                             .xsmall()
+                            .min_w(MIN_POINTER_TARGET)
+                            .min_h(MIN_POINTER_TARGET)
                             .icon(IconName::Check)
                             .accessibility_label("Save rename")
                             .on_click(move |_, window, cx| {
@@ -906,6 +914,8 @@ fn render_sidebar_row(
                         Button::new("sidebar-rename-cancel")
                             .ghost()
                             .xsmall()
+                            .min_w(MIN_POINTER_TARGET)
+                            .min_h(MIN_POINTER_TARGET)
                             .icon(IconName::Close)
                             .accessibility_label("Cancel rename")
                             .on_click(move |_, _, cx| {
@@ -1018,8 +1028,8 @@ fn render_sidebar_row(
                                     .tab_index(0)
                                     .tab_stop(true)
                                     .cursor_pointer()
-                                    .w(px(18.))
-                                    .h(px(18.))
+                                    .w(MIN_POINTER_TARGET)
+                                    .h(MIN_POINTER_TARGET)
                                     .rounded(px(4.))
                                     .flex()
                                     .items_center()
