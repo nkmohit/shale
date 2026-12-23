@@ -3479,6 +3479,9 @@ impl ShaleUiState {
                 let model_count = models.len();
                 if let Some(pid) = provider_id {
                     self.models_by_provider_id.insert(pid, models.clone());
+                    // A refresh replaces the saved answers in the engine as well. An old
+                    // "text-only" must not hold images back once the provider stops saying so.
+                    self.saved_model_vision.remove(&pid);
                 }
                 if provider_id.is_some() && provider == ProviderKind::OpenAiCompatible {
                     for model in models {

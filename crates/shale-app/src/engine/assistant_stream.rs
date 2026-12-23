@@ -268,6 +268,13 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             .filter(|prompt| !prompt.trim().is_empty())
             .map_or(0, |prompt| prompt.len());
 
+        // Taken before images are replaced: those notes are meant for the model, and must not
+        // decide whether the chat needs a title or end up in one.
+        let first_user_text = history
+            .iter()
+            .find(|m| m.role == Role::User)
+            .map(|m| m.content.clone());
+
         let effective_provider_id = Some(resolved_cfg.id);
         // Images are replayed with the whole branch, so one image from an earlier vision turn
         // would otherwise make every later turn on a text-only model fail.
@@ -676,7 +683,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         .await;
                     let user_turn_count = history.iter().filter(|m| m.role == Role::User).count();
                     if user_turn_count == 1
-                        && let Some(first_user) = history.iter().find(|m| m.role == Role::User)
+                        && let Some(first_user_text) = &first_user_text
                     {
                         maybe_spawn_background_auto_title(
                             Arc::clone(&state),
@@ -684,7 +691,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                             provider_id,
                             provider_kind,
                             model_id.clone(),
-                            first_user.content.clone(),
+                            first_user_text.clone(),
                             assistant_msg.content.clone(),
                         );
                     }

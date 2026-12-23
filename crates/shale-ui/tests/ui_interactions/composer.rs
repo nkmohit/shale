@@ -1211,7 +1211,7 @@ fn image_support_comes_only_from_the_selected_provider() {
             display_name: "team-model".into(),
             context_window: 128_000,
             max_output_tokens: 4_096,
-            supports_vision: Some(supports_vision),
+            supports_vision,
             supports_tools: false,
             supports_reasoning: false,
             pricing: None,
@@ -1225,7 +1225,7 @@ fn image_support_comes_only_from_the_selected_provider() {
     let _ = state.apply_core_event(CoreEvent::ModelsUpdated {
         provider_id: Some(other),
         provider: ProviderKind::OpenAiCompatible,
-        models: list(false),
+        models: list(Some(false)),
     });
     let _ = state.apply_core_event(saved(other));
     assert_eq!(state.active_model_vision_support(), None);
@@ -1234,11 +1234,20 @@ fn image_support_comes_only_from_the_selected_provider() {
     let _ = state.apply_core_event(saved(selected));
     assert!(state.staged_images_unsupported());
 
+    // A new list replaces the saved answers, even if it no longer says anything about images.
+    let _ = state.apply_core_event(CoreEvent::ModelsUpdated {
+        provider_id: Some(selected),
+        provider: ProviderKind::OpenAiCompatible,
+        models: list(None),
+    });
+    assert_eq!(state.active_model_vision_support(), None);
+    let _ = state.apply_core_event(saved(selected));
+
     // A list loaded in this session is newer than the saved answer.
     let _ = state.apply_core_event(CoreEvent::ModelsUpdated {
         provider_id: Some(selected),
         provider: ProviderKind::OpenAiCompatible,
-        models: list(true),
+        models: list(Some(true)),
     });
     assert!(!state.staged_images_unsupported());
 
@@ -1246,7 +1255,7 @@ fn image_support_comes_only_from_the_selected_provider() {
     let _ = state.apply_core_event(CoreEvent::ModelsUpdated {
         provider_id: Some(selected),
         provider: ProviderKind::OpenAiCompatible,
-        models: list(false),
+        models: list(Some(false)),
     });
     assert!(state.staged_images_unsupported());
     state.composer_attachments[0].data_base64 = None;

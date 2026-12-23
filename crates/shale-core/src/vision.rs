@@ -112,6 +112,7 @@ fn open_family_vision(bare: &str) -> Option<bool> {
         "deepseek-r1",
         "deepseek-reasoner",
         "deepseek-v3",
+        "deepseek-v4-pro",
         "deepseek_v3",
         "gpt-oss",
         "llama-3.1",
@@ -151,6 +152,7 @@ mod tests {
         for id in [
             "deepseek-chat",
             "deepseek-ai/DeepSeek-R1",
+            "deepseek-v4-pro",
             "meta-llama/Llama-3.3-70B-Instruct",
             "openai/gpt-oss-120b",
             "gpt-3.5-turbo",
@@ -168,6 +170,9 @@ mod tests {
         }
         for id in [
             "my-finetune",
+            // Accepts images, unlike `deepseek-v4-pro`.
+            "deepseek-flash",
+            "deepseek-v4-flash",
             "mistral-large-latest",
             "qwen3-30b",
             "gpt-9",
