@@ -1817,6 +1817,37 @@ fn restoring_a_failed_quick_ask_prompt_also_restores_its_model(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+fn failed_create_restore_keeps_the_draft_set_aside_by_an_edit(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_blank_scoped_window(cx);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let request = submit_first_message(&view, &commands, "FIRST", window, cx);
+        let chat = open_existing_chat(&view, window, cx);
+        apply_event(&view, create_failed(request), window, cx);
+
+        // Edit a message while a draft is unsent, then clear the edit text.
+        view.update(cx, |v, _| {
+            let state = v.state_mut();
+            let tree = state.active_tree.as_mut().expect("chat is open");
+            let message_id = tree
+                .insert_message(Message::user(chat, None, "SENT"))
+                .unwrap();
+            let _ = state.begin_message_edit(message_id, "UNSENT DRAFT");
+        });
+        window.render_frame(cx);
+        assert_eq!(composer_text(&view, cx), "");
+
+        window.click("failed-send-restore-0", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("failed-send-0").is_some());
+        let draft = view.update(cx, |v, _| v.state_mut().end_message_edit());
+        assert_eq!(draft.as_deref(), Some("UNSENT DRAFT"));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn second_submit_before_first_create_resolves_keeps_both_messages(cx: &mut TestAppContext) {
     for first_create_fails in [true, false] {
         let (handle, view, commands) = mount_blank_scoped_window(cx);
@@ -1934,6 +1965,58 @@ fn create_finishing_after_opening_another_chat_sends_without_switching_windows(
                 (first_chat, "FIRST".to_owned(), Vec::new()),
                 (chat_x, "REPLY FOR X".to_owned(), Vec::new()),
             ]
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn composer_followup_during_compaction_defers_parent_resolution_to_engine(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    let conv = shale_core::Conversation::new("Compacting Thread");
+    let conv_id = conv.id;
+    let u1 = shale_core::Message::user(conv_id, None, "Long earlier prompt");
+    let a1 = shale_core::Message::assistant(
+        conv_id,
+        Some(u1.id),
+        shale_core::ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "Long earlier reply",
+        shale_core::MessageStatus::Complete,
+    );
+    let tree = shale_core::ConversationTree::from_messages(conv, vec![u1, a1.clone()])
+        .expect("build conversation tree");
+    state.active_tree = Some(tree);
+    state.rebuild_active_path_cache();
+    state.begin_compaction(conv_id);
+
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| {
+            s.set_value("Follow-up sent while compacting", window, cx);
+        });
+        window.render_frame(cx);
+        commands.lock().unwrap().clear();
+
+        window.click("composer-send-btn", cx);
+        let emitted: Vec<AppCommand> = commands.lock().unwrap().drain(..).collect();
+        assert_eq!(emitted.len(), 1);
+        assert!(
+            matches!(
+                &emitted[0],
+                AppCommand::SendMessage {
+                    conversation_id,
+                    parent_id: None,
+                    content,
+                    ..
+                } if *conversation_id == conv_id && content == "Follow-up sent while compacting"
+            ),
+            "ordinary composer follow-ups must defer parent_id (None) to the engine instead of snapshotting pre-compaction leaf {:?}, got {:?}",
+            a1.id,
+            emitted[0]
         );
     })
     .unwrap();
