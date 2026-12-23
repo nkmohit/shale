@@ -8,6 +8,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use serde_json::Value;
 use shale_core::mcp::{
     DEFAULT_MCP_TOOL_TIMEOUT_SECS, MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS,
     REDACTED_PLACEHOLDER, redact_url,
@@ -611,12 +612,61 @@ impl McpManager {
             }
             return Ok(());
         }
+        self.grant_always_allow(server_id, tool_name).map(|_| ())
+    }
+
+    /// Records a new user decision to always allow `(server_id, tool_name)` and
+    /// returns the live `input_schema` the grant was bound to, so the caller can
+    /// persist a fingerprint of exactly that schema.
+    pub fn grant_always_allow(
+        &self,
+        server_id: &str,
+        tool_name: &str,
+    ) -> Result<Value, ApprovalError> {
         let (_, tool_spec) = self.callable_tool(server_id, tool_name)?;
-        self.inner
-            .gate
-            .allow_tool_always(server_id, tool_name, Some(tool_spec.input_schema));
+        self.inner.gate.allow_tool_always(
+            server_id,
+            tool_name,
+            Some(tool_spec.input_schema.clone()),
+        );
         self.inner.bump();
-        Ok(())
+        Ok(tool_spec.input_schema)
+    }
+
+    /// Re-applies a grant saved earlier, only if `is_approved_schema` accepts the
+    /// tool's live `input_schema`.
+    ///
+    /// The schema that is checked is the one the grant is bound to, so the tool
+    /// cannot change in between. Returns `Ok(false)` when the saved grant is
+    /// stale: the schema was rejected, the connected server no longer has the
+    /// tool, or the grant was already revoked by drift. Any active grant is then
+    /// revoked, and only [`Self::grant_always_allow`] can bring it back. Returns
+    /// `Err` when the server is not available, so nothing could be checked.
+    pub fn restore_always_allow(
+        &self,
+        server_id: &str,
+        tool_name: &str,
+        is_approved_schema: impl FnOnce(&Value) -> bool,
+    ) -> Result<bool, ApprovalError> {
+        let Some(key) = ToolAllowKey::new(server_id, tool_name) else {
+            return Ok(false);
+        };
+        let live_schema = match self.callable_tool(server_id, tool_name) {
+            Ok((_, tool_spec)) => Some(tool_spec.input_schema),
+            Err(ApprovalError::UnknownTool { .. }) => None,
+            Err(err) => return Err(err),
+        };
+        if let Some(schema) = live_schema.filter(is_approved_schema) {
+            let restored = self.inner.gate.restore_tool_always(key, schema);
+            if restored == Some(true) {
+                self.inner.bump();
+            }
+            return Ok(restored.is_some());
+        }
+        if self.inner.gate.revoke_tool_for_drift(key) {
+            self.inner.bump();
+        }
+        Ok(false)
     }
 
     /// Transitions `tool_call_id` from `Pending → Approved` and grants
@@ -880,7 +930,9 @@ impl McpManager {
                 if let Some(expected_schema) = auto_approved_schema
                     && tool_spec.input_schema != expected_schema
                 {
-                    gate.revoke_tool_always(&record.server_id, &record.tool_name);
+                    if let Some(key) = ToolAllowKey::new(&*record.server_id, &*record.tool_name) {
+                        gate.revoke_tool_for_drift(key);
+                    }
                     self.inner.bump();
                     error_output("tool call aborted: tool input schema changed after auto-approval")
                 } else {

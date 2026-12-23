@@ -4160,6 +4160,8 @@ impl ShaleUiState {
             keep_in_tray: self.keep_in_tray,
             knowledge_embeddings: self.knowledge_embeddings.clone(),
             always_allow_tools: always_allow,
+            // Owned by the engine, which fills in its own copy when saving.
+            always_allow_schema_fingerprints: BTreeMap::new(),
             active_provider_id: self.active_provider_id,
             active_provider: self.active_provider,
             active_model_id: self.active_model_id.clone(),

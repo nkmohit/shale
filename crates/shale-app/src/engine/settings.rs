@@ -11,7 +11,6 @@ use shale_providers::{UpdateChecker, UpdateStatus};
 
 use crate::cli::APP_VERSION;
 
-use super::mcp::reconcile_mcp_always_allow_from_preferences;
 use super::*;
 
 pub(super) async fn handle_select_preset(state: &Arc<EngineState>, preset_id: PresetId) {
@@ -97,6 +96,7 @@ pub(super) async fn handle_save_preferences(
     mut preferences: AppPreferences,
 ) {
     preferences.sanitize();
+    state.bind_always_allow_preferences(&mut preferences);
     let store = Arc::clone(&state.store);
     let to_save = preferences.clone();
     match tokio::task::spawn_blocking(move || {
@@ -106,7 +106,7 @@ pub(super) async fn handle_save_preferences(
     {
         Ok(Ok(())) => {
             state.set_cached_preferences(&preferences);
-            reconcile_mcp_always_allow_from_preferences(state, &preferences.always_allow_tools);
+            state.adopt_always_allow_preferences(&preferences);
             state.emit(CoreEvent::PreferencesLoaded { preferences });
             state.reevaluate_monthly_spend_guardrail_from_cache();
         }

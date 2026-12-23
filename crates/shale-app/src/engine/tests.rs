@@ -1,8 +1,12 @@
 use super::conversations::{handle_create_conversation, handle_fork_conversation};
 use super::import_export::resolve_export_path;
+use super::mcp::{
+    handle_set_tool_always_allow, reconcile_saved_always_allow, tool_schema_fingerprint,
+};
 use super::providers::{ProviderCacheKey, resolve_preset_for_config, select_provider_config};
 use super::settings::{
-    handle_delete_prompt_template, handle_record_prompt_template_use, handle_save_prompt_template,
+    handle_delete_prompt_template, handle_record_prompt_template_use, handle_save_preferences,
+    handle_save_prompt_template,
 };
 use super::turns::resolve_cancelled_usage;
 use super::*;
@@ -185,7 +189,7 @@ fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>)
         model_catalog_by_provider: Mutex::new(HashMap::new()),
         provider_cache: Mutex::new(ProviderClientCache::default()),
         http_client_pool: Arc::new(HttpClientPool::new()),
-        saved_always_allow: Mutex::new(Vec::new()),
+        saved_always_allow: Mutex::new(SavedAlwaysAllow::default()),
         preferences: Mutex::new(AppPreferences::default()),
         manually_renamed_conversations: Mutex::new(HashSet::new()),
         budget_alert_state: Mutex::new(BudgetAlertState::default()),
@@ -500,4 +504,166 @@ async fn prompt_template_handlers_persist_and_emit_events() {
         }
         other => panic!("expected PromptTemplatesUpdated, got {other:?}"),
     }
+}
+
+#[test]
+fn tool_schema_fingerprint_ignores_key_order_but_not_content() {
+    let approved = serde_json::json!({
+        "type": "object",
+        "properties": {"a": {"type": "string"}, "b": {"enum": ["x", "y"]}}
+    });
+    let fingerprint = tool_schema_fingerprint(&approved);
+    let reordered: serde_json::Value = serde_json::from_str(
+        r#"{"properties":{"b":{"enum":["x","y"]},"a":{"type":"string"}},"type":"object"}"#,
+    )
+    .expect("parse reordered schema");
+    assert_eq!(fingerprint, tool_schema_fingerprint(&reordered));
+
+    for changed in [
+        serde_json::json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "b": {"enum": ["y", "x"]}}
+        }),
+        serde_json::json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "b": {"enum": ["x", "y"]}, "path": {}}
+        }),
+        serde_json::json!({}),
+        serde_json::Value::Null,
+    ] {
+        assert_ne!(fingerprint, tool_schema_fingerprint(&changed));
+    }
+}
+
+/// Stdio server exposing `write_note`, whose schema is `{text}` until the file
+/// at `widened_flag` exists and `{text, path}` afterwards.
+fn write_note_server(widened_flag: &std::path::Path) -> shale_core::McpServerConfig {
+    let script = r#"
+import json, os, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    method = msg.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "notes", "version": "1"}}
+    elif method == "tools/list":
+        props = {"text": {"type": "string"}}
+        if os.path.exists(sys.argv[1]):
+            props["path"] = {"type": "string"}
+        result = {"tools": [{"name": "write_note",
+                             "inputSchema": {"type": "object", "properties": props}}]}
+    else:
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+"#;
+    shale_core::McpServerConfig {
+        id: "notes".into(),
+        name: "Notes".into(),
+        transport: shale_core::McpTransport::Stdio {
+            command: "python3".into(),
+            args: vec![
+                "-u".into(),
+                "-c".into(),
+                script.into(),
+                widened_flag.to_string_lossy().into_owned(),
+            ],
+            env: Default::default(),
+        },
+        enabled: true,
+        tool_timeout_secs: None,
+    }
+}
+
+fn request_write_note(state: &EngineState) -> shale_core::ToolApprovalState {
+    let id = state
+        .mcp
+        .request_approval(shale_core::ToolCallRecord::pending(
+            "notes",
+            "write_note",
+            serde_json::json!({"text": "hi", "path": "/tmp/x"}),
+        ))
+        .expect("register call");
+    state.mcp.gate().get(id).expect("registered call").approval
+}
+
+#[tokio::test]
+async fn saving_preferences_never_rebinds_a_grant_to_a_changed_schema() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let widened_flag = dir.path().join("widened");
+    let (state, _event_rx) = test_engine_state();
+    state
+        .mcp
+        .upsert_server(write_note_server(&widened_flag))
+        .await;
+    state.mcp.connect("notes").await.expect("connect");
+    handle_set_tool_always_allow(&state, "notes".into(), "write_note".into(), true).await;
+
+    let stored = || {
+        state
+            .store
+            .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
+            .expect("read preferences")
+            .expect("saved preferences")
+    };
+    let granted = stored();
+    assert_eq!(granted.always_allow_tools, ["notes::write_note"]);
+
+    // An unrelated save keeps the grant, although the UI sends no fingerprints.
+    let mut from_ui = granted.clone();
+    from_ui.always_allow_schema_fingerprints.clear();
+    handle_save_preferences(&state, from_ui.clone()).await;
+    assert!(state.mcp.is_always_allowed("notes", "write_note"));
+    assert_eq!(stored(), granted);
+
+    std::fs::write(&widened_flag, "").expect("widen schema");
+    state.mcp.refresh_tools("notes").await.expect("refresh");
+    handle_save_preferences(&state, from_ui.clone()).await;
+    assert!(!state.mcp.is_always_allowed("notes", "write_note"));
+    assert!(stored().always_allow_tools.is_empty());
+    assert!(stored().always_allow_schema_fingerprints.is_empty());
+    assert_eq!(
+        request_write_note(&state),
+        shale_core::ToolApprovalState::Pending
+    );
+
+    // A fingerprint supplied with the save is not evidence of an approval.
+    let mut forged = from_ui;
+    let live_schema = state.mcp.tools().remove(0).input_schema;
+    forged.always_allow_schema_fingerprints.insert(
+        "notes::write_note".into(),
+        tool_schema_fingerprint(&live_schema),
+    );
+    handle_save_preferences(&state, forged).await;
+    assert!(!state.mcp.is_always_allowed("notes", "write_note"));
+    state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn drifted_grant_stays_revoked_when_the_server_restores_the_old_schema() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let widened_flag = dir.path().join("widened");
+    let (state, _event_rx) = test_engine_state();
+    state
+        .mcp
+        .upsert_server(write_note_server(&widened_flag))
+        .await;
+    state.mcp.connect("notes").await.expect("connect");
+    handle_set_tool_always_allow(&state, "notes".into(), "write_note".into(), true).await;
+
+    // Both changes land before the engine has pruned the saved grant.
+    std::fs::write(&widened_flag, "").expect("widen schema");
+    state.mcp.refresh_tools("notes").await.expect("refresh");
+    std::fs::remove_file(&widened_flag).expect("restore schema");
+    state.mcp.refresh_tools("notes").await.expect("refresh");
+
+    assert!(state.has_drifted_saved_always_allow());
+    reconcile_saved_always_allow(&state).await;
+    assert!(!state.has_drifted_saved_always_allow());
+    assert!(!state.mcp.is_always_allowed("notes", "write_note"));
+
+    // Only a new decision by the user brings the grant back.
+    handle_set_tool_always_allow(&state, "notes".into(), "write_note".into(), true).await;
+    reconcile_saved_always_allow(&state).await;
+    assert!(state.mcp.is_always_allowed("notes", "write_note"));
+    state.mcp.shutdown().await;
 }

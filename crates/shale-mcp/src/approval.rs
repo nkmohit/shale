@@ -17,7 +17,7 @@
 //! in-flight call does not rewrite it as `Denied`. Server-provided annotations
 //! play no part in this module.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Mutex, MutexGuard};
 
@@ -154,9 +154,26 @@ struct Entry {
 struct GateState {
     entries: HashMap<ToolCallId, Entry>,
     always_allow: HashMap<ToolAllowKey, AlwaysAllowEntry>,
+    /// Tools whose grant was revoked because the tool changed or disappeared.
+    /// A saved grant cannot be restored for these, even if the server switches
+    /// back to the approved schema. Only a new explicit grant clears the mark.
+    drift_revoked: HashSet<ToolAllowKey>,
     /// In-flight calls dropped after `tools/call` was sent. Held until the
     /// engine takes them so Stop does not persist them as `Denied`.
     cancelled_after_start: HashMap<ToolCallId, ToolCallRecord>,
+}
+
+impl GateState {
+    /// Records an explicit user grant, which supersedes any earlier drift.
+    fn grant(&mut self, key: ToolAllowKey, schema: Value) {
+        self.drift_revoked.remove(&key);
+        self.always_allow.insert(
+            key,
+            AlwaysAllowEntry {
+                expected_schema: Some(schema),
+            },
+        );
+    }
 }
 
 /// Registry of tool calls awaiting or holding an approval decision, plus
@@ -215,12 +232,7 @@ impl ApprovalGate {
         let Some(schema) = expected_schema else {
             return false;
         };
-        self.state().always_allow.insert(
-            key,
-            AlwaysAllowEntry {
-                expected_schema: Some(schema),
-            },
-        );
+        self.state().grant(key, schema);
         true
     }
 
@@ -239,12 +251,7 @@ impl ApprovalGate {
         let Some(schema) = expected_schema else {
             return false;
         };
-        self.state().always_allow.insert(
-            key,
-            AlwaysAllowEntry {
-                expected_schema: Some(schema),
-            },
-        );
+        self.state().grant(key, schema);
         true
     }
 
@@ -262,6 +269,48 @@ impl ApprovalGate {
             return false;
         };
         self.state().always_allow.remove(&key).is_some()
+    }
+
+    /// Re-applies a saved grant whose schema the caller has already verified
+    /// against `verified_schema`.
+    ///
+    /// Unlike [`Self::allow_tool_always`] this is not a new user decision, so it
+    /// is refused (`None`) after a drift revocation. Otherwise returns whether
+    /// the stored grant changed.
+    pub(crate) fn restore_tool_always(
+        &self,
+        key: ToolAllowKey,
+        verified_schema: Value,
+    ) -> Option<bool> {
+        let mut state = self.state();
+        if state.drift_revoked.contains(&key) {
+            return None;
+        }
+        let unchanged = state
+            .always_allow
+            .get(&key)
+            .is_some_and(|entry| entry.expected_schema.as_ref() == Some(&verified_schema));
+        if !unchanged {
+            state.grant(key, verified_schema);
+        }
+        Some(!unchanged)
+    }
+
+    /// Revokes a grant because the live tool no longer matches what the user
+    /// approved, and blocks restoring it. Returns whether a grant was removed.
+    pub(crate) fn revoke_tool_for_drift(&self, key: ToolAllowKey) -> bool {
+        let mut state = self.state();
+        let removed = state.always_allow.remove(&key).is_some();
+        state.drift_revoked.insert(key);
+        removed
+    }
+
+    /// Returns whether the grant for a canonical `"{server_id}::{tool_name}"`
+    /// key was revoked by tool drift and has not been granted again since.
+    #[must_use]
+    pub fn is_drift_revoked_canonical(&self, canonical_key: &str) -> bool {
+        ToolAllowKey::parse_canonical(canonical_key)
+            .is_some_and(|key| self.state().drift_revoked.contains(&key))
     }
 
     /// Revokes every `Always allow` grant belonging to `server_id`, leaving
@@ -353,20 +402,28 @@ impl ApprovalGate {
             .map(|t| (t.name.as_str(), &t.input_schema))
             .collect();
         let mut state = self.state();
-        let before = state.always_allow.len();
-        state.always_allow.retain(|key, entry| {
+        let GateState {
+            always_allow,
+            drift_revoked,
+            ..
+        } = &mut *state;
+        let before = always_allow.len();
+        always_allow.retain(|key, entry| {
             if key.server_id != server_id {
                 return true;
             }
-            let Some(&live_schema) = by_name.get(key.tool_name.as_str()) else {
-                return false;
-            };
-            match &entry.expected_schema {
-                Some(expected) => expected == live_schema,
-                None => true,
+            let still_matches = by_name
+                .get(key.tool_name.as_str())
+                .is_some_and(|&live_schema| match &entry.expected_schema {
+                    Some(expected) => expected == live_schema,
+                    None => true,
+                });
+            if !still_matches {
+                drift_revoked.insert(key.clone());
             }
+            still_matches
         });
-        before.saturating_sub(state.always_allow.len())
+        before.saturating_sub(always_allow.len())
     }
 
     // ---- call registration & decision state machine -----------------------
@@ -438,6 +495,7 @@ impl ApprovalGate {
                 (Some(_), Some(_)) => {
                     // Tool input_schema mutated: revoke the stale grant and fail closed.
                     state.always_allow.remove(&key);
+                    state.drift_revoked.insert(key);
                     revoked_stale_allow = true;
                 }
                 (Some(_), None) => {

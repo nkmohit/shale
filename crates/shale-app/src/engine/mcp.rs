@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -11,7 +11,7 @@ use shale_core::{
     NotificationLevel, ToolApprovalState, ToolCallOutput, ToolCallRecord,
 };
 use shale_mcp::DEFAULT_CALL_TIMEOUT;
-use shale_providers::ChatRequest;
+use shale_providers::{ChatRequest, sha256_hex};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
@@ -254,6 +254,7 @@ pub(super) async fn execute_round_tool_calls(
         record.round_content_start = Some(round_content_start);
         record.round_content_end = Some(round_content_end);
 
+        settle_saved_always_allow_for_tool(state, &record.server_id, &record.tool_name).await;
         match state
             .mcp
             .request_approval_for_conversation(conversation_id, record.clone())
@@ -278,6 +279,11 @@ pub(super) async fn execute_round_tool_calls(
                     ctx.persist_lock,
                 )
                 .await;
+                if !auto_approved {
+                    // The tool may have changed since the check above.
+                    settle_saved_always_allow_for_tool(state, &record.server_id, &record.tool_name)
+                        .await;
+                }
                 state.record_tool_call_and_emit(
                     conversation_id,
                     message_id,
@@ -481,63 +487,148 @@ pub(super) async fn persist_tool_calls(
     }
 }
 
-pub(super) fn reconcile_mcp_always_allow_from_preferences(
-    state: &EngineState,
-    desired_keys: &[String],
-) {
-    let desired_set: HashSet<&str> = desired_keys.iter().map(String::as_str).collect();
-    if let Ok(mut saved) = state.saved_always_allow.lock() {
-        *saved = desired_keys.to_vec();
-    }
-    for active_key in state.mcp.always_allowed_canonical_keys() {
-        if !desired_set.contains(active_key.as_str())
-            && let Some((server_id, tool_name)) = parse_scoped_tool_key(&active_key)
-        {
-            state.mcp.revoke_always_allow(server_id, tool_name);
-        }
-    }
-    for key in desired_keys {
-        if let Some((server_id, tool_name)) = parse_scoped_tool_key(key) {
-            let _ = state.mcp.set_always_allow(server_id, tool_name, true);
+/// Persisted `Always allow` keys with the schema each one was approved for.
+#[derive(Debug, Clone, Default)]
+pub(super) struct SavedAlwaysAllow {
+    keys: Vec<String>,
+    /// Missing for keys saved before fingerprints existed. Such a key can never
+    /// be matched to a live tool, so it does not grant anything.
+    schema_fingerprints: BTreeMap<String, String>,
+}
+
+impl SavedAlwaysAllow {
+    pub(super) fn from_preferences(preferences: &AppPreferences) -> Self {
+        Self {
+            keys: preferences.always_allow_tools.clone(),
+            schema_fingerprints: preferences.always_allow_schema_fingerprints.clone(),
         }
     }
 }
 
-pub(super) async fn prune_saved_always_allow_for_server(state: &Arc<EngineState>, server_id: &str) {
-    let changed = state
+/// SHA-256 of `schema` serialized with object keys in sorted order.
+///
+/// `serde_json` keeps the key order the server sent, and a server may list the
+/// same properties in a different order after a restart, so keys are sorted to
+/// agree with the order-insensitive comparison in the approval gate. Array order
+/// stays significant there and here.
+pub(super) fn tool_schema_fingerprint(schema: &Value) -> String {
+    fn with_sorted_keys(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => {
+                let mut entries: Vec<_> = map.iter().collect();
+                entries.sort_by_key(|(key, _)| *key);
+                Value::Object(
+                    entries
+                        .into_iter()
+                        .map(|(key, child)| (key.clone(), with_sorted_keys(child)))
+                        .collect(),
+                )
+            }
+            Value::Array(items) => Value::Array(items.iter().map(with_sorted_keys).collect()),
+            scalar => scalar.clone(),
+        }
+    }
+    sha256_hex(with_sorted_keys(schema).to_string().as_bytes())
+}
+
+/// Drops the entries selected by `is_removed` from the saved `Always allow` list
+/// in memory and on disk, then tells the UI. Does nothing when none match.
+async fn prune_saved_always_allow(state: &Arc<EngineState>, is_removed: impl Fn(&str) -> bool) {
+    let removed: HashSet<String> = state
         .saved_always_allow
         .lock()
         .map(|mut saved| {
-            let before = saved.len();
-            saved.retain(|key| parse_scoped_tool_key(key).is_some_and(|(sid, _)| sid != server_id));
-            saved.len() != before
+            let removed: HashSet<String> = saved
+                .keys
+                .iter()
+                .filter(|key| is_removed(key))
+                .cloned()
+                .collect();
+            saved.keys.retain(|key| !removed.contains(key));
+            saved
+                .schema_fingerprints
+                .retain(|key, _| !removed.contains(key));
+            removed
         })
-        .unwrap_or(false);
-    if !changed {
+        .unwrap_or_default();
+    if removed.is_empty() {
         return;
     }
 
     let store = Arc::clone(&state.store);
-    let sid = server_id.to_owned();
-    if let Ok(Ok(Some(prefs))) = tokio::task::spawn_blocking(move || {
-        let Some(mut prefs) = store.get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)?
-        else {
-            return Ok::<_, shale_store::StoreError>(None);
-        };
-        let before = prefs.always_allow_tools.len();
+    let result = tokio::task::spawn_blocking(move || {
+        let mut prefs = store
+            .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)?
+            .unwrap_or_default();
         prefs
             .always_allow_tools
-            .retain(|key| parse_scoped_tool_key(key).is_some_and(|(s, _)| s != sid));
-        if prefs.always_allow_tools.len() != before {
-            store.set_setting_json(PREFERENCES_SETTING_KEY, &prefs)?;
-            Ok(Some(prefs))
-        } else {
-            Ok(None)
-        }
+            .retain(|key| !removed.contains(key));
+        prefs
+            .always_allow_schema_fingerprints
+            .retain(|key, _| !removed.contains(key));
+        store.set_setting_json(PREFERENCES_SETTING_KEY, &prefs)?;
+        Ok::<_, shale_store::StoreError>(prefs)
     })
-    .await
-    {
-        state.emit(CoreEvent::PreferencesLoaded { preferences: prefs });
+    .await;
+    let preferences = match result {
+        Ok(Ok(prefs)) => prefs,
+        // The UI must stop treating the tool as allowed even when the write
+        // failed. The entry left on disk is checked again on the next start.
+        Ok(Err(err)) => {
+            state.report_persistence_error("Failed to persist always-allow removal", err);
+            state.preferences_with_saved_always_allow()
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "prune always-allow panicked");
+            state.preferences_with_saved_always_allow()
+        }
+    };
+    state.emit(CoreEvent::PreferencesLoaded { preferences });
+}
+
+pub(super) async fn prune_saved_always_allow_for_server(state: &Arc<EngineState>, server_id: &str) {
+    prune_saved_always_allow(state, |key| {
+        parse_scoped_tool_key(key).is_some_and(|(sid, _)| sid == server_id)
+    })
+    .await;
+}
+
+/// Re-applies saved grants whose tool still has the approved schema, and prunes
+/// the ones whose tool changed.
+///
+/// Runs on the preferences lane so that it cannot interleave with a preferences
+/// save or a new grant. Resolves once the reconciliation is finished.
+pub(super) async fn reconcile_saved_always_allow(state: &Arc<EngineState>) {
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let lane_state = Arc::clone(state);
+    state.enqueue_lane(LaneKey::Preferences, async move {
+        let saved = lane_state.saved_always_allow();
+        let stale = lane_state.restore_verified_always_allow(&saved);
+        prune_saved_always_allow(&lane_state, |key| stale.contains(key)).await;
+        let _ = done_tx.send(());
+    });
+    // An error means that the engine is shutting down and dropped the task.
+    let _ = done_rx.await;
+}
+
+/// Settles the saved grant for one tool before its approval is requested.
+///
+/// The UI approves a requested call by itself while its preferences list the
+/// tool as always allowed. A saved key without an active grant therefore has to
+/// be restored or withdrawn from the UI before the request is emitted. Costs two
+/// map lookups when there is nothing to settle.
+async fn settle_saved_always_allow_for_tool(
+    state: &Arc<EngineState>,
+    server_id: &str,
+    tool_name: &str,
+) {
+    let key = scoped_tool_key(server_id, tool_name);
+    let is_saved = state
+        .saved_always_allow
+        .lock()
+        .is_ok_and(|saved| saved.keys.contains(&key));
+    if is_saved && !state.mcp.is_always_allowed(server_id, tool_name) {
+        reconcile_saved_always_allow(state).await;
     }
 }
 
@@ -557,14 +648,27 @@ pub(super) async fn handle_set_tool_always_allow(
         return;
     }
 
-    if let Err(err) = state.mcp.set_always_allow(&server_id, &tool_name, allowed) {
-        state.notify(
-            NotificationLevel::Warning,
-            "Always-Allow Update Failed",
-            format!("Could not update permission for `{server_id}/{tool_name}`: {err}"),
-        );
-        return;
-    }
+    let approved_fingerprint = if allowed {
+        match state.mcp.grant_always_allow(&server_id, &tool_name) {
+            Ok(schema) => Some(tool_schema_fingerprint(&schema)),
+            Err(err) => {
+                state.notify(
+                    NotificationLevel::Warning,
+                    "Always-Allow Update Failed",
+                    format!("Could not update permission for `{server_id}/{tool_name}`: {err}"),
+                );
+                // The UI already marked the tool as allowed and would approve its
+                // next call by itself. Put it back to what is really granted.
+                state.emit(CoreEvent::PreferencesLoaded {
+                    preferences: state.preferences_with_saved_always_allow(),
+                });
+                return;
+            }
+        }
+    } else {
+        state.mcp.revoke_always_allow(&server_id, &tool_name);
+        None
+    };
 
     let store = Arc::clone(&state.store);
     let key_clone = canonical.clone();
@@ -573,12 +677,16 @@ pub(super) async fn handle_set_tool_always_allow(
             .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)?
             .unwrap_or_default();
         prefs.sanitize();
-        if allowed {
+        if let Some(fingerprint) = approved_fingerprint {
             if !prefs.always_allow_tools.contains(&key_clone) {
-                prefs.always_allow_tools.push(key_clone);
+                prefs.always_allow_tools.push(key_clone.clone());
             }
+            prefs
+                .always_allow_schema_fingerprints
+                .insert(key_clone, fingerprint);
         } else {
             prefs.always_allow_tools.retain(|k| k != &key_clone);
+            prefs.always_allow_schema_fingerprints.remove(&key_clone);
         }
         store.set_setting_json(PREFERENCES_SETTING_KEY, &prefs)?;
         Ok::<_, shale_store::StoreError>(prefs)
@@ -587,7 +695,7 @@ pub(super) async fn handle_set_tool_always_allow(
     {
         Ok(Ok(prefs)) => {
             if let Ok(mut saved) = state.saved_always_allow.lock() {
-                saved.clone_from(&prefs.always_allow_tools);
+                *saved = SavedAlwaysAllow::from_preferences(&prefs);
             }
             state.emit(CoreEvent::PreferencesLoaded { preferences: prefs });
         }
@@ -663,7 +771,7 @@ pub(super) async fn handle_set_mcp_server_enabled(
                             format!("Server `{server_id}` failed to connect: {err}"),
                         );
                     } else {
-                        s.sync_saved_always_allow_to_mcp();
+                        reconcile_saved_always_allow(&s).await;
                     }
                     s.emit_mcp_snapshot();
                 });
@@ -688,17 +796,88 @@ impl EngineState {
         });
     }
 
-    /// Re-applies persisted server-scoped `Always allow` keys onto connected MCP
-    /// servers, binding each grant to the live tool's `input_schema`.
-    pub(super) fn sync_saved_always_allow_to_mcp(&self) {
-        let desired: Vec<String> = self
-            .saved_always_allow
+    pub(super) fn saved_always_allow(&self) -> SavedAlwaysAllow {
+        self.saved_always_allow
             .lock()
-            .map(|list| list.clone())
-            .unwrap_or_default();
-        for key in &desired {
-            if let Some((server_id, tool_name)) = parse_scoped_tool_key(key) {
-                let _ = self.mcp.set_always_allow(server_id, tool_name, true);
+            .map(|saved| saved.clone())
+            .unwrap_or_default()
+    }
+
+    /// Cached preferences with the current saved grants, which change more often
+    /// than the cache does.
+    pub(super) fn preferences_with_saved_always_allow(&self) -> AppPreferences {
+        let saved = self.saved_always_allow();
+        let mut preferences = self.current_preferences();
+        preferences.always_allow_tools = saved.keys;
+        preferences.always_allow_schema_fingerprints = saved.schema_fingerprints;
+        preferences
+    }
+
+    /// Returns whether a tool with a saved grant changed since it was approved.
+    pub(super) fn has_drifted_saved_always_allow(&self) -> bool {
+        self.saved_always_allow.lock().is_ok_and(|saved| {
+            saved
+                .keys
+                .iter()
+                .any(|key| self.mcp.gate().is_drift_revoked_canonical(key))
+        })
+    }
+
+    /// Re-applies the grants in `saved` whose live tool still has the approved
+    /// schema and returns the keys that are stale: the tool changed, is gone, or
+    /// was saved without a fingerprint. Tools on servers that are not connected
+    /// cannot be checked yet, so they are neither granted nor returned.
+    pub(super) fn restore_verified_always_allow(
+        &self,
+        saved: &SavedAlwaysAllow,
+    ) -> HashSet<String> {
+        saved
+            .keys
+            .iter()
+            .filter(|key| {
+                let Some((server_id, tool_name)) = parse_scoped_tool_key(key) else {
+                    return true;
+                };
+                let approved = saved.schema_fingerprints.get(*key);
+                let restored = self
+                    .mcp
+                    .restore_always_allow(server_id, tool_name, |schema| {
+                        approved
+                            .is_some_and(|expected| *expected == tool_schema_fingerprint(schema))
+                    });
+                matches!(restored, Ok(false))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Makes the `Always allow` fields of preferences about to be saved
+    /// consistent with what the user approved.
+    ///
+    /// The list in a save is a snapshot held by the UI and may be out of date, so
+    /// it can only withdraw grants. Fingerprints always come from the engine.
+    pub(super) fn bind_always_allow_preferences(&self, preferences: &mut AppPreferences) {
+        preferences.always_allow_schema_fingerprints =
+            self.saved_always_allow().schema_fingerprints;
+        let stale =
+            self.restore_verified_always_allow(&SavedAlwaysAllow::from_preferences(preferences));
+        preferences
+            .always_allow_tools
+            .retain(|key| !stale.contains(key));
+        preferences.sanitize();
+    }
+
+    /// Adopts just-persisted preferences as the saved grants, revoking active
+    /// grants that they no longer list.
+    pub(super) fn adopt_always_allow_preferences(&self, preferences: &AppPreferences) {
+        if let Ok(mut saved) = self.saved_always_allow.lock() {
+            *saved = SavedAlwaysAllow::from_preferences(preferences);
+        }
+        for active_key in self.mcp.always_allowed_canonical_keys() {
+            if !preferences.always_allow_tools.contains(&active_key)
+                && let Some((server_id, tool_name)) = parse_scoped_tool_key(&active_key)
+            {
+                self.mcp.revoke_always_allow(server_id, tool_name);
             }
         }
     }
