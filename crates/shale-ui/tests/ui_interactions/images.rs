@@ -140,30 +140,31 @@ fn editing_an_image_prompt_goes_back_to_the_image_model(cx: &mut TestAppContext)
     state.active_model_id = "claude-opus-5-5".into();
     state.configured_keys = vec![ProviderKind::OpenAi, ProviderKind::Anthropic];
     let prompt_id = reply.parent_id.expect("prompt");
-    // Not the model that a new `/image` would use.
-    let maker = state
-        .model_picker_options()
-        .into_iter()
-        .filter(|opt| opt.supports_image_output && opt.provider == ProviderKind::OpenAi)
-        .map(|opt| opt.model_id)
-        .find(|id| state.image_generation_target().is_some_and(|t| t.2 != *id))
-        .expect("a second image model");
-    state
-        .active_tree
-        .as_mut()
-        .and_then(|tree| tree.get_mut(reply.id))
-        .expect("reply")
-        .model_id = Some(maker.clone());
-    state.rebuild_active_path_cache();
+    // List the model that answered after the one that a new `/image` would use.
+    let mut maker = state
+        .models
+        .iter()
+        .find(|m| m.supports_image_output && m.provider_kind == ProviderKind::OpenAi)
+        .expect("a built-in image model")
+        .clone();
+    maker.id = "gpt-image-1".into();
+    state.models.push(maker);
+    assert_ne!(
+        state.image_generation_target().expect("target").2,
+        "gpt-image-1"
+    );
 
     let (handle, view, commands) = mount_window(cx, state);
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        let composer = view.read(cx).composer_input().clone();
-
-        // The shortcut and the button both show that the edit makes an image.
         window.dispatch_action(Box::new(shale_ui::actions::EditAndBranch), cx);
+    })
+    .unwrap();
+
+    // The shortcut above and the button below both show that the edit makes an image.
+    cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
+        let composer = view.read(cx).composer_input().clone();
         assert_eq!(composer.read(cx).value(), "/image a paper boat");
         composer.update(cx, |s, cx| s.set_value("", window, cx));
         window.hover(("msg-row", 0usize), cx);
@@ -186,7 +187,7 @@ fn editing_an_image_prompt_goes_back_to_the_image_model(cx: &mut TestAppContext)
                     ..
                 }] if *target_message_id == prompt_id
                     && new_content == "a blue boat"
-                    && *model_id == maker
+                    && model_id == "gpt-image-1"
             ),
             "{cmds:?}"
         );
