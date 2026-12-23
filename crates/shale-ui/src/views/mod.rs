@@ -37,8 +37,8 @@ use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
     ListAlignment, ListOffset, ListState, ParentElement as _, Pixels, Render, ScrollHandle,
-    Styled as _, Subscription, Task, UniformListScrollHandle, WeakFocusHandle, Window, div, point,
-    prelude::*, px,
+    Styled as _, Subscription, Task, UniformListScrollHandle, WeakFocusHandle, Window, canvas, div,
+    point, prelude::*, px,
 };
 use shale_core::mcp::strip_redacted_query;
 use shale_core::{
@@ -67,6 +67,9 @@ use crate::actions::{
     ToggleArtifactPane, ToggleContextBudget, ToggleInspector, ToggleKeyboardCheatSheet,
     TogglePerfChip, ToggleQuickAsk, ToggleSidebar, ToggleSystemPromptEditor, ToggleTheme, ZoomIn,
     ZoomOut, ZoomReset,
+};
+use crate::bench_probe::{
+    NativeLatencyBenchConfig, NativeLatencyCompleteCallback, NativeLatencyProbe,
 };
 use crate::state::{
     AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, McpBlankValue,
@@ -257,6 +260,8 @@ pub struct ShaleRootView {
     on_rss_visibility_change: Option<RssVisibilityCallback>,
     /// Last reported live-RSS visibility state for this window (prevents duplicate callbacks).
     live_rss_visible: bool,
+    /// Opt-in native-window latency and scroll frame-presentation probe (`None` in normal launches).
+    pub(crate) latency_probe: Option<NativeLatencyProbe>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1107,6 +1112,7 @@ impl ShaleRootView {
             toast_timer_task: None,
             on_rss_visibility_change: None,
             live_rss_visible: false,
+            latency_probe: None,
             _subscriptions: subscriptions,
         };
         view.sync_live_rss_visibility(window);
@@ -1412,6 +1418,13 @@ impl ShaleRootView {
         self.sync_live_rss_visibility(window);
         self.sync_frame_sampler(window, cx);
         self.ensure_toast_timer(cx);
+        if let Some(probe) = &self.latency_probe {
+            probe.maybe_start_if_dataset_ready(
+                &cx.entity().downgrade(),
+                self.state.active_message_count(),
+                window,
+            );
+        }
         cx.notify();
     }
 
@@ -1509,6 +1522,40 @@ impl ShaleRootView {
         self.state.perf.rss_mb = rss_mb;
         cx.notify();
         true
+    }
+
+    /// Attaches an opt-in native-window keystroke-to-present and 10k-message scroll
+    /// presentation probe (`#362`). Normal non-benchmark launches never call this and
+    /// incur zero runtime overhead.
+    pub fn attach_native_latency_probe(
+        &mut self,
+        config: NativeLatencyBenchConfig,
+        on_complete: NativeLatencyCompleteCallback,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let probe = NativeLatencyProbe::new(config, on_complete);
+        probe.maybe_start_if_dataset_ready(
+            &cx.entity().downgrade(),
+            self.state.active_message_count(),
+            window,
+        );
+        self.latency_probe = Some(probe);
+        cx.notify();
+    }
+
+    /// Returns `true` when an attached native latency probe has completed all phases.
+    #[must_use]
+    pub fn is_native_latency_probe_completed(&self) -> bool {
+        self.latency_probe
+            .as_ref()
+            .is_some_and(NativeLatencyProbe::is_completed)
+    }
+
+    /// Returns `true` if an opt-in native latency probe is currently attached.
+    #[must_use]
+    pub fn has_native_latency_probe(&self) -> bool {
+        self.latency_probe.is_some()
     }
 
     /// Updates whether the titlebar performance chip is shown, persists preferences,
@@ -6865,6 +6912,9 @@ impl Focusable for ShaleRootView {
 
 impl Render for ShaleRootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(probe) = &self.latency_probe {
+            probe.begin_render(window, cx, self.state.active_message_count());
+        }
         self.sync_arena_scroll_from_drift();
         self.sync_live_input_values(cx);
         // The model, chat, branch and budget can change in many places (pickers, presets,
@@ -7349,6 +7399,32 @@ impl Render for ShaleRootView {
         if !self.state.notifications.is_empty() {
             self.ensure_toast_timer(cx);
             root = root.child(self.render_toast_stack(window, cx));
+        }
+
+        if let Some(probe) = &self.latency_probe {
+            let probe = probe.clone_handle();
+            let weak_view = cx.entity().downgrade();
+            let composer_input = self.composer_input.clone();
+            let scroller = self.scroller.clone();
+            root = root.child(
+                div().absolute().w(px(0.)).h(px(0.)).child(
+                    canvas(
+                        |_, _, _| {},
+                        move |_, _, window, cx| {
+                            let composer_text = composer_input.read(cx).value();
+                            let scroll_top = scroller.read(cx).logical_scroll_top();
+                            probe.on_paint_commit(
+                                &weak_view,
+                                &composer_text,
+                                scroll_top,
+                                window,
+                                cx,
+                            );
+                        },
+                    )
+                    .size_full(),
+                ),
+            );
         }
 
         root.into_any_element()

@@ -17,6 +17,7 @@ chrono.workspace = true
 gpui-kit.workspace = true
 # Same decoders gpui already links; used to convert BMP/TIFF clipboard images to PNG.
 image = { workspace = true, features = ["bmp", "tiff"] }
+serde.workspace = true
 serde_json.workspace = true
 shale-core.workspace = true
 tracing.workspace = true

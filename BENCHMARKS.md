@@ -152,7 +152,7 @@ Headless CI VMs run software rasterizers (e.g., Lavapipe Vulkan over Xvfb) and d
 | Idle full process-tree RSS / PSS | `p50 < 50 MiB` | Not yet measured | Run `shale-bench compare` on target hardware | Sums main + all Electron renderer/GPU/utility child processes |
 | Full-GUI working-set RAM (50 chats × 500 msgs, incl. GPUI/fonts/GPU) | `< 250 MiB` | Not yet measured | Not yet measured | Measure live GUI process tree on desktop hardware |
 | Token-to-pixel streaming latency & 4-way Arena dropped frames | `< 1 frame` / `0 dropped frames` | Not yet measured | Not yet measured | Requires live GPU frame-timing instrumentation on desktop hardware |
-| 10,000-message GPU scroll frame pacing | `p50 < 8.3 ms` (`p95 < 12.0 ms`) | Not yet measured | Run on hardware Metal/Vulkan display | Seed identical corpus via `shale-bench seed --preset 10k` |
+| 10,000-message GPU scroll frame pacing | `p50 < 8.3 ms` (`p95 < 12.0 ms`) | Not yet measured on hardware GPU (headless GPUI CPU proxy in `gate8a_scroll_10k_frame_pacing`) | Run on hardware Metal/Vulkan/DirectX display | `cargo run --release -p shale-bench -- native-latency --messages 10000 --per-chat 10000 --out-json native_latency.json --out-md native_latency.md` |
 
 ### Reproducing Benchmarks Locally
 
@@ -169,4 +169,7 @@ cargo run --release -p shale-bench -- mock-server --port 11499 --tps 80 --ttft-m
 
 # 4. Run 20-iteration cold-launch & full process-tree RSS/PSS comparison
 cargo run --release -p shale-bench -- compare --apps shale,cherry-studio,chatbox --runs 20 --out compare.csv
+
+# 5. Measure native-window keystroke-to-present & 10k-thread scroll presentation latency
+cargo run --release -p shale-bench -- native-latency --messages 10000 --per-chat 10000 --out-json native_latency.json --out-md native_latency.md
 ```
