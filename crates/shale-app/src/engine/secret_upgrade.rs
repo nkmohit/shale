@@ -46,6 +46,10 @@ fn apply_late_probe(state: &Arc<EngineState>, report: &LateProbeReport) {
     }
     let (level, message) = upgrade_message(report);
     state.notify(level, "OS Keychain Connected", message);
+    if let Some(message) = unremoved_message(report) {
+        // An error stays on screen longer than a warning, and this one has steps to follow.
+        state.notify(NotificationLevel::Error, "Keychain Removal Failed", message);
+    }
 
     // Clients built during the wait may lack a key or hold a stale one.
     state.invalidate_provider_cache();
@@ -75,11 +79,33 @@ fn upgrade_message(report: &LateProbeReport) -> (NotificationLevel, String) {
         return (NotificationLevel::Info, message);
     }
     message.push_str(&format!(
-        " Changes to these credentials could not be written and will be lost on restart: {}. Save or remove them again.",
+        " These credentials could not be saved and will be lost on restart: {}. Save them again.",
         report.unsaved_accounts.join(", ")
     ));
     (NotificationLevel::Warning, message)
 }
+
+/// The provider or MCP server may be gone, so there may be no form left in which
+/// to remove the secret again.
+fn unremoved_message(report: &LateProbeReport) -> Option<String> {
+    if report.unremoved_accounts.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "These removed credentials could not be deleted and are still in the OS keychain: {}. {KEYCHAIN_DELETE_HINT}",
+        report.unremoved_accounts.join(", ")
+    ))
+}
+
+/// How to delete an entry by hand. Every entry has the service name
+/// [`shale_store::secrets::KEYCHAIN_SERVICE`].
+const KEYCHAIN_DELETE_HINT: &str = if cfg!(target_os = "macos") {
+    "To delete them, open Keychain Access, search for \"shale\", and delete the entries with these account names."
+} else if cfg!(target_os = "windows") {
+    "To delete them, open Credential Manager, choose Windows Credentials, and remove the entries with these names followed by \".shale\". A long secret has more entries, whose names continue with \"#shale-split-\" after the account name: remove those too."
+} else {
+    "To delete them, open your keyring app (such as Passwords and Keys or KWalletManager), search for \"shale\", and delete the entries with these user names."
+};
 
 /// Re-registers and reconnects MCP servers whose credentials changed with the
 /// backend, leaving every other server's connection and approvals untouched.
@@ -142,4 +168,38 @@ async fn reconnect_mcp_server(state: &Arc<EngineState>, server_id: &str) {
         ),
     }
     state.emit_mcp_snapshot();
+}
+
+#[cfg(test)]
+mod tests {
+    use shale_store::secrets::SecretBackendStatus;
+
+    use super::*;
+
+    #[test]
+    fn rejected_removals_are_reported_as_still_in_the_keychain() {
+        let mut report = LateProbeReport {
+            status: SecretBackendStatus::Keychain,
+            saved_keys: 0,
+            unsaved_accounts: Vec::new(),
+            unremoved_accounts: vec!["mcp:docs:header:Authorization".to_owned()],
+        };
+        let message = unremoved_message(&report).expect("a rejected removal is reported");
+        assert!(
+            message.contains("still in the OS keychain: mcp:docs:header:Authorization."),
+            "{message}"
+        );
+        assert!(message.contains(KEYCHAIN_DELETE_HINT), "{message}");
+        assert!(!message.contains("lost on restart"), "{message}");
+
+        assert_eq!(upgrade_message(&report).0, NotificationLevel::Info);
+
+        report.unsaved_accounts = vec!["provider:openai".to_owned()];
+        let (level, message) = upgrade_message(&report);
+        assert_eq!(level, NotificationLevel::Warning);
+        assert!(
+            message.contains("lost on restart: provider:openai. Save them again."),
+            "{message}"
+        );
+    }
 }
