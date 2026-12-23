@@ -1128,7 +1128,7 @@ async fn promote_quick_ask_offers_the_unsent_draft_until_a_window_takes_it() {
             CoreEvent::ComposerDraftLoaded {
                 conversation_id: id,
                 text,
-            } if *id == conversation_id => Some(text.clone()),
+            } if id == conversation_id => Some(text),
             _ => None,
         })
         .await;
@@ -1185,7 +1185,7 @@ async fn failed_quick_ask_promotion_names_the_conversation_it_could_not_save() {
         CoreEvent::QuickAskPromotionFailed {
             conversation_id: id,
             error,
-        } if *id == conversation_id => Some(error.clone()),
+        } if id == conversation_id => Some(error),
         _ => None,
     })
     .await;
