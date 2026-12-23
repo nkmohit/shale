@@ -165,6 +165,18 @@ pub struct Attachment {
 }
 
 impl Attachment {
+    /// Returns `true` for an image whose data is stored, so that it can be sent to a model.
+    ///
+    /// Imported chats keep image attachments without data. No provider ever receives those.
+    #[must_use]
+    pub fn has_image_data(&self) -> bool {
+        self.kind == AttachmentKind::Image
+            && self
+                .data_base64
+                .as_deref()
+                .is_some_and(|data| !data.trim().is_empty())
+    }
+
     /// Returns the part of `path` that is safe to save or share.
     ///
     /// Only the scheme and host of a web URL are kept. Secret links often carry

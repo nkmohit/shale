@@ -142,6 +142,7 @@ fn cloud_and_fast_inference_presets_have_verified_endpoints_and_env_hints() {
         xai.find_model("grok-2-vision-1212")
             .expect("grok vision")
             .supports_vision
+            == Some(true)
     );
     let perplexity = find_provider_preset("perplexity").expect("perplexity");
     assert!(

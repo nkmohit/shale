@@ -28,6 +28,7 @@ pub mod theme;
 pub mod throughput;
 pub mod tokens;
 pub mod tree;
+pub mod vision;
 pub mod web_search;
 
 pub use analytics::{

@@ -3,7 +3,7 @@
 //! The UI sends [`AppCommand`] messages to the background engine and renders state
 //! updates driven exclusively by incoming [`CoreEvent`] notifications.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,7 @@ use crate::provider::{
 };
 use crate::theme::ShaleThemeTokens;
 use crate::tree::{Attachment, Conversation, ConversationTree, Folder, Message, MessageStatus};
+use crate::vision::ModelVisionSupport;
 use crate::web_search::{WebSearchBackend, WebSearchConfig};
 
 /// Supported conversation export file formats.
@@ -1185,6 +1186,13 @@ pub enum CoreEvent {
         provider_id: Option<ProviderId>,
         provider: ProviderKind,
         models: Vec<ModelInfo>,
+    },
+    /// Image support that providers reported for their models before this session.
+    ///
+    /// Model lists are not kept across restarts, so this covers a provider until its list is
+    /// loaded again. Replaces everything sent earlier.
+    ModelVisionSupportLoaded {
+        support: HashMap<ProviderId, ModelVisionSupport>,
     },
     /// Configured providers and which providers have a saved keychain or env credential.
     ProvidersUpdated {

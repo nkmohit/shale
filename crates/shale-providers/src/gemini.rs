@@ -1186,7 +1186,7 @@ fn map_gemini_model(item: GeminiModelItem) -> Option<ModelInfo> {
             .output_token_limit
             .filter(|&n| n > 0)
             .unwrap_or_else(|| gemini_max_output(id)),
-        supports_vision: true,
+        supports_vision: Some(true),
         supports_tools: !lower.starts_with("gemma-"),
         supports_reasoning: item
             .thinking

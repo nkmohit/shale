@@ -1,3 +1,5 @@
+use shale_core::{ProviderConfig, ProviderId};
+
 use super::helpers::*;
 use super::*;
 
@@ -987,7 +989,7 @@ fn composer_context_gauge_reacts_to_model_switch_and_surfaces_compact_branch_chi
         display_name: "Tiny 8K Local".into(),
         context_window: 8_000,
         max_output_tokens: 2_048,
-        supports_vision: false,
+        supports_vision: Some(false),
         supports_tools: false,
         supports_reasoning: false,
         pricing: Some(shale_core::ModelPricing::free()),
@@ -1521,6 +1523,264 @@ fn deleting_the_edited_chat_from_the_sidebar_restores_the_draft(cx: &mut TestApp
         );
     })
     .unwrap();
+}
+
+/// Chat state with one staged PNG and `model-under-test` selected on Ollama, whose catalog
+/// entry reports `supports_vision`. `sees-images` is a vision model to switch to.
+fn state_with_staged_image(supports_vision: Option<bool>) -> shale_ui::ShaleUiState {
+    let model = |id: &str, supports_vision| shale_core::ModelInfo {
+        id: id.into(),
+        provider_kind: ProviderKind::Ollama,
+        display_name: id.into(),
+        context_window: 128_000,
+        max_output_tokens: 4_096,
+        supports_vision,
+        supports_tools: false,
+        supports_reasoning: false,
+        pricing: Some(shale_core::ModelPricing::free()),
+    };
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(shale_core::ConversationTree::new(
+        shale_core::Conversation::new("Images"),
+    ));
+    state.models = vec![
+        model("model-under-test", supports_vision),
+        model("sees-images", Some(true)),
+    ];
+    state.models_by_provider_id.clear();
+    state.select_model(ProviderKind::Ollama, "model-under-test");
+    // Only the selected provider's own list says whether its models accept images.
+    let provider_id = state.active_provider_id.expect("default Ollama provider");
+    state
+        .models_by_provider_id
+        .insert(provider_id, state.models.clone());
+    state.composer_attachments = vec![shale_core::Attachment {
+        id: shale_core::AttachmentId::new(),
+        name: "shot.png".into(),
+        mime_type: "image/png".into(),
+        kind: shale_core::AttachmentKind::Image,
+        size_bytes: 8,
+        path: None,
+        data_base64: Some("iVBORw0KGgo=".into()),
+    }];
+    state
+}
+
+fn sent_attachment_counts(commands: &std::sync::Mutex<Vec<AppCommand>>) -> Vec<usize> {
+    commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|cmd| match cmd {
+            AppCommand::SendMessage { attachments, .. } => Some(attachments.len()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[gpui_kit::test]
+fn text_only_model_holds_send_with_images_until_they_are_dropped(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, state_with_staged_image(Some(false)));
+    cx.update_window(handle.into(), |_, window, cx| {
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| s.set_value("What is this?", window, cx));
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("composer-att-0").label(),
+            Some("shot.png (not supported by this model)")
+        );
+        assert!(
+            window
+                .try_find("composer-text-only-images-banner")
+                .is_none()
+        );
+
+        window.click("composer-send-btn", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("composer-text-only-images-banner")
+                .is_some()
+        );
+        assert!(sent_attachment_counts(&commands).is_empty());
+        assert_eq!(composer.read(cx).value().as_ref(), "What is this?");
+        assert_eq!(view.read(cx).state().composer_attachments.len(), 1);
+
+        window.click("composer-images-drop", cx);
+        window.render_frame(cx);
+        assert_eq!(sent_attachment_counts(&commands), [0]);
+        assert!(view.read(cx).state().composer_attachments.is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn held_image_send_goes_through_after_switching_to_a_vision_model(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, state_with_staged_image(Some(false)));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("composer-send-btn", cx);
+        window.render_frame(cx);
+        window.click("composer-images-switch-model", cx);
+        window.render_frame(cx);
+
+        // Only the vision model carries the badge in the picker.
+        let options = view.read(cx).state().model_picker_options();
+        assert_eq!(options.len(), 2);
+        for (idx, option) in options.iter().enumerate() {
+            assert_eq!(
+                window
+                    .try_find(format!("model-picker-vision-{idx}"))
+                    .is_some(),
+                option.model_id == "sees-images"
+            );
+        }
+        let vision_idx = options
+            .iter()
+            .position(|o| o.model_id == "sees-images")
+            .unwrap();
+        window.click(format!("model-picker-option-{vision_idx}"), cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("composer-text-only-images-banner")
+                .is_none()
+        );
+        assert_eq!(window.find("composer-att-0").label(), Some("shot.png"));
+
+        window.click("composer-send-btn", cx);
+        assert_eq!(sent_attachment_counts(&commands), [1]);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn unknown_vision_support_never_blocks_images(cx: &mut TestAppContext) {
+    let (handle, _view, commands) = mount_window(cx, state_with_staged_image(None));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("composer-att-0").label(), Some("shot.png"));
+        window.click("composer-send-btn", cx);
+        assert_eq!(sent_attachment_counts(&commands), [1]);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn removing_the_last_image_ends_the_held_send(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, state_with_staged_image(Some(false)));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("composer-send-btn", cx);
+        window.render_frame(cx);
+        let image = view.read(cx).state().composer_attachments[0].clone();
+        window.click("remove-att-0", cx);
+        assert!(!view.read(cx).state().pending_text_only_images_confirm);
+
+        // Another image only shows the chip warning until the next send.
+        view.update(cx, |view, cx| {
+            view.state_mut().composer_attachments.push(image);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("composer-text-only-images-banner")
+                .is_none()
+        );
+        assert!(sent_attachment_counts(&commands).is_empty());
+    })
+    .unwrap();
+}
+
+/// State after a restart: two OpenAI-compatible providers and no loaded model list.
+fn state_with_two_providers(model_id: &str) -> (shale_ui::ShaleUiState, [ProviderId; 2]) {
+    let mut state = state_with_staged_image(None);
+    let providers = [(); 2].map(|()| ProviderConfig::for_kind(ProviderKind::OpenAiCompatible));
+    let ids = [providers[0].id, providers[1].id];
+    state.models.clear();
+    state.providers = providers.to_vec();
+    state.select_model_with_provider(Some(ids[0]), ProviderKind::OpenAiCompatible, model_id);
+    (state, ids)
+}
+
+#[gpui_kit::test]
+fn known_text_only_model_holds_images_before_any_list_is_loaded(cx: &mut TestAppContext) {
+    let (state, _) = state_with_two_providers("deepseek-chat");
+    let (handle, _view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("composer-send-btn", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("composer-text-only-images-banner")
+                .is_some()
+        );
+        assert!(sent_attachment_counts(&commands).is_empty());
+    })
+    .unwrap();
+}
+
+#[test]
+fn image_support_comes_only_from_the_selected_provider() {
+    let (mut state, [selected, other]) = state_with_two_providers("team-model");
+    let list = |supports_vision| {
+        vec![shale_core::ModelInfo {
+            id: "team-model".into(),
+            provider_kind: ProviderKind::OpenAiCompatible,
+            display_name: "team-model".into(),
+            context_window: 128_000,
+            max_output_tokens: 4_096,
+            supports_vision,
+            supports_tools: false,
+            supports_reasoning: false,
+            pricing: None,
+        }]
+    };
+    let saved = |provider_id| CoreEvent::ModelVisionSupportLoaded {
+        support: [(provider_id, [("team-model".to_owned(), false)].into())].into(),
+    };
+
+    // Neither a list nor a saved answer of the other provider counts.
+    let _ = state.apply_core_event(CoreEvent::ModelsUpdated {
+        provider_id: Some(other),
+        provider: ProviderKind::OpenAiCompatible,
+        models: list(Some(false)),
+    });
+    let _ = state.apply_core_event(saved(other));
+    assert_eq!(state.active_model_vision_support(), None);
+    assert!(!state.staged_images_unsupported());
+
+    let _ = state.apply_core_event(saved(selected));
+    assert!(state.staged_images_unsupported());
+
+    // A new list replaces the saved answers, even if it no longer says anything about images.
+    let _ = state.apply_core_event(CoreEvent::ModelsUpdated {
+        provider_id: Some(selected),
+        provider: ProviderKind::OpenAiCompatible,
+        models: list(None),
+    });
+    assert_eq!(state.active_model_vision_support(), None);
+    let _ = state.apply_core_event(saved(selected));
+
+    // A list loaded in this session is newer than the saved answer.
+    let _ = state.apply_core_event(CoreEvent::ModelsUpdated {
+        provider_id: Some(selected),
+        provider: ProviderKind::OpenAiCompatible,
+        models: list(Some(true)),
+    });
+    assert!(!state.staged_images_unsupported());
+
+    // Imported images carry no data and are never sent, so they hold nothing back.
+    let _ = state.apply_core_event(CoreEvent::ModelsUpdated {
+        provider_id: Some(selected),
+        provider: ProviderKind::OpenAiCompatible,
+        models: list(Some(false)),
+    });
+    assert!(state.staged_images_unsupported());
+    state.composer_attachments[0].data_base64 = None;
+    assert!(!state.staged_images_unsupported());
 }
 
 #[gpui_kit::test]

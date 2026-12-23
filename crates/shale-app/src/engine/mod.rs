@@ -116,6 +116,10 @@ const IMPORTED_THEMES_SETTING_KEY: &str = "ui.imported_themes_json";
 /// Key in `app_settings` storing versioned user workspace preferences.
 const PREFERENCES_SETTING_KEY: &str = "ui.preferences.v1";
 
+/// Prefix of the keys in `app_settings` storing which models of a provider accept images.
+/// The provider id follows.
+const MODEL_VISION_SETTING_PREFIX: &str = "models.vision.v1.";
+
 /// Maximum number of knowledge passages retrieved per RAG-enabled turn.
 const DEFAULT_KNOWLEDGE_TOP_K: usize = 6;
 
