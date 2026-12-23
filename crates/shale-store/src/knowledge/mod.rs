@@ -184,7 +184,8 @@ pub struct IndexStats {
     /// Previously indexed files deleted from disk and pruned from the index.
     pub files_removed: usize,
     /// PDFs read in this run whose text is absent from the index, or partly so,
-    /// because they are encrypted or use fonts that cannot be decoded.
+    /// because they are encrypted, use fonts that cannot be decoded, or unpack to
+    /// more data than the size limits allow.
     pub pdfs_unreadable: usize,
     /// Total chunks inserted into SQLite in this run.
     pub chunks_written: usize,

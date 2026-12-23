@@ -27,6 +27,9 @@ const MAX_CMAP_ENTRIES: usize = 256 * 1024;
 /// Maximum glyph width entries stored across a whole document.
 const MAX_WIDTH_ENTRIES: usize = 256 * 1024;
 
+/// Highest character code or CID that a font can have.
+const MAX_CHAR_CODE: u32 = 0xFFFF;
+
 /// How much of an embedded font program is searched for its encoding, which comes
 /// near the start. This is outside the shared inflate budget, because documents
 /// with a copy of each font per page would use it up. [`MAX_FONTS`] bounds it.
@@ -376,7 +379,7 @@ impl<'a> FontResolver<'a> {
     fn simple_widths(&mut self, dict: &[(&'a [u8], &'a [u8])], subtype: &[u8]) -> Option<Widths> {
         let items = self.doc.array(entry(dict, b"Widths")?)?;
         let first = self.doc.resolve(entry(dict, b"FirstChar")?)?;
-        let first = u32::try_from(parse_unsigned(first)?).ok()?;
+        let first = parse_char_code(first)?;
         // Type 3 glyphs have their own coordinate system; others use 1/1000 em.
         let scale = if subtype == b"Type3" {
             let matrix = self.doc.array(entry(dict, b"FontMatrix")?)?;
@@ -411,7 +414,7 @@ impl<'a> FontResolver<'a> {
         let mut ranges = Vec::new();
         let mut rest = items.as_slice();
         while let [first, second, tail @ ..] = rest {
-            let Some(first) = parse_unsigned(first).and_then(|n| u32::try_from(n).ok()) else {
+            let Some(first) = parse_char_code(first) else {
                 break;
             };
             if let Some(list) = self.doc.array(second) {
@@ -440,7 +443,7 @@ impl<'a> FontResolver<'a> {
 
     fn load_cmap(&mut self, value: &'a [u8], inflate_budget: &mut usize) -> Option<ToUnicodeMap> {
         let record = self.doc.stream(self.doc.stream_index(value)?)?;
-        let body = read_stream_body(record, MAX_CMAP_BYTES, inflate_budget)?;
+        let body = read_stream_body(record, MAX_CMAP_BYTES, inflate_budget).ok()?;
         if !self.doc.charge_work(body.len()) {
             return None;
         }
@@ -477,7 +480,13 @@ impl<'a> FontResolver<'a> {
                 if let Some(slot) = glyphs.get_mut(code) {
                     // An unknown name still replaces the base glyph: what is
                     // drawn is no longer the base character.
-                    *slot = glyph_name_text(&unescape_name(name))
+                    let name = unescape_name(name);
+                    *slot = glyph_name_text(&name)
+                        .or_else(|| {
+                            (subtype == b"Type3")
+                                .then(|| bitmap_glyph_text(&name, code))
+                                .flatten()
+                        })
                         .unwrap_or_default()
                         .into();
                 }
@@ -552,6 +561,24 @@ impl<'a> FontResolver<'a> {
             unknown()
         }
     }
+}
+
+/// Reads a character code. Larger numbers are refused, because counting up from
+/// them could overflow.
+fn parse_char_code(value: &[u8]) -> Option<u32> {
+    u32::try_from(parse_unsigned(value)?)
+        .ok()
+        .filter(|&code| code <= MAX_CHAR_CODE)
+}
+
+/// Text of a glyph that pdfTeX named after its own code, such as `/a84` for `T`.
+///
+/// Bitmap TeX fonts have no other names. Their codes match ASCII in this range.
+fn bitmap_glyph_text(name: &[u8], code: usize) -> Option<String> {
+    let ascii = u8::try_from(code)
+        .ok()
+        .filter(|code| (32..=126).contains(code))?;
+    (name == format!("a{code}").as_bytes()).then(|| char::from(ascii).to_string())
 }
 
 fn push_bounded(text: &str, out: &mut String, max_len: usize) {

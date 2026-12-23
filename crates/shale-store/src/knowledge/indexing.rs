@@ -236,7 +236,8 @@ impl Store {
                             tracing::warn!(
                                 file = %rel_path,
                                 undecodable_chars = pdf.undecodable_chars,
-                                "PDF text indexed only in part: some fonts have no usable encoding"
+                                exceeds_limits = pdf.exceeds_limits,
+                                "PDF text indexed only in part"
                             );
                         }
                         Some(pdf.text)
@@ -244,7 +245,9 @@ impl Store {
                     Err(err) => {
                         if matches!(
                             err,
-                            PdfTextError::Encrypted | PdfTextError::UndecodableFonts
+                            PdfTextError::Encrypted
+                                | PdfTextError::UndecodableFonts
+                                | PdfTextError::TooLarge
                         ) {
                             pdfs_unreadable += 1;
                             tracing::warn!(file = %rel_path, error = %err, "PDF not indexed");

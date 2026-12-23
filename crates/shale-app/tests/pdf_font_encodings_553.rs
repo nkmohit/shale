@@ -81,12 +81,42 @@ async fn attaching_a_pdf_reports_text_it_cannot_decode() {
         _ => None,
     })
     .await;
-    let expected = "Readable caption text\n\n[About 9 characters are missing: \
-         this PDF uses embedded font encodings Shale can't decode]";
+    let expected = "[About 9 characters are missing: this PDF uses embedded font \
+         encodings Shale can't decode]\n\nReadable caption text";
     assert_eq!(
         attachment.data_base64,
         Some(shale_core::encode_base64(expected.as_bytes()))
     );
+}
+
+#[tokio::test]
+async fn note_about_missing_text_survives_the_size_limit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("long.pdf");
+    let limit = shale_providers::MAX_INLINE_TEXT_BYTES;
+    write_pdf(
+        &path,
+        &"Quarterly".repeat(limit / 90),
+        &"readable ".repeat(limit / 8),
+    );
+    let (engine, mut rx) = spawn_engine();
+    engine
+        .send(AppCommand::AttachFiles {
+            paths: vec![path.to_string_lossy().into_owned()],
+        })
+        .expect("send");
+    let attachment = recv_until(&mut rx, |ev| match ev {
+        CoreEvent::ContextAttachmentReady { attachment, .. } => Some(attachment),
+        CoreEvent::ContextAttachmentFailed { error, .. } => panic!("not attached: {error}"),
+        _ => None,
+    })
+    .await;
+    assert!(attachment.size_bytes > limit as u64);
+    // Requests keep only the first `limit` bytes, so the note has to be at the start.
+    // Nine bytes encode without padding, so their Base64 form is a prefix as well.
+    let note_start = shale_core::encode_base64(b"[About 52");
+    let data = attachment.data_base64.expect("data");
+    assert!(data.starts_with(&note_start), "{}", &data[..80]);
 }
 
 #[tokio::test]

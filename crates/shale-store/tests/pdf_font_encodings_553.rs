@@ -432,6 +432,191 @@ fn newer_revision_of_a_page_replaces_the_old_one() {
 }
 
 #[test]
+fn page_content_left_behind_by_an_edit_is_neither_read_nor_counted() {
+    const FONT: &str = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+    let expect_only = |pdf: Vec<u8>, text: &str| {
+        let pdf = read_pdf_text(&pdf).expect("readable PDF");
+        assert_eq!(pdf.text, text);
+        assert_eq!(pdf.undecodable_chars, 0);
+        assert!(!pdf.is_incomplete);
+    };
+
+    // The new content has a new object number, and nothing refers to stream 2.
+    let edited = || {
+        Pdf::new()
+            .page("/F1 3 0 R", "BT /F1 9 Tf (old wording) Tj ET")
+            .object(3, FONT)
+            .object(
+                1,
+                "<< /Type /Page /Contents 9 0 R /Resources << /Font << /F1 3 0 R >> >> >>",
+            )
+            .stream(9, "", "BT /F1 9 Tf (new wording) Tj ET")
+    };
+    expect_only(edited().finish(), "new wording");
+
+    // The same with a page tree. The newest trailer and `/Pages` decide which pages
+    // exist: page 5 was deleted, but its objects are still there.
+    let with_tree = edited()
+        .object(
+            5,
+            "<< /Type /Page /Contents 6 0 R /Resources << /Font << /F9 99 0 R >> >> >>",
+        )
+        .stream(6, "", "BT /F9 9 Tf (text of a deleted page) Tj ET")
+        .object(90, "<< /Type /Catalog /Pages 91 0 R >>")
+        .object(91, "<< /Type /Pages /Kids [5 0 R 1 0 R] /Count 2 >>")
+        .object(91, "<< /Type /Pages /Kids [92 0 R] /Count 1 >>")
+        .object(
+            92,
+            "<< /Type /Pages /Kids [1 0 R 91 0 R 92 0 R] /Count 1 >>",
+        );
+    expect_only(with_tree.finish(), "new wording");
+}
+
+#[test]
+fn content_the_page_tree_cannot_account_for_is_still_counted() {
+    let opaque = || {
+        Pdf::new()
+            .page("/F1 3 0 R", "BT /F1 9 Tf (short) Tj ET")
+            .object(3, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+            .stream(7, "", "BT /F2 9 Tf (from a page that is hidden) Tj ET")
+            .object(90, "<< /Type /Catalog /Pages 91 0 R >>")
+    };
+    // Page 8 is listed but not in the file.
+    let missing_page = opaque()
+        .object(91, "<< /Type /Pages /Kids [1 0 R 8 0 R] >>")
+        .finish();
+    // An object stream that cannot be unpacked may hold a page.
+    let unread_objects = opaque()
+        .object(91, "<< /Type /Pages /Kids [1 0 R] >>")
+        .raw_stream(8, "/Type /ObjStm /N 1 /First 4 /Filter /LZWDecode", b"x")
+        .finish();
+    for pdf in [missing_page, unread_objects] {
+        assert_eq!(read_pdf_text(&pdf), Err(PdfTextError::UndecodableFonts));
+    }
+}
+
+#[test]
+fn text_in_nested_forms_and_annotations_belongs_to_the_page() {
+    let pdf = Pdf::new()
+        .object(
+            1,
+            "<< /Type /Page /Contents 2 0 R /Annots [10 0 R 11 0 R] /Resources << \
+             /Font << /F1 3 0 R >> /XObject << /Outer 4 0 R >> >> >>",
+        )
+        .object(3, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+        .stream(2, "", "BT /F1 9 Tf (page) Tj ET /Outer Do")
+        .stream(
+            4,
+            "/Subtype /Form /Resources << /XObject << /Inner 5 0 R /Loop 4 0 R >> /Font << /F1 3 0 R >> >>",
+            "/Inner Do",
+        )
+        .stream(5, "/Subtype /Form", "BT /F1 9 Tf (nested) Tj ET")
+        .object(10, "<< /Subtype /Widget /AP << /N 12 0 R >> >>")
+        .object(
+            11,
+            "<< /Subtype /Widget /AS /On /AP << /N << /On 13 0 R /Off 14 0 R >> >> >>",
+        )
+        .stream(12, "/Subtype /Form", "BT /F1 9 Tf (field) Tj ET")
+        .stream(13, "/Subtype /Form", "BT /Nope 9 Tf (on) Tj ET")
+        // Not shown, so what is missing here does not matter.
+        .stream(14, "/Subtype /Form", "BT /Nope 9 Tf (off, and much longer) Tj ET")
+        .finish();
+    let pdf = read_pdf_text(&pdf).expect("readable PDF");
+    assert_eq!(pdf.text, "page\nnested\nfield");
+    assert_eq!(pdf.undecodable_chars, 2);
+}
+
+#[test]
+fn object_streams_do_not_use_up_the_allowance_for_page_content() {
+    const MIB: usize = 1024 * 1024;
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+    let packed = |padding: usize| format!("20 0 (structure tree){}", " ".repeat(padding));
+    let page_part = |text: &str, padding: usize| {
+        format!("{}BT /F1 9 Tf ({text}) Tj T* ET", " ".repeat(padding))
+    };
+    let build = |object_bytes: usize, page_bytes: usize| {
+        Pdf::new()
+            .object(
+                1,
+                "<< /Type /Page /Contents [2 0 R 4 0 R] /Resources << /Font << /F1 3 0 R >> >> >>",
+            )
+            .object(3, font)
+            .stream(2, "", page_part("start", 0))
+            .stream(8, "/Type /ObjStm /N 1 /First 5", packed(object_bytes))
+            .stream(4, "", page_part("end", page_bytes))
+            .finish()
+    };
+
+    let tagged = read_pdf_text(&build(6 * MIB, 3 * MIB)).expect("tagged PDF");
+    assert_eq!(tagged.text, "start\nend");
+    assert!(!tagged.exceeds_limits && !tagged.is_incomplete);
+
+    // Whatever is over either limit is reported.
+    for pdf in [build(0, 9 * MIB), build(9 * MIB, 0)] {
+        let cut = read_pdf_text(&pdf).expect("part of the text");
+        assert!(cut.text.starts_with("start"));
+        assert!(cut.exceeds_limits && cut.is_incomplete);
+        assert_eq!(cut.undecodable_chars, 0);
+    }
+    let nothing_left = Pdf::new()
+        .page("/F1 3 0 R", page_part("all of it", 9 * MIB))
+        .object(3, font)
+        .finish();
+    assert_eq!(read_pdf_text(&nothing_left), Err(PdfTextError::TooLarge));
+}
+
+#[test]
+fn bitmap_tex_fonts_named_by_code_are_decoded() {
+    let with_subtype = |subtype: &str| {
+        Pdf::new()
+            .page("/F1 3 0 R", "BT /F1 9 Tf (TeX\x01) Tj ET")
+            .object(
+                3,
+                &format!(
+                    "<< /Type /Font /Subtype /{subtype} /FontMatrix [0.01 0 0 0.01 0 0] \
+                     /FirstChar 1 /Widths [50] /FontDescriptor << /Flags 4 >> /Encoding \
+                     << /Differences [1 /a1 84 /a84 88 /a88 101 /a101 /a7] >> >>"
+                ),
+            )
+            .finish()
+    };
+    let pdf = read_pdf_text(&with_subtype("Type3")).expect("bitmap font");
+    assert_eq!(pdf.text, "TeX");
+    assert_eq!(pdf.undecodable_chars, 1, "code 1 is not ASCII");
+    // Elsewhere such a name says nothing about the character.
+    assert_eq!(
+        read_pdf_text(&with_subtype("Type1")),
+        Err(PdfTextError::UndecodableFonts)
+    );
+}
+
+#[test]
+fn character_codes_near_the_integer_limit_do_not_overflow() {
+    let simple = Pdf::new()
+        .page("/F1 3 0 R", "BT /F1 9 Tf (simple) Tj ET")
+        .object(
+            3,
+            "<< /Type /Font /Subtype /TrueType /Encoding /WinAnsiEncoding \
+             /FirstChar 4294967295 /Widths [500 500 500] >>",
+        )
+        .finish();
+    assert_eq!(extract_pdf_text(&simple).as_deref(), Some("simple"));
+
+    let composite = Pdf::new()
+        .page("/F1 3 0 R", "BT /F1 9 Tf <0001> Tj ET")
+        .object(
+            3,
+            &TYPE0_FONT.replace(
+                "/CIDFontType2",
+                "/CIDFontType2 /W [4294967295 [500 500 500]]",
+            ),
+        )
+        .stream(4, "", cmap("1 beginbfchar\n<0001> <0041>\nendbfchar"))
+        .finish();
+    assert_eq!(extract_pdf_text(&composite).as_deref(), Some("A"));
+}
+
+#[test]
 fn stream_data_that_ends_in_a_letter_does_not_hide_later_objects() {
     // Ghostscript writes `endstream` straight after the data and an indirect
     // `/Length`, so the end has to be found by looking for the keyword.

@@ -166,10 +166,21 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
         }
         if pdf.is_incomplete {
             // Tell the model too, so that it does not treat the gaps as the document.
-            extracted.push_str(&format!(
-                "\n\n[About {} characters are missing: this PDF uses embedded font encodings Shale can't decode]",
-                pdf.undecodable_chars
-            ));
+            // The notes come first, because the end of a long text is cut off again
+            // when the request is built.
+            let mut notes = String::new();
+            if pdf.undecodable_chars > 0 {
+                notes.push_str(&format!(
+                    "[About {} characters are missing: this PDF uses embedded font encodings Shale can't decode]\n\n",
+                    pdf.undecodable_chars
+                ));
+            }
+            if pdf.exceeds_limits {
+                notes.push_str(
+                    "[Some content may be missing: this PDF unpacks to more data than Shale can read]\n\n",
+                );
+            }
+            extracted.insert_str(0, &notes);
         }
         let size_bytes = extracted.len() as u64;
         let data_base64 = shale_core::encode_base64(extracted.as_bytes());

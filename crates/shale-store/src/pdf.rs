@@ -18,6 +18,9 @@
 //!
 //! Text in a font that says nothing about its codes is dropped and counted, never
 //! guessed. A file that is mostly such text, or is encrypted, is an error.
+//!
+//! Only streams that a page of the newest revision uses count as its content.
+//! Page content that an earlier edit left behind in the file is not read.
 
 mod cmap;
 mod document;
@@ -38,8 +41,15 @@ use fonts::{DecodeStats, FontId, FontResolver};
 /// Maximum decompressed bytes allowed for any single PDF `FlateDecode` stream (8 MiB).
 pub const MAX_PDF_DECOMPRESSED_STREAM_BYTES: usize = 8 * 1024 * 1024;
 
-/// Maximum cumulative decompressed bytes allowed across all streams in one PDF (8 MiB).
+/// Maximum cumulative decompressed bytes allowed across all streams in one PDF (8 MiB),
+/// not counting object streams.
 pub const MAX_PDF_DECOMPRESSED_DOC_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum cumulative decompressed bytes of object streams in one PDF (8 MiB).
+///
+/// They are read before any page content, and the structure tree of a tagged PDF
+/// can be large, so they must not use up the allowance for the text itself.
+pub const MAX_PDF_OBJECT_STREAM_BYTES: usize = 8 * 1024 * 1024;
 
 /// Maximum extracted text bytes accumulated from a single PDF (8 MiB).
 const MAX_PDF_EXTRACTED_TEXT_BYTES: usize = 8 * 1024 * 1024;
@@ -115,6 +125,8 @@ pub enum PdfTextError {
     Encrypted,
     #[error("PDF uses embedded font encodings Shale can't decode")]
     UndecodableFonts,
+    #[error("PDF unpacks to more data than Shale can read")]
+    TooLarge,
     #[error("PDF contains no extractable text")]
     NoText,
 }
@@ -126,6 +138,8 @@ pub struct PdfText {
     /// Approximate number of characters left out of `text` because their font
     /// does not say what its codes mean.
     pub undecodable_chars: usize,
+    /// Whether content was left out because the PDF exceeds a size limit.
+    pub exceeds_limits: bool,
     /// Whether enough is missing that the user should be told.
     pub is_incomplete: bool,
 }
@@ -151,20 +165,22 @@ pub fn read_pdf_text(bytes: &[u8]) -> Result<PdfText, PdfTextError> {
         return Err(PdfTextError::NotPdf);
     }
 
-    let mut inflate_budget = MAX_PDF_DECOMPRESSED_DOC_BYTES;
     let (records, tail) = scan_streams(bytes);
+    let mut exceeds_limits = false;
+    let mut object_stream_budget = MAX_PDF_OBJECT_STREAM_BYTES;
     let object_streams: Vec<Option<Cow<'_, [u8]>>> = records
         .iter()
         .map(|record| {
-            (record.role == StreamRole::ObjectStream)
-                .then(|| {
-                    read_stream_body(
-                        record,
-                        MAX_PDF_DECOMPRESSED_STREAM_BYTES,
-                        &mut inflate_budget,
-                    )
-                })
-                .flatten()
+            if record.role != StreamRole::ObjectStream {
+                return None;
+            }
+            let body = read_stream_body(
+                record,
+                MAX_PDF_DECOMPRESSED_STREAM_BYTES,
+                &mut object_stream_budget,
+            );
+            exceeds_limits |= matches!(body, Err(InflateError::LimitExceeded));
+            body.ok()
         })
         .collect();
     let doc = Document::index(&records, tail, &object_streams);
@@ -172,20 +188,32 @@ pub fn read_pdf_text(bytes: &[u8]) -> Result<PdfText, PdfTextError> {
         return Err(PdfTextError::Encrypted);
     }
 
+    let mut inflate_budget = MAX_PDF_DECOMPRESSED_DOC_BYTES;
     let mut fonts = FontResolver::new(&doc);
     let mut out = TextOutput::new(MAX_PDF_EXTRACTED_TEXT_BYTES);
     // The parts of a page's `/Contents` array share one graphics state.
     let mut page_states: HashMap<u32, GraphicsState> = HashMap::new();
 
     for (idx, record) in records.iter().enumerate() {
-        if record.role != StreamRole::MaybeText || out.is_full() || doc.is_superseded(idx) {
+        if record.role != StreamRole::MaybeText || doc.is_superseded(idx) {
             continue;
         }
         let owner = doc.owner(idx);
+        let own_resources = doc.own_resources(idx);
+        // Whether text missing from this stream is missing from the document.
+        let counts = owner.is_some() || !doc.knows_page_content();
+        if !counts && own_resources.is_none() && !doc.is_form(idx) {
+            continue;
+        }
+        if out.is_full() {
+            exceeds_limits |= counts;
+            continue;
+        }
         let content = match record.info.filter {
             StreamFilter::None => Cow::Borrowed(record.body),
             StreamFilter::FlateDecode => {
                 if inflate_budget == 0 {
+                    exceeds_limits |= counts;
                     continue;
                 }
                 match decompress_flate_bounded(
@@ -198,6 +226,7 @@ pub fn read_pdf_text(bytes: &[u8]) -> Result<PdfText, PdfTextError> {
                         // Exhaust document decompression budget after a zip-bomb stream so
                         // repeated bomb streams cannot cause quadratic CPU work.
                         inflate_budget = 0;
+                        exceeds_limits |= counts;
                         continue;
                     }
                     Err(InflateError::InvalidData) => continue,
@@ -216,13 +245,12 @@ pub fn read_pdf_text(bytes: &[u8]) -> Result<PdfText, PdfTextError> {
         }
 
         // A form's own resources come before those of the page that draws it.
-        let own_resources = document::entry(&doc.dict(record.dict), b"Resources")
-            .and_then(|value| doc.resolve(value));
         let resources = own_resources.or_else(|| owner.and_then(|owner| owner.resources));
         let page = owner.and_then(|owner| owner.page);
         let mut state = page
             .and_then(|page| page_states.remove(&page))
             .unwrap_or_default();
+        let stats_before = out.stats;
         extract_pdf_text_objects(
             &content,
             &mut out,
@@ -233,6 +261,9 @@ pub fn read_pdf_text(bytes: &[u8]) -> Result<PdfText, PdfTextError> {
                 inflate_budget: &mut inflate_budget,
             },
         );
+        if !counts {
+            out.stats = stats_before;
+        }
         if let Some(page) = page {
             page_states.insert(page, state);
         }
@@ -252,13 +283,19 @@ pub fn read_pdf_text(bytes: &[u8]) -> Result<PdfText, PdfTextError> {
         );
     }
 
+    exceeds_limits |= out.is_full();
     let DecodeStats {
         decoded,
         undecodable,
     } = out.stats;
     let cleaned = cleanup_pdf_text(&out.text);
     let has_text = cleaned.chars().any(char::is_alphanumeric);
-    if undecodable > 0 && (!has_text || undecodable >= decoded) {
+    let is_mostly_undecodable = undecodable > 0 && (!has_text || undecodable >= decoded);
+    if exceeds_limits && (is_mostly_undecodable || !has_text) {
+        // The font definitions may be among the data that was not unpacked.
+        return Err(PdfTextError::TooLarge);
+    }
+    if is_mostly_undecodable {
         return Err(PdfTextError::UndecodableFonts);
     }
     if !has_text {
@@ -267,7 +304,9 @@ pub fn read_pdf_text(bytes: &[u8]) -> Result<PdfText, PdfTextError> {
     Ok(PdfText {
         text: cleaned,
         undecodable_chars: undecodable,
-        is_incomplete: undecodable.saturating_mul(INCOMPLETE_TEXT_DIVISOR) > decoded,
+        exceeds_limits,
+        is_incomplete: exceeds_limits
+            || undecodable.saturating_mul(INCOMPLETE_TEXT_DIVISOR) > decoded,
     })
 }
 

@@ -394,7 +394,7 @@ fn notify_unreadable_pdfs(state: &EngineState, pdfs_unreadable: usize) {
         NotificationLevel::Warning,
         "Some PDF Text Not Indexed",
         format!(
-            "{subject} could not be fully read: encrypted, or using embedded font encodings Shale can't decode."
+            "{subject} could not be fully read: encrypted, using embedded font encodings Shale can't decode, or too large when unpacked."
         ),
     );
 }

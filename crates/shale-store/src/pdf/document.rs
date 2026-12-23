@@ -9,10 +9,11 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{
-    StreamDictInfo, StreamFilter, decompress_flate_bounded, find_endstream_keyword,
+    InflateError, StreamDictInfo, StreamFilter, decompress_flate_bounded, find_endstream_keyword,
     find_next_stream_keyword, find_subslice, is_pdf_delimiter, is_pdf_whitespace, read_pdf_name,
     skip_pdf_ws_and_comments,
 };
@@ -123,6 +124,10 @@ pub(super) struct Document<'a> {
     /// Object number each stream was defined under, by stream index.
     stream_objects: Vec<Option<u32>>,
     owners: HashMap<usize, StreamOwner<'a>>,
+    /// Value of `/Root` in the newest trailer that has one.
+    root: Option<&'a [u8]>,
+    /// Whether `owners` lists everything that the current pages show.
+    knows_page_content: bool,
     has_fonts: bool,
     has_unread_objects: bool,
     encrypted: bool,
@@ -143,6 +148,8 @@ impl<'a> Document<'a> {
             stream_by_object: HashMap::new(),
             stream_objects: Vec::with_capacity(records.len()),
             owners: HashMap::new(),
+            root: None,
+            knows_page_content: false,
             has_fonts: false,
             has_unread_objects: false,
             encrypted: false,
@@ -163,7 +170,7 @@ impl<'a> Document<'a> {
                         None => doc.has_unread_objects = true,
                     }
                 }
-                StreamRole::CrossReference => doc.note_encryption(record.dict),
+                StreamRole::CrossReference => doc.read_trailer(record.dict),
                 StreamRole::MaybeText | StreamRole::NeverText => {}
             }
         }
@@ -181,6 +188,14 @@ impl<'a> Document<'a> {
     /// Only when it does not is it reasonable to read strings as plain text.
     pub(super) fn defines_fonts(&self) -> bool {
         self.has_fonts || self.has_unread_objects || self.work_left.get() == 0
+    }
+
+    /// Whether a stream without an owner is known not to be content of a page.
+    ///
+    /// Editors often write changed page content under a new object number and
+    /// leave the old stream in the file, where nothing refers to it any more.
+    pub(super) fn knows_page_content(&self) -> bool {
+        self.knows_page_content
     }
 
     pub(super) fn owner(&self, stream_idx: usize) -> Option<StreamOwner<'a>> {
@@ -275,13 +290,15 @@ impl<'a> Document<'a> {
         cursor = 0;
         while let Some(rel) = find_subslice(&gap[cursor..], b"trailer") {
             cursor += rel + b"trailer".len();
-            self.note_encryption(&gap[cursor..]);
+            self.read_trailer(&gap[cursor..]);
         }
         last
     }
 
-    fn note_encryption(&mut self, dict: &'a [u8]) {
+    fn read_trailer(&mut self, dict: &'a [u8]) {
         let entries = self.dict(dict);
+        // Trailers are read in file order, so the newest revision wins.
+        self.root = entry(&entries, b"Root").or(self.root);
         if entry(&entries, b"Encrypt").is_some_and(|value| !value.starts_with(b"null")) {
             self.encrypted = true;
         }
@@ -316,24 +333,33 @@ impl<'a> Document<'a> {
         }
     }
 
-    /// Links content streams to pages, and forms to the pages that draw them.
+    /// Links content streams to the pages that show them, directly or through
+    /// forms, patterns, and annotations.
     fn assign_owners(&mut self) {
+        // Pages come first, so that a file which uses up the work allowance
+        // loses its unused objects and not its text.
+        let (mut pages, has_missing_pages) = self.pages_in_tree();
+        if pages.is_empty() || has_missing_pages {
+            // Without a usable page tree, every page object has to count.
+            pages = self
+                .objects
+                .iter()
+                .filter(|&(_, &value)| entry_name(&self.dict(value), b"Type") == Some(b"Page"))
+                .map(|(&number, _)| number)
+                .collect();
+        }
+
         let mut owners: HashMap<usize, StreamOwner<'a>> = HashMap::new();
         let mut inherited: HashMap<u32, Option<&'a [u8]>> = HashMap::new();
         let mut seen_resources: HashSet<usize> = HashSet::new();
         let mut has_fonts = false;
 
-        for (&number, &value) in &self.objects {
-            let entries = self.dict(value);
-            if entry(&entries, b"BaseFont").is_some() {
-                has_fonts = true;
-            }
-            match entry_name(&entries, b"Type") {
-                Some(b"Font") => has_fonts = true,
-                Some(b"Page") => {}
-                _ => continue,
-            }
-
+        for &number in &pages {
+            let entries = self
+                .objects
+                .get(&number)
+                .map(|&value| self.dict(value))
+                .unwrap_or_default();
             let resources = entry(&entries, b"Resources")
                 .or_else(|| self.inherited_resources(entry(&entries, b"Parent")?, &mut inherited))
                 .and_then(|value| self.resolve(value));
@@ -352,26 +378,136 @@ impl<'a> Document<'a> {
                 }
             }
 
-            // Pages often share one resource dictionary, so read each only once.
-            let Some(resources) = resources else { continue };
-            if !seen_resources.insert(resources.as_ptr() as usize) {
-                continue;
-            }
-            let resource_entries = self.dict(resources);
-            has_fonts |= entry(&resource_entries, b"Font").is_some();
-            if let Some(xobjects) = entry(&resource_entries, b"XObject") {
-                for (_, target) in self.dict(xobjects) {
-                    if let Some(idx) = self.stream_index(target) {
-                        owners.entry(idx).or_insert(StreamOwner {
+            // Each stream is linked once and each resource dictionary read once,
+            // which ends cycles and bounds both lists.
+            let mut drawn: Vec<(usize, Option<&'a [u8]>)> = self
+                .annotation_streams(&entries)
+                .into_iter()
+                .map(|idx| (idx, resources))
+                .collect();
+            let mut pending = Vec::from_iter(resources);
+            loop {
+                for (idx, resources) in drawn.drain(..) {
+                    if let Entry::Vacant(slot) = owners.entry(idx) {
+                        slot.insert(StreamOwner {
                             page: None,
-                            resources: Some(resources),
+                            resources,
                         });
+                        pending.extend(self.own_resources(idx));
                     }
+                }
+                let Some(current) = pending.pop() else { break };
+                if !seen_resources.insert(current.as_ptr() as usize) {
+                    continue;
+                }
+                let resource_entries = self.dict(current);
+                has_fonts |= entry(&resource_entries, b"Font").is_some();
+                for key in [&b"XObject"[..], b"Pattern"] {
+                    let targets = entry(&resource_entries, key)
+                        .map(|value| self.dict(value))
+                        .unwrap_or_default();
+                    drawn.extend(
+                        targets
+                            .iter()
+                            .filter_map(|&(_, target)| self.stream_index(target))
+                            .map(|idx| (idx, Some(current))),
+                    );
                 }
             }
         }
+
+        has_fonts = has_fonts
+            || self.objects.values().any(|&value| {
+                let entries = self.dict(value);
+                entry(&entries, b"BaseFont").is_some()
+                    || entry_name(&entries, b"Type") == Some(b"Font")
+            });
         self.owners = owners;
         self.has_fonts = has_fonts;
+        // A page may hide in an object that was not read or is missing.
+        self.knows_page_content = !pages.is_empty()
+            && !self.has_unread_objects
+            && !has_missing_pages
+            && self.work_left.get() > 0;
+    }
+
+    /// Lists the page objects of the current revision in reading order, and says
+    /// whether the page tree names a page that was not found.
+    fn pages_in_tree(&self) -> (Vec<u32>, bool) {
+        let mut pages = Vec::new();
+        let mut has_missing_pages = false;
+        let mut pending = Vec::from_iter(
+            self.root
+                .and_then(|root| entry(&self.dict(root), b"Pages").and_then(parse_reference)),
+        );
+        // Every object is visited at most once, which ends cycles and bounds the walk.
+        let mut visited: HashSet<u32> = pending.iter().copied().collect();
+        while let Some(number) = pending.pop() {
+            let value = self
+                .objects
+                .get(&number)
+                .and_then(|&value| self.resolve(value));
+            let entries = value.map(|value| self.dict(value)).unwrap_or_default();
+            if entries.is_empty() {
+                has_missing_pages = true;
+                continue;
+            }
+            let Some(kids) = entry(&entries, b"Kids") else {
+                if entry_name(&entries, b"Type") != Some(b"Pages") {
+                    pages.push(number);
+                }
+                continue;
+            };
+            let kids = self.array(kids).unwrap_or_default();
+            has_missing_pages |= kids.len() >= MAX_CONTAINER_ITEMS;
+            for kid in kids.into_iter().rev() {
+                match parse_reference(kid) {
+                    Some(kid) if visited.insert(kid) => pending.push(kid),
+                    Some(_) => {}
+                    None => has_missing_pages = true,
+                }
+            }
+        }
+        (pages, has_missing_pages)
+    }
+
+    /// Streams drawn by the annotations of a page, such as filled form fields.
+    fn annotation_streams(&self, page: &[(&'a [u8], &'a [u8])]) -> Vec<usize> {
+        let annotations = entry(page, b"Annots")
+            .and_then(|value| self.array(value))
+            .unwrap_or_default();
+        let mut streams = Vec::new();
+        for annotation in annotations {
+            let entries = self.dict(annotation);
+            let Some(normal) =
+                entry(&entries, b"AP").and_then(|appearance| entry(&self.dict(appearance), b"N"))
+            else {
+                continue;
+            };
+            if let Some(idx) = self.stream_index(normal) {
+                streams.push(idx);
+            } else if let Some(state) = entry_name(&entries, b"AS") {
+                // One stream per state, such as a ticked and an empty box.
+                let states = self.dict(normal);
+                streams.extend(entry(&states, state).and_then(|value| self.stream_index(value)));
+            }
+        }
+        streams
+    }
+
+    pub(super) fn is_form(&self, stream_idx: usize) -> bool {
+        self.records
+            .get(stream_idx)
+            .is_some_and(|record| entry_name(&self.dict(record.dict), b"Subtype") == Some(b"Form"))
+    }
+
+    /// Resources that a stream names in its own dictionary.
+    pub(super) fn own_resources(&self, stream_idx: usize) -> Option<&'a [u8]> {
+        let record = self.records.get(stream_idx)?;
+        if record.role != StreamRole::MaybeText {
+            return None;
+        }
+        self.resolve(entry(&self.dict(record.dict), b"Resources")?)
     }
 
     fn inherited_resources(
@@ -414,17 +550,15 @@ pub(super) fn read_stream_body<'a>(
     record: &StreamRecord<'a>,
     max_bytes: usize,
     inflate_budget: &mut usize,
-) -> Option<Cow<'a, [u8]>> {
+) -> Result<Cow<'a, [u8]>, InflateError> {
     match record.info.filter {
-        StreamFilter::None => {
-            (record.body.len() <= max_bytes).then_some(Cow::Borrowed(record.body))
-        }
+        StreamFilter::None if record.body.len() <= max_bytes => Ok(Cow::Borrowed(record.body)),
+        StreamFilter::None => Err(InflateError::LimitExceeded),
+        StreamFilter::FlateDecode if *inflate_budget == 0 => Err(InflateError::LimitExceeded),
         StreamFilter::FlateDecode => {
-            decompress_flate_bounded(record.body, max_bytes, inflate_budget)
-                .ok()
-                .map(Cow::Owned)
+            decompress_flate_bounded(record.body, max_bytes, inflate_budget).map(Cow::Owned)
         }
-        StreamFilter::Unsupported => None,
+        StreamFilter::Unsupported => Err(InflateError::InvalidData),
     }
 }
 
