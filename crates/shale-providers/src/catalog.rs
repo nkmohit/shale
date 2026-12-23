@@ -45,6 +45,12 @@ pub(crate) fn openai_meta(id: &str) -> ModelMeta {
     let id = bare_model(id);
     let table: &[(&str, ModelMeta)] = &[
         ("gpt-6", meta(1_050_000, 128_000, true, true)),
+        // Limits checked 2026-12-23 on https://developers.openai.com/api/docs/models/<id>.
+        ("gpt-5.6", meta(1_050_000, 128_000, true, true)),
+        ("gpt-5.5", meta(1_050_000, 128_000, true, true)),
+        ("gpt-5.4-mini", meta(400_000, 128_000, true, true)),
+        ("gpt-5.4-nano", meta(400_000, 128_000, true, true)),
+        ("gpt-5.4", meta(1_050_000, 128_000, true, true)),
         ("gpt-5", meta(400_000, 128_000, true, true)),
         ("gpt-4.1", meta(1_047_576, 32_768, true, false)),
         ("gpt-4o", meta(128_000, 16_384, true, false)),
@@ -147,6 +153,92 @@ pub(crate) fn emits_inline_think(id: &str) -> bool {
         "think",
     ];
     INLINE_THINK_NEEDLES.iter().any(|k| bare.contains(k)) || bare.starts_with("r1-")
+}
+
+/// Returns `true` when the start of a response from `id` should be held back
+/// because it may be reasoning that ends in `</think>` with the opening tag left
+/// in the server's chat template (e.g. Qwen3 Thinking-2507, DeepSeek-R1-0528).
+///
+/// An answer without reasoning does not stream while it is held back, so the
+/// name alone decides only for models that always reason. Models whose reasoning
+/// can be switched off on the server (GLM-4.7, Kimi-K2.5, DeepSeek-V3.1,
+/// Nemotron-3-Nano, hybrid Qwen3) and unrecognized ids such as custom served
+/// aliases need `reasoning_requested`. Families that never use this format are
+/// exempt even then, because the reasoning level stays set when the user
+/// switches models.
+pub(crate) fn uses_implicit_open_think(id: &str, reasoning_requested: bool) -> bool {
+    let bare = bare_model(id);
+    if always_reasons_inline(&bare) {
+        return true;
+    }
+    reasoning_requested && !never_omits_open_think(&bare)
+}
+
+/// Think-tag models that reason in every response. `bare` is a [`bare_model`] id.
+fn always_reasons_inline(bare: &str) -> bool {
+    if reports_reasoning_separately(bare) || has_reasoning_disabled(bare) {
+        return false;
+    }
+    [
+        "think",
+        "deepcoder",
+        "deepseek-r1",
+        "deepseek-reasoner",
+        "qwq",
+        "minimax-m2",
+    ]
+    .iter()
+    .any(|k| bare.contains(k))
+        || bare
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|segment| segment == "r1")
+}
+
+/// Hosted families that never put reasoning into the text, also under gateway
+/// aliases such as `gpt-5-thinking`. `bare` is a [`bare_model`] id.
+fn reports_reasoning_separately(bare: &str) -> bool {
+    ["gpt-", "chatgpt-", "claude-", "gemini-", "grok-"]
+        .iter()
+        .any(|prefix| bare.starts_with(prefix))
+        || is_openai_reasoning_model(bare)
+}
+
+/// Returns `true` for served names such as `qwen3-8b-nothink`.
+fn has_reasoning_disabled(bare: &str) -> bool {
+    ["no-think", "nothink", "no_think", "non-think", "nonthink"]
+        .iter()
+        .any(|k| bare.contains(k))
+}
+
+/// Model families that never stream a lone `</think>`: they do not reason, or
+/// they report reasoning in another format. `bare` is a [`bare_model`] id.
+fn never_omits_open_think(bare: &str) -> bool {
+    const PLAIN_PREFIXES: &[&str] = &[
+        "llama",
+        "meta-llama",
+        "codellama",
+        "mistral",
+        "mixtral",
+        "ministral",
+        "codestral",
+        "devstral",
+        "magistral",
+        "pixtral",
+        "gemma",
+        "phi",
+        "qwen2",
+        "command-",
+        "deepseek-chat",
+    ];
+    // The 2507 update split Qwen3 into Thinking and Instruct models, and some
+    // hosts drop `Instruct` from the id (`qwen3-235b-a22b-2507`).
+    let is_qwen3_instruct = bare.starts_with("qwen3") && bare.contains("2507");
+    reports_reasoning_separately(bare)
+        || is_qwen3_instruct
+        || has_reasoning_disabled(bare)
+        || bare.contains("instruct")
+        || bare.contains("coder")
+        || (PLAIN_PREFIXES.iter().any(|p| bare.starts_with(p)) && !bare.contains("nemotron"))
 }
 
 /// Infers metadata for OpenAI-compatible models (Together, Groq, DeepSeek,
@@ -369,8 +461,8 @@ const DEFAULT_UNKNOWN_ANTHROPIC_MAX_OUTPUT: u32 = 64_000;
 
 /// Anthropic maximum output tokens by family.
 ///
-/// - Claude 5.x, Fable, and Opus 4.6+ (including 4.6, 4.7, 4.8): 128,000.
-/// - Claude Opus 4.5, Sonnet 4.x, Haiku 4.x, and Claude 3.7: 64,000.
+/// - Claude 5.x, Fable, Opus 4.6+ (including 4.6, 4.7, 4.8), and Sonnet 4.6+: 128,000.
+/// - Claude Opus 4.5, Sonnet 4.0 to 4.5, Haiku 4.x, and Claude 3.7: 64,000.
 /// - Claude Opus 4.0 and 4.1: 32,000.
 /// - Legacy Claude 3.5: 8,192.
 /// - Legacy Claude 3.0, 2.x, and Instant: 4,096.
@@ -387,6 +479,10 @@ pub fn anthropic_max_output(id: &str) -> u32 {
             Some(_) => 128_000,
             None => DEFAULT_UNKNOWN_ANTHROPIC_MAX_OUTPUT,
         }
+    } else if id.starts_with("claude-sonnet-4")
+        && claude_4_minor_version(&id).is_some_and(|minor| minor >= 6)
+    {
+        128_000
     } else if id.starts_with("claude-sonnet-4")
         || id.starts_with("claude-haiku-4")
         || is_claude_3_7(&id)
@@ -824,7 +920,7 @@ mod tests {
     fn anthropic_max_output_and_context_window_cover_current_and_future_families() {
         use super::{anthropic_context_window, compat_meta, gemini_max_output, openai_meta};
 
-        // Claude 5.x, Fable, and Opus 4.6-4.8+ all get 128K output and 1M context.
+        // Claude 5.x, Fable, Opus 4.6-4.8+, and Sonnet 4.6 all get 128K output and 1M context.
         for model in [
             "claude-opus-5",
             "claude-opus-5-5",
@@ -839,26 +935,27 @@ mod tests {
             "claude-opus-4-8",
             "claude-opus-4.8",
             "claude-opus-4-10",
+            "claude-sonnet-4-6",
+            "claude-sonnet-4.6",
+            "anthropic/claude-sonnet-4.6",
         ] {
             assert_eq!(anthropic_max_output(model), 128_000, "{model}");
             assert_eq!(anthropic_context_window(model), 1_000_000, "{model}");
         }
 
-        // Opus 4.5, Sonnet 4.x, Haiku 4.x, and Claude 3.7 get 64K output.
+        // Opus 4.5, Sonnet 4.0 to 4.5, Haiku 4.x, and Claude 3.7 get 64K output.
         for model in [
             "claude-opus-4-5",
             "claude-opus-4-5-20251101",
             "claude-opus-4.5",
             "claude-sonnet-4-20250514",
             "claude-sonnet-4-5-20250929",
-            "claude-sonnet-4-6",
             "claude-haiku-4-5-20251001",
             "claude-3-7-sonnet-20250219",
             "claude-3.7-sonnet",
         ] {
             assert_eq!(anthropic_max_output(model), 64_000, "{model}");
         }
-        assert_eq!(anthropic_context_window("claude-sonnet-4-6"), 1_000_000);
         assert_eq!(
             anthropic_context_window("claude-sonnet-4-5-20250929"),
             200_000
@@ -905,6 +1002,24 @@ mod tests {
         // OpenAI and compat family limits.
         assert_eq!(openai_meta("gpt-6.2-sol").max_output_tokens, 128_000);
         assert_eq!(openai_meta("gpt-5").max_output_tokens, 128_000);
+        for (model, context_window) in [
+            ("gpt-5.6-sol", 1_050_000),
+            ("gpt-5.6-terra", 1_050_000),
+            ("gpt-5.6-luna", 1_050_000),
+            ("gpt-5.5", 1_050_000),
+            ("openai/gpt-5.5-pro", 1_050_000),
+            ("gpt-5.4", 1_050_000),
+            ("gpt-5.4-2026-03-05", 1_050_000),
+            ("gpt-5.4-pro", 1_050_000),
+            ("gpt-5.4-mini", 400_000),
+            ("gpt-5.4-nano", 400_000),
+            ("gpt-5.2", 400_000),
+            ("gpt-5", 400_000),
+        ] {
+            let model_meta = openai_meta(model);
+            assert_eq!(model_meta.context_window, context_window, "{model}");
+            assert_eq!(model_meta.max_output_tokens, 128_000, "{model}");
+        }
         assert_eq!(openai_meta("o3").max_output_tokens, 100_000);
         assert_eq!(openai_meta("o5-preview").max_output_tokens, 65_536);
         assert_eq!(openai_meta("gpt-7-chat").max_output_tokens, 16_384);
