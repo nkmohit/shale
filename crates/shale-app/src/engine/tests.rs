@@ -1,10 +1,12 @@
 use super::bootstrap::dispatch_sync_window_state;
 use super::conversations::{
-    handle_create_conversation, handle_fork_conversation, handle_reveal_message,
-    handle_select_branch_node, handle_select_conversation, handle_switch_branch,
+    handle_create_conversation, handle_delete_conversation, handle_fork_conversation,
+    handle_reveal_message, handle_select_branch_node, handle_select_conversation,
+    handle_switch_branch,
 };
 use super::import_export::{
-    handle_import_default_external_config, resolve_export_path, write_generated_file,
+    handle_import_auto, handle_import_default_external_config, resolve_export_path,
+    write_generated_file,
 };
 use super::mcp::{
     handle_save_mcp_server, handle_set_tool_always_allow, reconcile_saved_always_allow,
@@ -15,6 +17,7 @@ use super::providers::{
     resolve_preset_for_config, select_provider_config,
 };
 use super::resume::{ResumedReply, RunUsage, TurnProgress};
+use super::scheduler::BackgroundTaskCancel;
 use super::settings::{
     handle_delete_prompt_template, handle_record_prompt_template_use, handle_save_preferences,
     handle_save_prompt_template,
@@ -22,7 +25,9 @@ use super::settings::{
 use super::streaming::ActiveStreamGuard;
 use super::titles::{maybe_spawn_background_auto_title, title_request_params};
 use super::tree_cache::{estimate_tree_bytes, reconcile_orphaned_streaming_messages};
-use super::turns::{SendMessageParams, handle_send_message, resolve_cancelled_usage};
+use super::turns::{
+    SendMessageParams, finalize_cancelled, handle_send_message, resolve_cancelled_usage,
+};
 use super::*;
 use chrono::{TimeZone as _, Utc};
 use shale_core::{
@@ -264,9 +269,39 @@ fn test_engine_state_with_store(
         budget_alert_state: Mutex::new(BudgetAlertState::default()),
         active_cost_period: Mutex::new(CostPeriod::Last30Days),
         cost_cache: Mutex::new(None),
+        cost_failure_notified: AtomicBool::new(false),
         rss_bytes: Arc::new(AtomicU64::new(0)),
     });
     (state, event_rx)
+}
+
+#[tokio::test]
+async fn cost_summary_failure_is_shown_once_until_a_summary_succeeds() {
+    let (state, mut event_rx) = test_engine_state();
+    let failure = shale_store::StoreError::LockPoisoned;
+    let mut shown_failures = || {
+        let mut count = 0;
+        while let Ok(event) = event_rx.try_recv() {
+            if matches!(
+                event,
+                CoreEvent::Notification {
+                    level: NotificationLevel::Error,
+                    ..
+                }
+            ) {
+                count += 1;
+            }
+        }
+        count
+    };
+
+    state.report_cost_summary_failure(&failure);
+    state.report_cost_summary_failure(&failure);
+    assert_eq!(shown_failures(), 1);
+
+    state.emit_cost_summary().await;
+    state.report_cost_summary_failure(&failure);
+    assert_eq!(shown_failures(), 1);
 }
 
 #[test]
@@ -2560,6 +2595,127 @@ async fn background_auto_title_keeps_user_titles_when_tree_is_not_cached() {
             .title;
         assert_eq!(title, expected, "stored title {stored_title:?}");
     }
+}
+
+/// Writes `tree` as a Shale export and imports it the way the settings page does.
+async fn import_exported_tree(state: &Arc<EngineState>, tree: &ConversationTree) {
+    let dir = tempfile::tempdir().expect("temp import dir");
+    let path = dir.path().join("chat.json");
+    let json = shale_store::export_conversation_json(tree).expect("export");
+    std::fs::write(&path, json).expect("write export");
+    let cancel = BackgroundTaskCancel::new(&state.shutdown);
+    handle_import_auto(state, path.to_string_lossy().into_owned(), cancel).await;
+}
+
+/// An imported copy of a deleted chat has the same IDs, so whatever the deleted chat left
+/// running must stay locked out once the deletion mark is gone (#563).
+#[tokio::test]
+async fn deleted_chat_imported_again_opens_and_ignores_late_writes_of_the_old_one() {
+    let (state, mut event_rx) = test_engine_state();
+    let reply = StreamingReply::new(&state);
+    let conversation_id = reply.conversation_id;
+    let reply_id = reply.streaming.id;
+    let exported = state.store.load_tree(conversation_id).expect("load");
+    let stale_stamp = state.tree_cache_stamp(conversation_id);
+
+    let still_deleted = ConversationTree::new(Conversation::new("Not in the file"));
+    let still_deleted_id = still_deleted.conversation().id;
+    state.store.save_tree(&still_deleted).expect("save");
+    handle_delete_conversation(&state, still_deleted_id).await;
+
+    // The mock stream never reports that it stopped, so the deletion gives up on it.
+    handle_delete_conversation(&state, conversation_id).await;
+    assert!(state.is_conversation_deleted(conversation_id));
+    import_exported_tree(&state, &exported).await;
+
+    // Late events, writes and snapshots of the deleted chat.
+    while event_rx.try_recv().is_ok() {}
+    assert!(!state.record_stream_delta_and_emit(conversation_id, reply_id, "late".into(), None));
+    let mut late = reply.streaming.clone();
+    late.content = FULL_REPLY.into();
+    finalize_cancelled(
+        &state,
+        &mut late,
+        None,
+        &TurnProgress::new(None),
+        &reply.suppress,
+        &AsyncMutex::new(()),
+    )
+    .await;
+    state.flush_dirty_active_streams().await;
+    state.cache_loaded_tree_if_fresh(exported, stale_stamp);
+    // Only the spending totals may change: the old stream was billed.
+    while let Ok(event) = event_rx.try_recv() {
+        assert!(
+            matches!(event, CoreEvent::CostSummaryUpdated { .. }),
+            "{event:?}"
+        );
+    }
+
+    handle_select_conversation(&state, conversation_id, 0).await;
+    let Ok(CoreEvent::ConversationLoaded { tree }) = event_rx.try_recv() else {
+        panic!("the imported chat must open");
+    };
+    let shown = tree.get(reply_id).expect("imported reply");
+    assert_eq!(shown.status, MessageStatus::Cancelled);
+    assert_eq!(shown.content, PARTIAL_REPLY);
+    let stored = state.store.get_message(reply_id).expect("stored reply");
+    assert_eq!(stored.content, PARTIAL_REPLY);
+
+    // A deleted chat that the file does not hold stays deleted.
+    assert!(state.is_conversation_deleted(still_deleted_id));
+    state.cache_tree(still_deleted);
+    assert!(state.cached_tree_clone(still_deleted_id).is_none());
+    assert!(state.store.get_conversation(still_deleted_id).is_err());
+}
+
+#[tokio::test]
+async fn background_title_of_a_deleted_chat_does_not_rename_its_imported_copy() {
+    let (state, _event_rx) = test_engine_state();
+    state
+        .preferences
+        .lock()
+        .expect("lock preferences")
+        .auto_title_mode = AutoTitleMode::ActiveModel;
+    let mut tree = ConversationTree::new(Conversation::new("New Chat"));
+    let conversation_id = tree.conversation().id;
+    tree.insert_message(Message::user(conversation_id, None, "First question"))
+        .expect("insert user");
+    state.store.save_tree(&tree).expect("save");
+
+    let title_request = capture_next_chat_request(&state).await;
+    let start_title_task = || {
+        maybe_spawn_background_auto_title(
+            Arc::clone(&state),
+            conversation_id,
+            None,
+            ProviderKind::OpenAiCompatible,
+            "mock-model".into(),
+            "Please explain how the borrow checker works".into(),
+            "It tracks references.".into(),
+        );
+    };
+    start_title_task();
+    handle_delete_conversation(&state, conversation_id).await;
+    import_exported_tree(&state, &tree).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!title_request.is_finished(), "the old task must give up");
+
+    // The imported chat gets a title like any other chat.
+    start_title_task();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while state
+            .store
+            .get_conversation(conversation_id)
+            .expect("imported chat")
+            .title
+            == "New Chat"
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("title of the imported chat in time");
 }
 
 /// Every user-facing stream must take its response-header deadline from

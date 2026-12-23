@@ -57,6 +57,20 @@ pub enum StoreError {
     #[error("import error: {0}")]
     Import(String),
 
+    /// A JSON export would be larger than the importer accepts.
+    #[error(
+        "the JSON export would be {bytes} bytes, but Shale can import at most {limit} bytes; \
+         export as Markdown instead, which leaves out the attachments"
+    )]
+    ExportTooLarge { bytes: usize, limit: usize },
+
+    /// A JSON export would be refused by the importer for its content.
+    #[error(
+        "Shale could not import this JSON export again: {reason}; \
+         export as Markdown instead, which leaves out the attachments"
+    )]
+    ExportNotImportable { reason: String },
+
     /// A thread panicked while using the connection and its transaction could not
     /// be rolled back.
     #[error("database connection lock poisoned")]
