@@ -42,6 +42,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 mod anthropic_and_gemini;
+mod base_url_fallback;
 mod discovery_and_compat;
 mod truncation_and_signatures;
 

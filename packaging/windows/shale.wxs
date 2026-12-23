@@ -88,7 +88,10 @@
         Description="GPU-native, local-first AI desktop client"
         Target="[#ShaleExe]"
         WorkingDirectory="INSTALLFOLDER"
-        Icon="Shale.ico" />
+        Icon="Shale.ico">
+        <!-- Must match shale_app::APP_ID so running windows group with this shortcut when pinned. -->
+        <ShortcutProperty Key="System.AppUserModel.ID" Value="dev.shale.app" />
+      </Shortcut>
       <RemoveFolder Id="CleanUpShortCut" Directory="ApplicationProgramsFolder" On="uninstall" />
       <RegistryValue
         Root="HKCU"
