@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use shale_core::{
     AppPreferences, ConversationId, CoreEvent, KnowledgeCitation, KnowledgeEmbeddingConfig,
-    KnowledgeFolderSummary, Message, MessageId, ModelParams, NotificationLevel, Role,
+    KnowledgeFolderProposal, KnowledgeFolderSummary, Message, MessageId, ModelParams,
+    NotificationLevel, Role,
 };
 use shale_providers::{OpenAiEmbeddingClient, ProviderError, resolve_embeddings_url};
 use shale_store::{EmbedError, KnowledgeEmbedder, format_cited_context};
@@ -339,6 +340,88 @@ pub(super) async fn handle_test_knowledge_embeddings(
             "Embeddings Test Failed",
             format!("{err}"),
         ),
+    }
+}
+
+/// What to do with a folder that was dropped or pasted into the chat.
+enum DroppedFolder {
+    /// Home folder, drive root or similar: never offered for indexing.
+    TooBroad(shale_store::BroadRoot),
+    AlreadyRegistered(String),
+    Eligible(shale_store::KnowledgeFolderPreview),
+}
+
+/// Inspects a dropped or pasted folder and asks the UI to confirm it.
+///
+/// This must stay free of side effects on the store and the embedding endpoint:
+/// dropping a folder is not consent to search it in every chat or to upload it.
+/// Only [`handle_add_knowledge_folder`], sent once the user confirms, does that.
+pub(super) async fn propose_knowledge_folder(state: &Arc<EngineState>, path: String) {
+    let store = Arc::clone(&state.store);
+    let label = std::path::Path::new(&path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.clone());
+    let inspected = tokio::task::spawn_blocking(move || {
+        let canonical = std::fs::canonicalize(&path)?;
+        // Checked before counting, so that a whole disk is never walked.
+        if let Some(reason) = shale_store::broad_root(&canonical, dirs::home_dir().as_deref()) {
+            return Ok(DroppedFolder::TooBroad(reason));
+        }
+        let canonical_str = canonical.to_string_lossy();
+        if let Some(existing) = store
+            .list_knowledge_folders()?
+            .into_iter()
+            .find(|folder| folder.root_path == canonical_str)
+        {
+            return Ok(DroppedFolder::AlreadyRegistered(existing.name));
+        }
+        shale_store::preview_knowledge_folder(&canonical).map(DroppedFolder::Eligible)
+    })
+    .await;
+
+    match inspected {
+        Ok(Ok(DroppedFolder::TooBroad(reason))) => state.notify(
+            NotificationLevel::Warning,
+            "Folder Not Added",
+            match reason {
+                shale_store::BroadRoot::Home => format!(
+                    "`{label}` is or contains your home folder. \
+                     Drop a more specific folder instead."
+                ),
+                shale_store::BroadRoot::Volume => format!(
+                    "`{label}` is the top folder of a separate drive, mount or subvolume. \
+                     To index all of it, use Settings > Data > Add folder, \
+                     or drop a folder inside it."
+                ),
+            },
+        ),
+        Ok(Ok(DroppedFolder::AlreadyRegistered(name))) => state.notify(
+            NotificationLevel::Info,
+            "Already a Knowledge Source",
+            format!("Use Reindex in Settings > Data to pick up changes in `{name}`."),
+        ),
+        Ok(Ok(DroppedFolder::Eligible(preview))) if preview.file_count == 0 => state.notify(
+            NotificationLevel::Warning,
+            "Folder Not Added",
+            format!("`{label}` contains no files that Shale can index."),
+        ),
+        Ok(Ok(DroppedFolder::Eligible(preview))) => {
+            state.emit(CoreEvent::KnowledgeFolderProposed {
+                proposal: KnowledgeFolderProposal {
+                    path: preview.root_path,
+                    name: preview.name,
+                    file_count: preview.file_count,
+                    file_limit_reached: preview.file_limit_reached,
+                },
+            });
+        }
+        Ok(Err(err)) => state.notify(
+            NotificationLevel::Error,
+            "Knowledge Folder Error",
+            format!("Could not read `{label}`: {err}"),
+        ),
+        Err(err) => tracing::error!(error = %err, "propose_knowledge_folder panicked"),
     }
 }
 

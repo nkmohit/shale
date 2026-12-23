@@ -237,6 +237,26 @@ async fn engine_indexes_and_retrieves_paraphrased_docs_via_mock_http_embeddings_
     .await
     .expect("timed out waiting for SavePreferences persistence");
 
+    // Dropping the folder must not send its text to the endpoint before the user confirms.
+    handle
+        .send(AppCommand::AttachFiles {
+            paths: vec![docs_dir.to_string_lossy().into_owned()],
+        })
+        .expect("send AttachFiles");
+    let proposal = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::KnowledgeFolderProposed { proposal } => Some(proposal),
+        _ => None,
+    })
+    .await;
+    assert_eq!(proposal.file_count, 2);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert!(
+        store
+            .list_knowledge_folders()
+            .expect("list folders")
+            .is_empty()
+    );
+
     // 2. Add & index folder through ShaleEngine.
     handle
         .send(AppCommand::AddKnowledgeFolder {
