@@ -150,6 +150,46 @@ mod tests {
     }
 
     #[test]
+    fn promote_quick_ask_preserves_optional_conversation_id() {
+        let conv_id = ConversationId::new();
+        let cmd = AppCommand::PromoteQuickAsk {
+            conversation_id: Some(conv_id),
+            prompt: "What is WAL?".into(),
+            response: "Write-ahead logging.".into(),
+            provider: ProviderKind::OpenAi,
+            model_id: "gpt-4.1".into(),
+            usage: None,
+            latency: None,
+        };
+        assert!(matches!(
+            cmd,
+            AppCommand::PromoteQuickAsk {
+                conversation_id: Some(id),
+                ref prompt,
+                ref response,
+                ..
+            } if id == conv_id && prompt == "What is WAL?" && response == "Write-ahead logging."
+        ));
+
+        let unallocated = AppCommand::PromoteQuickAsk {
+            conversation_id: None,
+            prompt: "Hi".into(),
+            response: "Hello".into(),
+            provider: ProviderKind::OpenAi,
+            model_id: "gpt-4.1".into(),
+            usage: None,
+            latency: None,
+        };
+        assert!(matches!(
+            unallocated,
+            AppCommand::PromoteQuickAsk {
+                conversation_id: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn mcp_transport_redacts_env_and_headers_in_debug() {
         let mut headers = BTreeMap::new();
         headers.insert("Authorization".into(), "Bearer top-secret-token".into());
