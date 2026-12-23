@@ -58,6 +58,7 @@ use crate::rss::sample_process_rss_bytes;
 use self::arena::ArenaRun;
 use self::bootstrap::run_engine_loop;
 use self::costs::{BudgetAlertState, CostSummaryCache};
+use self::mcp::SavedAlwaysAllow;
 use self::models::initial_model_catalog_map;
 use self::providers::ProviderClientCache;
 use self::quick_ask::QuickAskRun;
@@ -419,7 +420,11 @@ struct EngineState {
     model_catalog_by_provider: Mutex<HashMap<ProviderId, Vec<ModelInfo>>>,
     provider_cache: Mutex<ProviderClientCache>,
     http_client_pool: Arc<HttpClientPool>,
-    saved_always_allow: Mutex<Vec<String>>,
+    saved_always_allow: Mutex<SavedAlwaysAllow>,
+    /// What the user withdrew `Always allow` from, either one tool key or the id of
+    /// an edited or deleted server, with the number of withdrawals whose turn on
+    /// the preferences lane has not finished. None of these can be granted.
+    pending_always_allow_revocations: Mutex<HashMap<String, usize>>,
     preferences: Mutex<AppPreferences>,
     manually_renamed_conversations: Mutex<HashSet<ConversationId>>,
     budget_alert_state: Mutex<BudgetAlertState>,
@@ -503,7 +508,8 @@ impl ShaleEngine {
             model_catalog_by_provider: Mutex::new(HashMap::new()),
             provider_cache: Mutex::new(ProviderClientCache::default()),
             http_client_pool: Arc::new(HttpClientPool::new()),
-            saved_always_allow: Mutex::new(Vec::new()),
+            saved_always_allow: Mutex::new(SavedAlwaysAllow::default()),
+            pending_always_allow_revocations: Mutex::new(HashMap::new()),
             preferences: Mutex::new(AppPreferences::default()),
             manually_renamed_conversations: Mutex::new(HashSet::new()),
             budget_alert_state: Mutex::new(BudgetAlertState::default()),

@@ -1177,13 +1177,6 @@ impl ShaleRootView {
         if effect.sync_model_params {
             self.sync_model_param_widgets(window, cx);
         }
-        if let Some((conversation_id, message_id, tool_call_id)) = effect.auto_approve_tool_call {
-            self.emit_command(AppCommand::ApproveToolCall {
-                conversation_id,
-                message_id,
-                tool_call_id,
-            });
-        }
         if let Some(persisted_conv_id) = effect.flush_pending_send
             && let Some(pending) = self.state.pending_send.take()
         {

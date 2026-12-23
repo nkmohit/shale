@@ -513,6 +513,7 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
             for srv in added_servers {
                 // Drop grants left over from an earlier server with this id, so
                 // the imported one always starts without "Always allow" tools.
+                state.begin_always_allow_revocation(&srv.id);
                 prune_saved_always_allow_for_server(state, &srv.id).await;
                 state.mcp.upsert_server(srv).await;
             }
