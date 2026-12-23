@@ -1813,6 +1813,15 @@ fn standalone_save_ignores_unrelated_errors_and_keeps_the_answer_through_edits(
         mount_standalone_quick_ask(cx, 520.0, 300.0, demo_showcase_state());
     let win: gpui_kit::AnyWindowHandle = handle.into();
     stream_partial_standalone_answer(cx, win, &view, "Explain WAL", "WAL appends");
+    let runs = |commands: &Arc<Mutex<Vec<AppCommand>>>| {
+        commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| matches!(c, AppCommand::RunQuickAsk { .. }))
+            .count()
+    };
+    let runs_before_save = runs(&commands);
     cx.update_window(win, |_, window, cx| {
         window.press(&mod_shortcut("enter"), cx);
         window.render_frame(cx);
@@ -1845,15 +1854,11 @@ fn standalone_save_ignores_unrelated_errors_and_keeps_the_answer_through_edits(
     })
     .unwrap();
     cx.run_until_parked();
-    let runs = |commands: &Arc<Mutex<Vec<AppCommand>>>| {
-        commands
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|c| matches!(c, AppCommand::RunQuickAsk { .. }))
-            .count()
-    };
-    assert_eq!(runs(&commands), 1, "Enter must not ask during the save");
+    assert_eq!(
+        runs(&commands),
+        runs_before_save,
+        "Enter must not ask during the save"
+    );
     fail_standalone_save(cx, win, &view, &commands);
 
     // The answer was not stored, so typing on must not clear it, and a retry saves it.
