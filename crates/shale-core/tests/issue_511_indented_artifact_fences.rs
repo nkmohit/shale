@@ -1,5 +1,6 @@
 //! Regression tests for Issue #511: fenced artifacts inside list items must have the list
-//! indentation removed, at any nesting depth, exactly as CommonMark defines the code text.
+//! indentation removed, at any nesting depth, without changing how the code lines are indented
+//! relative to each other.
 
 use proptest::prelude::*;
 use shale_core::markdown::{MarkdownBlockKind, split_markdown_blocks};
@@ -92,20 +93,21 @@ fn wide_and_two_digit_markers_set_the_content_offset() {
 
 #[test]
 fn only_up_to_the_opening_fence_indentation_is_removed() {
-    // CommonMark examples 131 to 133.
-    assert_eq!(contents(" ```\n aaa\naaa\n```\n"), ["aaa\naaa"]);
+    // The inputs of CommonMark examples 131 to 133. CommonMark dedents each line on its own,
+    // which would change the code: only the indentation that all lines share is removed.
+    assert_eq!(contents(" ```\n aaa\naaa\n```\n"), [" aaa\naaa"]);
     assert_eq!(
         contents("  ```\naaa\n  aaa\naaa\n  ```\n"),
-        ["aaa\naaa\naaa"]
+        ["aaa\n  aaa\naaa"]
     );
     assert_eq!(
         contents("   ```\n   aaa\n    aaa\n  aaa\n   ```\n"),
-        ["aaa\n aaa\naaa"]
+        [" aaa\n  aaa\naaa"]
     );
     // Inside a list item the fence may be indented further than the item's content.
     assert_eq!(
         contents("- a\n\n    ```\n    x\n      y\n   z\n    ```\n"),
-        ["x\n  y\nz"]
+        [" x\n   y\nz"]
     );
 }
 
@@ -116,7 +118,12 @@ fn tabs_count_as_columns_up_to_the_next_tab_stop() {
         ["all:\n\techo hi"]
     );
     // The item's content starts at column 2, so half of the tab belongs to the code.
-    assert_eq!(contents("- a\n  ```\n\tx\n  ```\n"), ["  x"]);
+    // It stays a tab, as in the recipe of a Makefile.
+    assert_eq!(contents("- a\n  ```\n\tx\n  ```\n"), ["\tx"]);
+    assert_eq!(
+        contents("1. a\n   ```make\n   build:\n\tgo build\n   ```\n"),
+        ["build:\n\tgo build"]
+    );
     // At the top level a tab is four columns, which is indented code and not a fence.
     assert_eq!(contents("\t```\n\tx\n\t```\n"), Vec::<String>::new());
 }
@@ -258,7 +265,8 @@ fn hostile_nesting_is_scanned_in_linear_time() {
 type NamedFile = (String, String);
 
 /// Named files as the extraction before #511 found them: it paired the fences of the top-level
-/// block splitter, which ignores list items, and kept all indentation.
+/// block splitter, which ignores list items. It kept all indentation, so what all code lines
+/// share is removed here, up to the indentation of the opening fence.
 fn files_before_511(markdown: &str) -> Vec<NamedFile> {
     split_markdown_blocks(markdown)
         .iter()
@@ -266,12 +274,29 @@ fn files_before_511(markdown: &str) -> Vec<NamedFile> {
             let MarkdownBlockKind::CodeFence { closed, .. } = block.kind else {
                 return None;
             };
-            let lines: Vec<&str> = block.as_str(markdown).lines().collect();
+            let text = block.as_str(markdown).replace("\r\n", "\n");
+            let text = if closed { text.trim_end() } else { &text };
+            let lines: Vec<&str> = text.split('\n').collect();
             let (_, name) = lines.first()?.split_once(':')?;
             let code = lines.get(1..lines.len() - usize::from(closed))?;
+            let shared = code
+                .iter()
+                .filter(|line| {
+                    !line.trim().is_empty() && !line.trim_start_matches(' ').starts_with('\t')
+                })
+                .map(|line| leading_spaces(line))
+                .fold(leading_spaces(lines.first()?), usize::min);
+            let code: Vec<&str> = code
+                .iter()
+                .map(|line| &line[shared.min(leading_spaces(line))..])
+                .collect();
             (!name.trim().is_empty()).then(|| (name.trim().to_owned(), code.join("\n")))
         })
         .collect()
+}
+
+fn leading_spaces(line: &str) -> usize {
+    line.len() - line.trim_start_matches(' ').len()
 }
 
 /// Named files that the artifact pane lists for a reply with this text and status.
@@ -290,27 +315,25 @@ fn listed_files(markdown: &str, status: MessageStatus) -> Vec<NamedFile> {
         .collect()
 }
 
-/// Drops the whitespace, because removing indentation is the purpose of #511.
-fn without_whitespace(files: Vec<NamedFile>) -> Vec<NamedFile> {
-    files
-        .into_iter()
-        .map(|(name, code)| (name, code.split_whitespace().collect()))
-        .collect()
-}
-
 /// Checks that `markdown` lists the files it listed before #511 with the same code, when it is
-/// finished and after every character while it streams.
+/// finished and after every character while it streams. Only line endings are not compared.
 fn assert_no_file_is_lost(markdown: &str) {
+    let listed = |text: &str, status| -> Vec<NamedFile> {
+        listed_files(text, status)
+            .into_iter()
+            .map(|(name, code)| (name, code.replace("\r\n", "\n")))
+            .collect()
+    };
     assert_eq!(
-        without_whitespace(listed_files(markdown, MessageStatus::Complete)),
-        without_whitespace(files_before_511(markdown)),
+        listed(markdown, MessageStatus::Complete),
+        files_before_511(markdown),
         "finished reply {markdown:?}"
     );
     for (end, _) in markdown.char_indices() {
         let prefix = &markdown[..end];
         assert_eq!(
-            without_whitespace(listed_files(prefix, MessageStatus::Streaming)),
-            without_whitespace(files_before_511(prefix)),
+            listed(prefix, MessageStatus::Streaming),
+            files_before_511(prefix),
             "streaming reply {prefix:?}"
         );
     }
@@ -368,6 +391,54 @@ fn code_or_closing_fence_at_column_zero_loses_no_file() {
             "a.py",
             "   x\r\ny",
         ),
+        (
+            "Markdown file with a fence in a numbered list",
+            "1. Create it:\n\n   ```markdown:README.md\n   # App\n\n   1. Install:\n      ```bash\n      npm install\n      ```\n   2. Done\n   ```\n",
+            "README.md",
+            "# App\n\n1. Install:\n   ```bash\n   npm install\n   ```\n2. Done",
+        ),
+        (
+            "Markdown file with two fences in a bullet list",
+            "- Create it:\n  ```markdown:README.md\n  - Install:\n    ```\n    npm install\n    ```\n  - Run:\n    ```sh\n    npm start\n    ```\n  ```\n",
+            "README.md",
+            "- Install:\n  ```\n  npm install\n  ```\n- Run:\n  ```sh\n  npm start\n  ```",
+        ),
+        (
+            "Markdown file with a fence and text at column 0",
+            "1. Create it:\n   ```markdown:README.md\n   - Install:\n     ```bash\n     npm install\n     ```\nDone\n   ```\n",
+            "README.md",
+            "   - Install:\n     ```bash\n     npm install\n     ```\nDone",
+        ),
+        (
+            "code at column 0 in step 10",
+            "10. Create it:\n   ```yaml:b.yml\nservices:\n  web:\n    image: x\n   ```\n",
+            "b.yml",
+            "services:\n  web:\n    image: x",
+        ),
+        (
+            "code at column 0 under a bold step title",
+            "**Step 1**\n   ```diff:a.diff\n@@ -1,2 +1,2 @@\n same\n-old\n+new\n   ```\n",
+            "a.diff",
+            "@@ -1,2 +1,2 @@\n same\n-old\n+new",
+        ),
+        (
+            "indented code in step 10",
+            "10. Create it:\n   ```yaml:b.yml\n   a:\n     b: 1\n   ```\n",
+            "b.yml",
+            "a:\n  b: 1",
+        ),
+        (
+            "Makefile at column 0 in step 10",
+            "10. Create it:\n   ```make:Makefile\nbuild:\n\tgo build\n   ```\n",
+            "Makefile",
+            "build:\n\tgo build",
+        ),
+        (
+            "Makefile whose recipe starts with only a tab",
+            "1. Create it:\n   ```make:Makefile\n   build:\n\tgo build\n   ```\n",
+            "Makefile",
+            "build:\n\tgo build",
+        ),
     ];
     for (case, step, name, code) in cases {
         let markdown = format!("{step}{next_file}");
@@ -405,6 +476,25 @@ fn nested_fence_with_text_at_column_zero_keeps_its_code() {
 }
 
 #[test]
+fn closing_fence_that_is_indented_too_far_still_closes() {
+    let step = "1. a\n   ```sh:a.sh\n   x\n     ```\n";
+    assert_eq!(contents(step), ["x"]);
+    let next_file = "2. b\n   ```sh:b.sh\n   y\n   ```\n";
+    assert_eq!(contents(&format!("{step}{next_file}")), ["x", "y"]);
+}
+
+#[test]
+fn list_item_that_only_mentions_a_fence_does_not_take_the_next_file() {
+    assert_eq!(
+        listed_files(
+            "Fences:\n\n- ~~~ is one of them\n\nExample:\n\n```sh:a.sh\nx\n```\n",
+            MessageStatus::Complete
+        ),
+        [("a.sh".to_owned(), "x".to_owned())]
+    );
+}
+
+#[test]
 fn unclosed_fence_ends_before_the_next_file() {
     assert_eq!(
         contents("1. a\n   ```sh:a.sh\n   x\n\n2. b\n   ```sh:b.sh\n   y\n   ```\n"),
@@ -432,7 +522,19 @@ fn reply_that_was_cut_off_keeps_code_at_column_zero() {
 fn step_with_file() -> impl Strategy<Value = String> {
     let indent = prop_oneof![Just("   "), Just("")];
     let code = prop::sample::select(vec![
-        "x = 1", "    y()", "", "- item", "1. one", "# note", "> quote", "---", "a | b", "EOF",
+        "x = 1",
+        "    y()",
+        "",
+        "- item",
+        "1. one",
+        "# note",
+        "> quote",
+        "---",
+        "a | b",
+        "EOF",
+        "\ttab",
+        "      ```sh\n      run\n      ```",
+        "    - a\n      ```\n      b\n     ```",
     ]);
     (
         prop::collection::vec((indent.clone(), code), 0..5),
@@ -452,11 +554,11 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
     #[test]
-    fn closed_files_in_steps_are_never_lost(steps in prop::collection::vec(step_with_file(), 1..4)) {
+    fn closed_files_in_steps_are_never_lost(steps in prop::collection::vec(step_with_file(), 1..4), first in 1usize..12) {
         let markdown: String = steps
             .iter()
             .enumerate()
-            .map(|(index, step)| format!("{}. Step:\n{step}", index + 1))
+            .map(|(index, step)| format!("{}. Step:\n{step}", index + first))
             .collect();
         assert_no_file_is_lost(&markdown);
     }

@@ -747,10 +747,10 @@ pub fn detect_artifact_kind(fence_info: Option<&str>, content: &str) -> Artifact
 /// Extracts all fenced code/artifact blocks from `markdown`, including those inside list
 /// items, and classifies each block with [`detect_artifact_kind`].
 ///
-/// `content` is the code as CommonMark defines it: the indentation of the enclosing list
-/// items and of the opening fence is removed from every line. Fences inside blockquotes are
-/// not extracted. Code that is not indented enough for its list item still belongs to the block
-/// if a closing fence follows; then only the indentation that all lines share is removed.
+/// `content` is the code without the indentation of the enclosing list items and of the opening
+/// fence. If some lines have less indentation than that, only what all lines share is removed.
+/// Fences inside blockquotes are not extracted. Code that is not indented enough for its list
+/// item still belongs to the block if a closing fence follows.
 ///
 /// `markdown` is read as a finished reply. Messages that may still grow go through
 /// [`extract_message_artifacts`](crate::extract_message_artifacts), which knows their status.

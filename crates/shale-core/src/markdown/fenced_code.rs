@@ -8,10 +8,19 @@
 //! whole message and tracks list items and blockquotes the way the CommonMark block
 //! algorithm does. Raw HTML blocks are not modelled.
 //!
-//! It departs from CommonMark in one place. There, a line that is not indented enough for its
-//! list item ends the fence, but models often write the code, a heredoc body or the closing
-//! fence at column 0. Ending the block would cut the file short and make the real closing
-//! fence open a new block, so [`resolve_early_exit`] looks for that fence first.
+//! It departs from CommonMark in three places, because models indent code carelessly and the
+//! code is saved to files:
+//!
+//! - There, a line that is not indented enough for its list item ends the fence, but models
+//!   often write the code, a heredoc body or the closing fence at column 0. Ending the block
+//!   would cut the file short and make the real closing fence open a new block, so
+//!   [`Scanner::resolve_early_exit`] looks for that fence first.
+//! - There, a closing fence may be up to three columns deeper than the list item. In a Markdown
+//!   file inside a step, that can be the end of a code block of the file itself, so
+//!   [`Scanner::resolve_deep_closing_fence`] looks for a later closing fence.
+//! - There, each code line loses as much of the opening fence's indentation as it has. If some
+//!   lines have less, that changes how the lines are indented relative to each other, so
+//!   [`dedent_lines`] removes only what all of them share.
 
 use super::{
     LineSpan, is_blank, is_fence_close, is_thematic_break, parse_atx_heading, parse_fence_open,
@@ -67,7 +76,7 @@ pub(crate) fn extract_fenced_code(input: &str, complete: bool) -> Vec<FencedCode
     while let Some(line) = lines.get(index) {
         index = scanner.scan_line(index, line);
     }
-    scanner.end_fence();
+    scanner.finish_fence(&FenceEnd::Unclosed, lines.len());
     scanner.blocks
 }
 
@@ -85,8 +94,6 @@ enum Container {
 struct OpenFence<'a> {
     fence_char: char,
     fence_len: usize,
-    /// Indentation of the opening fence relative to its container.
-    indent: usize,
     in_blockquote: bool,
     /// Index of the opening fence's line.
     line_index: usize,
@@ -108,13 +115,13 @@ struct FenceLine {
     bare: bool,
 }
 
-/// What a line that is not indented enough for the list item of an open fence means.
-enum EarlyExit {
+/// Where an open fence ends.
+enum FenceEnd {
     /// The code goes on up to the closing fence on this line.
     ClosedAt(usize),
     /// The code goes on up to the end of the input.
     Unclosed,
-    /// The fence ends together with its list item.
+    /// The fence ends together with its list item, before the current line.
     EndsWithItem,
 }
 
@@ -144,48 +151,24 @@ impl<'a> Scanner<'a, '_> {
         let mut cursor = LineCursor::new(line.content(self.input));
         let matched = self.match_containers(&mut cursor);
 
-        if let Leaf::Fence(fence) = &mut self.leaf {
-            if matched == self.containers.len() {
-                fence.code.end = line.end;
-                let (indent, rest) = cursor.peek();
-                if indent < CODE_INDENT && is_fence_close(rest, fence.fence_char, fence.fence_len) {
-                    fence.code.closed = true;
-                    trim_line_ending(&mut fence.code.content);
-                    self.end_fence();
-                } else {
-                    cursor.skip_columns(fence.indent);
-                    cursor.append_remaining_to(&mut fence.code.content);
-                    let line_ending = self.input.get(line.content_end..line.end);
-                    fence.code.content.push_str(line_ending.unwrap_or(""));
-                }
+        if let Leaf::Fence(fence) = &self.leaf {
+            let (indent, rest) = cursor.peek();
+            let end = if matched < self.containers.len() {
+                self.resolve_early_exit(fence, index)
+            } else if indent >= CODE_INDENT
+                || !is_fence_close(rest, fence.fence_char, fence.fence_len)
+            {
                 return index + 1;
-            }
-
-            // The line left the list item or blockquote that holds the fence.
-            let exit = resolve_early_exit(fence, &self.fence_lines, index, self.complete);
-            let code_end = match exit {
-                EarlyExit::ClosedAt(closing_index) => closing_index,
-                EarlyExit::Unclosed => self.lines.len(),
-                EarlyExit::EndsWithItem => index,
+            } else if fence.opens_top_level && cursor.column + indent > MAX_TOP_LEVEL_INDENT {
+                self.resolve_deep_closing_fence(fence, index)
+            } else {
+                FenceEnd::ClosedAt(index)
             };
-            if !matches!(exit, EarlyExit::EndsWithItem) {
-                let code_lines = self.lines.get(fence.line_index + 1..code_end);
-                fence.code.content =
-                    dedent_lines(self.input, code_lines.unwrap_or(&[]), fence.column);
-            }
-            if matches!(exit, EarlyExit::Unclosed) {
-                fence.code.end = self.input.len();
-                return code_end;
-            }
-            fence.code.closed = true;
-            trim_line_ending(&mut fence.code.content);
-            if let EarlyExit::ClosedAt(closing_index) = exit {
+            let next_index = self.finish_fence(&end, index);
+            if !matches!(end, FenceEnd::EndsWithItem) {
                 // The list item stays open: the text after the fence may well continue it.
-                fence.code.end = self.lines.get(closing_index).map_or(line.end, |l| l.end);
-                self.end_fence();
-                return closing_index + 1;
+                return next_index;
             }
-            self.end_fence();
         }
 
         self.open_blocks(index, line, cursor, matched);
@@ -265,7 +248,6 @@ impl<'a> Scanner<'a, '_> {
                 let fence = OpenFence {
                     fence_char,
                     fence_len,
-                    indent,
                     in_blockquote,
                     line_index,
                     column: cursor.column + indent,
@@ -335,11 +317,123 @@ impl<'a> Scanner<'a, '_> {
         self.containers.len()
     }
 
-    fn end_fence(&mut self) {
+    /// Ends the open fence, if there is one, and returns the index of the first line after it.
+    /// `index` is the line that is being scanned.
+    fn finish_fence(&mut self, end: &FenceEnd, index: usize) -> usize {
+        let (code_end, next_index) = match *end {
+            FenceEnd::ClosedAt(closing_index) => (closing_index, closing_index + 1),
+            FenceEnd::Unclosed => (self.lines.len(), self.lines.len()),
+            FenceEnd::EndsWithItem => (index, index),
+        };
         if let Leaf::Fence(fence) = std::mem::replace(&mut self.leaf, Leaf::Other)
             && !fence.in_blockquote
         {
-            self.blocks.push(fence.code);
+            let mut code = fence.code;
+            let code_lines = self.lines.get(fence.line_index + 1..code_end);
+            code.content = dedent_lines(self.input, code_lines.unwrap_or(&[]), fence.column);
+            code.closed = !matches!(end, FenceEnd::Unclosed);
+            if code.closed {
+                trim_line_ending(&mut code.content);
+            }
+            if let Some(last_line) = self.lines.get(next_index - 1) {
+                code.end = last_line.end;
+            }
+            self.blocks.push(code);
+        }
+        next_index
+    }
+
+    /// Returns `true` if all lines between the opening fence and the line `index` are blank.
+    fn has_no_code_before(&self, fence: &OpenFence<'_>, index: usize) -> bool {
+        self.lines
+            .get(fence.line_index + 1..index)
+            .unwrap_or(&[])
+            .iter()
+            .all(|line| is_blank(line.content(self.input)))
+    }
+
+    /// Finds the next line, from `index` on, that tells whether `fence` is still open there: a
+    /// bare fence closes it, and one with an info string opens another file.
+    fn next_fence_line(&self, fence: &OpenFence<'_>, index: usize) -> Option<&FenceLine> {
+        // A nested fence is deeper than a top-level one, and so may be its closing fence.
+        let max_column = fence.column.max(MAX_TOP_LEVEL_INDENT);
+        // Without any code so far, ending the block would leave an empty file, so a fence with
+        // an info string counts as part of the code.
+        let only_bare = fence.opens_top_level && self.has_no_code_before(fence, index);
+        let first = self
+            .fence_lines
+            .partition_point(|candidate| candidate.line_index < index);
+        self.fence_lines.iter().skip(first).find(|candidate| {
+            candidate.fence_char == fence.fence_char
+                && candidate.fence_len >= fence.fence_len
+                && candidate.column <= max_column
+                && (candidate.bare || !only_bare)
+        })
+    }
+
+    /// Decides what happens to `fence` at the line `index`, a closing fence that is too deep to
+    /// close a top-level block.
+    ///
+    /// If a bare fence at the usual depth comes next, that one is the closing fence, and this
+    /// line ends a code block inside a Markdown file. Otherwise it is the closing fence, only
+    /// indented too far.
+    fn resolve_deep_closing_fence(&self, fence: &OpenFence<'_>, index: usize) -> FenceEnd {
+        match self.next_fence_line(fence, index) {
+            Some(next) if next.bare => FenceEnd::ClosedAt(next.line_index),
+            None if !self.complete => FenceEnd::Unclosed,
+            _ => FenceEnd::ClosedAt(index),
+        }
+    }
+
+    /// Decides what happens to `fence` at the line `index`, which left the fence's list item.
+    ///
+    /// The next fence line that could close `fence` tells the cases apart. A bare one is the
+    /// closing fence, and the code before it was just not indented. One with an info string
+    /// opens another file, so `fence` was never closed.
+    fn resolve_early_exit(&self, fence: &OpenFence<'_>, index: usize) -> FenceEnd {
+        if fence.in_blockquote {
+            return FenceEnd::EndsWithItem;
+        }
+        let Some(next) = self.next_fence_line(fence, index) else {
+            if !self.complete {
+                return FenceEnd::Unclosed;
+            }
+            let goes_on = if self.has_no_code_before(fence, index) {
+                // A list item that only mentions `~~~` must not take the rest of the reply.
+                fence.opens_top_level
+            } else {
+                // Text right below the code is more likely a cut off script than prose after a
+                // forgotten closing fence, which a blank line normally separates.
+                self.lines
+                    .get(index - 1)
+                    .is_some_and(|line| !is_blank(line.content(self.input)))
+            };
+            return if goes_on {
+                FenceEnd::Unclosed
+            } else {
+                FenceEnd::EndsWithItem
+            };
+        };
+        if !next.bare {
+            return FenceEnd::EndsWithItem;
+        }
+
+        // Two bare top-level fences in a row are a block of their own. A nested fence that was
+        // never closed must not take the first of them.
+        let after_next = self
+            .fence_lines
+            .partition_point(|line| line.line_index <= next.line_index);
+        let starts_own_block = !fence.opens_top_level
+            && next.column <= MAX_TOP_LEVEL_INDENT
+            && self.fence_lines.get(after_next).is_some_and(|after| {
+                after.bare
+                    && after.fence_char == next.fence_char
+                    && after.column <= MAX_TOP_LEVEL_INDENT
+            });
+        if starts_own_block {
+            FenceEnd::EndsWithItem
+        } else {
+            FenceEnd::ClosedAt(next.line_index)
         }
     }
 }
@@ -361,70 +455,6 @@ fn find_fence_lines(input: &str, lines: &[LineSpan]) -> Vec<FenceLine> {
             })
         })
         .collect()
-}
-
-/// Decides what happens to `fence` at the line `index`, which left the fence's list item.
-///
-/// The next fence line that could close `fence` tells the cases apart. A bare one is the
-/// closing fence, and the code before it was just not indented. One with an info string opens
-/// another file, so `fence` was never closed.
-fn resolve_early_exit(
-    fence: &OpenFence<'_>,
-    fence_lines: &[FenceLine],
-    index: usize,
-    complete: bool,
-) -> EarlyExit {
-    if fence.in_blockquote {
-        return EarlyExit::EndsWithItem;
-    }
-    // A nested fence is deeper than a top-level one, and so may be its closing fence.
-    let max_column = fence.column.max(MAX_TOP_LEVEL_INDENT);
-    let first = fence_lines.partition_point(|candidate| candidate.line_index < index);
-    let mut following = fence_lines.iter().skip(first).filter(|candidate| {
-        candidate.fence_char == fence.fence_char
-            && candidate.fence_len >= fence.fence_len
-            && candidate.column <= max_column
-    });
-
-    // With no code inside the list item, all of the code is at column 0. Ending the block here
-    // would leave an empty file, so a fence with an info string counts as part of the code.
-    let has_no_code = fence.code.content.trim().is_empty();
-    let next = if has_no_code && fence.opens_top_level {
-        following.find(|candidate| candidate.bare)
-    } else {
-        following.next()
-    };
-
-    let Some(next) = next else {
-        // Text right below the code is more likely a cut off script than prose after a
-        // forgotten closing fence, which a blank line normally separates.
-        let last_line = fence.code.content.lines().next_back().unwrap_or("");
-        return if !complete || has_no_code || !last_line.trim().is_empty() {
-            EarlyExit::Unclosed
-        } else {
-            EarlyExit::EndsWithItem
-        };
-    };
-    if !next.bare {
-        return EarlyExit::EndsWithItem;
-    }
-
-    // Two bare top-level fences in a row are a block of their own. A nested fence that was
-    // never closed must not take the first of them.
-    let starts_own_block = !fence.opens_top_level
-        && next.column <= MAX_TOP_LEVEL_INDENT
-        && fence_lines
-            .get(fence_lines.partition_point(|line| line.line_index <= next.line_index))
-            .is_some_and(|after| {
-                after.bare
-                    && after.fence_char == next.fence_char
-                    && after.column <= MAX_TOP_LEVEL_INDENT
-            });
-    if starts_own_block {
-        EarlyExit::EndsWithItem
-    } else {
-        EarlyExit::ClosedAt(next.line_index)
-    }
 }
 
 /// Joins `lines` without the indentation that all non-blank ones share, up to `max_columns`.
@@ -549,9 +579,12 @@ impl<'a> LineCursor<'a> {
         marker_len + spacing
     }
 
-    /// Appends the unread text, expanding a partly consumed tab to spaces.
+    /// Appends the unread text. A partly consumed tab is kept as a tab, because spaces in its
+    /// place would break a Makefile.
     fn append_remaining_to(&self, out: &mut String) {
-        out.extend(std::iter::repeat_n(' ', self.pending_tab_columns));
+        if self.pending_tab_columns > 0 {
+            out.push('\t');
+        }
         out.push_str(self.line.get(self.offset..).unwrap_or(""));
     }
 }
