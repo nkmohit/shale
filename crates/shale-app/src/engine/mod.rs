@@ -20,6 +20,7 @@ mod models;
 mod providers;
 mod quick_ask;
 mod scheduler;
+mod secret_upgrade;
 mod settings;
 mod streaming;
 mod titles;
@@ -36,7 +37,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use shale_core::{
@@ -224,6 +225,8 @@ pub struct EngineHandle {
     shutdown_token: CancellationToken,
     engine_loop_handle: Option<tokio::task::JoinHandle<()>>,
     runtime: Option<Runtime>,
+    state: Weak<EngineState>,
+    runtime_handle: RuntimeHandle,
 }
 
 impl EngineHandle {
@@ -534,6 +537,8 @@ impl ShaleEngine {
             shutdown_token: shutdown,
             engine_loop_handle: Some(engine_loop_handle),
             runtime: None,
+            state: Arc::downgrade(&state),
+            runtime_handle: rt.clone(),
         };
         (handle, event_rx)
     }
