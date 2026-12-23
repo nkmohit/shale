@@ -15,7 +15,7 @@ use gpui_kit::{
 use shale_core::{AppCommand, McpServerStatus, ReasoningEffort, Role};
 
 use crate::motion::{INSPECTOR_COLLAPSED_WIDTH, INSPECTOR_EXPANDED_WIDTH, panel_spring};
-use crate::state::{ShaleUiState, format_branch_preview};
+use crate::state::{DeleteTarget, ShaleUiState, format_branch_preview};
 use crate::theme::{ShalePalette, format_number, format_usd, tabular_mono_features};
 use crate::views::ShaleRootView;
 
@@ -588,6 +588,7 @@ impl ShaleRootView {
                 let folder_id_toggle = folder.id.clone();
                 let folder_id_reindex = folder.id.clone();
                 let folder_id_remove = folder.id.clone();
+                let folder_name = folder.name.clone();
                 let label = format!("{}/", folder.name);
                 let count_label = format!("{} indexed", folder.indexed_files);
                 sec = sec.child(
@@ -657,14 +658,15 @@ impl ShaleRootView {
                                     .icon(IconName::Delete)
                                     .accessibility_label(format!("Remove folder {idx}"))
                                     .tooltip("Remove folder")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.state
-                                            .knowledge_folders
-                                            .retain(|f| f.id != folder_id_remove);
-                                        this.emit_command(AppCommand::RemoveKnowledgeFolder {
-                                            folder_id: folder_id_remove.clone(),
-                                        });
-                                        cx.notify();
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.request_delete(
+                                            DeleteTarget::KnowledgeFolder {
+                                                folder_id: folder_id_remove.clone(),
+                                            },
+                                            folder_name.clone(),
+                                            window,
+                                            cx,
+                                        );
                                     })),
                                 )
                                 .child(

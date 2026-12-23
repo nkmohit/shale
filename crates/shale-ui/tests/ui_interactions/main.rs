@@ -36,6 +36,7 @@ mod artifact_pane;
 mod chat;
 mod composer;
 mod cost_and_inspector;
+mod delete_confirm;
 mod helpers;
 mod layout_and_chrome;
 mod overlays;

@@ -219,6 +219,21 @@ fn conversation_tree_roundtrip_branching_and_fork_preservation() {
         Some(a1_id)
     );
 
+    // The SQL branch count agrees with the in-memory tree, and unknown conversations have none.
+    let expected_branches = store.load_tree(conv_id).unwrap().branch_count();
+    assert!(expected_branches > 1);
+    assert_eq!(
+        store.count_conversation_branches(conv_id).unwrap(),
+        expected_branches
+    );
+    assert_eq!(store.count_conversation_branches(fork_id).unwrap(), 1);
+    assert_eq!(
+        store
+            .count_conversation_branches(ConversationId::new())
+            .unwrap(),
+        0
+    );
+
     // Deleting the branching conversation cascades cleanly with FK ON.
     assert!(store.delete_conversation(conv_id).unwrap());
     assert!(!store.delete_conversation(conv_id).unwrap());

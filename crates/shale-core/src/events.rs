@@ -551,6 +551,9 @@ pub enum AppCommand {
     },
     /// Permanently deletes a conversation and all of its branches.
     DeleteConversation { conversation_id: ConversationId },
+    /// Counts the branches of a conversation without loading it, so the delete confirmation can
+    /// say what would be lost. Answered by [`CoreEvent::ConversationBranchesCounted`].
+    CountConversationBranches { conversation_id: ConversationId },
     /// Pins or unpins a conversation at the top of the sidebar.
     PinConversation {
         conversation_id: ConversationId,
@@ -747,6 +750,11 @@ pub enum CoreEvent {
     ConversationSummaryUpdated { summary: ConversationSummary },
     /// A conversation was removed from storage.
     ConversationDeleted { conversation_id: ConversationId },
+    /// Answer to [`AppCommand::CountConversationBranches`].
+    ConversationBranchesCounted {
+        conversation_id: ConversationId,
+        branch_count: usize,
+    },
     /// A new message node was inserted into the active or background conversation.
     MessageAdded {
         conversation_id: ConversationId,
