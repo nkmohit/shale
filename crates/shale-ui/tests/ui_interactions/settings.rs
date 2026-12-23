@@ -653,6 +653,75 @@ fn import_that_adds_messages_to_the_open_conversation_reloads_it(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+fn reload_after_import_keeps_the_edit_the_draft_and_a_pending_click(cx: &mut TestAppContext) {
+    let state = demo_showcase_state();
+    let tree = state.active_tree.clone().unwrap();
+    let open_id = tree.conversation().id;
+    let clicked_id = shale_core::ConversationId::new();
+    let (handle, view, commands) = mount_window(cx, state);
+    let merged_into_open_chat = || CoreEvent::ImportCompleted {
+        summary: shale_core::ImportSummary {
+            format: "Shale JSON".into(),
+            conversations_imported: 0,
+            messages_imported: 0,
+            merged_conversations: vec![open_id],
+            messages_merged: 1,
+            skipped: 0,
+            warnings: vec![],
+        },
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press(&mod_shortcut("e"), cx);
+        let editing_id = view.read(cx).state().editing_message_id;
+        assert!(editing_id.is_some());
+        let input = view.read(cx).composer_input().clone();
+        input.update(cx, |s, cx| s.set_value("unsent edit", window, cx));
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(merged_into_open_chat(), window, cx);
+            let reloaded = CoreEvent::ConversationLoaded {
+                tree: Box::new(tree.clone()),
+            };
+            v.apply_core_event(reloaded, window, cx);
+        });
+        assert_eq!(view.read(cx).state().editing_message_id, editing_id);
+        assert_eq!(input.read(cx).value().as_ref(), "unsent edit");
+
+        // Another chat was clicked and is still loading: a reload would replace it.
+        commands.lock().unwrap().clear();
+        view.update(cx, |v, cx| {
+            v.state_mut().pending_conversation_id = Some(clicked_id);
+            v.apply_core_event(merged_into_open_chat(), window, cx);
+        });
+        assert_eq!(
+            view.read(cx).state().pending_conversation_id,
+            Some(clicked_id)
+        );
+        assert!(
+            !commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::SelectConversation { .. }))
+        );
+
+        // An edit belongs to its chat and ends when another one opens.
+        let other = shale_core::ConversationTree::new(shale_core::Conversation::new("Other"));
+        view.update(cx, |v, cx| {
+            v.state_mut().pending_conversation_id = Some(other.conversation().id);
+            let opened = CoreEvent::ConversationLoaded {
+                tree: Box::new(other),
+            };
+            v.apply_core_event(opened, window, cx);
+        });
+        assert_eq!(view.read(cx).state().editing_message_id, None);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn settings_general_update_available_banner_and_error_status(cx: &mut TestAppContext) {
     let mut state = demo_showcase_state();
     state.mode = AppMode::Settings;

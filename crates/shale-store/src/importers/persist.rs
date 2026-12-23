@@ -3,7 +3,9 @@
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::OptionalExtension;
-use shale_core::{ConversationId, ConversationTree, Message, MessageId, MessageStatus};
+use shale_core::{
+    Conversation, ConversationId, ConversationTree, Message, MessageId, MessageStatus,
+};
 
 use crate::error::StoreResult;
 use crate::repo::{
@@ -13,22 +15,71 @@ use crate::repo::{
 use super::common::{derive_uuid, format_namespace};
 use super::types::{ImportReport, ImportSourceFormat};
 
+/// What happened to entries that were not simply added, counted so that the user gets
+/// one line for each kind instead of one for each entry.
+#[derive(Default)]
+pub(super) struct PersistNotes {
+    already_stored: u64,
+    cancelled: u64,
+    differing: u64,
+}
+
+impl PersistNotes {
+    pub(super) fn add_to(&self, report: &mut ImportReport) {
+        let counted = |count: u64, one: &str, many: &str| {
+            format!("{count} {}", if count == 1 { one } else { many })
+        };
+        if self.already_stored > 0 {
+            report.push_leading_warning(format!(
+                "skipped {}: already in Shale, with nothing new in the file",
+                counted(self.already_stored, "chat", "chats")
+            ));
+        }
+        if self.differing > 0 {
+            report.push_leading_warning(format!(
+                "kept the stored text of {} that the file has in another version; a reply that \
+                 was cut off when it was first imported stays cut off",
+                counted(self.differing, "message", "messages")
+            ));
+        }
+        if self.cancelled > 0 {
+            report.push_leading_warning(format!(
+                "{} cut off in the file, because the export was made during generation; \
+                 imported as cancelled",
+                counted(self.cancelled, "reply is", "replies are")
+            ));
+        }
+    }
+}
+
+/// Conversation title for a warning, shortened because a file can hold any length.
+fn quoted_title(conv: &Conversation) -> String {
+    const MAX_TITLE_CHARS: usize = 60;
+    let mut title: String = conv.title.chars().take(MAX_TITLE_CHARS).collect();
+    if conv.title.chars().nth(MAX_TITLE_CHARS).is_some() {
+        title.push('…');
+    }
+    format!("\"{title}\"")
+}
+
 pub(super) fn persist_tree_tx(
     tx: &rusqlite::Transaction<'_>,
     format: ImportSourceFormat,
     mut tree: ConversationTree,
     skip_existing: bool,
     report: &mut ImportReport,
+    notes: &mut PersistNotes,
 ) -> StoreResult<()> {
-    cancel_in_progress_messages(&mut tree);
+    let cancelled = cancel_in_progress_messages(&mut tree);
     let orig_conv_id = tree.conversation().id;
     let exists = conversation_exists_tx(tx, orig_conv_id)?;
     let needs_remap = if exists {
         if skip_existing {
             if format == ImportSourceFormat::ShaleJson {
-                return merge_new_messages_tx(tx, &tree, report);
+                return merge_new_messages_tx(tx, &tree, &cancelled, report, notes);
             }
             report.skipped += 1;
+            notes.already_stored += 1;
             return Ok(());
         }
         true
@@ -61,8 +112,8 @@ pub(super) fn persist_tree_tx(
         if folder_exists.is_none() {
             conv.folder_id = None;
             report.push_warning(format!(
-                "cleared missing folder_id {folder_id} on imported conversation {}",
-                conv.id
+                "chat {} was imported without a folder: its folder_id does not exist here",
+                quoted_title(&conv)
             ));
         }
     }
@@ -77,24 +128,27 @@ pub(super) fn persist_tree_tx(
 
     report.conversations_imported += 1;
     report.messages_imported += messages.len() as u64;
+    notes.cancelled += cancelled.len() as u64;
     Ok(())
 }
 
-/// Marks messages that were still being generated at export time as cancelled.
+/// Marks messages that were still being generated at export time as cancelled, and
+/// returns their IDs.
 ///
 /// No stream will ever finish them here, and the UI would show the conversation as
 /// generating until the next start.
-fn cancel_in_progress_messages(tree: &mut ConversationTree) {
-    let in_progress: Vec<MessageId> = tree
+fn cancel_in_progress_messages(tree: &mut ConversationTree) -> HashSet<MessageId> {
+    let in_progress: HashSet<MessageId> = tree
         .all_messages()
         .filter(|m| m.status.is_in_progress())
         .map(|m| m.id)
         .collect();
-    for id in in_progress {
+    for &id in &in_progress {
         if let Some(msg) = tree.get_mut(id) {
             msg.status = MessageStatus::Cancelled;
         }
     }
+    in_progress
 }
 
 fn message_exists_tx(tx: &rusqlite::Transaction<'_>, id: MessageId) -> StoreResult<bool> {
@@ -113,30 +167,60 @@ fn message_exists_tx(tx: &rusqlite::Transaction<'_>, id: MessageId) -> StoreResu
 fn merge_new_messages_tx(
     tx: &rusqlite::Transaction<'_>,
     tree: &ConversationTree,
+    cancelled: &HashSet<MessageId>,
     report: &mut ImportReport,
+    notes: &mut PersistNotes,
 ) -> StoreResult<()> {
     let conv = tree.conversation();
-    let stored: HashSet<String> = tx
-        .prepare_cached("SELECT id FROM messages WHERE conversation_id = ?1")?
-        .query_map([conv.id.to_string()], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
+    let mut stored: HashSet<MessageId> = HashSet::new();
+    let mut has_stored_messages = false;
+    let mut differing = 0;
+    let mut statement =
+        tx.prepare_cached("SELECT id, content FROM messages WHERE conversation_id = ?1")?;
+    let mut rows = statement.query([conv.id.to_string()])?;
+    while let Some(row) = rows.next()? {
+        has_stored_messages = true;
+        let Ok(id) = row.get::<_, String>(0)?.parse::<MessageId>() else {
+            continue;
+        };
+        if let Some(message) = tree.get(id) {
+            // Borrowed from the row, so a long conversation is not copied.
+            if row.get_ref(1)?.as_bytes().ok() != Some(message.content.as_bytes()) {
+                differing += 1;
+            }
+            stored.insert(id);
+        }
+    }
+
+    // An earlier import that found these IDs in use stored this conversation under
+    // new message IDs. Its messages cannot be matched up, so merging would add the
+    // whole history again, even after the other conversation was deleted.
+    if has_stored_messages && stored.is_empty() {
+        report.skipped += 1;
+        report.push_warning(format!(
+            "skipped chat {}: it is already in Shale, but under different message ids, so its \
+             history would be duplicated",
+            quoted_title(conv)
+        ));
+        return Ok(());
+    }
     let mut new_messages: Vec<&Message> = tree
         .all_messages()
-        .filter(|m| !stored.contains(&m.id.to_string()))
+        .filter(|m| !stored.contains(&m.id))
         .collect();
     if new_messages.is_empty() {
         report.skipped += 1;
+        notes.already_stored += 1;
+        notes.differing += differing;
         return Ok(());
     }
-    // An earlier import that found these IDs in use stored this conversation under
-    // new message IDs. Its messages cannot be matched up, so merging would duplicate
-    // them or attach replies to another conversation.
+    // Replies must never be attached to another conversation.
     for msg in &new_messages {
         if message_exists_tx(tx, msg.id)? {
             report.skipped += 1;
             report.push_warning(format!(
-                "skipped existing conversation {}: its message ids are used by another conversation",
-                conv.id
+                "skipped chat {}: its message ids are used by another chat",
+                quoted_title(conv)
             ));
             return Ok(());
         }
@@ -149,6 +233,11 @@ fn merge_new_messages_tx(
     advance_conversation_tx(tx, conv)?;
 
     report.messages_merged += new_messages.len() as u64;
+    notes.differing += differing;
+    notes.cancelled += new_messages
+        .iter()
+        .filter(|m| cancelled.contains(&m.id))
+        .count() as u64;
     if !report.merged_conversations.contains(&conv.id) {
         report.merged_conversations.push(conv.id);
     }

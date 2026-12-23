@@ -18,6 +18,21 @@ pub const MAX_IMPORT_BYTES: usize = 128 * 1024 * 1024;
 /// same limit, so every file it produces can be imported.
 pub const MAX_SHALE_JSON_IMPORT_BYTES: usize = 1024 * 1024 * 1024;
 
+/// Upper bound on the structure of a Shale JSON export: one per value, and four per
+/// list or object.
+///
+/// Large exports are large because of text. A file made of tiny lists instead takes
+/// up to a hundred times its size in memory, so the byte limit alone does not
+/// protect against it. This many values need at most about 1.5 GiB, while a plain
+/// message counts around 40, so [`MAX_IMPORT_MESSAGES`] of them still fit.
+pub(super) const MAX_SHALE_JSON_STRUCTURE: usize = 10_000_000;
+
+/// Upper bound on one string in a Shale JSON export (64 MiB).
+///
+/// Saving a message copies its text several times and indexes it in one step. The
+/// longest strings that Shale writes are 20 MiB images, about 27 MiB as base64.
+pub(super) const MAX_SHALE_JSON_STRING_BYTES: usize = 64 * 1024 * 1024;
+
 /// Hard upper bound on total messages imported in a single import run (200,000).
 pub const MAX_IMPORT_MESSAGES: usize = 200_000;
 
@@ -179,6 +194,12 @@ impl ImportReport {
             self.warnings
                 .push("additional warnings omitted (limit reached)".to_owned());
         }
+    }
+
+    /// Adds a remark about the whole import in front of the warnings about single
+    /// entries, because only the first few are shown.
+    pub(super) fn push_leading_warning(&mut self, msg: String) {
+        self.warnings.insert(0, msg);
     }
 
     /// Human-readable one-line summary of the import run.

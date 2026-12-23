@@ -5293,10 +5293,7 @@ impl ShaleRootView {
                     div()
                         .id("settings-import-summary")
                         .test_support()
-                        .aria_label(format!(
-                            "Imported {} conversations",
-                            summary.conversations_imported
-                        ))
+                        .aria_label(import_summary_text(&summary))
                         .px(px(10.))
                         .py(px(6.))
                         .rounded(px(6.))
@@ -5520,6 +5517,13 @@ fn import_summary_text(summary: &shale_core::ImportSummary) -> String {
             ", merged {} new messages into existing chats",
             summary.messages_merged
         ));
+    }
+    if summary.skipped > 0 {
+        text.push_str(&format!(", skipped {}", summary.skipped));
+    }
+    if let Some(details) = summary.details() {
+        text.push('\n');
+        text.push_str(&details);
     }
     text
 }
@@ -5751,4 +5755,32 @@ fn theme_preview_tile(
                         }),
                 ),
         )
+}
+
+#[cfg(test)]
+mod import_summary_tests {
+    use super::import_summary_text;
+
+    #[test]
+    fn import_summary_says_why_entries_were_skipped() {
+        let mut summary = shale_core::ImportSummary {
+            format: "Shale JSON".into(),
+            conversations_imported: 0,
+            messages_imported: 0,
+            merged_conversations: vec![],
+            messages_merged: 0,
+            skipped: 1,
+            warnings: vec!["skipped chat \"A\":\n its message ids are used".into()],
+        };
+        assert_eq!(
+            import_summary_text(&summary),
+            "Imported 0 chats (0 messages) from Shale JSON, skipped 1\n\
+             • skipped chat \"A\": its message ids are used"
+        );
+
+        summary.warnings = vec!["é".repeat(500); 6];
+        let text = import_summary_text(&summary);
+        assert!(text.ends_with("• and 2 more"));
+        assert!(text.chars().count() < 1_100);
+    }
 }

@@ -29,6 +29,7 @@ mod persist;
 mod shale;
 mod types;
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -42,13 +43,13 @@ use crate::import_chatgpt::import_chatgpt_in_tx;
 use chatbox::parse_chatbox;
 use cherry::parse_cherry_studio;
 use claude::parse_claude;
-use common::{check_json_depth, strip_utf8_bom, trim_leading_ws};
+use common::{JsonLimits, check_json_depth, check_json_limits, strip_utf8_bom, trim_leading_ws};
 use jsonl::parse_jsonl;
 use markdown::parse_markdown;
 pub(crate) use markdown::update_fence_state;
 use materialize::materialize_conversation;
 use openwebui::parse_open_webui;
-use persist::persist_tree_tx;
+use persist::{PersistNotes, persist_tree_tx};
 use shale::parse_shale_json;
 
 pub use detect::detect_import_format;
@@ -146,7 +147,7 @@ pub fn import_auto<'a>(
             }
             let file = File::open(path)?;
             let bytes = read_input_bounded(file, max_bytes, &options)?;
-            import_bytes(store, &bytes, &options, max_depth, max_messages)
+            import_bytes(store, Cow::Owned(bytes), &options, max_depth, max_messages)
         }
         ImportInput::Bytes(bytes) => {
             let max_bytes = if bytes.len() > max_bytes {
@@ -160,11 +161,17 @@ pub fn import_auto<'a>(
                     bytes.len()
                 )));
             }
-            import_bytes(store, bytes, &options, max_depth, max_messages)
+            import_bytes(
+                store,
+                Cow::Borrowed(bytes),
+                &options,
+                max_depth,
+                max_messages,
+            )
         }
         ImportInput::Reader(reader) => {
             let bytes = read_input_bounded(reader, max_bytes, &options)?;
-            import_bytes(store, &bytes, &options, max_depth, max_messages)
+            import_bytes(store, Cow::Owned(bytes), &options, max_depth, max_messages)
         }
     }
 }
@@ -241,6 +248,28 @@ fn read_more_bounded<R: Read>(
         )));
     }
     Ok(buf)
+}
+
+/// Compacts the full-text index after an import.
+///
+/// The imported messages are already saved and searchable, and the next import tries
+/// again, so a failure here must not be reported as a failed import.
+fn optimize_search_index(store: &Store) {
+    if let Err(err) = store.optimize_fts() {
+        tracing::warn!(error = %err, "could not optimize the search index after an import");
+    }
+}
+
+/// Returns the reason why a Shale JSON export could not be imported again, if any.
+pub(crate) fn shale_json_import_obstacle(json: &str, message_count: usize) -> Option<String> {
+    if message_count > MAX_IMPORT_MESSAGES {
+        return Some(format!(
+            "it has more than the maximum of {MAX_IMPORT_MESSAGES} messages"
+        ));
+    }
+    // `serde_json` stops one level before `MAX_IMPORT_JSON_DEPTH`.
+    let limits = JsonLimits::shale_json(MAX_IMPORT_JSON_DEPTH - 1);
+    check_json_limits(json.as_bytes(), &limits).err()
 }
 
 fn import_directory(
@@ -320,36 +349,47 @@ fn import_directory(
     })?;
 
     if report.messages_imported > 0 && options.optimize_fts {
-        store.optimize_fts()?;
+        optimize_search_index(store);
     }
     Ok(report)
 }
 
 fn import_bytes(
     store: &Store,
-    raw_bytes: &[u8],
+    raw_bytes: Cow<'_, [u8]>,
     options: &ImportOptions,
     max_depth: usize,
     max_messages: usize,
 ) -> StoreResult<ImportReport> {
-    let bytes = strip_utf8_bom(raw_bytes);
+    let bytes = strip_utf8_bom(&raw_bytes);
     if trim_leading_ws(bytes).is_empty() {
         return Err(StoreError::Import("import input is empty".to_owned()));
     }
 
     let format = match options.format_override {
         Some(fmt) => fmt,
-        None => detect_import_format(bytes)?,
+        None => match detect_import_format(bytes) {
+            Ok(format) => format,
+            Err(err) => {
+                // A small file is parsed to detect its format, and that fails for deep
+                // nesting too. Name the real reason instead of calling it malformed.
+                if matches!(trim_leading_ws(bytes).first(), Some(b'{' | b'[')) {
+                    check_json_depth(bytes, max_depth)?;
+                }
+                return Err(err);
+            }
+        },
     };
 
-    if matches!(
+    if format == ImportSourceFormat::ShaleJson {
+        check_json_limits(bytes, &JsonLimits::shale_json(max_depth)).map_err(StoreError::Import)?;
+    } else if matches!(
         format,
         ImportSourceFormat::ChatGpt
             | ImportSourceFormat::Claude
             | ImportSourceFormat::CherryStudio
             | ImportSourceFormat::Chatbox
             | ImportSourceFormat::OpenWebUi
-            | ImportSourceFormat::ShaleJson
             | ImportSourceFormat::Jsonl
     ) {
         check_json_depth(bytes, max_depth)?;
@@ -368,7 +408,7 @@ fn import_bytes(
             Ok(report)
         })?;
         if report.messages_imported > 0 && options.optimize_fts {
-            store.optimize_fts()?;
+            optimize_search_index(store);
         }
         return Ok(report);
     }
@@ -391,6 +431,9 @@ fn import_bytes(
         }
         ImportSourceFormat::ChatGpt => Vec::new(),
     };
+    // The parsed conversations own their text. A file can be 1 GiB, so do not keep it
+    // while they are saved.
+    drop(raw_bytes);
 
     let mut trees: Vec<ConversationTree> = Vec::with_capacity(parsed_conversations.len());
     let mut cumulative_messages: usize = 0;
@@ -415,6 +458,10 @@ fn import_bytes(
     const IMPORT_TX_BATCH_CONVERSATIONS: usize = 32;
     const IMPORT_TX_BATCH_MESSAGES: usize = 500;
 
+    // Shale exports can add to conversations that already exist, so they are saved all
+    // or nothing: a failed import never leaves an existing conversation changed.
+    let single_transaction = format == ImportSourceFormat::ShaleJson;
+    let mut notes = PersistNotes::default();
     let mut iter = trees.into_iter().peekable();
     while iter.peek().is_some() {
         let mut batch = Vec::new();
@@ -422,23 +469,114 @@ fn import_bytes(
         for tree in iter.by_ref() {
             batch_messages = batch_messages.saturating_add(tree.len());
             batch.push(tree);
-            if batch.len() >= IMPORT_TX_BATCH_CONVERSATIONS
-                || batch_messages >= IMPORT_TX_BATCH_MESSAGES
+            if !single_transaction
+                && (batch.len() >= IMPORT_TX_BATCH_CONVERSATIONS
+                    || batch_messages >= IMPORT_TX_BATCH_MESSAGES)
             {
                 break;
             }
         }
         store.with_tx(|tx| {
             for tree in batch {
-                persist_tree_tx(tx, format, tree, options.skip_existing, &mut report)?;
+                persist_tree_tx(
+                    tx,
+                    format,
+                    tree,
+                    options.skip_existing,
+                    &mut report,
+                    &mut notes,
+                )?;
             }
             Ok(())
         })?;
     }
 
+    notes.add_to(&mut report);
+
     if report.messages_imported + report.messages_merged > 0 && options.optimize_fts {
-        store.optimize_fts()?;
+        optimize_search_index(store);
     }
 
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use shale_core::{Conversation, Message};
+
+    use super::*;
+    use crate::{MemorySecretStore, export_conversation_json};
+
+    #[test]
+    fn failed_index_optimization_does_not_fail_a_saved_import() {
+        let store = Store::open_in_memory(Arc::new(MemorySecretStore::new())).unwrap();
+        store
+            .with_conn(|conn| {
+                conn.execute_batch("DROP TRIGGER messages_fts_insert; DROP TABLE messages_fts")?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(store.optimize_fts().is_err());
+        let report = store
+            .import_auto("# T\n\n## User\nhello\n", ImportOptions::default())
+            .unwrap();
+        assert_eq!(report.messages_imported, 1);
+        assert_eq!(store.count_messages().unwrap(), 1);
+    }
+
+    #[test]
+    fn failed_shale_import_leaves_existing_conversations_unchanged() {
+        let store = Store::open_in_memory(Arc::new(MemorySecretStore::new())).unwrap();
+        let conversation = |text: &str| {
+            let conv = Conversation::new(text);
+            let message = Message::user(conv.id, None, text);
+            ConversationTree::from_messages(conv, vec![message]).unwrap()
+        };
+        let mut existing = conversation("stored");
+        let import = |json: &str| store.import_auto(json, ImportOptions::default());
+        import(&export_conversation_json(&existing).unwrap()).unwrap();
+        store
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER fail BEFORE INSERT ON messages WHEN NEW.content = 'fails'
+                     BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // The newer export comes first and the failure more than one batch later.
+        let id = existing.conversation().id;
+        let parent = existing.all_messages().next().map(|m| m.id);
+        existing
+            .insert_message(Message::user(id, parent, "newer"))
+            .unwrap();
+        let mut entries = vec![existing];
+        entries.extend((0..40).map(|n| conversation(&format!("chat {n}"))));
+        entries.push(conversation("fails"));
+        let exports: Vec<String> = entries
+            .iter()
+            .map(|tree| export_conversation_json(tree).unwrap())
+            .collect();
+        assert!(import(&format!("[{}]", exports.join(","))).is_err());
+
+        assert_eq!(store.count_messages().unwrap(), 1);
+        assert_eq!(store.list_conversations().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn json_limits_count_structure_and_string_bytes_outside_and_inside_strings() {
+        let limits = JsonLimits {
+            max_depth: 2,
+            max_structure: 9,
+            max_string_bytes: 6,
+        };
+        let check = |json: &str| check_json_limits(json.as_bytes(), &limits);
+        assert!(check(r#"[["[,[,\""],0]"#).is_ok());
+        assert!(check("[[0],0,0]").is_err());
+        assert!(check(r#"["1234567"]"#).unwrap_err().contains("6 bytes"));
+        assert!(check("[[[[").unwrap_err().contains("depth"));
+    }
 }

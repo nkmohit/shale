@@ -412,6 +412,37 @@ pub struct ImportSummary {
     pub warnings: Vec<String>,
 }
 
+impl ImportSummary {
+    /// Why entries were skipped or changed, for display below the summary: the first
+    /// few warnings, one per line, and how many more there are.
+    #[must_use]
+    pub fn details(&self) -> Option<String> {
+        const MAX_SHOWN: usize = 4;
+        const MAX_CHARS: usize = 240;
+        if self.warnings.is_empty() {
+            return None;
+        }
+        let mut lines: Vec<String> = self
+            .warnings
+            .iter()
+            .take(MAX_SHOWN)
+            .map(|warning| {
+                // Some warnings quote the file, which can hold line breaks or long text.
+                let line = warning.split_whitespace().collect::<Vec<_>>().join(" ");
+                match line.char_indices().nth(MAX_CHARS) {
+                    Some((end, _)) => format!("• {}…", &line[..end]),
+                    None => format!("• {line}"),
+                }
+            })
+            .collect();
+        let hidden = self.warnings.len().saturating_sub(MAX_SHOWN);
+        if hidden > 0 {
+            lines.push(format!("• and {hidden} more"));
+        }
+        Some(lines.join("\n"))
+    }
+}
+
 /// Live `@knowledge` passage preview hit returned for composer autocomplete.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KnowledgePreviewHit {

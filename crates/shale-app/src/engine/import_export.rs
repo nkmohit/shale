@@ -298,7 +298,7 @@ pub(super) async fn handle_import_auto(
     match res {
         Ok(Ok(Some(report))) => {
             state.clear_tree_cache();
-            let summary_text = report.summary();
+            let mut summary_text = report.summary();
             let summary = ImportSummary {
                 format: report.format.display_name().to_owned(),
                 conversations_imported: report.conversations_imported,
@@ -308,6 +308,10 @@ pub(super) async fn handle_import_auto(
                 skipped: report.skipped,
                 warnings: report.warnings,
             };
+            if let Some(details) = summary.details() {
+                summary_text.push('\n');
+                summary_text.push_str(&details);
+            }
             state.emit_conversations_loaded().await;
             state.emit_cost_summary().await;
             state.emit(CoreEvent::ImportCompleted { summary });
@@ -315,6 +319,10 @@ pub(super) async fn handle_import_auto(
         }
         Ok(Ok(None)) => {}
         Ok(Err(err)) => {
+            // Large imports are saved in batches, so earlier ones can be stored already.
+            state.clear_tree_cache();
+            state.emit_conversations_loaded().await;
+            state.emit_cost_summary().await;
             state.notify(NotificationLevel::Error, "Import Failed", format!("{err}"));
         }
         Err(err) => tracing::error!(error = %err, "import_auto task panicked"),

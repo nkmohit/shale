@@ -2774,7 +2774,15 @@ impl ShaleUiState {
                 let target_row = self.pending_scroll_message_id.take().and_then(|target_id| {
                     self.active_row_index(target_id).map(|ix| (target_id, ix))
                 });
-                self.editing_message_id = None;
+                // A reload of the open chat keeps the edit in the composer. Without its
+                // target, Send would append the text instead of branching.
+                self.editing_message_id = self.editing_message_id.filter(|&id| {
+                    !switched_conversation
+                        && self
+                            .active_tree
+                            .as_ref()
+                            .is_some_and(|tree| tree.get(id).is_some())
+                });
                 if let Some((target_id, row_ix)) = target_row {
                     self.highlighted_message_id = Some(target_id);
                     effect.scroll_to_row = Some(row_ix);
@@ -3434,11 +3442,13 @@ impl ShaleUiState {
                     Some((source_app, mcp_servers_imported, providers_imported));
             }
             CoreEvent::ImportCompleted { summary } => {
+                // The engine follows only the newest selection, so a reload must not
+                // replace a chat that was just clicked or is being created.
+                let creating = self.awaiting_new_conversation || self.pending_send.is_some();
                 effect.reload_conversation = self
-                    .active_tree
-                    .as_ref()
-                    .map(|tree| tree.conversation().id)
-                    .filter(|id| summary.merged_conversations.contains(id));
+                    .pending_conversation_id
+                    .or_else(|| self.active_tree.as_ref().map(|t| t.conversation().id))
+                    .filter(|id| !creating && summary.merged_conversations.contains(id));
                 self.last_import_summary = Some(summary);
             }
             CoreEvent::CostSummaryUpdated {

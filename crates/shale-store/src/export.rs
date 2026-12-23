@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use shale_core::{Conversation, ConversationTree, Message, MessageStatus, Role};
 
 use crate::error::{StoreError, StoreResult};
-use crate::importers::{MAX_SHALE_JSON_IMPORT_BYTES, update_fence_state};
+use crate::importers::{
+    MAX_SHALE_JSON_IMPORT_BYTES, shale_json_import_obstacle, update_fence_state,
+};
 
 /// Format marker written into JSON exports.
 pub const EXPORT_FORMAT: &str = "shale.conversation";
@@ -134,8 +136,9 @@ fn sorted_messages(tree: &ConversationTree) -> Vec<&Message> {
 /// Exports the full tree (every branch) as pretty-printed JSON.
 ///
 /// The output round-trips through [`parse_conversation_json`]. A conversation too
-/// large to import again is refused with [`StoreError::ExportTooLarge`], so an
-/// export never turns out to be unusable when it is needed.
+/// large to import again is refused with [`StoreError::ExportTooLarge`] or
+/// [`StoreError::ExportNotImportable`], so an export never turns out to be unusable
+/// when it is needed.
 pub fn export_conversation_json(tree: &ConversationTree) -> StoreResult<String> {
     let export = JsonExportRef {
         format: EXPORT_FORMAT,
@@ -145,6 +148,9 @@ pub fn export_conversation_json(tree: &ConversationTree) -> StoreResult<String> 
     };
     let json = serde_json::to_string_pretty(&export)?;
     ensure_importable_size(json.len(), MAX_SHALE_JSON_IMPORT_BYTES)?;
+    if let Some(reason) = shale_json_import_obstacle(&json, tree.len()) {
+        return Err(StoreError::ExportNotImportable { reason });
+    }
     Ok(json)
 }
 

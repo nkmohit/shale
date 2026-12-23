@@ -733,6 +733,38 @@ async fn tree_cache_invalidation_on_delete_folder_delete_and_import() {
     .await;
     assert_eq!(merged.current_active_path().len(), 3);
 
+    // An import can fail after some of its batches were saved, so a failure must drop
+    // cached trees and refresh the sidebar as well.
+    let loads_before = store.load_tree_call_count();
+    std::fs::write(&import_path, "{ broken").expect("write broken import file");
+    handle
+        .send(AppCommand::ImportAuto {
+            source_path: import_path.to_string_lossy().into_owned(),
+        })
+        .expect("import broken file");
+    let mut sidebar_refreshed = false;
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ConversationsLoaded { .. } => {
+            sidebar_refreshed = true;
+            None
+        }
+        CoreEvent::Notification { title, .. } if title == "Import Failed" => Some(()),
+        _ => None,
+    })
+    .await;
+    assert!(sidebar_refreshed);
+    handle
+        .send(AppCommand::SelectConversation {
+            conversation_id: imported_id,
+        })
+        .expect("select after failed import");
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } if tree.conversation().id == imported_id => Some(()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(store.load_tree_call_count(), loads_before + 1);
+
     handle.shutdown();
 }
 

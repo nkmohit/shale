@@ -146,7 +146,8 @@ fn messages_exported_mid_stream_import_as_cancelled() {
         assert!(markdown.contains("_(generation in progress at export time)_"));
 
         let store = mem_store();
-        import(&store, &export_conversation_json(&tree).unwrap());
+        let report = import(&store, &export_conversation_json(&tree).unwrap());
+        assert!(report.warnings[0].starts_with("1 reply is cut off"));
         assert_eq!(
             store.get_message(reply).unwrap().status,
             MessageStatus::Cancelled
@@ -155,7 +156,9 @@ fn messages_exported_mid_stream_import_as_cancelled() {
         // The same applies to messages merged into an existing conversation.
         let next = add_message(&mut tree, Some(reply), "second question", 3);
         tree.get_mut(next).unwrap().status = MessageStatus::Streaming;
-        import(&store, &export_conversation_json(&tree).unwrap());
+        let report = import(&store, &export_conversation_json(&tree).unwrap());
+        // Only the new message counts: the first one was reported by its own import.
+        assert!(report.warnings[0].starts_with("1 reply is cut off"));
         assert_eq!(
             store.get_message(next).unwrap().status,
             MessageStatus::Cancelled
@@ -184,6 +187,7 @@ fn newer_export_adds_only_the_new_messages_and_stays_idempotent() {
     assert_eq!(merged.messages_merged, 2);
     assert_eq!(merged.merged_conversations, [id]);
     assert!(merged.summary().contains("merged 2 new messages"));
+    assert!(merged.warnings[0].contains("stored text of 1 message "));
 
     let expected = [
         "first question",
@@ -199,6 +203,12 @@ fn newer_export_adds_only_the_new_messages_and_stays_idempotent() {
     let again = import(&store, &v2);
     assert_eq!(again.messages_merged, 0);
     assert_eq!(again.skipped, 1);
+    assert!(
+        again
+            .warnings
+            .iter()
+            .any(|w| w.contains("already in Shale"))
+    );
     assert_eq!(active_texts(&store, id), expected);
     assert_eq!(store.list_conversations().unwrap().len(), 1);
 }
@@ -249,6 +259,68 @@ fn conversation_stored_under_remapped_message_ids_is_not_merged() {
     assert_eq!(report.skipped, 1);
     assert!(report.warnings.iter().any(|w| w.contains("message ids")));
     assert_eq!(store.count_messages().unwrap(), 4);
+
+    // Deleting the original frees the ids in the file, but the copy is still stored
+    // under other ids and must not get its whole history a second time.
+    store.delete_conversation(tree.conversation().id).unwrap();
+    let report = import(&store, &as_copy(&tree));
+    assert_eq!(report.messages_merged, 0);
+    assert_eq!(report.skipped, 1);
+    assert!(report.warnings.iter().any(|w| w.contains("message ids")));
+    assert_eq!(store.count_messages().unwrap(), 2);
+}
+
+/// A valid export whose reply has one tool call with `arguments`.
+fn export_with_tool_arguments(arguments: &str) -> (ConversationTree, String) {
+    let (mut tree, reply) = two_turn_tree();
+    tree.get_mut(reply).unwrap().tool_calls = vec![ToolCallRecord::pending(
+        "server",
+        "tool",
+        json!("ARGUMENTS"),
+    )];
+    let json = export_conversation_json(&tree).unwrap();
+    let crafted = json.replace("\"ARGUMENTS\"", arguments);
+    assert_ne!(json, crafted);
+    (tree, crafted)
+}
+
+#[test]
+fn small_file_that_would_fill_the_memory_is_refused_before_it_is_parsed() {
+    // 10 MB of text that would need about 1 GB as parsed JSON. At the size limit for
+    // exports it would be 100 times as much.
+    let tiny_lists = format!("[{}[0]]", "[0],".repeat(2_500_000));
+    let (_, crafted) = export_with_tool_arguments(&tiny_lists);
+    let too_deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let (_, nested) = export_with_tool_arguments(&too_deep);
+    let long_text = format!("\"{}\"", "x".repeat(65 * 1024 * 1024));
+    let (_, long) = export_with_tool_arguments(&long_text);
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("crafted.json");
+    let store = mem_store();
+    for (json, reason) in [
+        (&crafted, "too many separate values"),
+        (&format!("[{crafted}]"), "too many separate values"),
+        (&nested, "nesting depth"),
+        (&long, "a single text is longer"),
+    ] {
+        std::fs::write(&path, json).unwrap();
+        let err = import_auto_file(&store, &path, ImportOptions::default()).unwrap_err();
+        assert!(
+            matches!(&err, StoreError::Import(message) if message.contains(reason)),
+            "{err}"
+        );
+    }
+    assert_eq!(store.count_messages().unwrap(), 0);
+}
+
+#[test]
+fn export_that_could_not_be_imported_again_is_refused() {
+    let (mut tree, reply) = two_turn_tree();
+    tree.get_mut(reply).unwrap().content = "x".repeat(65 * 1024 * 1024);
+    let err = export_conversation_json(&tree).unwrap_err();
+    assert!(matches!(err, StoreError::ExportNotImportable { .. }));
+    assert!(err.to_string().contains("a single text is longer"));
 }
 
 #[test]

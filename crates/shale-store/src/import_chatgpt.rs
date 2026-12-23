@@ -756,6 +756,7 @@ pub(crate) fn import_chatgpt_in_tx(
         skipped: 0,
         warnings: Vec::new(),
     };
+    let mut already_stored: u64 = 0;
     let max_messages_u64 = u64::try_from(max_messages).unwrap_or(u64::MAX);
 
     let push_warning = |warnings: &mut Vec<String>, msg: String| {
@@ -786,6 +787,7 @@ pub(crate) fn import_chatgpt_in_tx(
         let (conv_id, force_derived_ids) = if conversation_exists_tx(tx, orig_conv_id)? {
             if skip_existing {
                 report.skipped += 1;
+                already_stored += 1;
                 return Ok(());
             }
             (ConversationId::new(), true)
@@ -869,6 +871,13 @@ pub(crate) fn import_chatgpt_in_tx(
         stream_conversations(trimmed, None, process_raw)?;
     }
 
+    if already_stored > 0 {
+        let chats = if already_stored == 1 { "chat" } else { "chats" };
+        report.warnings.insert(
+            0,
+            format!("skipped {already_stored} {chats} already in Shale"),
+        );
+    }
     Ok(report)
 }
 
