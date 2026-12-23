@@ -11,7 +11,8 @@ use crate::error::StoreResult;
 use crate::export::redact_private_details;
 use crate::repo::{
     advance_conversation_tx, conversation_exists_tx, extend_active_branch_tx,
-    insert_conversation_tx, insert_message_without_spend_tx,
+    insert_branch_choices_tx, insert_conversation_tx, insert_message_without_spend_tx,
+    keep_branch_choices_before_insert_tx,
 };
 
 use super::common::{derive_uuid, format_namespace};
@@ -137,6 +138,7 @@ pub(super) fn persist_tree_tx(
         // Exports written by older versions contain local paths and secret URLs.
         insert_message_without_spend_tx(tx, &redact_private_details(msg))?;
     }
+    insert_branch_choices_tx(tx, &tree)?;
 
     for warning in warnings {
         report.push_warning(conversation_warning(format.display_name(), &conv, &warning));
@@ -242,6 +244,7 @@ fn merge_new_messages_tx(
     }
 
     new_messages.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    keep_branch_choices_before_insert_tx(tx, new_messages.iter().copied())?;
     for msg in &new_messages {
         // As for a new conversation: an import never adds spend, and older exports hold
         // local paths and secret URLs.

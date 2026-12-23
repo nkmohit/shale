@@ -28,7 +28,7 @@ pub use mcp::{McpServerImport, mcp_env_account, mcp_header_account, mcp_url_quer
 
 pub(crate) use conversations::{
     advance_conversation_tx, conversation_exists_tx, extend_active_branch_tx,
-    insert_conversation_tx,
+    insert_branch_choices_tx, insert_conversation_tx, keep_branch_choices_before_insert_tx,
 };
 pub(crate) use messages::{insert_message_tx, insert_message_without_spend_tx};
 pub(crate) use presets::upsert_preset_tx;

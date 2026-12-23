@@ -20,9 +20,6 @@ pub struct EngineRegistrySnapshot {
     /// Conversations with a tree cache version: one per conversation written to since the
     /// cache was last cleared. Deleting a conversation keeps its entry.
     pub tree_versions: usize,
-    /// Conversations whose viewed nested branches are remembered after their tree left the
-    /// cache. Deleting a conversation drops its entry.
-    pub branch_choices: usize,
     /// Resolved provider clients held by the provider client cache.
     pub provider_clients: usize,
     /// Provider client resolutions currently in flight.
@@ -73,13 +70,9 @@ impl EngineState {
             let providers = lock_for_count(&self.provider_cache);
             (providers.client_count(), providers.in_flight_count())
         };
-        let (cached_trees, tree_versions, branch_choices) = {
+        let (cached_trees, tree_versions) = {
             let trees = lock_for_count(&self.tree_cache);
-            (
-                trees.tree_count(),
-                trees.version_count(),
-                trees.branch_choice_count(),
-            )
+            (trees.tree_count(), trees.version_count())
         };
         EngineRegistrySnapshot {
             active_streams,
@@ -87,7 +80,6 @@ impl EngineState {
             command_lanes: self.lanes.lane_count(),
             cached_trees,
             tree_versions,
-            branch_choices,
             provider_clients,
             provider_resolutions,
             http_clients: self.http_client_pool.len(),

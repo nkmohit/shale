@@ -5,7 +5,8 @@
 
 use rusqlite::Row;
 use shale_core::{
-    AssistantPreset, ConversationId, FolderId, McpTransport, ProviderId, ProviderKind, UsageSource,
+    AssistantPreset, ConversationId, FolderId, McpTransport, MessageId, ProviderId, ProviderKind,
+    UsageSource,
 };
 
 use crate::error::{StoreError, StoreResult};
@@ -168,13 +169,25 @@ pub(crate) const ROW_CHECKS: &[RowCheck] = &[
 ];
 
 /// Tables without a rowid. `columns` lists all of them.
-pub(crate) const KEYED_ROW_CHECKS: &[RowCheck] = &[RowCheck {
-    table: "conversation_knowledge_folders",
-    columns: "conversation_id, folder_id, enabled",
-    decode: |r| {
-        parse_id::<ConversationId>("conversation id", &r.get::<_, String>(0)?)?;
-        r.get::<_, String>(1)?;
-        r.get::<_, bool>(2)?;
-        Ok(())
+pub(crate) const KEYED_ROW_CHECKS: &[RowCheck] = &[
+    RowCheck {
+        table: "conversation_knowledge_folders",
+        columns: "conversation_id, folder_id, enabled",
+        decode: |r| {
+            parse_id::<ConversationId>("conversation id", &r.get::<_, String>(0)?)?;
+            r.get::<_, String>(1)?;
+            r.get::<_, bool>(2)?;
+            Ok(())
+        },
     },
-}];
+    RowCheck {
+        table: "branch_choices",
+        columns: "conversation_id, parent_id, child_id",
+        decode: |r| {
+            parse_id::<ConversationId>("conversation id", &r.get::<_, String>(0)?)?;
+            parse_id::<MessageId>("branch choice parent", &r.get::<_, String>(1)?)?;
+            parse_id::<MessageId>("branch choice child", &r.get::<_, String>(2)?)?;
+            Ok(())
+        },
+    },
+];

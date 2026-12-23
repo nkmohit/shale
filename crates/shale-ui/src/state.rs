@@ -4083,7 +4083,7 @@ impl ShaleUiState {
                     && tree.conversation().id == conversation.id
                 {
                     leaf_changed = tree.conversation().active_leaf != conversation.active_leaf;
-                    *tree.conversation_mut() = conversation.clone();
+                    tree.set_conversation(conversation.clone());
                 }
                 if leaf_changed {
                     self.rebuild_active_path_cache();
@@ -4209,7 +4209,9 @@ impl ShaleUiState {
                         let removed = tree.remove_subtree(message_id).ok()?;
                         // The engine may remember a different branch below the fallback
                         // sibling, and its choice is the one that was persisted.
-                        tree.conversation_mut().active_leaf = active_leaf;
+                        let mut conversation = tree.conversation().clone();
+                        conversation.active_leaf = active_leaf;
+                        tree.set_conversation(conversation);
                         Some(removed)
                     });
                 if let Some(removed) = removed {

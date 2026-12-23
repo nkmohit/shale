@@ -652,8 +652,6 @@ fn registry_snapshot_reports_live_entries_and_caps_retained_ones() {
     assert_eq!(settled.cached_trees, MAX_CACHED_TREES);
     // Not capped by the engine: every conversation written to keeps one entry.
     assert_eq!(settled.tree_versions, MAX_TERMINAL_SNAPSHOTS + 8);
-    // None of these conversations has a branch.
-    assert_eq!(settled.branch_choices, 0);
 }
 
 #[tokio::test]
@@ -2848,8 +2846,7 @@ fn eviction_keeps_the_conversation_version() {
     assert!(state.cached_tree_clone(conversation_id).is_none());
 }
 
-/// SQLite stores only the active leaf, so the engine must remember which nested branch was
-/// viewed below another branch when it evicts a tree.
+/// The branch that was viewed below another branch must be the same after a tree is evicted.
 #[tokio::test]
 async fn eviction_keeps_the_last_viewed_nested_branch() {
     let (state, _event_rx) = test_engine_state();
@@ -2903,16 +2900,6 @@ async fn eviction_keeps_the_last_viewed_nested_branch() {
     evict();
     handle_switch_branch(&state, conversation_id, second, -1).await;
     assert_eq!(active_leaf(), Some(newest));
-
-    // Deleting a chat forgets its choices.
-    handle_select_branch_node(&state, conversation_id, viewed).await;
-    handle_select_branch_node(&state, conversation_id, second).await;
-    evict();
-    state.invalidate_cached_tree(conversation_id);
-    let reloaded = state
-        .load_tree_blocking(conversation_id)
-        .expect("reload tree");
-    assert!(reloaded.branch_choices().is_empty());
 }
 
 /// Tool payloads are often the largest part of a message, so the byte budget must see them.

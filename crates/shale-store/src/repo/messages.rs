@@ -12,11 +12,13 @@ use shale_core::{
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 
+use super::conversations::{
+    keep_branch_choices_before_insert_tx, move_active_leaf_tx, record_branch_choice_tx,
+};
 use super::usage_ledger::{insert_entry, mark_message_usage_counted_tx, sync_message_usage_tx};
 use super::{
     bump_updated_at, enum_from_string, enum_to_string, expect_one, from_micros, opt_to_json,
-    parse_id, parse_json, parse_opt_id, parse_opt_json, to_micros,
-    validate_message_in_conversation, validate_parent_in_conversation,
+    parse_id, parse_json, parse_opt_id, parse_opt_json, to_micros, validate_parent_in_conversation,
 };
 
 pub(super) const MESSAGE_COLUMNS: &str = "id, conversation_id, parent_id, role, content, reasoning, model_id, \
@@ -167,6 +169,9 @@ pub(super) fn usage_columns(usage: Option<&TokenUsage>) -> UsageColumns {
 }
 
 /// Inserts a message and records its usage, if any, in the usage ledger.
+///
+/// When the conversation is already stored, call [`keep_branch_choices_before_insert_tx`]
+/// first.
 pub(crate) fn insert_message_tx(conn: &Connection, m: &Message) -> StoreResult<()> {
     insert_message_row(conn, m)?;
     if m.usage.is_some() {
@@ -280,6 +285,7 @@ impl Store {
                     parent_id,
                 )?;
             }
+            keep_branch_choices_before_insert_tx(tx, [message])?;
             insert_message_tx(tx, message)?;
             bump_updated_at(tx, message.conversation_id)
         })
@@ -289,6 +295,7 @@ impl Store {
     /// each affected conversation as active now.
     pub fn insert_messages(&self, messages: &[Message]) -> StoreResult<()> {
         self.with_tx(|tx| {
+            keep_branch_choices_before_insert_tx(tx, messages)?;
             let mut touched: HashSet<ConversationId> = HashSet::new();
             for m in messages {
                 insert_message_tx(tx, m)?;
@@ -563,6 +570,9 @@ impl Store {
     /// because the remembered branch preferences that decide it exist only in memory. It must
     /// be a surviving message of the same conversation, otherwise nothing is deleted.
     ///
+    /// `parent_choice` is the choice that the tree now remembers at the parent of `id`, if
+    /// any. Without it, a reload would open the newest child there.
+    ///
     /// When the title was made from a deleted message, `replacement_title` replaces it in the
     /// same transaction. It pairs the new title with the message it was made from, if any.
     ///
@@ -572,6 +582,7 @@ impl Store {
         &self,
         id: MessageId,
         next_active_leaf: Option<MessageId>,
+        parent_choice: Option<(MessageId, MessageId)>,
         replacement_title: Option<(&str, Option<MessageId>)>,
     ) -> StoreResult<usize> {
         self.with_tx(|tx| {
@@ -591,14 +602,15 @@ impl Store {
                 ))?
                 .execute(params![root])?;
 
-            if let Some(leaf) = next_active_leaf {
-                validate_message_in_conversation(tx, conversation_id, leaf)?;
+            tx.prepare_cached(
+                "DELETE FROM branch_choices WHERE conversation_id = ?1
+                   AND child_id NOT IN (SELECT id FROM messages WHERE conversation_id = ?1)",
+            )?
+            .execute(params![conversation])?;
+            if let Some((parent, child)) = parent_choice {
+                record_branch_choice_tx(tx, conversation_id, parent, child)?;
             }
-            tx.prepare_cached("UPDATE conversations SET active_leaf = ?2 WHERE id = ?1")?
-                .execute(params![
-                    conversation,
-                    next_active_leaf.map(|leaf| leaf.to_string())
-                ])?;
+            move_active_leaf_tx(tx, conversation_id, next_active_leaf)?;
             if let Some((title, source)) = replacement_title {
                 tx.prepare_cached(
                     "UPDATE conversations SET title = ?2, title_source = ?3 WHERE id = ?1",

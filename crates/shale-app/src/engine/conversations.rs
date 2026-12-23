@@ -530,6 +530,7 @@ pub(super) async fn handle_delete_message(
         };
         let title_sources =
             automatic_title_sources(&tree, store.conversation_title_origin(conversation_id)?);
+        let parent_id = tree.get(message_id).and_then(|message| message.parent_id);
         let removed = tree.remove_subtree(message_id)?;
         if streaming_id.is_some_and(|id| removed.contains(&id)) {
             return Ok(None);
@@ -543,6 +544,8 @@ pub(super) async fn handle_delete_message(
         store.delete_message_subtree(
             message_id,
             active_leaf,
+            tree.branch_choices()
+                .find(|&(parent, _)| Some(parent) == parent_id),
             replacement_title
                 .as_ref()
                 .map(|(title, source)| (title.as_str(), *source)),
