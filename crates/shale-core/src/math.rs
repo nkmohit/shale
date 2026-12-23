@@ -183,6 +183,9 @@ pub struct MathSpan {
 
 impl MathSpan {
     /// Returns the inner LaTeX source slice, or `""` if out of bounds.
+    ///
+    /// This is the verbatim slice: for a span that covers several blockquote lines it still
+    /// contains their `>` markers. [`split_inline_math`] returns the LaTeX without them.
     #[must_use]
     pub fn content<'a>(&self, source: &'a str) -> &'a str {
         source
@@ -311,6 +314,9 @@ pub fn find_math_spans(text: &str) -> Vec<MathSpan> {
 
 /// Splits `text` into alternating [`MathSegment::Text`], [`MathSegment::InlineMath`], and
 /// [`MathSegment::DisplayMath`] segments.
+///
+/// Blockquote markers (`>`) that prefix the continuation lines of a quoted expression belong to
+/// the Markdown container, so they are removed from the math before it is parsed.
 #[must_use]
 pub fn split_inline_math(text: &str) -> Vec<MathSegment> {
     let spans = find_math_spans(text);
@@ -332,7 +338,7 @@ pub fn split_inline_math(text: &str) -> Vec<MathSegment> {
         {
             out.push(MathSegment::Text(prefix.to_owned()));
         }
-        let raw = span.content(text).to_owned();
+        let raw = math_source_without_quote_markers(text, &span);
         let parsed = parse_latex(&raw);
         if span.display {
             out.push(MathSegment::DisplayMath { raw, parsed });
@@ -1167,6 +1173,52 @@ fn scan_closing_inline_dollar(text: &str, start: usize) -> InlineScanOutcome {
     }
 
     InlineScanOutcome::Unclosed
+}
+
+/// Returns the LaTeX source of `span` without the blockquote markers that prefix its
+/// continuation lines.
+///
+/// At most as many markers are removed per line as precede the opening delimiter on its own
+/// line, so a relation such as `> > b` inside a single-level quote keeps its second `>`.
+fn math_source_without_quote_markers(text: &str, span: &MathSpan) -> String {
+    let content = span.content(text);
+    // Checked first so that many single-line spans on one long line stay `O(N)` overall.
+    let Some((first_line, continuation)) = content.split_once('\n') else {
+        return content.to_owned();
+    };
+
+    let before_span = text.get(..span.start).unwrap_or("");
+    let opener_line_prefix = before_span
+        .rsplit_once('\n')
+        .map_or(before_span, |(_, line)| line);
+    let (quote_depth, _) = strip_quote_markers(opener_line_prefix, usize::MAX);
+    if quote_depth == 0 {
+        return content.to_owned();
+    }
+
+    let mut out = String::with_capacity(content.len());
+    out.push_str(first_line);
+    for line in continuation.split('\n') {
+        out.push('\n');
+        out.push_str(strip_quote_markers(line, quote_depth).1);
+    }
+    out
+}
+
+/// Strips up to `max_depth` leading blockquote markers (each with its optional following space)
+/// and returns how many were removed together with the rest of the line.
+///
+/// Any indentation is accepted before a marker because quotes nested in list items are indented.
+fn strip_quote_markers(line: &str, max_depth: usize) -> (usize, &str) {
+    let mut rest = line;
+    let mut depth = 0usize;
+    while depth < max_depth
+        && let Some(after) = rest.trim_start_matches([' ', '\t']).strip_prefix('>')
+    {
+        rest = after.strip_prefix(' ').unwrap_or(after);
+        depth += 1;
+    }
+    (depth, rest)
 }
 
 fn unescape_dollar_text(text: &str) -> String {

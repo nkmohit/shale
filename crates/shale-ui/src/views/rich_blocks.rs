@@ -1854,6 +1854,27 @@ mod tests {
     }
 
     #[test]
+    fn quoted_display_math_stays_in_one_blockquote_without_stray_markers() {
+        let content = "> **Theorem.**\n> $$\n> a^2 + b^2 = c^2\n> $$";
+        let blocks = split_rich_blocks(content);
+        assert!(
+            matches!(
+                blocks.as_slice(),
+                [RichBlock::Markdown(mb)] if mb.kind == MarkdownBlockKind::Blockquote
+            ),
+            "expected a single blockquote, got {blocks:?}"
+        );
+
+        let (_, has_inline_math, rendered) =
+            analyze_rich_blocks(content, &blocks, render_inline_math_block);
+        assert!(has_inline_math);
+        assert_eq!(
+            rendered[0].as_ref().map(SharedString::as_ref),
+            Some("> **Theorem.**\n> a² + b² = c²")
+        );
+    }
+
+    #[test]
     fn uuid_element_key_is_deterministic_and_distinct() {
         let u1 = uuid::Uuid::now_v7();
         let u2 = uuid::Uuid::now_v7();
