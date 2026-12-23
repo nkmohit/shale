@@ -850,3 +850,412 @@ fn titlebar_and_composer_model_pickers_open_filterable_grouped_popover(cx: &mut 
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn global_search_multi_window_interleaved_out_of_order_delivery(cx: &mut TestAppContext) {
+    let mut state_a = shale_ui::ShaleUiState::default();
+    state_a.multi_window_scoped = true;
+    let mut state_b = shale_ui::ShaleUiState::default();
+    state_b.multi_window_scoped = true;
+    let win_a_id = state_a.window_id;
+    let win_b_id = state_b.window_id;
+    assert_ne!(win_a_id, win_b_id);
+
+    let (handle_a, view_a, cmds_a) = mount_window(cx, state_a);
+    let (handle_b, view_b, cmds_b) = mount_window(cx, state_b);
+
+    // Interleave A1 ("alpha"), B1 ("beta"), A2 ("alpha2") across both open Global Search overlays.
+    cx.update_window(handle_a.into(), |_, window, cx| {
+        window.render_frame(cx);
+        view_a.update(cx, |v, cx| v.open_global_search(window, cx));
+        let input = view_a.read(cx).global_search_input().clone();
+        input.update(cx, |s, cx| {
+            s.set_value("alpha", window, cx);
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update_window(handle_b.into(), |_, window, cx| {
+        window.render_frame(cx);
+        view_b.update(cx, |v, cx| v.open_global_search(window, cx));
+        let input = view_b.read(cx).global_search_input().clone();
+        input.update(cx, |s, cx| {
+            s.set_value("beta", window, cx);
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update_window(handle_a.into(), |_, window, cx| {
+        let input = view_a.read(cx).global_search_input().clone();
+        input.update(cx, |s, cx| {
+            s.set_value("alpha2", window, cx);
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let search_cmds_a: Vec<(shale_core::WindowId, u64, String)> = cmds_a
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|c| match c {
+            AppCommand::SearchConversations {
+                window_id,
+                request_seq,
+                query,
+                ..
+            } => Some((*window_id, *request_seq, query.clone())),
+            _ => None,
+        })
+        .collect();
+    let search_cmds_b: Vec<(shale_core::WindowId, u64, String)> = cmds_b
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|c| match c {
+            AppCommand::SearchConversations {
+                window_id,
+                request_seq,
+                query,
+                ..
+            } => Some((*window_id, *request_seq, query.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        search_cmds_a,
+        vec![
+            (win_a_id, 1, "alpha".to_owned()),
+            (win_a_id, 2, "alpha2".to_owned()),
+        ]
+    );
+    assert_eq!(search_cmds_b, vec![(win_b_id, 1, "beta".to_owned())]);
+
+    let make_hit = |title: &str, snippet: &str| shale_core::SearchHit {
+        conversation_id: shale_core::ConversationId::new(),
+        conversation_title: title.to_owned(),
+        message_id: shale_core::MessageId::new(),
+        snippet: snippet.to_owned(),
+        role: Role::Assistant,
+        created_at: chrono::Utc::now(),
+    };
+    let hit_a1 = make_hit("Alpha Stale", "alpha stale hit");
+    let hit_b1 = make_hit("Beta Current", "beta current hit");
+    let hit_a2 = make_hit("Alpha Latest", "alpha2 latest hit");
+
+    let ev_a1 = CoreEvent::SearchResults {
+        window_id: win_a_id,
+        request_seq: 1,
+        query: "alpha".into(),
+        hits: vec![hit_a1],
+        elapsed_ms: 3,
+    };
+    let ev_b1 = CoreEvent::SearchResults {
+        window_id: win_b_id,
+        request_seq: 1,
+        query: "beta".into(),
+        hits: vec![hit_b1.clone()],
+        elapsed_ms: 4,
+    };
+    let ev_a2 = CoreEvent::SearchResults {
+        window_id: win_a_id,
+        request_seq: 2,
+        query: "alpha2".into(),
+        hits: vec![hit_a2.clone()],
+        elapsed_ms: 5,
+    };
+
+    // Deliver out of order: A2 -> B1 -> A1 to BOTH windows.
+    for ev in [&ev_a2, &ev_b1, &ev_a1] {
+        cx.update_window(handle_a.into(), |_, window, cx| {
+            view_a.update(cx, |v, cx| v.apply_core_event(ev.clone(), window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update_window(handle_b.into(), |_, window, cx| {
+            view_b.update(cx, |v, cx| v.apply_core_event(ev.clone(), window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    cx.update_window(handle_a.into(), |_, _, cx| {
+        let state = view_a.read(cx).state();
+        assert_eq!(state.search_query, "alpha2");
+        assert_eq!(state.search_hits, vec![hit_a2]);
+        assert_eq!(state.search_elapsed_ms, 5);
+    })
+    .unwrap();
+    cx.update_window(handle_b.into(), |_, _, cx| {
+        let state = view_b.read(cx).state();
+        assert_eq!(state.search_query, "beta");
+        assert_eq!(state.search_hits, vec![hit_b1]);
+        assert_eq!(state.search_elapsed_ms, 4);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn command_palette_search_conversations_enter_focuses_global_search_without_creating_chat(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.search_query.clear();
+    let initial_conv_count = state.conversations.len();
+    let initial_active_conv_id = state.active_conversation_id();
+    assert!(
+        initial_active_conv_id.is_some(),
+        "expected populated active conversation"
+    );
+
+    let (handle, view, commands) = mount_window(cx, state);
+
+    // Seed an existing composer draft and render initial frame.
+    cx.update_window(handle.into(), |_, window, cx| {
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| s.set_value("existing draft", window, cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // 1) Open Command Palette via Cmd/Ctrl-K (separate update_window flushes effects like OS input).
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.press(&mod_shortcut("k"), cx);
+        assert!(view.read(cx).state().command_palette_open);
+        assert!(
+            view.read(cx)
+                .palette_input()
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+    })
+    .unwrap();
+
+    // 2) Type "Search conversations" via keyboard and verify it is the selected row.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.input("Search conversations", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("palette-row-0").label(),
+            Some("Search conversations")
+        );
+    })
+    .unwrap();
+
+    // 3) Press Return ONCE and exit update_window so GPUI flushes all queued InputEvent effects.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.press("enter", cx);
+    })
+    .unwrap();
+
+    // 4) Verify Global Search is open & focused (NOT composer), no new chat was created,
+    //    active conversation & draft survived, and immediate typing goes into Global Search.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let root = view.read(cx);
+        assert!(!root.state().command_palette_open);
+        assert!(root.state().global_search_open);
+        assert!(window.try_find("shale-global-search").is_some());
+        assert!(
+            !root.state().awaiting_new_conversation,
+            "running Search conversations must not start a new conversation"
+        );
+        assert_eq!(
+            root.state().active_conversation_id(),
+            initial_active_conv_id,
+            "active conversation must remain intact"
+        );
+        assert_eq!(root.state().conversations.len(), initial_conv_count);
+        assert!(
+            root.global_search_input()
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window),
+            "Global Search input must own keyboard focus"
+        );
+        assert!(
+            !root
+                .composer_input()
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window),
+            "Composer must NOT steal focus when opening Global Search"
+        );
+
+        let create_count = commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| matches!(c, AppCommand::CreateConversation { .. }))
+            .count();
+        assert_eq!(
+            create_count, 0,
+            "expected zero CreateConversation commands after running Search conversations"
+        );
+
+        // Immediately type "xyz" without clicking anywhere.
+        window.input("xyz", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // 5) After effects flush from typing "xyz", verify query landed in Global Search and
+    //    composer draft remained untouched.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let root = view.read(cx);
+        assert_eq!(root.global_search_input().read(cx).value().as_ref(), "xyz");
+        assert_eq!(root.state().search_query, "xyz");
+        assert_eq!(
+            root.composer_input().read(cx).value().as_ref(),
+            "existing draft",
+            "previous composer draft must remain unchanged"
+        );
+        assert_eq!(
+            root.state().active_conversation_id(),
+            initial_active_conv_id
+        );
+        assert_eq!(root.state().conversations.len(), initial_conv_count);
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    let create_count = cmds
+        .iter()
+        .filter(|c| matches!(c, AppCommand::CreateConversation { .. }))
+        .count();
+    assert_eq!(create_count, 0);
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, AppCommand::SearchConversations { query, .. } if query == "xyz")),
+        "expected SearchConversations command for typed query 'xyz'"
+    );
+}
+
+#[gpui_kit::test]
+fn command_palette_enter_executes_selected_action_exactly_once_after_effect_flush(
+    cx: &mut TestAppContext,
+) {
+    let state = demo_showcase_state();
+    let initial_active_conv_id = state.active_conversation_id();
+    let (handle, view, commands) = mount_window(cx, state);
+
+    // 1) Running "Open 4-Model Arena" via Return must stay in Arena mode and not create a chat.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press(&mod_shortcut("k"), cx);
+    })
+    .unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.input("Open 4-Model Arena", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("palette-row-0").label(),
+            Some("Open 4-Model Arena")
+        );
+    })
+    .unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let root = view.read(cx);
+        assert!(!root.state().command_palette_open);
+        assert_eq!(root.state().mode, AppMode::Arena);
+        assert_eq!(
+            root.state().active_conversation_id(),
+            initial_active_conv_id
+        );
+    })
+    .unwrap();
+    assert_eq!(
+        commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| matches!(c, AppCommand::CreateConversation { .. }))
+            .count(),
+        0
+    );
+
+    // 2) Running "New chat" via Return must emit CreateConversation exactly once (never twice).
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.press(&mod_shortcut("k"), cx);
+    })
+    .unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.input("New chat", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("palette-row-0").label(), Some("New chat"));
+    })
+    .unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().command_palette_open);
+    })
+    .unwrap();
+    assert_eq!(
+        commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| matches!(c, AppCommand::CreateConversation { .. }))
+            .count(),
+        1,
+        "running New chat once from Cmd-K must emit exactly one CreateConversation command"
+    );
+}
+
+#[gpui_kit::test]
+fn global_search_enter_jumps_to_hit_exactly_once_after_effect_flush(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        view.update(cx, |v, cx| v.open_global_search(window, cx));
+        window.render_frame(cx);
+        assert!(view.read(cx).state().global_search_open);
+        assert!(
+            view.read(cx)
+                .global_search_input()
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+    })
+    .unwrap();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.press("enter", cx);
+    })
+    .unwrap();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().global_search_open);
+    })
+    .unwrap();
+
+    let select_count = commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| matches!(c, AppCommand::SelectConversation { .. }))
+        .count();
+    assert_eq!(
+        select_count, 1,
+        "pressing Return in Global Search must emit SelectConversation exactly once"
+    );
+}

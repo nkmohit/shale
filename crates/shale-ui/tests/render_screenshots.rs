@@ -4,17 +4,27 @@
 //! Run with:
 //! `SHALE_SCREENSHOT_DIR=/tmp/shale-screenshots-v5 cargo test -p shale-ui --test render_screenshots`
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 extern crate gpui_kit as gpui;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::collections::HashSet;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::path::PathBuf;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::Arc;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use gpui_kit::assets::Assets;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use gpui_kit::base::Root;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use gpui_kit::test::TestWindowExt as _;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use gpui_kit::{AppContext as _, HeadlessAppContext, px, size};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use shale_core::{DiscoveredRuntimeSummary, ModelInfo, ProviderConfig, ProviderId, ProviderKind};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use shale_ui::{
     AppMode, SettingsTab, ShaleRootView, ShaleUiState, demo_math_mermaid_state,
     demo_showcase_state, register_keybindings,

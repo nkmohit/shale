@@ -238,6 +238,44 @@ pub trait SecretStore: Send + Sync {
     fn has(&self, account: &str) -> CoreResult<bool> {
         Ok(self.get(account)?.is_some_and(|k| !k.is_empty()))
     }
+
+    /// Writes a change of `account` that so far exists only in this session to
+    /// persistent storage, and fails if that is rejected. Does nothing if there is
+    /// no such change or persistent storage is not in use.
+    ///
+    /// Saving a form that keeps an existing secret calls this, so that a value
+    /// the user never typed again is not reported as saved while it is still only
+    /// in memory.
+    fn persist_session_change(&self, _account: &str) -> CoreResult<()> {
+        Ok(())
+    }
+
+    /// Starts a group of changes that may need to be undone, for stores that
+    /// cannot currently see every persisted secret.
+    ///
+    /// Normally `get` returns the true prior value, so callers can undo a change
+    /// by writing that value back, and this returns `None`. While persistent
+    /// storage is out of reach, an existing secret looks absent, and "restoring"
+    /// that absence would delete it. Such a store returns a transaction that
+    /// knows how to undo its own changes.
+    fn begin_transaction(&self) -> Option<Box<dyn SecretTransaction + '_>> {
+        None
+    }
+}
+
+/// Undoable group of changes returned by [`SecretStore::begin_transaction`].
+///
+/// Changes apply immediately. Dropping the transaction keeps them. Other methods
+/// of the store must not be called on the same thread while it is alive.
+pub trait SecretTransaction {
+    /// Stores or overwrites the secret under `account`.
+    fn set(&mut self, account: &str, secret: &SecretKey) -> CoreResult<()>;
+
+    /// Deletes the secret stored under `account`. Succeeds if already absent.
+    fn delete(&mut self, account: &str) -> CoreResult<()>;
+
+    /// Undoes every change made through this transaction.
+    fn rollback(self: Box<Self>);
 }
 
 /// Reasoning effort level for reasoning-capable models.
@@ -473,6 +511,9 @@ impl Default for ModelParams {
 /// (common on OpenRouter) before matching, and treats explicit local runtime prefixes
 /// (`"ollama/"`, `"lmstudio/"`, `"lm-studio/"`, `"local/"`) as zero-cost.
 ///
+/// OpenRouter's `:free` variants (e.g. `deepseek/deepseek-r1:free`) are zero-cost too.
+/// Any other `:tag` resolves to its base model.
+///
 /// Bare open-weight model ids (e.g. `llama-3.3-70b-versatile`, `qwen-qwq-32b`) are
 /// NOT assumed free here because cloud providers (Groq, Cerebras, OpenRouter, etc.)
 /// bill for them; local providers (`Ollama`, `LmStudio`) are priced at `$0.00` by
@@ -493,6 +534,12 @@ pub fn default_model_pricing(model_id: &str) -> Option<ModelPricing> {
         || lower == "lmstudio"
         || lower == "lm-studio"
     {
+        return Some(ModelPricing::free());
+    }
+
+    // Checked before the table because `matches_model_prefix` accepts `:` as a delimiter,
+    // which would otherwise bill the variant at its base model's paid rates.
+    if lower.ends_with(":free") {
         return Some(ModelPricing::free());
     }
 
