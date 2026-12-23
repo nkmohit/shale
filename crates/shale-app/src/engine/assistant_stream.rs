@@ -15,7 +15,7 @@ use shale_providers::{
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
-use super::images::fit_history_images;
+use super::images::{fit_history_images, omitted_images_warning};
 use super::knowledge::inject_knowledge_context;
 use super::mcp::{
     PendingWireToolCall, RefusedToolCallParams, ToolRoundContext, execute_round_tool_calls,
@@ -231,11 +231,30 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         // the one they were attached for. Fit them once, before the tool rounds.
         if history.iter().any(|msg| !msg.attachments.is_empty()) {
             let limits = shale_providers::image_limits(resolved_cfg.kind);
-            let fitted = tokio::task::spawn_blocking(move || {
-                let omitted = fit_history_images(&mut history, limits);
+            let fit_cancel = cancel.clone();
+            let fit_task = tokio::task::spawn_blocking(move || {
+                let omitted = fit_history_images(&mut history, limits, &fit_cancel);
                 (history, omitted)
-            })
-            .await;
+            });
+            // Stop ends the turn at once. The task sees the same token and ends soon after.
+            let fitted = tokio::select! {
+                biased;
+                () = cancel.cancelled() => None,
+                fitted = fit_task => Some(fitted),
+            };
+            let Some(fitted) = fitted.filter(|_| !cancel.is_cancelled()) else {
+                finalize_cancelled(
+                    &state,
+                    &mut assistant_msg,
+                    total_usage,
+                    first_token_ms,
+                    overall_started,
+                    &suppress_events,
+                    &persist_lock,
+                )
+                .await;
+                return;
+            };
             match fitted {
                 Ok((fitted_history, omitted)) => {
                     history = fitted_history;
@@ -243,7 +262,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         state.notify(
                             NotificationLevel::Warning,
                             "Image Not Sent",
-                            omitted.join("\n"),
+                            omitted_images_warning(&omitted),
                         );
                     }
                 }

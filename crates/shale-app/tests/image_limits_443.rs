@@ -86,6 +86,31 @@ async fn follow_up_succeeds_in_a_conversation_with_rejected_images() {
     assert!(oversized_png.len() > limits.max_bytes);
     let mut corrupt_png = b"\x89PNG\r\n\x1a\n".to_vec();
     corrupt_png.resize(limits.max_bytes + 1, 0);
+    let picture = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(64, 64, |x, y| {
+        image::Rgb([(x * 4) as u8, (y * 4) as u8, (x ^ y) as u8])
+    }));
+    let encoded = |format| {
+        let mut bytes = Vec::new();
+        picture
+            .write_to(&mut std::io::Cursor::new(&mut bytes), format)
+            .expect("encode image");
+        bytes
+    };
+    let webp = encoded(image::ImageFormat::WebP);
+    let small_png = encoded(image::ImageFormat::Png);
+    let small_jpeg = encoded(image::ImageFormat::Jpeg);
+    let mut not_base64 = image("edited.png", "image/png", &small_png);
+    not_base64.data_base64 = Some("iVBORw0KGgo*".into());
+    let mut without_data = image("imported.png", "image/png", b"");
+    without_data.data_base64 = None;
+    let left_out = [
+        "corrupt.png",
+        "iphone.jpg",
+        "cut.png",
+        "cut.jpg",
+        "edited.png",
+        "imported.png",
+    ];
 
     // A conversation stored by an older build: nothing was checked at attach time.
     let secrets = Arc::new(MemorySecretStore::new());
@@ -98,9 +123,14 @@ async fn follow_up_succeeds_in_a_conversation_with_rejected_images() {
     stuck.attachments = vec![
         image("retina.png", "image/png", &oversized_png),
         image("corrupt.png", "image/png", &corrupt_png),
-        image("photo.jpg", "image/jpeg", b"RIFF\x04\0\0\0WEBPVP8 "),
+        image("photo.jpg", "image/jpeg", &webp),
         // A HEIC renamed to `.jpg`: under every limit, but no provider accepts it.
         image("iphone.jpg", "image/jpeg", b"\0\0\0\x18ftypheic"),
+        // Cut-off downloads that are far below every limit.
+        image("cut.png", "image/png", &small_png[..small_png.len() / 2]),
+        image("cut.jpg", "image/jpeg", &small_jpeg[..small_jpeg.len() / 2]),
+        not_base64,
+        without_data,
     ];
     store.insert_message(&stuck).expect("message");
     store
@@ -161,9 +191,11 @@ async fn follow_up_succeeds_in_a_conversation_with_rejected_images() {
     .expect("turn completes");
 
     assert!(
-        warning.is_some_and(
-            |message| message.contains("corrupt.png") && message.contains("iphone.jpg")
-        ),
+        warning.is_some_and(|message| {
+            // The warning names the latest five and counts the rest.
+            left_out[1..].iter().all(|name| message.contains(name))
+                && message.ends_with("Earlier images that were not sent: 1")
+        }),
         "the user is told which images were left out"
     );
     let blocks: Vec<&serde_json::Value> = body["messages"]
@@ -181,7 +213,7 @@ async fn follow_up_succeeds_in_a_conversation_with_rejected_images() {
             .expect("valid base64");
         assert!(decoded.len() <= limits.max_bytes);
     }
-    for name in ["corrupt.png", "iphone.jpg"] {
+    for name in left_out {
         let note = format!("[Image `{name}` was not sent");
         assert!(
             blocks

@@ -60,7 +60,14 @@ pub struct ImageLimits {
     pub max_bytes: usize,
     /// Maximum width and height in pixels, when the provider documents one.
     pub max_dimension: Option<u32>,
+    /// Image types the provider reads. Other types have to be converted first.
+    pub mime_types: &'static [&'static str],
 }
+
+/// The types every supported provider reads. GIF is not among them: Gemini, LM Studio
+/// and several OpenAI-compatible hosts do not list it, and OpenAI takes only GIFs that
+/// are not animated.
+const STILL_IMAGE_MIMES: &[&str] = &["image/png", "image/jpeg", "image/webp"];
 
 /// Limits every supported provider accepts.
 ///
@@ -77,28 +84,38 @@ pub const fn image_limits(kind: ProviderKind) -> ImageLimits {
         ProviderKind::Anthropic => ImageLimits {
             max_bytes: 10_000_000 / 4 * 3,
             max_dimension: Some(8_000),
+            // Of an animated GIF, only the first frame is used.
+            mime_types: ALLOWED_IMAGE_MIMES,
         },
         // OpenRouter picks the upstream itself and documents no limit of its own. The
         // strictest known upstream is Claude on Amazon Bedrock: 5 MB base64-encoded.
+        // It lists GIF, but upstreams such as Gemini do not take it:
+        // https://openrouter.ai/docs/guides/overview/multimodal/image-understanding
         ProviderKind::OpenRouter => ImageLimits {
             max_bytes: 5_000_000 / 4 * 3,
             max_dimension: Some(8_000),
+            mime_types: STILL_IMAGE_MIMES,
         },
         // Gemini documents no per-image limit, but caps a request with inline data at
-        // 20 MB. 14 MB is about 18.7 MB encoded, which leaves room for the prompt:
+        // 20 MB. 14 MB is about 18.7 MB encoded, which leaves room for the prompt. It reads
+        // PNG, JPEG, WebP, HEIC and HEIF:
         // https://ai.google.dev/gemini-api/docs/image-understanding
         ProviderKind::Google => ImageLimits {
             max_bytes: 14_000_000,
             max_dimension: None,
+            mime_types: STILL_IMAGE_MIMES,
         },
         // OpenAI allows 512 MB per request, and local or compatible servers set their
-        // own limits, so only Shale's cap applies.
+        // own limits, so only Shale's cap applies. Image types are documented at
+        // https://developers.openai.com/api/docs/guides/images-vision and
+        // https://lmstudio.ai/docs/typescript/llm-prediction/image-input
         ProviderKind::OpenAi
         | ProviderKind::OpenAiCompatible
         | ProviderKind::Ollama
         | ProviderKind::LmStudio => ImageLimits {
             max_bytes: MAX_IMAGE_BYTES,
             max_dimension: None,
+            mime_types: STILL_IMAGE_MIMES,
         },
     }
 }

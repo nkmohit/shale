@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use shale_core::{Attachment, CoreEvent, NotificationLevel};
+use tokio_util::sync::CancellationToken;
 
 use super::images::fit_image_attachment;
 use super::knowledge::handle_add_knowledge_folder;
@@ -135,8 +136,12 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
             path: Some(canonical_str),
             data_base64: Some(data_base64),
         };
-        fit_image_attachment(&mut attachment, shale_providers::PORTABLE_IMAGE_LIMITS)
-            .map_err(|reason| format!("image is over the provider limits and {reason}"))?;
+        fit_image_attachment(
+            &mut attachment,
+            shale_providers::PORTABLE_IMAGE_LIMITS,
+            &CancellationToken::new(),
+        )
+        .map_err(|reason| format!("image cannot be sent: {reason}"))?;
         return Ok(attachment);
     }
 

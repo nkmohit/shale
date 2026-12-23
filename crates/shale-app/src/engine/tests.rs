@@ -601,8 +601,14 @@ fn ingest_local_file_types_images_by_content_and_shrinks_oversized_ones() {
         ingest_local_file(&path.to_string_lossy())
     };
 
-    let webp = b"RIFF\x04\0\0\0WEBPVP8 ";
-    let att = ingest("photo.jpg", webp).expect("mislabeled WebP is accepted");
+    let mut webp = Vec::new();
+    image::DynamicImage::new_rgb8(4, 4)
+        .write_to(
+            &mut std::io::Cursor::new(&mut webp),
+            image::ImageFormat::WebP,
+        )
+        .expect("encode webp");
+    let att = ingest("photo.jpg", &webp).expect("mislabeled WebP is accepted");
     assert_eq!(att.mime_type, "image/webp");
     assert_eq!(att.size_bytes, webp.len() as u64);
 
@@ -628,8 +634,10 @@ fn ingest_local_file_types_images_by_content_and_shrinks_oversized_ones() {
 
     png.truncate(limits.max_bytes + 1);
     png[40..].fill(0);
-    let err = ingest("corrupt.png", &png).expect_err("cannot be shrunk");
-    assert!(err.contains("over the provider limits"), "{err}");
+    for corrupt in [&png[..], &png[..1_000]] {
+        let err = ingest("corrupt.png", corrupt).expect_err("damaged at any size");
+        assert!(err.contains("damaged or incomplete"), "{err}");
+    }
 }
 
 #[test]
