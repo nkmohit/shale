@@ -239,6 +239,17 @@ pub trait SecretStore: Send + Sync {
         Ok(self.get(account)?.is_some_and(|k| !k.is_empty()))
     }
 
+    /// Writes a change of `account` that so far exists only in this session to
+    /// persistent storage, and fails if that is rejected. Does nothing if there is
+    /// no such change or persistent storage is not in use.
+    ///
+    /// Saving a form that keeps an existing secret calls this, so that a value
+    /// the user never typed again is not reported as saved while it is still only
+    /// in memory.
+    fn persist_session_change(&self, _account: &str) -> CoreResult<()> {
+        Ok(())
+    }
+
     /// Starts a group of changes that may need to be undone, for stores that
     /// cannot currently see every persisted secret.
     ///

@@ -33,8 +33,14 @@ impl EngineHandle {
 
 fn apply_late_probe(state: &Arc<EngineState>, report: &LateProbeReport) {
     state.emit(secret_store_status_event(&report.status));
-    if !report.status.is_persistent() {
-        // Still session-only: only the reason changed, and the user was warned.
+    if let Some(warning) = report.status.warning_message() {
+        // The timeout warning promised a switch to the keychain, which will not
+        // happen now.
+        state.notify(
+            NotificationLevel::Warning,
+            "OS Keychain Unavailable",
+            warning,
+        );
         return;
     }
     let (level, message) = upgrade_message(report);

@@ -3,15 +3,17 @@
 //! MCP credentials that looked missing until then.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::Duration;
 
 use shale_app::{EngineConfig, ShaleEngine};
 use shale_core::{
-    CoreEvent, McpServerConfig, McpTransport, ProviderConfig, ProviderKind, SecretKey, SecretStore,
+    AppCommand, CoreError, CoreEvent, CoreResult, McpServerConfig, McpTransport, NotificationLevel,
+    ProviderConfig, ProviderKind, SecretKey, SecretStore,
 };
 use shale_store::secrets::DeferredSecretStore;
-use shale_store::{MemorySecretStore, Store};
+use shale_store::{MemorySecretStore, Store, StoreError};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -162,6 +164,184 @@ async fn late_keychain_probe_reloads_provider_and_mcp_credentials() {
     })
     .await
     .expect("the MCP server must reconnect with its saved credentials");
+
+    handle.shutdown_and_wait().await;
+}
+
+/// Keychain that rejects every change while `rejecting` is set.
+#[derive(Default)]
+struct RejectingKeychain {
+    inner: MemorySecretStore,
+    rejecting: AtomicBool,
+}
+
+impl RejectingKeychain {
+    fn check(&self) -> CoreResult<()> {
+        if self.rejecting.load(Ordering::SeqCst) {
+            return Err(CoreError::SecretStoreUnavailable("prompt dismissed".into()));
+        }
+        Ok(())
+    }
+}
+
+impl SecretStore for RejectingKeychain {
+    fn get(&self, account: &str) -> CoreResult<Option<SecretKey>> {
+        self.inner.get(account)
+    }
+
+    fn set(&self, account: &str, secret: &SecretKey) -> CoreResult<()> {
+        self.check()?;
+        self.inner.set(account, secret)
+    }
+
+    fn delete(&self, account: &str) -> CoreResult<()> {
+        self.check()?;
+        self.inner.delete(account)
+    }
+}
+
+/// Next notification with one of `titles`.
+async fn next_notification(
+    events: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    titles: &[&str],
+) -> (NotificationLevel, String, String) {
+    let event = recv_until(
+        events,
+        |event| matches!(event, CoreEvent::Notification { title, .. } if titles.contains(&title.as_str())),
+    )
+    .await;
+    match event {
+        CoreEvent::Notification {
+            level,
+            title,
+            message,
+        } => (level, title, message),
+        _ => unreachable!("recv_until matched a notification"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn late_probe_failure_tells_the_user_the_real_reason() {
+    let (answer, probe) = std_mpsc::channel::<()>();
+    let deferred = DeferredSecretStore::from_probe_fn(Duration::from_millis(20), move || {
+        probe.recv().expect("test answers the probe");
+        Err(StoreError::SecretStore("prompt dismissed".into()))
+    });
+    assert!(deferred.wait_status().is_volatile());
+    let secrets = Arc::clone(&deferred) as Arc<dyn SecretStore>;
+    let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).unwrap());
+    let (handle, mut events) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        EngineConfig {
+            auto_detect_local: false,
+            ..EngineConfig::default()
+        },
+    );
+    handle.follow_secret_store(&deferred);
+    answer.send(()).unwrap();
+
+    let (level, _, message) = next_notification(&mut events, &["OS Keychain Unavailable"]).await;
+    assert_eq!(level, NotificationLevel::Warning);
+    assert!(message.contains("prompt dismissed"), "{message}");
+    assert!(!message.contains("will switch"), "{message}");
+
+    handle.shutdown_and_wait().await;
+}
+
+/// Saving again with the secret field left blank, as the warning about rejected
+/// changes suggests, either writes the secret or reports a failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn saving_again_reports_success_only_once_the_keychain_has_the_secret() {
+    let keychain = Arc::new(RejectingKeychain::default());
+    keychain.rejecting.store(true, Ordering::SeqCst);
+    let (answer, probe) = std_mpsc::channel::<()>();
+    let probed_keychain = Arc::clone(&keychain);
+    let deferred = DeferredSecretStore::from_probe_fn(Duration::from_millis(20), move || {
+        probe.recv().expect("test answers the probe");
+        Ok(probed_keychain as Arc<dyn SecretStore>)
+    });
+    assert!(deferred.wait_status().is_volatile());
+
+    let secrets = Arc::clone(&deferred) as Arc<dyn SecretStore>;
+    let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).unwrap());
+    let mut provider = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    provider.display_name = "Rejected Provider".to_owned();
+    provider.base_url = "http://127.0.0.1:9/v1".to_owned();
+    provider.keychain_account = "provider:rejected-401".to_owned();
+    let mut server = McpServerConfig {
+        id: "docs".to_owned(),
+        name: "Docs".to_owned(),
+        transport: McpTransport::Http {
+            url: "http://127.0.0.1:9/mcp".to_owned(),
+            headers: BTreeMap::from([("X-Docs-Token".to_owned(), "typed-token".to_owned())]),
+        },
+        enabled: false,
+        tool_timeout_secs: None,
+    };
+    // Entered while the keychain was still unavailable.
+    store.upsert_provider_config(&provider).unwrap();
+    secrets
+        .set(&provider.keychain_account, &SecretKey::new("sk-typed"))
+        .unwrap();
+    store.upsert_mcp_server(&server).unwrap();
+    server = server.redacted_for_ui();
+
+    let (handle, mut events) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        EngineConfig {
+            auto_detect_local: false,
+            ..EngineConfig::default()
+        },
+    );
+    handle.follow_secret_store(&deferred);
+    answer.send(()).unwrap();
+    let (level, _, message) = next_notification(&mut events, &["OS Keychain Connected"]).await;
+    assert_eq!(level, NotificationLevel::Warning);
+    assert!(
+        message.contains("mcp:docs:header:X-Docs-Token"),
+        "{message}"
+    );
+
+    let mcp_titles = ["MCP Server Saved", "MCP Save Failed"];
+    let provider_titles = ["Provider Saved", "Keychain Error"];
+    let mcp_account = "mcp:docs:header:X-Docs-Token";
+    for (rejecting, level) in [
+        (true, NotificationLevel::Error),
+        (false, NotificationLevel::Success),
+    ] {
+        keychain.rejecting.store(rejecting, Ordering::SeqCst);
+        handle
+            .send(AppCommand::SaveMcpServer {
+                config: server.clone(),
+            })
+            .unwrap();
+        let saved = next_notification(&mut events, &mcp_titles).await;
+        assert_eq!(saved.0, level, "{saved:?}");
+        handle
+            .send(AppCommand::SaveProviderConfig {
+                config: provider.clone(),
+            })
+            .unwrap();
+        let saved = next_notification(&mut events, &provider_titles).await;
+        assert_eq!(saved.0, level, "{saved:?}");
+        assert!(!saved.2.contains("sk-typed"));
+
+        for (account, typed) in [
+            (mcp_account, "typed-token"),
+            (provider.keychain_account.as_str(), "sk-typed"),
+        ] {
+            let stored = keychain.get(account).unwrap();
+            assert_eq!(
+                stored.as_ref().map(SecretKey::expose),
+                (!rejecting).then_some(typed),
+                "{account}"
+            );
+        }
+    }
 
     handle.shutdown_and_wait().await;
 }

@@ -2,11 +2,15 @@
 //! timeout must upgrade the session to the keychain instead of being discarded.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use shale_core::{CoreError, CoreResult, McpServerConfig, McpTransport, SecretKey, SecretStore};
+use shale_core::{
+    Conversation, CoreError, CoreResult, McpServerConfig, McpTransport, SecretKey, SecretStore,
+};
 use shale_store::repo::{mcp_env_account, mcp_header_account, mcp_url_query_account};
 use shale_store::secrets::{DeferredSecretStore, LateProbeReport, SecretBackendStatus};
 use shale_store::{MemorySecretStore, Store, StoreError, StoreResult};
@@ -555,4 +559,270 @@ fn rows_from_earlier_versions_never_lose_saved_secrets_on_save() {
             );
         }
     }
+}
+
+/// The form never shows existing secrets, so saving it again passes them blank.
+#[test]
+fn saving_an_mcp_form_again_writes_the_secrets_that_the_keychain_rejected() {
+    let query = "mcp:remote:url:query";
+    let header = "mcp:remote:header:Authorization";
+    let keychain = Arc::new(RejectingKeychain {
+        inner: MemorySecretStore::new(),
+        rejected: Mutex::new(vec![query, header]),
+    });
+    let (deferred, answer) = timed_out_store();
+    let store = Store::open_in_memory(Arc::clone(&deferred) as _).unwrap();
+    store
+        .upsert_mcp_server(&remote_server("https://x.example/mcp?token=typed"))
+        .unwrap();
+    let reports = late_reports(&deferred);
+    answer.send(Ok(Arc::clone(&keychain) as _)).unwrap();
+    let report = reports.recv_timeout(TEST_DEADLINE).unwrap();
+    assert_eq!(report.unsaved_accounts, [header, query]);
+
+    let mut form = store.get_mcp_server("remote").unwrap().redacted_for_ui();
+    assert!(matches!(
+        &form.transport,
+        McpTransport::Http { url, headers }
+            if url == "https://x.example/mcp?[REDACTED]" && headers["Authorization"].is_empty()
+    ));
+    form.name = "renamed".to_owned();
+    // The header is written first, so this covers a failure of either secret.
+    for still_rejected in [vec![query, header], vec![query]] {
+        *keychain.rejected.lock().unwrap() = still_rejected;
+        store
+            .upsert_mcp_server(&form)
+            .expect_err("a secret that was not written must not be reported as saved");
+        let current = store.get_mcp_server("remote").unwrap();
+        assert_eq!(current.name, "remote");
+        assert_eq!(
+            current.transport,
+            remote_server("https://x.example/mcp?token=typed").transport,
+            "the session keeps using the secrets"
+        );
+    }
+
+    keychain.rejected.lock().unwrap().clear();
+    store.upsert_mcp_server(&form).unwrap();
+    assert_eq!(value(&*keychain, header).as_deref(), Some("saved-header"));
+    assert_eq!(value(&*keychain, query).as_deref(), Some("token=typed"));
+    assert_eq!(store.get_mcp_server("remote").unwrap().name, "renamed");
+}
+
+/// Keychain whose changes wait, like an unlock prompt, until the test allows them.
+#[derive(Default)]
+struct PromptingKeychain {
+    inner: MemorySecretStore,
+    prompting: Mutex<bool>,
+    answered: Condvar,
+    waiting: AtomicUsize,
+}
+
+impl PromptingKeychain {
+    fn set_prompting(&self, prompting: bool) {
+        *self.prompting.lock().unwrap() = prompting;
+        self.answered.notify_all();
+    }
+
+    fn wait_for_answer(&self) {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let mut prompting = self.prompting.lock().unwrap();
+        while *prompting {
+            prompting = self.answered.wait(prompting).unwrap();
+        }
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    fn wait_until_prompted(&self) {
+        let deadline = Instant::now() + TEST_DEADLINE;
+        while self.waiting.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the keychain was never called");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+impl SecretStore for PromptingKeychain {
+    fn get(&self, account: &str) -> CoreResult<Option<SecretKey>> {
+        self.inner.get(account)
+    }
+
+    fn set(&self, account: &str, secret: &SecretKey) -> CoreResult<()> {
+        self.wait_for_answer();
+        self.inner.set(account, secret)
+    }
+
+    fn delete(&self, account: &str) -> CoreResult<()> {
+        self.wait_for_answer();
+        self.inner.delete(account)
+    }
+}
+
+type McpChange = fn(&Store) -> StoreResult<()>;
+
+const MCP_CHANGES: [McpChange; 2] = [
+    |store| store.upsert_mcp_server(&docs_server(&[("A", "new-a")])),
+    |store| store.delete_mcp_server("docs").map(drop),
+];
+
+/// Runs `change` while the keychain waits for the user, and checks that other
+/// data can be written before the prompt is answered.
+fn assert_database_stays_writable(
+    store: &Arc<Store>,
+    keychain: &PromptingKeychain,
+    change: McpChange,
+) {
+    let changing = {
+        let store = Arc::clone(store);
+        thread::spawn(move || change(&store))
+    };
+    keychain.wait_until_prompted();
+    // Lets the change reach the point where it waits in either scenario.
+    thread::sleep(Duration::from_millis(100));
+
+    let (tx, written) = mpsc::channel();
+    let writer = {
+        let store = Arc::clone(store);
+        thread::spawn(move || tx.send(store.create_conversation(&Conversation::new("chat"))))
+    };
+    let result = written.recv_timeout(Duration::from_secs(2));
+    let change_waited = !changing.is_finished();
+    // Answer the prompt before asserting, so that a failure cannot hang the test.
+    keychain.set_prompting(false);
+    changing.join().unwrap().unwrap();
+    writer.join().unwrap().unwrap();
+    result
+        .expect("database writes must not wait for the keychain prompt")
+        .unwrap();
+    assert!(change_waited, "the MCP change must wait for the keychain");
+}
+
+#[test]
+fn mcp_changes_waiting_for_a_keychain_prompt_do_not_block_the_database() {
+    for change in MCP_CHANGES {
+        let keychain = Arc::new(PromptingKeychain::default());
+        let store = Arc::new(Store::open_in_memory(Arc::clone(&keychain) as _).unwrap());
+        store
+            .upsert_mcp_server(&docs_server(&[("A", "saved-a")]))
+            .unwrap();
+        keychain.set_prompting(true);
+        assert_database_stays_writable(&store, &keychain, change);
+    }
+}
+
+#[test]
+fn mcp_changes_waiting_for_the_replay_do_not_block_the_database() {
+    for (change, expected) in MCP_CHANGES.into_iter().zip([Some("new-a"), None]) {
+        let keychain = Arc::new(PromptingKeychain::default());
+        let (deferred, answer) = timed_out_store();
+        let store = Arc::new(Store::open_in_memory(Arc::clone(&deferred) as _).unwrap());
+        store
+            .upsert_mcp_server(&docs_server(&[("A", "typed-a")]))
+            .unwrap();
+        // The replay now holds the store's own lock during the prompt.
+        keychain.set_prompting(true);
+        answer.send(Ok(Arc::clone(&keychain) as _)).unwrap();
+        keychain.wait_until_prompted();
+        assert_database_stays_writable(&store, &keychain, change);
+        assert_eq!(
+            value(&*keychain, &mcp_header_account("docs", "A")).as_deref(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn moving_a_rejected_key_never_overwrites_a_newer_one() {
+    /// Rejects the replay, then prompts.
+    struct Keychain {
+        prompting: PromptingKeychain,
+        rejecting: Mutex<bool>,
+    }
+    impl SecretStore for Keychain {
+        fn get(&self, account: &str) -> CoreResult<Option<SecretKey>> {
+            self.prompting.get(account)
+        }
+        fn set(&self, account: &str, secret: &SecretKey) -> CoreResult<()> {
+            if *self.rejecting.lock().unwrap() {
+                return Err(CoreError::SecretStoreUnavailable("write rejected".into()));
+            }
+            self.prompting.set(account, secret)
+        }
+        fn delete(&self, account: &str) -> CoreResult<()> {
+            self.prompting.delete(account)
+        }
+    }
+
+    let keychain = Arc::new(Keychain {
+        prompting: PromptingKeychain::default(),
+        rejecting: Mutex::new(true),
+    });
+    let (deferred, answer) = timed_out_store();
+    let reports = late_reports(&deferred);
+    deferred.set("key", &SecretKey::new("older")).unwrap();
+    answer.send(Ok(Arc::clone(&keychain) as _)).unwrap();
+    let report = reports.recv_timeout(TEST_DEADLINE).unwrap();
+    assert_eq!(report.unsaved_accounts, ["key"]);
+
+    *keychain.rejecting.lock().unwrap() = false;
+    keychain.prompting.set_prompting(true);
+    let moving = {
+        let deferred = Arc::clone(&deferred);
+        thread::spawn(move || deferred.persist_session_change("key"))
+    };
+    keychain.prompting.wait_until_prompted();
+    let saving = {
+        let deferred = Arc::clone(&deferred);
+        thread::spawn(move || deferred.set("key", &SecretKey::new("newer")))
+    };
+    thread::sleep(Duration::from_millis(100));
+    let concurrent_writes = keychain.prompting.waiting.load(Ordering::SeqCst);
+    keychain.prompting.set_prompting(false);
+    moving.join().unwrap().unwrap();
+    saving.join().unwrap().unwrap();
+    assert_eq!(concurrent_writes, 1, "the newer write must come second");
+    assert_eq!(value(&*keychain, "key").as_deref(), Some("newer"));
+    assert_eq!(value(&*deferred, "key").as_deref(), Some("newer"));
+}
+
+/// Another process can replace the row while the keychain waits for the user.
+#[test]
+fn mcp_save_starts_over_when_the_row_changed_during_the_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("shale.db");
+    let keychain = Arc::new(PromptingKeychain::default());
+    let store = Arc::new(Store::open(&db_path, Arc::clone(&keychain) as _).unwrap());
+    store
+        .upsert_mcp_server(&docs_server(&[("A", "saved-a")]))
+        .unwrap();
+
+    keychain.set_prompting(true);
+    let saving = {
+        let store = Arc::clone(&store);
+        thread::spawn(move || store.upsert_mcp_server(&docs_server(&[("A", "new-a")])))
+    };
+    keychain.wait_until_prompted();
+    let added = mcp_header_account("docs", "ADDED");
+    keychain
+        .inner
+        .set(&added, &SecretKey::new("other"))
+        .unwrap();
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute(
+            r#"UPDATE mcp_servers SET transport_json =
+               '{"type":"http","url":"http://127.0.0.1:9/mcp","headers":{"A":"","ADDED":""}}'"#,
+            [],
+        )
+        .unwrap();
+    keychain.set_prompting(false);
+    saving.join().unwrap().unwrap();
+
+    let saved = store.get_mcp_server("docs").unwrap();
+    assert_eq!(saved.transport, docs_server(&[("A", "new-a")]).transport);
+    assert_eq!(
+        value(&*keychain, &added),
+        None,
+        "no orphaned secret is left"
+    );
 }

@@ -357,9 +357,13 @@ struct ProbeInner {
     /// user removed does not come back when a late probe exposes the keychain.
     /// After an upgrade this holds only changes that the keychain rejected.
     session_changes: Mutex<HashMap<String, Option<SecretKey>>>,
-    /// Held shared by `set`, `delete` and [`SessionTransaction`], and exclusively while a late probe replays
-    /// `session_changes`, so no write can slip between the replay and the switch
-    /// to the keychain. Never held while waiting for the probe.
+    /// Held shared by `set`, `delete` and [`SessionTransaction`], and exclusively
+    /// while `session_changes` are moved to the keychain, so no write can slip
+    /// between the replay and the switch to the keychain. Never held while waiting
+    /// for the probe.
+    ///
+    /// Its holder can wait on an OS prompt, so never wait for this gate while
+    /// holding a database connection.
     mutation_gate: RwLock<()>,
     late: Mutex<LateProbe>,
 }
@@ -759,6 +763,34 @@ impl SecretStore for DeferredSecretStore {
 
     fn delete(&self, account: &str) -> CoreResult<()> {
         self.apply_change(account, None)
+    }
+
+    fn persist_session_change(&self, account: &str) -> CoreResult<()> {
+        let _ = self.wait_status();
+        if !lock_ignoring_poison(&self.inner.session_changes).contains_key(account) {
+            return Ok(());
+        }
+        // Exclusive, unlike a normal write: a newer value saved at the same time
+        // must not be overwritten by the older one that is moved here.
+        let _exclusive = self
+            .inner
+            .mutation_gate
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(keychain) = self.inner.keychain() else {
+            // Recorded already, and replayed if a late probe succeeds.
+            return Ok(());
+        };
+        let change = lock_ignoring_poison(&self.inner.session_changes)
+            .get(account)
+            .cloned();
+        match &change {
+            Some(Some(secret)) => keychain.set(account, secret)?,
+            Some(None) => keychain.delete(account)?,
+            None => return Ok(()),
+        }
+        lock_ignoring_poison(&self.inner.session_changes).remove(account);
+        Ok(())
     }
 
     fn begin_transaction(&self) -> Option<Box<dyn SecretTransaction + '_>> {
