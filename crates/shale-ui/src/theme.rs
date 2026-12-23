@@ -177,6 +177,24 @@ pub struct ShalePalette {
     pub always_visible_focus_rings: bool,
 }
 
+/// Opacity of the success / danger tint behind added and removed diff rows.
+const DIFF_ROW_TINT_OPACITY: f32 = 0.14;
+
+/// Opacity of the accent tint behind the active diff hunk header.
+const ACTIVE_HUNK_TINT_OPACITY: f32 = 0.16;
+
+/// Colors of a row painted with a translucent tint, with small text kept readable on the
+/// tint as composited over the opaque surface behind it.
+#[derive(Debug, Clone, Copy)]
+pub struct TintedRowColors {
+    /// Translucent row background.
+    pub tint: Hsla,
+    /// Text in the tint's own hue, such as the `+` / `-` marker or the hunk header.
+    pub accent_text: Hsla,
+    /// Neutral metadata such as line numbers. `tertiary` is only tuned for opaque surfaces.
+    pub muted_text: Hsla,
+}
+
 /// Global focus-ring accessibility preferences synced with the active theme and user settings.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ShaleFocusRingConfig {
@@ -333,6 +351,33 @@ impl ShalePalette {
         }
     }
 
+    /// Colors for an added (`success`) or removed (`danger`) diff row painted over `base`,
+    /// the opaque surface behind the diff.
+    #[must_use]
+    pub fn diff_row_colors(self, accent: Hsla, base: Hsla) -> TintedRowColors {
+        self.tinted_row_colors(accent, DIFF_ROW_TINT_OPACITY, base)
+    }
+
+    /// Colors for the active diff hunk header painted over `base`, the opaque surface behind it.
+    #[must_use]
+    pub fn active_hunk_colors(self, base: Hsla) -> TintedRowColors {
+        self.tinted_row_colors(self.primary, ACTIVE_HUNK_TINT_OPACITY, base)
+    }
+
+    fn tinted_row_colors(self, accent: Hsla, tint_opacity: f32, base: Hsla) -> TintedRowColors {
+        let tint = accent.opacity(tint_opacity);
+        let painted = [base.blend(tint)];
+        TintedRowColors {
+            tint,
+            accent_text: strengthen_toward_foreground(accent, self.foreground, &painted),
+            muted_text: strengthen_toward_foreground(
+                self.muted_foreground,
+                self.foreground,
+                &painted,
+            ),
+        }
+    }
+
     /// Returns a hue-consistent modal overlay backdrop color.
     #[must_use]
     pub fn overlay_backdrop(self) -> Hsla {
@@ -356,6 +401,17 @@ impl ShalePalette {
     }
 }
 
+/// Contrast target for derived text colors: WCAG AA (`4.5:1`) plus a margin for 8-bit rounding.
+const DERIVED_TEXT_MIN_CONTRAST: f64 = 4.55;
+
+/// Returns the lowest contrast ratio of `text` against the opaque `surfaces`.
+fn min_contrast_over(text: Hsla, surfaces: &[Hsla]) -> f64 {
+    surfaces
+        .iter()
+        .map(|&surface| hsla_contrast_ratio_over(text, surface))
+        .fold(f64::INFINITY, f64::min)
+}
+
 /// Derives a hue-faithful `tertiary` metadata color by softening `muted_fg` toward `bg`
 /// only as far as WCAG 2.1 AA (`>= 4.5:1`) permits against every surface in `surfaces`.
 fn derive_wcag_aa_tertiary(
@@ -365,29 +421,22 @@ fn derive_wcag_aa_tertiary(
     surfaces: &[Hsla],
     is_dark: bool,
 ) -> Hsla {
-    const MIN_CONTRAST: f64 = 4.55;
-
-    let min_contrast = |candidate: Hsla| -> f64 {
-        surfaces
-            .iter()
-            .map(|&surface| hsla_contrast_ratio_over(candidate, surface))
-            .fold(f64::INFINITY, f64::min)
-    };
+    let min_contrast = |candidate: Hsla| min_contrast_over(candidate, surfaces);
 
     let preferred_alpha = if is_dark { 0.84 } else { 0.86 };
     let preferred = bg.blend(muted_fg.opacity(preferred_alpha));
-    if min_contrast(preferred) >= MIN_CONTRAST {
+    if min_contrast(preferred) >= DERIVED_TEXT_MIN_CONTRAST {
         return preferred;
     }
 
-    if min_contrast(muted_fg) >= MIN_CONTRAST {
+    if min_contrast(muted_fg) >= DERIVED_TEXT_MIN_CONTRAST {
         let mut lo = preferred_alpha;
         let mut hi = 1.0_f32;
         let mut best = muted_fg;
         for _ in 0..16 {
             let mid = (lo + hi) * 0.5;
             let candidate = bg.blend(muted_fg.opacity(mid));
-            if min_contrast(candidate) >= MIN_CONTRAST {
+            if min_contrast(candidate) >= DERIVED_TEXT_MIN_CONTRAST {
                 best = candidate;
                 hi = mid;
             } else {
@@ -397,24 +446,32 @@ fn derive_wcag_aa_tertiary(
         return best;
     }
 
-    if min_contrast(foreground) >= MIN_CONTRAST {
-        let mut lo = 0.0_f32;
-        let mut hi = 1.0_f32;
-        let mut best = foreground;
-        for _ in 0..16 {
-            let mid = (lo + hi) * 0.5;
-            let candidate = muted_fg.blend(foreground.opacity(mid));
-            if min_contrast(candidate) >= MIN_CONTRAST {
-                best = candidate;
-                hi = mid;
-            } else {
-                lo = mid;
-            }
-        }
-        return best;
+    strengthen_toward_foreground(muted_fg, foreground, surfaces)
+}
+
+/// Blends `text` toward `foreground` only as far as WCAG AA requires on every opaque surface in
+/// `surfaces`. Returns `text` unchanged if it already passes, or if `foreground` itself fails.
+fn strengthen_toward_foreground(text: Hsla, foreground: Hsla, surfaces: &[Hsla]) -> Hsla {
+    let passes =
+        |candidate: Hsla| min_contrast_over(candidate, surfaces) >= DERIVED_TEXT_MIN_CONTRAST;
+    if passes(text) || !passes(foreground) {
+        return text;
     }
 
-    muted_fg
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    let mut best = foreground;
+    for _ in 0..16 {
+        let mid = (lo + hi) * 0.5;
+        let candidate = text.blend(foreground.opacity(mid));
+        if passes(candidate) {
+            best = candidate;
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    best
 }
 
 fn approx_hsla_eq(a: Hsla, b: Hsla) -> bool {

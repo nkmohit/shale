@@ -603,7 +603,37 @@ fn issue_358_all_builtin_themes_satisfy_wcag_aa_contrast_on_composited_surfaces(
                 }
             }
 
-            // 4. Semantic button / badge foregrounds on their filled backgrounds.
+            // 4. Diff text on its translucent tint, composited over the surface the view paints
+            // behind it: the artifact pane uses `surface`, Arena columns use `background`.
+            for (base_name, base) in [
+                ("artifact/surface", p.surface),
+                ("arena/background", p.background),
+            ] {
+                for (row_name, row) in [
+                    ("added", p.diff_row_colors(p.success, base)),
+                    ("removed", p.diff_row_colors(p.danger, base)),
+                    ("active hunk", p.active_hunk_colors(base)),
+                ] {
+                    assert!(row.tint.a < 1.0, "{theme_name}: {row_name} tint is opaque");
+                    let painted = base.blend(row.tint);
+                    for (text_name, text) in [
+                        ("accent text", row.accent_text),
+                        ("line number", row.muted_text),
+                        ("content", p.foreground),
+                    ] {
+                        let ratio = shale_ui::hsla_contrast_ratio_over(text, painted);
+                        assert!(
+                            ratio >= WCAG_AA,
+                            "{theme_name}: {row_name} {text_name} ({}) on {base_name} tint ({}) contrast {ratio:.2}:1 < {WCAG_AA:.1}:1",
+                            shale_ui::hsla_to_core_rgba(text),
+                            shale_ui::hsla_to_core_rgba(painted),
+                        );
+                    }
+                }
+            }
+
+            // 5. Primary fill and semantic tag foregrounds on their filled backgrounds. Filled
+            // danger buttons read the separate `button_danger*` tokens, which are not covered here.
             for (pair_name, fg, bg) in [
                 ("primary_foreground/primary", t.primary_foreground, t.primary),
                 ("success_foreground/success", t.success_foreground, t.success),
@@ -620,7 +650,7 @@ fn issue_358_all_builtin_themes_satisfy_wcag_aa_contrast_on_composited_surfaces(
                 );
             }
 
-            // 5. High-contrast themes preserve WCAG AAA primary text & border contrast.
+            // 6. High-contrast themes preserve WCAG AAA primary text & border contrast.
             if is_high_contrast {
                 for (surf_name, surf) in surfaces {
                     let ratio = shale_ui::hsla_contrast_ratio_over(p.foreground, surf);
