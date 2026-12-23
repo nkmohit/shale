@@ -256,6 +256,105 @@ async fn multi_instance_provider_routing_presets_and_delete() {
 }
 
 #[tokio::test]
+async fn knowledge_citations_event_lists_only_passages_in_the_prompt() {
+    // Six matching files of about 2,000 characters do not fit the 8,000-character context.
+    let kb_dir = tempdir().unwrap();
+    for file_ix in 1..=6 {
+        let body = (0..40)
+            .map(|line| format!("zirconium f{file_ix} l{line:02} {}", "x".repeat(33)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(body.chars().count() >= 2_000);
+        std::fs::write(kb_dir.path().join(format!("part{file_ix}.md")), body).unwrap();
+    }
+
+    let (mock_url, captured, mock_task) =
+        spawn_capturing_openai_mock("rag-model", "Answer [1].").await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let folder = store
+        .add_knowledge_folder("Reactor Notes", kb_dir.path())
+        .unwrap();
+    store.index_knowledge_folder(&folder.id).unwrap();
+    assert_eq!(
+        store
+            .query_knowledge(None, "zirconium", 6)
+            .unwrap()
+            .passages
+            .len(),
+        6
+    );
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        base_test_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    let mut cfg = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    cfg.base_url = mock_url;
+    handle
+        .send(AppCommand::SaveProviderConfig { config: cfg })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ProvidersUpdated { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: ConversationId::new(),
+            parent_id: None,
+            content: "zirconium".into(),
+            attachments: vec![],
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: "rag-model".into(),
+            params: ModelParams::default(),
+            use_knowledge: true,
+        })
+        .unwrap();
+    let mut citations = Vec::new();
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::KnowledgeCitationsLoaded { citations: got, .. } => {
+            citations = got;
+            None
+        }
+        CoreEvent::StreamFinished {
+            status: MessageStatus::Complete,
+            ..
+        } => Some(()),
+        CoreEvent::StreamError { error, .. } => panic!("unexpected stream error: {error}"),
+        _ => None,
+    })
+    .await;
+
+    // The request body is JSON, so prompt newlines appear as a literal `\n`.
+    let body = captured.lock().unwrap().last().unwrap().body.clone();
+    let prompt_headers: Vec<&str> = body
+        .split("\\n")
+        .filter(|line| line.starts_with('[') && line.contains("] part"))
+        .collect();
+    let event_headers: Vec<String> = citations
+        .iter()
+        .map(|c| {
+            format!(
+                "[{}] {}:{}-{}",
+                c.citation_index, c.relative_path, c.start_line, c.end_line
+            )
+        })
+        .collect();
+    assert!(!citations.is_empty() && citations.len() < 6);
+    assert_eq!(prompt_headers, event_headers);
+    assert!(citations.iter().all(|c| c.folder_name == "Reactor Notes"));
+
+    handle.shutdown();
+    mock_task.abort();
+}
+
+#[tokio::test]
 async fn local_knowledge_rag_indexes_injects_cited_context_and_respects_toggles() {
     let kb_dir = tempdir().unwrap();
     std::fs::write(
@@ -476,6 +575,7 @@ async fn manual_update_checker_never_pings_on_startup_and_verifies_loopback_rele
     let release_endpoint = format!("http://{addr}/releases/latest");
     let asset_url = format!("http://{addr}/assets/{asset_name}");
     let sums_url = format!("http://{addr}/assets/SHA256SUMS.txt");
+    let signature_url = format!("{sums_url}.minisig");
     let html_url = format!("http://{addr}/releases/tag/v9.9.9");
 
     let release_json = serde_json::json!({
@@ -486,11 +586,24 @@ async fn manual_update_checker_never_pings_on_startup_and_verifies_loopback_rele
         "prerelease": false,
         "assets": [
             { "name": asset_name, "browser_download_url": asset_url },
-            { "name": "SHA256SUMS.txt", "browser_download_url": sums_url }
+            { "name": "SHA256SUMS.txt", "browser_download_url": sums_url },
+            { "name": "SHA256SUMS.txt.minisig", "browser_download_url": signature_url }
         ]
     })
     .to_string();
     let sums_body = format!("{expected_digest}  {asset_name}\n");
+    let release_key =
+        minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
+            .expect("throwaway key pair");
+    let signature_body = minisign::sign(
+        Some(&release_key.pk),
+        &release_key.sk,
+        sums_body.as_bytes(),
+        Some(&shale_providers::release_trusted_comment("v9.9.9")),
+        None,
+    )
+    .expect("sign manifest")
+    .into_string();
 
     let srv_task = tokio::spawn(async move {
         loop {
@@ -500,10 +613,13 @@ async fn manual_update_checker_never_pings_on_startup_and_verifies_loopback_rele
             let hits_c = Arc::clone(&hits_srv);
             let rel_json = release_json.clone();
             let sums = sums_body.clone();
+            let signature = signature_body.clone();
             tokio::spawn(async move {
                 let (req_line, _, _) = read_http_request(&mut socket).await;
                 hits_c.fetch_add(1, Ordering::SeqCst);
-                let (ctype, body) = if req_line.contains("SHA256SUMS.txt") {
+                let (ctype, body) = if req_line.contains("SHA256SUMS.txt.minisig") {
+                    ("text/plain", signature)
+                } else if req_line.contains("SHA256SUMS.txt") {
                     ("text/plain", sums)
                 } else {
                     ("application/json", rel_json)
@@ -521,7 +637,9 @@ async fn manual_update_checker_never_pings_on_startup_and_verifies_loopback_rele
 
     let secrets = Arc::new(MemorySecretStore::new());
     let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
-    let cfg = base_test_config().with_update_endpoint(release_endpoint);
+    let cfg = base_test_config()
+        .with_update_endpoint(release_endpoint.clone())
+        .with_update_public_key(release_key.pk.to_base64());
     let (handle, mut rx) =
         ShaleEngine::spawn_on(&tokio::runtime::Handle::current(), store, secrets, cfg);
     wait_bootstrap(&mut rx).await;
@@ -556,6 +674,34 @@ async fn manual_update_checker_never_pings_on_startup_and_verifies_loopback_rele
         other => panic!("expected UpdateAvailable, got {other:?}"),
     }
     assert!(hits.load(Ordering::SeqCst) >= 1);
+    handle.shutdown();
+
+    // A build that trusts another key must still name the newer version, but
+    // must not report it as an available update.
+    let other_key =
+        minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
+            .expect("throwaway key pair");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let cfg = base_test_config()
+        .with_update_endpoint(release_endpoint)
+        .with_update_public_key(other_key.pk.to_base64());
+    let (handle, mut rx) =
+        ShaleEngine::spawn_on(&tokio::runtime::Handle::current(), store, secrets, cfg);
+    wait_bootstrap(&mut rx).await;
+    handle.send(AppCommand::CheckForUpdates).unwrap();
+    let status = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::UpdateCheckCompleted { status } => Some(status),
+        _ => None,
+    })
+    .await;
+    match status {
+        UpdateCheckStatus::Error { message } => assert!(
+            message.contains("Shale v9.9.9") && message.contains("could not be verified"),
+            "unverified update must be named, got `{message}`"
+        ),
+        other => panic!("expected Error, got {other:?}"),
+    }
 
     handle.shutdown();
     srv_task.abort();
