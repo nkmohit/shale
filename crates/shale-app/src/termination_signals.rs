@@ -396,7 +396,8 @@ mod tests {
             .enable_all()
             .build()
             .expect("build runtime");
-        let (events, _events_rx) = shale_mcp::transport_event_channel();
+        let (events, _events_rx) =
+            shale_mcp::transport_event_channel(shale_mcp::TRANSPORT_EVENT_QUEUE_CAP);
         let transport = {
             let _guard = runtime.enter();
             shale_mcp::stdio::StdioTransport::spawn(
