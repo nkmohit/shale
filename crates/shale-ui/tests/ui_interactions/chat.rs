@@ -1001,3 +1001,130 @@ fn active_citation_eviction_remeasures_both_evicted_and_incoming_scroller_rows(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn message_header_timestamps_render_in_local_timezone_and_preserve_utc(cx: &mut TestAppContext) {
+    use chrono::{FixedOffset, TimeZone as _, Utc};
+
+    let ts_user = Utc.with_ymd_and_hms(2026, 12, 19, 17, 46, 0).unwrap();
+    let ts_complete = Utc.with_ymd_and_hms(2026, 12, 19, 20, 45, 0).unwrap();
+    let ts_streaming = Utc.with_ymd_and_hms(2026, 12, 20, 2, 15, 0).unwrap();
+
+    let build_tree = || {
+        let mut conv = Conversation::new("Timezone check");
+        let conv_id = conv.id;
+
+        let mut u1 = Message::user(conv_id, None, "Hi");
+        u1.created_at = ts_user;
+        let u1_id = u1.id;
+
+        let mut a1 = Message::assistant(
+            conv_id,
+            Some(u1_id),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            "Hello there.",
+            MessageStatus::Complete,
+        );
+        a1.created_at = ts_complete;
+        let a1_id = a1.id;
+
+        let mut a2 = Message::assistant(
+            conv_id,
+            Some(a1_id),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            "Still streaming...",
+            MessageStatus::Streaming,
+        );
+        a2.created_at = ts_streaming;
+        conv.active_leaf = Some(a2.id);
+
+        ConversationTree::from_messages(conv, vec![u1, a1, a2]).expect("valid tree")
+    };
+
+    let ist = FixedOffset::east_opt(5 * 3600 + 30 * 60).expect("UTC+05:30");
+    let nst = FixedOffset::west_opt(3 * 3600 + 30 * 60).expect("UTC-03:30");
+
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(build_tree());
+    state.timestamp_offset = Some(ist);
+
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. Asia/Kolkata (+05:30): fractional-hour offset + forward midnight rollover.
+        assert_eq!(window.find("msg-timestamp-0").label(), Some("23:16"));
+        assert_eq!(window.find("msg-timestamp-1").label(), Some("02:15"));
+        assert_eq!(window.find("msg-timestamp-2").label(), Some("07:45"));
+
+        // Stored timestamps remain untouched UTC instants.
+        let stored: Vec<_> = view
+            .read(cx)
+            .state()
+            .active_messages()
+            .iter()
+            .map(|m| m.created_at)
+            .collect();
+        assert_eq!(stored, vec![ts_user, ts_complete, ts_streaming]);
+
+        // 2. Reopening the conversation via ConversationLoaded preserves UTC storage and
+        //    continues rendering local timestamps.
+        let reopened_tree = build_tree();
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(reopened_tree),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(window.find("msg-timestamp-0").label(), Some("23:16"));
+        assert_eq!(window.find("msg-timestamp-1").label(), Some("02:15"));
+        assert_eq!(window.find("msg-timestamp-2").label(), Some("07:45"));
+
+        // 3. Negative fractional-hour offset (-03:30) crosses midnight backward (02:15 -> 22:45).
+        view.update(cx, |v, cx| {
+            v.state_mut().timestamp_offset = Some(nst);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert_eq!(window.find("msg-timestamp-0").label(), Some("14:16"));
+        assert_eq!(window.find("msg-timestamp-1").label(), Some("17:15"));
+        assert_eq!(window.find("msg-timestamp-2").label(), Some("22:45"));
+
+        // 4. Default production path (timestamp_offset = None) renders chrono::Local.
+        view.update(cx, |v, cx| {
+            v.state_mut().timestamp_offset = None;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("msg-timestamp-0").label(),
+            Some(shale_ui::format_message_timestamp_local(ts_user).as_str())
+        );
+        assert_eq!(
+            window.find("msg-timestamp-1").label(),
+            Some(shale_ui::format_message_timestamp_local(ts_complete).as_str())
+        );
+        assert_eq!(
+            window.find("msg-timestamp-2").label(),
+            Some(shale_ui::format_message_timestamp_local(ts_streaming).as_str())
+        );
+
+        // 5. Hiding timestamps removes all timestamp elements from message headers.
+        view.update(cx, |v, cx| {
+            v.state_mut().show_timestamps = false;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("msg-timestamp-0").is_none());
+        assert!(window.try_find("msg-timestamp-1").is_none());
+        assert!(window.try_find("msg-timestamp-2").is_none());
+    })
+    .unwrap();
+}

@@ -285,7 +285,8 @@ fn render_message_row(
             Vec::new()
         };
 
-        let timestamp = msg.created_at.format("%H:%M").to_string();
+        let timestamp =
+            show_timestamps.then(|| root.state.format_message_timestamp(msg.created_at));
 
         // Header bar
         let role_glyph = if is_user {
@@ -387,51 +388,38 @@ fn render_message_row(
             let streaming_label = current_tps
                 .and_then(|tps| format_tokens_per_sec(f64::from(tps)))
                 .unwrap_or_else(|| "Streaming…".into());
-            telemetry = telemetry
-                .child(
-                    h_flex()
-                        .id(SharedString::from(format!("streaming-tps-badge-{ix}")))
-                        .test_support()
-                        .aria_label(if reduced_motion {
-                            format!("Streaming rate {streaming_label} (reduced motion)")
-                        } else {
-                            format!("Streaming rate {streaming_label}")
-                        })
-                        .h(px(20.))
-                        .px(px(6.))
-                        .gap(px(6.))
-                        .rounded(px(5.))
-                        .bg(p.primary.opacity(0.10))
-                        .border_1()
-                        .border_color(p.primary.opacity(0.28))
-                        .items_center()
-                        .flex_shrink_0()
-                        .when(!reduced_motion, |this| {
-                            this.child(render_sparkline(sparkline_samples, p.primary))
-                        })
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .font_family(mono.clone())
-                                .font_features(tabular_mono_features())
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.primary)
-                                .whitespace_nowrap()
-                                .child(streaming_label),
-                        ),
-                )
-                .when(show_timestamps, |this| {
-                    this.child(
+            telemetry = telemetry.child(
+                h_flex()
+                    .id(SharedString::from(format!("streaming-tps-badge-{ix}")))
+                    .test_support()
+                    .aria_label(if reduced_motion {
+                        format!("Streaming rate {streaming_label} (reduced motion)")
+                    } else {
+                        format!("Streaming rate {streaming_label}")
+                    })
+                    .h(px(20.))
+                    .px(px(6.))
+                    .gap(px(6.))
+                    .rounded(px(5.))
+                    .bg(p.primary.opacity(0.10))
+                    .border_1()
+                    .border_color(p.primary.opacity(0.28))
+                    .items_center()
+                    .flex_shrink_0()
+                    .when(!reduced_motion, |this| {
+                        this.child(render_sparkline(sparkline_samples, p.primary))
+                    })
+                    .child(
                         div()
                             .text_size(px(11.))
-                            .font_weight(FontWeight::MEDIUM)
                             .font_family(mono.clone())
                             .font_features(tabular_mono_features())
-                            .text_color(p.tertiary)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.primary)
                             .whitespace_nowrap()
-                            .child(timestamp.clone()),
-                    )
-                });
+                            .child(streaming_label),
+                    ),
+            );
         } else if is_assistant {
             let mut parts: Vec<String> = Vec::new();
             if let Some(lat) = msg.latency {
@@ -462,99 +450,89 @@ fn render_message_row(
                         .child(telemetry_text),
                 );
             }
-            if show_timestamps {
-                telemetry = telemetry.child(
-                    div()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .font_family(mono.clone())
-                        .font_features(tabular_mono_features())
-                        .text_color(p.tertiary)
-                        .whitespace_nowrap()
-                        .child(timestamp),
-                );
-            }
-        } else {
-            if is_user {
-                let view_copy = view.clone();
-                let view_edit = view.clone();
-                telemetry = telemetry.child(
-                    h_flex()
-                        .id(SharedString::from(format!("user-header-actions-{ix}")))
-                        .gap(px(2.))
-                        .items_center()
-                        .opacity(0.0)
-                        .group_hover(row_group.clone(), |s| s.opacity(1.0))
-                        .child(
-                            Button::new(("msg-copy", ix))
-                                .ghost()
-                                .xsmall()
-                                .icon(if copied {
-                                    IconName::Check
-                                } else {
-                                    IconName::Copy
-                                })
-                                .label(if copied { "Copied" } else { "Copy" })
-                                .tooltip("Copy message")
-                                .on_click(move |_, _, cx| {
-                                    view_copy.update(cx, |this, cx| {
-                                        if let Some(text) = this
-                                            .state
-                                            .active_tree
-                                            .as_ref()
-                                            .and_then(|t| t.get(msg_id))
-                                            .map(|m| m.content.clone())
-                                        {
-                                            cx.write_to_clipboard(
-                                                gpui_kit::ClipboardItem::new_string(text),
-                                            );
-                                            this.state.copied_message_id = Some(msg_id);
-                                            this.state.copied_plain_message_id = None;
-                                            cx.notify();
-                                        }
-                                    });
-                                }),
-                        )
-                        .child(
-                            Button::new(("msg-edit-branch", ix))
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Undo2)
-                                .label("Edit")
-                                .tooltip("Edit & branch")
-                                .on_click(move |_, window, cx| {
-                                    view_edit.update(cx, |this, cx| {
-                                        if let Some(content_for_edit) = this
-                                            .state
-                                            .active_tree
-                                            .as_ref()
-                                            .and_then(|t| t.get(msg_id))
-                                            .map(|m| m.content.clone())
-                                        {
-                                            this.state.editing_message_id = Some(msg_id);
-                                            this.composer_input.update(cx, |s, cx| {
-                                                s.set_value(content_for_edit, window, cx);
-                                                s.focus(window, cx);
-                                            });
-                                            cx.notify();
-                                        }
-                                    });
-                                }),
-                        ),
-                );
-            }
-            if show_timestamps {
-                telemetry = telemetry.child(
-                    div()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .font_family(mono.clone())
-                        .font_features(tabular_mono_features())
-                        .text_color(p.tertiary)
-                        .whitespace_nowrap()
-                        .child(timestamp),
-                );
-            }
+        } else if is_user {
+            let view_copy = view.clone();
+            let view_edit = view.clone();
+            telemetry = telemetry.child(
+                h_flex()
+                    .id(SharedString::from(format!("user-header-actions-{ix}")))
+                    .gap(px(2.))
+                    .items_center()
+                    .opacity(0.0)
+                    .group_hover(row_group.clone(), |s| s.opacity(1.0))
+                    .child(
+                        Button::new(("msg-copy", ix))
+                            .ghost()
+                            .xsmall()
+                            .icon(if copied {
+                                IconName::Check
+                            } else {
+                                IconName::Copy
+                            })
+                            .label(if copied { "Copied" } else { "Copy" })
+                            .tooltip("Copy message")
+                            .on_click(move |_, _, cx| {
+                                view_copy.update(cx, |this, cx| {
+                                    if let Some(text) = this
+                                        .state
+                                        .active_tree
+                                        .as_ref()
+                                        .and_then(|t| t.get(msg_id))
+                                        .map(|m| m.content.clone())
+                                    {
+                                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                                            text,
+                                        ));
+                                        this.state.copied_message_id = Some(msg_id);
+                                        this.state.copied_plain_message_id = None;
+                                        cx.notify();
+                                    }
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new(("msg-edit-branch", ix))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Undo2)
+                            .label("Edit")
+                            .tooltip("Edit & branch")
+                            .on_click(move |_, window, cx| {
+                                view_edit.update(cx, |this, cx| {
+                                    if let Some(content_for_edit) = this
+                                        .state
+                                        .active_tree
+                                        .as_ref()
+                                        .and_then(|t| t.get(msg_id))
+                                        .map(|m| m.content.clone())
+                                    {
+                                        this.state.editing_message_id = Some(msg_id);
+                                        this.composer_input.update(cx, |s, cx| {
+                                            s.set_value(content_for_edit, window, cx);
+                                            s.focus(window, cx);
+                                        });
+                                        cx.notify();
+                                    }
+                                });
+                            }),
+                    ),
+            );
+        }
+
+        if let Some(timestamp) = timestamp {
+            telemetry = telemetry.child(
+                div()
+                    .id(SharedString::from(format!("msg-timestamp-{ix}")))
+                    .test_support()
+                    .aria_label(timestamp.clone())
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .font_family(mono.clone())
+                    .font_features(tabular_mono_features())
+                    .text_color(p.tertiary)
+                    .whitespace_nowrap()
+                    .child(timestamp),
+            );
         }
 
         let header = h_flex()
