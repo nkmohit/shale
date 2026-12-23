@@ -237,6 +237,37 @@ fn arena_live_winner_badges_and_myers_diff_toggle(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn arena_columns_without_a_measured_rate_show_a_dash_and_skip_the_tps_badge(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Arena;
+    let columns = &mut state.arena_session.as_mut().expect("arena session").columns;
+    // Column 0 was buffered by its provider: 350 tokens in one chunk after 900 ms.
+    columns[0].latency = Some(ResponseLatency::from_metrics(900, 900, 350));
+    columns[1].latency = Some(ResponseLatency::from_metrics(200, 2_200, 200));
+    columns[2].latency = Some(ResponseLatency::from_metrics(200, 2_200, 100));
+    columns[3].latency = None;
+    let (handle, _view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("arena-badge-tps-1").is_some());
+        for ix in [0usize, 2, 3] {
+            let badge = gpui_kit::SharedString::from(format!("arena-badge-tps-{ix}"));
+            assert!(window.try_find(badge).is_none(), "column {ix}");
+        }
+        assert_eq!(
+            window.find(("arena-col-tps", 0usize)).label(),
+            Some("Throughput —")
+        );
+        let measured = window.find(("arena-col-tps", 1usize));
+        assert!(measured.label().is_some_and(|l| l.contains("100")));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn arena_failed_columns_show_inline_errors_disable_actions_and_skip_badges(
     cx: &mut TestAppContext,
 ) {
@@ -281,7 +312,7 @@ fn arena_failed_columns_show_inline_errors_disable_actions_and_skip_badges(
                     session_id,
                     column_index: 0,
                     usage: None,
-                    latency: Some(ResponseLatency::from_metrics(10, 50, 500)),
+                    latency: Some(ResponseLatency::from_metrics(10, 100, 500)),
                     cost_usd: Some(0.0),
                     status: MessageStatus::Error(auth_error.into()),
                 },

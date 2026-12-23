@@ -23,6 +23,7 @@ pub mod prompts;
 pub mod provider;
 pub mod text;
 pub mod theme;
+pub mod throughput;
 pub mod tokens;
 pub mod tree;
 pub mod web_search;
@@ -113,6 +114,7 @@ pub use theme::{
     LayoutTokens, RgbaColor, ShaleThemeTokens, SyntaxColors, ThemeAppearance, TypographyTokens,
     builtin_community_themes, builtin_themes, contrasting_accent_foreground, import_zed_theme_json,
 };
+pub use throughput::{GenerationMeter, GenerationSample, MIN_GENERATION_WINDOW_MS};
 pub use tokens::{
     ContextBudget, IMAGE_ATTACHMENT_ESTIMATE_TOKENS, MAX_INLINE_TEXT_ATTACHMENT_BYTES,
     MESSAGE_OVERHEAD_TOKENS, TokenEstimator, estimate_attachment_tokens, estimate_context_usage,
@@ -673,6 +675,13 @@ mod tests {
         assert_eq!(lat.ttft_ms, 200);
         assert_eq!(lat.total_ms, 1_200);
         assert!((lat.tokens_per_sec - 100.0).abs() < 1e-6);
+
+        // Buffered replies have no generation window, so no rate either.
+        for (ttft_ms, total_ms, output_tokens) in [(900, 900, 350), (900, 904, 600)] {
+            let buffered = ResponseLatency::from_metrics(ttft_ms, total_ms, output_tokens);
+            assert_eq!(buffered.tokens_per_sec, 0.0);
+            assert_eq!(buffered.measured_tokens_per_sec(), None);
+        }
 
         let configs = ProviderConfig::default_configs();
         assert_eq!(configs.len(), ProviderKind::ALL.len());

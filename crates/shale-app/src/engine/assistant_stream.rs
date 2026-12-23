@@ -7,7 +7,7 @@ use futures::StreamExt as _;
 use serde_json::Value;
 use shale_core::{
     ConversationId, CoreEvent, Message, MessageStatus, ModelParams, NotificationLevel, ProviderId,
-    ProviderKind, ResponseLatency, Role, TokenUsage,
+    ProviderKind, Role, TokenUsage,
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
@@ -24,6 +24,7 @@ use super::mcp::{
 };
 use super::streaming::ActiveStreamGuard;
 use super::titles::maybe_spawn_background_auto_title;
+use super::turn_meter::TurnMeter;
 use super::turns::{
     combine_usage, finalize_cancelled, persist_and_emit_stream_error, status_for_finish,
 };
@@ -159,8 +160,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             persist_lock: Arc::clone(&persist_lock),
         };
 
-        let overall_started = Instant::now();
-        let mut first_token_ms: Option<u64> = None;
+        let mut turn_meter = TurnMeter::start();
         let mut total_usage: Option<TokenUsage> = None;
         let mut checkpoint_error_reported = false;
 
@@ -169,8 +169,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 &state,
                 &mut assistant_msg,
                 total_usage,
-                first_token_ms,
-                overall_started,
+                &turn_meter,
                 &suppress_events,
                 &persist_lock,
             )
@@ -189,8 +188,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         &state,
                         &mut assistant_msg,
                         total_usage,
-                        first_token_ms,
-                        overall_started,
+                        &turn_meter,
                         &suppress_events,
                         &persist_lock,
                     )
@@ -229,8 +227,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 &state,
                 &mut assistant_msg,
                 total_usage,
-                first_token_ms,
-                overall_started,
+                &turn_meter,
                 &suppress_events,
                 &persist_lock,
             )
@@ -305,8 +302,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     &state,
                     &mut assistant_msg,
                     total_usage,
-                    first_token_ms,
-                    overall_started,
+                    &turn_meter,
                     &suppress_events,
                     &persist_lock,
                 )
@@ -364,8 +360,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         &state,
                         &mut assistant_msg,
                         total_usage,
-                        first_token_ms,
-                        overall_started,
+                        &turn_meter,
                         &suppress_events,
                         &persist_lock,
                     )
@@ -378,8 +373,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                             &state,
                             &mut assistant_msg,
                             total_usage,
-                            first_token_ms,
-                            overall_started,
+                            &turn_meter,
                             &suppress_events,
                             &persist_lock,
                         )
@@ -439,16 +433,10 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 };
                 match item {
                     Ok(CoalescedEvent::OutputStarted) => {
-                        first_token_ms
-                            .get_or_insert_with(|| overall_started.elapsed().as_millis() as u64);
+                        turn_meter.record_output_started();
                     }
                     Ok(CoalescedEvent::Delta(delta)) => {
-                        if first_token_ms.is_none()
-                            && (!delta.text.is_empty()
-                                || delta.reasoning.as_deref().is_some_and(|r| !r.is_empty()))
-                        {
-                            first_token_ms = Some(overall_started.elapsed().as_millis() as u64);
-                        }
+                        turn_meter.record_delta(&delta.text, delta.reasoning.as_deref());
                         if !delta.text.is_empty() {
                             round_text.push_str(&delta.text);
                             assistant_msg.content.push_str(&delta.text);
@@ -491,6 +479,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         arguments,
                         provider_state,
                     }) => {
+                        turn_meter.record_tool_call();
                         if let Some(ref ps) = provider_state {
                             replay_state.insert(provider_call_id.clone(), ps.clone());
                         }
@@ -524,12 +513,16 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         round_finish = Some(summary.finish_reason);
                     }
                     Err(ProviderError::Cancelled) => {
+                        turn_meter.finish_interrupted_round(
+                            round_usage,
+                            &round_text,
+                            &round_reasoning,
+                        );
                         finalize_cancelled(
                             &state,
                             &mut assistant_msg,
                             combine_usage(total_usage, round_usage),
-                            first_token_ms,
-                            overall_started,
+                            &turn_meter,
                             &suppress_events,
                             &persist_lock,
                         )
@@ -538,12 +531,16 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     }
                     Err(err) => {
                         if cancel.is_cancelled() {
+                            turn_meter.finish_interrupted_round(
+                                round_usage,
+                                &round_text,
+                                &round_reasoning,
+                            );
                             finalize_cancelled(
                                 &state,
                                 &mut assistant_msg,
                                 combine_usage(total_usage, round_usage),
-                                first_token_ms,
-                                overall_started,
+                                &turn_meter,
                                 &suppress_events,
                                 &persist_lock,
                             )
@@ -567,14 +564,18 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             let round_index = u32::try_from(round).unwrap_or(u32::MAX);
             let round_span = (round_index, round_content_start, round_content_end);
             total_usage = combine_usage(total_usage, round_usage);
+            if cancel.is_cancelled() {
+                turn_meter.finish_interrupted_round(round_usage, &round_text, &round_reasoning);
+            } else {
+                turn_meter.finish_round(round_usage);
+            }
 
             if cancel.is_cancelled() {
                 finalize_cancelled(
                     &state,
                     &mut assistant_msg,
                     total_usage,
-                    first_token_ms,
-                    overall_started,
+                    &turn_meter,
                     &suppress_events,
                     &persist_lock,
                 )
@@ -639,10 +640,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     return;
                 }
 
-                let total_ms = overall_started.elapsed().as_millis() as u64;
-                let ttft_ms = first_token_ms.unwrap_or(total_ms);
-                let out_tokens = total_usage.map_or(0, |u| u.output_tokens);
-                let latency = ResponseLatency::from_metrics(ttft_ms, total_ms, out_tokens);
+                let latency = turn_meter.latency();
 
                 let status = status_for_finish(round_finish.as_ref());
                 assistant_msg.status = status.clone();
@@ -766,10 +764,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     .await;
                 }
 
-                let total_ms = overall_started.elapsed().as_millis() as u64;
-                let ttft_ms = first_token_ms.unwrap_or(total_ms);
-                let out_tokens = total_usage.map_or(0, |u| u.output_tokens);
-                let latency = ResponseLatency::from_metrics(ttft_ms, total_ms, out_tokens);
+                let latency = turn_meter.latency();
 
                 assistant_msg.usage = total_usage;
                 assistant_msg.latency = Some(latency);
@@ -823,8 +818,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     &state,
                     &mut assistant_msg,
                     total_usage,
-                    first_token_ms,
-                    overall_started,
+                    &turn_meter,
                     &suppress_events,
                     &persist_lock,
                 )

@@ -1380,7 +1380,8 @@ impl SseDecoder for GeminiSseDecoder {
         if let Some(usage) = chunk.usage_metadata {
             let reasoning = usage.thoughts_token_count.unwrap_or(0);
             let candidates = usage.candidates_token_count.unwrap_or(0);
-            // Gemini excludes thoughtsTokenCount from candidatesTokenCount.
+            // Gemini always excludes thoughtsTokenCount from candidatesTokenCount, while
+            // `TokenUsage::output_tokens` includes reasoning.
             self.last_usage = Some(TokenUsage {
                 input_tokens: usage.prompt_token_count.unwrap_or(0),
                 output_tokens: candidates.saturating_add(reasoning),

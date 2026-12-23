@@ -1,11 +1,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
 
 use shale_core::{
     Attachment, AutoTitleMode, Conversation, ConversationId, ConversationTree, CoreEvent,
     FALLBACK_CONVERSATION_TITLE, Message, MessageId, MessageStatus, ModelParams, NotificationLevel,
-    ProviderId, ProviderKind, ResponseLatency, StopReason, TokenUsage,
+    ProviderId, ProviderKind, StopReason, TokenUsage,
 };
 use shale_providers::FinishReason;
 use tokio::sync::Mutex as AsyncMutex;
@@ -14,6 +13,7 @@ use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
 use super::image_metadata::clean_message_images;
 use super::titles::derive_conversation_title;
 use super::tree_cache::reconcile_tree_in_progress_messages;
+use super::turn_meter::TurnMeter;
 use super::*;
 
 pub(super) struct SendMessageParams {
@@ -455,8 +455,7 @@ pub(super) async fn finalize_cancelled(
     state: &Arc<EngineState>,
     assistant_msg: &mut Message,
     usage: Option<TokenUsage>,
-    first_token_ms: Option<u64>,
-    started: Instant,
+    turn_meter: &TurnMeter,
     suppress_events: &AtomicBool,
     persist_lock: &AsyncMutex<()>,
 ) {
@@ -468,16 +467,7 @@ pub(super) async fn finalize_cancelled(
 
     let resolved_usage = resolve_cancelled_usage(usage, assistant_msg);
     let out_tokens = resolved_usage.map_or(0, |u| u.output_tokens);
-    let total_ms = started.elapsed().as_millis() as u64;
-    let latency = if first_token_ms.is_some() || out_tokens > 0 {
-        Some(ResponseLatency::from_metrics(
-            first_token_ms.unwrap_or(total_ms),
-            total_ms,
-            out_tokens,
-        ))
-    } else {
-        None
-    };
+    let latency = (turn_meter.received_output() || out_tokens > 0).then(|| turn_meter.latency());
     assistant_msg.status = MessageStatus::Cancelled;
     assistant_msg.usage = resolved_usage;
     assistant_msg.latency = latency;
