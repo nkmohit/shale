@@ -16,7 +16,7 @@ use crate::cli::secret_store_status_event;
 impl EngineHandle {
     /// Makes the engine react when the keychain probe behind `secrets` answers
     /// after its timeout: every window learns the new backend status, and
-    /// provider and MCP credentials are reloaded from the keychain.
+    /// provider, web search and MCP credentials are reloaded from the keychain.
     ///
     /// `secrets` must be the store that this engine was spawned with.
     pub fn follow_secret_store(&self, secrets: &DeferredSecretStore) {
@@ -51,6 +51,7 @@ fn apply_late_probe(state: &Arc<EngineState>, report: &LateProbeReport) {
     let provider_state = Arc::clone(state);
     state.enqueue_lane(LaneKey::Providers, async move {
         provider_state.emit_providers_updated().await;
+        provider_state.emit_web_search_keys().await;
     });
 
     if !state.config.quick_ask_mode {

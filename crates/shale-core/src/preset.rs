@@ -102,7 +102,7 @@ pub fn builtin_presets() -> Vec<AssistantPreset> {
         AssistantPreset {
             id: PresetId::from_uuid(Uuid::from_u128(0x54a1_e000_0000_7000_8000_0000_0002_0005)),
             name: "Local Private".into(),
-            description: "Uses a local Ollama model. Offline unless web search or remote servers are on."
+            description: "Uses a local Ollama model. Web search, @url links, and MCP servers can still go online."
                 .into(),
             icon: "shield".into(),
             system_prompt: "You are a fast assistant running on a local model. Keep answers concise, practical, and directly actionable."

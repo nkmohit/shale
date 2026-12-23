@@ -4813,13 +4813,13 @@ impl ShaleRootView {
                                             .test_support()
                                             .aria_label(
                                                 update_status.clone().unwrap_or_else(|| {
-                                                    "100% local".into()
+                                                    "No update check run".into()
                                                 }),
                                             )
                                             .text_size(px(12.))
                                             .text_color(status_color)
                                             .child(update_status.unwrap_or_else(|| {
-                                                "100% local · Zero background telemetry or automatic update pings."
+                                                "No background telemetry or automatic update checks."
                                                     .into()
                                             })),
                                     ),
@@ -5517,7 +5517,7 @@ impl ShaleRootView {
             .gap(px(16.))
             .child(settings_page_heading(
                 "Data & Portability",
-                "100% local · Zero telemetry. Index local docs, migrate from 8 chat formats & 5 IDE configs, and export safely.",
+                "Stored on this computer · Zero telemetry. Index local docs, migrate from 8 chat formats & 5 IDE configs, and export safely.",
                 p,
             ))
             .child(knowledge_card)

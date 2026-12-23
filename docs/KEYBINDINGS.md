@@ -70,7 +70,7 @@ Built-in presets map to `hotkey_slot` slots `1`–`5`, and custom presets can bi
 | Rust & Systems Engineer | `⌘2` | `Ctrl+2` | Anthropic `claude-sonnet-5-5`, temperature `0.2`, reasoning `medium` |
 | Code Reviewer | `⌘3` | `Ctrl+3` | OpenAI `gpt-6.2-sol`, temperature `0.1` |
 | Concise Technical Writer | `⌘4` | `Ctrl+4` | Active model, temperature `0.4` |
-| Local Private | `⌘5` | `Ctrl+5` | Ollama `qwen4:35b-a3b`, temperature `0.5` (local model; web search, if on, still goes online) |
+| Local Private | `⌘5` | `Ctrl+5` | Ollama `qwen4:35b-a3b`, temperature `0.5` (local model; web search, `@url`, and MCP servers can still go online) |
 | Custom Presets | `⌘6`–`⌘9` | `Ctrl+6`–`Ctrl+9` | User-defined presets with `hotkey_slot` `6`–`9` |
 
 ---

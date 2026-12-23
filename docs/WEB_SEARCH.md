@@ -20,10 +20,10 @@ The server id `shale_web` is reserved for these tools. An MCP server configured 
 These tools go online even when the model itself runs locally, including with the **Local Private** preset.
 
 - `web_search` sends the query, which the model writes from the chat, to the selected search service. The approval card names that service.
-- `web_fetch` connects directly from your computer to the address on the approval card, and to any public address it redirects to.
+- `web_fetch` connects from your computer, or through your [proxy](PROVIDERS.md#network-proxies) if one is set, to the address on the approval card and to any public address it redirects to.
 - Provider search (below) runs on Anthropic's servers.
 
-Turn web search off to keep a local model offline.
+To keep a chat with a local model offline, turn web search off, do not use `@url`, and disconnect MCP servers that use the network. [`SECURITY.md`](../SECURITY.md) lists every way data can leave your computer.
 
 ## Search Backends
 

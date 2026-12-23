@@ -1821,7 +1821,8 @@ fn render_tool_call_card(
                         .whitespace_normal()
                         .child(size_label),
                 );
-            if let Some(destination) = &tc.destination {
+            // Only a waiting call will still be sent. After a denial this line would be wrong.
+            if let Some(destination) = tc.destination.as_ref().filter(|_| is_pending) {
                 let text = format!(
                     "Sends this query to {}.",
                     approval_args::visible_label(destination)

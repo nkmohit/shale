@@ -571,6 +571,12 @@ fn web_search_approval_card_names_the_search_service(cx: &mut TestAppContext) {
             window.find(("mcp-destination", 0usize)).label(),
             Some("Sends this query to Brave.")
         );
+        window.click("mcp-deny-btn", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find(("mcp-destination", 0usize)).is_none(),
+            "a denied call sends nothing"
+        );
     })
     .unwrap();
 }

@@ -35,7 +35,7 @@ fn key_storage_hint(has_key: bool, session_only: bool) -> &'static str {
         }
         (false, false) => "No API key stored yet. It will be stored in the OS keychain.",
         (false, true) => {
-            "No API key stored yet. The OS keychain is unavailable, so a key is kept for this session only."
+            "No API key for this session. The OS keychain is unavailable, so a key saved earlier cannot be read and a new one is kept for this session only."
         }
     }
 }
