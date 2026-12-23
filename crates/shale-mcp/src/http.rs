@@ -515,7 +515,9 @@ impl HttpTransport {
             builder = builder.no_proxy();
             ProxyCheck::Never
         } else {
-            ProxyCheck::System(SystemProxySnapshot::from_env())
+            ProxyCheck::System(SystemProxySnapshot::from_lookup(|name| {
+                std::env::var_os(name)
+            }))
         };
         let client = builder.build()?;
         Ok(Self {

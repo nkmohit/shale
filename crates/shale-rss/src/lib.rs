@@ -1,11 +1,12 @@
-//! Lightweight process resident memory (RSS) sampler for the titlebar perf chip.
+//! Lightweight process resident memory (RSS) sampler shared by the titlebar perf
+//! chip (`shale-app`) and the memory benchmarks (`shale-bench`).
 //!
 //! Uses native OS interfaces on every target without spawning subprocesses:
 //! - Linux: `/proc/self/status` (`VmRSS`) with `/proc/self/statm` fallback using the real OS page size.
 //! - macOS: Mach `task_info(MACH_TASK_BASIC_INFO)` directly in-process (zero `/bin/ps` forks).
 //! - Windows: `K32GetProcessMemoryInfo` via `kernel32.dll`.
 //!
-//! Always intended to run off the GPUI UI thread and publish into an atomic.
+//! In the app, always run it off the GPUI UI thread and publish into an atomic.
 
 /// Samples the current process's resident set size (RSS) in bytes.
 #[must_use]
@@ -259,9 +260,9 @@ mod tests {
         assert!(page >= 4096 && page.is_power_of_two());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     #[test]
-    fn samples_live_process_rss_on_linux() {
+    fn samples_live_process_rss() {
         let bytes = sample_process_rss_bytes();
         assert!(
             bytes.is_some_and(|b| b > 1024 * 1024),

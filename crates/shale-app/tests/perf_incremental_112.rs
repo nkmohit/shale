@@ -5,6 +5,8 @@
 //! `CoreEvent::ConversationsLoaded`, and maintain `CostSummaryUpdated`
 //! incrementally in memory matching SQLite ground truth.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 use std::time::Duration;
 

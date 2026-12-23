@@ -177,6 +177,7 @@ crates/
 ├── shale-store      # SQLite WAL + FTS5 persistence, Local Folder Knowledge Base RAG, 8-format Universal Migration Suite, OS keychain SecretStore
 ├── shale-providers  # Streaming HTTP/SSE adapters, 29 provider presets, 8 local runtime auto-discovery, 5 IDE/MCP config importers, 8 ms coalescer
 ├── shale-mcp        # JSON-RPC 2.0 MCP client (stdio & Streamable HTTP), .env_clear() isolation, Pending -> Approved gate
+├── shale-rss        # In-process resident memory sampler shared by the app's perf chip and shale-bench
 ├── shale-ui         # GPUI views, virtualized chat timeline, Arena, Inspector, Quick Ask, `/` slash picker, cheat-sheet, themes (zero network/disk I/O)
 ├── shale-app        # Desktop binary wiring GPUI event loop to dedicated Tokio ShaleEngine, global hotkey/Wayland XDG portal, and live RSS telemetry
 └── shale-bench      # Deterministic corpus generator, mock SSE server, 13-gate CI & headline budget verifier, and process-tree comparison harness

@@ -1,5 +1,7 @@
 //! Property-based adversarial tests for `SseParser` and `InlineThinkSplitter`.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use proptest::prelude::*;
 use shale_providers::sse::{SseEvent, SseParser, ThinkSegment, ThinkTagSplitter};
 

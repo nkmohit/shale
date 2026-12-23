@@ -5,7 +5,7 @@
 ## Verification Checklist
 
 - [ ] `cargo fmt --all -- --check` passes with zero formatting diffs
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` passes with zero warnings
+- [ ] `cargo clippy --workspace --all-targets --locked -- -D warnings` passes with zero warnings
 - [ ] `cargo test --workspace` passes (new unit/integration tests added for new behavior or bug fixes)
 - [ ] Crate boundaries preserved (`shale-core` has zero UI/HTTP/SQLite/fs deps; `shale-ui` performs zero network/SQLite/disk I/O)
 - [ ] No blocking I/O, SQLite queries, or synchronous OS keychain calls on the GPUI UI thread

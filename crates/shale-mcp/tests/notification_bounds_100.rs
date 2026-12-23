@@ -2,6 +2,8 @@
 //! notification `params` size cap, coalesced/single-flight `tools/list_changed`
 //! refreshes, and prioritized `Closed` delivery during active refreshes.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 mod support;
 
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -54,9 +54,9 @@ use crate::actions::{
     ZoomOut, ZoomReset,
 };
 use crate::state::{
-    AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, MentionEntry,
-    ModelPickerOption, ModelPickerTarget, PendingSend, ProviderPreset, SendMode, SettingsTab,
-    ShaleUiState, SlashMenuItem,
+    AppMode, CommandCallback, FrameTimingTracker, HostConfigDirs, InChatFindField, InChatFindMatch,
+    MentionEntry, ModelPickerOption, ModelPickerTarget, PendingSend, ProviderPreset, SendMode,
+    SettingsTab, ShaleUiState, SlashMenuItem,
 };
 use crate::theme::{
     ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_typography,
@@ -3002,7 +3002,9 @@ impl ShaleRootView {
         source: McpExternalImportSource,
         cx: &mut Context<Self>,
     ) {
-        let Some(source_path) = default_external_config_path_for(source) else {
+        let Some(source_path) =
+            default_external_config_path_for(source, &self.state.host_config_dirs)
+        else {
             self.state.push_notification(
                 NotificationLevel::Warning,
                 "Home directory unavailable",
@@ -5937,16 +5939,15 @@ impl Render for ShaleRootView {
 }
 
 /// Computes the platform-standard external config path for an AI tool without performing any
-/// filesystem I/O. Returns `None` if no home / roaming config directory environment variable is set.
-pub(crate) fn default_external_config_path_for(source: McpExternalImportSource) -> Option<String> {
-    let home = || {
-        std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(std::path::PathBuf::from)
-    };
+/// filesystem I/O. Returns `None` if `dirs` lacks the base directory that the path needs.
+pub(crate) fn default_external_config_path_for(
+    source: McpExternalImportSource,
+    dirs: &HostConfigDirs,
+) -> Option<String> {
+    let home = || dirs.home.clone();
     let windows_roaming_dir = || {
-        std::env::var_os("APPDATA")
-            .map(std::path::PathBuf::from)
+        dirs.windows_roaming
+            .clone()
             .or_else(|| home().map(|h| h.join("AppData").join("Roaming")))
     };
 
@@ -6273,5 +6274,36 @@ mod mcp_form_tests {
         )];
         assert_eq!(slugify_mcp_server_id("Memory", &existing), "memory-2");
         assert_eq!(slugify_mcp_server_id("!!!", &existing), "mcp-server");
+    }
+
+    #[test]
+    fn external_config_paths_use_only_the_supplied_directories() {
+        use std::path::Path;
+
+        let dirs = HostConfigDirs {
+            home: Some("home-dir".into()),
+            windows_roaming: Some("roaming-dir".into()),
+        };
+        assert_eq!(
+            default_external_config_path_for(McpExternalImportSource::Cursor, &dirs),
+            Some(
+                Path::new("home-dir")
+                    .join(".cursor")
+                    .join("mcp.json")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+        for source in [
+            McpExternalImportSource::ClaudeDesktop,
+            McpExternalImportSource::Cursor,
+            McpExternalImportSource::VsCode,
+            McpExternalImportSource::Zed,
+        ] {
+            assert_eq!(
+                default_external_config_path_for(source, &HostConfigDirs::default()),
+                None
+            );
+        }
     }
 }

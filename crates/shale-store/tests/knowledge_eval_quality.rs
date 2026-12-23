@@ -5,6 +5,8 @@
 //! exact keyword, code identifier, conceptual, paraphrased, multilingual/CJK,
 //! and negative (no relevant document).
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::fs;
 use std::sync::Arc;
 use std::time::Instant;

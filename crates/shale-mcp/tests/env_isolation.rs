@@ -2,6 +2,8 @@
 //! secrets. This test lives in its own binary because it mutates the process
 //! environment, which is only sound before other threads exist.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 mod support;
 
 use std::collections::BTreeMap;

@@ -1,5 +1,7 @@
 //! Headless GPUI interaction, keyboard ergonomics, and virtualization tests for `shale-ui`.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 extern crate gpui_kit as gpui;
 
 use std::sync::{Arc, Mutex};

@@ -1,6 +1,8 @@
 //! Property-based adversarial tests for `ConversationTree` invariants and
 //! Shale's native Markdown, LaTeX math, and Mermaid parsers.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::collections::HashSet;
 
 use proptest::prelude::*;

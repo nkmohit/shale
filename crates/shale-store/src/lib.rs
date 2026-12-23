@@ -10,6 +10,8 @@
 //! All operations are synchronous. Callers on async executors or UI threads
 //! must run them on a blocking worker.
 
+#![forbid(unsafe_code)]
+
 pub mod db;
 pub mod error;
 pub mod export;

@@ -10,6 +10,8 @@
 //! - `delete_conversation_returning_usage` returns deleted usage entries so the
 //!   engine can decrement cached cost summaries incrementally.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 
 use chrono::{Duration, Utc};

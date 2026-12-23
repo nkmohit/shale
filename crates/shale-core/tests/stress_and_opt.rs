@@ -5,6 +5,8 @@
 //! - Token/context budget estimator accuracy & pricing prefix precedence
 //! - Built-in & community theme palette WCAG contrast and validity checks
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::collections::HashSet;
 use std::time::Instant;
 

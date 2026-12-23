@@ -2,6 +2,8 @@
 //! docs/MIGRATION.md, and docs/KNOWLEDGE.md correspond to real UI entry points
 //! in `crates/shale-ui` and command handlers in `crates/shale-app`.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

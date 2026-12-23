@@ -7,6 +7,8 @@
 //!   half of `max_tokens` for the visible answer.
 //! - Non-thinking legacy models (3.5 and older) omit `thinking` and preserve sampling params.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 

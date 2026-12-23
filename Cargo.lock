@@ -7283,6 +7283,7 @@ dependencies = [
  "shale-core",
  "shale-mcp",
  "shale-providers",
+ "shale-rss",
  "shale-store",
  "shale-ui",
  "tempfile",
@@ -7310,12 +7311,12 @@ dependencies = [
  "serde_json",
  "shale-core",
  "shale-providers",
+ "shale-rss",
  "shale-store",
  "shale-ui",
  "tempfile",
  "tokio",
  "tokio-util",
- "tracing",
  "tracing-subscriber",
  "uuid",
 ]
@@ -7341,14 +7342,12 @@ dependencies = [
  "chrono",
  "futures",
  "reqwest",
- "serde",
  "serde_json",
  "shale-core",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -7371,6 +7370,10 @@ dependencies = [
  "tracing",
  "url",
 ]
+
+[[package]]
+name = "shale-rss"
+version = "0.1.0"
 
 [[package]]
 name = "shale-store"
@@ -7397,10 +7400,8 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "gpui-kit",
- "image",
  "serde_json",
  "shale-core",
- "tracing",
  "uuid",
 ]
 

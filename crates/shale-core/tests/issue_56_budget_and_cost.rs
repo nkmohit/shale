@@ -1,6 +1,8 @@
 //! Acceptance tests for live next-turn context budget estimation, turn cost
 //! estimation, and spend/auto-title preference sanitization (#56).
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use shale_core::{
     AppPreferences, Attachment, AttachmentKind, AutoTitleMode, ConversationId, Message,
     MessageStatus, ProviderKind, TokenUsage, estimate_next_turn_budget, estimate_turn_cost_usd,

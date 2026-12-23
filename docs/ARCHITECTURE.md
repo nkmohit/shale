@@ -6,7 +6,7 @@ Shale is a GPU-native, local-first AI desktop client written in Rust on [`gpui-k
 
 ## Workspace & Crate Boundaries
 
-The Cargo workspace is partitioned into seven crates with explicit dependency boundaries:
+The Cargo workspace is partitioned into eight crates with explicit dependency boundaries:
 
 | Crate | Responsibility | Allowed I/O & Dependencies | Isolation Invariant |
 | --- | --- | --- | --- |
@@ -14,6 +14,7 @@ The Cargo workspace is partitioned into seven crates with explicit dependency bo
 | `shale-store` | Single-file SQLite WAL + FTS5 database (Schema V1–V7), Local Folder Knowledge Base (`knowledge.rs`: incremental indexing, `.gitignore`/`.shaleignore`, secret redaction, built-in lexical BM25 + 256-dim `i8` feature-hashed vectors with optional neural semantic embeddings via `KnowledgeEmbedder`, RRF search, `[1]` citations), full-text conversation search, cost aggregation, Markdown/JSON export, 8-format Universal Migration Suite (`importers.rs` + streaming ChatGPT `conversations.json` importer), `SecretStore` (`KeyringSecretStore` & `MemorySecretStore`) | Local disk (SQLite, read-only knowledge folder traversal), OS keychain (`keyring` behind `system-keyring` feature) | Never stores raw API keys or MCP secret env/headers in SQLite, FTS5, or exports |
 | `shale-providers` | Streaming SSE clients for OpenAI, Anthropic, Google Gemini, OpenRouter, Ollama, LM Studio, and custom OpenAI-compatible endpoints; 29 curated `ProviderPreset` entries and 8 local runtime auto-discovery; 5 external IDE/app config importers (`config_import.rs`); byte-safe SSE & `<think>` parser; 8 ms frame coalescer; opt-in `UpdateChecker` with pure-Rust FIPS 180-4 SHA-256 verification | Outbound HTTP/HTTPS (`reqwest` with `rustls-tls`, no response compression) | Reads credentials via `SecretKey::expose()` only at header build time; zero UI/SQLite deps |
 | `shale-mcp` | Model Context Protocol (JSON-RPC 2.0) client over stdio and Streamable HTTP, server lifecycle manager, explicit deny-by-default tool approval gate | Local child processes (`tokio::process`), HTTP/HTTPS (`reqwest`) | Never executes `tools/call` without an explicit `Pending` → `Approved` transition; clears child env |
+| `shale-rss` | In-process resident memory sampler (`/proc`, Mach `task_info`, `K32GetProcessMemoryInfo`) behind the titlebar perf chip and the memory benchmarks | Reads this process's own memory counters; no dependencies | The only copy of the RSS FFI, shared by `shale-app` and `shale-bench` |
 | `shale-ui` | GPUI views: title bar, virtualized sidebar, `MessageScroller` chat timeline, Markdown/code renderer, composer, 4-column Arena, Quick Ask overlay, Command Palette, Inspector & branch map, Settings | `gpui-kit` + `shale-core` only | Zero network, SQLite, or disk I/O; communicates exclusively via `AppCommand` / `CoreEvent` |
 | `shale-app` | Desktop application binary wiring the GPUI event loop to the Tokio runtime, background engine, CLI flag parser (`cli.rs`), store, providers, and MCP manager | Integrates all library crates | Bridges GPUI main thread and Tokio tasks via non-blocking channels |
 | `shale-bench` | Deterministic seed generator (1k–100k messages), mock OpenAI-compatible SSE server (`axum`), CI performance gate runner, and cross-app process-tree RSS/startup comparison harness | Local SQLite, loopback HTTP (`127.0.0.1`), OS process metrics | Reproducible offline benchmarks with zero external network dependency |
@@ -24,6 +25,8 @@ The Cargo workspace is partitioned into seven crates with explicit dependency bo
 2. **`shale-ui` stays side-effect free**: Views emit `AppCommand` values and update exclusively in response to `CoreEvent` values.
 3. **Single GPUI graph**: Workspace crates depend on `gpui-kit` (re-exporting `gpui = "=0.3.0"`) rather than `gpui` directly, ensuring one unified `gpui` crate in `Cargo.lock`.
 4. **Typed errors in libraries**: Library crates expose `thiserror` error enums; `anyhow` is restricted to binaries (`shale-app`, `shale-bench`) and tests.
+
+Rules 1 to 3 are enforced by `clippy.toml` and `crates/shale-app/tests/workspace_boundaries.rs`; see [`CONTRIBUTING.md`](../CONTRIBUTING.md#architectural-invariants).
 
 ---
 

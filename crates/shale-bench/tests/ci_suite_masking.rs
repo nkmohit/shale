@@ -9,6 +9,8 @@
 //! This test replays that failure against the pre-fix script and against
 //! `.github/workflows/ci.yml`.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::fs;
 use std::path::PathBuf;
 

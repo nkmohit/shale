@@ -449,7 +449,9 @@ impl ProxyMode {
     }
 
     pub(crate) fn system() -> Self {
-        Self::System(SystemProxySnapshot::from_env())
+        Self::System(SystemProxySnapshot::from_lookup(|name| {
+            std::env::var_os(name)
+        }))
     }
 
     /// Parses `raw` as a proxy URL for every scheme.

@@ -3,6 +3,10 @@
 //! This crate never performs network or disk I/O; all side effects cross the
 //! boundary via [`shale_core::AppCommand`] and [`shale_core::CoreEvent`].
 
+#![forbid(unsafe_code)]
+// Banned I/O APIs are listed in the workspace `clippy.toml`.
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
+
 extern crate gpui_kit as gpui;
 
 pub mod actions;
@@ -15,15 +19,15 @@ pub use actions::register_keybindings;
 pub use state::{
     ActivePathNode, AppMode, ArenaColumnBadges, ArtifactPaneState, ArtifactViewMode,
     BUILTIN_PROVIDER_PRESETS, BUILTIN_SLASH_COMMANDS, CommandCallback, CoreEventEffect,
-    FrameTimingTracker, InChatFindField, InChatFindMatch, KnowledgeCitation, KnowledgeFolder,
-    MAX_CACHED_MESSAGE_CITATIONS, MIN_ARENA_COLUMNS, ModelPickerOption, ModelPickerTarget,
-    PendingSend, PerfMetrics, ProviderPreset, QuickAskModelOption, QuickAskState, SendMode,
-    SettingsTab, ShaleUiState, SidebarDisplayRow, SlashCommand, TOAST_ERROR_DURATION_MS,
-    TOAST_INFO_DURATION_MS, TOAST_PROGRESS_DURATION_MS, TOAST_WARNING_DURATION_MS, ToastMessage,
-    benchmark_10k_state, compute_arena_badges, default_toast_duration_ms, demo_math_mermaid_state,
-    demo_showcase_state, filtered_slash_commands, find_case_insensitive_ranges,
-    format_branch_preview, sanitized_export_filename, short_preset_label, strip_markdown_plain,
-    word_count,
+    FrameTimingTracker, HostConfigDirs, InChatFindField, InChatFindMatch, KnowledgeCitation,
+    KnowledgeFolder, MAX_CACHED_MESSAGE_CITATIONS, MIN_ARENA_COLUMNS, ModelPickerOption,
+    ModelPickerTarget, PendingSend, PerfMetrics, ProviderPreset, QuickAskModelOption,
+    QuickAskState, SendMode, SettingsTab, ShaleUiState, SidebarDisplayRow, SlashCommand,
+    TOAST_ERROR_DURATION_MS, TOAST_INFO_DURATION_MS, TOAST_PROGRESS_DURATION_MS,
+    TOAST_WARNING_DURATION_MS, ToastMessage, benchmark_10k_state, compute_arena_badges,
+    default_toast_duration_ms, demo_math_mermaid_state, demo_showcase_state,
+    filtered_slash_commands, find_case_insensitive_ranges, format_branch_preview,
+    sanitized_export_filename, short_preset_label, strip_markdown_plain, word_count,
 };
 pub use theme::{
     ShaleFocusRingConfig, ShaleFocusRingExt, ShalePalette, apply_shale_dark, apply_shale_light,

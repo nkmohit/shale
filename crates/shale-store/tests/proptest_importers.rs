@@ -1,6 +1,8 @@
 //! Property-based adversarial tests for Shale's 8-format chat import detector
 //! and bounded importer pipeline.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 
 use proptest::prelude::*;

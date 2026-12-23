@@ -1,5 +1,6 @@
 //! GPUI window bootstrap, multi-window spawner, and UI-engine event bridge helpers.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -18,7 +19,7 @@ use shale_store::secrets::{
     DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS, DeferredSecretStore, IntegrityCheckOutcome,
     run_throttled_integrity_check_weak,
 };
-use shale_ui::{CommandCallback, NewWindowCallback, ShaleRootView, ShaleUiState};
+use shale_ui::{CommandCallback, HostConfigDirs, NewWindowCallback, ShaleRootView, ShaleUiState};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -60,6 +61,17 @@ fn rss_bytes_to_mb(bytes: u64) -> f32 {
         (bytes as f64 / (1024.0 * 1024.0)) as f32
     } else {
         0.0
+    }
+}
+
+/// Resolves the base directories of other apps' config files for the UI, which has
+/// no access to the process environment. `lookup` is `std::env::var_os` in the app.
+fn host_config_dirs(lookup: impl Fn(&str) -> Option<OsString>) -> HostConfigDirs {
+    HostConfigDirs {
+        home: lookup("HOME")
+            .or_else(|| lookup("USERPROFILE"))
+            .map(PathBuf::from),
+        windows_roaming: lookup("APPDATA").map(PathBuf::from),
     }
 }
 
@@ -120,6 +132,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
 
             let mut win_state = ShaleUiState::default();
             win_state.multi_window_scoped = true;
+            win_state.host_config_dirs = host_config_dirs(|name| std::env::var_os(name));
             win_state.pending_conversation_id = target_conv;
             win_state.perf.rss_mb = rss_bytes_to_mb(win_rss.load(Ordering::Relaxed));
 
@@ -296,6 +309,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
 
     let mut initial_state = ShaleUiState::default();
     initial_state.multi_window_scoped = true;
+    initial_state.host_config_dirs = host_config_dirs(|name| std::env::var_os(name));
     initial_state.accept_initial_conversation = !quick_ask;
     initial_state.perf.rss_mb = rss_bytes_to_mb(rss_atomic.load(Ordering::Relaxed));
 
@@ -560,4 +574,28 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_config_dirs_prefers_home_and_falls_back_to_userprofile() {
+        let both = host_config_dirs(|name| match name {
+            "HOME" => Some("home-dir".into()),
+            "USERPROFILE" => Some("profile-dir".into()),
+            "APPDATA" => Some("roaming-dir".into()),
+            _ => None,
+        });
+        assert_eq!(both.home, Some(PathBuf::from("home-dir")));
+        assert_eq!(both.windows_roaming, Some(PathBuf::from("roaming-dir")));
+
+        let windows_only =
+            host_config_dirs(|name| (name == "USERPROFILE").then(|| "profile-dir".into()));
+        assert_eq!(windows_only.home, Some(PathBuf::from("profile-dir")));
+        assert_eq!(windows_only.windows_roaming, None);
+
+        assert_eq!(host_config_dirs(|_| None), HostConfigDirs::default());
+    }
 }

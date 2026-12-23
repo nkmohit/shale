@@ -54,6 +54,7 @@ Shale builds its interface on `gpui-kit` (backed by official `gpui = "=0.3.0"` w
 | `crates/shale-store` | SQLite (WAL + FTS5) persistence, OS keychain `SecretStore`, export/import | Local SQLite & OS keychain |
 | `crates/shale-providers` | Streaming LLM clients (OpenAI, Anthropic, Google Gemini, OpenRouter, Ollama, LM Studio, OpenAI-compatible) | Outbound HTTPS / local loopback HTTP |
 | `crates/shale-mcp` | Model Context Protocol (MCP) client over `stdio` and Streamable HTTP | Managed child processes & HTTP |
+| `crates/shale-rss` | Native RSS sampler shared by `shale-app` and `shale-bench` | Reads this process's own memory counters |
 | `crates/shale-ui` | GPUI views, virtualized chat timeline, arena, inspector, command palette | None (UI rendering only; zero network, SQLite, or disk I/O) |
 | `crates/shale-app` | Desktop binary (`shale`) wiring GPUI event loop to Tokio runtime and engine | Application orchestration |
 | `crates/shale-bench` | Deterministic CI benchmarks, mock SSE server, headless Vulkan screenshot harness | Benchmarks & test fixtures |
@@ -64,6 +65,15 @@ Shale builds its interface on `gpui-kit` (backed by official `gpui = "=0.3.0"` w
 2. `shale-ui` never performs network requests, SQLite queries, or disk I/O; all side effects cross the boundary via `AppCommand` and `CoreEvent`.
 3. Never block the GPUI UI thread: all storage, HTTP streaming, MCP subprocess I/O, and synchronous OS keychain operations run off the UI thread (using Tokio tasks and `tokio::task::spawn_blocking` for blocking calls).
 4. Library crates expose typed errors via `thiserror`; restrict `anyhow` to binaries (`shale-app`, `shale-bench`) and tests.
+
+These rules are enforced:
+
+- `clippy.toml` lists the std filesystem, network, process, and environment APIs that `shale-core` and `shale-ui` must not call. Both crates deny them in `lib.rs`. Code that needs such a value takes it as an argument or through `ShaleUiState`, and `shale-app` supplies it.
+- `crates/shale-app/tests/workspace_boundaries.rs` checks the direct dependencies of `shale-core` and `shale-ui` against an allowlist, rejects direct `gpui` dependencies, and reports unused dependencies.
+- Every `unsafe` block and `unsafe impl` needs its own `// SAFETY:` comment. `shale-store`, `shale-ui`, and `shale-providers` forbid `unsafe`.
+- `unwrap()` and `expect()` are denied outside tests. Clippy does not exempt helper functions in `tests/`, so start each integration test crate with `#![allow(clippy::expect_used, clippy::unwrap_used)]`.
+
+Clippy only sees code for the host platform. When you change `cfg(windows)` or `cfg(target_os = "linux")` code on another OS, check these rules by hand.
 
 ## Development Workflow & Commands
 
@@ -77,7 +87,7 @@ cargo check --workspace
 cargo fmt --all -- --check
 
 # Lint with all warnings denied
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 
 # Run the full workspace test suite
 cargo test --workspace

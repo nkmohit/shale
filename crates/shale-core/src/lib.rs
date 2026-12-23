@@ -3,6 +3,9 @@
 //!
 //! This crate intentionally contains zero UI, networking, or disk I/O dependencies.
 
+// Banned I/O APIs are listed in the workspace `clippy.toml`.
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
+
 pub mod analytics;
 pub mod arena;
 pub mod artifact;

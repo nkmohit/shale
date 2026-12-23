@@ -6,6 +6,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::{Duration, Utc};
@@ -34,6 +35,18 @@ pub use shale_core::SendMode;
 
 /// Callback invoked by the UI whenever user interaction emits a [`shale_core::AppCommand`].
 pub type CommandCallback = Arc<dyn Fn(AppCommand) + Send + Sync>;
+
+/// Per-user base directories that Settings needs to locate other apps' config files.
+///
+/// `shale-ui` never reads the process environment: `shale-app` resolves these at
+/// window creation. Both are `None` by default, and the UI then asks for a path.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostConfigDirs {
+    /// The user's home directory.
+    pub home: Option<PathBuf>,
+    /// The Windows roaming application data directory (`%APPDATA%`).
+    pub windows_roaming: Option<PathBuf>,
+}
 
 /// Viewport width breakpoint below which the right Inspector auto-collapses unless pinned open.
 pub const INSPECTOR_AUTO_COLLAPSE_WIDTH: f32 = 1180.0;
@@ -1637,6 +1650,8 @@ pub struct ShaleUiState {
     pub presets: Vec<AssistantPreset>,
     pub active_preset_id: Option<PresetId>,
     pub prompt_library: PromptLibrary,
+    /// Set by `shale-app`; used to build external MCP config import paths.
+    pub host_config_dirs: HostConfigDirs,
     pub mcp_servers: Vec<(McpServerConfig, McpServerStatus)>,
     pub mcp_tools: Vec<McpToolSpec>,
     pub mcp_enabled_in_composer: bool,
@@ -1794,6 +1809,7 @@ impl Default for ShaleUiState {
             presets,
             active_preset_id,
             prompt_library: PromptLibrary::with_defaults(),
+            host_config_dirs: HostConfigDirs::default(),
             mcp_servers: Vec::new(),
             mcp_tools: Vec::new(),
             mcp_enabled_in_composer: true,

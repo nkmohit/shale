@@ -6,6 +6,8 @@
 //! cancellations, bounded SQLite WAL size, bounded UI caches, flat post-warmup
 //! RSS, and valid JSON/Markdown trajectory reports.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use shale_bench::{SoakConfig, format_soak_json, format_soak_markdown, run_soak_benchmark};
 
 #[tokio::test]

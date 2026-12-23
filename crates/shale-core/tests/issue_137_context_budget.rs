@@ -2,6 +2,8 @@
 //! context-budget estimator must not count prior-turn reasoning tokens or raw
 //! binary/image file bytes that are never sent verbatim to the model.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use shale_core::{
     Attachment, AttachmentId, AttachmentKind, BudgetStatus, CompactionConfig, ConversationId,
     IMAGE_ATTACHMENT_ESTIMATE_TOKENS, MAX_INLINE_TEXT_ATTACHMENT_BYTES, Message, MessageStatus,

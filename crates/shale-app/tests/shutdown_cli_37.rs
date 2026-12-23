@@ -5,6 +5,8 @@
 //! - Corrupt/unreadable SQLite startup quarantine recovery
 //! - Cross-platform RSS parsing and dynamic OS page size handling
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;

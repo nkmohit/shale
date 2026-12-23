@@ -30,6 +30,7 @@ serde_json.workspace = true
 shale-core.workspace = true
 shale-mcp.workspace = true
 shale-providers.workspace = true
+shale-rss.workspace = true
 shale-store.workspace = true
 shale-ui.workspace = true
 tokio.workspace = true

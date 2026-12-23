@@ -3,6 +3,8 @@
 //! local runtimes or known think-tag reasoning models it must only match a
 //! leading `<think>` tag at the start of the response.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use axum::Router;
 use axum::body::Body;
 use axum::http::StatusCode;

@@ -3,6 +3,8 @@
 //! Every test runs against a local `axum` server bound to `127.0.0.1:0` with
 //! zero external network access.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::collections::HashMap;
 
 use std::sync::Arc;

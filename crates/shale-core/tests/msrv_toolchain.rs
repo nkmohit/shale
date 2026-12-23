@@ -14,6 +14,8 @@
 //! `cargo +1.100.0 check --workspace --locked` is the first release that
 //! succeeds. Development and CI pin 1.100.1 through `rust-toolchain.toml`.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

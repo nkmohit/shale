@@ -7,6 +7,8 @@
 //!   verification (no ~50 ms fallback), and exact 13-column CSV schema
 //! - Deterministic 7-gate CI benchmark suite runner & Markdown/CSV report generation
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::fs;
 
 use std::path::PathBuf;

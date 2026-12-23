@@ -2,6 +2,8 @@
 //! `shale-store`, `shale-providers`, `shale-mcp`, and `shale-bench`'s local
 //! OpenAI-compatible mock SSE server (`127.0.0.1:0`).
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::collections::HashMap;
 
 use std::sync::Arc;

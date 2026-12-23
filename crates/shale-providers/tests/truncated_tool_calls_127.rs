@@ -2,6 +2,8 @@
 //! must keep `FinishReason::Length` and must not be presented as executable
 //! `{}` arguments.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use axum::Router;
 use axum::body::Body;
 use axum::http::StatusCode;

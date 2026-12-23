@@ -5,6 +5,8 @@
 //! document with zero shared lexical terms, and verifies automatic fallback to
 //! built-in lexical retrieval when the embedding endpoint becomes unavailable.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

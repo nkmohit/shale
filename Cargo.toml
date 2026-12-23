@@ -5,6 +5,7 @@ members = [
     "crates/shale-store",
     "crates/shale-providers",
     "crates/shale-mcp",
+    "crates/shale-rss",
     "crates/shale-ui",
     "crates/shale-app",
     "crates/shale-bench",
@@ -21,11 +22,20 @@ authors = ["Shale Contributors"]
 rust-version = "1.100.0"
 
 [workspace.lints.cargo]
-unused_dependencies = "allow"
+# CI turns this warning into an error (`CARGO_BUILD_WARNINGS=deny`).
+unused_dependencies = "warn"
 
 [workspace.lints.clippy]
 dbg_macro = "deny"
 redundant_clone = "warn"
+undocumented_unsafe_blocks = "deny"
+# Tests may unwrap: see `allow-*-in-tests` in clippy.toml.
+unwrap_used = "deny"
+expect_used = "deny"
+# clippy.toml lists the I/O APIs that shale-core and shale-ui must not call. Only
+# those two crates turn these lints back on, with `#![deny]` in their `lib.rs`.
+disallowed_methods = "allow"
+disallowed_types = "allow"
 
 [workspace.dependencies]
 # Internal workspace crates
@@ -33,6 +43,7 @@ shale-core = { path = "crates/shale-core" }
 shale-store = { path = "crates/shale-store" }
 shale-providers = { path = "crates/shale-providers" }
 shale-mcp = { path = "crates/shale-mcp" }
+shale-rss = { path = "crates/shale-rss" }
 shale-ui = { path = "crates/shale-ui" }
 
 # GPU UI (official gpui = "=0.3.0" via gpui-kit with lightweight syntect highlighting)
@@ -68,7 +79,6 @@ base64 = "0.23"
 flate2 = "1"
 
 # Testing & screenshot tooling
-image = { version = "0.25", default-features = false, features = ["png"] }
 tempfile = "3"
 
 [profile.dev]

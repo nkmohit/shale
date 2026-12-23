@@ -16,6 +16,9 @@ use std::time::Duration;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
+/// Native in-process RSS sampler, shared with the app's titlebar perf chip.
+pub use shale_rss::sample_process_rss_bytes as current_process_rss_bytes;
+
 /// Disclosed hardware, operating system, graphics environment, and toolchain metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HardwareInfo {
@@ -122,166 +125,6 @@ pub struct WindowsHardwareFields {
     pub cpu_model: Option<String>,
     pub total_ram_mib: u64,
     pub gpu_and_display: Option<String>,
-}
-
-/// Samples the current process's resident set size (RSS) in bytes using native
-/// in-process OS APIs without spawning subprocesses:
-/// - Linux: `/proc/self/status` (`VmRSS`) with `/proc/self/statm` fallback using real OS page size.
-/// - macOS: Mach `task_info(MACH_TASK_BASIC_INFO)`.
-/// - Windows: `K32GetProcessMemoryInfo` via `kernel32.dll`.
-#[must_use]
-pub fn current_process_rss_bytes() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        sample_linux_self_rss_bytes()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        sample_macos_self_rss_bytes()
-    }
-    #[cfg(target_os = "windows")]
-    {
-        sample_windows_self_rss_bytes()
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        None
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn query_os_page_size() -> u64 {
-    use std::sync::OnceLock;
-    static PAGE_SIZE: OnceLock<u64> = OnceLock::new();
-    *PAGE_SIZE.get_or_init(|| {
-        unsafe extern "C" {
-            fn getpagesize() -> std::ffi::c_int;
-        }
-        // SAFETY: `getpagesize` takes no parameters and returns the kernel's
-        // page size in bytes as a positive C `int`.
-        let size = unsafe { getpagesize() };
-        u64::try_from(size).ok().filter(|&n| n > 0).unwrap_or(4096)
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn sample_linux_self_rss_bytes() -> Option<u64> {
-    if let Ok(status) = fs::read_to_string("/proc/self/status")
-        && let Some(kb) = parse_status_vm_rss_kb(&status)
-    {
-        return Some(kb.saturating_mul(1024));
-    }
-    let statm = fs::read_to_string("/proc/self/statm").ok()?;
-    parse_proc_statm_rss_bytes(&statm, query_os_page_size())
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn parse_proc_statm_rss_bytes(contents: &str, page_size: u64) -> Option<u64> {
-    if page_size == 0 {
-        return None;
-    }
-    let mut fields = contents.split_whitespace();
-    let _size = fields.next()?;
-    let resident_pages = fields.next()?.parse::<u64>().ok()?;
-    if resident_pages == 0 {
-        return None;
-    }
-    Some(resident_pages.saturating_mul(page_size))
-}
-
-#[cfg(any(target_os = "macos", test))]
-#[repr(C)]
-#[derive(Default)]
-#[allow(dead_code)]
-struct MachTaskBasicInfo {
-    virtual_size: u64,
-    resident_size: u64,
-    resident_size_max: u64,
-    user_time: [i32; 2],
-    system_time: [i32; 2],
-    policy: i32,
-    suspend_count: i32,
-}
-
-#[cfg(target_os = "macos")]
-fn sample_macos_self_rss_bytes() -> Option<u64> {
-    const MACH_TASK_BASIC_INFO: u32 = 20;
-    const KERN_SUCCESS: i32 = 0;
-
-    unsafe extern "C" {
-        static mach_task_self_: u32;
-        fn task_info(
-            target_task: u32,
-            flavor: u32,
-            task_info_out: *mut i32,
-            task_info_out_cnt: *mut u32,
-        ) -> i32;
-    }
-
-    let mut info = MachTaskBasicInfo::default();
-    let mut count = (std::mem::size_of::<MachTaskBasicInfo>() / std::mem::size_of::<u32>()) as u32;
-
-    // SAFETY: `info` matches XNU's `mach_task_basic_info` ABI and `count`
-    // specifies its exact `natural_t` (u32) word length.
-    let kr = unsafe {
-        task_info(
-            mach_task_self_,
-            MACH_TASK_BASIC_INFO,
-            (&raw mut info).cast::<i32>(),
-            &raw mut count,
-        )
-    };
-    if kr == KERN_SUCCESS && info.resident_size > 0 {
-        Some(info.resident_size)
-    } else {
-        None
-    }
-}
-
-#[cfg(any(target_os = "windows", test))]
-#[repr(C)]
-#[derive(Default)]
-#[allow(dead_code)]
-struct WinProcessMemoryCounters {
-    cb: u32,
-    page_fault_count: u32,
-    peak_working_set_size: usize,
-    working_set_size: usize,
-    quota_peak_paged_pool_usage: usize,
-    quota_paged_pool_usage: usize,
-    quota_peak_non_paged_pool_usage: usize,
-    quota_non_paged_pool_usage: usize,
-    pagefile_usage: usize,
-    peak_pagefile_usage: usize,
-}
-
-#[cfg(target_os = "windows")]
-fn sample_windows_self_rss_bytes() -> Option<u64> {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetCurrentProcess() -> *mut std::ffi::c_void;
-        fn K32GetProcessMemoryInfo(
-            process: *mut std::ffi::c_void,
-            ppsmemcounters: *mut WinProcessMemoryCounters,
-            cb: u32,
-        ) -> i32;
-    }
-
-    let cb = u32::try_from(std::mem::size_of::<WinProcessMemoryCounters>()).ok()?;
-    let mut counters = WinProcessMemoryCounters {
-        cb,
-        ..WinProcessMemoryCounters::default()
-    };
-
-    // SAFETY: `GetCurrentProcess` returns the valid pseudo-handle for the
-    // current process, `counters` matches Win32 `PROCESS_MEMORY_COUNTERS`, and
-    // `cb` matches its exact byte size.
-    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, cb) };
-    if ok != 0 && counters.working_set_size > 0 {
-        Some(counters.working_set_size as u64)
-    } else {
-        None
-    }
 }
 
 /// Reads the current benchmark process's own resident set size (`VmRSS` / `WorkingSet64`) in KiB.
@@ -1194,29 +1037,5 @@ GPU=Microsoft Hyper-V Video\r\n";
         assert!(is_software_rasterizer_env(
             "Lavapipe Software Vulkan (no hardware /dev/dri); X11 (:99)"
         ));
-    }
-
-    #[test]
-    fn samples_current_process_rss_bytes_and_validates_abi_layouts() {
-        assert_eq!(std::mem::size_of::<MachTaskBasicInfo>(), 48);
-        assert_eq!(
-            std::mem::size_of::<WinProcessMemoryCounters>(),
-            8 + 8 * std::mem::size_of::<usize>()
-        );
-        assert_eq!(
-            parse_proc_statm_rss_bytes("12000 9728 4000 100 0 8000 0", 4096),
-            Some(9728 * 4096)
-        );
-        assert_eq!(parse_proc_statm_rss_bytes("12000 0", 4096), None);
-        assert_eq!(parse_proc_statm_rss_bytes("12000 100", 0), None);
-
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-        {
-            let rss = current_process_rss_bytes();
-            assert!(
-                rss.is_some_and(|b| b > 1024 * 1024),
-                "expected current_process_rss_bytes > 1 MiB, got {rss:?}"
-            );
-        }
     }
 }

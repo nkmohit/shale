@@ -1,6 +1,8 @@
 //! End-to-end tests for the pure-Rust D-Bus wire codec and Wayland
 //! `org.freedesktop.portal.GlobalShortcuts` portal transport.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use shale_app::hotkey::{
     HotkeyDaemon, MockHotkeyBackend, Platform, QUICK_ASK_SHORTCUT_ID, SessionEnv,
     XDG_GLOBAL_SHORTCUTS_INTERFACE, XDG_PORTAL_OBJECT_PATH, XDG_REQUEST_INTERFACE, parse_shortcut,

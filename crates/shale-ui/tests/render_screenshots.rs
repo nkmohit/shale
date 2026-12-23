@@ -4,6 +4,8 @@
 //! Run with:
 //! `SHALE_SCREENSHOT_DIR=/tmp/shale-screenshots-v5 cargo test -p shale-ui --test render_screenshots`
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 extern crate gpui_kit as gpui;
 
 use std::collections::HashSet;

@@ -5,6 +5,8 @@
 //! - Issue #55 (Gemini): `sanitize_openapi_schema` / `sanitize_node` depth cap
 //!   surviving 500-deep nested schemas without stack overflow
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::collections::HashMap;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};

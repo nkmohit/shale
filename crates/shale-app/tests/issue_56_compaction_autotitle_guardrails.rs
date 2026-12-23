@@ -1,6 +1,8 @@
 //! Engine integration tests for non-destructive branch compaction, smart
 //! auto-titling safeguards, and monthly spend guardrail threshold crossings (#56).
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 use std::time::Duration;
 

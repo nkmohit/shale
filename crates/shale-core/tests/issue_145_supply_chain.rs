@@ -2,6 +2,8 @@
 //! artifacts carry third-party notices, and GitHub Actions are pinned to
 //! commit SHAs.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::fs;
 use std::path::PathBuf;
 

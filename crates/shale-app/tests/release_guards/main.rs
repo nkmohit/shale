@@ -5,6 +5,8 @@
 //! and must not publish until tests and the performance gate succeed.
 //! `workflow_dispatch` keeps the unsigned dry-run path and never publishes.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::fs;
 
 use std::path::PathBuf;

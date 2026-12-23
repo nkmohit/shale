@@ -58,6 +58,10 @@ fn settings_mcp_empty_state_add_edit_secrets_delete_and_import_flow(cx: &mut Tes
     let mut state = shale_ui::ShaleUiState::default();
     state.mode = AppMode::Settings;
     state.settings_tab = SettingsTab::Mcp;
+    state.host_config_dirs = shale_ui::HostConfigDirs {
+        home: Some("test-home".into()),
+        windows_roaming: None,
+    };
     let (handle, view, commands) = mount_window(cx, state);
 
     cx.update_window(handle.into(), |_, window, cx| {
@@ -399,6 +403,36 @@ fn settings_mcp_empty_state_add_edit_secrets_delete_and_import_flow(cx: &mut Tes
         "missing Zed import path: {import_paths:?}"
     );
     assert!(import_paths.contains(&"/tmp/custom-mcp.json"));
+}
+
+#[gpui_kit::test]
+fn mcp_import_without_a_host_home_directory_asks_for_a_path(cx: &mut TestAppContext) {
+    // The default state has no `host_config_dirs`. The UI must not fall back to
+    // reading the environment of the test process, where `HOME` is usually set.
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Mcp;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-mcp-import-cursor-btn", cx);
+        let state = view.read(cx).state();
+        assert!(
+            state
+                .notifications
+                .iter()
+                .any(|toast| toast.title == "Home directory unavailable")
+        );
+    })
+    .unwrap();
+    assert!(
+        !commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| matches!(c, AppCommand::ImportExternalConfig { .. }))
+    );
 }
 
 #[gpui_kit::test]

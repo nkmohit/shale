@@ -4,6 +4,8 @@
 //! All network tests run locally against ephemeral `127.0.0.1:0` `axum` servers
 //! with zero external network access.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 

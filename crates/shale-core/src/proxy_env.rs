@@ -1,12 +1,14 @@
 //! Classify `HTTP(S)_PROXY`, `ALL_PROXY`, and `NO_PROXY` the way reqwest does
 //! when the `system-proxy` feature is off.
 //!
-//! This module reads those environment variables and compares hostnames. It
-//! does not open sockets, resolve DNS, or retain proxy URLs (they can embed
+//! This module interprets values that the caller looks up and compares
+//! hostnames. It does not read the process environment, open sockets, resolve DNS, or retain proxy URLs (they can embed
 //! credentials). IP and CIDR `NO_PROXY` entries are not interpreted: proxied
 //! preflight only runs for domain hosts, and IP literals are rejected when the
 //! URL is validated. Reqwest still applies its own matcher, including CIDR,
 //! when it dials.
+
+use std::ffi::OsString;
 
 /// Proxy environment captured when a client is built.
 ///
@@ -20,16 +22,20 @@ pub struct SystemProxySnapshot {
 }
 
 impl SystemProxySnapshot {
-    /// Reads `HTTP(S)_PROXY`, `ALL_PROXY`, and `NO_PROXY` (and their lowercase
+    /// Looks up `HTTP(S)_PROXY`, `ALL_PROXY`, and `NO_PROXY` (and their lowercase
     /// forms). When `REQUEST_METHOD` is set, reqwest ignores env proxies.
+    ///
+    /// `shale-core` never touches the process environment, so the crate that
+    /// builds the reqwest client passes `std::env::var_os`. Taking the snapshot
+    /// there keeps it in step with the environment reqwest reads at that moment.
     #[must_use]
-    pub fn from_env() -> Self {
-        let cgi = std::env::var_os("REQUEST_METHOD").is_some();
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<OsString>) -> Self {
+        let cgi = lookup("REQUEST_METHOD").is_some();
         Self::from_values(
-            &first_set(&["HTTP_PROXY", "http_proxy"]),
-            &first_set(&["HTTPS_PROXY", "https_proxy"]),
-            &first_set(&["ALL_PROXY", "all_proxy"]),
-            &first_set(&["NO_PROXY", "no_proxy"]),
+            &first_set(&lookup, &["HTTP_PROXY", "http_proxy"]),
+            &first_set(&lookup, &["HTTPS_PROXY", "https_proxy"]),
+            &first_set(&lookup, &["ALL_PROXY", "all_proxy"]),
+            &first_set(&lookup, &["NO_PROXY", "no_proxy"]),
             cgi,
         )
     }
@@ -75,13 +81,12 @@ impl SystemProxySnapshot {
     }
 }
 
-fn first_set(names: &[&str]) -> String {
-    for name in names {
-        if let Ok(value) = std::env::var(name) {
-            return value;
-        }
-    }
-    String::new()
+/// Returns the first set value that is valid Unicode, or an empty string.
+fn first_set(lookup: impl Fn(&str) -> Option<OsString>, names: &[&str]) -> String {
+    names
+        .iter()
+        .find_map(|name| lookup(name)?.into_string().ok())
+        .unwrap_or_default()
 }
 
 fn proxy_value_usable(val: &str) -> bool {
@@ -181,6 +186,41 @@ fn domain_matches(domains: &[String], domain: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lookup_prefers_uppercase_names_and_honors_cgi() {
+        let lookup = |vars: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| OsString::from(value))
+            }
+        };
+
+        // The unusable uppercase value wins, so the lowercase one is not read.
+        let uppercase = SystemProxySnapshot::from_lookup(lookup(&[
+            ("HTTPS_PROXY", "ftp://ignored"),
+            ("https_proxy", "http://127.0.0.1:9"),
+        ]));
+        assert!(!uppercase.intercepts("https", "example.com"));
+
+        let lowercase = SystemProxySnapshot::from_lookup(lookup(&[
+            ("https_proxy", "http://127.0.0.1:9"),
+            ("no_proxy", "example.org"),
+        ]));
+        assert!(lowercase.intercepts("https", "example.com"));
+        assert!(!lowercase.intercepts("https", "example.org"));
+        assert!(!lowercase.intercepts("http", "example.com"));
+
+        let cgi = SystemProxySnapshot::from_lookup(lookup(&[
+            ("REQUEST_METHOD", "GET"),
+            ("ALL_PROXY", "http://127.0.0.1:9"),
+        ]));
+        assert!(!cgi.intercepts("https", "example.com"));
+
+        let unset = SystemProxySnapshot::from_lookup(|_| None);
+        assert!(!unset.intercepts("https", "example.com"));
+    }
 
     #[test]
     fn https_proxy_intercepts_https_only_and_honors_no_proxy() {
