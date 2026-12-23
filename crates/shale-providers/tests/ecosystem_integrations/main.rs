@@ -36,12 +36,14 @@ use shale_providers::{
     default_external_config_paths, default_local_runtime_targets,
     detect_and_import_external_config, discover_local_runtimes, discover_local_runtimes_at,
     external_config_paths_for_platform, find_provider_preset, find_provider_preset_by_url,
-    import_claude_desktop_mcp_json, import_continue_config_json, import_cursor_mcp_json,
-    import_vscode_mcp_json, import_zed_settings_json, is_secret_env_key, is_secret_header_name,
-    looks_like_secret_value, presets_by_category, read_api_key_with, validate_loopback_probe_url,
+    import_claude_desktop_mcp_json, import_continue_config, import_continue_config_json,
+    import_cursor_mcp_json, import_vscode_mcp_json, import_zed_settings_json, is_secret_env_key,
+    is_secret_header_name, looks_like_secret_value, presets_by_category, read_api_key_with,
+    validate_loopback_probe_url,
 };
 
 mod app_importers;
+mod continue_yaml;
 mod dispatcher_and_security;
 mod local_discovery;
 mod presets;

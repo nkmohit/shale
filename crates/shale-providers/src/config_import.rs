@@ -5,7 +5,8 @@
 //! - Cursor (`.cursor/mcp.json`)
 //! - VS Code (`.vscode/mcp.json`)
 //! - Zed (`settings.json` — `context_servers` and `language_models`)
-//! - Continue (`~/.continue/config.json` — `models`)
+//! - Continue (`~/.continue/config.yaml`, `.continue/mcpServers/*.yaml`, and the
+//!   deprecated `~/.continue/config.json` — models and MCP servers)
 //!
 //! # Security Guarantees
 //! - **Read-only & explicit**: [`default_external_config_paths`] only returns
@@ -20,7 +21,7 @@
 //!   provider base URLs are validated to block link-local/cloud metadata hosts,
 //!   embedded URL credentials, and plaintext non-loopback `http://`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -35,8 +36,9 @@ use url::Url;
 use crate::error::{ProviderError, REDACTED, redact};
 use crate::http::validate_base_url;
 use crate::presets::{find_provider_preset, find_provider_preset_by_url};
+use crate::yaml_config::parse_yaml_mapping;
 
-/// Maximum input JSON/JSONC byte length accepted by any config importer (4 MiB).
+/// Maximum input JSON/JSONC/YAML byte length accepted by any config importer (4 MiB).
 pub const MAX_CONFIG_IMPORT_BYTES: usize = 4 * 1024 * 1024;
 
 /// External desktop app or IDE configuration format supported for import.
@@ -205,7 +207,7 @@ impl ImportedMcpServer {
 }
 
 /// An LLM provider/model configuration imported from an external IDE config
-/// (such as Zed `settings.json` or Continue `config.json`).
+/// (such as Zed `settings.json` or Continue `config.yaml`).
 ///
 /// Any embedded API key is stripped from non-secret config and isolated in
 /// [`Self::api_key`] as a [`SecretKey`].
@@ -288,6 +290,17 @@ pub struct ZedSettingsImport {
     pub warnings: Vec<String>,
 }
 
+/// Combined import result for a Continue configuration file.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ContinueConfigImport {
+    /// MCP servers from `mcpServers` or `experimental.modelContextProtocolServers`.
+    pub mcp_servers: Vec<ImportedMcpServer>,
+    /// Provider/model entries from the `models` array.
+    pub provider_models: Vec<ImportedProviderModel>,
+    /// Non-fatal warnings about entries that were skipped.
+    pub warnings: Vec<String>,
+}
+
 /// Unified import bundle returned by [`detect_and_import_external_config`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalConfigImport {
@@ -299,6 +312,32 @@ pub struct ExternalConfigImport {
     pub provider_models: Vec<ImportedProviderModel>,
     /// Non-fatal warnings across the imported config.
     pub warnings: Vec<String>,
+}
+
+impl ExternalConfigImport {
+    /// Collects config-level, MCP server and model warnings for display, each
+    /// prefixed with the entry it belongs to. Warnings never contain secrets.
+    #[must_use]
+    pub fn all_warnings(&self) -> Vec<String> {
+        let servers = self.mcp_servers.iter().flat_map(|server| {
+            server
+                .warnings
+                .iter()
+                .map(move |warning| format!("MCP server `{}`: {warning}", server.name))
+        });
+        let models = self.provider_models.iter().flat_map(|model| {
+            model
+                .warnings
+                .iter()
+                .map(move |warning| format!("model `{}`: {warning}", model.title))
+        });
+        self.warnings
+            .iter()
+            .cloned()
+            .chain(servers)
+            .chain(models)
+            .collect()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -727,6 +766,20 @@ fn parse_config_root(
         _ => Err(ProviderError::InvalidConfig(format!(
             "{label}: root JSON value must be an object"
         ))),
+    }
+}
+
+/// Parses `raw` as JSON(C) when it looks like a JSON document and as YAML otherwise.
+///
+/// The content decides rather than the file extension because callers may have no
+/// path, and a JSON root always starts with a bracket.
+fn parse_json_or_yaml_root(label: &str, raw: &str) -> Result<Map<String, Value>, ProviderError> {
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(raw).trim_start();
+    // JSONC files may open with a `//` or `/*` comment; YAML comments use `#`.
+    if text.starts_with(['{', '[']) || text.starts_with("//") || text.starts_with("/*") {
+        parse_config_root(label, raw, true)
+    } else {
+        parse_yaml_mapping(label, raw)
     }
 }
 
@@ -1379,12 +1432,59 @@ fn extract_zed_provider_models(
 }
 
 // ---------------------------------------------------------------------------
-// 5. Continue (`~/.continue/config.json`)
+// 5. Continue (`~/.continue/config.yaml` and the deprecated `config.json`)
 // ---------------------------------------------------------------------------
 
-/// Parses a Continue `~/.continue/config.json` document (`models` array) into
-/// Shale provider/model configurations, mapping recognized providers to built-in
-/// presets and isolating every `apiKey` inside a [`SecretKey`].
+/// Parses a Continue configuration file, in the current YAML format or the
+/// deprecated `config.json` format, importing both models and MCP servers.
+///
+/// MCP servers are read from `mcpServers` and from the legacy
+/// `experimental.modelContextProtocolServers` array. An MCP server that cannot be
+/// imported is skipped with a warning so that it does not block the models.
+///
+/// Continue template references such as `${{ secrets.NAME }}` are never stored:
+/// the setting is left unset and a warning names it.
+///
+/// # Errors
+/// Returns [`ProviderError::InvalidConfig`] on malformed input, invalid model
+/// entries, or when the file holds nothing that can be imported.
+pub fn import_continue_config(config_text: &str) -> Result<ContinueConfigImport, ProviderError> {
+    let root = parse_json_or_yaml_root("Continue config", config_text)?;
+    let mut result = ContinueConfigImport::default();
+
+    if let Some(models) = root.get("models").filter(|v| !v.is_null()) {
+        result.provider_models = parse_continue_models(models, &mut result.warnings)?;
+    }
+    if let Some(servers) = root.get("mcpServers").filter(|v| !v.is_null()) {
+        parse_continue_mcp_servers("mcpServers", servers, &mut result)?;
+    }
+    if let Some(servers) = legacy_continue_mcp_servers(&root) {
+        parse_continue_mcp_servers(
+            "experimental.modelContextProtocolServers",
+            servers,
+            &mut result,
+        )?;
+    }
+
+    make_mcp_ids_unique(&mut result.mcp_servers);
+
+    if result.provider_models.is_empty() && result.mcp_servers.is_empty() {
+        let reason = match result.warnings.as_slice() {
+            [] => "no `models` or `mcpServers` entries found".to_owned(),
+            [only] => only.clone(),
+            [first, rest @ ..] => format!("{first}; and {} more problems", rest.len()),
+        };
+        return Err(ProviderError::InvalidConfig(format!(
+            "Continue config: nothing to import ({reason})"
+        )));
+    }
+    Ok(result)
+}
+
+/// Parses only the `models` array of a deprecated Continue `config.json`,
+/// mapping recognized providers to built-in presets and isolating every
+/// `apiKey` inside a [`SecretKey`]. Use [`import_continue_config`] to import MCP
+/// servers as well.
 ///
 /// # Errors
 /// Returns [`ProviderError::InvalidConfig`] on malformed JSON, missing `models`
@@ -1398,9 +1498,252 @@ pub fn import_continue_config_json(
             "Continue config: missing `models` array".to_owned(),
         ));
     };
-    let Some(models_arr) = models_val.as_array() else {
+    parse_continue_models(models_val, &mut Vec::new())
+}
+
+/// Returns `true` if `value` contains a Continue template reference such as
+/// `${{ secrets.OPENAI_API_KEY }}`, which only Continue can resolve.
+fn has_continue_template(value: &str) -> bool {
+    value.contains("${{")
+}
+
+fn legacy_continue_mcp_servers(root: &Map<String, Value>) -> Option<&Value> {
+    root.get("experimental")
+        .and_then(|experimental| experimental.get("modelContextProtocolServers"))
+        .filter(|servers| !servers.is_null())
+}
+
+fn parse_continue_mcp_servers(
+    field: &str,
+    servers: &Value,
+    result: &mut ContinueConfigImport,
+) -> Result<(), ProviderError> {
+    let entries: Vec<(Option<&str>, &Value)> = match servers {
+        Value::Array(items) => items
+            .iter()
+            .map(|item| (item.get("name").and_then(Value::as_str), item))
+            .collect(),
+        // `.continue/mcpServers/` also accepts JSON files copied from Claude
+        // Desktop or Cursor, where servers are keyed by name.
+        Value::Object(map) => map
+            .iter()
+            .map(|(name, entry)| (Some(name.as_str()), entry))
+            .collect(),
+        _ => {
+            return Err(ProviderError::InvalidConfig(format!(
+                "Continue config: `{field}` must be an array"
+            )));
+        }
+    };
+
+    for (idx, (name, entry)) in entries.into_iter().enumerate() {
+        if entry.get("uses").is_some() {
+            result.warnings.push(format!(
+                "`{field}[{idx}]` refers to a Continue Hub block, which Shale cannot resolve; it was skipped"
+            ));
+            continue;
+        }
+        let name = name.map(str::trim).filter(|n| !n.is_empty()).map_or_else(
+            // Legacy entries have no name.
+            || format!("Continue MCP {}", idx + 1),
+            ToOwned::to_owned,
+        );
+        match parse_continue_mcp_entry(&name, entry) {
+            Ok(server) => result.mcp_servers.push(server),
+            Err(ProviderError::InvalidConfig(reason)) => {
+                result.warnings.push(format!("{reason}; it was skipped"));
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    Ok(())
+}
+
+/// Array entries may repeat a name, and servers are stored by ID, so a repeated
+/// ID would silently replace the earlier server.
+///
+/// Remembering the next suffix for each ID keeps this linear for a file that
+/// repeats one name many thousands of times.
+fn make_mcp_ids_unique(servers: &mut [ImportedMcpServer]) {
+    let mut taken = HashSet::new();
+    let mut next_suffix: HashMap<String, usize> = HashMap::new();
+    for server in servers {
+        if taken.insert(server.id.clone()) {
+            continue;
+        }
+        let suffix = next_suffix.entry(server.id.clone()).or_insert(2);
+        loop {
+            let candidate = format!("{}-{suffix}", server.id);
+            *suffix += 1;
+            if taken.insert(candidate.clone()) {
+                server.id = candidate;
+                break;
+            }
+        }
+    }
+}
+
+/// Converts one Continue MCP entry to the shape shared by the other importers
+/// and parses it with [`parse_mcp_entry`].
+fn parse_continue_mcp_entry(name: &str, entry: &Value) -> Result<ImportedMcpServer, ProviderError> {
+    // Legacy entries nest every field under `transport`.
+    let source = match entry.get("transport") {
+        Some(transport @ Value::Object(_)) => transport,
+        _ => entry,
+    };
+    let Some(source) = source.as_object() else {
+        return Err(ProviderError::InvalidConfig(format!(
+            "MCP server `{name}`: configuration must be an object"
+        )));
+    };
+    let mut fields = source.clone();
+    // An empty YAML key (`env:`) parses as null and means "not set".
+    fields.retain(|_, value| !value.is_null());
+
+    for field in ["command", "url"] {
+        if fields
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(has_continue_template)
+        {
+            return Err(ProviderError::InvalidConfig(format!(
+                "MCP server `{name}`: `{field}` uses a Continue template reference that Shale cannot resolve"
+            )));
+        }
+    }
+
+    let mut warnings = Vec::new();
+    if fields.contains_key("url") {
+        merge_continue_http_auth(&mut fields, &mut warnings);
+    }
+    unset_continue_templates(&mut fields, "env", "env var", &mut warnings);
+    unset_continue_templates(&mut fields, "headers", "header", &mut warnings);
+
+    let args_need_editing = fields
+        .get("args")
+        .and_then(Value::as_array)
+        .is_some_and(|args| {
+            args.iter()
+                .filter_map(Value::as_str)
+                .any(has_continue_template)
+        });
+
+    let mut server = parse_mcp_entry(
+        ExternalAppKind::Continue,
+        name,
+        &Value::Object(fields),
+        true,
+    )?;
+    if args_need_editing {
+        // Dropping one argument would change the meaning of its neighbours, so
+        // keep the reference but do not launch the server with it.
+        server.enabled = false;
+        warnings.push(
+            "`args` uses a Continue template reference; the server was imported disabled, replace the reference before enabling it"
+                .to_owned(),
+        );
+    }
+    warnings.append(&mut server.warnings);
+    server.warnings = warnings;
+    Ok(server)
+}
+
+/// Folds Continue's `requestOptions.headers` and `apiKey` into `headers`, with
+/// `apiKey` sent as a bearer token and taking precedence, as Continue does.
+fn merge_continue_http_auth(fields: &mut Map<String, Value>, warnings: &mut Vec<String>) {
+    let request_headers = fields
+        .get("requestOptions")
+        .and_then(|options| options.get("headers"))
+        .and_then(Value::as_object)
+        .cloned();
+    let api_key = fields
+        .get("apiKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(ToOwned::to_owned);
+    if request_headers.is_none() && api_key.is_none() {
+        return;
+    }
+
+    let headers = fields
+        .entry("headers")
+        .or_insert_with(|| Value::Object(Map::new()));
+    // A malformed `headers` value is reported by `parse_mcp_entry`.
+    let Some(headers) = headers.as_object_mut() else {
+        return;
+    };
+    for (header, value) in request_headers.into_iter().flatten() {
+        headers.entry(header).or_insert(value);
+    }
+    if let Some(key) = api_key {
+        if has_continue_template(&key) {
+            warnings.push(
+                "`apiKey` uses a Continue template reference and was left unset; add an `Authorization` header in Shale settings"
+                    .to_owned(),
+            );
+        } else {
+            headers.retain(|header, _| !header.trim().eq_ignore_ascii_case("authorization"));
+            headers.insert(
+                "Authorization".to_owned(),
+                Value::String(format!("Bearer {key}")),
+            );
+        }
+    }
+}
+
+/// Removes every entry of `fields[map_field]` whose value contains a Continue
+/// template reference, so the literal is never stored as if it were the value.
+fn unset_continue_templates(
+    fields: &mut Map<String, Value>,
+    map_field: &str,
+    label: &str,
+    warnings: &mut Vec<String>,
+) {
+    let Some(entries) = fields.get_mut(map_field).and_then(Value::as_object_mut) else {
+        return;
+    };
+    entries.retain(|key, value| {
+        let is_template = value.as_str().is_some_and(has_continue_template);
+        if is_template {
+            warnings.push(format!(
+                "{label} `{key}` uses a Continue template reference and was left unset; configure its value in Shale settings"
+            ));
+        }
+        !is_template
+    });
+}
+
+/// Reads a non-empty string field of a Continue model under any of `names`,
+/// leaving it unset with a warning when it holds a template reference.
+fn continue_model_field<'a>(
+    model: &'a Map<String, Value>,
+    names: [&str; 2],
+    warnings: &mut Vec<String>,
+) -> Option<&'a str> {
+    let value = names
+        .iter()
+        .find_map(|name| model.get(*name))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if has_continue_template(value) {
+        warnings.push(format!(
+            "`{}` uses a Continue template reference and was left unset; configure it in Shale settings",
+            names[0]
+        ));
+        return None;
+    }
+    Some(value)
+}
+
+fn parse_continue_models(
+    models: &Value,
+    skipped: &mut Vec<String>,
+) -> Result<Vec<ImportedProviderModel>, ProviderError> {
+    let Some(models_arr) = models.as_array() else {
         return Err(ProviderError::InvalidConfig(
-            "Continue config: `models` must be a JSON array".to_owned(),
+            "Continue config: `models` must be an array".to_owned(),
         ));
     };
 
@@ -1408,9 +1751,15 @@ pub fn import_continue_config_json(
     for (idx, item) in models_arr.iter().enumerate() {
         let Some(obj) = item.as_object() else {
             return Err(ProviderError::InvalidConfig(format!(
-                "Continue config: `models[{idx}]` must be a JSON object"
+                "Continue config: `models[{idx}]` must be an object"
             )));
         };
+        if obj.contains_key("uses") {
+            skipped.push(format!(
+                "`models[{idx}]` refers to a Continue Hub block, which Shale cannot resolve; it was skipped"
+            ));
+            continue;
+        }
         let Some(provider_raw) = obj
             .get("provider")
             .and_then(Value::as_str)
@@ -1431,29 +1780,20 @@ pub fn import_continue_config_json(
                 "Continue config: `models[{idx}]` requires a non-empty `model` string"
             )));
         };
+        // `config.yaml` calls the label `name`; `config.json` calls it `title`.
         let title = obj
             .get("title")
+            .or_else(|| obj.get("name"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map_or_else(|| format!("{provider_raw} / {model_id}"), ToOwned::to_owned);
 
-        let api_base_raw = obj
-            .get("apiBase")
-            .or_else(|| obj.get("api_base"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-
-        let api_key = obj
-            .get("apiKey")
-            .or_else(|| obj.get("api_key"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(SecretKey::new);
-
         let mut warnings = Vec::new();
+        let api_base_raw = continue_model_field(obj, ["apiBase", "api_base"], &mut warnings);
+        let api_key =
+            continue_model_field(obj, ["apiKey", "api_key"], &mut warnings).map(SecretKey::new);
+
         let (provider_kind, preset_id, default_base, keychain_account) =
             resolve_continue_provider(provider_raw, api_base_raw, &mut warnings);
 
@@ -1597,7 +1937,10 @@ fn detect_app_from_path_hint(path_hint: &str) -> Option<ExternalAppKind> {
     if norm.contains("/zed/") || norm.ends_with("zed/settings.json") {
         return Some(ExternalAppKind::Zed);
     }
-    if norm.contains(".continue/") || norm.contains("/continue/config.json") {
+    if norm.contains(".continue/")
+        || norm.contains("/continue/config.json")
+        || norm.contains("/continue/config.yaml")
+    {
         return Some(ExternalAppKind::Continue);
     }
     None
@@ -1607,7 +1950,11 @@ fn detect_app_from_json(root: &Map<String, Value>) -> Option<ExternalAppKind> {
     if root.contains_key("context_servers") || root.contains_key("language_models") {
         return Some(ExternalAppKind::Zed);
     }
-    if root.get("models").is_some_and(Value::is_array) {
+    // Only Continue lists models or MCP servers as arrays.
+    if root.get("models").is_some_and(Value::is_array)
+        || root.get("mcpServers").is_some_and(Value::is_array)
+        || legacy_continue_mcp_servers(root).is_some()
+    {
         return Some(ExternalAppKind::Continue);
     }
     if root.get("servers").is_some_and(Value::is_object)
@@ -1637,27 +1984,28 @@ fn detect_app_from_json(root: &Map<String, Value>) -> Option<ExternalAppKind> {
 }
 
 /// Unified external config dispatcher that detects the source format from an
-/// optional `path_hint` and/or JSON structure and parses MCP servers and/or
+/// optional `path_hint` and/or document structure and parses MCP servers and/or
 /// model configurations with strict secret separation.
 ///
-/// Never reads files from disk; operates solely on the caller-supplied `json_str`.
+/// Never reads files from disk; operates solely on the caller-supplied
+/// `config_text`, which is JSON/JSONC, or YAML for Continue.
 ///
 /// # Errors
-/// Returns [`ProviderError::InvalidConfig`] if the JSON is malformed, exceeds
+/// Returns [`ProviderError::InvalidConfig`] if the input is malformed, exceeds
 /// [`MAX_CONFIG_IMPORT_BYTES`], cannot be recognized as a supported format, or
 /// contains invalid entries.
 pub fn detect_and_import_external_config(
     path_hint: Option<&str>,
-    json_str: &str,
+    config_text: &str,
 ) -> Result<ExternalConfigImport, ProviderError> {
     let detected_by_path = path_hint.and_then(detect_app_from_path_hint);
     let source = match detected_by_path {
         Some(app) => app,
         None => {
-            let root = parse_config_root("external config", json_str, true)?;
+            let root = parse_json_or_yaml_root("external config", config_text)?;
             detect_app_from_json(&root).ok_or_else(|| {
                 ProviderError::InvalidConfig(
-                    "unable to detect external config format (expected Claude Desktop, Cursor, VS Code, Zed, or Continue JSON)"
+                    "unable to detect external config format (expected Claude Desktop, Cursor, VS Code, Zed, or Continue config)"
                         .to_owned(),
                 )
             })?
@@ -1666,7 +2014,7 @@ pub fn detect_and_import_external_config(
 
     match source {
         ExternalAppKind::ClaudeDesktop => {
-            let mcp_servers = import_claude_desktop_mcp_json(json_str)?;
+            let mcp_servers = import_claude_desktop_mcp_json(config_text)?;
             Ok(ExternalConfigImport {
                 source,
                 mcp_servers,
@@ -1675,7 +2023,7 @@ pub fn detect_and_import_external_config(
             })
         }
         ExternalAppKind::Cursor => {
-            let mcp_servers = import_cursor_mcp_json(json_str)?;
+            let mcp_servers = import_cursor_mcp_json(config_text)?;
             Ok(ExternalConfigImport {
                 source,
                 mcp_servers,
@@ -1684,7 +2032,7 @@ pub fn detect_and_import_external_config(
             })
         }
         ExternalAppKind::VsCode => {
-            let mcp_servers = import_vscode_mcp_json(json_str)?;
+            let mcp_servers = import_vscode_mcp_json(config_text)?;
             Ok(ExternalConfigImport {
                 source,
                 mcp_servers,
@@ -1693,7 +2041,7 @@ pub fn detect_and_import_external_config(
             })
         }
         ExternalAppKind::Zed => {
-            let zed = import_zed_settings_json(json_str)?;
+            let zed = import_zed_settings_json(config_text)?;
             Ok(ExternalConfigImport {
                 source,
                 mcp_servers: zed.mcp_servers,
@@ -1702,12 +2050,12 @@ pub fn detect_and_import_external_config(
             })
         }
         ExternalAppKind::Continue => {
-            let provider_models = import_continue_config_json(json_str)?;
+            let imported = import_continue_config(config_text)?;
             Ok(ExternalConfigImport {
                 source,
-                mcp_servers: Vec::new(),
-                provider_models,
-                warnings: Vec::new(),
+                mcp_servers: imported.mcp_servers,
+                provider_models: imported.provider_models,
+                warnings: imported.warnings,
             })
         }
     }
@@ -1797,7 +2145,10 @@ pub fn external_config_paths_for_platform(
             .join("settings.json"),
     };
 
-    let continue_path = home_dir.join(".continue").join("config.json");
+    // Continue ignores `config.json` when `config.yaml` exists, so list YAML first.
+    let continue_dir = home_dir.join(".continue");
+    let continue_yaml_path = continue_dir.join("config.yaml");
+    let continue_json_path = continue_dir.join("config.json");
 
     vec![
         ExternalConfigCandidate {
@@ -1832,8 +2183,15 @@ pub fn external_config_paths_for_platform(
             app: ExternalAppKind::Continue,
             display_name: "Continue".to_owned(),
             platform,
-            path: continue_path,
-            description: "Provider and model configurations (`models`)".to_owned(),
+            path: continue_yaml_path,
+            description: "Provider models (`models`) and MCP servers (`mcpServers`)".to_owned(),
+        },
+        ExternalConfigCandidate {
+            app: ExternalAppKind::Continue,
+            display_name: "Continue (deprecated config.json)".to_owned(),
+            platform,
+            path: continue_json_path,
+            description: "Provider models and experimental MCP servers".to_owned(),
         },
     ]
 }

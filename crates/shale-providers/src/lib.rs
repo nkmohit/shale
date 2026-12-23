@@ -25,6 +25,7 @@ pub mod tool_names;
 pub mod traits;
 pub mod updater;
 pub mod url_context;
+mod yaml_config;
 
 use std::sync::Arc;
 
@@ -37,13 +38,13 @@ pub use coalesce::{
     StreamSummary, coalesce_stream,
 };
 pub use config_import::{
-    ExternalAppKind, ExternalConfigCandidate, ExternalConfigImport, ImportedMcpServer,
-    ImportedMcpTransport, ImportedProviderModel, MAX_CONFIG_IMPORT_BYTES, TargetPlatform,
-    ZedSettingsImport, current_target_platform, default_external_config_paths,
+    ContinueConfigImport, ExternalAppKind, ExternalConfigCandidate, ExternalConfigImport,
+    ImportedMcpServer, ImportedMcpTransport, ImportedProviderModel, MAX_CONFIG_IMPORT_BYTES,
+    TargetPlatform, ZedSettingsImport, current_target_platform, default_external_config_paths,
     detect_and_import_external_config, external_config_paths_for_platform,
-    import_claude_desktop_mcp_json, import_continue_config_json, import_cursor_mcp_json,
-    import_vscode_mcp_json, import_zed_settings_json, is_secret_env_key, is_secret_header_name,
-    looks_like_secret_value,
+    import_claude_desktop_mcp_json, import_continue_config, import_continue_config_json,
+    import_cursor_mcp_json, import_vscode_mcp_json, import_zed_settings_json, is_secret_env_key,
+    is_secret_header_name, looks_like_secret_value,
 };
 pub use convert::{
     ALLOWED_IMAGE_MIMES, MAX_IMAGE_BASE64_BYTES, MAX_IMAGE_BYTES, MAX_INLINE_TEXT_BYTES,

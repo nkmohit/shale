@@ -411,6 +411,46 @@ async fn universal_import_auto_local_discovery_and_external_config_secret_isolat
         "imported provider API key must be stored in SecretStore"
     );
 
+    // 4. ImportExternalConfig (Continue config.yaml): settings that hold an
+    // unresolved secret reference stay unset, and the user is told which ones.
+    let continue_path = dir.path().join("config.yaml");
+    std::fs::write(
+        &continue_path,
+        "mcpServers:\n  - name: continue-search\n    command: npx\n    env:\n      BRAVE_API_KEY: ${{ secrets.BRAVE_API_KEY }}\n",
+    )
+    .unwrap();
+    handle
+        .send(AppCommand::ImportExternalConfig {
+            source_path: continue_path.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let warning = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::Notification {
+            level: NotificationLevel::Warning,
+            message,
+            ..
+        } => Some(message),
+        CoreEvent::Notification {
+            level: NotificationLevel::Error,
+            message,
+            ..
+        } => panic!("Continue import failed: {message}"),
+        _ => None,
+    })
+    .await;
+    assert!(warning.contains("continue-search") && warning.contains("BRAVE_API_KEY"));
+    assert!(store.get_mcp_server("continue-search").is_ok());
+    assert!(
+        secrets
+            .get(&shale_store::repo::mcp_env_account(
+                "continue-search",
+                "BRAVE_API_KEY"
+            ))
+            .unwrap()
+            .is_none(),
+        "an unresolved reference must never reach SecretStore"
+    );
+
     handle.shutdown();
     local_task.abort();
 

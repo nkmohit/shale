@@ -319,6 +319,22 @@ pub(super) async fn handle_import_auto(
     }
 }
 
+/// Joins import warnings into one notification, capped so that a large config
+/// cannot produce an unreadable message.
+fn summarize_import_warnings(warnings: &[String]) -> String {
+    const MAX_LISTED: usize = 5;
+    let mut message = warnings
+        .iter()
+        .take(MAX_LISTED)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if warnings.len() > MAX_LISTED {
+        message.push_str(&format!("\n(and {} more)", warnings.len() - MAX_LISTED));
+    }
+    message
+}
+
 pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, source_path: String) {
     let store = Arc::clone(&state.store);
     let secrets = Arc::clone(&state.secrets);
@@ -357,6 +373,7 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
             .map_err(|e| shale_store::StoreError::Import(e.to_string()))?;
 
         let source_app = imported.source.display_name().to_owned();
+        let warnings = imported.all_warnings();
         let mut rehydrated_servers = Vec::with_capacity(imported.mcp_servers.len());
 
         for srv in imported.mcp_servers {
@@ -407,12 +424,17 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
             }
         }
 
-        Ok::<_, shale_store::StoreError>((source_app, rehydrated_servers, providers_imported))
+        Ok::<_, shale_store::StoreError>((
+            source_app,
+            rehydrated_servers,
+            providers_imported,
+            warnings,
+        ))
     })
     .await;
 
     match res {
-        Ok(Ok((source_app, rehydrated_servers, providers_imported))) => {
+        Ok(Ok((source_app, rehydrated_servers, providers_imported, warnings))) => {
             let mcp_servers_imported = rehydrated_servers.len();
             for srv in rehydrated_servers {
                 state.mcp.upsert_server(srv).await;
@@ -438,6 +460,13 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
                     if providers_imported == 1 { "" } else { "s" },
                 ),
             );
+            if !warnings.is_empty() {
+                state.notify(
+                    NotificationLevel::Warning,
+                    format!("{source_app} Import Needs Attention"),
+                    summarize_import_warnings(&warnings),
+                );
+            }
         }
         Ok(Err(err)) => {
             state.invalidate_provider_cache();
