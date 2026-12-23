@@ -29,7 +29,7 @@ pub(crate) use messages::insert_message_tx;
 pub(crate) use presets::upsert_preset_tx;
 pub(crate) use prompts::upsert_prompt_template_tx;
 pub(crate) use providers::upsert_provider_config_tx;
-pub(crate) use settings::set_setting_tx;
+pub(crate) use settings::{get_setting_tx, set_setting_tx};
 
 // ---------------------------------------------------------------------------
 // Encoding helpers
