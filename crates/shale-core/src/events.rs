@@ -830,13 +830,18 @@ pub enum AppCommand {
     /// vector dimensions or the error via [`CoreEvent::Notification`].
     TestKnowledgeEmbeddings { config: KnowledgeEmbeddingConfig },
     /// Ingests local files (text, code, Markdown, PDF, images) off-thread, emitting
-    /// [`CoreEvent::ContextAttachmentReady`]. A folder is only inspected and
+    /// [`CoreEvent::ContextAttachmentReady`] or [`CoreEvent::ContextAttachmentFailed`]
+    /// scoped to the originating window. A folder is only inspected and
     /// proposed through [`CoreEvent::KnowledgeFolderProposed`]; it is registered
     /// and indexed only by a later [`AppCommand::AddKnowledgeFolder`].
-    AttachFiles { paths: Vec<String> },
+    AttachFiles {
+        window_id: WindowId,
+        paths: Vec<String>,
+    },
     /// Fetches and extracts readable text from a public URL off-thread with SSRF
-    /// validation and a 512 KiB cap, emitting [`CoreEvent::ContextAttachmentReady`].
-    FetchUrlContext { url: String },
+    /// validation and a 512 KiB cap, emitting [`CoreEvent::ContextAttachmentReady`] or
+    /// [`CoreEvent::ContextAttachmentFailed`] scoped to the originating window.
+    FetchUrlContext { window_id: WindowId, url: String },
     /// Queries indexed local knowledge folders live for `@knowledge` composer autocomplete.
     SearchKnowledgePreview {
         query: String,
@@ -1070,7 +1075,10 @@ pub enum CoreEvent {
     },
     /// A dropped or pasted folder needs the user's confirmation. Nothing has been
     /// registered or indexed yet.
-    KnowledgeFolderProposed { proposal: KnowledgeFolderProposal },
+    KnowledgeFolderProposed {
+        window_id: WindowId,
+        proposal: KnowledgeFolderProposal,
+    },
     /// A knowledge folder finished incremental indexing.
     KnowledgeFolderIndexed {
         folder_id: String,
@@ -1101,13 +1109,21 @@ pub enum CoreEvent {
     /// Indexed files across local knowledge folders for `@file` composer autocomplete.
     IndexedFilesLoaded { files: Vec<IndexedFileEntry> },
     /// An off-thread file ingestion or `@url` fetch produced a ready composer attachment.
+    ///
+    /// Events are broadcast to every window. Only the window named by `window_id` may
+    /// attach the content; otherwise it could be sent from an unrelated conversation.
     ContextAttachmentReady {
+        window_id: WindowId,
         attachment: Attachment,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source_url: Option<String>,
     },
     /// An off-thread file ingestion or `@url` fetch failed cleanly without blocking the UI.
+    ///
+    /// The window named by `window_id` shows the warning toast itself, because a
+    /// [`CoreEvent::Notification`] would appear in every window.
     ContextAttachmentFailed {
+        window_id: WindowId,
         label: String,
         error: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1169,6 +1185,13 @@ pub enum CoreEvent {
     },
     /// User-facing status toast notification.
     Notification {
+        level: NotificationLevel,
+        title: String,
+        message: String,
+    },
+    /// A toast for one window. [`CoreEvent::Notification`] appears in every window.
+    WindowNotification {
+        window_id: WindowId,
         level: NotificationLevel,
         title: String,
         message: String,

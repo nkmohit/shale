@@ -546,16 +546,16 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 handle_test_knowledge_embeddings(&s, config).await;
             });
         }
-        AppCommand::AttachFiles { paths } => {
+        AppCommand::AttachFiles { window_id, paths } => {
             let s = Arc::clone(state);
             tokio::spawn(async move {
-                handle_attach_files(&s, paths).await;
+                handle_attach_files(&s, window_id, paths).await;
             });
         }
-        AppCommand::FetchUrlContext { url } => {
+        AppCommand::FetchUrlContext { window_id, url } => {
             let s = Arc::clone(state);
             tokio::spawn(async move {
-                handle_fetch_url_context(&s, url).await;
+                handle_fetch_url_context(&s, window_id, url).await;
             });
         }
         AppCommand::SearchKnowledgePreview {

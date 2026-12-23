@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use shale_core::{
     AppPreferences, ConversationId, CoreEvent, KnowledgeCitation, KnowledgeEmbeddingConfig,
     KnowledgeFolderProposal, KnowledgeFolderSummary, Message, MessageId, ModelParams,
-    NotificationLevel, Role,
+    NotificationLevel, Role, WindowId,
 };
 use shale_providers::{OpenAiEmbeddingClient, ProviderError, resolve_embeddings_url};
 use shale_store::{EmbedError, KnowledgeEmbedder, format_cited_context};
@@ -356,7 +356,11 @@ enum DroppedFolder {
 /// This must stay free of side effects on the store and the embedding endpoint:
 /// dropping a folder is not consent to search it in every chat or to upload it.
 /// Only [`handle_add_knowledge_folder`], sent once the user confirms, does that.
-pub(super) async fn propose_knowledge_folder(state: &Arc<EngineState>, path: String) {
+pub(super) async fn propose_knowledge_folder(
+    state: &Arc<EngineState>,
+    window_id: WindowId,
+    path: String,
+) {
     let store = Arc::clone(&state.store);
     let label = std::path::Path::new(&path)
         .file_name()
@@ -381,7 +385,8 @@ pub(super) async fn propose_knowledge_folder(state: &Arc<EngineState>, path: Str
     .await;
 
     match inspected {
-        Ok(Ok(DroppedFolder::TooBroad(reason))) => state.notify(
+        Ok(Ok(DroppedFolder::TooBroad(reason))) => state.notify_window(
+            window_id,
             NotificationLevel::Warning,
             "Folder Not Added",
             match reason {
@@ -396,18 +401,21 @@ pub(super) async fn propose_knowledge_folder(state: &Arc<EngineState>, path: Str
                 ),
             },
         ),
-        Ok(Ok(DroppedFolder::AlreadyRegistered(name))) => state.notify(
+        Ok(Ok(DroppedFolder::AlreadyRegistered(name))) => state.notify_window(
+            window_id,
             NotificationLevel::Info,
             "Already a Knowledge Source",
             format!("Use Reindex in Settings > Data to pick up changes in `{name}`."),
         ),
-        Ok(Ok(DroppedFolder::Eligible(preview))) if preview.file_count == 0 => state.notify(
+        Ok(Ok(DroppedFolder::Eligible(preview))) if preview.file_count == 0 => state.notify_window(
+            window_id,
             NotificationLevel::Warning,
             "Folder Not Added",
             format!("`{label}` contains no files that Shale can index."),
         ),
         Ok(Ok(DroppedFolder::Eligible(preview))) => {
             state.emit(CoreEvent::KnowledgeFolderProposed {
+                window_id,
                 proposal: KnowledgeFolderProposal {
                     path: preview.root_path,
                     name: preview.name,
@@ -416,7 +424,8 @@ pub(super) async fn propose_knowledge_folder(state: &Arc<EngineState>, path: Str
                 },
             });
         }
-        Ok(Err(err)) => state.notify(
+        Ok(Err(err)) => state.notify_window(
+            window_id,
             NotificationLevel::Error,
             "Knowledge Folder Error",
             format!("Could not read `{label}`: {err}"),

@@ -2029,6 +2029,7 @@ async fn silent_server_ends_chat_arena_and_quick_ask_at_the_preferred_header_dea
 async fn url_context_with_little_text_is_attached_and_warned_about() {
     let (state, mut rx) = test_engine_state();
     let source_url = "https://example.com/app".to_owned();
+    let window_id = WindowId::new();
     let mut fetched = shale_providers::FetchedUrlContext {
         url: source_url.clone(),
         label: "example.com/app".into(),
@@ -2038,26 +2039,28 @@ async fn url_context_with_little_text_is_attached_and_warned_about() {
         warning: Some("little readable text".into()),
     };
 
-    super::attachments::publish_url_context(&state, fetched.clone(), source_url.clone());
+    super::attachments::publish_url_context(&state, window_id, fetched.clone(), source_url.clone());
     let Ok(CoreEvent::ContextAttachmentReady {
+        window_id: target,
         attachment,
         source_url: emitted_url,
     }) = rx.try_recv()
     else {
         panic!("the page must be attached");
     };
+    assert_eq!(target, window_id);
     assert_eq!(emitted_url.as_deref(), Some(source_url.as_str()));
     // The rest of the address can be a secret link, so only the host is kept.
     assert_eq!(attachment.path.as_deref(), Some("https://example.com"));
     assert_eq!(attachment.name, "example.com/…");
     assert!(matches!(
         rx.try_recv(),
-        Ok(CoreEvent::Notification { level: NotificationLevel::Warning, message, .. })
-            if message == "little readable text"
+        Ok(CoreEvent::WindowNotification { window_id: target, level: NotificationLevel::Warning, message, .. })
+            if target == window_id && message == "little readable text"
     ));
 
     fetched.warning = None;
-    super::attachments::publish_url_context(&state, fetched, source_url);
+    super::attachments::publish_url_context(&state, window_id, fetched, source_url);
     assert!(matches!(
         rx.try_recv(),
         Ok(CoreEvent::ContextAttachmentReady { .. })
