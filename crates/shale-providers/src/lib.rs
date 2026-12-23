@@ -21,6 +21,7 @@ pub mod local_detect;
 pub mod openai;
 pub mod presets;
 mod proxy_dns;
+mod release_signature;
 pub mod sse;
 pub mod tool_names;
 pub mod traits;
@@ -50,7 +51,7 @@ pub use convert::{
     ALLOWED_IMAGE_MIMES, MAX_IMAGE_BASE64_BYTES, MAX_IMAGE_BYTES, MAX_INLINE_TEXT_BYTES,
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN,
 };
-pub use embeddings::{MAX_EMBEDDING_BATCH_SIZE, OpenAiEmbeddingClient};
+pub use embeddings::{MAX_EMBEDDING_BATCH_SIZE, OpenAiEmbeddingClient, resolve_embeddings_url};
 pub use error::{ProviderError, ProviderResult, redact};
 pub use gemini::{
     GeminiProvider, MAX_SCHEMA_DEPTH, format_fallback_tool_result, sanitize_openapi_schema,
@@ -72,11 +73,12 @@ pub use presets::{
     find_provider_preset_by_url, presets_by_category, read_api_key_from_env, read_api_key_with,
     validate_loopback_probe_url,
 };
+pub use release_signature::release_trusted_comment;
 pub use sse::{
     MAX_EVENT_BYTES, MAX_LINE_BYTES, SseEvent, SseParser, ThinkSegment, ThinkTagSplitter,
 };
 pub use tool_names::{ToolNameMap, ToolRef, is_valid_wire_name, sanitize_tool_name};
-pub use traits::{ChatRequest, FinishReason, LlmProvider, PartStream, StreamPart};
+pub use traits::{ChatRequest, FinishReason, LlmProvider, PartStream, PromptReuse, StreamPart};
 pub use updater::{
     DEFAULT_GITHUB_RELEASE_URL, MAX_UPDATE_RESPONSE_BYTES, ReleaseUpdateInfo, SemVer, Sha256,
     TARGET_LINUX_X86_64, TARGET_MACOS_ARM64, TARGET_WINDOWS_X86_64, UPDATE_CHECK_TIMEOUT,

@@ -249,8 +249,9 @@ async fn read_bounded_response(
     {
         let chunk = match chunk_res {
             Ok(chunk) => chunk,
-            // A slow page that already sent this much is still worth attaching.
-            Err(err) if err.is_timeout() && downloaded >= max_text_bytes => {
+            // A page that already sent this much is still worth attaching, whether the download
+            // then timed out or the connection dropped.
+            Err(_) if downloaded >= max_text_bytes => {
                 download_cut_short = true;
                 break;
             }
@@ -296,7 +297,7 @@ async fn read_bounded_response(
     if extracted.text_cut_short {
         content.push_str("\n\n[Truncated at 512 KiB limit]");
     } else if download_cut_short {
-        content.push_str("\n\n[Truncated: page too large or too slow to download completely]");
+        content.push_str("\n\n[Truncated: the page could not be downloaded completely]");
     }
 
     let size_bytes = content.len() as u64;
@@ -825,6 +826,33 @@ mod tests {
 
     #[tokio::test]
     async fn page_that_stalls_after_enough_data_is_attached_as_truncated() {
+        let fetched = fetch_interrupted_page(MAX_URL_CONTEXT_BYTES, false)
+            .await
+            .expect("partial page");
+        assert!(fetched.truncated);
+        assert!(fetched.content.starts_with("Lead\n\n[Truncated: "));
+    }
+
+    #[tokio::test]
+    async fn page_whose_connection_drops_is_attached_only_after_enough_data() {
+        let fetched = fetch_interrupted_page(700 * 1024, true)
+            .await
+            .expect("partial page");
+        assert!(fetched.truncated);
+        assert!(fetched.content.starts_with("Lead\n\n[Truncated: "));
+
+        let err = fetch_interrupted_page(64 * 1024, true)
+            .await
+            .expect_err("too little arrived to attach");
+        assert!(err.contains("Error reading response body"), "got: {err}");
+    }
+
+    /// Reads a page whose server sends a little over `script_bytes` of a much longer body, and
+    /// then either drops the connection or keeps it open without sending the rest.
+    async fn fetch_interrupted_page(
+        script_bytes: usize,
+        drop_connection: bool,
+    ) -> Result<FetchedUrlContext, String> {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -834,11 +862,12 @@ mod tests {
             let _ = socket.read(&mut [0; 1024]).await;
             let head =
                 "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 9999999\r\n\r\n";
-            let body = format!("<p>Lead</p><script>{}", "x".repeat(MAX_URL_CONTEXT_BYTES));
+            let body = format!("<p>Lead</p><script>{}", "x".repeat(script_bytes));
             let _ = socket.write_all(head.as_bytes()).await;
             let _ = socket.write_all(body.as_bytes()).await;
-            // Keep the connection open without ever sending the rest.
-            std::future::pending::<()>().await;
+            if !drop_connection {
+                std::future::pending::<()>().await;
+            }
         });
 
         let url = Url::parse(&format!("http://{addr}/slow")).expect("url");
@@ -848,12 +877,9 @@ mod tests {
             .send()
             .await
             .expect("send");
-        let fetched = read_bounded_response(&url, resp, MAX_URL_CONTEXT_BYTES)
-            .await
-            .expect("partial page");
-        assert!(fetched.truncated);
-        assert!(fetched.content.starts_with("Lead\n\n[Truncated: "));
+        let fetched = read_bounded_response(&url, resp, MAX_URL_CONTEXT_BYTES).await;
         server.abort();
+        fetched
     }
 
     #[tokio::test]
