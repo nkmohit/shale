@@ -20,7 +20,6 @@ pub mod mermaid;
 pub mod preset;
 pub mod prompts;
 pub mod provider;
-pub mod proxy_env;
 pub mod theme;
 pub mod tokens;
 pub mod tree;

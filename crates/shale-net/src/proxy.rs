@@ -12,6 +12,10 @@
 //! accepts a time-of-check/time-of-use window because the proxy resolves the
 //! name again.
 //!
+//! A proxy setting that reqwest rejects is the exception: the request goes out
+//! directly, but the target is still resolved and checked first, so a value this
+//! crate cannot use never turns the check off.
+//!
 //! The proxy itself is chosen by the user and often runs on this machine or the
 //! LAN, so its hostname may resolve to addresses the target policy refuses.
 //! [`DnsProxyGuard::resolver_for`] grants that only to connections that go to
@@ -26,9 +30,8 @@ use std::time::Duration;
 use reqwest::Url;
 use reqwest::dns::{Name, Resolve};
 
-pub use shale_core::proxy_env::{SystemProxySnapshot, proxy_host};
-
 use crate::ip::DnsPolicy;
+use crate::proxy_env::SystemProxySnapshot;
 use crate::resolver::ValidatingDnsResolver;
 
 /// How [`DnsProxyGuard`] decides whether the target hostname must be resolved
@@ -40,7 +43,8 @@ pub enum ProxyCheck {
     /// Honor the process proxy environment captured at client construction.
     System(SystemProxySnapshot),
     /// An explicit proxy is installed. Every domain target is resolved first.
-    /// `proxy_host` is that proxy's host, as returned by [`proxy_host`].
+    /// `proxy_host` is that proxy's host, as returned by
+    /// [`proxy_host`](crate::proxy_host).
     Always { proxy_host: Option<String> },
 }
 
@@ -146,7 +150,7 @@ impl DnsProxyGuard {
         let Some(host) = url.domain() else {
             return Ok(());
         };
-        if !self.is_proxied(url) {
+        if !self.is_proxied(url) && !self.has_rejected_proxy(url) {
             return Ok(());
         }
         let name = Name::from_str(host).map_err(|err| PreflightError::Failed(err.to_string()))?;
@@ -174,6 +178,17 @@ impl DnsProxyGuard {
                 };
                 snapshot.intercepts(url.scheme(), &host)
             }
+        }
+    }
+
+    /// Returns `true` when a proxy is set for `url` but reqwest cannot use it.
+    /// Kept apart from [`Self::is_proxied`], which also selects the resolver
+    /// that exempts the proxy's hostname: this request connects directly.
+    fn has_rejected_proxy(&self, url: &Url) -> bool {
+        match &self.check {
+            ProxyCheck::Never | ProxyCheck::Always { .. } => false,
+            ProxyCheck::System(snapshot) => host_for_no_proxy(url)
+                .is_some_and(|host| snapshot.rejected_proxy_for(url.scheme(), &host)),
         }
     }
 }
@@ -296,5 +311,40 @@ mod tests {
 
         let resolver = guard("169.254.169.254").resolver_for(&proxied);
         assert!(!resolves(&resolver, "proxy.internal").await);
+    }
+
+    #[tokio::test]
+    async fn target_is_checked_for_every_spelling_of_the_proxy_setting() {
+        let timeout = Duration::from_secs(1);
+        let target = Url::parse("https://api.example.com/").expect("url");
+        // (`HTTPS_PROXY`, whether reqwest sends the request to that proxy)
+        for (value, proxied) in [
+            ("http://proxy.internal:3128", true),
+            ("HTTP://proxy.internal:3128", true),
+            ("HtTpS://proxy.internal:3128", true),
+            ("proxy.internal:3128", true),
+            ("socks5h://proxy.internal:1080", true),
+            ("SOCKS5H://proxy.internal:1080", false),
+            ("ftp://proxy.internal", false),
+            (" http://proxy.internal:3128", false),
+            ("http://", false),
+        ] {
+            let guard = DnsProxyGuard::new(
+                Arc::new(FixedResolver("10.0.0.5".parse().expect("ip"))),
+                DnsPolicy::PublicOnly,
+                ProxyCheck::System(SystemProxySnapshot::from_values("", value, "", "", false)),
+            );
+            let err = guard.preflight(&target, timeout).await.expect_err(value);
+            assert!(err.to_string().contains("blocked by SSRF policy"), "{err}");
+
+            assert_eq!(guard.is_proxied(&target), proxied, "{value:?}");
+            // Only a proxy that is really used may have a local address.
+            let resolver = guard.resolver_for(&target);
+            assert_eq!(
+                resolves(&resolver, "proxy.internal").await,
+                proxied,
+                "{value:?}"
+            );
+        }
     }
 }

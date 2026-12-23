@@ -8,14 +8,17 @@
 //! * [`url_guard`]: raw URL hygiene and hostname checks.
 //! * [`resolver`]: [`ValidatingDnsResolver`], which pins validated addresses.
 //! * [`proxy`]: [`DnsProxyGuard`], which validates targets a proxy would resolve.
+//! * [`proxy_env`]: reads the proxy environment variables the way reqwest does.
 
 pub mod ip;
 pub mod proxy;
+pub mod proxy_env;
 pub mod resolver;
 pub mod url_guard;
 
 pub use ip::{DnsPolicy, is_blocked_ip, is_loopback_ip, is_private_ip};
-pub use proxy::{DnsProxyGuard, PreflightError, ProxyCheck, SystemProxySnapshot, proxy_host};
+pub use proxy::{DnsProxyGuard, PreflightError, ProxyCheck};
+pub use proxy_env::{SystemProxySnapshot, proxy_host};
 pub use resolver::{SystemDnsResolver, ValidatingDnsResolver};
 pub use url_guard::{
     authority_has_at, has_control_chars, is_blocked_host, is_loopback_host, is_loopback_host_name,
