@@ -599,3 +599,61 @@ pub(super) async fn spawn_gated_mock_server() -> (
 
     (base_url, gate_tx, task)
 }
+
+/// Spawns an OpenAI-compatible server that answers 400 to a request with a
+/// `temperature` and streams "ok" to any other.
+pub(super) async fn spawn_temperature_refusing_server() -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock server");
+    let base_url = format!("http://{}/v1", listener.local_addr().expect("local_addr"));
+    let task = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut socket = BufReader::new(socket);
+                let mut content_length = 0;
+                loop {
+                    let mut line = String::new();
+                    if !matches!(socket.read_line(&mut line).await, Ok(1..)) {
+                        return;
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = value.trim().parse().expect("content length");
+                    }
+                }
+                let mut body = vec![0; content_length];
+                if socket.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let (status, content_type, reply) = if request.get("temperature").is_some() {
+                    (
+                        "400 Bad Request",
+                        "application/json",
+                        r#"{"error":{"message":"Unsupported parameter: 'temperature' is not supported with this model."}}"#,
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        "text/event-stream",
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    (base_url, task)
+}

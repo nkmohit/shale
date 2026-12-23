@@ -529,7 +529,15 @@ fn sent_params(body: &Value) -> Vec<&'static str> {
 #[tokio::test]
 async fn openai_reasoning_models_behind_gateways_get_max_completion_tokens_at_once() {
     let (base, bodies) = spawn_picky_server(|_| None).await;
-    let reasoning = ["max_completion_tokens", "reasoning_effort"].as_slice();
+    // Only the name of the limit follows from the model name. What the user set
+    // is sent, and the server decides.
+    let reasoning = [
+        "max_completion_tokens",
+        "temperature",
+        "top_p",
+        "reasoning_effort",
+    ]
+    .as_slice();
     let ordinary = ["max_tokens", "temperature", "top_p", "reasoning_effort"].as_slice();
     for (kind, model, expected) in [
         (ProviderKind::OpenAiCompatible, "o4-mini", reasoning),
@@ -642,7 +650,91 @@ async fn server_that_knows_only_max_tokens_gets_it_for_a_reasoning_model_name() 
         let (result, sent) = send_with_default_params(&*provider, &bodies, "gpt-5", None).await;
         result.expect("accepted");
         assert_eq!(sent.len(), attempts);
-        assert_eq!(sent_params(&sent[attempts - 1]), ["max_tokens"]);
+        let accepted = ["max_tokens", "temperature", "top_p"];
+        assert_eq!(sent_params(&sent[attempts - 1]), accepted);
+    }
+}
+
+#[tokio::test]
+async fn gateway_keeps_temperature_for_a_model_that_accepts_it_and_reports_a_refusal_once() {
+    let (base, bodies) = spawn_picky_server(|body| {
+        if body.get("reasoning_effort").is_none() {
+            None
+        } else if body.get("temperature").is_some() {
+            Some("Unsupported parameter: 'temperature' is not supported with this model.")
+        } else if body.get("top_p").is_some() {
+            Some("Unsupported parameter: 'top_p' is not supported with this model.")
+        } else {
+            None
+        }
+    })
+    .await;
+    let provider = build_provider(&provider_cfg(ProviderKind::OpenAiCompatible, base), None)
+        .expect("build compat");
+    let params = |reasoning_effort| ModelParams {
+        temperature: Some(0.5),
+        top_p: Some(0.75),
+        reasoning_effort,
+        ..ModelParams::default()
+    };
+
+    let (result, sent) = send_with_default_params(&*provider, &bodies, "gpt-5.4", None).await;
+    result.expect("accepted");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["temperature"], 0.5);
+    assert_eq!(sent[0]["top_p"], 0.75);
+    let ignored = provider.take_ignored_params("gpt-5.4", &params(None));
+    assert!(ignored.is_empty(), "{ignored:?}");
+
+    let effort = Some(ReasoningEffort::High);
+    for (attempts, reported) in [(3, ["Temperature", "Top-p"].as_slice()), (1, &[])] {
+        let (result, sent) = send_with_default_params(&*provider, &bodies, "gpt-5.4", effort).await;
+        result.expect("accepted");
+        assert_eq!(sent.len(), attempts);
+        let ignored = provider.take_ignored_params("gpt-5.4", &params(effort));
+        assert_eq!(ignored, reported);
+    }
+}
+
+#[tokio::test]
+async fn rejected_limit_is_renamed_before_parameters_that_the_error_lists_as_supported() {
+    let (base, bodies) = spawn_picky_server(|body| {
+        body.get("max_tokens").map(|_| {
+            "Unsupported parameter: 'max_tokens'. Supported parameters: max_completion_tokens, temperature, top_p"
+        })
+    })
+    .await;
+    let provider = build_provider(&provider_cfg(ProviderKind::OpenAiCompatible, base), None)
+        .expect("build compat");
+    for attempts in [2, 1] {
+        let (result, sent) = send_with_default_params(&*provider, &bodies, "m", None).await;
+        result.expect("accepted");
+        assert_eq!(sent.len(), attempts);
+        let accepted = ["max_completion_tokens", "temperature", "top_p"];
+        assert_eq!(sent_params(&sent[attempts - 1]), accepted);
+    }
+}
+
+#[tokio::test]
+async fn first_error_is_shown_when_the_renamed_limit_is_rejected_too() {
+    const FIRST: &str = "max_tokens is not supported for this deployment";
+    let (base, bodies) = spawn_picky_server(|body| {
+        if body.get("max_tokens").is_some() {
+            Some(FIRST)
+        } else {
+            Some("Unrecognized request argument supplied: max_completion_tokens. Supported: max_tokens, temperature")
+        }
+    })
+    .await;
+    let provider = build_provider(&provider_cfg(ProviderKind::OpenAiCompatible, base), None)
+        .expect("build compat");
+    // The failed rename must not be remembered either.
+    for _ in 0..2 {
+        let (result, sent) = send_with_default_params(&*provider, &bodies, "m", None).await;
+        let err = result.expect_err("both names are rejected").to_string();
+        assert!(err.contains(FIRST), "{err}");
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0]["max_tokens"], 8192);
     }
 }
 
@@ -654,6 +746,8 @@ async fn token_limit_is_not_renamed_unless_the_server_rejects_its_name() {
         // vLLM
         "'max_tokens' or 'max_completion_tokens' is too large: 8192. This model's maximum context length is 4096 tokens.",
         "max_tokens is too large: 8192. This model supports at most 4096 completion tokens.",
+        "max_tokens 8192 is not supported by this model, the maximum is 4096",
+        "Unsupported value: max_tokens must be between 1 and 4096",
         "Unknown parameter: 'messages[0].name'.",
     ] {
         assert_eq!(attempts_until_error(message).await, 1, "{message}");
