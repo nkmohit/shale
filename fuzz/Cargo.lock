@@ -1795,6 +1795,7 @@ dependencies = [
  "syntect",
  "tempfile",
  "thiserror",
+ "tokio",
  "tracing",
  "two-face",
  "unicode-segmentation",

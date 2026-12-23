@@ -773,3 +773,67 @@ impl EngineState {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    async fn wait_until_reclaimed(lanes: &KeyedLaneMap) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !lanes.queues.lock().expect("lock lanes").is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("an idle lane must be removed");
+    }
+
+    #[tokio::test]
+    async fn idle_conversation_lanes_are_removed_after_running_in_order() {
+        let lanes = Arc::new(KeyedLaneMap::new());
+        let shutdown = CancellationToken::new();
+        let conversations: Vec<_> = (0..20).map(|_| ConversationId::new()).collect();
+        let finished = Arc::new(Mutex::new(Vec::new()));
+        for step in 0..5 {
+            for &id in &conversations {
+                let finished = Arc::clone(&finished);
+                lanes.enqueue(LaneKey::Conversation(id), &shutdown, async move {
+                    tokio::task::yield_now().await;
+                    finished.lock().expect("lock finished").push((id, step));
+                });
+            }
+        }
+        assert_eq!(
+            lanes.queues.lock().expect("lock lanes").len(),
+            conversations.len()
+        );
+
+        wait_until_reclaimed(&lanes).await;
+        let finished = finished.lock().expect("lock finished");
+        for id in conversations {
+            let steps: Vec<_> = finished
+                .iter()
+                .filter(|(lane, _)| *lane == id)
+                .map(|&(_, step)| step)
+                .collect();
+            assert_eq!(steps, [0, 1, 2, 3, 4]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lane_whose_task_panics_runs_the_rest_and_is_removed() {
+        let lanes = Arc::new(KeyedLaneMap::new());
+        let shutdown = CancellationToken::new();
+        let key = LaneKey::Conversation(ConversationId::new());
+        let (next_ran, next) = tokio::sync::oneshot::channel();
+        lanes.enqueue(key, &shutdown, async { panic!("intentional test panic") });
+        lanes.enqueue(key, &shutdown, async move {
+            let _ = next_ran.send(());
+        });
+
+        next.await.expect("the task after the panic must run");
+        wait_until_reclaimed(&lanes).await;
+    }
+}

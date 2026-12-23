@@ -31,6 +31,7 @@ shale-core.workspace = true
 syntect.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 two-face.workspace = true
 unicode-segmentation.workspace = true
@@ -51,3 +52,5 @@ winapi-util.workspace = true
 
 [dev-dependencies]
 proptest = "1.12.0"
+# `trace` lets the query plan tests read the SQL that the store really runs.
+rusqlite = { workspace = true, features = ["trace"] }

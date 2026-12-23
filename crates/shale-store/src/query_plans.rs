@@ -1,0 +1,279 @@
+//! Checks that the hot queries of the store use their indexes (#293).
+//!
+//! The SQL is not repeated here. Each check calls the store method, records the
+//! statements that SQLite runs for it, and asks for the plan of exactly those. A
+//! query that changes later is therefore checked in its new form.
+
+use std::sync::{Arc, Mutex};
+
+use chrono::{Duration, Utc};
+use rusqlite::trace::{TraceEvent, TraceEventCodes};
+use shale_core::{
+    ArenaColumn, ArenaSession, Conversation, ConversationTree, Folder, Message, MessageStatus,
+    ModelParams, ProviderKind, TokenUsage,
+};
+
+use crate::{MemorySecretStore, Store};
+
+const CONVERSATION_BY_ID: &str = "USING INDEX sqlite_autoindex_conversations_1 (id=?)";
+const MESSAGE_BY_ID: &str = "SEARCH messages USING INDEX sqlite_autoindex_messages_1 (id=?)";
+
+/// Runs `action` and returns the plan of every statement it executed.
+///
+/// `store` must be in memory: then all reads and writes share one connection, and
+/// that connection has the `shale_fts_text` function that the triggers call.
+fn plans_of(store: &Store, action: impl FnOnce(&Store)) -> Vec<String> {
+    assert_eq!(
+        store.read_pool_size(),
+        0,
+        "reads must use the traced connection"
+    );
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&recorded);
+    store
+        .with_conn(|conn| {
+            Ok(conn.trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(_, sql) = event {
+                        sink.lock().unwrap().push(sql.to_owned());
+                    }
+                }),
+            )?)
+        })
+        .unwrap();
+    action(store);
+    store
+        .with_conn(|conn| {
+            conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)?;
+            let mut plan = Vec::new();
+            for sql in recorded.lock().unwrap().iter() {
+                // SQLite reports the start of a trigger as a comment. The plan of the
+                // statement that fired it already covers the trigger.
+                if sql.starts_with("--") {
+                    continue;
+                }
+                let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                // Parameters stay unbound, as they are when the store prepares it.
+                let mut rows = stmt.raw_query();
+                while let Some(row) = rows.next()? {
+                    plan.push(row.get::<_, String>(3)?);
+                }
+            }
+            Ok(plan)
+        })
+        .unwrap()
+}
+
+/// Checks that `action` reads no whole `messages` or `conversations` table, and that
+/// each of `expected` is part of its plan.
+fn check(store: &Store, name: &str, expected: &[&str], action: impl FnOnce(&Store)) -> Vec<String> {
+    let plan = plans_of(store, action);
+    for line in &plan {
+        let mut words = line.split_whitespace();
+        let whole_table = words.next() == Some("SCAN")
+            // `m` and `c` are the aliases that the store uses for the two tables.
+            && matches!(words.next(), Some("messages" | "m" | "conversations" | "c"))
+            && !line.contains(" USING ");
+        assert!(!whole_table, "{name} reads a whole table: {plan:#?}");
+    }
+    for step in expected {
+        assert!(
+            plan.iter().any(|line| line.contains(step)),
+            "{name} must have the step `{step}`: {plan:#?}"
+        );
+    }
+    plan
+}
+
+fn assert_reads_in_order(name: &str, plan: &[String]) {
+    assert!(
+        !plan.iter().any(|line| line.contains("TEMP B-TREE")),
+        "{name} must read its rows in index order: {plan:#?}"
+    );
+}
+
+/// A store with one conversation, and that conversation with its question and answer.
+fn seeded_store() -> (Store, Conversation, Message, Message) {
+    let store = Store::open_in_memory(Arc::new(MemorySecretStore::new())).unwrap();
+    let conversation = Conversation::new("Query plans");
+    store.create_conversation(&conversation).unwrap();
+    let question = Message::user(conversation.id, None, "Which index?");
+    store.insert_message(&question).unwrap();
+    let mut answer = Message::assistant(
+        conversation.id,
+        Some(question.id),
+        ProviderKind::OpenAi,
+        "gpt-4o",
+        "That one.",
+        MessageStatus::Streaming,
+    );
+    answer.usage = Some(TokenUsage {
+        input_tokens: 10,
+        output_tokens: 5,
+        ..TokenUsage::default()
+    });
+    store.insert_message(&answer).unwrap();
+    (store, conversation, question, answer)
+}
+
+#[test]
+fn reads_use_their_indexes() {
+    let (store, conversation, question, _) = seeded_store();
+    let folder = Folder::new("Work", 0);
+    store.create_folder(&folder).unwrap();
+
+    let plan = check(
+        &store,
+        "load_tree",
+        &[
+            CONVERSATION_BY_ID,
+            "SEARCH messages USING INDEX idx_messages_conversation (conversation_id=?)",
+        ],
+        |s| drop(s.load_tree(conversation.id).unwrap()),
+    );
+    assert_reads_in_order("load_tree", &plan);
+
+    let plan = check(
+        &store,
+        "list_conversations",
+        &["SCAN c USING INDEX idx_conversations_list"],
+        |s| drop(s.list_conversations().unwrap()),
+    );
+    // Only conversations with the same `pinned` and `updated_at` are sorted, by id.
+    assert!(
+        !plan
+            .iter()
+            .any(|line| line == "USE TEMP B-TREE FOR ORDER BY"),
+        "list_conversations must not sort all rows: {plan:#?}"
+    );
+
+    for filter in [None, Some(folder.id)] {
+        check(
+            &store,
+            "list_conversations_in_folder",
+            &["SEARCH c USING INDEX idx_conversations_folder (folder_id=?)"],
+            |s| drop(s.list_conversations_in_folder(filter).unwrap()),
+        );
+    }
+    check(
+        &store,
+        "get_conversation_summary",
+        &[CONVERSATION_BY_ID],
+        |s| drop(s.get_conversation_summary(conversation.id).unwrap()),
+    );
+    check(&store, "get_message", &[MESSAGE_BY_ID], |s| {
+        drop(s.get_message(question.id).unwrap());
+    });
+    check(
+        &store,
+        "search_messages",
+        &[
+            "SEARCH m USING INTEGER PRIMARY KEY (rowid=?)",
+            CONVERSATION_BY_ID,
+        ],
+        |s| assert_eq!(s.search_messages("index", 10).unwrap().0.len(), 1),
+    );
+    let plan = check(
+        &store,
+        "list_prompt_templates",
+        &["idx_prompt_templates_usage"],
+        |s| drop(s.list_prompt_templates().unwrap()),
+    );
+    assert_reads_in_order("list_prompt_templates", &plan);
+}
+
+#[test]
+fn cost_queries_use_their_indexes() {
+    let (store, ..) = seeded_store();
+    let columns = vec![ArenaColumn::new(
+        ProviderKind::OpenAi,
+        "gpt-4o",
+        ModelParams::default(),
+    )];
+    let session = ArenaSession::new("Compare", columns).unwrap();
+    store.save_arena_session(&session).unwrap();
+
+    check(
+        &store,
+        "compute_cost_summary",
+        // All entries count, and reading them in order is faster than through an index.
+        &["SCAN usage_ledger"],
+        |s| assert_eq!(s.compute_cost_summary().unwrap().total_requests, 1),
+    );
+    check(
+        &store,
+        "compute_cost_summary_since",
+        &["SEARCH usage_ledger USING INDEX idx_usage_ledger_occurred (occurred_at>?"],
+        |s| {
+            let since = Some(Utc::now() - Duration::days(1));
+            drop(s.compute_cost_summary_since(since).unwrap());
+        },
+    );
+}
+
+#[test]
+fn writes_find_their_rows_by_index() {
+    let (store, conversation, question, mut answer) = seeded_store();
+
+    let reply = Message::user(conversation.id, Some(answer.id), "Thanks");
+    check(
+        &store,
+        "insert_message",
+        // The check of the parent, and the new `updated_at`.
+        &[MESSAGE_BY_ID, CONVERSATION_BY_ID],
+        |s| {
+            s.insert_message(&reply).unwrap();
+        },
+    );
+    let mut copy = ConversationTree::new(Conversation::new("Copy"));
+    let first = Message::user(copy.conversation().id, None, "One");
+    let second = Message::user(copy.conversation().id, Some(first.id), "Two");
+    copy.insert_message(first).unwrap();
+    copy.insert_message(second).unwrap();
+    check(&store, "save_tree", &[MESSAGE_BY_ID], |s| {
+        s.save_tree(&copy).unwrap();
+    });
+
+    check(&store, "append_message_content", &[MESSAGE_BY_ID], |s| {
+        s.append_message_content(answer.id, " Or not.", None)
+            .unwrap();
+    });
+    check(&store, "update_message_content", &[MESSAGE_BY_ID], |s| {
+        s.update_message_content(question.id, "Which one?", None)
+            .unwrap();
+    });
+    let in_progress = "INDEX idx_messages_in_progress (status=?";
+    check(
+        &store,
+        "recover_interrupted_messages_up_to",
+        &[in_progress],
+        |s| {
+            let newest = s.max_message_seq().unwrap();
+            assert_eq!(s.recover_interrupted_messages_up_to(newest).unwrap(), 1);
+        },
+    );
+    check(
+        &store,
+        "recover_interrupted_messages",
+        &[in_progress],
+        |s| assert_eq!(s.recover_interrupted_messages().unwrap(), 0),
+    );
+    check(&store, "update_message_status", &[MESSAGE_BY_ID], |s| {
+        s.update_message_status(answer.id, &MessageStatus::Complete)
+            .unwrap();
+    });
+    answer.status = MessageStatus::Complete;
+    check(&store, "update_message", &[MESSAGE_BY_ID], |s| {
+        s.update_message(&answer).unwrap();
+    });
+    check(
+        &store,
+        "delete_conversation",
+        &[
+            CONVERSATION_BY_ID,
+            "SEARCH messages USING COVERING INDEX idx_messages_conversation (conversation_id=?)",
+        ],
+        |s| assert!(s.delete_conversation(conversation.id).unwrap()),
+    );
+}
