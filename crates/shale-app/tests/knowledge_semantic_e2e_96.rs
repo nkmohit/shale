@@ -206,7 +206,10 @@ async fn engine_indexes_and_retrieves_paraphrased_docs_via_mock_http_embeddings_
         ..AppPreferences::default()
     };
     handle
-        .send(AppCommand::SavePreferences { preferences: prefs })
+        .send(AppCommand::SavePreferences {
+            preferences: prefs,
+            base: None,
+        })
         .expect("send SavePreferences");
 
     // Wait for the Preferences lane to persist ui.preferences.v1 before indexing on Knowledge lane.
@@ -387,6 +390,7 @@ async fn stream_skips_embeddings_http_when_no_enabled_or_matching_semantic_chunk
     // Configure semantic embeddings pointing to mock server.
     handle
         .send(AppCommand::SavePreferences {
+            base: None,
             preferences: AppPreferences {
                 knowledge_embeddings: KnowledgeEmbeddingConfig {
                     enabled: true,
@@ -551,6 +555,7 @@ async fn stream_cancel_aborts_hanging_embedding_request_immediately() {
     // 1. Index a folder with semantic vectors for "mock-embed-v1".
     handle
         .send(AppCommand::SavePreferences {
+            base: None,
             preferences: AppPreferences {
                 knowledge_embeddings: KnowledgeEmbeddingConfig {
                     enabled: true,
@@ -579,6 +584,7 @@ async fn stream_cancel_aborts_hanging_embedding_request_immediately() {
     // 2. Point embeddings at the hanging server (keeping same model_id so chunks match).
     handle
         .send(AppCommand::SavePreferences {
+            base: None,
             preferences: AppPreferences {
                 knowledge_embeddings: KnowledgeEmbeddingConfig {
                     enabled: true,
@@ -753,6 +759,7 @@ async fn resolve_knowledge_embedder_attaches_keychain_secret_for_full_embeddings
 
     handle
         .send(AppCommand::SavePreferences {
+            base: None,
             preferences: AppPreferences {
                 knowledge_embeddings: KnowledgeEmbeddingConfig {
                     enabled: true,

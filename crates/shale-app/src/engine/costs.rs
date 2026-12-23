@@ -11,7 +11,7 @@ use shale_core::{
 use super::scheduler::{
     BackgroundTaskCancel, BackgroundTaskGuard, BackgroundTaskKey, TrackedBackgroundTask,
 };
-use super::settings::handle_save_preferences;
+use super::settings::change_preferences;
 use super::*;
 
 /// Per-month deduplication state for spend guardrail threshold crossings.
@@ -44,15 +44,17 @@ pub(super) async fn handle_update_monthly_budget(
     warning_pct: Option<f64>,
     confirm_over_budget: Option<bool>,
 ) {
-    let mut prefs = state.current_preferences();
-    prefs.monthly_budget_usd = monthly_budget_usd;
-    if let Some(pct) = warning_pct {
-        prefs.budget_warning_pct = pct;
-    }
-    if let Some(confirm) = confirm_over_budget {
-        prefs.confirm_over_budget_send = confirm;
-    }
-    handle_save_preferences(state, prefs).await;
+    change_preferences(state, move |prefs| {
+        prefs.monthly_budget_usd = monthly_budget_usd;
+        if let Some(pct) = warning_pct {
+            prefs.budget_warning_pct = pct;
+        }
+        if let Some(confirm) = confirm_over_budget {
+            prefs.confirm_over_budget_send = confirm;
+        }
+        Ok(())
+    })
+    .await;
 }
 
 impl EngineState {

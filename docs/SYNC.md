@@ -28,11 +28,12 @@ The left column is an allowlist in code (`RecordKind` and `SYNCED_PREFERENCES` i
 
 - **Branches never conflict.** Messages are immutable siblings, so replies written on two devices become two branches. Your visible branch moves forward only if it was continued on another device.
 - **Different fields merge.** A rename on one device and a pin on another both apply.
-- **The same field edited on two devices:** the later change is used on every device. The other value is kept in the `sync_conflicts` table until the chat is deleted. For messages, presets, and prompt templates it is also kept as a visible copy.
+- **The same field edited on two devices:** the later change is used on every device. The other value is kept in the `sync_conflicts` table until the chat is deleted, also if sync has been turned off since. For messages, presets, and prompt templates it is also kept as a visible copy.
 - **Deletions never remove work the deleting device had not seen.** If a chat was deleted on one device while another added a reply, the whole chat stays and returns to the device that deleted it.
+- **Settings merge one by one.** Changing one setting sends only that setting. A window that still shows older values does not send those back.
 - **Joining does not override.** Where a joining device disagrees with the existing data, the existing data is used and your version is kept as described above.
 
-"Later" is the time at which a device recorded the change, which is its next sync after the edit.
+"Later" is the time at which a device recorded the change, which is its next sync after the edit. A recorded time is always later than every change the device had already received, so clocks that disagree only affect which of two independent edits counts as the later one.
 
 ## On-disk format
 
@@ -46,7 +47,16 @@ The left column is an allowlist in code (`RecordKind` and `SYNCED_PREFERENCES` i
 - The key is derived with PBKDF2-HMAC-SHA256 (600,000 iterations, random salt). Only the derived key is stored, in the OS keychain under `sync:key`. The passphrase is not stored.
 - Files are compressed and sealed with AES-256-GCM. The vault id, device id, and file number are authenticated, so a file cannot be altered, swapped, or renamed unnoticed.
 - Every file lists what its author had already read from other devices. A reader waits until it has read the same, so a reply is never applied before the message it answers.
-- A damaged, partial, or missing file changes nothing. That device's later files wait, other devices continue, and the read is retried on the next run.
+- A damaged, partial, or missing file changes nothing. That device's later files wait, other devices continue, and the read is retried on the next run. While anything is waiting, Shale says so instead of reporting a complete sync, and "Last synced" keeps the time of the last complete one. After an hour it is shown as a problem.
+- If files that this device wrote are missing from the folder, it sends nothing until they are back.
+- Every file names the exact file before it in the same log, so a file that was replaced by another one with the same number is noticed.
+- Files start with a short hash of the vault id. A device directory of another vault, left by a device that was set up before the folder had synced, is skipped.
+
+## Restored backups and copied databases
+
+A database that is restored from a backup, or copied to another machine, must not continue the log it had written, because newer files with the same numbers may exist. Shale therefore remembers which database file owns its device id. A restored or copied file is a different one, so it rejoins under a **new device id** before it writes anything, even if the newer files have not been downloaded yet. It follows its old log like that of any other device and sends its own unsent changes again under the new id.
+
+Two checks cover a backup tool that writes into the existing file, where the database looks unchanged: the last file written is compared with the one in the folder, and the files of other devices show how much of the log they have read.
 
 **What the folder's host can still see:** the number of devices, the number, size, and time of change files, and the vault id. It can also withhold files, which looks like a device that has not synced yet.
 
@@ -55,5 +65,6 @@ The left column is an allowlist in code (`RecordKind` and `SYNCED_PREFERENCES` i
 - Only folders are supported. A WebDAV share works if the operating system mounts it as a folder; Shale has no WebDAV client of its own.
 - The change log is never compacted, so the folder grows with your history. To start over, turn sync off on every device, delete `shale-sync`, and turn it on again.
 - If one change file is permanently damaged, the only way past it is to start over in the same way. No local data is lost.
+- **Do not delete single directories from `shale-sync/devices`**, also not that of a device you no longer use. Its files hold changes that newer files build on, and a new device needs all of them. If one was deleted, the other devices report that they are waiting. Restore it, or start over as described above.
 - Turning sync off and on again in the same folder writes a full copy of this device's data under a new device id.
 - Without an OS keychain (Linux without a Secret Service), the passphrase is needed again after every start.

@@ -7,8 +7,8 @@ use chrono::Utc;
 use serde_json::Value;
 use shale_core::mcp::{parse_scoped_tool_key, scoped_tool_key};
 use shale_core::{
-    AppPreferences, ConversationId, CoreEvent, McpServerConfig, Message, MessageId,
-    NotificationLevel, ToolApprovalState, ToolCallOutput, ToolCallRecord,
+    ConversationId, CoreEvent, McpServerConfig, Message, MessageId, NotificationLevel,
+    ToolApprovalState, ToolCallOutput, ToolCallRecord,
 };
 use shale_mcp::DEFAULT_CALL_TIMEOUT;
 use shale_providers::ChatRequest;
@@ -520,20 +520,16 @@ pub(super) async fn prune_saved_always_allow_for_server(state: &Arc<EngineState>
     let store = Arc::clone(&state.store);
     let sid = server_id.to_owned();
     if let Ok(Ok(Some(prefs))) = tokio::task::spawn_blocking(move || {
-        let Some(mut prefs) = store.get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)?
-        else {
-            return Ok::<_, shale_store::StoreError>(None);
-        };
-        let before = prefs.always_allow_tools.len();
-        prefs
-            .always_allow_tools
-            .retain(|key| parse_scoped_tool_key(key).is_some_and(|(s, _)| s != sid));
-        if prefs.always_allow_tools.len() != before {
-            store.set_setting_json(PREFERENCES_SETTING_KEY, &prefs)?;
-            Ok(Some(prefs))
-        } else {
-            Ok(None)
-        }
+        let mut removed = false;
+        let prefs = store.update_preferences(|prefs| {
+            let before = prefs.always_allow_tools.len();
+            prefs
+                .always_allow_tools
+                .retain(|key| parse_scoped_tool_key(key).is_some_and(|(s, _)| s != sid));
+            removed = prefs.always_allow_tools.len() != before;
+            Ok(())
+        })?;
+        Ok::<_, shale_store::StoreError>(removed.then_some(prefs))
     })
     .await
     {
@@ -569,19 +565,14 @@ pub(super) async fn handle_set_tool_always_allow(
     let store = Arc::clone(&state.store);
     let key_clone = canonical.clone();
     match tokio::task::spawn_blocking(move || {
-        let mut prefs = store
-            .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)?
-            .unwrap_or_default();
-        prefs.sanitize();
-        if allowed {
-            if !prefs.always_allow_tools.contains(&key_clone) {
+        store.update_preferences(|prefs| {
+            if !allowed {
+                prefs.always_allow_tools.retain(|k| k != &key_clone);
+            } else if !prefs.always_allow_tools.contains(&key_clone) {
                 prefs.always_allow_tools.push(key_clone);
             }
-        } else {
-            prefs.always_allow_tools.retain(|k| k != &key_clone);
-        }
-        store.set_setting_json(PREFERENCES_SETTING_KEY, &prefs)?;
-        Ok::<_, shale_store::StoreError>(prefs)
+            Ok(())
+        })
     })
     .await
     {

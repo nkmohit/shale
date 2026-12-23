@@ -29,6 +29,20 @@ pub enum SyncError {
     #[error("{file} is incomplete or damaged ({reason})")]
     CorruptFile { file: String, reason: String },
 
+    #[error(
+        "change files that this device wrote earlier are missing from the sync folder. They may \
+         still be downloading. Nothing is sent until they are back. If they were deleted, turn \
+         sync off and on again"
+    )]
+    OwnFilesMissing,
+
+    #[error(
+        "changes from {0} other device(s) have been waiting for more than an hour for files that \
+         are missing from the sync folder. Check that the folder has finished downloading. If \
+         files were deleted from it, restore them or set up sync again on every device"
+    )]
+    FilesOverdue(usize),
+
     #[error("{0} was written by a newer version of Shale; update Shale on this device")]
     Unsupported(String),
 }

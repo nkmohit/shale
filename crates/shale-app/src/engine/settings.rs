@@ -95,16 +95,29 @@ pub(super) async fn handle_check_for_updates(state: &Arc<EngineState>) {
 pub(super) async fn handle_save_preferences(
     state: &Arc<EngineState>,
     mut preferences: AppPreferences,
+    base: Option<Box<AppPreferences>>,
 ) {
     preferences.sanitize();
-    let store = Arc::clone(&state.store);
-    let to_save = preferences.clone();
-    match tokio::task::spawn_blocking(move || {
-        store.set_setting_json(PREFERENCES_SETTING_KEY, &to_save)
+    change_preferences(state, move |stored| {
+        match base {
+            Some(base) => stored.apply_changes(&base, &preferences)?,
+            None => *stored = preferences,
+        }
+        Ok(())
     })
-    .await
-    {
-        Ok(Ok(())) => {
+    .await;
+}
+
+/// Applies `change` to the stored preferences and announces the result. It
+/// starts from the stored values, not the cached ones, because a sync that is
+/// still running may have written newer ones.
+pub(super) async fn change_preferences(
+    state: &Arc<EngineState>,
+    change: impl FnOnce(&mut AppPreferences) -> shale_store::StoreResult<()> + Send + 'static,
+) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || store.update_preferences(change)).await {
+        Ok(Ok(preferences)) => {
             state.set_cached_preferences(&preferences);
             reconcile_mcp_always_allow_from_preferences(state, &preferences.always_allow_tools);
             state.emit(CoreEvent::PreferencesLoaded { preferences });

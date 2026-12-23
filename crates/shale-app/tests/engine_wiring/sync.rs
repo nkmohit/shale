@@ -140,3 +140,95 @@ async fn sync_runs_between_two_engines_and_reports_through_events() {
     a.handle.shutdown_and_wait().await;
     b.handle.shutdown_and_wait().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_does_not_report_success_while_files_are_missing() {
+    let dir = tempdir().unwrap();
+    let folder = dir.path().join("shared");
+    std::fs::create_dir(&folder).unwrap();
+    let mut a = Device::start(dir.path(), "a").await;
+    let mut b = Device::start(dir.path(), "b").await;
+    a.enable(&folder, PASSPHRASE);
+    a.notification("Sync Complete").await;
+
+    // The cloud client has announced this file but not downloaded it.
+    let devices = folder.join("shale-sync/devices");
+    let log = std::fs::read_dir(devices).unwrap().next().unwrap().unwrap();
+    let file = std::fs::read_dir(log.path()).unwrap().next().unwrap();
+    let file = file.unwrap().path();
+    let name = file.file_name().unwrap().to_str().unwrap();
+    std::fs::rename(&file, file.with_file_name(format!(".{name}.icloud"))).unwrap();
+
+    b.enable(&folder, PASSPHRASE);
+    let (level, message) = b.notification("Sync Waiting for Files").await;
+    assert_eq!(level, NotificationLevel::Warning);
+    assert!(message.contains("not up to date"), "{message}");
+    let status = b.idle_status().await;
+    assert_eq!((status.waiting_devices, status.last_synced_at), (1, None));
+
+    a.handle.shutdown_and_wait().await;
+    b.handle.shutdown_and_wait().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn saving_from_a_window_keeps_preferences_it_has_not_seen_yet() {
+    let dir = tempdir().unwrap();
+    let mut device = Device::start(dir.path(), "a").await;
+    // A merge writes to the database first and tells the window afterwards.
+    device
+        .store
+        .update_preferences(|stored| {
+            stored.send_mode = SendMode::ModEnterSends;
+            stored.monthly_budget_usd = 99.5;
+            Ok(())
+        })
+        .unwrap();
+    let shown = AppPreferences::default();
+    device
+        .handle
+        .send(AppCommand::SavePreferences {
+            preferences: AppPreferences {
+                sidebar_collapsed: true,
+                ..shown.clone()
+            },
+            base: Some(Box::new(shown)),
+        })
+        .unwrap();
+    let saved = recv_until(&mut device.rx, Duration::from_secs(10), |ev| match ev {
+        CoreEvent::PreferencesLoaded { preferences } if preferences.sidebar_collapsed => {
+            Some(preferences)
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(saved.send_mode, SendMode::ModEnterSends);
+    assert!((saved.monthly_budget_usd - 99.5).abs() < f64::EPSILON);
+
+    // The budget command has the same duty.
+    device
+        .store
+        .update_preferences(|stored| {
+            stored.reduced_motion = true;
+            Ok(())
+        })
+        .unwrap();
+    device
+        .handle
+        .send(AppCommand::UpdateMonthlyBudget {
+            monthly_budget_usd: 30.0,
+            warning_pct: None,
+            confirm_over_budget: None,
+        })
+        .unwrap();
+    let saved = recv_until(&mut device.rx, Duration::from_secs(10), |ev| match ev {
+        CoreEvent::PreferencesLoaded { preferences } if preferences.monthly_budget_usd < 31.0 => {
+            Some(preferences)
+        }
+        _ => None,
+    })
+    .await;
+    assert!(saved.reduced_motion && saved.sidebar_collapsed);
+    let stored = device.store.update_preferences(|_| Ok(())).unwrap();
+    assert_eq!(stored, saved);
+    device.handle.shutdown_and_wait().await;
+}

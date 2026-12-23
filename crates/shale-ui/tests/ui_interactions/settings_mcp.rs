@@ -856,7 +856,7 @@ fn settings_keybindings_global_hotkey_recorder_and_portal_diagnostics(cx: &mut T
         assert!(
             commands.lock().unwrap().iter().any(|c| matches!(
                 c,
-                AppCommand::SavePreferences { preferences } if preferences.keep_in_tray
+                AppCommand::SavePreferences { preferences, .. } if preferences.keep_in_tray
             )),
             "toggling keep-in-tray must emit SavePreferences with keep_in_tray=true"
         );

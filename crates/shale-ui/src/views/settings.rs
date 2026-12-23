@@ -5542,6 +5542,11 @@ impl ShaleRootView {
                 None => "Not synced yet".to_owned(),
             }
         };
+        let state_text = if status.waiting_devices > 0 && !status.in_progress {
+            format!("{state_text}. Waiting for files from other devices to arrive.")
+        } else {
+            state_text
+        };
         card.child(note(folder.into()))
             .child(
                 div()

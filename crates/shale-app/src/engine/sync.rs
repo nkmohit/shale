@@ -3,7 +3,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use shale_core::{CoreEvent, SecretKey, SyncStatus};
 use shale_store::{StoreError, SyncError, SyncReport};
@@ -22,6 +22,8 @@ pub(super) struct SyncRuntime {
     queued: AtomicBool,
     /// Problem of the last run. Automatic runs announce it only when it changes.
     problem: Mutex<Option<String>>,
+    /// Devices whose changes the last run could not read yet.
+    waiting_devices: AtomicUsize,
 }
 
 /// Runs a sync immediately and then on every interval tick until shutdown.
@@ -64,6 +66,7 @@ pub(super) async fn handle_enable_sync(
     match result {
         Ok(Ok(())) => {
             state.set_sync_problem(None);
+            state.sync.waiting_devices.store(0, Ordering::SeqCst);
             run_sync(state, true).await;
         }
         Ok(Err(err)) => {
@@ -82,6 +85,7 @@ pub(super) async fn handle_disable_sync(state: &Arc<EngineState>) {
     match tokio::task::spawn_blocking(move || store.disable_sync()).await {
         Ok(Ok(())) => {
             state.set_sync_problem(None);
+            state.sync.waiting_devices.store(0, Ordering::SeqCst);
             state.notify(
                 NotificationLevel::Success,
                 "Sync Turned Off",
@@ -119,6 +123,10 @@ async fn run_sync(state: &Arc<EngineState>, requested_by_user: bool) {
     let previous_problem = state.sync_problem();
     match result {
         Ok(Ok(report)) => {
+            state
+                .sync
+                .waiting_devices
+                .store(report.waiting_devices, Ordering::SeqCst);
             let problem = (!report.issues.is_empty()).then(|| report.issues.join("; "));
             state.set_sync_problem(problem.clone());
             publish_changes(state, &report).await;
@@ -167,7 +175,12 @@ async fn publish_changes(state: &Arc<EngineState>, report: &SyncReport) {
         state.emit_prompt_templates_updated().await;
     }
     if report.preferences_changed {
-        reload_preferences(state).await;
+        // Behind any save that is under way, so that an older value is never
+        // announced after a newer one.
+        let s = Arc::clone(state);
+        state.enqueue_lane(LaneKey::Preferences, async move {
+            reload_preferences(&s).await;
+        });
     }
     state.emit_cost_summary().await;
 }
@@ -241,9 +254,18 @@ fn notify_result(
                 report.changes_sent, report.changes_received
             );
             if report.waiting_devices > 0 {
-                message.push_str(" Some files from other devices have not arrived yet.");
+                message.push_str(
+                    " This device is not up to date yet: some files from other devices have not \
+                     arrived in the sync folder. Shale keeps checking.",
+                );
+                state.notify(
+                    NotificationLevel::Warning,
+                    "Sync Waiting for Files",
+                    message,
+                );
+            } else {
+                state.notify(NotificationLevel::Success, "Sync Complete", message);
             }
-            state.notify(NotificationLevel::Success, "Sync Complete", message);
         }
         None => {}
     }
@@ -267,6 +289,7 @@ impl EngineState {
                 folder_path: Some(setup.folder.display().to_string()),
                 in_progress,
                 last_synced_at: setup.last_synced_at,
+                waiting_devices: self.sync.waiting_devices.load(Ordering::SeqCst),
                 problem: self.sync_problem(),
             }),
             Ok(Ok(None)) => Some(SyncStatus::default()),

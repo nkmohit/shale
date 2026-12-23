@@ -55,6 +55,7 @@ async fn preferences_roundtrip_across_restart_and_full_folder_preset_crud() {
         };
         handle
             .send(AppCommand::SavePreferences {
+                base: None,
                 preferences: custom_prefs,
             })
             .unwrap();

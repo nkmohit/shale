@@ -5,18 +5,19 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use super::error::SyncError;
-use super::vault::MAX_PLAINTEXT_BYTES;
+use super::vault::{BLOB_HEADER_LEN, MAX_PLAINTEXT_BYTES};
 use crate::db::write_private_file_atomic;
-use crate::error::StoreResult;
+use crate::error::{StoreError, StoreResult};
 
 /// Directory created inside the folder the user picks.
-const ROOT_DIR: &str = "shale-sync";
+pub(crate) const ROOT_DIR: &str = "shale-sync";
 const MANIFEST_FILE: &str = "vault.json";
 const DEVICES_DIR: &str = "devices";
 const SEGMENT_EXTENSION: &str = "shalesync";
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 
-/// Segment numbers present on the target, per device id.
+/// Segment numbers on the target, per device id. Includes files that a cloud
+/// client has announced but not downloaded yet; reading those gives `None`.
 pub(crate) type SegmentListing = BTreeMap<String, BTreeSet<i64>>;
 
 /// A dumb file store. Calls block, so run them on a worker thread.
@@ -26,9 +27,13 @@ pub(crate) type SegmentListing = BTreeMap<String, BTreeSet<i64>>;
 pub(crate) trait SyncTarget {
     fn read_manifest(&self) -> StoreResult<Option<Vec<u8>>>;
     fn write_manifest(&self, bytes: &[u8]) -> StoreResult<()>;
+    /// Whether anything of a sync setup is there, even if only part of it.
+    fn is_in_use(&self) -> StoreResult<bool>;
     fn list_segments(&self) -> StoreResult<SegmentListing>;
     /// Returns `None` when the segment does not exist.
     fn read_segment(&self, device_id: &str, seq: i64) -> StoreResult<Option<Vec<u8>>>;
+    /// Like [`Self::read_segment`], but only the first [`BLOB_HEADER_LEN`] bytes.
+    fn read_segment_header(&self, device_id: &str, seq: i64) -> StoreResult<Option<Vec<u8>>>;
     fn write_segment(&self, device_id: &str, seq: i64, bytes: &[u8]) -> StoreResult<()>;
 }
 
@@ -66,29 +71,39 @@ impl FolderTarget {
     }
 }
 
-/// Reads a regular file of at most `limit` bytes. Symlinks are refused because
+fn corrupt(path: &Path, reason: &str) -> StoreError {
+    SyncError::CorruptFile {
+        file: path.display().to_string(),
+        reason: reason.to_owned(),
+    }
+    .into()
+}
+
+/// Reads up to `limit` bytes of a regular file. Symlinks are refused because
 /// other parties can write to the folder.
-fn read_bounded(path: &Path, limit: u64) -> StoreResult<Option<Vec<u8>>> {
+fn read_start(path: &Path, limit: u64) -> StoreResult<Option<Vec<u8>>> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     };
-    let corrupt = |reason: &str| SyncError::CorruptFile {
-        file: path.display().to_string(),
-        reason: reason.to_owned(),
-    };
     if !meta.file_type().is_file() {
-        return Err(corrupt("not a regular file").into());
+        return Err(corrupt(path, "not a regular file"));
     }
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
-        .take(limit + 1)
+        .take(limit)
         .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(corrupt("file is too large").into());
-    }
     Ok(Some(bytes))
+}
+
+/// Reads a whole regular file of at most `limit` bytes.
+fn read_bounded(path: &Path, limit: u64) -> StoreResult<Option<Vec<u8>>> {
+    let bytes = read_start(path, limit + 1)?;
+    if bytes.as_ref().is_some_and(|b| b.len() as u64 > limit) {
+        return Err(corrupt(path, "file is too large"));
+    }
+    Ok(bytes)
 }
 
 /// Parses exactly the names this module writes. Everything else, such as
@@ -101,6 +116,12 @@ fn parse_segment_name(name: &str) -> Option<i64> {
     stem.parse().ok().filter(|seq| *seq > 0)
 }
 
+/// Parses the hidden stand-in that iCloud Drive leaves for a file it has not
+/// downloaded. Such a file exists, so it must not look like a missing one.
+fn parse_placeholder_name(name: &str) -> Option<i64> {
+    parse_segment_name(name.strip_prefix('.')?.strip_suffix(".icloud")?)
+}
+
 impl SyncTarget for FolderTarget {
     fn read_manifest(&self) -> StoreResult<Option<Vec<u8>>> {
         read_bounded(&self.root.join(MANIFEST_FILE), MAX_MANIFEST_BYTES)
@@ -108,6 +129,10 @@ impl SyncTarget for FolderTarget {
 
     fn write_manifest(&self, bytes: &[u8]) -> StoreResult<()> {
         write_private_file_atomic(self.root.join(MANIFEST_FILE), bytes)
+    }
+
+    fn is_in_use(&self) -> StoreResult<bool> {
+        Ok(self.root.try_exists()?)
     }
 
     fn list_segments(&self) -> StoreResult<SegmentListing> {
@@ -128,9 +153,11 @@ impl SyncTarget for FolderTarget {
             }
             let mut segments = BTreeSet::new();
             for file in std::fs::read_dir(device.path())? {
-                if let Some(seq) = file?.file_name().to_str().and_then(parse_segment_name) {
-                    segments.insert(seq);
-                }
+                let name = file?.file_name();
+                let seq = name.to_str().and_then(|name| {
+                    parse_segment_name(name).or_else(|| parse_placeholder_name(name))
+                });
+                segments.extend(seq);
             }
             listing.insert(name, segments);
         }
@@ -142,6 +169,13 @@ impl SyncTarget for FolderTarget {
         // the slack covers incompressible data plus framing.
         let limit = MAX_PLAINTEXT_BYTES as u64 + 1024 * 1024;
         read_bounded(&self.root.join(segment_name(device_id, seq)), limit)
+    }
+
+    fn read_segment_header(&self, device_id: &str, seq: i64) -> StoreResult<Option<Vec<u8>>> {
+        read_start(
+            &self.root.join(segment_name(device_id, seq)),
+            BLOB_HEADER_LEN as u64,
+        )
     }
 
     fn write_segment(&self, device_id: &str, seq: i64, bytes: &[u8]) -> StoreResult<()> {
@@ -166,5 +200,10 @@ mod tests {
         ] {
             assert_eq!(parse_segment_name(name), None, "{name}");
         }
+        assert_eq!(
+            parse_placeholder_name(".0000000000000007.shalesync.icloud"),
+            Some(7)
+        );
+        assert_eq!(parse_placeholder_name("0000000000000007.shalesync"), None);
     }
 }

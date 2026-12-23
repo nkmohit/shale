@@ -34,6 +34,10 @@ const KDF_ALGORITHM: &str = "pbkdf2-hmac-sha256";
 const MANIFEST_FORMAT: &str = "shale.vault";
 const MANIFEST_VERSION: u32 = 1;
 const SEALED_MAGIC: &[u8; 8] = b"SHALESV1";
+/// Bytes of a hash of the vault id that every blob starts with.
+const VAULT_TAG_LEN: usize = 8;
+/// Magic, vault tag, and nonce.
+pub(crate) const BLOB_HEADER_LEN: usize = SEALED_MAGIC.len() + VAULT_TAG_LEN + NONCE_LEN;
 const CHECK_CONTEXT: &str = "passphrase-check";
 const CHECK_PLAINTEXT: &[u8] = b"shale";
 
@@ -83,6 +87,29 @@ fn from_hex(text: &str) -> Option<Vec<u8>> {
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     to_hex(digest::digest(&digest::SHA256, bytes).as_ref())
+}
+
+fn vault_tag(vault_id: &str) -> Vec<u8> {
+    let digest = digest::digest(&digest::SHA256, vault_id.as_bytes());
+    digest.as_ref()[..VAULT_TAG_LEN].to_vec()
+}
+
+/// Splits a sealed blob into vault tag, nonce, and body.
+fn split_header(
+    sealed: &[u8],
+) -> Result<(&[u8; VAULT_TAG_LEN], &[u8; NONCE_LEN], &[u8]), &'static str> {
+    let rest = sealed
+        .strip_prefix(SEALED_MAGIC.as_slice())
+        .ok_or("unrecognised file header")?;
+    let (tag, rest) = rest.split_first_chunk().ok_or("file is truncated")?;
+    let (nonce, body) = rest.split_first_chunk().ok_or("file is truncated")?;
+    Ok((tag, nonce, body))
+}
+
+/// Identifies one exact blob by its random nonce. Sealing the same content
+/// twice gives two ids. Needs only the first [`BLOB_HEADER_LEN`] bytes.
+pub(crate) fn blob_id(sealed: &[u8]) -> Option<String> {
+    split_header(sealed).ok().map(|(_, nonce, _)| to_hex(nonce))
 }
 
 fn derive_key(passphrase: &SecretKey, salt: &[u8], iterations: u32) -> StoreResult<SecretKey> {
@@ -178,6 +205,12 @@ impl Vault {
         Aad::from(format!("{}|{context}", self.vault_id).into_bytes())
     }
 
+    /// Whether a blob says that it was sealed for another vault. The tag is not
+    /// authenticated on its own, so treat a match like a withheld file.
+    pub(crate) fn is_foreign(&self, sealed: &[u8]) -> bool {
+        split_header(sealed).is_ok_and(|(tag, _, _)| tag.as_slice() != vault_tag(&self.vault_id))
+    }
+
     /// Compresses and encrypts `plaintext`.
     pub(crate) fn seal(&self, context: &str, plaintext: &[u8]) -> StoreResult<Vec<u8>> {
         let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
@@ -196,8 +229,9 @@ impl Vault {
             )
             .map_err(|_| crypto_failure("encryption"))?;
 
-        let mut sealed = Vec::with_capacity(SEALED_MAGIC.len() + NONCE_LEN + body.len());
+        let mut sealed = Vec::with_capacity(BLOB_HEADER_LEN + body.len());
         sealed.extend_from_slice(SEALED_MAGIC);
+        sealed.extend_from_slice(&vault_tag(&self.vault_id));
         sealed.extend_from_slice(&nonce);
         sealed.extend_from_slice(&body);
         Ok(sealed)
@@ -206,12 +240,7 @@ impl Vault {
     /// Authenticates, decrypts, and decompresses a blob made by [`Self::seal`].
     /// The error is a short reason suitable for [`SyncError::CorruptFile`].
     pub(crate) fn unseal(&self, context: &str, sealed: &[u8]) -> Result<Vec<u8>, &'static str> {
-        let rest = sealed
-            .strip_prefix(SEALED_MAGIC.as_slice())
-            .ok_or("unrecognised file header")?;
-        let (nonce, body) = rest
-            .split_first_chunk::<NONCE_LEN>()
-            .ok_or("file is truncated")?;
+        let (_, nonce, body) = split_header(sealed)?;
         let mut body = body.to_vec();
         let compressed = self
             .key

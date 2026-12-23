@@ -241,6 +241,36 @@ impl Default for AppPreferences {
 }
 
 impl AppPreferences {
+    /// Takes over every field that differs between `base` and `wanted`, and
+    /// leaves all others alone.
+    ///
+    /// A window edits a copy of the preferences. With `base` being the copy it
+    /// started from, only what the user changed there is applied, so values
+    /// that changed elsewhere in the meantime survive.
+    ///
+    /// # Errors
+    /// Returns an error if a value cannot be represented, for example a number
+    /// that is not finite.
+    pub fn apply_changes(&mut self, base: &Self, wanted: &Self) -> Result<(), serde_json::Error> {
+        use serde_json::{Map, Value};
+        let fields = |preferences: &Self| {
+            serde_json::to_value(preferences).and_then(serde_json::from_value::<Map<String, Value>>)
+        };
+        let (base, wanted) = (fields(base)?, fields(wanted)?);
+        let mut merged = fields(self)?;
+        for (name, value) in &wanted {
+            if base.get(name) != Some(value) {
+                merged.insert(name.clone(), value.clone());
+            }
+        }
+        // Empty optional fields may be left out of the serialized form.
+        for name in base.keys().filter(|name| !wanted.contains_key(*name)) {
+            merged.remove(name);
+        }
+        *self = serde_json::from_value(Value::Object(merged))?;
+        Ok(())
+    }
+
     /// Clamps numeric fields to safe ranges and strips any unscoped or duplicate
     /// entries from [`Self::always_allow_tools`].
     pub fn sanitize(&mut self) {
@@ -469,6 +499,10 @@ pub struct SyncStatus {
     pub in_progress: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_synced_at: Option<DateTime<Utc>>,
+    /// Other devices with changes that cannot be read until more files arrive.
+    /// While this is not zero, this device is not up to date.
+    #[serde(default)]
+    pub waiting_devices: usize,
     /// Problem found by the most recent run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
@@ -686,7 +720,13 @@ pub enum AppCommand {
     /// Runs an explicit, manual opt-in check for newer Shale releases.
     CheckForUpdates,
     /// Persists user workspace preferences under `ui.preferences.v1`.
-    SavePreferences { preferences: AppPreferences },
+    ///
+    /// Only the fields that differ from `base`, the preferences the sender last
+    /// loaded or saved, are written. Without a `base` all of them are.
+    SavePreferences {
+        preferences: AppPreferences,
+        base: Option<Box<AppPreferences>>,
+    },
     /// Activates an assistant preset for the current workspace context.
     SelectPreset { preset_id: PresetId },
     /// Creates or updates a custom assistant preset.

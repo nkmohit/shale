@@ -571,6 +571,24 @@ impl Store {
         self.path.as_deref()
     }
 
+    /// Tells this database file from a copy of it. A backup that is restored, or
+    /// a database that is copied to another machine, is a new file and gets
+    /// another value. `None` if the platform cannot tell.
+    pub(crate) fn file_identity(&self) -> Option<String> {
+        let meta = std::fs::metadata(self.path.as_ref()?).ok()?;
+        let created = meta
+            .created()
+            .ok()
+            .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|since| since.as_nanos().to_string());
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut parts = Vec::from_iter(created);
+        // Backup tools can restore the creation time, but not the file number.
+        #[cfg(unix)]
+        parts.push(std::os::unix::fs::MetadataExt::ino(&meta).to_string());
+        (!parts.is_empty()).then(|| parts.join(":"))
+    }
+
     /// Number of dedicated read-only WAL connections in the read pool (`0` for
     /// in-memory stores, which fall back to the primary connection).
     #[must_use]

@@ -19,10 +19,11 @@ use super::records::{
     is_pristine_builtin, payload_hash, read_local, save_conflict_copy, write_local,
 };
 use super::state::{
-    ChangeOp, SeenClock, Segment, Shadow, SyncProfile, Version, conversation_shadows,
-    device_cursor, forget_conversation_children, forget_conversation_conflicts, get_shadow,
-    load_profile, put_shadow, save_profile, set_device_cursor,
+    ChangeOp, KnownSegment, SeenClock, Segment, Shadow, SyncProfile, Version, add_segment,
+    conversation_shadows, forget_conversation_children, get_shadow, last_segment, load_profile,
+    put_shadow, save_profile,
 };
+use super::target::segment_name;
 use crate::error::{StoreError, StoreResult};
 use crate::repo;
 
@@ -34,6 +35,9 @@ pub(crate) enum ApplyOutcome {
     WaitingForPeers,
     /// A record in it has an uncaptured local edit. Capture first, then retry.
     LocalEditsPending,
+    /// The author has read files under this device's id that this database never
+    /// wrote, so another copy of the database continued its log.
+    OwnLogContinued,
 }
 
 /// What a sync run changed locally.
@@ -98,6 +102,15 @@ struct Merge<'a> {
     inserted: Vec<(String, Option<String>)>,
 }
 
+/// Conversation that a change to `key` with this payload belongs to.
+fn conversation_of<'a>(key: &'a RecordKey, payload: &'a Value) -> Option<&'a str> {
+    match key.kind {
+        RecordKind::Message => payload.get("conversation_id").and_then(Value::as_str),
+        kind if kind.belongs_to_conversation() => Some(&key.id),
+        _ => None,
+    }
+}
+
 fn corrupt(reason: impl ToString) -> StoreError {
     StoreError::corrupt("sync record", reason)
 }
@@ -152,17 +165,10 @@ impl Merge<'_> {
             return Err(SyncError::Unsupported(format!("the setting \"{}\"", op.id)).into());
         }
 
-        let conversation_id = match op.kind {
-            RecordKind::Message => Some(
-                op.payload
-                    .get("conversation_id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| corrupt("message without a conversation"))?
-                    .to_owned(),
-            ),
-            kind if kind.belongs_to_conversation() => Some(op.id.clone()),
-            _ => None,
-        };
+        let conversation_id = conversation_of(&key, &op.payload).map(str::to_owned);
+        if conversation_id.is_none() && op.kind == RecordKind::Message {
+            return Err(corrupt("message without a conversation"));
+        }
         if let Some(id) = &conversation_id {
             match get_shadow(self.conn, &RecordKey::new(RecordKind::Conversation, id))? {
                 None => return Err(corrupt("change to an unknown conversation")),
@@ -221,13 +227,14 @@ impl Merge<'_> {
         }
         self.conn.execute(
             "INSERT OR IGNORE INTO sync_conflicts
-                 (kind, record_id, device_id, hlc, payload_json, recorded_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                 (kind, record_id, device_id, hlc, conversation_id, payload_json, recorded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 key.kind.as_str(),
                 key.id,
                 version.device_id,
                 version.hlc,
+                conversation_of(key, payload),
                 serde_json::to_string(payload)?,
                 chrono::Utc::now().timestamp_micros()
             ],
@@ -321,7 +328,6 @@ impl Merge<'_> {
             if known && !(is_conversation && self.has_unknown_content(&key.id)?) {
                 delete_local(self.conn, key)?;
                 if is_conversation {
-                    forget_conversation_conflicts(self.conn, &key.id)?;
                     self.changes.conversations.remove(&key.id);
                     self.changes.deleted_conversations.insert(key.id.clone());
                 } else {
@@ -389,7 +395,9 @@ impl Merge<'_> {
                 )
                 .optional()?;
             let Some(leaf) = leaf else { continue };
-            let next = match leaf {
+            let start = match leaf {
+                // The clocks of two devices can disagree, so the newest message
+                // may already have an answer. The walk below finds it.
                 None => self
                     .conn
                     .query_row(
@@ -404,30 +412,25 @@ impl Merge<'_> {
                         .inserted
                         .iter()
                         .any(|(_, parent)| parent.as_deref() == Some(leaf.as_str()));
-                    if !continued {
-                        continue;
-                    }
-                    let mut tip = leaf;
-                    while let Some(child) = self
-                        .conn
-                        .prepare_cached(
-                            "SELECT id FROM messages WHERE parent_id = ?1
-                             ORDER BY created_at DESC, id DESC LIMIT 1",
-                        )?
-                        .query_row(params![tip], |r| r.get::<_, String>(0))
-                        .optional()?
-                    {
-                        tip = child;
-                    }
-                    Some(tip)
+                    continued.then_some(leaf)
                 }
             };
-            if let Some(next) = next {
-                self.conn.execute(
-                    "UPDATE conversations SET active_leaf = ?2 WHERE id = ?1",
-                    params![conversation, next],
-                )?;
+            let Some(mut tip) = start else { continue };
+            while let Some(child) = self
+                .conn
+                .prepare_cached(
+                    "SELECT id FROM messages WHERE parent_id = ?1
+                     ORDER BY created_at DESC, id DESC LIMIT 1",
+                )?
+                .query_row(params![tip], |r| r.get::<_, String>(0))
+                .optional()?
+            {
+                tip = child;
             }
+            self.conn.execute(
+                "UPDATE conversations SET active_leaf = ?2 WHERE id = ?1",
+                params![conversation, tip],
+            )?;
         }
         Ok(())
     }
@@ -436,7 +439,10 @@ impl Merge<'_> {
 /// Whether every change the author relied on has been applied here.
 fn caught_up(conn: &Connection, profile: &SyncProfile, seen: &SeenClock) -> StoreResult<bool> {
     for (device, hlc) in seen {
-        if *device != profile.device_id && device_cursor(conn, device)?.1 < *hlc {
+        if *device == profile.device_id {
+            continue;
+        }
+        if last_segment(conn, device)?.is_none_or(|known| known.last_hlc < *hlc) {
             return Ok(false);
         }
     }
@@ -450,18 +456,42 @@ pub(crate) fn apply_segment(
     changes: &mut Changes,
 ) -> StoreResult<ApplyOutcome> {
     let mut profile: SyncProfile = load_profile(conn)?.ok_or(SyncError::NotConfigured)?;
-    let (applied_seq, applied_hlc) = device_cursor(conn, &segment.device_id)?;
-    if segment.seq != applied_seq + 1 {
+    let previous = last_segment(conn, &segment.device_id)?;
+    if segment.seq != previous.as_ref().map_or(0, |known| known.seq) + 1 {
         // Another process sharing this database got here first.
         return Ok(ApplyOutcome::Applied);
+    }
+    if segment.previous.as_ref() != previous.as_ref().map(|known| &known.file_id) {
+        return Err(SyncError::CorruptFile {
+            file: segment_name(&segment.device_id, segment.seq),
+            reason: "it does not continue the file before it, which was replaced".to_owned(),
+        }
+        .into());
+    }
+    let own_sent = last_segment(conn, &profile.device_id)?.map_or(0, |known| known.last_hlc);
+    if segment
+        .seen
+        .get(&profile.device_id)
+        .is_some_and(|seen| *seen > own_sent)
+    {
+        return Ok(ApplyOutcome::OwnLogContinued);
     }
     if !caught_up(conn, &profile, &segment.seen)? {
         return Ok(ApplyOutcome::WaitingForPeers);
     }
+    // The conversation of a change counts as well: if it was just deleted here,
+    // nothing of the change may be stored, not even as a conflict value.
+    let mut touched = BTreeSet::new();
     for op in &segment.ops {
         let key = RecordKey::new(op.kind, op.id.clone());
-        let local = read_local(conn, &key)?;
-        if has_unsent_change(&key, local.as_ref(), get_shadow(conn, &key)?.as_ref())? {
+        if let Some(id) = conversation_of(&key, &op.payload) {
+            touched.insert(RecordKey::new(RecordKind::Conversation, id));
+        }
+        touched.insert(key);
+    }
+    for key in &touched {
+        let local = read_local(conn, key)?;
+        if has_unsent_change(key, local.as_ref(), get_shadow(conn, key)?.as_ref())? {
             return Ok(ApplyOutcome::LocalEditsPending);
         }
     }
@@ -475,7 +505,7 @@ pub(crate) fn apply_segment(
         changes,
         inserted: Vec::new(),
     };
-    let mut last_hlc = applied_hlc;
+    let mut last_hlc = previous.map_or(0, |known| known.last_hlc);
     for op in &segment.ops {
         // The upper bound keeps `last_hlc + 1` from ever overflowing.
         if op.hlc <= last_hlc || op.hlc > i64::MAX / 2 {
@@ -486,7 +516,15 @@ pub(crate) fn apply_segment(
     }
     merge.advance_active_leaves()?;
     changes.received += segment.ops.len();
-    set_device_cursor(conn, &segment.device_id, segment.seq, last_hlc)?;
+    add_segment(
+        conn,
+        &segment.device_id,
+        &KnownSegment {
+            seq: segment.seq,
+            file_id: segment.file_id.clone(),
+            last_hlc,
+        },
+    )?;
     profile.last_hlc = profile.last_hlc.max(last_hlc);
     save_profile(conn, &profile)?;
     Ok(ApplyOutcome::Applied)

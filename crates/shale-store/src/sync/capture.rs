@@ -15,10 +15,10 @@ use super::records::{
 };
 use super::state::{
     ChangeOp, Segment, Shadow, SyncProfile, Version, all_shadows, forget_conversation_children,
-    forget_conversation_conflicts, get_shadow, load_profile, put_shadow, save_profile, seen_clock,
+    get_shadow, load_profile, newest_own_file_id, put_shadow, save_profile, seen_clock,
 };
 use super::target::segment_name;
-use super::vault::{MAX_PLAINTEXT_BYTES, Vault};
+use super::vault::{MAX_PLAINTEXT_BYTES, Vault, blob_id};
 use super::{SEGMENT_VERSION, SyncError};
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
@@ -28,6 +28,12 @@ use crate::repo;
 /// memory and the time one transaction holds the write lock.
 const SEGMENT_TARGET_BYTES: usize = 4 * 1024 * 1024;
 const SEGMENT_MAX_OPS: usize = 1_000;
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread has looked through all data for changes.
+    pub(crate) static SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Compares a record with its synced state. This is the single definition of
 /// "has an unsent local change", shared by capture and apply.
@@ -204,7 +210,6 @@ fn capture_record(
     let deleted = local.is_none();
     if deleted && key.kind == RecordKind::Conversation {
         forget_conversation_children(conn, &key.id)?;
-        forget_conversation_conflicts(conn, &key.id)?;
     }
     let (payload, hash, conversation_id) = match local {
         Some(local) => (local.payload, local.hash, local.conversation_id),
@@ -241,6 +246,8 @@ pub(crate) fn capture_changes(
     vault: &Vault,
     cancelled: &dyn Fn() -> bool,
 ) -> StoreResult<()> {
+    #[cfg(test)]
+    SCANS.with(|scans| scans.set(scans.get() + 1));
     let keys = store.with_read_snapshot(changed_keys)?;
     let mut keys = keys.into_iter().peekable();
     while keys.peek().is_some() {
@@ -258,15 +265,17 @@ pub(crate) fn capture_changes(
                     ops.push(op);
                 }
             }
-            let Some(first) = ops.first() else {
+            let Some(last) = ops.last() else {
                 return Ok(());
             };
-            let first_hlc = first.hlc;
+            let last_hlc = last.hlc;
             let segment = Segment {
                 version: SEGMENT_VERSION,
                 device_id: profile.device_id.clone(),
                 seq: profile.next_seq,
-                seen: seen_clock(tx)?,
+                previous: newest_own_file_id(tx, &profile.device_id)?,
+                file_id: String::new(),
+                seen: seen_clock(tx, &profile.device_id)?,
                 ops,
             };
             let plaintext = serde_json::to_vec(&segment)?;
@@ -277,13 +286,16 @@ pub(crate) fn capture_changes(
                 ));
             }
             let context = segment_name(&segment.device_id, segment.seq);
+            let sealed = vault.seal(&context, &plaintext)?;
             tx.execute(
-                "INSERT INTO sync_outbox (seq, first_hlc, changes, sealed) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO sync_outbox (seq, file_id, last_hlc, changes, sealed)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
                 rusqlite::params![
                     segment.seq,
-                    first_hlc,
+                    blob_id(&sealed),
+                    last_hlc,
                     u32::try_from(segment.ops.len()).unwrap_or(u32::MAX),
-                    vault.seal(&context, &plaintext)?
+                    sealed
                 ],
             )?;
             profile.next_seq += 1;

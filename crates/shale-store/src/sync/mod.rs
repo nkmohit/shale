@@ -20,6 +20,7 @@ mod recovery_tests;
 #[cfg(test)]
 mod tests;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -32,11 +33,12 @@ pub use vault::MIN_PASSPHRASE_CHARS;
 use self::apply::{ApplyOutcome, Changes, apply_segment};
 use self::capture::capture_changes;
 use self::state::{
-    Segment, SyncProfile, clear_state, device_cursor, fork_identity, load_profile,
-    pending_segments, save_profile,
+    KnownSegment, Segment, SyncProfile, clear_state, followed_devices, fork_identity, last_segment,
+    load_profile, mark_sent, pending_segments, rewind_device, save_profile, segment_before,
+    update_waiting,
 };
-use self::target::{FolderTarget, SegmentListing, SyncTarget, segment_name};
-use self::vault::{Vault, VaultManifest};
+use self::target::{FolderTarget, ROOT_DIR, SegmentListing, SyncTarget, segment_name};
+use self::vault::{Vault, VaultManifest, blob_id};
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 use crate::repo::{from_micros, parse_id};
@@ -56,6 +58,42 @@ const MANIFEST_NAME: &str = "vault.json";
 /// How often one segment may be retried because the user edited a record in it
 /// between capture and apply. The next run continues where this one stopped.
 const MAX_CAPTURE_RETRIES: usize = 3;
+
+/// How long a device may wait for missing files before that is reported as a
+/// problem. Until then a slow download is the likely reason.
+const LONG_WAIT_MICROS: i64 = 60 * 60 * 1_000_000;
+
+/// What the target says about the log this device has written so far.
+#[derive(Debug, PartialEq, Eq)]
+enum OwnLog {
+    Intact,
+    /// Another copy of this database wrote to it, or may do so.
+    Shared,
+    /// Files that were written earlier are not there, or not completely.
+    Incomplete,
+}
+
+/// Content of the place on the target where a pending segment goes.
+enum Slot {
+    /// Nothing, or our own interrupted upload.
+    Free,
+    /// The segment is already there.
+    Sent,
+    /// A file that this database did not write.
+    Taken,
+}
+
+/// Why reading a device's log stopped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PullEnd {
+    /// There is no further file to read now.
+    EndOfFiles,
+    WaitingForPeers,
+    /// The log belongs to another vault, so none of it concerns this one.
+    OtherVault,
+    /// See [`ApplyOutcome::OwnLogContinued`].
+    OwnLogContinued,
+}
 
 /// Current sync setup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,7 +120,8 @@ pub struct SyncReport {
     /// Problems that kept some changes from being read or sent. They are
     /// retried by the next run.
     pub issues: Vec<String>,
-    /// Devices whose newest changes build on files that have not arrived yet.
+    /// Devices with changes that cannot be read yet because files have not
+    /// arrived. While this is not zero, this device is not up to date.
     pub waiting_devices: usize,
 }
 
@@ -123,7 +162,7 @@ fn open_segment(vault: &Vault, device_id: &str, seq: i64, bytes: &[u8]) -> Store
         Ok(header) if header.version == SEGMENT_VERSION => {}
         _ => return Err(SyncError::Unsupported(name).into()),
     }
-    let segment: Segment =
+    let mut segment: Segment =
         serde_json::from_slice(&plaintext).map_err(|_| SyncError::Unsupported(name.clone()))?;
     if segment.device_id != device_id || segment.seq != seq {
         return Err(SyncError::CorruptFile {
@@ -132,7 +171,42 @@ fn open_segment(vault: &Vault, device_id: &str, seq: i64, bytes: &[u8]) -> Store
         }
         .into());
     }
+    segment.file_id = blob_id(bytes).unwrap_or_default();
     Ok(segment)
+}
+
+/// Whether the target now holds a different, complete file in place of a
+/// segment that was already sent or applied. A missing or partial file says
+/// nothing about its content, so it does not count.
+fn was_replaced(
+    target: &dyn SyncTarget,
+    vault: &Vault,
+    device: &str,
+    known: &KnownSegment,
+) -> StoreResult<bool> {
+    let Some(header) = target.read_segment_header(device, known.seq)? else {
+        return Ok(false);
+    };
+    if blob_id(&header).as_ref() == Some(&known.file_id) {
+        return Ok(false);
+    }
+    Ok(target
+        .read_segment(device, known.seq)?
+        .is_some_and(|bytes| open_segment(vault, device, known.seq, &bytes).is_ok()))
+}
+
+fn inspect_slot(
+    target: &dyn SyncTarget,
+    vault: &Vault,
+    device: &str,
+    seq: i64,
+    sealed: &[u8],
+) -> StoreResult<Slot> {
+    Ok(match target.read_segment(device, seq)? {
+        Some(existing) if existing == sealed => Slot::Sent,
+        Some(existing) if open_segment(vault, device, seq, &existing).is_ok() => Slot::Taken,
+        _ => Slot::Free,
+    })
 }
 
 impl Store {
@@ -170,9 +244,12 @@ impl Store {
                 let key = manifest.derive(passphrase)?;
                 (manifest, key, true)
             }
-            None if !target.list_segments()?.is_empty() => {
+            // Creating a second vault next to a half-downloaded one would lock
+            // the devices out of each other's files.
+            None if target.is_in_use()? => {
                 return Err(SyncError::TargetUnavailable(format!(
-                    "{MANIFEST_NAME} has not arrived yet; wait for the folder to finish downloading"
+                    "{ROOT_DIR} exists but its {MANIFEST_NAME} has not arrived yet; wait for the \
+                     folder to finish downloading, or delete {ROOT_DIR} to start over"
                 ))
                 .into());
             }
@@ -206,6 +283,7 @@ impl Store {
                     last_hlc: 0,
                     joining,
                     last_synced_at: None,
+                    database_file: self.file_identity(),
                 },
             )
         })
@@ -263,13 +341,22 @@ impl Store {
         let mut changes = Changes::default();
         let listing = target.list_segments()?;
         // Must happen before anything is captured under the current identity.
-        let continued_elsewhere = listing
-            .get(&profile.device_id)
-            .and_then(|segments| segments.last())
-            .is_some_and(|last| *last >= profile.next_seq);
-        if continued_elsewhere {
-            self.fork_sync_identity()?;
-        }
+        let may_send = match self.check_own_log(&target, &vault, &listing) {
+            Ok(OwnLog::Intact) => true,
+            Ok(OwnLog::Shared) => {
+                self.fork_sync_identity(&target, &vault)?;
+                true
+            }
+            Ok(OwnLog::Incomplete) => {
+                report.issues.push(SyncError::OwnFilesMissing.to_string());
+                false
+            }
+            Err(err) if is_file_problem(&err) => {
+                report.issues.push(err.to_string());
+                false
+            }
+            Err(err) => return Err(err),
+        };
 
         capture_changes(self, &vault, cancelled)?;
         // From here on remote changes may already be committed, so failures are
@@ -289,14 +376,22 @@ impl Store {
                 .err();
         }
         // Send what was captured even if reading from others failed.
-        if !cancelled()
-            && let Err(err) = self.send_changes(&target, &vault, cancelled, &mut report)
+        if may_send
+            && !cancelled()
+            && let Err(err) = self.send_changes(
+                &target,
+                &vault,
+                changes.received > 0,
+                cancelled,
+                &mut report,
+            )
         {
             failure = failure.or(Some(err));
         }
         match failure {
             Some(err) => report.issues.push(err.to_string()),
-            None if cancelled() => {}
+            // "Last synced" must mean that nothing is known to be outstanding.
+            None if cancelled() || !report.issues.is_empty() || report.waiting_devices > 0 => {}
             None => self.with_tx(|tx| {
                 if let Some(mut profile) = load_profile(tx)? {
                     profile.last_synced_at = Some(Utc::now().timestamp_micros());
@@ -306,7 +401,7 @@ impl Store {
             })?,
         }
 
-        let to_ids = |ids: std::collections::BTreeSet<String>| {
+        let to_ids = |ids: BTreeSet<String>| {
             ids.iter()
                 .map(|id| parse_id::<ConversationId>("conversation id", id))
                 .collect::<StoreResult<Vec<_>>>()
@@ -321,33 +416,119 @@ impl Store {
         Ok(report)
     }
 
-    /// Captures what the merge changed and uploads the outbox.
+    /// Finds out whether this device may continue its own log.
+    fn check_own_log(
+        &self,
+        target: &dyn SyncTarget,
+        vault: &Vault,
+        listing: &SegmentListing,
+    ) -> StoreResult<OwnLog> {
+        let profile = self
+            .with_read_conn(load_profile)?
+            .ok_or(SyncError::NotConfigured)?;
+        // A restored backup cannot rely on the target to show that its log went
+        // on: the newer files may not have been downloaded yet.
+        if let (Some(owner), Some(current)) = (&profile.database_file, self.file_identity())
+            && *owner != current
+        {
+            return Ok(OwnLog::Shared);
+        }
+        let own_id = &profile.device_id;
+        if listing
+            .get(own_id)
+            .and_then(|segments| segments.last())
+            .is_some_and(|last| *last >= profile.next_seq)
+        {
+            return Ok(OwnLog::Shared);
+        }
+        // An upload can finish right before a crash. Settle that first, because
+        // other devices may already have read the file.
+        for seq in self.with_read_conn(pending_segments)? {
+            let (sealed, _) = self.outbox_entry(seq)?;
+            match inspect_slot(target, vault, own_id, seq, &sealed)? {
+                Slot::Sent => self.with_tx(|tx| mark_sent(tx, own_id, seq))?,
+                Slot::Taken => return Ok(OwnLog::Shared),
+                Slot::Free => break,
+            }
+        }
+        let Some(last) = self.with_read_conn(|conn| last_segment(conn, own_id))? else {
+            return Ok(OwnLog::Intact);
+        };
+        if was_replaced(target, vault, own_id, &last)? {
+            return Ok(OwnLog::Shared);
+        }
+        let header = target.read_segment_header(own_id, last.seq)?;
+        let is_there = header.and_then(|header| blob_id(&header)) == Some(last.file_id);
+        Ok(if is_there {
+            OwnLog::Intact
+        } else {
+            OwnLog::Incomplete
+        })
+    }
+
+    /// Newest known segment of `device` that the target does not contradict.
+    fn last_undisputed_segment(
+        &self,
+        target: &dyn SyncTarget,
+        vault: &Vault,
+        device: &str,
+    ) -> StoreResult<Option<KnownSegment>> {
+        let mut known = self.with_read_conn(|conn| last_segment(conn, device))?;
+        while let Some(segment) = &known
+            && was_replaced(target, vault, device, segment)?
+        {
+            known = self.with_read_conn(|conn| segment_before(conn, device, segment.seq))?;
+        }
+        Ok(known)
+    }
+
+    /// Reads a pending segment and the number of changes in it.
+    fn outbox_entry(&self, seq: i64) -> StoreResult<(Vec<u8>, u32)> {
+        self.with_read_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT sealed, changes FROM sync_outbox WHERE seq = ?1",
+                params![seq],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+    }
+
+    /// Captures what the merge changed, if anything, and uploads the outbox.
     fn send_changes(
         &self,
         target: &dyn SyncTarget,
         vault: &Vault,
+        merged: bool,
         cancelled: &dyn Fn() -> bool,
         report: &mut SyncReport,
     ) -> StoreResult<()> {
-        capture_changes(self, vault, cancelled)?;
+        // Looking for changes reads the whole history, so an idle run does it
+        // only once.
+        if merged {
+            capture_changes(self, vault, cancelled)?;
+        }
         if !self.push_segments(target, vault, cancelled, report)? {
-            self.fork_sync_identity()?;
+            self.fork_sync_identity(target, vault)?;
             capture_changes(self, vault, cancelled)?;
             self.push_segments(target, vault, cancelled, report)?;
         }
         Ok(())
     }
 
-    fn fork_sync_identity(&self) -> StoreResult<()> {
-        tracing::warn!("sync log was continued by another copy of this database; using a new id");
+    fn fork_sync_identity(&self, target: &dyn SyncTarget, vault: &Vault) -> StoreResult<()> {
+        tracing::warn!("this database is a restored or copied one; syncing under a new device id");
+        let own_id = self
+            .with_read_conn(load_profile)?
+            .ok_or(SyncError::NotConfigured)?
+            .device_id;
+        let last_good = self.last_undisputed_segment(target, vault, &own_id)?;
         self.with_tx(|tx| {
             let mut profile = load_profile(tx)?.ok_or(SyncError::NotConfigured)?;
-            fork_identity(tx, &mut profile)
+            fork_identity(tx, &mut profile, last_good.as_ref(), self.file_identity())
         })
     }
 
-    /// Applies remote segments until nothing more can be applied. Devices can
-    /// wait for each other, so the loop repeats as long as one makes progress.
+    /// Applies everything that can be applied and records who is waiting.
     fn pull_segments(
         &self,
         target: &dyn SyncTarget,
@@ -357,66 +538,165 @@ impl Store {
         changes: &mut Changes,
         report: &mut SyncReport,
     ) -> StoreResult<()> {
-        let own_id = self
-            .with_read_conn(load_profile)?
-            .ok_or(SyncError::NotConfigured)?
-            .device_id;
-        let mut devices: Vec<&String> = listing.keys().filter(|id| **id != own_id).collect();
-        loop {
-            let mut progress = false;
-            let mut waiting = Vec::new();
-            for device in devices {
-                match self.pull_device(target, vault, device, cancelled, changes) {
-                    Ok((applied, done)) => {
-                        progress |= applied;
-                        if !done {
-                            waiting.push(device);
-                        }
-                    }
-                    Err(err) if is_file_problem(&err) => report.issues.push(err.to_string()),
-                    Err(err) => return Err(err),
-                }
-                if cancelled() {
-                    return Ok(());
-                }
+        let (own_id, ends) = loop {
+            let own_id = self
+                .with_read_conn(load_profile)?
+                .ok_or(SyncError::NotConfigured)?
+                .device_id;
+            let mut issues = Vec::new();
+            let ends = self.pull_all(
+                target,
+                vault,
+                listing,
+                &own_id,
+                cancelled,
+                changes,
+                &mut issues,
+            )?;
+            if cancelled() {
+                return Ok(());
             }
-            devices = waiting;
-            if !progress || devices.is_empty() {
-                break;
+            if ends.values().any(|end| *end == PullEnd::OwnLogContinued) {
+                // The new id is in nobody's files, so this happens only once.
+                self.fork_sync_identity(target, vault)?;
+                capture_changes(self, vault, cancelled)?;
+                continue;
+            }
+            report.issues.extend(issues);
+            break (own_id, ends);
+        };
+
+        let followed = self.with_read_conn(|conn| followed_devices(conn, &own_id))?;
+        let mut waiting = BTreeSet::new();
+        for device in listing.keys().chain(followed.keys()) {
+            if *device == own_id {
+                continue;
+            }
+            let is_waiting = match ends.get(device) {
+                // The log could not be read; that is reported as an issue instead.
+                None if listing.contains_key(device) => false,
+                Some(PullEnd::OtherVault) => false,
+                Some(PullEnd::WaitingForPeers) => true,
+                _ => {
+                    let listed = listing.get(device).and_then(|segments| segments.last());
+                    let listed = listed.copied().unwrap_or(0);
+                    let known = followed.get(device).copied().unwrap_or(0);
+                    // Either a later file is announced but not readable yet, or
+                    // files that were read before are gone. The listing can also
+                    // be older than what was just read, which is fine.
+                    listed > known
+                        || (listed < known && target.read_segment_header(device, known)?.is_none())
+                }
+            };
+            if is_waiting {
+                waiting.insert(device.clone());
             }
         }
-        report.waiting_devices = devices.len();
-        for (device, segments) in listing {
-            let (applied, _) = self.with_read_conn(|conn| device_cursor(conn, device))?;
-            // A gap followed by later files: the missing one is still on its way.
-            if *device != own_id
-                && segments.last().is_some_and(|last| *last > applied)
-                && !segments.contains(&(applied + 1))
-            {
-                report.waiting_devices += 1;
-            }
+        report.waiting_devices = waiting.len();
+        let now = Utc::now().timestamp_micros();
+        let since = self.with_tx(|tx| update_waiting(tx, &waiting, now))?;
+        if since.is_some_and(|since| now - since > LONG_WAIT_MICROS) {
+            report
+                .issues
+                .push(SyncError::FilesOverdue(waiting.len()).to_string());
         }
         Ok(())
     }
 
+    /// Applies remote segments until nothing more can be applied. Devices can
+    /// wait for each other, so the loop repeats as long as one makes progress.
+    ///
+    /// Returns how it ended for every device whose log could be read. Problems
+    /// of single files go to `issues`.
+    #[allow(clippy::too_many_arguments)]
+    fn pull_all(
+        &self,
+        target: &dyn SyncTarget,
+        vault: &Vault,
+        listing: &SegmentListing,
+        own_id: &str,
+        cancelled: &dyn Fn() -> bool,
+        changes: &mut Changes,
+        issues: &mut Vec<String>,
+    ) -> StoreResult<BTreeMap<String, PullEnd>> {
+        let mut ends = BTreeMap::new();
+        let mut devices: Vec<&String> = listing.keys().filter(|id| *id != own_id).collect();
+        loop {
+            let mut progress = false;
+            let mut waiting = Vec::new();
+            for device in devices {
+                let first_listed = listing[device].first().copied();
+                match self.pull_device(target, vault, device, first_listed, cancelled, changes) {
+                    Ok((applied, end)) => {
+                        progress |= applied;
+                        ends.insert(device.clone(), end);
+                        match end {
+                            PullEnd::WaitingForPeers => waiting.push(device),
+                            PullEnd::OwnLogContinued => return Ok(ends),
+                            PullEnd::EndOfFiles | PullEnd::OtherVault => {}
+                        }
+                    }
+                    Err(err) if is_file_problem(&err) => {
+                        ends.remove(device);
+                        issues.push(err.to_string());
+                    }
+                    Err(err) => return Err(err),
+                }
+                if cancelled() {
+                    return Ok(ends);
+                }
+            }
+            devices = waiting;
+            if !progress || devices.is_empty() {
+                return Ok(ends);
+            }
+        }
+    }
+
     /// Applies consecutive segments of one device. Returns whether any was
-    /// applied and whether the device needs no further attempt.
+    /// applied and why it stopped.
     fn pull_device(
         &self,
         target: &dyn SyncTarget,
         vault: &Vault,
         device: &str,
+        first_listed: Option<i64>,
         cancelled: &dyn Fn() -> bool,
         changes: &mut Changes,
-    ) -> StoreResult<(bool, bool)> {
+    ) -> StoreResult<(bool, PullEnd)> {
+        let last = self.with_read_conn(|conn| last_segment(conn, device))?;
+        match &last {
+            // Two devices that were set up before the folder had synced each
+            // created a vault, and only one of them remained.
+            None => {
+                if let Some(first) = first_listed
+                    && let Some(header) = target.read_segment_header(device, first)?
+                    && vault.is_foreign(&header)
+                {
+                    return Ok((false, PullEnd::OtherVault));
+                }
+            }
+            // Two copies of one database wrote the same number and the provider
+            // kept the other file. Read on from where both agree.
+            Some(last) => {
+                let good = self.last_undisputed_segment(target, vault, device)?;
+                if good.as_ref() != Some(last) {
+                    let seq = good.map_or(0, |segment| segment.seq);
+                    self.with_tx(|tx| rewind_device(tx, device, seq))?;
+                }
+            }
+        }
+
         let mut progress = false;
         let mut retries = 0;
         while !cancelled() {
-            let (applied, _) = self.with_read_conn(|conn| device_cursor(conn, device))?;
-            let Some(bytes) = target.read_segment(device, applied + 1)? else {
-                return Ok((progress, true));
+            let next = self
+                .with_read_conn(|conn| last_segment(conn, device))?
+                .map_or(1, |known| known.seq + 1);
+            let Some(bytes) = target.read_segment(device, next)? else {
+                return Ok((progress, PullEnd::EndOfFiles));
             };
-            let segment = open_segment(vault, device, applied + 1, &bytes)?;
+            let segment = open_segment(vault, device, next, &bytes)?;
             loop {
                 let mut segment_changes = Changes::default();
                 match self.with_tx(|tx| apply_segment(tx, &segment, &mut segment_changes))? {
@@ -425,16 +705,23 @@ impl Store {
                         progress = true;
                         break;
                     }
-                    ApplyOutcome::WaitingForPeers => return Ok((progress, false)),
+                    ApplyOutcome::WaitingForPeers => {
+                        return Ok((progress, PullEnd::WaitingForPeers));
+                    }
+                    ApplyOutcome::OwnLogContinued => {
+                        return Ok((progress, PullEnd::OwnLogContinued));
+                    }
                     ApplyOutcome::LocalEditsPending if retries < MAX_CAPTURE_RETRIES => {
                         retries += 1;
                         capture_changes(self, vault, cancelled)?;
                     }
-                    ApplyOutcome::LocalEditsPending => return Ok((progress, true)),
+                    ApplyOutcome::LocalEditsPending => {
+                        return Ok((progress, PullEnd::EndOfFiles));
+                    }
                 }
             }
         }
-        Ok((progress, true))
+        Ok((progress, PullEnd::EndOfFiles))
     }
 
     /// Uploads the outbox in order. Returns `false` if another copy of this
@@ -453,28 +740,13 @@ impl Store {
             if cancelled() {
                 break;
             }
-            let (sealed, count): (Vec<u8>, u32) = self.with_read_conn(|conn| {
-                Ok(conn.query_row(
-                    "SELECT sealed, changes FROM sync_outbox WHERE seq = ?1",
-                    params![seq],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?)
-            })?;
-            let existing = target.read_segment(&profile.device_id, seq)?;
-            if existing.as_ref() != Some(&sealed) {
-                // A file we can open but did not write is someone else's
-                // history. One we cannot open is our own interrupted upload.
-                if let Some(existing) = existing
-                    && open_segment(vault, &profile.device_id, seq, &existing).is_ok()
-                {
-                    return Ok(false);
-                }
-                target.write_segment(&profile.device_id, seq, &sealed)?;
+            let (sealed, count) = self.outbox_entry(seq)?;
+            match inspect_slot(target, vault, &profile.device_id, seq, &sealed)? {
+                Slot::Sent => {}
+                Slot::Taken => return Ok(false),
+                Slot::Free => target.write_segment(&profile.device_id, seq, &sealed)?,
             }
-            self.with_conn(|conn| {
-                conn.execute("DELETE FROM sync_outbox WHERE seq = ?1", params![seq])?;
-                Ok(())
-            })?;
+            self.with_tx(|tx| mark_sent(tx, &profile.device_id, seq))?;
             report.changes_sent += count as usize;
         }
         Ok(true)

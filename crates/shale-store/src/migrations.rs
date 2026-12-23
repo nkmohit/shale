@@ -396,7 +396,9 @@ CREATE INDEX idx_prompt_templates_usage ON prompt_templates(use_count DESC, slug
 /// empty until the user turns sync on, and none of them holds key material.
 ///
 /// * `sync_profile`: the single row describing this device's setup.
-/// * `sync_devices`: how far each other device's log has been applied.
+/// * `sync_segments`: every change file sent by this device or applied from
+///   another one. The newest row of a device is how far its log was followed.
+/// * `sync_waiting`: devices whose changes wait for missing files, and since when.
 /// * `sync_records`: last synced version of every record.
 /// * `sync_outbox`: sealed segments not uploaded yet.
 /// * `sync_conflicts`: losing values of concurrent edits, kept for recovery.
@@ -409,13 +411,21 @@ CREATE TABLE sync_profile (
     next_seq       INTEGER NOT NULL,
     last_hlc       INTEGER NOT NULL,
     joining        INTEGER NOT NULL,
-    last_synced_at INTEGER
+    last_synced_at INTEGER,
+    database_file  TEXT
 );
 
-CREATE TABLE sync_devices (
-    device_id   TEXT PRIMARY KEY NOT NULL,
-    applied_seq INTEGER NOT NULL,
-    applied_hlc INTEGER NOT NULL
+CREATE TABLE sync_segments (
+    device_id TEXT NOT NULL,
+    seq       INTEGER NOT NULL,
+    file_id   TEXT NOT NULL,
+    last_hlc  INTEGER NOT NULL,
+    PRIMARY KEY (device_id, seq)
+) WITHOUT ROWID;
+
+CREATE TABLE sync_waiting (
+    device_id TEXT PRIMARY KEY NOT NULL,
+    since     INTEGER NOT NULL
 );
 
 CREATE TABLE sync_records (
@@ -434,20 +444,32 @@ CREATE INDEX idx_sync_records_conversation
 
 CREATE TABLE sync_outbox (
     seq       INTEGER PRIMARY KEY NOT NULL,
-    first_hlc INTEGER NOT NULL,
+    file_id   TEXT NOT NULL,
+    last_hlc  INTEGER NOT NULL,
     changes   INTEGER NOT NULL,
     sealed    BLOB NOT NULL
 );
 
 CREATE TABLE sync_conflicts (
-    kind         TEXT NOT NULL,
-    record_id    TEXT NOT NULL,
-    device_id    TEXT NOT NULL,
-    hlc          INTEGER NOT NULL,
-    payload_json TEXT NOT NULL,
-    recorded_at  INTEGER NOT NULL,
+    kind            TEXT NOT NULL,
+    record_id       TEXT NOT NULL,
+    device_id       TEXT NOT NULL,
+    hlc             INTEGER NOT NULL,
+    conversation_id TEXT,
+    payload_json    TEXT NOT NULL,
+    recorded_at     INTEGER NOT NULL,
     PRIMARY KEY (kind, record_id, device_id, hlc)
 );
+CREATE INDEX idx_sync_conflicts_conversation
+    ON sync_conflicts(conversation_id)
+    WHERE conversation_id IS NOT NULL;
+
+-- Conflict values outlive sync itself, so a deleted chat must take its own text
+-- along on every path, also while sync is off.
+CREATE TRIGGER sync_conflicts_conversation_deleted
+AFTER DELETE ON conversations BEGIN
+    DELETE FROM sync_conflicts WHERE conversation_id = old.id;
+END;
 "#;
 
 /// All migrations in ascending version order.

@@ -1340,10 +1340,9 @@ impl ShaleRootView {
     }
 
     /// Emits [`AppCommand::SavePreferences`] with the current sanitized workspace preferences.
-    pub(crate) fn persist_preferences(&self) {
-        self.emit_command(AppCommand::SavePreferences {
-            preferences: self.state.to_preferences(),
-        });
+    pub(crate) fn persist_preferences(&mut self) {
+        let command = self.state.save_preferences_command();
+        self.emit_command(command);
     }
 
     /// Validates and applies a new global Quick Ask shortcut, persisting preferences

@@ -3,9 +3,11 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use shale_core::AppPreferences;
 
 use crate::db::Store;
 use crate::error::StoreResult;
+use crate::sync::PREFERENCES_SETTING_KEY;
 
 use super::parse_json;
 
@@ -52,6 +54,33 @@ impl Store {
         self.get_setting(key)?
             .map(|s| parse_json("setting", &s))
             .transpose()
+    }
+
+    /// Changes the stored preferences and returns them.
+    ///
+    /// Reading and writing share one transaction, because sync writes
+    /// preferences too and its values must not be replaced by older ones.
+    /// Preferences that cannot be parsed count as the defaults, which is also
+    /// what the app shows for them.
+    pub fn update_preferences(
+        &self,
+        change: impl FnOnce(&mut AppPreferences) -> StoreResult<()>,
+    ) -> StoreResult<AppPreferences> {
+        self.with_tx(|tx| {
+            let raw = get_setting_tx(tx, PREFERENCES_SETTING_KEY)?;
+            let mut preferences = raw
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<AppPreferences>(raw).ok())
+                .unwrap_or_default();
+            preferences.sanitize();
+            change(&mut preferences)?;
+            preferences.sanitize();
+            let updated = serde_json::to_string(&preferences)?;
+            if raw.as_ref() != Some(&updated) {
+                set_setting_tx(tx, PREFERENCES_SETTING_KEY, &updated)?;
+            }
+            Ok(preferences)
+        })
     }
 
     /// Serializes and writes a JSON setting.

@@ -1088,6 +1088,31 @@ mod tests {
     }
 
     #[test]
+    fn app_preferences_apply_changes_takes_only_edited_fields() {
+        let base = AppPreferences::default();
+        let mut wanted = base.clone();
+        wanted.sidebar_collapsed = true;
+        wanted.prose_size_px = 15.1;
+        let mut stored = base.clone();
+        stored.monthly_budget_usd = 99.5;
+        stored.prose_size_px = 16.0;
+        stored.model_params.temperature = Some(0.3);
+        let mut expected = stored.clone();
+        expected.sidebar_collapsed = true;
+        expected.prose_size_px = 15.1;
+        stored.apply_changes(&base, &wanted).unwrap();
+        assert_eq!(stored, expected);
+
+        // Clearing an optional value is a change too.
+        let mut cleared = stored.clone();
+        cleared.active_provider_id = None;
+        cleared.model_params.temperature = None;
+        let before = stored.clone();
+        stored.apply_changes(&before, &cleared).unwrap();
+        assert_eq!(stored, cleared);
+    }
+
+    #[test]
     fn app_preferences_typography_bounds_clamp_safely() {
         let mut too_low = AppPreferences {
             ui_font_scale: 0.25,

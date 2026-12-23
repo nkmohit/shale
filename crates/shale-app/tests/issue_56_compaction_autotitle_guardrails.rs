@@ -219,6 +219,7 @@ async fn auto_titling_skips_manually_renamed_conversations_and_falls_back_on_reg
     // 4. AutoTitleMode::Off skips automatic titling on new conversations.
     handle
         .send(AppCommand::SavePreferences {
+            base: None,
             preferences: AppPreferences {
                 auto_title_mode: AutoTitleMode::Off,
                 ..AppPreferences::default()

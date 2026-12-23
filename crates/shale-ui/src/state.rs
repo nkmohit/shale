@@ -1691,6 +1691,9 @@ pub struct ShaleUiState {
     /// Tracks whether this window has already hydrated persisted preferences at least once,
     /// so subsequent `PreferencesLoaded` broadcasts do not clobber window-local pane collapse state.
     pub preferences_hydrated: bool,
+    /// Preferences as last loaded from or sent to the engine. Saving sends only
+    /// what differs from them.
+    pub preferences_base: AppPreferences,
     pub pending_conversation_id: Option<ConversationId>,
     pub awaiting_new_conversation: bool,
     pub auto_title_conversations: bool,
@@ -1856,6 +1859,7 @@ impl Default for ShaleUiState {
             multi_window_scoped: false,
             accept_initial_conversation: false,
             preferences_hydrated: false,
+            preferences_base: AppPreferences::default(),
             pending_conversation_id: None,
             awaiting_new_conversation: false,
             auto_title_conversations: true,
@@ -1951,6 +1955,7 @@ impl Default for ShaleUiState {
             branch_map_cache: RefCell::new(BranchMapCache::default()),
         };
         state.sync_default_arena_slots();
+        state.preferences_base = state.to_preferences();
         state
     }
 }
@@ -3233,6 +3238,7 @@ impl ShaleUiState {
                 self.active_provider = preferences.active_provider;
                 self.active_model_id = preferences.active_model_id;
                 self.model_params = preferences.model_params;
+                self.preferences_base = self.to_preferences();
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
                 effect.apply_preferences_theme = Some((
@@ -4282,6 +4288,18 @@ impl ShaleUiState {
         };
         prefs.sanitize();
         prefs
+    }
+
+    /// Builds the command that saves what changed since the preferences were last
+    /// loaded or saved here. Values that another window or a sync wrote in the
+    /// meantime, and that this window does not show yet, stay as they are.
+    pub fn save_preferences_command(&mut self) -> AppCommand {
+        let preferences = self.to_preferences();
+        let base = std::mem::replace(&mut self.preferences_base, preferences.clone());
+        AppCommand::SavePreferences {
+            preferences,
+            base: Some(Box::new(base)),
+        }
     }
 
     /// Computes the live next-turn [`ContextWindowBudget`] across the active thread's
@@ -9161,6 +9179,37 @@ mod tests {
             primary.always_visible_focus_rings,
             "global accessibility preferences must still sync"
         );
+    }
+
+    #[test]
+    fn saving_preferences_reports_only_what_changed_since_they_were_loaded() {
+        let saved = |state: &mut ShaleUiState| match state.save_preferences_command() {
+            AppCommand::SavePreferences { preferences, base } => (preferences, *base.unwrap()),
+            other => panic!("unexpected command {other:?}"),
+        };
+        let mut state = ShaleUiState::default();
+        state.apply_core_event(CoreEvent::PreferencesLoaded {
+            preferences: AppPreferences {
+                monthly_budget_usd: 50.0,
+                ..Default::default()
+            },
+        });
+        state.sidebar_collapsed = true;
+        let (first, base) = saved(&mut state);
+        assert!(first.sidebar_collapsed && !base.sidebar_collapsed);
+        assert_eq!(
+            AppPreferences {
+                sidebar_collapsed: false,
+                ..first.clone()
+            },
+            base
+        );
+
+        // Undoing a change before the engine has answered is a change as well.
+        state.sidebar_collapsed = false;
+        let (second, base) = saved(&mut state);
+        assert!(!second.sidebar_collapsed);
+        assert_eq!(base, first);
     }
 
     #[test]
