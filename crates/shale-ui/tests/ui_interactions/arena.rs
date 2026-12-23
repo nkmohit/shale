@@ -967,6 +967,262 @@ fn arena_wheel_scrolling_moves_only_the_axis_the_user_scrolled(cx: &mut TestAppC
     );
 }
 
+/// Sends one wheel or trackpad step at `position` and draws the result.
+fn wheel_at(
+    cx: &mut TestAppContext,
+    win: gpui_kit::AnyWindowHandle,
+    position: gpui_kit::Point<gpui_kit::Pixels>,
+    dx: f32,
+    dy: f32,
+) {
+    gpui_kit::VisualTestContext::from_window(win, cx).simulate_event(gpui::ScrollEvent {
+        position,
+        delta: gpui_kit::ScrollDelta::Pixels(point(px(dx), px(dy))),
+        ..Default::default()
+    });
+    cx.update_window(win, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+}
+
+/// Replaces the start of each reply with a one-line code block of the given length.
+fn arena_state_with_code_lines(line_lengths: [usize; 4]) -> shale_ui::ShaleUiState {
+    let mut state = long_reply_arena_state();
+    let session = state.arena_session.as_mut().expect("demo arena session");
+    for (column, length) in session.columns.iter_mut().zip(line_lengths) {
+        let list = (0..60)
+            .map(|line| format!("- Reply line {line}\n"))
+            .collect::<String>();
+        column.content = format!("```text\n{}\n```\n\n{list}", "x".repeat(length));
+    }
+    state
+}
+
+/// A point on the code line that starts the reply in column `idx`, and the reply's width.
+fn code_line_position(
+    cx: &mut TestAppContext,
+    win: gpui_kit::AnyWindowHandle,
+    idx: usize,
+) -> (gpui_kit::Point<gpui_kit::Pixels>, f32) {
+    cx.update_window(win, |_, window, cx| {
+        window.render_frame(cx);
+        let body = window
+            .find(gpui_kit::SharedString::from(format!(
+                "arena-col-body-{idx}"
+            )))
+            .bounds();
+        (
+            point(body.left() + px(60.), body.top() + px(44.)),
+            f32::from(body.size.width),
+        )
+    })
+    .unwrap()
+}
+
+/// Horizontal track offset and vertical reply offsets.
+fn arena_offsets(cx: &mut TestAppContext, view: &Entity<ShaleRootView>) -> (f32, Vec<f32>) {
+    cx.read(|cx| {
+        let view = view.read(cx);
+        (
+            f32::from(view.arena_track_scroll_handle().offset().x),
+            (0..4)
+                .map(|idx| f32::from(view.arena_scroll_handle(idx).unwrap().offset().y))
+                .collect(),
+        )
+    })
+}
+
+#[gpui_kit::test]
+fn arena_long_code_lines_scroll_sideways_inside_their_block(cx: &mut TestAppContext) {
+    use gpui_kit::base::last_horizontal_scroll_claim;
+
+    let lengths = [120, 200, 120, 200];
+    let (handle, view, _) = mount_window_with_size(
+        cx,
+        arena_state_with_code_lines(lengths),
+        size(px(900.), px(600.)),
+    );
+    let win: gpui_kit::AnyWindowHandle = handle.into();
+
+    // Scroll the code in the first two columns to its end, adding up how far it really moved.
+    let mut travel = [0.0_f32; 2];
+    let mut reply_widths = [0.0_f32; 2];
+    for (idx, travelled) in travel.iter_mut().enumerate() {
+        let (position, width) = code_line_position(cx, win, idx);
+        reply_widths[idx] = width;
+        for dx in [-60., -10_000.] {
+            let before = last_horizontal_scroll_claim();
+            wheel_at(cx, win, position, dx, 0.);
+            let claim = last_horizontal_scroll_claim();
+            assert_ne!(claim, before, "code in column {idx} did not scroll by {dx}");
+            *travelled -= f32::from(claim.unwrap().delta_x());
+        }
+        assert_eq!(
+            arena_offsets(cx, &view),
+            (0.0, vec![0.0; 4]),
+            "a sideways swipe over code must not move the columns or the replies"
+        );
+    }
+
+    // The two lines differ only in length, which gives the width of one character. At the end of
+    // its travel, a block shows the left padding and border (13px) and the line up to its last
+    // character, with only right padding left over.
+    let char_width = (travel[1] - travel[0]) / (lengths[1] - lengths[0]) as f32;
+    assert!(
+        char_width > 1.0,
+        "code did not scroll with its length: {travel:?}"
+    );
+    for (idx, (travelled, reply_width)) in travel.iter().zip(reply_widths).enumerate() {
+        let line_end = 13.0 + char_width * lengths[idx] as f32;
+        let visible_end = travelled + reply_width - 24.0 - 1.0;
+        assert!(
+            (0.0..=14.0).contains(&(visible_end - line_end)),
+            "column {idx} cannot show the end of its code line: {visible_end} vs {line_end}"
+        );
+    }
+
+    // A vertical wheel over the code still belongs to the replies.
+    let (position, _) = code_line_position(cx, win, 0);
+    wheel_at(cx, win, position, 0., -120.);
+    let (track_x, body_y) = arena_offsets(cx, &view);
+    assert_eq!(track_x, 0.0, "vertical wheel over code moved the columns");
+    assert!(body_y.iter().all(|y| *y < -10.0), "replies: {body_y:?}");
+}
+
+#[gpui_kit::test]
+fn arena_sideways_swipe_over_code_that_fits_moves_the_columns(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window_with_size(
+        cx,
+        arena_state_with_code_lines([4; 4]),
+        size(px(900.), px(600.)),
+    );
+    let win: gpui_kit::AnyWindowHandle = handle.into();
+    let (position, _) = code_line_position(cx, win, 0);
+    wheel_at(cx, win, position, -100., 0.);
+    let (track_x, body_y) = arena_offsets(cx, &view);
+    assert!(
+        track_x < -10.0,
+        "swipe must move the columns, got {track_x}"
+    );
+    assert_eq!(body_y, vec![0.0; 4]);
+}
+
+#[gpui_kit::test]
+fn arena_keyboard_alone_reaches_every_column_and_keeps_focus_in_view(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Arena;
+    state.sidebar_collapsed = false;
+    state.reduced_motion = true;
+    // The buttons of a streaming column are disabled, so let every reply finish.
+    for column in &mut state.arena_session.as_mut().unwrap().columns {
+        column.status = MessageStatus::Complete;
+    }
+    let (handle, view, _) = mount_window_with_size(cx, state, size(px(900.), px(600.)));
+
+    // Fewer columns still overflow at 140%, so check them from the widest case down.
+    for (col_count, scale) in [(4, 1.0), (4, 1.4), (3, 1.4), (2, 1.4)] {
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_ui_font_scale(scale, cx);
+                let session = v.state_mut().arena_session.as_mut().unwrap();
+                session.columns.truncate(col_count);
+                session.winner = None;
+                v.arena_track_scroll_handle()
+                    .set_offset(point(px(0.), px(0.)));
+                cx.notify();
+            });
+            window.render_frame(cx);
+            // Start in the toolbar, just before the columns. From here on, only keys are used.
+            window.click("arena-sync-scroll", cx);
+
+            let case = format!("{col_count} columns at {scale}");
+            let last = col_count - 1;
+            let id =
+                |prefix: &str, idx: usize| gpui_kit::SharedString::from(format!("{prefix}-{idx}"));
+            let is_focused = |window: &gpui_kit::Window, prefix: &str, idx: usize| {
+                window.find(id(prefix, idx)).focused() == Some(true)
+            };
+            let assert_in_view = |window: &gpui_kit::Window, element: gpui_kit::SharedString| {
+                let viewport = window.find("arena-columns-viewport").bounds();
+                let bounds = window.find(element.clone()).bounds();
+                assert!(
+                    bounds.left() >= viewport.left() - px(1.5)
+                        && bounds.right() <= viewport.right() + px(1.5),
+                    "{element} is out of view with {case}: {bounds:?}, viewport {viewport:?}"
+                );
+            };
+            // Presses `key` until `prefix-idx` has focus. Each column that gets focus on the way
+            // must be fully in view.
+            let walk_to = |window: &mut gpui_kit::Window,
+                           cx: &mut gpui_kit::App,
+                           key: &str,
+                           prefix: &str,
+                           idx: usize| {
+                for _ in 0..60 {
+                    window.press(key, cx);
+                    for col in 0..col_count {
+                        if [
+                            "arena-pick-winner",
+                            "arena-continue-chat",
+                            "arena-remove-col",
+                        ]
+                        .iter()
+                        .any(|control| is_focused(window, control, col))
+                        {
+                            assert_in_view(window, id("arena-col", col));
+                        }
+                    }
+                    if is_focused(window, prefix, idx) {
+                        return;
+                    }
+                }
+                panic!("{key} never reached {prefix}-{idx} with {case}");
+            };
+
+            // The jump button of the last column works with Tab and Enter.
+            walk_to(window, cx, "tab", "arena-col-nav", last);
+            window.press("enter", cx);
+            window.render_frame(cx);
+            assert_in_view(window, id("arena-col", last));
+
+            // From there Tab returns to the first column and goes on through the last one.
+            walk_to(window, cx, "tab", "arena-pick-winner", 0);
+            walk_to(window, cx, "tab", "arena-pick-winner", last);
+            window.press("enter", cx);
+            window.render_frame(cx);
+            let session = view.read(cx).state().arena_session.as_ref().unwrap();
+            assert_eq!(session.winner, Some(last), "{case}");
+            walk_to(window, cx, "shift-tab", "arena-pick-winner", 0);
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn arena_clicking_a_partly_visible_column_does_not_move_it_under_the_pointer(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Arena;
+    state.sidebar_collapsed = false;
+    state.reduced_motion = true;
+    state.arena_session.as_mut().unwrap().winner = None;
+    let (handle, view, _) = mount_window_with_size(cx, state, size(px(900.), px(600.)));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        // Leave column 0 cut off on the left with its "Continue" side still visible.
+        view.read(cx)
+            .arena_track_scroll_handle()
+            .set_offset(point(px(-6.), px(0.)));
+        window.render_frame(cx);
+        window.click("arena-pick-winner-0", cx);
+        window.render_frame(cx);
+        let view = view.read(cx);
+        assert_eq!(view.state().arena_session.as_ref().unwrap().winner, Some(0));
+        assert_eq!(f32::from(view.arena_track_scroll_handle().offset().x), -6.0);
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn arena_four_columns_fit_default_secondary_window_without_horizontal_scroll(
     cx: &mut TestAppContext,

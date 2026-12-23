@@ -16,9 +16,9 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, ClipboardItem, Context, ElementId, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, SharedString, Styled as _, Window,
-    div, point, prelude::*, px,
+    Animation, AnimationExt as _, AnyElement, App, ClipboardItem, Context, ElementId, FocusHandle,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    Styled as _, Window, div, point, prelude::*, px,
 };
 use shale_core::diff::{DiffLine, LineDiff, compute_line_diff};
 use shale_core::{AppCommand, MAX_ARENA_COLUMNS, MessageStatus, NotificationLevel};
@@ -32,18 +32,23 @@ use crate::state::{
     short_model_label,
 };
 use crate::theme::{
-    ShalePalette, format_number, format_usd, platform_shortcut, provider_dot, tabular_mono_features,
+    ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, platform_shortcut,
+    provider_dot, tabular_mono_features,
 };
-use crate::views::ShaleRootView;
 use crate::views::rich_blocks::uuid_element_key;
 use crate::views::thread::{
     build_blockquote_style, build_markdown_style_with_typography, code_block_copy_actions,
 };
+use crate::views::{ShaleRootView, keyed_focus_handle};
 
 /// Minimum readable column width at 100% UI scale so model identities, badges, code blocks,
 /// and winner controls fit without clipping. Four columns must still fit side by side in the
 /// default 1360px secondary window, which leaves 273.5px per column with the sidebar expanded.
 const ARENA_BASE_MIN_COLUMN_WIDTH: f32 = 270.0;
+
+/// Column width at 100% UI scale once the track scrolls sideways. The columns no longer have to
+/// share the window, so they give code lines more room than the minimum.
+const ARENA_BASE_SCROLLING_COLUMN_WIDTH: f32 = 292.0;
 
 /// Outer horizontal chrome subtracted from the Arena workspace (`12px` padding × 2 + `1px` border × 2).
 const ARENA_TRACK_OUTER_INSET: f32 = 26.0;
@@ -86,7 +91,9 @@ pub(crate) fn compute_arena_layout(
     let cols = col_count.max(1);
     let horizontal_scroll = cols > 1 && available_width < min_col_width * cols as f32;
     let col_width = if horizontal_scroll {
-        min_col_width.min(available_width)
+        (ARENA_BASE_SCROLLING_COLUMN_WIDTH * scale_up)
+            .round()
+            .min(available_width)
     } else {
         available_width / cols as f32
     };
@@ -102,6 +109,18 @@ pub(crate) fn compute_arena_layout(
         compact_footer: effective_col_width < 250.0,
         compact_topbar: viewport_w < 1180.0 || (viewport_w - sidebar_w) / scale_up < 920.0,
     }
+}
+
+/// Returns whether the whole column is visible when the track is scrolled to `track_x`.
+#[must_use]
+fn is_arena_column_in_view(
+    column_index: usize,
+    track_x: f32,
+    col_width: f32,
+    available_width: f32,
+) -> bool {
+    let col_left = column_index as f32 * col_width;
+    col_left >= track_x - 2.0 && col_left + col_width <= track_x + available_width + 2.0
 }
 
 /// Computes the positive horizontal scroll offset (in pixels) that brings `column_index`
@@ -127,6 +146,16 @@ pub(crate) fn arena_column_scroll_target_x(
     }
     let col_center = (clamped_idx as f32 + 0.5) * col_width;
     (col_center - available_width * 0.5).clamp(0.0, max_scroll)
+}
+
+/// Focus handle of a column jump button, set up as a tab stop.
+///
+/// gpui ignores `tab_index` and `tab_stop` on an element that tracks an explicit handle, so the
+/// handle has to carry them.
+fn arena_nav_focus_handle(idx: usize, window: &mut Window, cx: &mut App) -> FocusHandle {
+    keyed_focus_handle(("focus-arena-col-nav", idx), window, cx)
+        .tab_index(0)
+        .tab_stop(true)
 }
 
 fn apply_arena_column_stagger<E>(
@@ -156,6 +185,50 @@ where
 }
 
 impl ShaleRootView {
+    /// Current horizontal position of the Arena column track, as a positive distance.
+    fn arena_track_x(&self) -> f32 {
+        (-f32::from(self.arena_track_scroll_handle.offset().x)).max(0.0)
+    }
+
+    /// Scrolls a column fully into view when the keyboard has just moved focus into it.
+    ///
+    /// Pointer focus is left alone: moving the track between mouse down and mouse up would slide
+    /// the pressed button away from the pointer and lose the click.
+    fn reveal_keyboard_focused_arena_column(
+        &self,
+        column_focus: &[FocusHandle],
+        layout: &ArenaLayoutMetrics,
+        window: &Window,
+        cx: &App,
+    ) {
+        let focused = window.focused(cx).map(|handle| handle.downgrade());
+        if self.arena_last_focused.replace(focused.clone()) == focused
+            || !layout.horizontal_scroll
+            || !window.last_input_was_keyboard()
+        {
+            return;
+        }
+        let Some(idx) = column_focus
+            .iter()
+            .position(|column| column.contains_focused(window, cx))
+        else {
+            return;
+        };
+        if !is_arena_column_in_view(
+            idx,
+            self.arena_track_x(),
+            layout.col_width,
+            layout.available_width,
+        ) {
+            self.scroll_arena_column_into_view(
+                idx,
+                layout.col_width,
+                layout.available_width,
+                column_focus.len(),
+            );
+        }
+    }
+
     pub(crate) fn render_arena(
         &self,
         window: &mut Window,
@@ -388,7 +461,14 @@ impl ShaleRootView {
             .iter()
             .any(|b| b.fastest_ttft || b.lowest_cost || b.highest_tps);
 
-        let current_track_x = (-f32::from(self.arena_track_scroll_handle.offset().x)).max(0.0);
+        // Each column tracks focus so that it knows when one of its controls is focused. The column
+        // itself is not a tab stop.
+        let column_focus: Vec<FocusHandle> = (0..col_count)
+            .map(|idx| keyed_focus_handle(("focus-arena-column", idx), window, cx))
+            .collect();
+        self.reveal_keyboard_focused_arena_column(&column_focus, &layout, window, cx);
+
+        let current_track_x = self.arena_track_x();
         let mut column_nav = if layout.horizontal_scroll {
             Some(
                 h_flex()
@@ -560,10 +640,13 @@ impl ShaleRootView {
                     .unwrap_or_default();
 
                 if let Some(nav) = column_nav.take() {
-                    let col_left = idx as f32 * layout.col_width;
-                    let col_right = col_left + layout.col_width;
-                    let is_visible = col_left >= current_track_x - 2.0
-                        && col_right <= current_track_x + layout.available_width + 2.0;
+                    let is_visible = is_arena_column_in_view(
+                        idx,
+                        current_track_x,
+                        layout.col_width,
+                        layout.available_width,
+                    );
+                    let nav_focus = arena_nav_focus_handle(idx, window, cx);
                     let nav_col_w = layout.col_width;
                     let nav_avail_w = layout.available_width;
                     column_nav = Some(
@@ -576,6 +659,7 @@ impl ShaleRootView {
                                     idx + 1,
                                     col_model_label
                                 ))
+                                .track_focus(&nav_focus)
                                 .cursor_pointer()
                                 .px(px(8.))
                                 .py(px(3.))
@@ -591,6 +675,7 @@ impl ShaleRootView {
                                 } else {
                                     p.surface
                                 })
+                                .shale_focus_ring(p)
                                 .hover(|s| s.bg(p.sidebar_hover))
                                 .gap(px(5.))
                                 .items_center()
@@ -652,6 +737,7 @@ impl ShaleRootView {
                     .id(SharedString::from(format!("arena-col-{idx}")))
                     .test_support()
                     .aria_label(format!("Arena column {}: {}", idx + 1, col_model_label))
+                    .track_focus(&column_focus[idx])
                     .when(layout.horizontal_scroll, |this| {
                         this.w(px(layout.col_width))
                             .min_w(px(layout.col_width))
@@ -1335,10 +1421,13 @@ impl ShaleRootView {
                     );
 
                 if let Some(nav) = column_nav.take() {
-                    let col_left = idx as f32 * layout.col_width;
-                    let col_right = col_left + layout.col_width;
-                    let is_visible = col_left >= current_track_x - 2.0
-                        && col_right <= current_track_x + layout.available_width + 2.0;
+                    let is_visible = is_arena_column_in_view(
+                        idx,
+                        current_track_x,
+                        layout.col_width,
+                        layout.available_width,
+                    );
+                    let nav_focus = arena_nav_focus_handle(idx, window, cx);
                     let nav_col_w = layout.col_width;
                     let nav_avail_w = layout.available_width;
                     column_nav = Some(
@@ -1347,6 +1436,7 @@ impl ShaleRootView {
                                 .id(SharedString::from(format!("arena-col-nav-{idx}")))
                                 .test_support()
                                 .aria_label(format!("Jump to column {}: {model_label}", idx + 1))
+                                .track_focus(&nav_focus)
                                 .cursor_pointer()
                                 .px(px(8.))
                                 .py(px(3.))
@@ -1362,6 +1452,7 @@ impl ShaleRootView {
                                 } else {
                                     p.surface
                                 })
+                                .shale_focus_ring(p)
                                 .hover(|s| s.bg(p.sidebar_hover))
                                 .gap(px(5.))
                                 .items_center()
@@ -1396,6 +1487,7 @@ impl ShaleRootView {
                     .id(SharedString::from(format!("arena-col-{idx}")))
                     .test_support()
                     .aria_label(format!("Arena slot {}: {model_label}", idx + 1))
+                    .track_focus(&column_focus[idx])
                     .when(layout.horizontal_scroll, |this| {
                         this.w(px(layout.col_width))
                             .min_w(px(layout.col_width))
@@ -2173,7 +2265,7 @@ mod tests {
                 at_100.horizontal_scroll,
                 "4 columns at {vw}px should scroll horizontally"
             );
-            assert_eq!(at_100.col_width, ARENA_BASE_MIN_COLUMN_WIDTH);
+            assert_eq!(at_100.col_width, ARENA_BASE_SCROLLING_COLUMN_WIDTH);
 
             let at_140 = compute_arena_layout(vw, false, 4, 1.40);
             assert!(at_140.horizontal_scroll);

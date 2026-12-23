@@ -29,7 +29,7 @@ use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
     ListAlignment, ListOffset, ListState, ParentElement as _, Pixels, Render, ScrollHandle,
-    Styled as _, Subscription, Task, Window, div, point, prelude::*, px,
+    Styled as _, Subscription, Task, WeakFocusHandle, Window, div, point, prelude::*, px,
 };
 use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
@@ -142,6 +142,8 @@ pub struct ShaleRootView {
     pub(crate) arena_scroll_handles: Vec<ScrollHandle>,
     pub(crate) arena_track_scroll_handle: ScrollHandle,
     arena_last_offsets: Vec<f32>,
+    /// Focus seen by the last Arena render, used to notice when the keyboard moves it.
+    arena_last_focused: RefCell<Option<WeakFocusHandle>>,
     arena_sync_in_progress: bool,
     pub(crate) arena_entrance_generation: u64,
     pub(crate) sidebar_search_input: Entity<InputState>,
@@ -953,6 +955,7 @@ impl ShaleRootView {
             arena_scroll_handles,
             arena_track_scroll_handle,
             arena_last_offsets,
+            arena_last_focused: RefCell::default(),
             arena_sync_in_progress: false,
             arena_entrance_generation: 0,
             sidebar_search_input,
