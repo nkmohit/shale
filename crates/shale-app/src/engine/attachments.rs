@@ -264,18 +264,20 @@ pub(super) fn infer_text_mime_for_extension(ext: &str) -> &'static str {
 
 /// Builds the attachment for a fetched `@url` page.
 ///
-/// The final URL can be a signed link whose query is a bearer credential, so it
-/// is redacted before the attachment is saved.
+/// The final URL can be a secret link whose path or query is a credential, so
+/// only its host is kept, both in `path` and in the name.
 fn attachment_from_fetched_url(fetched: shale_providers::FetchedUrlContext) -> Attachment {
-    Attachment {
+    let mut attachment = Attachment {
         id: shale_core::AttachmentId::new(),
         name: fetched.label,
         mime_type: "text/plain".into(),
         kind: shale_core::AttachmentKind::TextSnippet,
         size_bytes: fetched.size_bytes,
-        path: Some(shale_core::mcp::redact_url(&fetched.url)),
+        path: Some(fetched.url),
         data_base64: Some(shale_core::encode_base64(fetched.content.as_bytes())),
-    }
+    };
+    attachment.redact_source();
+    attachment
 }
 
 pub(super) async fn handle_fetch_url_context(state: &Arc<EngineState>, url: String) {
@@ -320,17 +322,37 @@ mod tests {
     }
 
     #[test]
-    fn fetched_url_attachment_drops_credentials_and_query() {
-        let attachment = attachment_from_fetched_url(shale_providers::FetchedUrlContext {
-            url: "https://bucket.example.com/report?X-Amz-Signature=s3cr3t#token=fr4g".into(),
-            label: "bucket.example.com/report".into(),
-            content: "Body".into(),
-            size_bytes: 4,
-            truncated: false,
-        });
-        let path = attachment.path.unwrap();
-        // The composer picks the globe icon from this prefix.
-        assert!(path.starts_with("https://bucket.example.com/report"));
-        assert!(!path.contains("s3cr3t") && !path.contains("fr4g"), "{path}");
+    fn fetched_url_attachment_keeps_only_the_host() {
+        let cases = [
+            (
+                "https://bucket.example.com/report?X-Amz-Signature=s3cr3t#token=fr4g",
+                "bucket.example.com/report",
+                "bucket.example.com",
+            ),
+            // Secret calendar address: the secret and an email are in the path.
+            (
+                "https://calendar.example.com/ical/alice%40example.com/private-s3cr3t/basic.ics",
+                "calendar.example.com/ical/alice%40example…",
+                "calendar.example.com",
+            ),
+            // Short enough for the label to hold the whole link.
+            (
+                "https://files.example.com/s/s3cr3t/a.txt",
+                "files.example.com/s/s3cr3t/a.txt",
+                "files.example.com",
+            ),
+        ];
+        for (url, label, host) in cases {
+            let attachment = attachment_from_fetched_url(shale_providers::FetchedUrlContext {
+                url: url.into(),
+                label: label.into(),
+                content: "Body".into(),
+                size_bytes: 4,
+                truncated: false,
+            });
+            // The composer picks the globe icon from the `https://` prefix.
+            assert_eq!(attachment.path, Some(format!("https://{host}")));
+            assert_eq!(attachment.name, format!("{host}/…"));
+        }
     }
 }

@@ -3,15 +3,15 @@
 //! Exports contain conversation content only: they never include API keys or
 //! MCP secrets (those never enter the database), and Markdown omits attachment
 //! payloads, listing attachment names only. JSON includes attachment payloads
-//! but never where a file was stored locally, nor the credentials, query or
-//! fragment of a fetched URL.
+//! but never where a file was stored locally, and only the host of a fetched
+//! URL.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize, Serializer};
-use shale_core::mcp::redact_url;
-use shale_core::{Conversation, ConversationTree, Message, MessageStatus, Role};
+use shale_core::{Attachment, Conversation, ConversationTree, Message, MessageStatus, Role};
 
 use crate::error::{StoreError, StoreResult};
 use crate::importers::update_fence_state;
@@ -120,40 +120,35 @@ struct JsonExportRef<'a> {
     messages: Vec<PortableMessage<'a>>,
 }
 
-/// Serializes a message with every attachment `path` made safe to share.
+/// Returns `message` with the source of every attachment made safe to share.
 ///
-/// Conversations saved by older versions, or imported from their exports, can
-/// still hold absolute file paths and signed URLs, so the export cannot rely on
-/// ingestion having removed them.
+/// Conversations saved by older versions, and the exports they wrote, can still
+/// hold absolute file paths and secret URLs, so neither an export nor an import
+/// can rely on ingestion having removed them.
+pub(crate) fn redact_attachment_sources(message: &Message) -> Cow<'_, Message> {
+    if message
+        .attachments
+        .iter()
+        .all(Attachment::is_source_redacted)
+    {
+        return Cow::Borrowed(message);
+    }
+    // Attachment payloads can be large, so the copy is made only when needed.
+    let mut message = message.clone();
+    for attachment in &mut message.attachments {
+        attachment.redact_source();
+    }
+    Cow::Owned(message)
+}
+
+/// Serializes a message through [`redact_attachment_sources`], so that a copy
+/// lives only while this one message is written.
 struct PortableMessage<'a>(&'a Message);
 
 impl Serialize for PortableMessage<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let is_portable =
-            |path: &Option<String>| *path == portable_attachment_path(path.as_deref());
-        if self.0.attachments.iter().all(|a| is_portable(&a.path)) {
-            return self.0.serialize(serializer);
-        }
-        // Attachment payloads can be large, so the copy is made only when it is
-        // needed and lives only while this one message is written.
-        let mut message = self.0.clone();
-        for attachment in &mut message.attachments {
-            attachment.path = portable_attachment_path(attachment.path.as_deref());
-        }
-        message.serialize(serializer)
+        redact_attachment_sources(self.0).serialize(serializer)
     }
-}
-
-/// Returns the part of an attachment `path` that may leave this machine.
-///
-/// Only web URLs are kept, redacted. This is an allowlist because local paths
-/// take many forms (`/home/...`, `C:\...`, `\\server\share`, `file://...`), and
-/// the attachment name already identifies the file.
-fn portable_attachment_path(path: Option<&str>) -> Option<String> {
-    let path = path?.trim();
-    let (scheme, _) = path.split_once("://")?;
-    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
-        .then(|| redact_url(path))
 }
 
 #[derive(Deserialize)]
@@ -173,7 +168,7 @@ fn sorted_messages(tree: &ConversationTree) -> Vec<&Message> {
 /// Exports the full tree (every branch) as pretty-printed JSON.
 ///
 /// The output round-trips through [`parse_conversation_json`], except that local
-/// attachment paths are left out and attachment URLs are redacted.
+/// attachment paths are left out and attachment URLs are reduced to their host.
 pub fn export_conversation_json(tree: &ConversationTree) -> StoreResult<String> {
     let export = JsonExportRef {
         format: EXPORT_FORMAT,
@@ -540,7 +535,7 @@ fn write_message(
         let names: Vec<String> = msg
             .attachments
             .iter()
-            .map(|a| sanitize_markdown_heading(&a.name))
+            .map(|a| sanitize_markdown_heading(&a.redacted_name()))
             .collect();
         trailers.push(format!("_Attachments: {}_", names.join(", ")));
     }
