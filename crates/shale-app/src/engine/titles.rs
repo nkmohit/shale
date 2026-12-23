@@ -240,6 +240,7 @@ pub(super) fn maybe_spawn_background_auto_title(
 
     let target_model = mode.title_model_id(provider, &model_id).to_owned();
 
+    let deletion_count = state.deletion_count(conversation_id);
     Some(tokio::spawn(async move {
         // Brief non-blocking settle delay so the UI finishes rendering StreamFinished
         // and any immediate rename/delete/shutdown cancels before issuing an HTTP call.
@@ -249,6 +250,7 @@ pub(super) fn maybe_spawn_background_auto_title(
         }
         if state.shutdown.is_cancelled()
             || state.is_conversation_deleted(conversation_id)
+            || state.deletion_count(conversation_id) != deletion_count
             || state.is_manually_renamed(conversation_id)
         {
             return;
@@ -317,6 +319,7 @@ pub(super) fn maybe_spawn_background_auto_title(
 
         if state.shutdown.is_cancelled()
             || state.is_conversation_deleted(conversation_id)
+            || state.deletion_count(conversation_id) != deletion_count
             || state.is_manually_renamed(conversation_id)
         {
             return;
@@ -339,6 +342,7 @@ pub(super) fn maybe_spawn_background_auto_title(
             Ok(Ok(Some(conversation))) => {
                 if !state.is_manually_renamed(conversation_id)
                     && !state.is_conversation_deleted(conversation_id)
+                    && state.deletion_count(conversation_id) == deletion_count
                 {
                     state.update_cached_conversation(&conversation);
                     state.emit(CoreEvent::ConversationUpdated { conversation });

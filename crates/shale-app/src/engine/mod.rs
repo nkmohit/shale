@@ -482,6 +482,8 @@ struct EngineState {
     budget_alert_state: Mutex<BudgetAlertState>,
     active_cost_period: Mutex<CostPeriod>,
     cost_cache: Mutex<Option<CostSummaryCache>>,
+    /// Set once a failing cost summary was reported, until one succeeds again.
+    cost_failure_notified: AtomicBool,
     rss_bytes: Arc<AtomicU64>,
 }
 
@@ -574,6 +576,7 @@ impl ShaleEngine {
             budget_alert_state: Mutex::new(BudgetAlertState::default()),
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
             cost_cache: Mutex::new(None),
+            cost_failure_notified: AtomicBool::new(false),
             rss_bytes: Arc::clone(&rss_bytes),
         });
 

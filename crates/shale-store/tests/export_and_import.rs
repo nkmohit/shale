@@ -204,6 +204,16 @@ fn importing_an_old_json_export_drops_local_attachment_paths_and_url_secrets() {
     assert_eq!(report.messages_imported, 1);
     let stored = store.get_message(expected.id).unwrap();
     assert_eq!(stored.attachments, expected.attachments);
+
+    // The same holds for messages added to a conversation that is already stored.
+    let store = mem_store();
+    store.create_conversation(tree.conversation()).unwrap();
+    let report = store
+        .import_auto(old_export.as_str(), ImportOptions::default())
+        .unwrap();
+    assert_eq!(report.messages_merged, 1);
+    let stored = store.get_message(expected.id).unwrap();
+    assert_eq!(stored.attachments, expected.attachments);
 }
 
 fn chatgpt_msg(

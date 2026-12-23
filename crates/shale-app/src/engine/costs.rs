@@ -213,6 +213,7 @@ impl EngineState {
         }
         match res {
             Ok(Ok(Some((summary, monthly_summary)))) => {
+                self.cost_failure_notified.store(false, Ordering::Release);
                 if let Ok(mut guard) = self.cost_cache.lock() {
                     let mut summaries = HashMap::new();
                     summaries.insert(CostPeriod::ThisMonth, monthly_summary.clone());
@@ -238,12 +239,25 @@ impl EngineState {
                 }
             }
             Ok(Ok(None)) => {}
-            Ok(Err(err)) => {
-                tracing::warn!(error = %err, "failed to compute cost summary");
-            }
+            Ok(Err(err)) => self.report_cost_summary_failure(&err),
             Err(err) => {
                 tracing::error!(error = %err, "blocking task panicked while computing cost summary");
             }
+        }
+    }
+
+    /// Tells the user that usage totals and the budget check are not working.
+    ///
+    /// The summary is recomputed after every turn while it keeps failing, so only the
+    /// first failure since the last success is shown.
+    pub(super) fn report_cost_summary_failure(&self, err: &shale_store::StoreError) {
+        tracing::warn!(error = %err, "failed to compute cost summary");
+        if !self.cost_failure_notified.swap(true, Ordering::AcqRel) {
+            self.notify(
+                NotificationLevel::Error,
+                "Usage & Cost Unavailable",
+                format!("Could not compute usage totals, so budget limits are not checked: {err}"),
+            );
         }
     }
 

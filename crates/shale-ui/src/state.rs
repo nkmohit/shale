@@ -1040,6 +1040,8 @@ pub struct CoreEventEffect {
     /// the composer (whose text only the view can read) is still empty.
     pub restore_failed_send: Option<u64>,
     pub open_quick_ask: bool,
+    /// The open conversation changed in storage and must be loaded again.
+    pub reload_conversation: Option<ConversationId>,
     /// Send [`ShaleUiState::repeat_global_search`], whose results can now be complete.
     pub repeat_global_search: bool,
     /// Text the composer must show because the event ended Edit & Branch mode. The matching
@@ -4670,6 +4672,13 @@ impl ShaleUiState {
                     Some((source_app, mcp_servers_imported, providers_imported));
             }
             CoreEvent::ImportCompleted { summary } => {
+                // The engine follows only the newest selection, so a reload must not
+                // replace a chat that was just clicked or is being created.
+                let creating = self.pending_create_request_id.is_some();
+                effect.reload_conversation = self
+                    .pending_conversation_id
+                    .or_else(|| self.active_tree.as_ref().map(|t| t.conversation().id))
+                    .filter(|id| !creating && summary.merged_conversations.contains(id));
                 self.last_import_summary = Some(summary);
             }
             CoreEvent::DatabaseRestoreChanged { prepared } => {

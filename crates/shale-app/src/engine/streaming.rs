@@ -9,7 +9,7 @@ use shale_core::{
     move_text_to_reasoning,
 };
 use shale_providers::CoalescedStream;
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::mcp::upsert_tool_call_record;
@@ -77,6 +77,11 @@ pub(super) struct StreamRegistry {
     pub(super) active: HashMap<ConversationId, ActiveStream>,
     pub(super) last_terminal: HashMap<ConversationId, TerminalStreamSnapshot>,
     pub(super) deleted_conversations: HashSet<ConversationId>,
+    /// How often each conversation was deleted, see [`EngineState::deletion_count`].
+    deletion_counts: HashMap<ConversationId, u64>,
+    /// Replies of deleted conversations whose stream did not stop in time. Their late events
+    /// must not reach the conversation, not even after it was imported again.
+    abandoned_replies: HashSet<MessageId>,
     next_terminal_seq: u64,
     next_run: u64,
 }
@@ -87,6 +92,8 @@ impl StreamRegistry {
             active: HashMap::new(),
             last_terminal: HashMap::new(),
             deleted_conversations: HashSet::new(),
+            deletion_counts: HashMap::new(),
+            abandoned_replies: HashSet::new(),
             next_terminal_seq: 0,
             next_run: 0,
         }
@@ -274,6 +281,7 @@ impl EngineState {
             };
             if mark_deleted {
                 reg.deleted_conversations.insert(conversation_id);
+                *reg.deletion_counts.entry(conversation_id).or_insert(0) += 1;
                 reg.last_terminal.remove(&conversation_id);
             }
             match reg.active.get(&conversation_id) {
@@ -300,8 +308,70 @@ impl EngineState {
                     message_id = %mid,
                     "timed out waiting for superseded stream to finish draining"
                 );
+                if mark_deleted && let Ok(mut reg) = self.streams.lock() {
+                    reg.abandoned_replies.insert(mid);
+                }
                 self.remove_active_stream(conversation_id, run);
             }
+        }
+    }
+
+    /// Number of times the conversation was deleted in this session.
+    ///
+    /// An import can store a deleted conversation again under the same ID, which clears its
+    /// deletion mark. A background task that outlives a deletion therefore compares this
+    /// count with the one at its start, so that it does not write to the imported copy.
+    pub(super) fn deletion_count(&self, conversation_id: ConversationId) -> u64 {
+        self.streams.lock().map_or(0, |reg| {
+            reg.deletion_counts
+                .get(&conversation_id)
+                .copied()
+                .unwrap_or(0)
+        })
+    }
+
+    /// Clears the deletion mark of every conversation that an import has stored again.
+    /// Until then the conversation is listed but cannot be opened. Call this before the
+    /// new list is emitted.
+    ///
+    /// Each check runs on the conversation's command lane. A deletion in progress has then
+    /// finished, so a row that still exists was stored after it, and
+    /// [`CoreEvent::ConversationDeleted`] cannot follow the new list and hide the chat.
+    pub(super) async fn clear_deletion_marks_of_stored_conversations(self: &Arc<Self>) {
+        let marked: Vec<ConversationId> = self.streams.lock().map_or_else(
+            |_| Vec::new(),
+            |reg| reg.deleted_conversations.iter().copied().collect(),
+        );
+        let checks: Vec<_> = marked
+            .into_iter()
+            .map(|conversation_id| {
+                let (done_tx, done_rx) = oneshot::channel();
+                let state = Arc::clone(self);
+                self.enqueue_conversation_task(conversation_id, async move {
+                    let store = Arc::clone(&state.store);
+                    let stored = tokio::task::spawn_blocking(move || {
+                        store.get_conversation(conversation_id)
+                    })
+                    .await;
+                    match stored {
+                        Ok(Ok(_)) => state.clear_conversation_deleted(conversation_id),
+                        Ok(Err(shale_store::StoreError::NotFound { .. })) => {}
+                        Ok(Err(err)) => state.report_persistence_error(
+                            "Failed to check for an imported conversation",
+                            err,
+                        ),
+                        Err(err) => {
+                            tracing::error!(error = %err, "imported conversation check panicked");
+                        }
+                    }
+                    let _ = done_tx.send(());
+                });
+                done_rx
+            })
+            .collect();
+        for check in checks {
+            // An error means that the engine is shutting down.
+            let _ = check.await;
         }
     }
 
@@ -330,6 +400,7 @@ impl EngineState {
             {
                 reg.last_terminal.remove(&conversation_id);
             }
+            reg.abandoned_replies.remove(&message.id);
             let entry = ActiveStream {
                 run,
                 message_id: message.id,
@@ -399,7 +470,9 @@ impl EngineState {
         let Ok(mut reg) = self.streams.lock() else {
             return false;
         };
-        if reg.deleted_conversations.contains(&conversation_id) {
+        if reg.deleted_conversations.contains(&conversation_id)
+            || reg.abandoned_replies.contains(&message_id)
+        {
             return false;
         }
         if let Some(active) = reg.active.get_mut(&conversation_id)
@@ -474,7 +547,9 @@ impl EngineState {
         let Ok(mut reg) = self.streams.lock() else {
             return false;
         };
-        if reg.deleted_conversations.contains(&conversation_id) {
+        if reg.deleted_conversations.contains(&conversation_id)
+            || reg.abandoned_replies.contains(&message_id)
+        {
             return false;
         }
         if let Some(active) = reg.active.get_mut(&conversation_id)
