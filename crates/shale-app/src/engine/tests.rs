@@ -1,6 +1,6 @@
 use super::conversations::{
     handle_create_conversation, handle_delete_message, handle_fork_conversation,
-    handle_select_conversation,
+    handle_select_conversation, handle_switch_branch,
 };
 use super::import_export::resolve_export_path;
 use super::providers::{ProviderCacheKey, resolve_preset_for_config, select_provider_config};
@@ -654,6 +654,45 @@ async fn deleting_from_an_uncached_conversation_outdates_trees_read_before() {
     );
 }
 
+#[tokio::test]
+async fn a_message_sent_during_a_deletion_replies_to_the_surviving_branch() {
+    let (state, mut event_rx) = test_engine_state();
+    let (conv_id, _, [first, second]) = seed_two_answers(&state);
+    // Both commands wait on the conversation's lane, in the order the user gave them.
+    let (deleting, sending) = (Arc::clone(&state), Arc::clone(&state));
+    state.enqueue_conversation_task(conv_id, async move {
+        handle_delete_message(&deleting, conv_id, second).await;
+    });
+    state.enqueue_conversation_task(conv_id, async move {
+        let request = SendMessageParams {
+            conversation_id: conv_id,
+            parent_id: None,
+            content: "My next question".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::Anthropic,
+            model_id: "mock-model".into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        };
+        handle_send_message(&sending, request).await;
+    });
+
+    let added = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let CoreEvent::MessageAdded { message, .. } =
+                event_rx.recv().await.expect("engine event")
+            {
+                break message;
+            }
+        }
+    })
+    .await
+    .expect("the message must be stored");
+    assert_eq!(added.content, "My next question");
+    assert_eq!(added.parent_id, Some(first));
+}
+
 const SECRET_PROMPT: &str = "sk-zebra1234567890credential";
 
 /// A conversation titled `title` with a secret prompt, its answer, and a second root prompt.
@@ -774,6 +813,88 @@ async fn deleting_a_source_message_replaces_a_model_written_title_and_blocks_a_l
     // A title request that was still running when its source was deleted.
     persist_refined_title(&state, conv_id, "Zebra Credential".into(), answer).await;
     assert_eq!(stored_title(&state, conv_id), "Plan a garden");
+}
+
+/// With no cached tree, a branch switch reads SQLite while a stream may be checkpointing. The
+/// read must wait for that checkpoint, and must cache only persisted text so that the next
+/// checkpoint appends to the right place.
+#[tokio::test]
+async fn switch_branch_on_cache_miss_waits_for_stream_checkpoint_and_caches_persisted_text() {
+    let (state, mut event_rx) = test_engine_state();
+    let conv = Conversation::new("Cache miss switch");
+    let conv_id = conv.id;
+    state.store.create_conversation(&conv).expect("create conv");
+    let user = Message::user(conv_id, None, "Hello");
+    state.store.insert_message(&user).expect("insert user");
+    let reply = |status| {
+        Message::assistant(
+            conv_id,
+            Some(user.id),
+            ProviderKind::OpenAiCompatible,
+            "gpt-4.1",
+            "",
+            status,
+        )
+    };
+    let old = reply(MessageStatus::Complete);
+    let live = reply(MessageStatus::Streaming);
+    state.store.insert_message(&old).expect("insert old");
+    state.store.insert_message(&live).expect("insert live");
+    state
+        .store
+        .set_active_leaf(conv_id, Some(live.id))
+        .expect("set leaf");
+
+    let persist_lock = Arc::new(AsyncMutex::new(()));
+    let cancel = CancellationToken::new();
+    let (done_tx, _done_rx) = watch::channel(false);
+    state.register_conversation_stream(
+        conv_id,
+        live.id,
+        cancel.clone(),
+        done_tx,
+        Arc::new(AtomicBool::new(false)),
+        Arc::clone(&persist_lock),
+    );
+    state.record_stream_delta_and_emit(conv_id, live.id, "saved".into(), None);
+
+    // Start the switch in the middle of a checkpoint that has not reached SQLite yet.
+    let checkpoint = persist_lock.lock().await;
+    let switching_state = Arc::clone(&state);
+    let switch = tokio::spawn(async move {
+        handle_switch_branch(&switching_state, conv_id, live.id, -1).await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !switch.is_finished(),
+        "the switch must wait for the checkpoint"
+    );
+    state
+        .store
+        .append_message_content(live.id, "saved", None)
+        .expect("checkpoint");
+    state.mark_stream_persisted(conv_id, live.id, "saved".len(), 0);
+    state.append_cached_message_content(conv_id, live.id, "saved", None);
+    state.record_stream_delta_and_emit(conv_id, live.id, " buffered".into(), None);
+    drop(checkpoint);
+    switch.await.expect("switch task");
+
+    assert!(!cancel.is_cancelled());
+    let cached = state.cached_tree_clone(conv_id).expect("tree is cached");
+    assert_eq!(cached.conversation().active_leaf, Some(old.id));
+    assert_eq!(cached.get(live.id).expect("live").content, "saved");
+
+    let emitted = std::iter::from_fn(|| event_rx.try_recv().ok())
+        .find_map(|event| match event {
+            CoreEvent::ConversationLoaded { tree } => Some(tree),
+            _ => None,
+        })
+        .expect("ConversationLoaded emitted");
+    assert_eq!(emitted.conversation().active_leaf, Some(old.id));
+    assert_eq!(
+        emitted.get(live.id).expect("live").content,
+        "saved buffered"
+    );
 }
 
 #[test]

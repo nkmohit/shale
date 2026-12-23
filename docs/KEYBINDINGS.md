@@ -17,7 +17,7 @@ Shale is keyboard-first: every panel, mode, preset, search view, and streaming c
 | Open Settings | `⌘,` | `Ctrl+,` | `OpenSettings` | Opens the Settings workspace (Providers, MCP, Appearance, Presets, Keybindings, Usage & Cost, Data) |
 | Toggle Sidebar | `⌘B` | `Ctrl+B` | `ToggleSidebar` | Shows or collapses the left conversation sidebar |
 | Toggle Inspector | `⌘I` | `Ctrl+I` | `ToggleInspector` | Shows or hides the right Inspector (parameters, usage, MCP, branch map) |
-| Edit & branch last prompt | `⌘E` | `Ctrl+E` | `EditAndBranch` | Loads the latest user message into the composer to create a non-destructive sibling branch (`AppCommand::EditAndBranch`); press `Esc` to cancel |
+| Edit & branch last prompt | `⌘E` | `Ctrl+E` | `EditAndBranch` | Loads the latest user message and its attachments into the composer to create a non-destructive sibling branch (`AppCommand::EditAndBranch`); press `Esc` to cancel. Any unsent draft is set aside and comes back after you cancel or send |
 | Toggle theme | `⌘⇧T` | `Ctrl+Shift+T` | `ToggleTheme` | Toggles between Dark and Light color themes |
 | Toggle performance chip | `⌘⇧P` | `Ctrl+Shift+P` | `TogglePerfChip` | Shows or hides the live RSS & FPS indicator in the title bar |
 | Dismiss overlay / cancel edit | `Esc` | `Esc` | `DismissOverlay` | Closes Command Palette, Global Search, In-Chat Find, Quick Ask, or cancels active Edit & Branch mode |
@@ -84,7 +84,7 @@ Built-in presets map to `hotkey_slot` slots `1`–`5`, and custom presets can bi
 | Next / previous find match | `↵` / `⇧↵` | `Enter` / `Shift+Enter` | In-chat find bar (`⌘F` / `Ctrl+F`) |
 | Close overlay / find bar | `Esc` | `Esc` | Closes Command Palette, Global Search, In-Chat Find, Quick Ask, or cancels Edit & Branch |
 
-**Branch navigation:** Click the `< 2/3 >` sibling controls on any branched message (`AppCommand::SwitchBranch`, `O(siblings + depth)`) or click any node in the Inspector's **Branch Map** (`AppCommand::SelectBranchNode`, `O(depth)`) to jump between branches in microseconds.
+**Branch navigation:** Click the `< 2/3 >` sibling controls on any branched message (`AppCommand::SwitchBranch`, `O(siblings + depth)`) or click any node in the Inspector's **Branch Map** (`AppCommand::SelectBranchNode`, `O(depth)`) to jump between branches in microseconds. A reply that is still streaming keeps running when you navigate away: the sibling counter shows `generating…` (or `approval needed`), and Stop still ends it.
 
 **Deleting a message or branch:** Right-click a message (or press `Shift+F10` while focus is inside it) and choose **Delete message…**, then confirm above the composer; `Esc` cancels. The message and every reply below it are removed permanently (`AppCommand::DeleteMessage`), while sibling branches are kept.
 

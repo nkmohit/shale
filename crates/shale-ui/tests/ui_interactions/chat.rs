@@ -1123,6 +1123,58 @@ fn streaming_caret_appears_during_active_streaming_and_clears_on_complete(cx: &m
 }
 
 #[gpui_kit::test]
+fn composer_followup_during_compaction_defers_parent_resolution_to_engine(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    let conv = shale_core::Conversation::new("Compacting Thread");
+    let conv_id = conv.id;
+    let u1 = shale_core::Message::user(conv_id, None, "Long earlier prompt");
+    let a1 = shale_core::Message::assistant(
+        conv_id,
+        Some(u1.id),
+        shale_core::ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "Long earlier reply",
+        shale_core::MessageStatus::Complete,
+    );
+    let tree = shale_core::ConversationTree::from_messages(conv, vec![u1, a1.clone()])
+        .expect("build conversation tree");
+    state.active_tree = Some(tree);
+    state.rebuild_active_path_cache();
+    state.begin_compaction(conv_id);
+
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| {
+            s.set_value("Follow-up sent while compacting", window, cx);
+        });
+        window.render_frame(cx);
+        commands.lock().unwrap().clear();
+
+        window.click("composer-send-btn", cx);
+        let emitted: Vec<AppCommand> = commands.lock().unwrap().drain(..).collect();
+        assert_eq!(emitted.len(), 1);
+        assert!(
+            matches!(
+                &emitted[0],
+                AppCommand::SendMessage {
+                    conversation_id,
+                    parent_id: None,
+                    content,
+                    ..
+                } if *conversation_id == conv_id && content == "Follow-up sent while compacting"
+            ),
+            "ordinary composer follow-ups must defer parent_id (None) to the engine instead of snapshotting pre-compaction leaf {:?}, got {:?}",
+            a1.id,
+            emitted[0]
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn active_citation_eviction_remeasures_both_evicted_and_incoming_scroller_rows(
     cx: &mut TestAppContext,
 ) {
@@ -1168,6 +1220,7 @@ fn active_citation_eviction_remeasures_both_evicted_and_incoming_scroller_rows(
             .map(|c_ix| shale_core::KnowledgeCitation {
                 citation_index: c_ix,
                 folder_id: "docs".into(),
+                folder_name: "docs".into(),
                 relative_path: format!("notes/source-{ix}-{c_ix}.md"),
                 start_line: 10 * c_ix,
                 end_line: 10 * c_ix + 12,
@@ -1251,6 +1304,7 @@ fn active_citation_eviction_remeasures_both_evicted_and_incoming_scroller_rows(
                         citations: vec![shale_core::KnowledgeCitation {
                             citation_index: 1,
                             folder_id: "docs".into(),
+                            folder_name: "docs".into(),
                             relative_path: "notes/incoming-257.md".into(),
                             start_line: 1,
                             end_line: 20,
@@ -1419,29 +1473,19 @@ fn message_context_menu_deletes_only_after_confirmation(cx: &mut TestAppContext)
             .collect();
         assert_eq!(deleted, vec![(conv_id, second)]);
 
-        // Until the engine answers, sending would reply to a message that is about to go. The
-        // draft has to stay in the composer instead of being cleared and then rejected.
+        // An ordinary message does not name its parent: it waits behind the deletion in the
+        // engine and then replies to the branch that is left.
         let composer = view.read(cx).composer_input().clone();
         composer.update(cx, |input, cx| {
-            input.set_value("My next question", window, cx)
+            input.set_value("My next question", window, cx);
         });
-        let sent = || {
-            commands
-                .lock()
-                .unwrap()
-                .iter()
-                .filter_map(|c| match c {
-                    AppCommand::SendMessage {
-                        parent_id, content, ..
-                    } => Some((*parent_id, content.clone())),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
         window.render_frame(cx);
         window.click("composer-send-btn", cx);
-        assert!(sent().is_empty());
-        assert_eq!(composer.read(cx).value().as_ref(), "My next question");
+        assert!(matches!(
+            commands.lock().unwrap().last(),
+            Some(AppCommand::SendMessage { parent_id: None, content, .. })
+                if content == "My next question"
+        ));
 
         // The row waits for the engine, then the sibling branch takes its place.
         assert_eq!(window.find("branch-counter").label(), Some("2/2"));
@@ -1466,17 +1510,14 @@ fn message_context_menu_deletes_only_after_confirmation(cx: &mut TestAppContext)
             .collect();
         assert_eq!(path, vec![prompt_id, first]);
         assert!(window.try_find("branch-counter").is_none());
-
-        // The same draft now goes out below the surviving branch.
-        window.click("composer-send-btn", cx);
-        assert_eq!(sent(), vec![(Some(first), "My next question".to_owned())]);
-        assert!(composer.read(cx).value().is_empty());
     })
     .unwrap();
 }
 
 #[gpui_kit::test]
-fn deleting_the_message_being_edited_ends_the_edit_and_keeps_the_text(cx: &mut TestAppContext) {
+fn deleting_the_message_being_edited_holds_the_edit_and_restores_the_draft(
+    cx: &mut TestAppContext,
+) {
     let mut state = shale_ui::ShaleUiState::default();
     let mut tree = ConversationTree::new(Conversation::new("Delete while editing"));
     let conv_id = tree.conversation().id;
@@ -1491,13 +1532,27 @@ fn deleting_the_message_being_edited_ends_the_edit_and_keeps_the_text(cx: &mut T
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |input, cx| {
+            input.set_value("Unsent draft", window, cx);
+        });
         window.hover(("msg-row", 1usize), cx);
         window.click(("msg-edit-branch", 1usize), cx);
         assert_eq!(view.read(cx).state().editing_message_id, Some(edited));
-        let composer = view.read(cx).composer_input().clone();
         composer.update(cx, |input, cx| {
             input.set_value("Reworked prompt", window, cx);
         });
+
+        // Submitting while the deletion is unanswered would lose the text with the message.
+        view.update(cx, |view, _| {
+            view.state_mut().deleting_messages.insert((conv_id, edited));
+        });
+        commands.lock().unwrap().clear();
+        window.render_frame(cx);
+        window.click("composer-send-btn", cx);
+        assert!(commands.lock().unwrap().is_empty());
+        assert_eq!(view.read(cx).state().editing_message_id, Some(edited));
+        assert_eq!(composer.read(cx).value().as_ref(), "Reworked prompt");
 
         view.update(cx, |view, cx| {
             view.apply_core_event(
@@ -1511,18 +1566,9 @@ fn deleting_the_message_being_edited_ends_the_edit_and_keeps_the_text(cx: &mut T
             );
         });
         window.render_frame(cx);
+        // The edit is over, and the draft that it had replaced is back.
         assert_eq!(view.read(cx).state().editing_message_id, None);
-        assert_eq!(composer.read(cx).value().as_ref(), "Reworked prompt");
-
-        // The text is now an ordinary draft, not an edit of a message that is gone.
-        commands.lock().unwrap().clear();
-        window.click("composer-send-btn", cx);
-        let commands = commands.lock().unwrap();
-        assert!(matches!(
-            commands.as_slice(),
-            [AppCommand::SendMessage { parent_id, content, .. }]
-                if *parent_id == Some(kept) && content == "Reworked prompt"
-        ));
+        assert_eq!(composer.read(cx).value().as_ref(), "Unsent draft");
     })
     .unwrap();
 }
@@ -1652,4 +1698,106 @@ fn message_header_timestamps_render_in_local_timezone_and_preserve_utc(cx: &mut 
         assert!(window.try_find("msg-timestamp-2").is_none());
     })
     .unwrap();
+}
+
+/// Builds a prompt with a finished reply (viewed) and a regenerated sibling still streaming.
+fn viewing_old_reply_while_sibling_streams() -> (
+    shale_ui::ShaleUiState,
+    shale_core::ConversationId,
+    shale_core::MessageId,
+    shale_core::MessageId,
+) {
+    let conv = Conversation::new("Compare replies");
+    let conv_id = conv.id;
+    let mut tree = ConversationTree::new(conv);
+    let prompt_id = tree
+        .insert_message(Message::user(conv_id, None, "Explain ownership"))
+        .expect("insert prompt");
+    let mut insert_reply = |text: &str, status| {
+        tree.insert_message(Message::assistant(
+            conv_id,
+            Some(prompt_id),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            text,
+            status,
+        ))
+        .expect("insert reply")
+    };
+    let old_id = insert_reply("Old answer", MessageStatus::Complete);
+    let live_id = insert_reply("New ans", MessageStatus::Streaming);
+    tree.switch_to_branch(old_id).expect("view old reply");
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(tree);
+    (state, conv_id, old_id, live_id)
+}
+
+#[gpui_kit::test]
+fn sibling_counter_marks_reply_generating_on_another_branch(cx: &mut TestAppContext) {
+    let (state, conv_id, _, live_id) = viewing_old_reply_while_sibling_streams();
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("branch-counter").label(), Some("1/2"));
+        assert_eq!(
+            window.find("branch-generating").label(),
+            Some("generating…")
+        );
+        assert_eq!(
+            window.find("composer-stop-btn").label(),
+            Some("Stop generation"),
+            "Stop must stay reachable while another branch generates"
+        );
+
+        // On the streaming branch the message itself shows progress, so the marker goes away.
+        window.click("branch-next", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("branch-counter").label(), Some("2/2"));
+        assert!(window.try_find("branch-generating").is_none());
+
+        window.click("branch-prev", cx);
+        window.render_frame(cx);
+        view.update(cx, |root, cx| {
+            root.apply_core_event(
+                CoreEvent::ToolApprovalRequested {
+                    conversation_id: conv_id,
+                    message_id: live_id,
+                    tool_call: ToolCallRecord::pending("fs", "read", serde_json::json!({})),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("branch-generating").label(),
+            Some("approval needed")
+        );
+
+        window.click("composer-stop-btn", cx);
+        view.update(cx, |root, cx| {
+            root.apply_core_event(
+                CoreEvent::StreamFinished {
+                    conversation_id: conv_id,
+                    message_id: live_id,
+                    usage: None,
+                    latency: None,
+                    status: MessageStatus::Cancelled,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("branch-generating").is_none());
+        assert!(window.try_find("composer-stop-btn").is_none());
+    })
+    .unwrap();
+
+    assert!(commands.lock().unwrap().iter().any(|cmd| matches!(
+        cmd,
+        AppCommand::StopGeneration { conversation_id, message_id }
+            if *conversation_id == conv_id && *message_id == Some(live_id)
+    )));
 }
