@@ -107,6 +107,9 @@ const PREFERENCES_SETTING_KEY: &str = "ui.preferences.v1";
 const DEFAULT_KNOWLEDGE_TOP_K: usize = 6;
 
 /// Maximum character budget for formatted local knowledge citations injected into system context.
+///
+/// The store places the closest neural match by this size: lower
+/// `PROMPT_PASSAGE_CHARS` in `shale-store` too if this gets smaller.
 const DEFAULT_KNOWLEDGE_CONTEXT_CHARS: usize = 8_000;
 
 /// Shown when a tool call is cut off by the output token limit and is not run.
