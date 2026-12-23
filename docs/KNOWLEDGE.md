@@ -164,7 +164,9 @@ For paraphrased queries that share no surface tokens with target passages (such 
                   score = 0.45 * rrf(fts_rank) + 0.40 * rrf(hashed_rank)     (chunk has no such vector yet)
    Lexical mode:  score = 0.60 * rrf(fts_rank) + 0.40 * rrf(hashed_rank)
    ```
-   Neural and feature-hashed cosines are on different scales, so they are never ranked in the same list. A chunk joins its similarity list when its cosine is above `0.05`. Raw cosine is not part of the score: neighbouring RRF ranks differ by less than `0.0003`, so any added cosine term would decide the order on its own. Results are sorted by descending `score`; exact ties are broken by similarity source, then cosine, then `(relative_path, start_line)`. The list is truncated to `top_k`.
+   In semantic mode the two terms are added only for a chunk with a *distinctive* match: a `snake_case` or `camelCase` name from the query, a query word that at most one in 50 enabled chunks contains (never fewer than 2 or more than 100 chunks), or all query words when equally few chunks contain them all. Every other chunk only shares common words with the query and scores the larger of its two terms, so it cannot outrank the best neural match. Rarity is counted in the index, so this does not depend on the language.
+
+   Neural and feature-hashed cosines are on different scales, so they are never ranked in the same list. A chunk joins its similarity list when its cosine is above `0.05`. Raw cosine is not part of the score: neighbouring RRF ranks differ by less than `0.0003`, so any added cosine term would decide the order on its own. Results are sorted by descending `score`; exact ties are broken by similarity source, then cosine, then `(relative_path, start_line)`. The list is truncated to `top_k`. In semantic mode, if that would cut the chunk with the highest neural cosine (`>= 0.25`), it takes the last place.
 
 ---
 

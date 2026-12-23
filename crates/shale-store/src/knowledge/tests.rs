@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 
 use tempfile::tempdir;
@@ -29,9 +29,15 @@ fn candidate(
 }
 
 /// Fuses `chunks` in semantic mode and returns `(path, score)`, best first.
+/// Every BM25 hit counts as a distinctive match.
 fn fuse_semantic(chunks: Vec<CandidateChunk>) -> Vec<(String, f32)> {
     let candidates: HashMap<i64, CandidateChunk> = (1_i64..).zip(chunks).collect();
-    fuse_candidates(candidates, true)
+    let distinctive_rowids: HashSet<i64> = candidates
+        .iter()
+        .filter(|(_, chunk)| chunk.fts_rank.is_some())
+        .map(|(&rowid, _)| rowid)
+        .collect();
+    fuse_candidates(candidates, true, &distinctive_rowids)
         .into_iter()
         .map(|(score, chunk)| (chunk.relative_path, score))
         .collect()

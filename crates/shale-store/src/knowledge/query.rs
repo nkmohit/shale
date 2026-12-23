@@ -10,6 +10,7 @@ use crate::search::sanitize_fts_query;
 use super::embeddings::{
     cosine_similarity_f32_le, cosine_similarity_quantized, embed_text, normalize_f32_vector,
 };
+use super::evidence::distinctive_match_rowids;
 use super::retrieval::{
     CandidateChunk, FtsHitRow, count_eligible_chunks, count_eligible_semantic_chunks,
     extract_cjk_query_terms, extract_lexical_evidence_terms, fetch_chunks_by_rowids,
@@ -375,8 +376,19 @@ impl Store {
             }
 
             // Stage 3: Weighted Reciprocal Rank Fusion.
-            let mut scored = fuse_candidates(candidates, active_semantic.is_some());
-            scored.truncate(top_k);
+            let distinctive_rowids = if active_semantic.is_some() && !fts_order.is_empty() {
+                distinctive_match_rowids(
+                    conn,
+                    query,
+                    strict_fts.as_deref(),
+                    filtered_folders.as_deref(),
+                )?
+            } else {
+                HashSet::new()
+            };
+            let mut scored =
+                fuse_candidates(candidates, active_semantic.is_some(), &distinctive_rowids);
+            truncate_keeping_best_semantic_match(&mut scored, top_k);
 
             let passages = scored
                 .into_iter()
@@ -441,9 +453,15 @@ fn similarity_ranks(
 /// Raw cosine must never be added to the score: neighbouring RRF ranks differ
 /// by less than 0.0003, so even a small multiple of a cosine would decide the
 /// order on its own. It only breaks exact score ties.
+///
+/// In semantic mode only the chunks in `distinctive_rowids` add up their BM25
+/// and similarity terms. Any other chunk shares just common words with the
+/// query and gets the better of the two terms. Because the neural weight is the
+/// larger one, no number of such chunks can outrank the best neural match.
 pub(super) fn fuse_candidates(
     candidates: HashMap<i64, CandidateChunk>,
     semantic_active: bool,
+    distinctive_rowids: &HashSet<i64>,
 ) -> Vec<(f32, CandidateChunk)> {
     let fts_weight = if semantic_active {
         SEMANTIC_MODE_FTS_WEIGHT
@@ -466,8 +484,13 @@ pub(super) fn fuse_candidates(
             if cand.fts_rank.is_none() && cand.cosine_sim < min_similarity {
                 return None;
             }
-            let score = fts_weight * reciprocal_rank(cand.fts_rank)
-                + similarity_weight * reciprocal_rank(ranks.get(&rowid).copied());
+            let fts_term = fts_weight * reciprocal_rank(cand.fts_rank);
+            let similarity_term = similarity_weight * reciprocal_rank(ranks.get(&rowid).copied());
+            let score = if !semantic_active || distinctive_rowids.contains(&rowid) {
+                fts_term + similarity_term
+            } else {
+                fts_term.max(similarity_term)
+            };
             Some((score, cand))
         })
         .collect();
@@ -483,4 +506,28 @@ pub(super) fn fuse_candidates(
             .then_with(|| a.start_line.cmp(&b.start_line))
     });
     scored
+}
+
+/// Cuts `scored` to `top_k`, giving the last place to the closest neural match
+/// if it would be cut.
+///
+/// Many chunks can contain a name or rare word from the query and rightly rank
+/// first, but together they must not hide the best answer by meaning.
+fn truncate_keeping_best_semantic_match(scored: &mut Vec<(f32, CandidateChunk)>, top_k: usize) {
+    let best_match = scored
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, cand))| cand.is_semantic && cand.cosine_sim >= MIN_SEMANTIC_SIMILARITY)
+        // `max_by` returns the last of equal items, so search from the end to
+        // prefer the better-ranked chunk.
+        .rev()
+        .max_by(|(_, (_, a)), (_, (_, b))| a.cosine_sim.total_cmp(&b.cosine_sim))
+        .map(|(index, _)| index);
+    if let Some(index) = best_match
+        && top_k >= 2
+        && index >= top_k
+    {
+        scored.swap(top_k - 1, index);
+    }
+    scored.truncate(top_k);
 }

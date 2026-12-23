@@ -29,6 +29,7 @@ use crate::repo::from_micros;
 mod chunking;
 mod citations;
 mod embeddings;
+mod evidence;
 mod indexing;
 mod ingestion;
 mod query;
@@ -103,6 +104,13 @@ const SEMANTIC_WEIGHT: f32 = 0.55;
 const HASHED_WEIGHT: f32 = 0.40;
 /// Cosine similarity a candidate must exceed to appear in a similarity list.
 const MIN_RANKED_SIMILARITY: f32 = 0.05;
+/// In semantic mode a query word is rare, and so counts as strong evidence, when
+/// at most one in this many enabled chunks contains it.
+const RARE_MATCH_DIVISOR: i64 = 50;
+/// Chunks that may share a rare word in a small knowledge base.
+const MIN_RARE_MATCHES: i64 = 2;
+/// Chunks that may share a rare word in a large knowledge base.
+const MAX_RARE_MATCHES: i64 = 100;
 /// Minimum cosine similarity required for a pure lexical-vector (non-FTS5) hit.
 const MIN_VECTOR_SIMILARITY: f32 = 0.20;
 /// Minimum cosine similarity required for a pure neural-semantic (non-FTS5) hit.

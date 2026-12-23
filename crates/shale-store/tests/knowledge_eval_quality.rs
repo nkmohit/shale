@@ -4,7 +4,9 @@
 //! rejection, and p95 latency across 6 query categories:
 //! exact keyword, code identifier, conceptual, paraphrased, multilingual/CJK,
 //! and negative (no relevant document). A second corpus measures exact code
-//! identifier lookups against semantically close prose distractors (#458).
+//! identifier lookups against semantically close prose distractors (#458). Further
+//! small corpora check that chunks sharing only common words with a query do not
+//! displace the best match by meaning, in several languages.
 
 use std::fs;
 use std::sync::Arc;
@@ -650,4 +652,178 @@ fn exact_identifier_queries_outrank_semantically_close_distractors() {
             summary.mrr
         );
     }
+}
+
+/// Embeds each document with a chosen cosine to the query, so that a test can
+/// give unrelated chunks the non-zero similarity real models give them.
+struct ChosenCosineEmbedder(Vec<(String, f32)>);
+
+impl KnowledgeEmbedder for ChosenCosineEmbedder {
+    fn model_id(&self) -> &str {
+        "eval-chosen-cosine-2d"
+    }
+
+    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
+        let embed = |text: &&str| {
+            let document = self.0.iter().find(|(content, _)| text.contains(content));
+            // Anything that is not a document is the query itself.
+            let cosine = document.map_or(1.0, |&(_, cosine)| cosine);
+            vec![cosine, (1.0 - cosine * cosine).sqrt()]
+        };
+        Ok(texts.iter().map(embed).collect())
+    }
+}
+
+/// `top_k` of the app's own knowledge queries.
+const APP_TOP_K: usize = 6;
+
+/// Paths of the app's results in semantic mode, best first, for `query` over
+/// `documents` given as `(path, content, cosine to the query)`.
+fn ranked_paths(query: &str, documents: &[(String, String, f32)]) -> Vec<String> {
+    let dir = TempDir::new().expect("tempdir");
+    let files: Vec<(&str, &str)> = documents
+        .iter()
+        .map(|(path, content, _)| (path.as_str(), content.as_str()))
+        .collect();
+    write_corpus(dir.path(), &files);
+    let embedder = ChosenCosineEmbedder(
+        documents
+            .iter()
+            .map(|(_, content, cosine)| (content.clone(), *cosine))
+            .collect(),
+    );
+
+    let store = Store::open_in_memory(Arc::new(MemorySecretStore::new())).expect("in-memory store");
+    let folder = store
+        .add_knowledge_folder("Ranking Corpus", dir.path())
+        .expect("add folder");
+    store
+        .index_knowledge_folder_with_embedder(&folder.id, Some(&embedder))
+        .expect("index with embedder");
+    let result = store
+        .query_knowledge_with_embedder(None, query, APP_TOP_K, Some(&embedder))
+        .expect("semantic search");
+    assert_ne!(result.retrieval_mode, KnowledgeRetrievalMode::LexicalHybrid);
+    let paths: Vec<String> = result
+        .passages
+        .into_iter()
+        .map(|passage| passage.relative_path)
+        .collect();
+    println!("RANKED {query}: {paths:?}");
+    paths
+}
+
+/// Eight unrelated pages that all contain `text`, with cosines 0.30 to 0.37.
+fn pages_sharing(text: &str) -> Vec<(String, String, f32)> {
+    (0..8_u8)
+        .map(|index| {
+            let letter = char::from(b'a' + index);
+            (
+                format!("pages/{letter}.md"),
+                format!("{text} ({letter}{letter}{letter})"),
+                0.30 + 0.01 * f32::from(index),
+            )
+        })
+        .collect()
+}
+
+fn document(path: &str, content: &str, cosine: f32) -> (String, String, f32) {
+    (path.into(), content.into(), cosine)
+}
+
+/// Review case for #458: the answer shares no word with the question, and more
+/// than `top_k` pages share an ordinary one.
+#[test]
+fn common_word_matches_do_not_displace_best_match_by_meaning() {
+    let cases = [
+        // One common word.
+        (
+            "how do I stop the app from eating RAM",
+            "Choose how the app looks on this page",
+            "Reduce resident footprint: cap the texture atlas",
+        ),
+        // Several common words in the same pages.
+        (
+            "why do my app settings and window colors keep eating RAM",
+            "The app settings page changes window colors",
+            "Reduce resident footprint: cap the texture atlas",
+        ),
+        // German, whose stop words are not on the built-in English list.
+        (
+            "wie verhindere ich dass die App so viel Speicher frisst",
+            "Hier legst du fest wie die App aussieht",
+            "Residenten Bedarf senken: Texturatlas begrenzen",
+        ),
+        // Russian.
+        (
+            "почему приложение съедает так много памяти",
+            "На этой странице приложение меняет цвета",
+            "Снизить резидентный объём: ограничить атлас текстур",
+        ),
+        // Chinese and Korean, matched by substring.
+        (
+            "应用 内存 过高",
+            "在此页面选择应用外观",
+            "减少常驻占用：限制纹理图集",
+        ),
+        (
+            "앱이 메모리를 너무 많이 써요",
+            "이 화면에서 앱이 보이는 방식을 고릅니다",
+            "상주 용량 줄이기: 텍스처 아틀라스 제한",
+        ),
+    ];
+    for (query, shared_text, answer) in cases {
+        let mut documents = pages_sharing(shared_text);
+        documents.push(document("answer.md", answer, 0.78));
+        let paths = ranked_paths(query, &documents);
+        assert_eq!(paths[0], "answer.md", "{query}: {paths:?}");
+        assert_eq!(paths.len(), APP_TOP_K);
+    }
+}
+
+/// A rare word, name or number still beats a closer match by meaning (#458),
+/// also when the query contains common words, and the closer match comes next.
+#[test]
+fn rare_words_and_numbers_outrank_closer_meaning_among_common_words() {
+    let cases = [
+        (
+            "why does the app fail with error 4096",
+            "Choose how the app looks on this page",
+            "Code 4096: the disk is full",
+        ),
+        (
+            "how do I connect the app to Zephyr",
+            "Choose how the app looks on this page",
+            "Zephyr listens on a local socket",
+        ),
+        (
+            "wie verbinde ich die App mit Zephyr",
+            "Hier legst du fest wie die App aussieht",
+            "Zephyr lauscht auf einem lokalen Socket",
+        ),
+        (
+            "应用 泄漏",
+            "在此页面选择应用外观",
+            "已知的泄漏出现在旧版驱动中",
+        ),
+    ];
+    for (query, shared_text, exact) in cases {
+        let mut documents = pages_sharing(shared_text);
+        documents.push(document("exact.md", exact, 0.55));
+        documents.push(document("meaning.md", "Paraphrase: qqq", 0.70));
+        documents.push(document("other.md", "Unrelated: zzz", 0.60));
+        let paths = ranked_paths(query, &documents);
+        assert_eq!(paths[..2], ["exact.md", "meaning.md"], "{query}: {paths:?}");
+    }
+}
+
+/// A code name is exact however many chunks mention it, so those chunks come
+/// first, but they leave a place for the best match by meaning.
+#[test]
+fn widespread_code_name_ranks_first_and_leaves_room_for_best_match_by_meaning() {
+    let mut documents = pages_sharing("The page draws a ThreadView");
+    documents.push(document("answer.md", "Cap the texture atlas", 0.78));
+    let paths = ranked_paths("ThreadView keeps eating RAM", &documents);
+    assert_eq!(paths.len(), APP_TOP_K);
+    assert_eq!(paths[APP_TOP_K - 1], "answer.md", "{paths:?}");
 }
