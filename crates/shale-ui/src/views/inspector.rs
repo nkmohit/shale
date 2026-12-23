@@ -1,7 +1,7 @@
 //! Right 320px collapsible Inspector with Model Parameters, Session Usage, Knowledge, MCP Servers, and Branch Map.
 
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::base::{Disableable as _, spring};
+use gpui_kit::base::{Disableable as _, TestTextExt as _, spring};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -591,16 +591,30 @@ impl ShaleRootView {
                     "LOCAL KNOWLEDGE",
                     Some(format!("{total_files} files")),
                 ));
-            for (idx, folder) in self.state.knowledge_folders.iter().enumerate() {
+            let folder_names = self.state.distinct_knowledge_folder_names();
+            for (idx, (folder, name)) in self
+                .state
+                .knowledge_folders
+                .iter()
+                .zip(folder_names)
+                .enumerate()
+            {
                 let enabled = folder.enabled;
                 let folder_id_toggle = folder.id.clone();
                 let folder_id_reindex = folder.id.clone();
                 let folder_id_remove = folder.id.clone();
-                let label = format!("{}/", folder.name);
+                // Names that were told apart wrap instead of truncating, because the part that
+                // differs is at the end.
+                let told_apart = name != folder.name;
+                let label = if told_apart {
+                    name.clone()
+                } else {
+                    format!("{name}/")
+                };
                 let count_label = format!("{} indexed", folder.indexed_files);
                 sec = sec.child(
                     h_flex()
-                        .h(px(24.))
+                        .min_h(px(24.))
                         .items_center()
                         .justify_between()
                         .gap(px(6.))
@@ -621,8 +635,10 @@ impl ShaleRootView {
                                         .font_family(mono.clone())
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(p.foreground)
-                                        .truncate()
-                                        .child(label),
+                                        .min_w_0()
+                                        .when(!told_apart, |this| this.truncate())
+                                        .child(label.clone())
+                                        .test_text(label),
                                 )
                                 .child(
                                     div()
@@ -680,8 +696,7 @@ impl ShaleRootView {
                                         .small()
                                         .checked(enabled)
                                         .accessibility_label(format!(
-                                            "Enable knowledge folder {}",
-                                            self.state.distinct_knowledge_folder_name(folder)
+                                            "Enable knowledge folder {name}"
                                         ))
                                         .on_change(cx.listener(move |this, checked, _, cx| {
                                             if let Some(f) =
@@ -715,7 +730,10 @@ impl ShaleRootView {
                 Some(format!("{} tools", self.state.connected_mcp_tool_count())),
             ));
 
-        for (idx, (cfg, status)) in self.state.mcp_servers.iter().enumerate() {
+        let server_names = self.state.distinct_mcp_server_names();
+        for (idx, ((cfg, status), name)) in
+            self.state.mcp_servers.iter().zip(server_names).enumerate()
+        {
             let dot_color = match status {
                 McpServerStatus::Connected { .. } => p.success,
                 McpServerStatus::Connecting => p.warning,
@@ -730,11 +748,11 @@ impl ShaleRootView {
             };
             let server_id = cfg.id.clone();
             let enabled = cfg.enabled;
-            let name = cfg.name.clone();
+            let told_apart = name != cfg.name;
             let switch_label = format!("Enable MCP server {name}");
             mcp_section = mcp_section.child(
                 h_flex()
-                    .h(if compact { px(22.) } else { px(25.) })
+                    .min_h(if compact { px(22.) } else { px(25.) })
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
@@ -743,13 +761,22 @@ impl ShaleRootView {
                             .gap(px(7.))
                             .items_center()
                             .min_w_0()
-                            .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(dot_color))
+                            .child(
+                                div()
+                                    .w(px(6.))
+                                    .h(px(6.))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(dot_color),
+                            )
                             .child(
                                 div()
                                     .text_size(px(12.))
                                     .text_color(p.foreground)
-                                    .truncate()
-                                    .child(name),
+                                    .min_w_0()
+                                    .when(!told_apart, |this| this.truncate())
+                                    .child(name.clone())
+                                    .test_text(name),
                             )
                             .child(
                                 div()

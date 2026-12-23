@@ -835,53 +835,92 @@ fn issue_365_inspector_sliders_and_switches_expose_accessible_names_and_keyboard
 }
 
 #[gpui_kit::test]
-fn issue_365_same_named_knowledge_folders_get_distinct_switch_names(cx: &mut TestAppContext) {
+fn issue_365_same_named_folders_and_servers_show_and_announce_distinct_names(
+    cx: &mut TestAppContext,
+) {
     use gpui_kit::test::TestQueryExt as _;
 
     let mut state = demo_showcase_state();
     state.inspector_collapsed = false;
     let docs = state.knowledge_folders[0].clone();
-    for path in ["work/notes", "personal/notes"] {
+    // The engine sends canonical absolute roots, which the Inspector must not reveal.
+    for path in ["/home/alice/work/notes", "/home/alice/personal/notes"] {
         let mut folder = docs.clone();
         folder.id = path.into();
         folder.name = "notes".into();
         folder.path = path.into();
         state.knowledge_folders.push(folder);
     }
+    let first_server = state.mcp_servers[0].clone();
+    state.mcp_servers.truncate(1);
+    for id in ["memory", "memory-2"] {
+        let mut server = first_server.clone();
+        server.0.id = id.into();
+        server.0.name = "Memory".into();
+        state.mcp_servers.push(server);
+    }
     let (handle, view, _) = mount_window(cx, state);
 
+    let folders = ["docs", "notes (work)", "notes (personal)"];
+    let servers = ["filesystem", "Memory (1)", "Memory (2)"];
     cx.update_window(handle.into(), |_, window, cx| {
-        for switch_id in ["inspector-knowledge-switch", "settings-knowledge-toggle"] {
-            if switch_id == "settings-knowledge-toggle" {
-                window.render_frame(cx);
-                window.click("sidebar-settings", cx);
+        for (tab, switch_id, prefix, names) in [
+            (
+                None,
+                "inspector-knowledge-switch",
+                "Enable knowledge folder",
+                folders,
+            ),
+            (None, "inspector-mcp-switch", "Enable MCP server", servers),
+            (
+                Some(SettingsTab::Data),
+                "settings-knowledge-toggle",
+                "Enable knowledge folder",
+                folders,
+            ),
+            (
+                Some(SettingsTab::Mcp),
+                "settings-mcp-switch",
+                "Enable MCP server",
+                servers,
+            ),
+        ] {
+            window.render_frame(cx);
+            if let Some(tab) = tab {
+                if window.try_find("settings-nav-General").is_none() {
+                    window.click("sidebar-settings", cx);
+                }
                 view.update(cx, |v, cx| {
-                    v.state.settings_tab = SettingsTab::Data;
+                    v.state.settings_tab = tab;
                     cx.notify();
                 });
+                window.render_frame(cx);
             }
-            window.render_frame(cx);
 
-            // A unique name stays short; a shared one is told apart by its path.
-            for (idx, expected_label) in [
-                "Enable knowledge folder docs",
-                "Enable knowledge folder notes (work/notes)",
-                "Enable knowledge folder notes (personal/notes)",
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            let painted: Vec<String> = gpui_kit::base::test_support::texts(window)
+                .iter()
+                .map(|text| text.text().trim_end_matches('/').to_owned())
+                .collect();
+            for (idx, name) in names.into_iter().enumerate() {
                 assert_eq!(
                     window.find((switch_id, idx)).label(),
-                    Some(expected_label),
+                    Some(format!("{prefix} {name}").as_str()),
                     "{switch_id} {idx}"
                 );
+                assert!(
+                    painted.iter().any(|text| text == name),
+                    "{switch_id} {idx}: {name:?} is announced but not shown in {painted:?}"
+                );
             }
-            assert_all_controls_have_distinct_names(
-                &window.find_all_by_role(gpui_kit::Role::Switch),
-                gpui_kit::Role::Switch,
-                switch_id,
-            );
+            let switches = window.find_all_by_role(gpui_kit::Role::Switch);
+            assert_all_controls_have_distinct_names(&switches, gpui_kit::Role::Switch, switch_id);
+            for switch in &switches {
+                let label = switch.label().unwrap_or_default();
+                assert!(
+                    !label.contains("alice"),
+                    "{switch_id}: {label:?} reveals the full path"
+                );
+            }
         }
     })
     .unwrap();

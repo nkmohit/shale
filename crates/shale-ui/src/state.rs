@@ -30,6 +30,8 @@ use shale_core::{
     extract_tree_artifacts,
 };
 
+use crate::distinct_names::distinct_names;
+
 pub use shale_core::SendMode;
 
 /// Callback invoked by the UI whenever user interaction emits a [`shale_core::AppCommand`].
@@ -4384,21 +4386,31 @@ impl ShaleUiState {
         self.knowledge_folders.iter().find(|f| f.enabled)
     }
 
-    /// Returns a name for `folder` that no other registered knowledge folder shares.
+    /// Returns the name to show and announce for each knowledge folder, in list order.
     ///
     /// Folder names default to the last path component, so `work/notes` and `personal/notes` are
-    /// both called "notes". The unique root path is appended only when names collide.
+    /// both called "notes". Those are told apart as "notes (work)" and "notes (personal)".
     #[must_use]
-    pub fn distinct_knowledge_folder_name(&self, folder: &KnowledgeFolder) -> String {
-        let name_is_shared = self
+    pub fn distinct_knowledge_folder_names(&self) -> Vec<String> {
+        let items: Vec<_> = self
             .knowledge_folders
             .iter()
-            .any(|other| other.id != folder.id && other.name.eq_ignore_ascii_case(&folder.name));
-        if name_is_shared {
-            format!("{} ({})", folder.name, folder.path)
-        } else {
-            folder.name.clone()
-        }
+            .map(|folder| (folder.name.as_str(), folder.path.as_str()))
+            .collect();
+        distinct_names(&items)
+    }
+
+    /// Returns the name to show and announce for each MCP server, in list order.
+    ///
+    /// Servers have no path, so those that share a name are numbered, such as "Memory (2)".
+    #[must_use]
+    pub fn distinct_mcp_server_names(&self) -> Vec<String> {
+        let items: Vec<_> = self
+            .mcp_servers
+            .iter()
+            .map(|(config, _)| (config.name.as_str(), ""))
+            .collect();
+        distinct_names(&items)
     }
 
     /// Snapshots current workspace settings into a sanitized [`AppPreferences`] ready for persistence.
