@@ -656,7 +656,7 @@ pub fn import_zed_theme_json(json: &str) -> CoreResult<Vec<ShaleThemeTokens>> {
         if let Some(c) = style_color_visible(style, &["text.accent", "link_text.hover"])? {
             tokens.text_accent = c;
             tokens.accent = c;
-            tokens.accent_foreground = contrasting_accent_foreground(c, tokens.background);
+            tokens.accent_foreground = contrasting_foreground(c, tokens.background);
         }
         if let Some(c) =
             style_color_visible(style, &["element.selected", "ghost_element.selected"])?
@@ -722,16 +722,17 @@ pub fn import_zed_theme_json(json: &str) -> CoreResult<Vec<ShaleThemeTokens>> {
 }
 
 /// Computes a WCAG-AA compliant (`>= 4.5:1`) foreground color for text rendered
-/// over `accent`, compositing translucent accents over `background` first.
-fn contrasting_accent_foreground(accent: RgbaColor, background: RgbaColor) -> RgbaColor {
+/// over `fill`, compositing translucent fills over `background` first.
+#[must_use]
+pub fn contrasting_foreground(fill: RgbaColor, background: RgbaColor) -> RgbaColor {
     const WCAG_AA_NORMAL_TEXT: f64 = 4.5;
     const LIGHT_INK: RgbaColor = RgbaColor::rgb(0xFF, 0xFF, 0xFF);
     const DARK_INK: RgbaColor = RgbaColor::rgb(0x0F, 0x10, 0x13);
     const PURE_BLACK: RgbaColor = RgbaColor::rgb(0x00, 0x00, 0x00);
 
-    let effective_accent = composite_over(accent, background);
-    let light_contrast = effective_accent.contrast_ratio(LIGHT_INK);
-    let dark_contrast = effective_accent.contrast_ratio(DARK_INK);
+    let effective_fill = composite_over(fill, background);
+    let light_contrast = effective_fill.contrast_ratio(LIGHT_INK);
+    let dark_contrast = effective_fill.contrast_ratio(DARK_INK);
 
     let (preferred, preferred_contrast) = if light_contrast >= dark_contrast {
         (LIGHT_INK, light_contrast)
@@ -745,7 +746,7 @@ fn contrasting_accent_foreground(accent: RgbaColor, background: RgbaColor) -> Rg
 
     // In the narrow mid-luminance band (~0.183..0.198) where `#0f1013` and `#ffffff`
     // both dip slightly below 4.5:1, `#000000` is guaranteed to clear 4.5:1.
-    let black_contrast = effective_accent.contrast_ratio(PURE_BLACK);
+    let black_contrast = effective_fill.contrast_ratio(PURE_BLACK);
     if black_contrast > preferred_contrast {
         PURE_BLACK
     } else {
@@ -754,7 +755,8 @@ fn contrasting_accent_foreground(accent: RgbaColor, background: RgbaColor) -> Rg
 }
 
 /// Composites `fg` over opaque `bg` using standard source-over alpha blending.
-fn composite_over(fg: RgbaColor, bg: RgbaColor) -> RgbaColor {
+#[must_use]
+pub fn composite_over(fg: RgbaColor, bg: RgbaColor) -> RgbaColor {
     if fg.a == 255 {
         return fg;
     }

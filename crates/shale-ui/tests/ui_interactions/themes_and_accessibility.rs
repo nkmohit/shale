@@ -443,7 +443,8 @@ fn issue_57_zoom_5_percent_focus_rings_and_markdown_typography_wiring(cx: &mut T
         let p_default = shale_ui::ShalePalette::from_app(cx);
         assert!(!p_default.always_visible_focus_rings);
         assert!(!p_default.high_visibility_focus_ring);
-        assert!(shale_ui::focus_ring_shadow(p_default)[0].color.a < 0.5);
+        // The default ring is nearly opaque so that it reaches 3:1 (issue #497).
+        assert!(shale_ui::focus_ring_shadow(p_default)[0].color.a >= 0.85);
 
         view.update(cx, |v, cx| {
             v.set_always_visible_focus_rings(true, cx);
@@ -477,6 +478,122 @@ fn issue_57_zoom_5_percent_focus_rings_and_markdown_typography_wiring(cx: &mut T
         window.render_frame(cx);
         assert!((view.read(cx).state().prose_size_px - 18.0).abs() < 1e-6);
         assert!((view.read(cx).state().line_height - 1.80).abs() < 1e-6);
+    })
+    .unwrap();
+}
+
+/// Converts a GPUI color back to the core type so tests can use its WCAG contrast math.
+fn hsla_to_core(color: gpui_kit::Hsla) -> shale_core::RgbaColor {
+    let c = gpui_kit::Rgba::from(color);
+    let channel = |v: f32| (v * 255.0).round() as u8;
+    shale_core::RgbaColor::rgba(channel(c.r), channel(c.g), channel(c.b), channel(c.a))
+}
+
+#[gpui_kit::test]
+fn issue_404_danger_colors_follow_theme_error_and_meet_contrast(cx: &mut TestAppContext) {
+    let (handle, _, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, _, cx| {
+        for tokens in shale_ui::builtin_all_themes() {
+            shale_ui::apply_shale_theme(&tokens, cx);
+            let name = &tokens.name;
+            let target = if shale_ui::is_high_contrast_theme_name(name) {
+                7.0
+            } else {
+                4.5
+            };
+            let theme = cx.theme();
+
+            // Buttons paint their background from `tokens`, so check that it was updated too.
+            assert_eq!(
+                gpui_kit::Background::from(theme.tokens.button_danger),
+                gpui_kit::Background::from(theme.button_danger),
+                "{name}: button_danger token is stale"
+            );
+
+            let label = hsla_to_core(theme.button_danger_foreground);
+            for (state, fill) in [
+                ("normal", theme.button_danger),
+                ("hover", theme.button_danger_hover),
+                ("active", theme.button_danger_active),
+            ] {
+                let fill = hsla_to_core(fill);
+                assert_eq!(
+                    (fill.r, fill.g, fill.b),
+                    (tokens.error.r, tokens.error.g, tokens.error.b),
+                    "{name}: {state} danger fill must be a tint of the theme's error color"
+                );
+                for surface in [tokens.background, tokens.surface, tokens.elevated_surface] {
+                    let ratio = label.contrast_ratio(shale_core::composite_over(fill, surface));
+                    assert!(
+                        ratio >= target,
+                        "{name}: {state} danger button label is {ratio:.2}:1 on {surface}"
+                    );
+                }
+            }
+
+            let ink = hsla_to_core(theme.danger_foreground);
+            for fill in [theme.danger, theme.danger_active] {
+                let ratio = ink.contrast_ratio(hsla_to_core(fill));
+                assert!(
+                    ratio >= target,
+                    "{name}: danger_foreground is {ratio:.2}:1 on danger"
+                );
+            }
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_404_imported_zed_error_color_reaches_danger_buttons(cx: &mut TestAppContext) {
+    let (handle, _, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, _, cx| {
+        let zed_json = r##"{
+            "name": "Magenta",
+            "themes": [{
+                "name": "Magenta Errors",
+                "appearance": "dark",
+                "style": { "background": "#101014ff", "error": "#ff40c080" }
+            }]
+        }"##;
+        apply_zed_theme_json(zed_json, cx).expect("parse Zed theme");
+
+        let theme = cx.theme();
+        // The translucent error color is flattened over the background before it is used.
+        let danger = hsla_to_core(theme.danger);
+        assert_eq!(danger.to_hex(), "#88286a");
+        let fill = hsla_to_core(theme.button_danger);
+        assert_eq!((fill.r, fill.g, fill.b), (danger.r, danger.g, danger.b));
+        let backdrop = shale_core::composite_over(fill, hsla_to_core(theme.background));
+        assert!(hsla_to_core(theme.button_danger_foreground).contrast_ratio(backdrop) >= 4.5);
+        assert!(hsla_to_core(theme.danger_foreground).contrast_ratio(danger) >= 4.5);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_497_default_focus_ring_has_3_to_1_contrast_in_every_theme(cx: &mut TestAppContext) {
+    let (handle, _, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, _, cx| {
+        for tokens in shale_ui::builtin_all_themes() {
+            shale_ui::apply_shale_theme(&tokens, cx);
+            let palette = shale_ui::ShalePalette::from_app(cx);
+            let ring = &shale_ui::focus_ring_shadow_for(palette, false)[0];
+            assert_eq!(ring.spread_radius, gpui_kit::px(2.0));
+
+            let ring_color = hsla_to_core(ring.color);
+            for surface in [tokens.background, tokens.surface, tokens.elevated_surface] {
+                let ratio = shale_core::composite_over(ring_color, surface).contrast_ratio(surface);
+                assert!(
+                    ratio >= 3.0,
+                    "{}: default focus ring is {ratio:.2}:1 on {surface}",
+                    tokens.name
+                );
+            }
+        }
     })
     .unwrap();
 }
