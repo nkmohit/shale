@@ -16,7 +16,10 @@ use shale_core::{AppCommand, FolderId};
 
 use crate::actions::NewChat;
 use crate::motion::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH, panel_spring};
-use crate::state::{AppMode, SettingsTab, SidebarDisplayRow, SidebarEmptyState};
+use crate::state::{
+    AppMode, SettingsTab, SidebarDisplayRow, SidebarEmptyState, SidebarFocusTarget,
+    relative_time_short,
+};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_usd, tabular_mono_features,
 };
@@ -474,6 +477,12 @@ impl ShaleRootView {
     }
 }
 
+/// Id of a row's focus handle. It names the item and not its position, so that a focused row
+/// keeps the focus when the list is reordered.
+fn sidebar_focus_id(part: &str, id: impl std::fmt::Display) -> SharedString {
+    format!("focus-sidebar-{part}-{id}").into()
+}
+
 fn render_sidebar_row(
     view: &Entity<ShaleRootView>,
     rows: &[SidebarDisplayRow],
@@ -551,7 +560,7 @@ fn render_sidebar_row(
                 )
                 .into_any_element()
         }
-        SidebarDisplayRow::SectionHeader(label) => div()
+        SidebarDisplayRow::SectionHeader(section) => div()
             .px(px(12.))
             .pt(section_pt)
             .pb(px(4.))
@@ -559,7 +568,7 @@ fn render_sidebar_row(
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(p.tertiary)
             .whitespace_nowrap()
-            .child(*label)
+            .child(section.label())
             .into_any_element(),
         SidebarDisplayRow::FoldersHeader => {
             let view_add = view.clone();
@@ -608,7 +617,8 @@ fn render_sidebar_row(
             let count = *item_count;
             let collapsed = *collapsed;
             let folder_name = name.clone();
-            let folder_name_for_rename = name.clone();
+            let is_kbd_focused =
+                root.state.sidebar_focus == Some(SidebarFocusTarget::Folder(folder_id));
             let is_renaming_folder = root.state.renaming_folder_id == Some(folder_id);
             let rename_input = root.rename_input.clone();
 
@@ -649,11 +659,12 @@ fn render_sidebar_row(
             }
 
             let folder_group: SharedString = format!("sidebar-folder-grp-{f_idx}").into();
-            let folder_focus = keyed_focus_handle(("focus-sidebar-folder", f_idx), window, cx);
+            let folder_focus =
+                keyed_focus_handle(sidebar_focus_id("folder", folder_id), window, cx);
             let rename_focus =
-                keyed_focus_handle(("focus-sidebar-folder-rename", f_idx), window, cx);
+                keyed_focus_handle(sidebar_focus_id("folder-rename", folder_id), window, cx);
             let delete_focus =
-                keyed_focus_handle(("focus-sidebar-folder-delete", f_idx), window, cx);
+                keyed_focus_handle(sidebar_focus_id("folder-delete", folder_id), window, cx);
             let view_toggle = view.clone();
             let view_rename = view.clone();
             let view_delete = view.clone();
@@ -672,7 +683,14 @@ fn render_sidebar_row(
                 .px(px(6.))
                 .rounded(px(6.))
                 .border_1()
-                .border_color(gpui_kit::transparent_black())
+                .border_color(if is_kbd_focused {
+                    p.primary
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .when(is_kbd_focused, |this| {
+                    this.bg(p.sidebar_hover).shadow(focus_ring_shadow(p))
+                })
                 .hover(|s| s.bg(p.sidebar_hover))
                 .shale_focus_ring(p)
                 .flex()
@@ -681,10 +699,9 @@ fn render_sidebar_row(
                 .gap(px(4.))
                 .on_click(move |_, window, cx| {
                     view_toggle.update(cx, |this, cx| {
-                        if !this.state.collapsed_folders.remove(&folder_id) {
-                            this.state.collapsed_folders.insert(folder_id);
-                        }
-                        this.state.bump_sidebar_generation();
+                        this.state.toggle_sidebar_folder(folder_id);
+                        this.state
+                            .focus_sidebar_row(SidebarFocusTarget::Folder(folder_id));
                         this.sidebar_list_focus.focus(window, cx);
                         cx.notify();
                     });
@@ -741,15 +758,12 @@ fn render_sidebar_row(
                                 })
                                 .on_click(move |_, window, cx| {
                                     cx.stop_propagation();
-                                    let folder_name_for_rename = folder_name_for_rename.clone();
                                     view_rename.update(cx, |this, cx| {
-                                        this.state.renaming_conversation_id = None;
-                                        this.state.renaming_folder_id = Some(folder_id);
-                                        this.rename_input.update(cx, |s, cx| {
-                                            s.set_value(folder_name_for_rename, window, cx);
-                                            s.focus(window, cx);
-                                        });
-                                        cx.notify();
+                                        this.begin_sidebar_rename(
+                                            SidebarFocusTarget::Folder(folder_id),
+                                            window,
+                                            cx,
+                                        );
                                     });
                                 })
                                 .child(
@@ -815,7 +829,6 @@ fn render_sidebar_row(
             flat_index,
             is_today,
             in_folder,
-            relative_time,
         } => {
             let conv = root
                 .state
@@ -846,17 +859,19 @@ fn render_sidebar_row(
                 None
             };
             let is_active = active_id == Some(conv_id);
-            let is_kbd_focused = root.state.sidebar_focused_index == Some(row_idx);
+            let is_kbd_focused =
+                root.state.sidebar_focus == Some(SidebarFocusTarget::Conversation(conv_id));
             let is_streaming = streaming_conv_id == Some(conv_id);
             let is_menu_open = root.state.active_thread_menu_id == Some(conv_id);
             let is_renaming = root.state.renaming_conversation_id == Some(conv_id);
             let is_pinned = conv.pinned;
             let current_folder = conv.folder_id;
             let title = conv.title.clone();
-            let title_for_rename = conv.title.clone();
-            let rel = relative_time.clone();
+            // Taken at render time: a cached label would stay at "now" until the list changes.
+            let rel = relative_time_short(conv.updated_at);
             let row_group: SharedString = format!("sidebar-row-grp-{row_idx}").into();
             let rename_input = root.rename_input.clone();
+            let tray_focus = root.sidebar_tray_focus.clone();
             let folders_snapshot: Vec<(FolderId, String)> = if is_menu_open && !is_renaming {
                 root.state
                     .folders
@@ -916,9 +931,9 @@ fn render_sidebar_row(
                     )
                     .into_any_element()
             } else {
-                let row_focus = keyed_focus_handle(("focus-sidebar-thread", row_idx), window, cx);
+                let row_focus = keyed_focus_handle(sidebar_focus_id("thread", conv_id), window, cx);
                 let menu_focus =
-                    keyed_focus_handle(("focus-sidebar-thread-menu", row_idx), window, cx);
+                    keyed_focus_handle(sidebar_focus_id("thread-menu", conv_id), window, cx);
                 let view_select = view.clone();
                 let view_menu = view.clone();
                 div()
@@ -966,7 +981,8 @@ fn render_sidebar_row(
                     .on_click(move |_, window, cx| {
                         view_select.update(cx, |this, cx| {
                             this.state.mode = AppMode::Chat;
-                            this.state.sidebar_focused_index = Some(row_idx);
+                            this.state
+                                .focus_sidebar_row(SidebarFocusTarget::Conversation(conv_id));
                             this.sidebar_list_focus.focus(window, cx);
                             this.state.pending_conversation_id = Some(conv_id);
                             this.emit_command(AppCommand::SelectConversation {
@@ -1081,6 +1097,7 @@ fn render_sidebar_row(
                     .id("sidebar-thread-action-tray")
                     .test_support()
                     .aria_label("Conversation quick actions")
+                    .track_focus(&tray_focus)
                     .mx(px(8.))
                     .my(px(3.))
                     .p(px(6.))
@@ -1088,7 +1105,8 @@ fn render_sidebar_row(
                     .rounded(px(6.))
                     .bg(p.popover)
                     .border_1()
-                    .border_color(p.border);
+                    .border_color(p.border)
+                    .shale_focus_ring(p);
 
                 let can_fork = is_active && active_leaf.is_some();
                 let view_pin = view.clone();
@@ -1140,15 +1158,12 @@ fn render_sidebar_row(
                             .xsmall()
                             .label("Rename")
                             .on_click(move |_, window, cx| {
-                                let title_for_rename = title_for_rename.clone();
                                 view_rename.update(cx, |this, cx| {
-                                    this.state.renaming_folder_id = None;
-                                    this.state.renaming_conversation_id = Some(conv_id);
-                                    this.rename_input.update(cx, |s, cx| {
-                                        s.set_value(title_for_rename, window, cx);
-                                        s.focus(window, cx);
-                                    });
-                                    cx.notify();
+                                    this.begin_sidebar_rename(
+                                        SidebarFocusTarget::Conversation(conv_id),
+                                        window,
+                                        cx,
+                                    );
                                 });
                             }),
                     );
