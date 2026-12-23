@@ -63,6 +63,7 @@ Connects to a remote or local MCP server over a single HTTP/HTTPS endpoint.
 | Response handling | Parses both `application/json` bodies and `text/event-stream` SSE streams (including interleaved notifications or `ping` requests); response size capped at `4 MiB` |
 | Sessions | Tracks `Mcp-Session-Id` and `MCP-Protocol-Version` headers after `initialize`; handles `202 Accepted` for notifications; re-initializes once on `404` expired session; sends `DELETE` on disconnect |
 | Transport hygiene | Enforces `http://` or `https://` schemes, disables redirects (`redirect::Policy::none()`), and marks configured headers sensitive |
+| Address policy | Blocks metadata, link-local, CGNAT, reserved, and IPv6 transition addresses in the URL and after DNS resolution. `localhost` and `*.localhost` must resolve to loopback; any other hostname must not. Use `localhost` or a loopback IP for a server on this machine |
 
 ### Handshake & Tool Discovery
 

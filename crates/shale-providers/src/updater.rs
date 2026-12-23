@@ -28,13 +28,14 @@ use std::time::Duration;
 
 use reqwest::dns::Resolve;
 use serde::{Deserialize, Serialize};
+use shale_net::{
+    DnsPolicy, authority_has_at, has_control_chars, is_blocked_ip, is_loopback_host_name,
+    is_loopback_ip, is_metadata_host_name, is_private_ip,
+};
 use thiserror::Error;
 use url::Url;
 
-use crate::http::{
-    DnsPolicy, HardenedClient, HttpSendError, ProxyMode, build_hardened_client, is_blocked_ip,
-    is_loopback_ip, is_private_ip,
-};
+use crate::http::{HardenedClient, HttpSendError, ProxyMode, build_hardened_client};
 
 /// Default GitHub Releases API endpoint for Shale stable releases.
 pub const DEFAULT_GITHUB_RELEASE_URL: &str =
@@ -809,22 +810,6 @@ struct ValidatedEndpoint {
     is_loopback: bool,
 }
 
-fn has_control_chars(s: &str) -> bool {
-    s.bytes().any(|b| b < 0x20 || b == 0x7f)
-}
-
-fn authority_has_at(raw: &str) -> bool {
-    let rest = if let Some((_, after_scheme)) = raw.split_once("://") {
-        after_scheme
-    } else if let Some(after_slashes) = raw.strip_prefix("//") {
-        after_slashes
-    } else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    authority.contains('@')
-}
-
 fn is_blocked_or_private_ip(ip: IpAddr) -> bool {
     is_blocked_ip(ip) || is_private_ip(ip)
 }
@@ -878,19 +863,12 @@ fn validate_endpoint_url(
         }
         Some(url::Host::Domain(domain)) => {
             let norm = domain.trim_end_matches('.').to_ascii_lowercase();
-            if matches!(
-                norm.as_str(),
-                "metadata.google.internal"
-                    | "metadata.goog"
-                    | "metadata.aws.internal"
-                    | "instance-data"
-                    | "169.254.169.254"
-            ) {
+            if is_metadata_host_name(domain) {
                 return Err(UpdateError::InvalidUrl(
                     "URL points to a blocked cloud metadata host".to_owned(),
                 ));
             }
-            if norm == "localhost" || norm.ends_with(".localhost") {
+            if is_loopback_host_name(domain) {
                 true
             } else if norm.ends_with(".local") || norm.ends_with(".lan") || !norm.contains('.') {
                 return Err(UpdateError::InvalidUrl(
@@ -1079,7 +1057,7 @@ impl UpdateChecker {
     }
 
     /// Creates an [`UpdateChecker`] targeting a custom release endpoint backed
-    /// by a custom inner DNS resolver wrapped in [`crate::http::ValidatingDnsResolver`]
+    /// by a custom inner DNS resolver wrapped in [`crate::ValidatingDnsResolver`]
     /// (primarily for testing).
     ///
     /// Proxies are disabled so connect-time DNS validation always sees the

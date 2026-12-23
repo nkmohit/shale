@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/shale-core",
+    "crates/shale-net",
     "crates/shale-store",
     "crates/shale-providers",
     "crates/shale-mcp",
@@ -30,6 +31,7 @@ redundant_clone = "warn"
 [workspace.dependencies]
 # Internal workspace crates
 shale-core = { path = "crates/shale-core" }
+shale-net = { path = "crates/shale-net" }
 shale-store = { path = "crates/shale-store" }
 shale-providers = { path = "crates/shale-providers" }
 shale-mcp = { path = "crates/shale-mcp" }

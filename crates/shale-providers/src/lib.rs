@@ -19,7 +19,6 @@ mod http;
 pub mod local_detect;
 pub mod openai;
 pub mod presets;
-mod proxy_dns;
 pub mod sse;
 pub mod tool_names;
 pub mod traits;
@@ -54,9 +53,7 @@ pub use error::{ProviderError, ProviderResult, redact};
 pub use gemini::{
     GeminiProvider, MAX_SCHEMA_DEPTH, format_fallback_tool_result, sanitize_openapi_schema,
 };
-pub use http::{
-    DnsPolicy, HttpClientPool, ValidatingDnsResolver, is_blocked_ip, is_loopback_ip, is_private_ip,
-};
+pub use http::HttpClientPool;
 pub use local_detect::{
     LM_STUDIO_PROBE_BASE, LOCAL_PROBE_TIMEOUT, LocalDetectionReport, LocalServerProbe,
     OLLAMA_PROBE_BASE, detect_local_servers, detect_local_servers_at,
@@ -69,6 +66,9 @@ pub use presets::{
     discover_local_runtimes, discover_local_runtimes_at, find_provider_preset,
     find_provider_preset_by_url, presets_by_category, read_api_key_from_env, read_api_key_with,
     validate_loopback_probe_url,
+};
+pub use shale_net::{
+    DnsPolicy, ValidatingDnsResolver, is_blocked_ip, is_loopback_ip, is_private_ip,
 };
 pub use sse::{
     MAX_EVENT_BYTES, MAX_LINE_BYTES, SseEvent, SseParser, ThinkSegment, ThinkTagSplitter,

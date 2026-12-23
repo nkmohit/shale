@@ -19,12 +19,12 @@ use std::time::Duration;
 use reqwest::Url;
 use reqwest::dns::{Name, Resolve};
 
-pub(crate) use shale_core::proxy_env::SystemProxySnapshot;
+pub use shale_core::proxy_env::SystemProxySnapshot;
 
 /// How [`DnsProxyGuard`] decides whether the target hostname must be resolved
 /// before the request is handed to reqwest.
 #[derive(Clone, Debug)]
-pub(crate) enum ProxyCheck {
+pub enum ProxyCheck {
     /// Client was built with `.no_proxy()`. Connect-time DNS validation applies.
     Never,
     /// Honor the process proxy environment captured at client construction.
@@ -34,28 +34,19 @@ pub(crate) enum ProxyCheck {
 }
 
 /// Failure of a proxied target lookup.
-#[derive(Debug)]
-pub(crate) enum PreflightError {
+#[derive(Debug, thiserror::Error)]
+pub enum PreflightError {
     /// The validating resolver did not finish within the caller's timeout.
+    #[error("DNS lookup timed out after {}ms", timeout.as_millis())]
     TimedOut { timeout: Duration },
     /// The name was missing, empty, blocked, or otherwise rejected.
+    #[error("{0}")]
     Failed(String),
-}
-
-impl std::fmt::Display for PreflightError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::TimedOut { timeout } => {
-                write!(f, "DNS lookup timed out after {}ms", timeout.as_millis())
-            }
-            Self::Failed(message) => f.write_str(message),
-        }
-    }
 }
 
 /// Holds the validating resolver and applies it to proxied target hostnames.
 #[derive(Clone)]
-pub(crate) struct DnsProxyGuard {
+pub struct DnsProxyGuard {
     resolver: Arc<dyn Resolve>,
     check: ProxyCheck,
 }
@@ -69,7 +60,9 @@ impl std::fmt::Debug for DnsProxyGuard {
 }
 
 impl DnsProxyGuard {
-    pub(crate) fn new(resolver: Arc<dyn Resolve>, check: ProxyCheck) -> Self {
+    /// Applies `resolver` to the targets selected by `check`.
+    #[must_use]
+    pub fn new(resolver: Arc<dyn Resolve>, check: ProxyCheck) -> Self {
         Self { resolver, check }
     }
 
@@ -84,11 +77,7 @@ impl DnsProxyGuard {
     /// Returns [`PreflightError::TimedOut`] when the lookup exceeds `timeout`,
     /// or [`PreflightError::Failed`] when the name is missing, empty, or fails
     /// the validating resolver.
-    pub(crate) async fn preflight(
-        &self,
-        url: &Url,
-        timeout: Duration,
-    ) -> Result<(), PreflightError> {
+    pub async fn preflight(&self, url: &Url, timeout: Duration) -> Result<(), PreflightError> {
         let Some(host) = url.domain() else {
             return Ok(());
         };

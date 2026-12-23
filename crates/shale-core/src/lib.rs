@@ -11,6 +11,7 @@ pub mod diff;
 pub mod error;
 pub mod events;
 pub mod ids;
+pub mod jsonc;
 pub mod markdown;
 pub mod math;
 pub mod mcp;

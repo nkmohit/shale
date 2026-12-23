@@ -316,7 +316,7 @@ async fn http_connect_time_dns_validation_blocks_rebinding_and_metadata_ips() {
         );
     }
 
-    // ValidatingDnsResolver directly allows loopback when `loopback_only = true`
+    // ValidatingDnsResolver allows loopback under `DnsPolicy::LoopbackOnly`
     // and connects cleanly to a local server via `http://localhost:<port>/mcp`.
     let app = Router::new().route(
         "/mcp",
@@ -357,7 +357,8 @@ async fn http_connect_time_dns_validation_blocks_rebinding_and_metadata_ips() {
 
     // Ensure ValidatingDnsResolver rejects empty address lists as well.
     let (empty_resolver, _) = StaticResolver::new(vec![]);
-    let _ = ValidatingDnsResolver::with_resolver(empty_resolver.clone(), false);
+    let _ =
+        ValidatingDnsResolver::with_resolver(empty_resolver.clone(), DnsPolicy::PrivateOrPublic);
     let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
     let transport = HttpTransport::new_with_resolver(
         "https://empty.example.com/mcp",
@@ -367,6 +368,41 @@ async fn http_connect_time_dns_validation_blocks_rebinding_and_metadata_ips() {
     )
     .unwrap();
     assert!(transport.request(1, "ping", None).await.is_err());
+}
+
+/// A remote `https://` name must not reach a service on this machine, and a
+/// loopback name must not leave it, matching the provider clients (issue #422).
+#[tokio::test]
+async fn https_names_cannot_rebind_across_the_loopback_boundary() {
+    for (url, ip) in [
+        ("https://rebind.example.com/mcp", "127.0.0.1"),
+        ("https://rebind.example.com/mcp", "::1"),
+        ("https://rebind.example.com/mcp", "::ffff:127.0.0.1"),
+        ("https://localhost/mcp", "192.168.1.50"),
+        ("https://dev.localhost/mcp", "93.184.216.34"),
+    ] {
+        let (resolver, calls) = StaticResolver::new(vec![ip.parse().unwrap()]);
+        let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
+        // The proxied path surfaces the resolver's own message, and nothing
+        // listens on the proxy port, so only the policy can produce it.
+        let transport = HttpTransport::new_with_resolver_and_proxy(
+            url,
+            &BTreeMap::new(),
+            tx,
+            resolver,
+            "http://127.0.0.1:9",
+        )
+        .unwrap();
+        let err = transport
+            .request(1, "ping", None)
+            .await
+            .expect_err(&format!("expected DNS block for {url} -> {ip}"));
+        assert!(
+            matches!(err, McpError::Http(ref msg) if msg.contains("blocked by SSRF policy")),
+            "unexpected error for {url} -> {ip}: {err:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[tokio::test]
