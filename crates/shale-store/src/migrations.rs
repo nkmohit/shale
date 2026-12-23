@@ -392,6 +392,22 @@ CREATE TABLE prompt_templates (
 CREATE INDEX idx_prompt_templates_usage ON prompt_templates(use_count DESC, slug ASC);
 "#;
 
+/// Schema version 9: per-conversation knowledge folder overrides.
+///
+/// Rows are sparse. A conversation without a row for a folder follows
+/// `knowledge_folders.enabled`, so conversations that predate this migration
+/// keep retrieving from the folders they already used.
+const V9_CONVERSATION_KNOWLEDGE_FOLDERS: &str = r#"
+CREATE TABLE conversation_knowledge_folders (
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    folder_id       TEXT NOT NULL REFERENCES knowledge_folders(id) ON DELETE CASCADE,
+    enabled         INTEGER NOT NULL,
+    PRIMARY KEY (conversation_id, folder_id)
+) WITHOUT ROWID;
+CREATE INDEX idx_conversation_knowledge_folders_folder
+    ON conversation_knowledge_folders(folder_id);
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -433,6 +449,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 8,
         name: "prompt_templates",
         sql: V8_PROMPT_TEMPLATES,
+    },
+    Migration {
+        version: 9,
+        name: "conversation_knowledge_folders",
+        sql: V9_CONVERSATION_KNOWLEDGE_FOLDERS,
     },
 ];
 

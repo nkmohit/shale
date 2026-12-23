@@ -316,6 +316,13 @@ pub(super) async fn handle_fork_conversation(
             }
         }
         store.save_tree(&forked)?;
+        let forked_id = forked.conversation().id;
+        if let Err(err) = store.copy_conversation_knowledge_overrides(conversation_id, forked_id) {
+            // A fork without its source's overrides could send excerpts from a
+            // folder that was turned off there, so do not keep it.
+            store.delete_conversation(forked_id)?;
+            return Err(err);
+        }
         Ok::<_, shale_store::StoreError>((source_for_cache, forked))
     })
     .await
@@ -326,6 +333,7 @@ pub(super) async fn handle_fork_conversation(
                 state.cache_tree_if_fresh(source, epoch);
             }
             state.cache_tree_if_fresh(forked.clone(), epoch);
+            state.emit_knowledge_overrides_updated().await;
             state.emit(CoreEvent::ConversationLoaded {
                 tree: Box::new(forked),
             });

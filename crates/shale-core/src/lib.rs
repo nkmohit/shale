@@ -51,11 +51,11 @@ pub use diff::{
 };
 pub use error::{CoreError, CoreResult};
 pub use events::{
-    AppCommand, AppPreferences, ArenaTarget, AutoTitleMode, ConversationSummary, CoreEvent,
-    DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DiscoveredRuntimeSummary, ExportFormat, GlobalHotkeyState,
-    GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgeCitation,
-    KnowledgeEmbeddingConfig, KnowledgeFolderSummary, KnowledgePreviewHit, NotificationLevel,
-    SendMode, UpdateCheckStatus,
+    AppCommand, AppPreferences, ArenaTarget, AutoTitleMode, ConversationKnowledgeOverride,
+    ConversationSummary, CoreEvent, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DiscoveredRuntimeSummary,
+    ExportFormat, GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry,
+    KnowledgeCitation, KnowledgeEmbeddingConfig, KnowledgeFolderSummary, KnowledgePreviewHit,
+    NotificationLevel, SendMode, UpdateCheckStatus,
 };
 pub use ids::{
     ArenaSessionId, AttachmentId, ConversationId, FolderId, MessageId, PresetId, ProviderId,

@@ -1162,6 +1162,16 @@ impl ShaleRootView {
                 tool_call_id,
             });
         }
+        // Before the queued message below, so its turn uses these folders.
+        if let Some((conversation_id, overrides)) = effect.persist_knowledge_overrides {
+            for (folder_id, enabled) in overrides {
+                self.emit_command(AppCommand::SetConversationKnowledgeFolder {
+                    conversation_id,
+                    folder_id,
+                    enabled,
+                });
+            }
+        }
         if let Some(persisted_conv_id) = effect.flush_pending_send
             && let Some(pending) = self.state.pending_send.take()
         {
@@ -1733,6 +1743,19 @@ impl ShaleRootView {
     pub(crate) fn toggle_knowledge_rag(&mut self, cx: &mut Context<Self>) {
         self.state.knowledge_rag_enabled = !self.state.knowledge_rag_enabled;
         self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Turns a knowledge folder on or off for the open conversation only.
+    pub(crate) fn set_knowledge_folder_active(
+        &mut self,
+        folder_id: &str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(command) = self.state.set_knowledge_folder_active(folder_id, enabled) {
+            self.emit_command(command);
+        }
         cx.notify();
     }
 
@@ -3340,11 +3363,26 @@ impl ShaleRootView {
             if trimmed.len() < 2 {
                 self.state.knowledge_preview_hits.clear();
             } else if filter_changed || category_changed {
-                self.emit_command(AppCommand::SearchKnowledgePreview {
-                    query: trimmed.to_owned(),
-                    folder_ids: Vec::new(),
-                    limit: 8,
-                });
+                // An empty list means the default folders, so name them only when
+                // this conversation has its own selection.
+                let has_overrides = self.state.current_knowledge_overrides().is_some();
+                let folder_ids: Vec<String> = if has_overrides {
+                    self.state
+                        .active_knowledge_folders()
+                        .map(|f| f.id.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if has_overrides && folder_ids.is_empty() {
+                    self.state.knowledge_preview_hits.clear();
+                } else {
+                    self.emit_command(AppCommand::SearchKnowledgePreview {
+                        query: trimmed.to_owned(),
+                        folder_ids,
+                        limit: 8,
+                    });
+                }
             }
         } else if trigger.category == Some(MentionCategory::File)
             && (category_changed || self.state.indexed_files.is_empty())
@@ -3421,19 +3459,7 @@ impl ShaleRootView {
             MentionEntry::AttachKnowledgeFolder { folder_id, .. } => {
                 self.strip_active_mention_from_composer(&val, trigger.as_ref(), window, cx);
                 self.state.knowledge_rag_enabled = true;
-                if let Some(folder) = self
-                    .state
-                    .knowledge_folders
-                    .iter_mut()
-                    .find(|f| f.id == folder_id)
-                {
-                    folder.enabled = true;
-                }
-                self.emit_command(AppCommand::ToggleKnowledgeFolder {
-                    folder_id,
-                    enabled: true,
-                });
-                cx.notify();
+                self.set_knowledge_folder_active(&folder_id, true, cx);
             }
             MentionEntry::AddLocalFolder => {
                 self.strip_active_mention_from_composer(&val, trigger.as_ref(), window, cx);
@@ -5050,6 +5076,7 @@ impl ShaleRootView {
         self.state.editing_message_id = None;
         self.state.highlighted_message_id = None;
         self.state.pending_send = None;
+        self.state.draft_knowledge_overrides.clear();
         self.state.awaiting_new_conversation = true;
         self.scroller.update(cx, |s, cx| s.reset(0, cx));
         self.emit_command(AppCommand::CreateConversation {
@@ -5104,8 +5131,7 @@ impl ShaleRootView {
         self.composer_input
             .update(cx, |s, cx| s.set_value("", window, cx));
 
-        let use_knowledge = self.state.knowledge_rag_enabled
-            && self.state.knowledge_folders.iter().any(|f| f.enabled);
+        let use_knowledge = self.state.uses_knowledge();
 
         if let Some(target_id) = self.state.editing_message_id.take()
             && let Some(conv_id) = self.state.active_tree.as_mut().map(|tree| {

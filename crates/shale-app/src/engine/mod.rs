@@ -93,6 +93,10 @@ const IMPORTED_THEMES_SETTING_KEY: &str = "ui.imported_themes_json";
 /// Key in `app_settings` storing versioned user workspace preferences.
 const PREFERENCES_SETTING_KEY: &str = "ui.preferences.v1";
 
+/// Key in `app_settings` recording that the user was told once that knowledge
+/// excerpts are sent to a provider outside this device.
+const KNOWLEDGE_DISCLOSURE_SETTING_KEY: &str = "knowledge.remote_disclosure_shown.v1";
+
 /// Maximum number of knowledge passages retrieved per RAG-enabled turn.
 const DEFAULT_KNOWLEDGE_TOP_K: usize = 6;
 
@@ -400,6 +404,11 @@ struct EngineState {
     cost_cache: Mutex<Option<CostSummaryCache>>,
     hotkey_daemon: Arc<Mutex<crate::hotkey::HotkeyDaemon>>,
     rss_bytes: Arc<AtomicU64>,
+    /// Held while reading and emitting the knowledge override snapshot so
+    /// concurrent conversation lanes cannot deliver an older snapshot last.
+    knowledge_override_emit_lock: tokio::sync::Mutex<()>,
+    /// Held while checking and recording the one-time knowledge disclosure.
+    knowledge_disclosure_lock: tokio::sync::Mutex<()>,
 }
 
 /// Background application engine wiring `shale-store`, `shale-providers`, and `shale-mcp`.
@@ -484,6 +493,8 @@ impl ShaleEngine {
             cost_cache: Mutex::new(None),
             hotkey_daemon: Arc::new(Mutex::new(hotkey_daemon)),
             rss_bytes: Arc::clone(&rss_bytes),
+            knowledge_override_emit_lock: tokio::sync::Mutex::new(()),
+            knowledge_disclosure_lock: tokio::sync::Mutex::new(()),
         });
 
         // Background RSS sampler task (runs off UI thread).

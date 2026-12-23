@@ -430,6 +430,14 @@ pub(crate) fn validate_base_url(
     })
 }
 
+/// Whether requests to this provider base URL stay on this machine. An empty
+/// `raw` means the provider's default URL. Invalid URLs return `false`, as do
+/// LAN hosts, which are a different machine even for Ollama and LM Studio.
+#[must_use]
+pub fn is_loopback_base_url(kind: ProviderKind, raw: &str) -> bool {
+    validate_base_url(kind, raw, false).is_ok_and(|base| base.host_class == HostClass::Loopback)
+}
+
 /// Whether outbound requests may traverse a proxy.
 ///
 /// `Direct` installs `.no_proxy()` so connect-time DNS validation sees the

@@ -302,6 +302,8 @@ pub struct KnowledgeFolder {
     pub path: String,
     pub indexed_files: usize,
     pub chunk_count: usize,
+    /// Default for conversations without their own override. Use
+    /// [`ShaleUiState::is_knowledge_folder_active`] for the open conversation.
     pub enabled: bool,
 }
 
@@ -743,6 +745,8 @@ pub struct CoreEventEffect {
     pub sync_model_params: bool,
     pub auto_approve_tool_call: Option<(ConversationId, MessageId, ToolCallId)>,
     pub flush_pending_send: Option<ConversationId>,
+    /// Folder choices made before the conversation existed, to persist for it now.
+    pub persist_knowledge_overrides: Option<(ConversationId, HashMap<String, bool>)>,
     pub open_quick_ask: bool,
 }
 
@@ -1650,6 +1654,11 @@ pub struct ShaleUiState {
     pub knowledge_rag_enabled: bool,
     pub knowledge_embeddings: shale_core::KnowledgeEmbeddingConfig,
     pub knowledge_folders: Vec<KnowledgeFolder>,
+    /// Per-conversation folder choices by folder ID. Folders without an entry
+    /// follow [`KnowledgeFolder::enabled`].
+    pub conversation_knowledge_overrides: HashMap<ConversationId, HashMap<String, bool>>,
+    /// Folder choices for a new chat that has no persisted conversation yet.
+    pub draft_knowledge_overrides: HashMap<String, bool>,
     pub message_citations: HashMap<MessageId, Vec<KnowledgeCitation>>,
     /// Owning conversation for each cached citation entry so `ConversationDeleted` can prune
     /// inactive conversations' citations without loading their message trees.
@@ -1806,6 +1815,8 @@ impl Default for ShaleUiState {
             knowledge_rag_enabled: true,
             knowledge_embeddings: shale_core::KnowledgeEmbeddingConfig::default(),
             knowledge_folders: Vec::new(),
+            conversation_knowledge_overrides: HashMap::new(),
+            draft_knowledge_overrides: HashMap::new(),
             message_citations: HashMap::new(),
             message_citation_conversations: HashMap::new(),
             message_citation_order: VecDeque::new(),
@@ -2607,6 +2618,17 @@ impl ShaleUiState {
                 if self.pending_conversation_id == Some(loaded_id) {
                     self.pending_conversation_id = None;
                 }
+                // Folder choices made in a blank chat belong to the conversation
+                // created for it, not to an existing one the user opens instead.
+                let draft_overrides = std::mem::take(&mut self.draft_knowledge_overrides);
+                if !draft_overrides.is_empty()
+                    && self.active_tree.is_none()
+                    && (self.awaiting_new_conversation || self.pending_send.is_some())
+                {
+                    self.conversation_knowledge_overrides
+                        .insert(loaded_id, draft_overrides.clone());
+                    effect.persist_knowledge_overrides = Some((loaded_id, draft_overrides));
+                }
                 self.accept_initial_conversation = false;
                 self.awaiting_new_conversation = false;
                 self.active_tree = Some(*tree);
@@ -2690,6 +2712,8 @@ impl ShaleUiState {
             }
             CoreEvent::ConversationDeleted { conversation_id } => {
                 self.prune_conversation_citations(conversation_id);
+                self.conversation_knowledge_overrides
+                    .remove(&conversation_id);
                 self.conversations.retain(|c| c.id != conversation_id);
                 self.bump_sidebar_generation();
                 if self.compacting_conversation_id == Some(conversation_id) {
@@ -3156,6 +3180,15 @@ impl ShaleUiState {
                         enabled: f.enabled,
                     })
                     .collect();
+            }
+            CoreEvent::ConversationKnowledgeOverridesUpdated { overrides } => {
+                self.conversation_knowledge_overrides.clear();
+                for entry in overrides {
+                    self.conversation_knowledge_overrides
+                        .entry(entry.conversation_id)
+                        .or_default()
+                        .insert(entry.folder_id, entry.enabled);
+                }
             }
             CoreEvent::KnowledgeFolderIndexed {
                 folder_id,
@@ -3979,7 +4012,7 @@ impl ShaleUiState {
                             folder_id: folder.id.clone(),
                             name: folder.name.clone(),
                             indexed_files: folder.indexed_files,
-                            enabled: folder.enabled,
+                            enabled: self.is_knowledge_folder_active(folder),
                         });
                     }
                 }
@@ -4015,7 +4048,7 @@ impl ShaleUiState {
                         folder_id: f.id.clone(),
                         name: f.name.clone(),
                         indexed_files: f.indexed_files,
-                        enabled: f.enabled,
+                        enabled: self.is_knowledge_folder_active(f),
                     })
                     .collect();
                 entries.push(MentionEntry::AddLocalFolder);
@@ -4120,10 +4153,76 @@ impl ShaleUiState {
         &self.monthly_cost_summary
     }
 
-    /// Returns the currently active knowledge folder, if any is enabled.
+    /// Returns the first knowledge folder used by the open conversation, if any.
     #[must_use]
     pub fn active_knowledge_folder(&self) -> Option<&KnowledgeFolder> {
-        self.knowledge_folders.iter().find(|f| f.enabled)
+        self.active_knowledge_folders().next()
+    }
+
+    /// Knowledge folders used by the open conversation.
+    pub fn active_knowledge_folders(&self) -> impl Iterator<Item = &KnowledgeFolder> {
+        self.knowledge_folders
+            .iter()
+            .filter(|f| self.is_knowledge_folder_active(f))
+    }
+
+    /// Folder overrides of the open conversation, or of the blank new chat.
+    #[must_use]
+    pub fn current_knowledge_overrides(&self) -> Option<&HashMap<String, bool>> {
+        match self.active_conversation_id() {
+            Some(id) => self.conversation_knowledge_overrides.get(&id),
+            None => Some(&self.draft_knowledge_overrides),
+        }
+        .filter(|overrides| !overrides.is_empty())
+    }
+
+    /// Whether the open conversation uses `folder`: its own override if it has
+    /// one, otherwise the folder's default.
+    #[must_use]
+    pub fn is_knowledge_folder_active(&self, folder: &KnowledgeFolder) -> bool {
+        self.current_knowledge_overrides()
+            .and_then(|overrides| overrides.get(&folder.id).copied())
+            .unwrap_or(folder.enabled)
+    }
+
+    /// Whether the next turn in the open conversation should retrieve knowledge.
+    #[must_use]
+    pub fn uses_knowledge(&self) -> bool {
+        self.knowledge_rag_enabled && self.active_knowledge_folder().is_some()
+    }
+
+    /// Turns a folder on or off for the open conversation only and returns the
+    /// command that persists it. In a blank new chat the choice is kept as a draft
+    /// and persisted once the conversation exists, so there is no command yet.
+    #[must_use]
+    pub fn set_knowledge_folder_active(
+        &mut self,
+        folder_id: &str,
+        enabled: bool,
+    ) -> Option<AppCommand> {
+        let default_enabled = self
+            .knowledge_folders
+            .iter()
+            .find(|f| f.id == folder_id)?
+            .enabled;
+        let conversation_id = self.active_conversation_id();
+        let overrides = match conversation_id {
+            Some(id) => self.conversation_knowledge_overrides.entry(id).or_default(),
+            None => &mut self.draft_knowledge_overrides,
+        };
+        // Matches the store: choosing the default means following it again.
+        if enabled == default_enabled {
+            overrides.remove(folder_id);
+        } else {
+            overrides.insert(folder_id.to_owned(), enabled);
+        }
+        conversation_id.map(
+            |conversation_id| AppCommand::SetConversationKnowledgeFolder {
+                conversation_id,
+                folder_id: folder_id.to_owned(),
+                enabled,
+            },
+        )
     }
 
     /// Snapshots current workspace settings into a sanitized [`AppPreferences`] ready for persistence.

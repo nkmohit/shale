@@ -20,6 +20,7 @@ use shale_store::{
 
 use tempfile::tempdir;
 
+mod conversation_folders;
 mod indexing_and_search;
 mod pdf_extraction;
 mod scale_and_edge_cases;

@@ -192,6 +192,8 @@ fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>)
         active_cost_period: Mutex::new(CostPeriod::Last30Days),
         cost_cache: Mutex::new(None),
         hotkey_daemon: Arc::new(Mutex::new(hotkey_daemon)),
+        knowledge_override_emit_lock: tokio::sync::Mutex::new(()),
+        knowledge_disclosure_lock: tokio::sync::Mutex::new(()),
         rss_bytes: Arc::new(AtomicU64::new(0)),
     });
     (state, event_rx)

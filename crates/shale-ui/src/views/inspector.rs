@@ -567,9 +567,7 @@ impl ShaleRootView {
         let knowledge_section = (!self.state.knowledge_folders.is_empty()).then(|| {
             let total_files: usize = self
                 .state
-                .knowledge_folders
-                .iter()
-                .filter(|f| f.enabled)
+                .active_knowledge_folders()
                 .map(|f| f.indexed_files)
                 .sum();
             let mut sec = v_flex()
@@ -584,7 +582,7 @@ impl ShaleRootView {
                     Some(format!("{total_files} files")),
                 ));
             for (idx, folder) in self.state.knowledge_folders.iter().enumerate() {
-                let enabled = folder.enabled;
+                let enabled = self.state.is_knowledge_folder_active(folder);
                 let folder_id_toggle = folder.id.clone();
                 let folder_id_reindex = folder.id.clone();
                 let folder_id_remove = folder.id.clone();
@@ -672,16 +670,11 @@ impl ShaleRootView {
                                         .small()
                                         .checked(enabled)
                                         .on_change(cx.listener(move |this, checked, _, cx| {
-                                            if let Some(f) =
-                                                this.state.knowledge_folders.get_mut(idx)
-                                            {
-                                                f.enabled = *checked;
-                                            }
-                                            this.emit_command(AppCommand::ToggleKnowledgeFolder {
-                                                folder_id: folder_id_toggle.clone(),
-                                                enabled: *checked,
-                                            });
-                                            cx.notify();
+                                            this.set_knowledge_folder_active(
+                                                &folder_id_toggle,
+                                                *checked,
+                                                cx,
+                                            );
                                         })),
                                 ),
                         ),

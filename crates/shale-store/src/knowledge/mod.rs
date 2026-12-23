@@ -31,6 +31,7 @@ mod citations;
 mod embeddings;
 mod indexing;
 mod ingestion;
+mod overrides;
 mod query;
 mod retrieval;
 mod security;
@@ -398,7 +399,8 @@ impl Store {
         })
     }
 
-    /// Enables or disables a knowledge folder for search queries.
+    /// Sets whether a knowledge folder is used by default. Conversations with
+    /// their own override for the folder are unaffected.
     pub fn toggle_knowledge_folder(&self, folder_id: &str, enabled: bool) -> StoreResult<()> {
         self.with_conn(|conn| {
             let changed = conn.execute(

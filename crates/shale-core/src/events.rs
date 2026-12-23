@@ -320,6 +320,15 @@ pub struct KnowledgeFolderSummary {
     pub last_indexed_at: Option<DateTime<Utc>>,
 }
 
+/// One conversation's explicit choice for a knowledge folder, taking precedence
+/// over the folder's default ([`KnowledgeFolderSummary::enabled`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationKnowledgeOverride {
+    pub conversation_id: ConversationId,
+    pub folder_id: String,
+    pub enabled: bool,
+}
+
 /// Single retrieved knowledge passage citation attached to an assistant turn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KnowledgeCitation {
@@ -647,8 +656,17 @@ pub enum AppCommand {
     AddKnowledgeFolder { path: String },
     /// Removes a registered knowledge folder and its indexed chunks.
     RemoveKnowledgeFolder { folder_id: String },
-    /// Enables or disables a knowledge folder for RAG retrieval.
+    /// Sets whether a knowledge folder is used by default, in every conversation
+    /// without its own override.
     ToggleKnowledgeFolder { folder_id: String, enabled: bool },
+    /// Turns a knowledge folder on or off for one conversation only. Choosing the
+    /// folder's current default removes the override, so the conversation follows
+    /// the default again.
+    SetConversationKnowledgeFolder {
+        conversation_id: ConversationId,
+        folder_id: String,
+        enabled: bool,
+    },
     /// Incrementally re-indexes an existing knowledge folder.
     ReindexKnowledgeFolder { folder_id: String },
     /// Ingests local files (text, code, Markdown, PDF, images) or indexes dropped
@@ -865,6 +883,11 @@ pub enum CoreEvent {
     /// Registered local knowledge folders list updated.
     KnowledgeFoldersUpdated {
         folders: Vec<KnowledgeFolderSummary>,
+    },
+    /// Complete set of per-conversation knowledge folder overrides. Replaces any
+    /// previously received set.
+    ConversationKnowledgeOverridesUpdated {
+        overrides: Vec<ConversationKnowledgeOverride>,
     },
     /// A knowledge folder finished incremental indexing.
     KnowledgeFolderIndexed {

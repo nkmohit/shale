@@ -4,9 +4,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use shale_core::{
     AppPreferences, ConversationId, CoreEvent, KnowledgeCitation, KnowledgeFolderSummary, Message,
-    MessageId, ModelParams, NotificationLevel, Role,
+    ModelParams, NotificationLevel, ProviderConfig, Role,
 };
-use shale_providers::OpenAiEmbeddingClient;
+use shale_providers::{OpenAiEmbeddingClient, is_loopback_base_url};
 use shale_store::{KnowledgeEmbedder, format_cited_context};
 use tokio::runtime::Handle as RuntimeHandle;
 use tokio_util::sync::CancellationToken;
@@ -243,6 +243,37 @@ pub(super) async fn handle_toggle_knowledge_folder(
     }
 }
 
+pub(super) async fn handle_set_conversation_knowledge_folder(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    folder_id: String,
+    enabled: bool,
+) {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        store.set_conversation_knowledge_folder(conversation_id, &folder_id, enabled)
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(shale_store::StoreError::NotFound { .. }))
+            if state.is_conversation_deleted(conversation_id) =>
+        {
+            return;
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Knowledge Folder Error",
+                format!("Could not update this conversation's folders: {err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "set_conversation_knowledge_folder panicked"),
+    }
+    // Also after a failure, so the UI drops its optimistic change.
+    state.emit_knowledge_overrides_updated().await;
+}
+
 pub(super) async fn handle_reindex_knowledge_folder(state: &Arc<EngineState>, folder_id: String) {
     let embedder = resolve_knowledge_embedder(state)
         .await
@@ -349,6 +380,66 @@ pub(super) async fn handle_list_indexed_files(
 }
 
 impl EngineState {
+    pub(super) async fn emit_knowledge_overrides_updated(self: &Arc<Self>) {
+        let _emit_order = self.knowledge_override_emit_lock.lock().await;
+        let store = Arc::clone(&self.store);
+        match tokio::task::spawn_blocking(move || store.list_conversation_knowledge_overrides())
+            .await
+        {
+            Ok(Ok(overrides)) => {
+                self.emit(CoreEvent::ConversationKnowledgeOverridesUpdated { overrides });
+            }
+            Ok(Err(err)) => {
+                self.notify(
+                    NotificationLevel::Error,
+                    "Knowledge Base Error",
+                    format!("Failed to load per-conversation knowledge folders: {err}"),
+                );
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "blocking task panicked while loading knowledge overrides");
+            }
+        }
+    }
+
+    /// Tells the user, once per profile, that knowledge excerpts are about to be
+    /// sent to a provider outside this device. Does nothing for loopback providers.
+    async fn disclose_remote_knowledge_use(self: &Arc<Self>, provider: &ProviderConfig) {
+        if is_loopback_base_url(provider.kind, &provider.base_url) {
+            return;
+        }
+        let _once = self.knowledge_disclosure_lock.lock().await;
+        let store = Arc::clone(&self.store);
+        let recorded = tokio::task::spawn_blocking(move || {
+            if store
+                .get_setting(KNOWLEDGE_DISCLOSURE_SETTING_KEY)?
+                .is_some()
+            {
+                return Ok(true);
+            }
+            store.set_setting(KNOWLEDGE_DISCLOSURE_SETTING_KEY, "true")?;
+            Ok::<_, shale_store::StoreError>(false)
+        })
+        .await;
+        match recorded {
+            Ok(Ok(true)) => return,
+            Ok(Ok(false)) => {}
+            // Showing the notice again is better than never showing it.
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "failed to record knowledge disclosure");
+            }
+            Err(err) => tracing::error!(error = %err, "knowledge disclosure task panicked"),
+        }
+        self.notify(
+            NotificationLevel::Info,
+            "Knowledge Excerpts Leave This Device",
+            format!(
+                "Matching excerpts from the knowledge folders enabled in this chat are sent to {} with your messages. Turn folders off in the composer, or turn off Knowledge RAG, to stop this.",
+                provider.display_name
+            ),
+        );
+    }
+
     pub(super) async fn emit_knowledge_folders_updated(self: &Arc<Self>) {
         let store = Arc::clone(&self.store);
         match tokio::task::spawn_blocking(move || {
@@ -382,18 +473,20 @@ impl EngineState {
 
 /// Performs optional Local Knowledge RAG retrieval for a streaming turn.
 ///
-/// Injects prompt-injection-hardened `<retrieved_document>` citations into
-/// `params.system_prompt` and emits `KnowledgeCitationsLoaded`. Returns
-/// `false` if `cancel` fired while waiting for semantic query embeddings.
+/// Searches only the folders selected for the conversation: its own overrides,
+/// then the folder defaults. Injects prompt-injection-hardened
+/// `<retrieved_document>` citations into `params.system_prompt` and emits
+/// `KnowledgeCitationsLoaded`. Returns `false` if `cancel` fired while waiting for semantic query embeddings.
 pub(super) async fn inject_knowledge_context(
     state: &Arc<EngineState>,
-    conversation_id: ConversationId,
-    message_id: MessageId,
+    provider: &ProviderConfig,
+    assistant_msg: &Message,
     history: &[Message],
     params: &mut ModelParams,
     cancel: &CancellationToken,
     suppress_events: &AtomicBool,
 ) -> bool {
+    let (conversation_id, message_id) = (assistant_msg.conversation_id, assistant_msg.id);
     let Some(query_text) = history
         .iter()
         .rev()
@@ -406,25 +499,35 @@ pub(super) async fn inject_knowledge_context(
         return true;
     }
 
+    // Resolve the selection once so every query below uses the same folders.
     let store_check = Arc::clone(&state.store);
-    let has_enabled_chunks =
-        tokio::task::spawn_blocking(move || store_check.has_enabled_knowledge_chunks(None))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or(false);
-
-    if !has_enabled_chunks {
-        return true;
-    }
+    let selected = tokio::task::spawn_blocking(move || {
+        let ids = store_check.conversation_knowledge_folder_ids(conversation_id)?;
+        let has_chunks = store_check.has_enabled_knowledge_chunks(Some(&ids))?;
+        Ok::<_, shale_store::StoreError>(has_chunks.then_some(ids))
+    })
+    .await;
+    let folder_ids = match selected {
+        Ok(Ok(Some(ids))) => ids,
+        Ok(Ok(None)) => return true,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "could not resolve knowledge folders; continuing without citations");
+            return true;
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "knowledge folder resolution task panicked");
+            return true;
+        }
+    };
 
     let semantic_query: Option<(String, Vec<f32>)> = if let Some(client) =
         resolve_knowledge_embedder(state).await
     {
         let store_sem = Arc::clone(&state.store);
         let model_id_check = client.model_id().to_owned();
+        let semantic_folder_ids = folder_ids.clone();
         let has_matching_semantic = tokio::task::spawn_blocking(move || {
-            store_sem.has_enabled_semantic_chunks(None, &model_id_check)
+            store_sem.has_enabled_semantic_chunks(Some(&semantic_folder_ids), &model_id_check)
         })
         .await
         .ok()
@@ -475,7 +578,7 @@ pub(super) async fn inject_knowledge_context(
             .as_ref()
             .map(|(model, vec)| (model.as_str(), vec.as_slice()));
         store.query_knowledge_with_semantic_vector(
-            None,
+            Some(&folder_ids),
             &query_text,
             DEFAULT_KNOWLEDGE_TOP_K,
             sem_ref,
@@ -487,6 +590,9 @@ pub(super) async fn inject_knowledge_context(
             let cited_block =
                 format_cited_context(&search_res.passages, DEFAULT_KNOWLEDGE_CONTEXT_CHARS);
             if !cited_block.is_empty() {
+                if !cancel.is_cancelled() {
+                    state.disclose_remote_knowledge_use(provider).await;
+                }
                 match &mut params.system_prompt {
                     Some(existing) if !existing.trim().is_empty() => {
                         existing.push_str("\n\n");

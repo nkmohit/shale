@@ -799,3 +799,99 @@ fn composer_context_gauge_reacts_to_model_switch_and_surfaces_compact_branch_chi
         "clicking Compact branch chip must emit AppCommand::CompactBranch"
     );
 }
+
+#[gpui_kit::test]
+fn issue_460_knowledge_pill_changes_only_the_open_conversation(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+
+    let (conv_id, folder_id) = cx
+        .update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("composer-knowledge-0", cx);
+            let state = view.read(cx).state();
+            let folder = &state.knowledge_folders[0];
+            assert!(folder.enabled, "the folder default must not change");
+            assert!(!state.is_knowledge_folder_active(folder));
+            assert!(!state.uses_knowledge());
+            let ids = (state.active_conversation_id().unwrap(), folder.id.clone());
+
+            // Another conversation still uses the folder.
+            let other = shale_core::ConversationTree::new(shale_core::Conversation::new("Other"));
+            view.update(cx, |v, cx| {
+                v.state_mut()
+                    .apply_core_event(CoreEvent::ConversationLoaded {
+                        tree: Box::new(other),
+                    });
+                cx.notify();
+            });
+            assert!(view.read(cx).state().uses_knowledge());
+            ids
+        })
+        .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SetConversationKnowledgeFolder { conversation_id, folder_id: fid, enabled: false }
+            if *conversation_id == conv_id && *fid == folder_id
+    )));
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c, AppCommand::ToggleKnowledgeFolder { .. }))
+    );
+}
+
+#[gpui_kit::test]
+fn issue_460_new_chat_folder_choice_is_persisted_before_its_first_message(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.active_tree = None;
+    state.composer_attachments.clear();
+    let mut second_folder = state.knowledge_folders[0].clone();
+    second_folder.id = "second".into();
+    state.knowledge_folders.push(second_folder);
+    let off_folder = state.knowledge_folders[0].id.clone();
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("composer-knowledge-0", cx);
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| {
+            s.set_value("Hello", window, cx);
+        });
+        window.render_frame(cx);
+        window.click("composer-send-btn", cx);
+        let created = shale_core::ConversationTree::new(shale_core::Conversation::new("New"));
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(created),
+                },
+                window,
+                cx,
+            );
+        });
+        let state = view.read(cx).state();
+        assert!(!state.is_knowledge_folder_active(&state.knowledge_folders[0]));
+        assert!(state.draft_knowledge_overrides.is_empty());
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    let set_ix = cmds
+        .iter()
+        .position(|c| {
+            matches!(
+                c,
+                AppCommand::SetConversationKnowledgeFolder { folder_id, enabled: false, .. }
+                    if *folder_id == off_folder
+            )
+        })
+        .expect("draft folder choice must be persisted");
+    let send_ix = cmds
+        .iter()
+        .position(|c| matches!(c, AppCommand::SendMessage { .. }))
+        .expect("queued message must be sent");
+    assert!(set_ix < send_ix);
+}
