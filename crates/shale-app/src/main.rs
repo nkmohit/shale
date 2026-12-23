@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use shale_app::cli::open_store_with_recovery;
 use shale_app::{
-    CliAction, CliConfig, EngineConfig, HotkeyDaemon, ShaleEngine, help_text, parse_args,
+    CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig, ShaleEngine, help_text, parse_args,
     seed_demo_data, version_text,
 };
 use shale_core::{AppCommand, ConversationId, SecretStore};
@@ -117,12 +117,25 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
     let integrity_store = Arc::downgrade(&store);
     let integrity_db_path = db_path;
 
-    // Start the OS global hotkey daemon and register Quick Ask (degrades
-    // non-fatally on headless/Wayland/unsupported sessions).
-    let (mut hotkey_daemon, hotkey_rx) = HotkeyDaemon::with_default_backend();
-    let _hotkey_outcome = hotkey_daemon.start_with_quick_ask();
+    // Defer OS global hotkey initialization and Quick Ask registration off the
+    // synchronous cold-start path (following `DeferredSecretStore::spawn_probe()`):
+    // - Linux/Windows: run immediately on a dedicated background thread so slow
+    //   Wayland xdg-desktop-portal IPC (up to 35s), X11, or Win32 setup never
+    //   delays window creation or first-frame rendering.
+    // - macOS: Carbon HIToolbox APIs are main-thread-only, so `spawn_default()`
+    //   is compile-time gated out and we wire the event channel now, triggering
+    //   inline startup on the main thread right after the first GPUI frame.
+    #[cfg(target_os = "macos")]
+    let (deferred_hotkey, hotkey_rx) = DeferredHotkeyDaemon::pending();
+    #[cfg(not(target_os = "macos"))]
+    let (deferred_hotkey, hotkey_rx) = DeferredHotkeyDaemon::spawn_default();
 
-    let shutdown = ShutdownCoordinator::new(engine_handle, hotkey_daemon, runtime, store);
+    #[cfg(target_os = "macos")]
+    let deferred_hotkey_inline = Some(Arc::clone(&deferred_hotkey));
+    #[cfg(not(target_os = "macos"))]
+    let deferred_hotkey_inline = None;
+
+    let shutdown = ShutdownCoordinator::new(engine_handle, deferred_hotkey, runtime, store);
     let app_shutdown = Arc::clone(&shutdown);
 
     gpui_kit::application()
@@ -177,6 +190,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                     on_new_window,
                     event_rx: primary_event_rx,
                     hotkey_rx,
+                    deferred_hotkey_inline,
                     deferred_secrets,
                     rss_atomic,
                     integrity_store,

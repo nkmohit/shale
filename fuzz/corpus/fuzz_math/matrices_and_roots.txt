@@ -1,0 +1,1 @@
+\sqrt[3]{\frac{\alpha + \beta}{\gamma}} + \begin{pmatrix} a & b \\ c & d \end{pmatrix} + \left( \hat{x}_{i}^{2} \right)

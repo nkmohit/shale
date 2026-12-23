@@ -23,6 +23,7 @@
 //!   - Headless fallback backend ([`HeadlessBackend`])
 //!   - Deterministic [`MockHotkeyBackend`] + [`MockHotkeyController`] for tests
 
+mod deferred;
 mod keycode;
 mod macos;
 #[cfg(target_os = "macos")]
@@ -47,6 +48,7 @@ mod x11_native;
 
 use std::ops::{BitAnd, BitOr, BitOrAssign};
 
+pub use deferred::DeferredHotkeyDaemon;
 pub use keycode::KeyCode;
 pub use macos::{
     CARBON_EVENT_NOT_HANDLED_ERR, CARBON_HOT_KEY_SIGNATURE, CARBON_NO_ERR, MacOsBackend,

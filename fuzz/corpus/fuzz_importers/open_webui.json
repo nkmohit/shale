@@ -1,0 +1,1 @@
+[{"id": "owui-1", "title": "Open WebUI", "chat": {"history": {"messages": {"m1": {"id": "m1", "parentId": null, "childrenIds": ["m2"], "role": "user", "content": "Q", "timestamp": 1700000001}, "m2": {"id": "m2", "parentId": "m1", "childrenIds": [], "role": "assistant", "content": "A", "timestamp": 1700000002}}}}}]
