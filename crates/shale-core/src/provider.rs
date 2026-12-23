@@ -4,6 +4,7 @@ use std::fmt;
 use std::ops::{Add, AddAssign};
 use std::sync::atomic::{Ordering, compiler_fence};
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -524,44 +525,110 @@ impl Default for ModelParams {
 /// NOT assumed free here because cloud providers (Groq, Cerebras, OpenRouter, etc.)
 /// bill for them; local providers (`Ollama`, `LmStudio`) are priced at `$0.00` by
 /// [`estimate_cost_for_model`] via [`ProviderKind::is_local`].
+///
+/// Returns the rates in effect now. Use [`default_model_pricing_at`] for usage recorded
+/// at another time.
 #[must_use]
 pub fn default_model_pricing(model_id: &str) -> Option<ModelPricing> {
-    let lower = model_id.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return None;
-    }
+    default_model_pricing_at(model_id, Utc::now())
+}
 
-    // Explicit local runtime prefixes are always zero-cost regardless of model tag.
-    if lower.starts_with("ollama/")
+fn has_local_runtime_prefix(lower: &str) -> bool {
+    lower.starts_with("ollama/")
         || lower.starts_with("lmstudio/")
         || lower.starts_with("lm-studio/")
         || lower.starts_with("local/")
         || lower == "ollama"
         || lower == "lmstudio"
         || lower == "lm-studio"
-    {
-        return Some(ModelPricing::free());
+}
+
+/// Returns `true` for ids that cost nothing whatever their base model charges: explicit
+/// local runtime prefixes and OpenRouter's `:free` variants.
+///
+/// Checked before any price row or scheduled change, because `matches_model_prefix`
+/// accepts `:` as a delimiter and would bill a `:free` variant at its base model's rates.
+fn is_zero_cost_id(lower: &str) -> bool {
+    has_local_runtime_prefix(lower) || lower.ends_with(":free")
+}
+
+/// [`default_model_pricing`] with the rates that were in effect at `at`.
+#[must_use]
+pub fn default_model_pricing_at(model_id: &str, at: DateTime<Utc>) -> Option<ModelPricing> {
+    let lower = model_id.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
     }
 
-    // Checked before the table because `matches_model_prefix` accepts `:` as a delimiter,
-    // which would otherwise bill the variant at its base model's paid rates.
-    if lower.ends_with(":free") {
+    if is_zero_cost_id(&lower) {
         return Some(ModelPricing::free());
+    }
+    if let Some(changed) = scheduled_model_pricing_at(&lower, at) {
+        return Some(changed);
     }
 
     let normalized = lower.rsplit('/').next().unwrap_or(&lower);
 
     // Order more-specific prefixes before general prefixes.
     const TABLE: &[(&str, ModelPricing)] = &[
-        // OpenAI (December 2026 standard short-context rates).
-        // Full ids stay ahead of family prefixes so `gpt-6.2-sol` is not billed as `gpt-5`.
+        // OpenAI standard short-context rates, checked 2026-12-23 against
+        // https://developers.openai.com/api/docs/pricing. GPT-5.6 and later also bill
+        // cache writes; the 30-minute write rate is used. Models without a cached rate
+        // on that page (the `-pro` ids) bill cached input at the full input rate.
         (
             "gpt-6.3-astra",
-            ModelPricing::with_cached(8.00, 40.00, 0.40),
+            ModelPricing::with_cache_rates(8.00, 40.00, 0.40, 10.00),
         ),
-        ("gpt-6.2-sol", ModelPricing::with_cached(2.00, 10.00, 0.10)),
-        ("gpt-6.1-terra", ModelPricing::with_cached(1.00, 5.00, 0.05)),
-        ("gpt-6-luna", ModelPricing::with_cached(0.10, 0.50, 0.01)),
+        (
+            "gpt-6.2-astra",
+            ModelPricing::with_cache_rates(8.00, 40.00, 0.40, 10.00),
+        ),
+        (
+            "gpt-6-astra",
+            ModelPricing::with_cache_rates(10.00, 50.00, 1.00, 12.50),
+        ),
+        (
+            "gpt-6.2-sol",
+            ModelPricing::with_cache_rates(2.00, 10.00, 0.10, 2.50),
+        ),
+        (
+            "gpt-6.1-sol",
+            ModelPricing::with_cache_rates(2.00, 10.00, 0.10, 2.50),
+        ),
+        (
+            "gpt-6-sol",
+            ModelPricing::with_cache_rates(2.00, 10.00, 0.20, 2.50),
+        ),
+        (
+            "gpt-6.1-terra",
+            ModelPricing::with_cache_rates(1.00, 5.00, 0.05, 1.25),
+        ),
+        (
+            "gpt-6-luna",
+            ModelPricing::with_cache_rates(0.10, 0.50, 0.01, 0.125),
+        ),
+        (
+            "gpt-5.6-sol",
+            ModelPricing::with_cache_rates(5.00, 30.00, 0.50, 6.25),
+        ),
+        (
+            "gpt-5.6-terra",
+            ModelPricing::with_cache_rates(2.00, 12.00, 0.20, 2.50),
+        ),
+        (
+            "gpt-5.6-luna",
+            ModelPricing::with_cache_rates(0.20, 1.20, 0.02, 0.25),
+        ),
+        ("gpt-5.5-pro", ModelPricing::new(30.00, 180.00)),
+        ("gpt-5.5", ModelPricing::with_cached(5.00, 30.00, 0.50)),
+        ("gpt-5.4-pro", ModelPricing::new(30.00, 180.00)),
+        ("gpt-5.4-mini", ModelPricing::with_cached(0.75, 4.50, 0.075)),
+        ("gpt-5.4-nano", ModelPricing::with_cached(0.20, 1.25, 0.02)),
+        ("gpt-5.4", ModelPricing::with_cached(2.50, 15.00, 0.25)),
+        (
+            "gpt-5.3-codex",
+            ModelPricing::with_cached(1.75, 14.00, 0.175),
+        ),
         ("gpt-5.2-pro", ModelPricing::new(21.00, 168.00)),
         ("gpt-5.2", ModelPricing::with_cached(1.75, 14.00, 0.175)),
         ("gpt-5.1", ModelPricing::with_cached(1.25, 10.00, 0.125)),
@@ -585,7 +652,8 @@ pub fn default_model_pricing(model_id: &str) -> Option<ModelPricing> {
         // December 2026 Claude API ids are dateless; OpenRouter uses dots (`claude-opus-5.5`).
         // Cache-hit rates are the published standard rates; 5-minute ephemeral cache writes
         // are billed at 1.25x base input. Haiku 5.5 uses the <=100k-prompt rate; longer
-        // prompts are higher on Anthropic's price page.
+        // prompts are higher on Anthropic's price page. Claude 5 rows checked 2026-12-23
+        // against https://platform.claude.com/docs/en/about-claude/pricing.
         (
             "claude-fable-5-2",
             ModelPricing::with_cache_rates(8.00, 40.00, 0.20, 10.00),
@@ -595,8 +663,48 @@ pub fn default_model_pricing(model_id: &str) -> Option<ModelPricing> {
             ModelPricing::with_cache_rates(8.00, 40.00, 0.20, 10.00),
         ),
         (
+            "claude-fable-5-1",
+            ModelPricing::with_cache_rates(10.00, 50.00, 0.25, 12.50),
+        ),
+        (
+            "claude-fable-5.1",
+            ModelPricing::with_cache_rates(10.00, 50.00, 0.25, 12.50),
+        ),
+        (
+            "claude-fable-5",
+            ModelPricing::with_cache_rates(10.00, 50.00, 1.00, 12.50),
+        ),
+        (
             "claude-fable",
             ModelPricing::with_cache_rates(8.00, 40.00, 0.20, 10.00),
+        ),
+        (
+            "claude-mythos-5-2",
+            ModelPricing::with_cache_rates(8.00, 40.00, 0.20, 10.00),
+        ),
+        (
+            "claude-mythos-5.2",
+            ModelPricing::with_cache_rates(8.00, 40.00, 0.20, 10.00),
+        ),
+        (
+            "claude-mythos-5-1",
+            ModelPricing::with_cache_rates(10.00, 50.00, 0.25, 12.50),
+        ),
+        (
+            "claude-mythos-5.1",
+            ModelPricing::with_cache_rates(10.00, 50.00, 0.25, 12.50),
+        ),
+        (
+            "claude-mythos-5",
+            ModelPricing::with_cache_rates(10.00, 50.00, 1.00, 12.50),
+        ),
+        (
+            "claude-opus-5-6",
+            ModelPricing::with_cache_rates(4.00, 20.00, 0.20, 5.00),
+        ),
+        (
+            "claude-opus-5.6",
+            ModelPricing::with_cache_rates(4.00, 20.00, 0.20, 5.00),
         ),
         (
             "claude-opus-5-5",
@@ -608,7 +716,15 @@ pub fn default_model_pricing(model_id: &str) -> Option<ModelPricing> {
         ),
         (
             "claude-opus-5",
-            ModelPricing::with_cache_rates(4.00, 20.00, 0.20, 5.00),
+            ModelPricing::with_cache_rates(5.00, 25.00, 0.50, 6.25),
+        ),
+        (
+            "claude-sonnet-5-6",
+            ModelPricing::with_cache_rates(2.00, 10.00, 0.10, 2.50),
+        ),
+        (
+            "claude-sonnet-5.6",
+            ModelPricing::with_cache_rates(2.00, 10.00, 0.10, 2.50),
         ),
         (
             "claude-sonnet-5-5",
@@ -620,7 +736,7 @@ pub fn default_model_pricing(model_id: &str) -> Option<ModelPricing> {
         ),
         (
             "claude-sonnet-5",
-            ModelPricing::with_cache_rates(2.00, 10.00, 0.10, 2.50),
+            ModelPricing::with_cache_rates(2.00, 10.00, 0.20, 2.50),
         ),
         (
             "claude-haiku-5-5",
@@ -743,6 +859,7 @@ pub fn default_model_pricing(model_id: &str) -> Option<ModelPricing> {
             ModelPricing::with_cache_rates(0.80, 4.00, 0.08, 1.00),
         ),
         // Google Gemini (December 2026 paid standard rates, implicit cache).
+        // Announced price changes are in `SCHEDULED_PRICE_CHANGES`.
         (
             "gemini-4-carbon",
             ModelPricing::with_cached(4.00, 20.00, 0.20),
@@ -757,6 +874,10 @@ pub fn default_model_pricing(model_id: &str) -> Option<ModelPricing> {
         ),
         (
             "gemini-4-hydrogen",
+            ModelPricing::with_cached(1.50, 7.50, 0.075),
+        ),
+        (
+            "gemini-helium",
             ModelPricing::with_cached(1.50, 7.50, 0.075),
         ),
         (
@@ -798,7 +919,7 @@ pub fn default_model_pricing(model_id: &str) -> Option<ModelPricing> {
         ),
         (
             "gemini-2.5-flash-lite",
-            ModelPricing::with_cached(0.10, 0.40, 0.025),
+            ModelPricing::with_cached(0.10, 0.40, 0.01),
         ),
         (
             "gemini-2.5-flash",
@@ -834,13 +955,102 @@ pub fn default_model_pricing(model_id: &str) -> Option<ModelPricing> {
         ("ministral-3b", ModelPricing::new(0.04, 0.04)),
     ];
 
-    for &(prefix, pricing) in TABLE {
-        if matches_model_prefix(normalized, prefix) {
-            return Some(pricing);
-        }
-    }
+    TABLE
+        .iter()
+        .find(|(prefix, _)| matches_pricing_row(normalized, prefix))
+        .map(|&(_, pricing)| pricing)
+}
 
-    None
+/// A published price change that replaces a table row from a given instant on.
+struct ScheduledPriceChange {
+    model_prefix: &'static str,
+    /// Unix seconds (UTC) from which `pricing` applies.
+    effective_from_unix_secs: i64,
+    pricing: ModelPricing,
+}
+
+/// 2027-01-01T00:00:00Z. Google's page gives a date without a time zone; UTC is assumed.
+const JANUARY_1_2027_UNIX_SECS: i64 = 1_798_761_600;
+
+/// Announced price changes, oldest first. The main table holds the rates that apply
+/// before the first change, so earlier usage keeps its original cost.
+///
+/// Gemini 3.6/3.8 Flash promotional rates run "through December 31, 2026" (checked
+/// 2026-12-23 against https://aistudio.google.com/docs/pricing).
+const SCHEDULED_PRICE_CHANGES: &[ScheduledPriceChange] = &[
+    ScheduledPriceChange {
+        model_prefix: "gemini-3.8-flash",
+        effective_from_unix_secs: JANUARY_1_2027_UNIX_SECS,
+        pricing: ModelPricing::with_cached(1.50, 7.50, 0.15),
+    },
+    ScheduledPriceChange {
+        model_prefix: "gemini-3.6-flash",
+        effective_from_unix_secs: JANUARY_1_2027_UNIX_SECS,
+        pricing: ModelPricing::with_cached(1.50, 7.50, 0.15),
+    },
+];
+
+/// Returns the rates from the latest announced price change in effect for `model_id`
+/// at `at`, or `None` when no change has taken effect.
+///
+/// Use this to refresh rates that were looked up earlier, such as a cached model listing.
+#[must_use]
+pub fn scheduled_model_pricing_at(model_id: &str, at: DateTime<Utc>) -> Option<ModelPricing> {
+    let lower = model_id.trim().to_ascii_lowercase();
+    if is_zero_cost_id(&lower) {
+        return None;
+    }
+    let normalized = lower.rsplit('/').next().unwrap_or(&lower);
+    SCHEDULED_PRICE_CHANGES
+        .iter()
+        .rev()
+        .find(|change| {
+            at.timestamp() >= change.effective_from_unix_secs
+                && matches_model_prefix(normalized, change.model_prefix)
+        })
+        .map(|change| change.pricing)
+}
+
+/// Instants at which any built-in price changes, ascending and without duplicates.
+///
+/// Usage may be summed before pricing only within one of the periods these delimit.
+#[must_use]
+pub fn pricing_change_instants() -> Vec<DateTime<Utc>> {
+    let mut instants: Vec<DateTime<Utc>> = SCHEDULED_PRICE_CHANGES
+        .iter()
+        .filter_map(|change| DateTime::from_timestamp(change.effective_from_unix_secs, 0))
+        .collect();
+    instants.sort_unstable();
+    instants.dedup();
+    instants
+}
+
+/// Rows that price one model version only. A later minor version (`gpt-5.7`,
+/// `claude-opus-5-7`) must not inherit their rates: siblings are priced differently, and
+/// an unpriced request is visible in Usage & Cost while a wrong price is not.
+const SINGLE_VERSION_ROWS: &[&str] = &[
+    "gpt-5",
+    "claude-fable-5",
+    "claude-mythos-5",
+    "claude-opus-5",
+    "claude-sonnet-5",
+];
+
+fn matches_pricing_row(normalized: &str, prefix: &str) -> bool {
+    matches_model_prefix(normalized, prefix)
+        && !(SINGLE_VERSION_ROWS.contains(&prefix)
+            && starts_with_minor_version(&normalized[prefix.len()..]))
+}
+
+/// Returns `true` for suffixes such as `.7` or `-7-preview`, but not for the base version
+/// (`-0`), dated snapshots (`-2025-08-07`, `-20260115`), or named variants (`-codex`).
+fn starts_with_minor_version(suffix: &str) -> bool {
+    let Some(rest) = suffix.strip_prefix(['.', '-']) else {
+        return false;
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let ends_cleanly = !rest[digits..].starts_with(|c: char| c.is_ascii_alphanumeric());
+    (1..=2).contains(&digits) && ends_cleanly && rest[..digits].bytes().any(|digit| digit != b'0')
 }
 
 fn matches_model_prefix(normalized: &str, prefix: &str) -> bool {
@@ -854,16 +1064,31 @@ fn matches_model_prefix(normalized: &str, prefix: &str) -> bool {
 
 /// Estimates USD cost for a specific provider and model, returning `Some(0.0)`
 /// for local providers.
+///
+/// Applies the rates in effect now, which suits an upcoming request. Price recorded
+/// usage with [`estimate_cost_for_model_at`] so its cost does not change later.
 #[must_use]
 pub fn estimate_cost_for_model(
     provider: ProviderKind,
     model_id: &str,
     usage: &TokenUsage,
 ) -> Option<f64> {
+    estimate_cost_for_model_at(provider, model_id, usage, Utc::now())
+}
+
+/// [`estimate_cost_for_model`] with the rates that were in effect at `at`, the time of
+/// the request.
+#[must_use]
+pub fn estimate_cost_for_model_at(
+    provider: ProviderKind,
+    model_id: &str,
+    usage: &TokenUsage,
+    at: DateTime<Utc>,
+) -> Option<f64> {
     if provider.is_local() {
         return Some(0.0);
     }
-    default_model_pricing(model_id).map(|p| p.estimate_cost_usd(usage))
+    default_model_pricing_at(model_id, at).map(|p| p.estimate_cost_usd(usage))
 }
 
 /// Fresh-install model. Anthropic's models overview (December 2026) recommends
@@ -1061,7 +1286,13 @@ pub fn builtin_model_catalog() -> Vec<ModelInfo> {
 
 #[cfg(test)]
 mod catalog_tests {
-    use super::{DEFAULT_MODEL_ID, builtin_model_catalog, default_model_pricing};
+    use chrono::{DateTime, TimeZone, Utc};
+
+    use super::{
+        DEFAULT_MODEL_ID, ModelPricing, ProviderKind, TokenUsage, builtin_model_catalog,
+        default_model_pricing, default_model_pricing_at, estimate_cost_for_model_at,
+        pricing_change_instants, scheduled_model_pricing_at,
+    };
 
     #[test]
     fn curated_catalog_is_current_and_every_model_is_priced() {
@@ -1142,8 +1373,6 @@ mod catalog_tests {
 
     #[test]
     fn opus_4_6_to_4_8_claude_5_fable_gemini_3_and_gpt_5_pro_rates() {
-        use super::{ModelPricing, TokenUsage};
-
         // Opus 4.6, 4.7, 4.8 must resolve to $5/$25 ($0.50 cache-read, $6.25 cache-write),
         // NOT fall through to Opus 4's $15/$75 rate.
         for id in [
@@ -1201,14 +1430,14 @@ mod catalog_tests {
         for (id, inp, out, read, write) in [
             ("claude-opus-5-5", 4.00, 20.00, 0.20, 5.00),
             ("claude-opus-5.5", 4.00, 20.00, 0.20, 5.00),
-            ("claude-opus-5-0", 4.00, 20.00, 0.20, 5.00),
+            ("claude-opus-5-0", 5.00, 25.00, 0.50, 6.25),
             ("claude-sonnet-5-5", 2.00, 10.00, 0.10, 2.50),
-            ("claude-sonnet-5", 2.00, 10.00, 0.10, 2.50),
+            ("claude-sonnet-5", 2.00, 10.00, 0.20, 2.50),
             ("claude-haiku-5-5", 0.10, 0.50, 0.01, 0.125),
             ("claude-haiku-5", 0.10, 0.50, 0.01, 0.125),
             ("claude-fable-5-2", 8.00, 40.00, 0.20, 10.00),
             ("claude-fable-5.2", 8.00, 40.00, 0.20, 10.00),
-            ("claude-fable-5", 8.00, 40.00, 0.20, 10.00),
+            ("claude-fable-5", 10.00, 50.00, 1.00, 12.50),
         ] {
             let p = default_model_pricing(id).unwrap_or_else(|| panic!("missing pricing for {id}"));
             assert!((p.input_per_million_usd - inp).abs() < 1e-9, "{id}");
@@ -1234,8 +1463,6 @@ mod catalog_tests {
             ("gemini-3.1-flash-lite", 0.25, 1.50, 0.025),
             ("gemini-3.5-flash", 1.50, 9.00, 0.15),
             ("gemini-3.5-flash-lite", 0.30, 2.50, 0.03),
-            ("gemini-3.6-flash", 0.75, 3.75, 0.075),
-            ("gemini-3.8-flash", 0.75, 3.75, 0.075),
             ("google/gemini-3-pro-preview", 2.00, 12.00, 0.20),
         ] {
             let p = default_model_pricing(id).unwrap_or_else(|| panic!("missing pricing for {id}"));
@@ -1393,5 +1620,165 @@ mod catalog_tests {
             serde_json::from_str::<super::ModelParams>(&json).expect("round trip"),
             params
         );
+    }
+
+    fn utc(year: i32, month: u32, day: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(year, month, day, 0, 0, 0)
+            .single()
+            .expect("valid UTC date")
+    }
+
+    /// Prices checked 2026-12-23 on the providers' official pages:
+    /// https://developers.openai.com/api/docs/pricing (Standard, short context),
+    /// https://platform.claude.com/docs/en/about-claude/pricing and
+    /// https://aistudio.google.com/docs/pricing (paid tier, Standard).
+    #[test]
+    fn current_model_ids_use_their_published_rates() {
+        let write = ModelPricing::with_cache_rates;
+        let cached = ModelPricing::with_cached;
+        let uncached = ModelPricing::new;
+        let checked_on = utc(2026, 12, 23);
+        for (id, expected) in [
+            ("gpt-6.3-astra", write(8.00, 40.00, 0.40, 10.00)),
+            ("gpt-6.2-astra", write(8.00, 40.00, 0.40, 10.00)),
+            ("gpt-6-astra", write(10.00, 50.00, 1.00, 12.50)),
+            ("gpt-6.2-sol", write(2.00, 10.00, 0.10, 2.50)),
+            ("gpt-6.1-sol", write(2.00, 10.00, 0.10, 2.50)),
+            ("gpt-6-sol", write(2.00, 10.00, 0.20, 2.50)),
+            ("gpt-6.1-terra", write(1.00, 5.00, 0.05, 1.25)),
+            ("gpt-6-luna", write(0.10, 0.50, 0.01, 0.125)),
+            ("gpt-5.6-sol", write(5.00, 30.00, 0.50, 6.25)),
+            ("gpt-5.6-terra", write(2.00, 12.00, 0.20, 2.50)),
+            ("gpt-5.6-luna", write(0.20, 1.20, 0.02, 0.25)),
+            ("gpt-5.5", cached(5.00, 30.00, 0.50)),
+            ("openai/gpt-5.5", cached(5.00, 30.00, 0.50)),
+            ("gpt-5.5-2026-04-23", cached(5.00, 30.00, 0.50)),
+            ("gpt-5.5-pro", uncached(30.00, 180.00)),
+            ("gpt-5.5-pro-2026-04-23", uncached(30.00, 180.00)),
+            ("gpt-5.4", cached(2.50, 15.00, 0.25)),
+            ("gpt-5.4-pro", uncached(30.00, 180.00)),
+            ("gpt-5.4-mini", cached(0.75, 4.50, 0.075)),
+            ("gpt-5.4-nano", cached(0.20, 1.25, 0.02)),
+            ("gpt-5.3-codex", cached(1.75, 14.00, 0.175)),
+            ("openai/gpt-5.3-codex", cached(1.75, 14.00, 0.175)),
+            ("claude-opus-5-6", write(4.00, 20.00, 0.20, 5.00)),
+            ("claude-opus-5.6", write(4.00, 20.00, 0.20, 5.00)),
+            ("claude-opus-5-5", write(4.00, 20.00, 0.20, 5.00)),
+            ("claude-opus-5", write(5.00, 25.00, 0.50, 6.25)),
+            ("anthropic/claude-opus-5", write(5.00, 25.00, 0.50, 6.25)),
+            ("claude-sonnet-5-6", write(2.00, 10.00, 0.10, 2.50)),
+            ("claude-sonnet-5.6", write(2.00, 10.00, 0.10, 2.50)),
+            ("claude-sonnet-5", write(2.00, 10.00, 0.20, 2.50)),
+            ("claude-fable-5-2", write(8.00, 40.00, 0.20, 10.00)),
+            ("claude-fable-5-1", write(10.00, 50.00, 0.25, 12.50)),
+            ("claude-fable-5.1", write(10.00, 50.00, 0.25, 12.50)),
+            ("claude-fable-5", write(10.00, 50.00, 1.00, 12.50)),
+            ("claude-mythos-5-2", write(8.00, 40.00, 0.20, 10.00)),
+            ("claude-mythos-5.2", write(8.00, 40.00, 0.20, 10.00)),
+            ("claude-mythos-5-1", write(10.00, 50.00, 0.25, 12.50)),
+            ("claude-mythos-5.1", write(10.00, 50.00, 0.25, 12.50)),
+            ("claude-mythos-5", write(10.00, 50.00, 1.00, 12.50)),
+            ("gemini-helium", cached(1.50, 7.50, 0.075)),
+            ("google/gemini-helium", cached(1.50, 7.50, 0.075)),
+            ("gemini-2.5-flash-lite", cached(0.10, 0.40, 0.01)),
+        ] {
+            assert_eq!(
+                default_model_pricing_at(id, checked_on),
+                Some(expected),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn base_version_rows_do_not_price_later_minor_versions() {
+        for later in [
+            "gpt-5.3",
+            "gpt-5.7",
+            "gpt-5.7-pro",
+            "gpt-5.10",
+            "claude-opus-5-7",
+            "claude-opus-5.7",
+            "claude-sonnet-5-7-20270115",
+            "claude-mythos-5-3",
+        ] {
+            assert_eq!(default_model_pricing(later), None, "{later}");
+        }
+        for (same_version, base) in [
+            ("gpt-5-2025-08-07", "gpt-5"),
+            ("gpt-5-chat-latest", "gpt-5"),
+            ("gpt-5-codex", "gpt-5"),
+            ("claude-opus-5-20260724", "claude-opus-5"),
+            ("claude-opus-5:thinking", "claude-opus-5"),
+        ] {
+            let pricing = default_model_pricing(same_version);
+            assert!(pricing.is_some(), "{same_version}");
+            assert_eq!(pricing, default_model_pricing(base), "{same_version}");
+        }
+    }
+
+    #[test]
+    fn gemini_flash_promotion_ends_with_the_message_date() {
+        let promotion = ModelPricing::with_cached(0.75, 3.75, 0.075);
+        let regular = ModelPricing::with_cached(1.50, 7.50, 0.15);
+        let change = utc(2027, 1, 1);
+        let last_promotional_second = change - chrono::Duration::seconds(1);
+        let usage = TokenUsage {
+            input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            ..TokenUsage::default()
+        };
+        assert_eq!(pricing_change_instants(), vec![change]);
+
+        for id in [
+            "gemini-3.6-flash",
+            "gemini-3.8-flash",
+            "google/gemini-3.8-flash",
+        ] {
+            assert_eq!(
+                default_model_pricing_at(id, last_promotional_second),
+                Some(promotion),
+                "{id}"
+            );
+            assert_eq!(default_model_pricing_at(id, change), Some(regular), "{id}");
+            assert_eq!(
+                scheduled_model_pricing_at(id, last_promotional_second),
+                None
+            );
+            assert_eq!(scheduled_model_pricing_at(id, change), Some(regular));
+
+            for (at, expected) in [(last_promotional_second, 4.50), (change, 9.00)] {
+                let cost = estimate_cost_for_model_at(ProviderKind::Google, id, &usage, at)
+                    .expect("priced");
+                assert!((cost - expected).abs() < 1e-9, "{id} at {at}: {cost}");
+            }
+        }
+
+        // OpenRouter `:free` variants must not pick up the scheduled paid rates.
+        for id in [
+            "google/gemini-3.6-flash:free",
+            "google/gemini-3.8-flash:free",
+        ] {
+            for at in [last_promotional_second, change] {
+                assert_eq!(
+                    default_model_pricing_at(id, at),
+                    Some(ModelPricing::free()),
+                    "{id} at {at}"
+                );
+                assert_eq!(scheduled_model_pricing_at(id, at), None, "{id} at {at}");
+                assert_eq!(
+                    estimate_cost_for_model_at(ProviderKind::OpenRouter, id, &usage, at),
+                    Some(0.0),
+                    "{id} at {at}"
+                );
+            }
+        }
+
+        // Local runtimes stay free, and models without an announced change are unaffected.
+        assert_eq!(
+            default_model_pricing_at("ollama/gemini-3.8-flash", change),
+            Some(ModelPricing::free())
+        );
+        assert_eq!(scheduled_model_pricing_at("gemini-3.5-flash", change), None);
     }
 }

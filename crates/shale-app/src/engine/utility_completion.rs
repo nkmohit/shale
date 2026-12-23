@@ -2,7 +2,7 @@
 
 use futures::StreamExt as _;
 use shale_core::{ConversationId, Message, ModelParams};
-use shale_providers::{ChatRequest, FinishReason, LlmProvider, StreamPart};
+use shale_providers::{ChatRequest, FinishReason, LlmProvider, PromptReuse, StreamPart};
 use tokio_util::sync::CancellationToken;
 
 /// Smallest output limit for a model that may think first. Local runtimes count thinking toward
@@ -77,6 +77,7 @@ async fn collect_output(
     }
     let user_msg = Message::user(ConversationId::new(), None, request.prompt.clone());
     let chat_req = ChatRequest::new(request.model_id.clone(), vec![user_msg], params)
+        .with_prompt_reuse(PromptReuse::OneOff)
         .with_minimized_reasoning(minimize_reasoning);
     let mut parts = client
         .stream_chat(chat_req, cancel.clone())

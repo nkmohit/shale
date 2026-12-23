@@ -102,6 +102,28 @@ pub enum StreamPart {
     Finish(FinishReason),
 }
 
+/// Which parts of a request a later request can repeat.
+///
+/// Providers that bill cache writes above the normal input price (Anthropic) use
+/// this to skip writes that nothing could read. Others may ignore it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PromptReuse {
+    /// The next turn repeats the whole prompt.
+    #[default]
+    Conversation,
+    /// The system prompt ends in text chosen for this turn, such as retrieved
+    /// passages, so the next turn repeats only what comes before that text.
+    Turn {
+        /// Length of the leading part of `params.system_prompt` that later turns repeat.
+        stable_system_bytes: usize,
+        /// Whether the messages are worth caching for another request of this turn's
+        /// tool loop.
+        cache_messages: bool,
+    },
+    /// Nothing follows this request (Quick Ask, Arena, title generation).
+    OneOff,
+}
+
 /// A provider-agnostic chat completion request.
 #[derive(Debug, Clone)]
 pub struct ChatRequest {
@@ -131,6 +153,8 @@ pub struct ChatRequest {
     /// Set by the provider when the server refused `tools` and the request was sent without
     /// them. Shared between clones, so the caller can read it after [`LlmProvider::stream_chat`].
     tools_rejected: Arc<AtomicBool>,
+    /// How much of this prompt later requests can repeat.
+    pub prompt_reuse: PromptReuse,
     /// Longest wait for response headers on each HTTP attempt. Separate from
     /// the per-chunk idle timeout, which only starts once headers arrive.
     pub response_header_timeout: Duration,
@@ -150,6 +174,7 @@ impl ChatRequest {
             discovered_max_output_tokens: None,
             minimize_reasoning: false,
             tools_rejected: Arc::default(),
+            prompt_reuse: PromptReuse::default(),
             response_header_timeout: Duration::from_secs(u64::from(
                 DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
             )),
@@ -186,6 +211,13 @@ impl ChatRequest {
     #[must_use]
     pub fn with_replay_state(mut self, state: HashMap<String, Value>) -> Self {
         self.replay_state = state;
+        self
+    }
+
+    /// Declares how much of this prompt later requests can repeat.
+    #[must_use]
+    pub const fn with_prompt_reuse(mut self, reuse: PromptReuse) -> Self {
+        self.prompt_reuse = reuse;
         self
     }
 
