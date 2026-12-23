@@ -24,13 +24,17 @@
 #     Compares ${GITHUB_REF_NAME#v} to the cargo metadata workspace version.
 #   msi-version <semver>
 #     Prints the 4-part Windows Installer (MSI) version for <semver>.
+#   verify-windows-exe <path-to-exe> [windows|console]
+#     Fails unless the PE has that subsystem (default windows), the Shale icon,
+#     and a FileVersion equal to the cargo metadata workspace version. A
+#     relative path is resolved against the repository root.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 usage() {
-  echo "usage: release_guards.sh <macos-plan|windows-plan|checksums-plan|print-workspace-version|compare-versions|assert-tag-version|msi-version>" >&2
+  echo "usage: release_guards.sh <macos-plan|windows-plan|checksums-plan|print-workspace-version|compare-versions|assert-tag-version|msi-version|verify-windows-exe>" >&2
   exit 2
 }
 
@@ -255,6 +259,19 @@ msi_version() {
   ) | tr -d '\r'
 }
 
+verify_windows_exe() {
+  local exe="$1"
+  local subsystem="$2"
+  local py version
+  py="$(find_python)"
+  version="$(workspace_version_from_metadata)"
+  (
+    cd "${REPO_ROOT}"
+    "${py}" packaging/scripts/verify_windows_exe.py \
+      --subsystem "${subsystem}" --expected-version "${version}" "${exe}"
+  )
+}
+
 main() {
   local cmd="${1:-}"
   case "${cmd}" in
@@ -286,6 +303,13 @@ main() {
         exit 2
       fi
       msi_version "$2"
+      ;;
+    verify-windows-exe)
+      if [[ $# -lt 2 || $# -gt 3 ]]; then
+        echo "usage: release_guards.sh verify-windows-exe <path-to-exe> [windows|console]" >&2
+        exit 2
+      fi
+      verify_windows_exe "$2" "${3:-windows}"
       ;;
     *)
       usage

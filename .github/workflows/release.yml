@@ -423,14 +423,9 @@ jobs:
         # x86_64-pc-windows-msvc requires SEH unwind tables; do not pass -C force-unwind-tables=no.
         run: cargo build --release -p shale-app --locked --target x86_64-pc-windows-msvc
 
-      - name: Generate Windows application icon
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          python packaging/scripts/generate_icons.py --ico dist/shale.ico
-          if (-not (Test-Path "dist/shale.ico")) {
-            throw "Expected generated icon at dist/shale.ico"
-          }
+      - name: Verify shale.exe subsystem, icon and version resources
+        shell: bash
+        run: bash packaging/scripts/release_guards.sh verify-windows-exe target/x86_64-pc-windows-msvc/release/shale.exe
 
       - name: Sign shale.exe
         shell: pwsh
@@ -512,7 +507,7 @@ jobs:
             -d BinaryPath="target/x86_64-pc-windows-msvc/release/shale.exe" `
             -d LicensePath="LICENSE" `
             -d ThirdPartyLicensesPath="dist/notices/THIRD_PARTY_LICENSES" `
-            -d IconPath="dist/shale.ico" `
+            -d IconPath="packaging/windows/shale.ico" `
             -o "dist/artifacts/shale-$version-x86_64.msi"
           if ($LASTEXITCODE -ne 0) { throw "wix build failed (exit $LASTEXITCODE)" }
 
