@@ -5255,12 +5255,7 @@ impl ShaleRootView {
                         .text_size(px(11.5))
                         .font_family(mono.clone())
                         .text_color(p.success)
-                        .child(format!(
-                            "Imported {} chats ({} messages) from {}",
-                            summary.conversations_imported,
-                            summary.messages_imported,
-                            summary.format
-                        )),
+                        .child(import_summary_text(&summary)),
                 )
             });
 
@@ -5462,6 +5457,20 @@ impl ShaleRootView {
             .child(migration_cards)
             .child(export_card)
     }
+}
+
+fn import_summary_text(summary: &shale_core::ImportSummary) -> String {
+    let mut text = format!(
+        "Imported {} chats ({} messages) from {}",
+        summary.conversations_imported, summary.messages_imported, summary.format
+    );
+    if summary.messages_merged > 0 {
+        text.push_str(&format!(
+            ", merged {} new messages into existing chats",
+            summary.messages_merged
+        ));
+    }
+    text
 }
 
 fn theme_tile_id(name: &str) -> &'static str {

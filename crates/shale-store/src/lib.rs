@@ -30,7 +30,8 @@ pub use import_chatgpt::{ImportReport, import_chatgpt_export, import_chatgpt_rea
 pub use importers::{
     FORMAT_SNIFF_PREFIX_BYTES, ImportInput, ImportOptions, ImportReport as UniversalImportReport,
     ImportSourceFormat, MAX_IMPORT_BYTES, MAX_IMPORT_JSON_DEPTH, MAX_IMPORT_MESSAGES,
-    detect_import_format, import_auto, import_auto_file, import_auto_reader,
+    MAX_SHALE_JSON_IMPORT_BYTES, detect_import_format, import_auto, import_auto_file,
+    import_auto_reader,
 };
 pub use integrity::{
     DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS, IntegrityCheckCancel, IntegrityCheckOutcome,

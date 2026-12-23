@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use shale_core::{Conversation, ConversationTree, Message, MessageStatus, Role};
 
 use crate::error::{StoreError, StoreResult};
+use crate::importers::MAX_SHALE_JSON_IMPORT_BYTES;
 
 /// Format marker written into JSON exports.
 pub const EXPORT_FORMAT: &str = "shale.conversation";
@@ -48,7 +49,9 @@ fn sorted_messages(tree: &ConversationTree) -> Vec<&Message> {
 
 /// Exports the full tree (every branch) as pretty-printed JSON.
 ///
-/// The output round-trips through [`parse_conversation_json`].
+/// The output round-trips through [`parse_conversation_json`]. A conversation too
+/// large to import again is refused with [`StoreError::ExportTooLarge`], so an
+/// export never turns out to be unusable when it is needed.
 pub fn export_conversation_json(tree: &ConversationTree) -> StoreResult<String> {
     let export = JsonExportRef {
         format: EXPORT_FORMAT,
@@ -56,7 +59,16 @@ pub fn export_conversation_json(tree: &ConversationTree) -> StoreResult<String> 
         conversation: tree.conversation(),
         messages: sorted_messages(tree),
     };
-    Ok(serde_json::to_string_pretty(&export)?)
+    let json = serde_json::to_string_pretty(&export)?;
+    ensure_importable_size(json.len(), MAX_SHALE_JSON_IMPORT_BYTES)?;
+    Ok(json)
+}
+
+fn ensure_importable_size(bytes: usize, limit: usize) -> StoreResult<()> {
+    if bytes > limit {
+        return Err(StoreError::ExportTooLarge { bytes, limit });
+    }
+    Ok(())
 }
 
 /// Rebuilds a [`ConversationTree`] from [`export_conversation_json`] output.
@@ -214,7 +226,10 @@ fn write_message(out: &mut String, tree: &ConversationTree, msg: &Message) {
                 sanitize_markdown_heading(e)
             ));
         }
-        _ => {}
+        MessageStatus::Pending | MessageStatus::Streaming => {
+            trailers.push("_(generation in progress at export time)_".to_owned());
+        }
+        MessageStatus::Complete => {}
     }
     if let Some(usage) = msg.usage {
         trailers.push(format!(
@@ -263,6 +278,18 @@ mod tests {
         let parsed = parse_conversation_json(&valid)?;
         assert_eq!(parsed.conversation().title, "Version Test");
         Ok(())
+    }
+
+    #[test]
+    fn export_size_guard_allows_the_import_limit_and_refuses_one_byte_more() {
+        assert!(ensure_importable_size(64, 64).is_ok());
+        assert!(matches!(
+            ensure_importable_size(65, 64),
+            Err(StoreError::ExportTooLarge {
+                bytes: 65,
+                limit: 64
+            })
+        ));
     }
 
     #[test]

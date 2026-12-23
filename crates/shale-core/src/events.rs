@@ -383,6 +383,12 @@ pub struct ImportSummary {
     pub format: String,
     pub conversations_imported: u64,
     pub messages_imported: u64,
+    /// Existing conversations that gained messages from a newer Shale JSON export.
+    #[serde(default)]
+    pub merged_conversations: Vec<ConversationId>,
+    /// Number of messages added to `merged_conversations`.
+    #[serde(default)]
+    pub messages_merged: u64,
     pub skipped: u64,
     #[serde(default)]
     pub warnings: Vec<String>,

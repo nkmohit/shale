@@ -533,6 +533,8 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
                         format: "Claude".into(),
                         conversations_imported: 12,
                         messages_imported: 148,
+                        merged_conversations: vec![],
+                        messages_merged: 0,
                         skipped: 0,
                         warnings: vec![],
                     },
@@ -601,6 +603,45 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
         AppCommand::ExportConversation { format: shale_core::ExportFormat::Json, destination_path, .. }
         if destination_path == "gpui-virtualized-scroll-mcp-tools.json"
     )));
+}
+
+#[gpui_kit::test]
+fn import_that_adds_messages_to_the_open_conversation_reloads_it(cx: &mut TestAppContext) {
+    let state = demo_showcase_state();
+    let open_id = state.active_tree.as_ref().unwrap().conversation().id;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    let mut selected_after_merging_into = |merged_id| {
+        commands.lock().unwrap().clear();
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::ImportCompleted {
+                        summary: shale_core::ImportSummary {
+                            format: "Shale JSON".into(),
+                            conversations_imported: 0,
+                            messages_imported: 0,
+                            merged_conversations: vec![merged_id],
+                            messages_merged: 2,
+                            skipped: 0,
+                            warnings: vec![],
+                        },
+                    },
+                    window,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+        commands.lock().unwrap().iter().any(|c| {
+            matches!(c, AppCommand::SelectConversation { conversation_id } if *conversation_id == merged_id)
+        })
+    };
+
+    assert!(selected_after_merging_into(open_id));
+    assert!(!selected_after_merging_into(
+        shale_core::ConversationId::new()
+    ));
 }
 
 #[gpui_kit::test]

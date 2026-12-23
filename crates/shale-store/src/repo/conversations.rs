@@ -87,6 +87,24 @@ pub(crate) fn insert_conversation_tx(conn: &Connection, c: &Conversation) -> Sto
     Ok(())
 }
 
+/// Moves a stored conversation to `newer`'s active leaf and `updated_at`, unless the
+/// stored one was updated at the same time or later.
+///
+/// The title is kept: renaming does not change `updated_at`, so there is no way to
+/// tell which title is the more recent one.
+pub(crate) fn advance_conversation_tx(conn: &Connection, newer: &Conversation) -> StoreResult<()> {
+    conn.prepare_cached(
+        "UPDATE conversations SET active_leaf = ?2, updated_at = ?3
+         WHERE id = ?1 AND updated_at < ?3",
+    )?
+    .execute(params![
+        newer.id.to_string(),
+        newer.active_leaf.map(|m| m.to_string()),
+        to_micros(newer.updated_at),
+    ])?;
+    Ok(())
+}
+
 /// Token usage record returned by [`Store::delete_conversation_returning_usage`].
 pub type DeletedUsageEntry = (DateTime<Utc>, ProviderKind, String, TokenUsage);
 

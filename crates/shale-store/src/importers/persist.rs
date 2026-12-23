@@ -1,12 +1,14 @@
 //! Transactional persistence and ID remapping for materialized conversation trees.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::OptionalExtension;
-use shale_core::{ConversationId, ConversationTree, Message, MessageId};
+use shale_core::{ConversationId, ConversationTree, Message, MessageId, MessageStatus};
 
 use crate::error::StoreResult;
-use crate::repo::{conversation_exists_tx, insert_conversation_tx, insert_message_tx};
+use crate::repo::{
+    advance_conversation_tx, conversation_exists_tx, insert_conversation_tx, insert_message_tx,
+};
 
 use super::common::{derive_uuid, format_namespace};
 use super::types::{ImportReport, ImportSourceFormat};
@@ -18,10 +20,14 @@ pub(super) fn persist_tree_tx(
     skip_existing: bool,
     report: &mut ImportReport,
 ) -> StoreResult<()> {
+    cancel_in_progress_messages(&mut tree);
     let orig_conv_id = tree.conversation().id;
     let exists = conversation_exists_tx(tx, orig_conv_id)?;
     let needs_remap = if exists {
         if skip_existing {
+            if format == ImportSourceFormat::ShaleJson {
+                return merge_new_messages_tx(tx, &tree, report);
+            }
             report.skipped += 1;
             return Ok(());
         }
@@ -29,14 +35,7 @@ pub(super) fn persist_tree_tx(
     } else {
         let mut msg_collision = false;
         for msg in tree.all_messages() {
-            let hit: Option<i64> = tx
-                .query_row(
-                    "SELECT 1 FROM messages WHERE id = ?1",
-                    [msg.id.to_string()],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if hit.is_some() {
+            if message_exists_tx(tx, msg.id)? {
                 msg_collision = true;
                 break;
             }
@@ -78,6 +77,81 @@ pub(super) fn persist_tree_tx(
 
     report.conversations_imported += 1;
     report.messages_imported += messages.len() as u64;
+    Ok(())
+}
+
+/// Marks messages that were still being generated at export time as cancelled.
+///
+/// No stream will ever finish them here, and the UI would show the conversation as
+/// generating until the next start.
+fn cancel_in_progress_messages(tree: &mut ConversationTree) {
+    let in_progress: Vec<MessageId> = tree
+        .all_messages()
+        .filter(|m| m.status.is_in_progress())
+        .map(|m| m.id)
+        .collect();
+    for id in in_progress {
+        if let Some(msg) = tree.get_mut(id) {
+            msg.status = MessageStatus::Cancelled;
+        }
+    }
+}
+
+fn message_exists_tx(tx: &rusqlite::Transaction<'_>, id: MessageId) -> StoreResult<bool> {
+    let hit: Option<i64> = tx
+        .prepare_cached("SELECT 1 FROM messages WHERE id = ?1")?
+        .query_row([id.to_string()], |r| r.get(0))
+        .optional()?;
+    Ok(hit.is_some())
+}
+
+/// Adds the messages of a Shale export that its already stored conversation lacks.
+///
+/// Message IDs are stable, so an ID that exists locally is the same message and its
+/// row is left untouched. `tree` is a valid tree, so the parent of every new message
+/// is either stored already or inserted here as well.
+fn merge_new_messages_tx(
+    tx: &rusqlite::Transaction<'_>,
+    tree: &ConversationTree,
+    report: &mut ImportReport,
+) -> StoreResult<()> {
+    let conv = tree.conversation();
+    let stored: HashSet<String> = tx
+        .prepare_cached("SELECT id FROM messages WHERE conversation_id = ?1")?
+        .query_map([conv.id.to_string()], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut new_messages: Vec<&Message> = tree
+        .all_messages()
+        .filter(|m| !stored.contains(&m.id.to_string()))
+        .collect();
+    if new_messages.is_empty() {
+        report.skipped += 1;
+        return Ok(());
+    }
+    // An earlier import that found these IDs in use stored this conversation under
+    // new message IDs. Its messages cannot be matched up, so merging would duplicate
+    // them or attach replies to another conversation.
+    for msg in &new_messages {
+        if message_exists_tx(tx, msg.id)? {
+            report.skipped += 1;
+            report.push_warning(format!(
+                "skipped existing conversation {}: its message ids are used by another conversation",
+                conv.id
+            ));
+            return Ok(());
+        }
+    }
+
+    new_messages.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    for msg in &new_messages {
+        insert_message_tx(tx, msg)?;
+    }
+    advance_conversation_tx(tx, conv)?;
+
+    report.messages_merged += new_messages.len() as u64;
+    if !report.merged_conversations.contains(&conv.id) {
+        report.merged_conversations.push(conv.id);
+    }
     Ok(())
 }
 

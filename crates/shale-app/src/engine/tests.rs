@@ -196,10 +196,40 @@ fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>)
         budget_alert_state: Mutex::new(BudgetAlertState::default()),
         active_cost_period: Mutex::new(CostPeriod::Last30Days),
         cost_cache: Mutex::new(None),
+        cost_failure_notified: AtomicBool::new(false),
         hotkey_daemon: Arc::new(Mutex::new(hotkey_daemon)),
         rss_bytes: Arc::new(AtomicU64::new(0)),
     });
     (state, event_rx)
+}
+
+#[tokio::test]
+async fn cost_summary_failure_is_shown_once_until_a_summary_succeeds() {
+    let (state, mut event_rx) = test_engine_state();
+    let failure = shale_store::StoreError::LockPoisoned;
+    let mut shown_failures = || {
+        let mut count = 0;
+        while let Ok(event) = event_rx.try_recv() {
+            if matches!(
+                event,
+                CoreEvent::Notification {
+                    level: NotificationLevel::Error,
+                    ..
+                }
+            ) {
+                count += 1;
+            }
+        }
+        count
+    };
+
+    state.report_cost_summary_failure(&failure);
+    state.report_cost_summary_failure(&failure);
+    assert_eq!(shown_failures(), 1);
+
+    state.emit_cost_summary().await;
+    state.report_cost_summary_failure(&failure);
+    assert_eq!(shown_failures(), 1);
 }
 
 #[test]

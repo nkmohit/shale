@@ -13,7 +13,7 @@
 //!
 //! All imports enforce strict input byte size, JSON nesting depth, and total
 //! message count bounds, validate timestamps and roles, deduplicate existing
-//! conversations, and persist atomically inside SQLite WAL transactions with
+//! conversations (a newer Shale JSON export adds its new messages to them), and persist atomically inside SQLite WAL transactions with
 //! automatic FTS5 full-text indexing.
 
 mod chatbox;
@@ -53,7 +53,7 @@ use shale::parse_shale_json;
 pub use detect::detect_import_format;
 pub use types::{
     FORMAT_SNIFF_PREFIX_BYTES, ImportInput, ImportOptions, ImportReport, ImportSourceFormat,
-    MAX_IMPORT_BYTES, MAX_IMPORT_JSON_DEPTH, MAX_IMPORT_MESSAGES,
+    MAX_IMPORT_BYTES, MAX_IMPORT_JSON_DEPTH, MAX_IMPORT_MESSAGES, MAX_SHALE_JSON_IMPORT_BYTES,
 };
 
 // ---------------------------------------------------------------------------
@@ -117,6 +117,17 @@ pub fn import_auto<'a>(
                         .to_owned(),
                 ));
             }
+            let max_bytes = if meta.len() > max_bytes as u64 {
+                // Only an oversized file needs the sniff that may raise its limit. The
+                // extra bytes let the sniffer see that the content continues.
+                let mut start = Vec::new();
+                File::open(path)?
+                    .take(2 * FORMAT_SNIFF_PREFIX_BYTES as u64)
+                    .read_to_end(&mut start)?;
+                byte_limit_for(&start, &options)
+            } else {
+                max_bytes
+            };
             let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
             if meta.len() > max_bytes_u64 {
                 return Err(StoreError::Import(format!(
@@ -133,10 +144,15 @@ pub fn import_auto<'a>(
                 }
             }
             let file = File::open(path)?;
-            let bytes = read_bounded(file, max_bytes)?;
+            let bytes = read_input_bounded(file, max_bytes, &options)?;
             import_bytes(store, &bytes, &options, max_depth, max_messages)
         }
         ImportInput::Bytes(bytes) => {
+            let max_bytes = if bytes.len() > max_bytes {
+                byte_limit_for(bytes, &options)
+            } else {
+                max_bytes
+            };
             if bytes.len() > max_bytes {
                 return Err(StoreError::Import(format!(
                     "input size ({} bytes) exceeds maximum allowed limit of {max_bytes} bytes",
@@ -146,7 +162,7 @@ pub fn import_auto<'a>(
             import_bytes(store, bytes, &options, max_depth, max_messages)
         }
         ImportInput::Reader(reader) => {
-            let bytes = read_bounded(reader, max_bytes)?;
+            let bytes = read_input_bounded(reader, max_bytes, &options)?;
             import_bytes(store, &bytes, &options, max_depth, max_messages)
         }
     }
@@ -170,11 +186,54 @@ pub fn import_auto_file(
     import_auto(store, ImportInput::path(path.as_ref()), options)
 }
 
-fn read_bounded<R: Read>(reader: R, max_bytes: usize) -> StoreResult<Vec<u8>> {
-    let cap_plus_one = (max_bytes as u64).saturating_add(1);
-    let mut limited = reader.take(cap_plus_one);
+/// Size limit for input that starts with `start` and exceeds the general limit.
+///
+/// Shale's own export of one conversation gets the higher native limit, because
+/// everything the exporter writes must be importable. Arrays of exports do not:
+/// Shale never writes them, and parsing them needs several times their size.
+fn byte_limit_for(start: &[u8], options: &ImportOptions) -> usize {
+    let is_shale_json = match options.format_override {
+        Some(format) => format == ImportSourceFormat::ShaleJson,
+        None => detect_import_format(start).is_ok_and(|f| f == ImportSourceFormat::ShaleJson),
+    };
+    if is_shale_json && trim_leading_ws(strip_utf8_bom(start)).starts_with(b"{") {
+        options.effective_max_shale_json_bytes()
+    } else {
+        options.effective_max_bytes()
+    }
+}
+
+/// Reads up to `max_bytes`, continuing to the native limit when the content turns
+/// out to be a Shale JSON export.
+fn read_input_bounded<R: Read>(
+    mut reader: R,
+    max_bytes: usize,
+    options: &ImportOptions,
+) -> StoreResult<Vec<u8>> {
     let mut buf = Vec::new();
-    limited.read_to_end(&mut buf)?;
+    reader
+        .by_ref()
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() <= max_bytes {
+        return Ok(buf);
+    }
+    let limit = byte_limit_for(&buf, options);
+    read_more_bounded(reader, buf, limit)
+}
+
+fn read_bounded<R: Read>(reader: R, max_bytes: usize) -> StoreResult<Vec<u8>> {
+    read_more_bounded(reader, Vec::new(), max_bytes)
+}
+
+/// Appends the rest of `reader` to `buf`, failing once the total exceeds `max_bytes`.
+fn read_more_bounded<R: Read>(
+    reader: R,
+    mut buf: Vec<u8>,
+    max_bytes: usize,
+) -> StoreResult<Vec<u8>> {
+    let remaining = max_bytes.saturating_add(1).saturating_sub(buf.len());
+    reader.take(remaining as u64).read_to_end(&mut buf)?;
     if buf.len() > max_bytes {
         return Err(StoreError::Import(format!(
             "input stream exceeds maximum allowed limit of {max_bytes} bytes"
@@ -376,7 +435,7 @@ fn import_bytes(
         })?;
     }
 
-    if report.messages_imported > 0 && options.optimize_fts {
+    if report.messages_imported + report.messages_merged > 0 && options.optimize_fts {
         store.optimize_fts()?;
     }
 

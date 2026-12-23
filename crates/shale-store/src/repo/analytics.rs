@@ -63,11 +63,11 @@ impl Store {
                         return Ok(());
                     };
                     let usage = TokenUsage {
-                        input_tokens: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
-                        output_tokens: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
-                        reasoning_tokens: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
-                        cached_tokens: u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
-                        cache_creation_tokens: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
+                        input_tokens: token_total(row, 3)?,
+                        output_tokens: token_total(row, 4)?,
+                        reasoning_tokens: token_total(row, 5)?,
+                        cached_tokens: token_total(row, 6)?,
+                        cache_creation_tokens: token_total(row, 7)?,
                     };
                     let cost = estimate_cost_for_model(kind, &model, &usage);
                     record_cost_group(acc, kind, model, count, usage, cost);
@@ -104,11 +104,11 @@ impl Store {
                 let cutoff_micros = to_micros(cutoff);
                 let mut msg_stmt = conn.prepare_cached(
                     "SELECT provider_id, model_id, COUNT(*),
-                            COALESCE(SUM(usage_input_tokens), 0),
-                            COALESCE(SUM(usage_output_tokens), 0),
-                            COALESCE(SUM(usage_reasoning_tokens), 0),
-                            COALESCE(SUM(usage_cached_tokens), 0),
-                            COALESCE(SUM(usage_cache_creation_tokens), 0)
+                            TOTAL(usage_input_tokens),
+                            TOTAL(usage_output_tokens),
+                            TOTAL(usage_reasoning_tokens),
+                            TOTAL(usage_cached_tokens),
+                            TOTAL(usage_cache_creation_tokens)
                      FROM messages
                      WHERE usage_input_tokens IS NOT NULL
                        AND provider_id IS NOT NULL
@@ -131,11 +131,11 @@ impl Store {
             } else {
                 let mut msg_stmt = conn.prepare_cached(
                     "SELECT provider_id, model_id, COUNT(*),
-                            COALESCE(SUM(usage_input_tokens), 0),
-                            COALESCE(SUM(usage_output_tokens), 0),
-                            COALESCE(SUM(usage_reasoning_tokens), 0),
-                            COALESCE(SUM(usage_cached_tokens), 0),
-                            COALESCE(SUM(usage_cache_creation_tokens), 0)
+                            TOTAL(usage_input_tokens),
+                            TOTAL(usage_output_tokens),
+                            TOTAL(usage_reasoning_tokens),
+                            TOTAL(usage_cached_tokens),
+                            TOTAL(usage_cache_creation_tokens)
                      FROM messages
                      WHERE usage_input_tokens IS NOT NULL
                        AND provider_id IS NOT NULL
@@ -175,6 +175,16 @@ impl Store {
             Ok(CostSummary::from_breakdowns(breakdowns))
         })
     }
+}
+
+/// Reads a `TOTAL(...)` token column.
+///
+/// SQLite's `SUM` over integers fails with "integer overflow", so a few absurd
+/// counts (for example from an edited import file) would make every summary fail.
+/// `TOTAL` adds as floating point and never fails. It is exact up to 2^53 tokens,
+/// and the cast saturates negative and oversized totals.
+fn token_total(row: &Row<'_>, column: usize) -> rusqlite::Result<u64> {
+    Ok(row.get::<_, f64>(column)? as u64)
 }
 
 fn record_cost_group(

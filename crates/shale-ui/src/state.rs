@@ -744,6 +744,8 @@ pub struct CoreEventEffect {
     pub auto_approve_tool_call: Option<(ConversationId, MessageId, ToolCallId)>,
     pub flush_pending_send: Option<ConversationId>,
     pub open_quick_ask: bool,
+    /// The open conversation changed in storage and must be loaded again.
+    pub reload_conversation: Option<ConversationId>,
 }
 
 impl CoreEventEffect {
@@ -3375,6 +3377,11 @@ impl ShaleUiState {
                     Some((source_app, mcp_servers_imported, providers_imported));
             }
             CoreEvent::ImportCompleted { summary } => {
+                effect.reload_conversation = self
+                    .active_tree
+                    .as_ref()
+                    .map(|tree| tree.conversation().id)
+                    .filter(|id| summary.merged_conversations.contains(id));
                 self.last_import_summary = Some(summary);
             }
             CoreEvent::CostSummaryUpdated {

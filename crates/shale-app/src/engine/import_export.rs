@@ -303,6 +303,8 @@ pub(super) async fn handle_import_auto(
                 format: report.format.display_name().to_owned(),
                 conversations_imported: report.conversations_imported,
                 messages_imported: report.messages_imported,
+                merged_conversations: report.merged_conversations,
+                messages_merged: report.messages_merged,
                 skipped: report.skipped,
                 warnings: report.warnings,
             };
