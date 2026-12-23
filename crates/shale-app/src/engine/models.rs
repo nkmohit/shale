@@ -48,9 +48,7 @@ pub(super) async fn handle_refresh_models(
             }
             match listed {
                 Ok(models) => {
-                    if let Ok(mut by_id) = state.model_catalog_by_provider.lock() {
-                        by_id.insert(cfg.id, models.clone());
-                    }
+                    state.store_refreshed_models(cfg.id, &models);
                     if (provider_id.is_none() || cfg.kind != ProviderKind::OpenAiCompatible)
                         && let Ok(mut cat) = state.model_catalog.lock()
                     {
@@ -273,6 +271,37 @@ impl EngineState {
             .and_then(|map| find_window(map.get(&provider)?))
     }
 
+    /// Keeps the model list that a refresh loaded, unless its provider was deleted
+    /// while the request was running.
+    ///
+    /// The cached provider list is empty after every provider or key change until it
+    /// is read again. That says nothing about this provider, so its list is kept, and
+    /// [`Self::prune_deleted_provider_models`] removes it if the provider is gone.
+    fn store_refreshed_models(&self, provider_id: ProviderId, models: &[ModelInfo]) {
+        // Held until after the insert, so that a prune cannot run between the two.
+        let cache = self
+            .provider_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let may_exist = cache
+            .configs
+            .as_ref()
+            .is_none_or(|configs| configs.iter().any(|c| c.id == provider_id));
+        if may_exist && let Ok(mut by_id) = self.model_catalog_by_provider.lock() {
+            by_id.insert(provider_id, models.to_vec());
+        }
+    }
+
+    /// Removes the model lists of providers that no longer exist. Does nothing while
+    /// the provider list is being read again.
+    fn prune_deleted_provider_models(&self, cache: &ProviderClientCache) {
+        if let Some(configs) = cache.configs.as_ref()
+            && let Ok(mut by_id) = self.model_catalog_by_provider.lock()
+        {
+            by_id.retain(|id, _| configs.iter().any(|c| c.id == *id));
+        }
+    }
+
     pub(super) async fn emit_providers_updated(self: &Arc<Self>) {
         let gen_before = self
             .provider_cache
@@ -308,6 +337,7 @@ impl EngineState {
                     if cache.generation == gen_before && cache.configs.is_none() {
                         cache.configs = Some(providers.clone());
                     }
+                    self.prune_deleted_provider_models(&cache);
                 }
                 self.emit(CoreEvent::ProvidersUpdated {
                     providers,
@@ -331,10 +361,15 @@ impl EngineState {
 
 #[cfg(test)]
 mod tests {
-    use chrono::{Duration, TimeZone, Utc};
-    use shale_core::{ModelPricing, ProviderKind};
+    use std::sync::Arc;
 
-    use super::listed_rates_at;
+    use chrono::{Duration, TimeZone, Utc};
+    use shale_core::{ModelPricing, ProviderConfig, ProviderId, ProviderKind};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use super::super::providers::handle_delete_provider_config;
+    use super::super::tests::test_engine_state;
+    use super::{BackgroundTaskCancel, EngineState, handle_refresh_models, listed_rates_at};
 
     #[test]
     fn listing_loaded_before_a_price_change_does_not_keep_the_old_rates() {
@@ -353,5 +388,105 @@ mod tests {
         assert_eq!(rates(ProviderKind::Google, change), regular);
         // OpenRouter publishes its own prices.
         assert_eq!(rates(ProviderKind::OpenRouter, change), listed);
+    }
+
+    /// Refreshes the models of a saved custom endpoint, and runs `change` after the
+    /// endpoint got the request but before it answers.
+    async fn refresh_during<F>(
+        change: impl FnOnce(Arc<EngineState>, ProviderId) -> F,
+    ) -> RefreshedProvider
+    where
+        F: Future<Output = ()>,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let (state, _events) = test_engine_state();
+        let mut config = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+        config.base_url = format!("http://{}/v1", listener.local_addr().expect("local addr"));
+        state
+            .store
+            .upsert_provider_config(&config)
+            .expect("save provider");
+
+        let cancel = BackgroundTaskCancel::new(&state.shutdown);
+        let refresh = handle_refresh_models(&state, Some(config.id), config.kind, cancel);
+        let endpoint = async {
+            let (mut socket, _) = listener.accept().await.expect("model list request");
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let read = socket.read_buf(&mut request).await.expect("read request");
+                assert_ne!(read, 0, "request ended early");
+            }
+            change(Arc::clone(&state), config.id).await;
+            let body = r#"{"data":[{"id":"custom-model"}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("send model list");
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::join!(refresh, endpoint)
+        })
+        .await
+        .expect("refresh finished");
+        RefreshedProvider {
+            state,
+            id: config.id,
+        }
+    }
+
+    struct RefreshedProvider {
+        state: Arc<EngineState>,
+        id: ProviderId,
+    }
+
+    impl RefreshedProvider {
+        fn has_models(&self) -> bool {
+            self.state
+                .model_catalog_by_provider
+                .lock()
+                .expect("lock model lists")
+                .get(&self.id)
+                .is_some_and(|models| models.iter().any(|m| m.id == "custom-model"))
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_keeps_its_models_while_the_provider_list_is_read_again() {
+        // Saving any provider or key empties the cached provider list.
+        let provider = refresh_during(|state, _| async move {
+            state.invalidate_provider_cache();
+        })
+        .await;
+        assert!(provider.has_models());
+
+        provider.state.emit_providers_updated().await;
+        assert!(provider.has_models(), "the provider still exists");
+    }
+
+    #[tokio::test]
+    async fn refresh_does_not_bring_back_the_models_of_a_deleted_provider() {
+        let provider = refresh_during(|state, id| async move {
+            handle_delete_provider_config(&state, id).await;
+        })
+        .await;
+        assert!(!provider.has_models());
+
+        // The answer can also arrive before the provider list is read again.
+        let provider = refresh_during(|state, id| async move {
+            state
+                .store
+                .delete_provider_config(id)
+                .expect("delete provider");
+            state.invalidate_provider_cache();
+        })
+        .await;
+        provider.state.emit_providers_updated().await;
+        assert!(!provider.has_models());
     }
 }

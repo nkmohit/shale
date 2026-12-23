@@ -345,6 +345,9 @@ pub(super) async fn handle_install_provider_preset(state: &Arc<EngineState>, pre
     .await
     {
         Ok(Ok(saved_cfg)) => {
+            // Before the list is stored: a provider list read before this change does
+            // not have the new provider, and would remove its models again.
+            state.invalidate_provider_cache();
             if !preset_models.is_empty() {
                 if let Ok(mut by_id) = state.model_catalog_by_provider.lock() {
                     by_id.insert(saved_cfg.id, preset_models.clone());
@@ -355,7 +358,6 @@ pub(super) async fn handle_install_provider_preset(state: &Arc<EngineState>, pre
                     models: preset_models,
                 });
             }
-            state.invalidate_provider_cache();
             state.emit_providers_updated().await;
             state.notify(
                 NotificationLevel::Success,

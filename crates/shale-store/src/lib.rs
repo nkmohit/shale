@@ -20,6 +20,8 @@ pub mod integrity;
 pub mod knowledge;
 pub mod migrations;
 pub mod pdf;
+#[cfg(test)]
+mod query_plans;
 pub mod repo;
 pub mod search;
 pub mod secrets;
