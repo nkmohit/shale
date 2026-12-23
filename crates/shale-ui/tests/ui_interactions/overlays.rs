@@ -1311,8 +1311,8 @@ fn tab_stays_inside_every_open_overlay(cx: &mut TestAppContext) {
             window.render_frame(cx);
             let trap = gpui_kit::base::active_focus_trap(window, cx)
                 .unwrap_or_else(|| panic!("{name} must trap focus"));
-            for key in ["tab", "shift-tab"] {
-                for _ in 0..12 {
+            for (key, presses) in [("tab", 12), ("shift-tab", 12), ("f6", 1), ("shift-f6", 1)] {
+                for _ in 0..presses {
                     window.press(key, cx);
                     assert!(
                         trap.contains_focused(window, cx),

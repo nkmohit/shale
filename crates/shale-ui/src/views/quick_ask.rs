@@ -15,8 +15,8 @@ use gpui_kit::{
 use crate::motion::render_streaming_caret;
 use crate::state::{AppMode, SettingsTab};
 use crate::theme::{
-    ShalePalette, kbd_chip, platform_shortcut, provider_dot, shale_strata_mark,
-    tabular_mono_features,
+    ShaleFocusRingExt as _, ShalePalette, kbd_chip, platform_shortcut, provider_dot,
+    shale_strata_mark, tabular_mono_features,
 };
 use crate::views::ShaleRootView;
 use crate::views::thread::{
@@ -99,7 +99,7 @@ impl ShaleRootView {
                             .test_support()
                             .aria_label(format!("Quick Ask model: {model_label}"))
                             .cursor_pointer()
-                            .tab_stop(true)
+                            .tab_index(0)
                             .h(px(24.))
                             .px(px(8.))
                             .rounded(px(6.))
@@ -229,6 +229,8 @@ impl ShaleRootView {
                             .test_support()
                             .aria_label(format!("{} · {}", opt.display_name, opt.provider_label))
                             .cursor_pointer()
+                            .tab_index(0)
+                            .shale_focus_ring_shadow_only(p)
                             .h(px(34.))
                             .mx(px(8.))
                             .px(px(10.))

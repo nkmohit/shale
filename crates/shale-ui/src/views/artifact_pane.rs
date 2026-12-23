@@ -343,7 +343,7 @@ impl ShaleRootView {
             .min_h_0()
             .overflow_hidden();
 
-        let selector_focus = keyed_focus_handle("focus-artifact-pane-selector", window, cx);
+        let selector_focus = self.artifact_selector_focus.clone();
 
         // 1. Header bar
         inner = inner.child(self.render_artifact_header(
@@ -1492,6 +1492,8 @@ fn mode_segment_button(
             gpui_kit::transparent_black()
         })
         .cursor_pointer()
+        .tab_index(0)
+        .shale_focus_ring_shadow_only(p)
         .whitespace_nowrap()
         .hover(|s| s.text_color(p.foreground))
         .on_click(on_click)

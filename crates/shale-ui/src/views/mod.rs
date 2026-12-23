@@ -165,6 +165,8 @@ pub struct ShaleRootView {
     /// Control that had focus before the open dialog overlay took it, with the workspace mode it
     /// belongs to. See [`Self::capture_dialog_overlay_origin`].
     dialog_overlay_origin: Option<(AppMode, FocusHandle)>,
+    /// Artifact pane selector. Kept here so that Esc in its open list can return to it.
+    pub(crate) artifact_selector_focus: FocusHandle,
     pub(crate) sidebar_list_focus: FocusHandle,
     pub(crate) thread_focus: FocusHandle,
     pub(crate) inspector_focus: FocusHandle,
@@ -992,6 +994,7 @@ impl ShaleRootView {
             dialog_overlay_focus: cx.focus_handle(),
             quick_ask_focus: cx.focus_handle(),
             dialog_overlay_origin: None,
+            artifact_selector_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             sidebar_list_focus,
             thread_focus,
             inspector_focus,
@@ -1725,7 +1728,13 @@ impl ShaleRootView {
 
     /// Cycles keyboard focus across major workspace regions (`F6` / `Shift+F6`):
     /// Sidebar → Thread → Composer → Inspector.
+    ///
+    /// Does nothing while an overlay is open: the regions are behind it, and focus must not leave it.
     pub fn cycle_pane_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_modal_overlay_open() {
+            return;
+        }
+
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum PaneRegion {
             Sidebar,
@@ -6051,6 +6060,7 @@ impl Render for ShaleRootView {
                 if this.state.in_chat_find_open {
                     this.close_in_chat_find_state(cx);
                 }
+                let mut closed_artifact_list = false;
                 if !dismissed_transient && this.state.editing_message_id.is_some() {
                     this.cancel_edit_and_branch(window, cx);
                 } else if !dismissed_transient
@@ -6059,12 +6069,15 @@ impl Render for ShaleRootView {
                 {
                     if this.state.artifact_pane.dropdown_open {
                         this.state.artifact_pane.dropdown_open = false;
+                        closed_artifact_list = true;
                     } else {
                         this.close_artifact_pane(cx);
                     }
                 }
                 if had_dialog_overlay {
                     this.restore_dialog_overlay_origin(window, cx);
+                } else if closed_artifact_list {
+                    this.artifact_selector_focus.focus(window, cx);
                 } else {
                     this.focus_handle.focus(window, cx);
                 }

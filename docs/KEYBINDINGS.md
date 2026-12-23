@@ -82,10 +82,10 @@ Built-in presets map to `hotkey_slot` slots `1`–`5`, and custom presets can bi
 | Move selection up / down | `↑` / `↓` | `Up` / `Down` | Command Palette, Global Search, and focused Sidebar thread list |
 | Confirm selection | `↵` | `Enter` | Runs highlighted palette command, jumps to search hit, or opens focused sidebar thread |
 | Next / previous find match | `↵` / `⇧↵` | `Enter` / `Shift+Enter` | In-chat find bar (`⌘F` / `Ctrl+F`) |
-| Move between controls | `⇥` / `⇧⇥` | `Tab` / `Shift+Tab` | Whole window. While the Command Palette, model picker, Global Search, Keyboard Cheat-Sheet, or Quick Ask is open, focus stays inside it |
+| Move between controls | `⇥` / `⇧⇥` | `Tab` / `Shift+Tab` | Whole window. While the Command Palette, model picker, Global Search, Keyboard Cheat-Sheet, or Quick Ask is open, focus stays inside it and `F6` / `Shift+F6` do nothing |
 | Activate focused control | `↵` / `Space` | `Enter` / `Space` | Buttons, chips, cards, and Global Search filters |
 | Change section or segment | `↑` `↓` `←` `→` | `Up` `Down` `Left` `Right` | Focused Settings navigation item or Inspector reasoning-effort segment |
-| Close overlay / find bar | `Esc` | `Esc` | Closes Command Palette, model picker, Global Search, In-Chat Find, Quick Ask, or cancels Edit & Branch. Closing an overlay returns focus to the control that opened it |
+| Close overlay / find bar | `Esc` | `Esc` | Closes Command Palette, model picker, Global Search, In-Chat Find, Quick Ask, or cancels Edit & Branch. Closing an overlay or the artifact list returns focus to the control that opened it |
 
 **Branch navigation:** Click the `< 2/3 >` sibling controls on any branched message (`AppCommand::SwitchBranch`, `O(siblings + depth)`) or click any node in the Inspector's **Branch Map** (`AppCommand::SelectBranchNode`, `O(depth)`) to jump between branches in microseconds. A reply that is still streaming keeps running when you navigate away: the sibling counter shows `generating…` (or `approval needed`), and Stop still ends it.
 

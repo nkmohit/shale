@@ -276,7 +276,7 @@ fn artifact_selector_and_rows_work_from_the_keyboard(cx: &mut TestAppContext) {
     let user = tree
         .insert_message(Message::user(conv_id, None, "Write two files"))
         .expect("insert user message");
-    tree.insert_message(Message::assistant(
+    let assistant = tree.insert_message(Message::assistant(
         conv_id,
         Some(user),
         ProviderKind::Anthropic,
@@ -312,6 +312,23 @@ fn artifact_selector_and_rows_work_from_the_keyboard(cx: &mut TestAppContext) {
         assert!(!pane.dropdown_open);
         assert_eq!(pane.selected_artifact_id.as_deref(), Some("file:b.rs"));
         assert_eq!(window.find("artifact-pane-selector").focused(), Some(true));
+
+        // Esc in the open list closes only the list and returns to the selector.
+        window.press("enter", cx);
+        assert!(view.read(cx).state().artifact_pane.dropdown_open);
+        tab_to(row_id, window, cx);
+        window.press("escape", cx);
+        let pane = &view.read(cx).state().artifact_pane;
+        assert!(pane.open && !pane.dropdown_open);
+        assert_eq!(window.find("artifact-pane-selector").focused(), Some(true));
+
+        // The view mode buttons and the pill under the message are reachable too.
+        tab_to_implicit("artifact-mode-code", window, cx);
+        view.update(cx, |v, cx| v.close_artifact_pane(cx));
+        let pill_id = format!("artifact-pill-{}-0", assistant.as_uuid());
+        tab_to_implicit(gpui_kit::SharedString::from(pill_id), window, cx);
+        window.press("enter", cx);
+        assert!(view.read(cx).state().artifact_pane.open);
     })
     .unwrap();
 }
@@ -1047,6 +1064,104 @@ fn issue_351_theme_mono_and_prose_fonts_stay_resolved_across_switches_and_diffs(
             gpui_kit::base::Theme::global(cx).tokens.typography.sans,
             cx.theme().font_family
         );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn empty_state_and_quick_ask_controls_work_from_the_keyboard(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.active_tree = None;
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let preset_id = view.read(cx).state().presets[1].id;
+        let chip_id = ("empty-preset", preset_id.as_uuid().as_u128() as usize);
+        tab_to_implicit(chip_id, window, cx);
+        window.press("space", cx);
+        assert_eq!(view.read(cx).state().active_preset_id, Some(preset_id));
+
+        tab_to_implicit("empty-card-import", window, cx);
+        window.press("enter", cx);
+        assert_eq!(view.read(cx).state().mode, AppMode::Settings);
+        assert_eq!(view.read(cx).state().settings_tab, SettingsTab::Data);
+
+        view.update(cx, |v, cx| v.open_quick_ask(window, cx));
+        tab_to_implicit("quick-ask-model-chip", window, cx);
+        window.press("enter", cx);
+        assert!(view.read(cx).state().quick_ask.model_picker_open);
+        let options = view.read(cx).state().quick_ask_model_options();
+        let current = view.read(cx).state().quick_ask.model_id.clone();
+        let other = options
+            .iter()
+            .position(|option| option.model_id != current)
+            .expect("another model is listed");
+        tab_to_implicit(
+            gpui_kit::SharedString::from(format!("quick-ask-model-option-{other}")),
+            window,
+            cx,
+        );
+        window.press("enter", cx);
+        let quick_ask = &view.read(cx).state().quick_ask;
+        assert!(!quick_ask.model_picker_open);
+        assert_eq!(quick_ask.model_id, options[other].model_id);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn chat_and_settings_choices_work_from_the_keyboard(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.inspector_collapsed = false;
+    // Tall enough to show the whole Inspector.
+    let (handle, view, commands) = mount_window_with_size(cx, state, size(px(1440.), px(1800.)));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        tab_to_implicit("composer-att-0", window, cx);
+        window.press("enter", cx);
+        assert!(view.read(cx).state().preview_attachment_id.is_some());
+
+        let editor_open = view.read(cx).state().inspector_system_prompt_open;
+        tab_to_implicit("inspector-system-prompt-toggle", window, cx);
+        window.press("enter", cx);
+        assert_ne!(
+            view.read(cx).state().inspector_system_prompt_open,
+            editor_open
+        );
+
+        tab_to_implicit(("branch-map-node", 0usize), window, cx);
+        window.press("enter", cx);
+        assert!(
+            commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|command| matches!(command, AppCommand::SelectBranchNode { .. }))
+        );
+
+        view.update(cx, |v, cx| {
+            v.state_mut().settings_tab = SettingsTab::General;
+            v.set_mode(AppMode::Settings, window, cx);
+        });
+        tab_to_implicit("send-mode-mod-enter", window, cx);
+        window.press("space", cx);
+        assert_eq!(
+            view.read(cx).state().send_mode,
+            shale_core::SendMode::ModEnterSends
+        );
+        tab_to_implicit("font-size-16", window, cx);
+        window.press("enter", cx);
+        assert_eq!(view.read(cx).state().ui_font_size_px(), 16.0);
+
+        view.update(cx, |v, cx| {
+            v.state_mut().settings_tab = SettingsTab::Appearance;
+            cx.notify();
+        });
+        tab_to_implicit("theme-tile-light", window, cx);
+        window.press("enter", cx);
+        assert_eq!(view.read(cx).state().active_theme_name, "Shale Light");
     })
     .unwrap();
 }
