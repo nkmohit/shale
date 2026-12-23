@@ -30,7 +30,10 @@ pub(super) fn upsert_tool_call_record(list: &mut Vec<ToolCallRecord>, record: To
 /// MCP server changes run on [`LaneKey::Mcp`]. The preferences row has to be changed on
 /// [`LaneKey::Preferences`], or a save running at the same time could write the grants
 /// back.
-async fn prune_always_allow_on_preferences_lane(state: &Arc<EngineState>, server_id: &str) {
+pub(super) async fn prune_always_allow_on_preferences_lane(
+    state: &Arc<EngineState>,
+    server_id: &str,
+) {
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let lane_state = Arc::clone(state);
     let server_id = server_id.to_owned();

@@ -17,7 +17,7 @@ use shale_store::{
     write_private_file_atomic,
 };
 
-use super::mcp::prune_saved_always_allow_for_server;
+use super::mcp::prune_always_allow_on_preferences_lane;
 use super::scheduler::BackgroundTaskCancel;
 use super::*;
 
@@ -456,7 +456,7 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
             for srv in added_servers {
                 // Drop grants left over from an earlier server with this id, so
                 // the imported one always starts without "Always allow" tools.
-                prune_saved_always_allow_for_server(state, &srv.id).await;
+                prune_always_allow_on_preferences_lane(state, &srv.id).await;
                 state.mcp.upsert_server(srv).await;
             }
             if mcp_servers_imported > 0 {
