@@ -67,6 +67,9 @@ use crate::theme::{
 /// (optionally focused on a specific conversation).
 pub type NewWindowCallback = Arc<dyn Fn(Option<ConversationId>) + Send + Sync>;
 
+/// Help shown next to the Reasoning level in the Inspector and the preset editor.
+pub(crate) const REASONING_LEVEL_HINT: &str = "Set a level for models that can reason. If a local model shows its reasoning in the answer, a level can separate the two, but text may then appear later. If replies stop streaming, choose Off.";
+
 /// Returns a persistent, keyed [`FocusHandle`] for custom interactive controls so they participate
 /// in Tab focus traversal and keyboard activation (`Enter` / `Space`).
 pub(crate) fn keyed_focus_handle(
@@ -1990,6 +1993,40 @@ impl ShaleRootView {
             "Indexing knowledge folder",
             format!("Queued {path} for local knowledge indexing."),
         );
+        cx.notify();
+    }
+
+    /// Requests a test of the embedding endpoint and model as currently typed,
+    /// without saving them. The engine reports the result as a notification.
+    pub(crate) fn test_knowledge_embedding_settings(&mut self, cx: &mut Context<Self>) {
+        let mut config = shale_core::KnowledgeEmbeddingConfig {
+            enabled: true,
+            endpoint_url: self
+                .knowledge_embed_endpoint_input
+                .read(cx)
+                .value()
+                .to_string(),
+            model: self
+                .knowledge_embed_model_input
+                .read(cx)
+                .value()
+                .to_string(),
+        };
+        config.sanitize();
+        if config.is_configured() {
+            self.state.push_notification(
+                NotificationLevel::Info,
+                "Testing embeddings",
+                format!("Requesting a test vector from {}.", config.model),
+            );
+            self.emit_command(AppCommand::TestKnowledgeEmbeddings { config });
+        } else {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "Embeddings endpoint required",
+                "Enter an endpoint URL and a model name to test.",
+            );
+        }
         cx.notify();
     }
 
