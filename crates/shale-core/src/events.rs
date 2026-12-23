@@ -143,7 +143,8 @@ pub struct KnowledgeEmbeddingConfig {
     /// Whether to use an external/local `/v1/embeddings` endpoint for semantic retrieval.
     pub enabled: bool,
     /// Base URL of an Ollama or OpenAI-compatible server (e.g.
-    /// `http://127.0.0.1:11434/v1` or `https://api.openai.com/v1`).
+    /// `http://127.0.0.1:11434/v1` or `https://api.openai.com/v1`). `/v1` is
+    /// added when only the server root is given.
     pub endpoint_url: String,
     /// Embedding model identifier (e.g. `nomic-embed-text`, `text-embedding-3-small`).
     pub model: String,
@@ -876,6 +877,9 @@ pub enum AppCommand {
     ToggleKnowledgeFolder { folder_id: String, enabled: bool },
     /// Incrementally re-indexes an existing knowledge folder.
     ReindexKnowledgeFolder { folder_id: String },
+    /// Sends one test request to a semantic embeddings endpoint and reports the
+    /// vector dimensions or the error via [`CoreEvent::Notification`].
+    TestKnowledgeEmbeddings { config: KnowledgeEmbeddingConfig },
     /// Ingests local files (text, code, Markdown, PDF, images) or indexes dropped
     /// folders off-thread, emitting [`CoreEvent::ContextAttachmentReady`].
     AttachFiles { paths: Vec<String> },
