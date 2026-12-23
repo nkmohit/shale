@@ -620,7 +620,7 @@ pub(super) async fn handle_save_mcp_server(state: &Arc<EngineState>, config: Mcp
             if session_only {
                 state.notify(
                     NotificationLevel::Warning,
-                    "MCP Server Saved (Session-Only Secrets)",
+                    "MCP Server Saved (Session Only)",
                     format!("Saved MCP server \"{name}\". {SESSION_ONLY_NOTICE}"),
                 );
             } else {

@@ -17,7 +17,7 @@ use crate::cli::secret_store_status_event;
 /// reports as held in memory.
 ///
 /// [`SecretStore::is_session_only`]: shale_core::SecretStore::is_session_only
-pub(super) const SESSION_ONLY_NOTICE: &str = "No default keyring was created, so the new secret is kept in memory for this session only and will be lost on restart. Save again to create a keyring.";
+pub(super) const SESSION_ONLY_NOTICE: &str = "The new secret is kept in memory for this session only and lost on restart, because no default keyring was created. Save again to create one.";
 
 impl EngineHandle {
     /// Makes the engine react when the keychain probe behind `secrets` answers

@@ -227,7 +227,7 @@ pub(super) async fn handle_save_provider_config(
                 ),
                 Ok(true) => state.notify(
                     NotificationLevel::Warning,
-                    "Provider Saved (Session-Only Key)",
+                    "Provider Saved (Session Only)",
                     format!("Updated {name} settings. {SESSION_ONLY_NOTICE}"),
                 ),
                 Err(err) => state.notify(

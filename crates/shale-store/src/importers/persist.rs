@@ -6,6 +6,7 @@ use rusqlite::OptionalExtension;
 use shale_core::{ConversationId, ConversationTree, Message, MessageId};
 
 use crate::error::StoreResult;
+use crate::export::redact_attachment_sources;
 use crate::repo::{conversation_exists_tx, insert_conversation_tx, insert_message_tx};
 
 use super::common::{derive_uuid, format_namespace};
@@ -73,7 +74,8 @@ pub(super) fn persist_tree_tx(
 
     insert_conversation_tx(tx, &conv)?;
     for msg in &messages {
-        insert_message_tx(tx, msg)?;
+        // Exports written by older versions contain local paths and secret URLs.
+        insert_message_tx(tx, &redact_attachment_sources(msg))?;
     }
 
     report.conversations_imported += 1;

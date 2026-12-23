@@ -30,6 +30,7 @@ Shale connects directly from your machine to cloud APIs and local inference runt
 ### Anthropic
 
 - **Configuration**: Open **Settings → Providers → Anthropic** and add your key, or set `ANTHROPIC_API_KEY`.
+- **Base URL**: `/v1` is appended when the path does not end in a version segment, so `https://api.anthropic.com` and gateway URLs such as `https://<host>/anthropic` work as is. If the versioned URL answers 404, Shale tries the base URL as typed and remembers it if it works, so gateways that serve `{base}/messages` directly also work.
 - **Endpoints & Headers**: Streams `POST {base}/messages` with `x-api-key` and `anthropic-version: 2023-06-01`. System prompts are sent in the top-level `system` field, and consecutive same-role messages are normalized automatically.
 - **Extended thinking**: Applies only when the Inspector **Reasoning effort** is set. The wire format depends on the model (`anthropic_capabilities`):
 
@@ -49,6 +50,7 @@ Shale connects directly from your machine to cloud APIs and local inference runt
 
 - **Configuration**: Open **Settings → Providers → Google Gemini** and add your AI Studio API key, or set `GEMINI_API_KEY`.
 - **Security**: Authentication is sent strictly via the `x-goog-api-key` HTTP header—**never** as a `?key=` URL query parameter—so credentials cannot appear in proxy logs, error messages, or stack traces.
+- **Base URL**: `/v1beta` is appended when the path does not end in a version segment, with the same fallback to the URL as typed after a 404. Vertex AI publisher URLs (`.../v1/publishers/google`, also behind a gateway prefix) are used as is.
 - **Endpoints**: Streams `POST {base}/models/{model_id}:streamGenerateContent?alt=sse`.
 - **Thinking & Tool Calling**: Enables `thinkingConfig: { "includeThoughts": true, "thinkingBudget": ... }` for Gemini 2.5+ thinking models (falling back to `thinkingLevel` on Gemini 3.x / 4.x), routes `thought: true` parts to reasoning disclosures, sanitizes MCP JSON Schemas to Gemini's OpenAPI subset, and preserves `thoughtSignature` across tool loops.
 - **Model catalog**: Paginates `GET /v1beta/models?pageSize=1000`, keeping `gemini-*` models supporting `generateContent`, with a built-in fallback catalog (`gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`).
@@ -181,6 +183,20 @@ ollama serve
 1. Load a model in LM Studio and enable **Local Server** on port `1234` (default).
 2. Shale detects `http://127.0.0.1:1234/v1/models` automatically, filtering out embedding models.
 3. Reasoning models that emit inline `<think>...</think>` tags (such as DeepSeek-R1 distills) are parsed incrementally across chunk boundaries (`ThinkTagSplitter`) and rendered in collapsible reasoning blocks.
+4. Some models leave out the opening tag. If a reply starts with reasoning, see [Reasoning shown as part of the answer](#reasoning-shown-as-part-of-the-answer).
+
+### Reasoning shown as part of the answer
+
+Some chat templates inject the opening tag, so a server without a reasoning parser (LM Studio, vLLM, llama.cpp, a gateway) streams only `reasoning...</think>answer`. On local runtimes and OpenAI-compatible endpoints, Shale moves such text into the reasoning block, depending on the model name:
+
+| Model name | What to do |
+| --- | --- |
+| Always reasons: `*-Thinking*`, DeepSeek-R1, DeepSeek-Reasoner, DeepCoder, QwQ, MiniMax-M2 | Nothing. Shale recognizes the name. |
+| Reasoning can be switched off (GLM-4.7, Kimi-K2.5, DeepSeek-V3.1, Nemotron-3-Nano, Qwen3 hybrids), or a custom alias | Pick a **Reasoning** level (Low, Med or High) in the Inspector or in the assistant preset. Without a level, the reasoning appears as part of the answer. |
+| Does not use this format: `*-Instruct*`, other `*coder*` models, `llama*`, `mistral*`, `gemma*`, `phi*`, `qwen2*`, GPT, Claude, Gemini, Grok | Nothing. A level has no effect on how the reply is split. |
+
+- While Shale waits for `</think>`, it holds the text back until the tag, the end of the response, or 64 KiB. An answer without reasoning therefore appears all at once, and **Stop** drops text that is still held back. If replies no longer stream, set **Reasoning** to **Off**.
+- `</think>` ends the reasoning only at the very start of a line or directly after plain text, and only if a line break, or an answer that starts with a letter or digit, follows directly. In code, block quotes, quotations and other unclear places it stays in the answer as text, together with everything before it.
 
 ---
 
@@ -200,6 +216,7 @@ First check whether a [preset](#installing-a-preset) covers your server: Firewor
 - The server certificate must chain to a public root. Shale does not use the operating system's certificate store, so a certificate from an internal CA is rejected ([#536](https://github.com/nkmohit/shale/issues/536)).
 - If a server answers HTTP `400` or `422` and the error message names `stream_options`, `reasoning_effort`, `temperature`, or `top_p`, Shale drops the named parameter and retries. This repeats if the next response rejects another one. Each parameter is dropped at most once, so there are at most four such retries. When a message names both `temperature` and `top_p`, `top_p` is dropped first. Any other `400` or `422` is reported as an error. The same rule applies to OpenAI, OpenRouter, Ollama, and LM Studio.
 - Without `stream_options`, a server may not report token usage.
+- If the model's reasoning appears as part of the answer, see [Reasoning shown as part of the answer](#reasoning-shown-as-part-of-the-answer).
 
 ---
 
@@ -219,7 +236,7 @@ Shale separates provider metadata from secrets at the type-system level:
 1. **Zero plaintext persistence**: `ProviderConfig` contains only `id`, `kind`, `display_name`, `base_url`, `enabled`, and `keychain_account` (e.g., `"provider:anthropic"`, `"provider:groq"`). Raw keys are never written to SQLite, FTS5, settings files, or conversation exports.
 2. **Native OS Keychain (`KeyringSecretStore`)**: All secrets are stored via `shale_core::SecretStore` under service name `"shale"`:
    - **macOS**: macOS Keychain (`keyring` v3 `apple-native`)
-   - **Windows**: Windows Credential Manager (`keyring` v3 `windows-native`)
+   - **Windows**: Windows Credential Manager (`keyring` v3 `windows-native`). One credential holds at most 1,280 UTF-16 units, so a longer secret is split: the account entry holds a manifest, and the parts are in `<account>#shale-split-<slot>-<index>` entries. Deleting the secret in Shale removes all of them, also if some parts were already removed by hand.
    - **Linux**: D-Bus Secret Service via `oo7` (GNOME Keyring or KWallet). A Secret Service daemon must be running on the session bus.
    - **Headless / no Secret Service / tests**: `MemorySecretStore` (volatile in-memory). Keys are never written to disk and are discarded when the process exits.
    - **Slow or locked keychain**: Shale waits 3 seconds for the keychain at startup, then uses session-only memory so the app stays usable. If the keychain answers later (for example after you unlock it), Shale switches to it, saves the keys entered in the meantime, applies the removals, and reloads provider and MCP credentials. It lists any change the keychain rejects. Press **Save** on that provider or MCP server again to retry; a secret field can stay blank.

@@ -884,7 +884,7 @@ fn issue_150_honest_local_detection_session_only_badges_and_pluralization(cx: &m
         );
         assert_eq!(
             window.find(storage_id.clone()).label(),
-            Some("Session only (volatile memory)")
+            Some("Session only")
         );
 
         // Switching to 1 model confirms exact singular "Session only · 1 model".
@@ -933,16 +933,45 @@ fn issue_150_honest_local_detection_session_only_badges_and_pluralization(cx: &m
             window.find(status_id).label(),
             Some("Session only · 1 model")
         );
-        assert_eq!(
-            window.find(storage_id).label(),
-            Some("Session only (volatile memory)")
-        );
+        assert_eq!(window.find(storage_id).label(), Some("Session only"));
         assert_eq!(
             window.find("provider-storage-OpenAI").label(),
             Some("Stored in OS Keychain")
         );
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn test_embeddings_button_sends_the_typed_endpoint_without_saving(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.knowledge_embeddings = shale_core::KnowledgeEmbeddingConfig {
+        enabled: true,
+        endpoint_url: " http://127.0.0.1:11434 ".into(),
+        model: "nomic-embed-text".into(),
+    };
+    let (handle, _view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-settings", cx);
+        window.click("settings-nav-Data", cx);
+        window.click("settings-knowledge-embed-test-btn", cx);
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::TestKnowledgeEmbeddings { config }
+            if config.endpoint_url == "http://127.0.0.1:11434"
+                && config.model == "nomic-embed-text"
+    )));
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c, AppCommand::SavePreferences { .. }))
+    );
 }
 
 #[gpui_kit::test]
@@ -1015,6 +1044,7 @@ fn issue_353_settings_presets_actions_stay_in_bounds_at_900x600(cx: &mut TestApp
             "settings-preset-temp-label",
             "settings-preset-top-p-label",
             "settings-preset-max-tokens-label",
+            "settings-preset-reasoning-hint",
             "settings-preset-prompt-label",
         ] {
             assert_in_horizontal_bounds(window, label_id, pane_left, pane_right, ctx_label);

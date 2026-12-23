@@ -400,7 +400,7 @@ async fn secrets_kept_for_the_session_are_announced_as_such() {
             AppCommand::SaveProviderConfig {
                 config: provider.clone(),
             },
-            ["Provider Saved", "Provider Saved (Session-Only Key)"],
+            ["Provider Saved", "Provider Saved (Session Only)"],
         ),
         (
             AppCommand::SaveMcpServer {
@@ -418,10 +418,7 @@ async fn secrets_kept_for_the_session_are_announced_as_such() {
                     tool_timeout_secs: None,
                 },
             },
-            [
-                "MCP Server Saved",
-                "MCP Server Saved (Session-Only Secrets)",
-            ],
+            ["MCP Server Saved", "MCP Server Saved (Session Only)"],
         ),
     ];
     for (command, titles) in commands {

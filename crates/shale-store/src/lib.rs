@@ -22,6 +22,11 @@ pub mod pdf;
 pub mod repo;
 pub mod search;
 pub mod secrets;
+#[cfg(all(
+    feature = "system-keyring",
+    not(any(target_os = "linux", target_os = "freebsd"))
+))]
+mod split_secrets;
 
 pub use db::{Store, write_private_file, write_private_file_atomic};
 pub use error::{StoreError, StoreResult};

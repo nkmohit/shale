@@ -70,6 +70,20 @@ pub enum CoreError {
     #[error("secret not saved: {0}")]
     SecretStorageDeclined(String),
 
+    /// The secret exceeds a length limit of the storage backend.
+    #[error("secret cannot be stored: {0}")]
+    SecretTooLong(String),
+
+    /// The account name, which contains for example an MCP header or variable name,
+    /// exceeds a length limit of the storage backend.
+    #[error(
+        "secret cannot be stored: its account name is longer than the {max_bytes} bytes that the OS credential store allows for it; use a shorter header, variable or account name"
+    )]
+    SecretAccountTooLong {
+        /// Longest account name that can hold this secret.
+        max_bytes: usize,
+    },
+
     /// Requested secret account was not found.
     #[error("secret not found for account: {0}")]
     SecretNotFound(String),
