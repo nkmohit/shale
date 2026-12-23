@@ -6,6 +6,9 @@ use crate::hotkey::HotkeyCommand;
 
 use super::EngineState;
 use super::arena::{dispatch_stop_arena, handle_pick_arena_winner, handle_run_arena};
+use super::arena_history::{
+    handle_delete_arena_session, handle_list_arena_sessions, handle_open_arena_session,
+};
 use super::attachments::{handle_attach_files, handle_fetch_url_context};
 use super::bootstrap::dispatch_sync_window_state;
 use super::compaction::handle_compact_branch;
@@ -169,6 +172,24 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Arena, async move {
                 handle_pick_arena_winner(&s, session_id, column_index).await;
+            });
+        }
+        AppCommand::ListArenaSessions { limit } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Arena, async move {
+                handle_list_arena_sessions(&s, limit).await;
+            });
+        }
+        AppCommand::OpenArenaSession { session_id } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Arena, async move {
+                handle_open_arena_session(&s, session_id).await;
+            });
+        }
+        AppCommand::DeleteArenaSession { session_id } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Arena, async move {
+                handle_delete_arena_session(&s, session_id).await;
             });
         }
         AppCommand::RunQuickAsk {

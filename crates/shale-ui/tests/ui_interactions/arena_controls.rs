@@ -454,3 +454,261 @@ fn arena_enforces_over_budget_confirmation_for_remote_models(cx: &mut TestAppCon
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn arena_column_params_can_be_overridden_and_reset_from_the_header(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Arena;
+    let preset = state.presets[2].clone();
+    state.apply_preset(&preset);
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let label = |window: &mut gpui_kit::Window, idx: usize| {
+            window
+                .find(gpui_kit::SharedString::from(format!(
+                    "arena-col-params-{idx}"
+                )))
+                .label()
+                .expect("parameter row is labelled")
+                .to_string()
+        };
+        assert!(label(window, 0).contains(&preset.name));
+
+        // An invalid value keeps the editor open and blocks the run instead of being ignored.
+        window.click("arena-col-params-1", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("arena-param-editor").is_some());
+        let temperature = view.read(cx).arena_param_temperature_input().clone();
+        temperature.update(cx, |s, cx| s.set_value("9", window, cx));
+        let composer = view.read(cx).arena_composer_input().clone();
+        composer.update(cx, |s, cx| s.set_value("Who are you?", window, cx));
+        window.render_frame(cx);
+        window.click("arena-run-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().arena_param_editor, Some(1));
+        assert!(commands.lock().unwrap().is_empty());
+
+        // Running with valid pending edits applies them to that column only.
+        temperature.update(cx, |s, cx| s.set_value("1.25", window, cx));
+        let prompt = view.read(cx).arena_param_system_prompt_input().clone();
+        prompt.update(cx, |s, cx| s.set_value("Answer as a pirate.", window, cx));
+        window.render_frame(cx);
+        window.click("arena-run-btn", cx);
+        window.render_frame(cx);
+        let targets = commands
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|c| match c {
+                AppCommand::RunArena { targets, .. } => Some(targets.clone()),
+                _ => None,
+            })
+            .expect("RunArena emitted");
+        assert_eq!(
+            targets[0].params.system_prompt.as_deref(),
+            Some(preset.system_prompt.as_str())
+        );
+        assert_eq!(targets[1].params.temperature, Some(1.25));
+        assert_eq!(
+            targets[1].params.system_prompt.as_deref(),
+            Some("Answer as a pirate.")
+        );
+        assert!(label(window, 1).contains("Custom"));
+
+        // Applying without edits must not turn an inheriting column into an override.
+        window.click("arena-col-params-0", cx);
+        window.render_frame(cx);
+        window.click("arena-param-apply", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().arena_param_override(0).is_none());
+
+        window.click("arena-col-params-1", cx);
+        window.render_frame(cx);
+        window.click("arena-param-reset", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().arena_param_override(1).is_none());
+        assert!(label(window, 1).contains(&preset.name));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn arena_history_lists_reopens_and_deletes_past_runs(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Arena;
+    let mut session = ArenaSession::new(
+        "Compare async runtimes",
+        vec![
+            ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default()),
+            ArenaColumn::new(
+                ProviderKind::Google,
+                "gemini-2.5-pro",
+                ModelParams::default(),
+            ),
+        ],
+    )
+    .expect("valid arena session");
+    for col in &mut session.columns {
+        col.status = MessageStatus::Complete;
+        col.content = "Answer".into();
+    }
+    session.winner = Some(0);
+    let session_id = session.id;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("arena-history-toggle", cx);
+        window.render_frame(cx);
+        assert!(matches!(
+            commands.lock().unwrap().drain(..).collect::<Vec<_>>()[..],
+            [AppCommand::ListArenaSessions { limit: 100 }]
+        ));
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ArenaSessionsListed {
+                    sessions: vec![shale_core::ArenaSessionSummary::new(&session, false)],
+                    has_more: false,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let row = window
+            .find("arena-history-row-0")
+            .label()
+            .expect("history row is labelled")
+            .to_string();
+        assert!(row.contains("Compare async runtimes") && row.contains("winner: "));
+
+        window.click("arena-history-open-0", cx);
+        assert!(matches!(
+            commands.lock().unwrap().drain(..).collect::<Vec<_>>()[..],
+            [AppCommand::OpenArenaSession { session_id: id }] if id == session_id
+        ));
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ArenaSessionLoaded {
+                    session: Box::new(session.clone()),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("arena-history").is_none());
+        assert!(window.try_find("arena-continue-winner").is_some());
+
+        // Deleting needs a second, explicit click.
+        window.click("arena-history-toggle", cx);
+        window.render_frame(cx);
+        commands.lock().unwrap().clear();
+        window.click("arena-history-delete-0", cx);
+        window.render_frame(cx);
+        assert!(commands.lock().unwrap().is_empty());
+        window.click("arena-history-confirm-delete-0", cx);
+        assert!(matches!(
+            commands.lock().unwrap().drain(..).collect::<Vec<_>>()[..],
+            [AppCommand::DeleteArenaSession { session_id: id }] if id == session_id
+        ));
+
+        // Escape closes the history and returns to the columns.
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("arena-history").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn reopening_an_arena_run_restores_its_prompt_only_in_the_window_that_asked(
+    cx: &mut TestAppContext,
+) {
+    let past_run = |prompt: &str| {
+        let mut col = ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default());
+        col.status = MessageStatus::Complete;
+        col.content = "Answer".into();
+        ArenaSession::new(prompt, vec![col.clone(), col]).expect("valid arena session")
+    };
+    let shown = past_run("Shown question");
+    let first = past_run("First question\nwith a second line");
+    let second = past_run("Second question");
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Arena;
+    state.arena_session = Some(shown.clone());
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let composer = view.read(cx).arena_composer_input().clone();
+        let scroll = view.read(cx).arena_scroll_handle(0).unwrap().clone();
+        let load = |session: &ArenaSession,
+                    asked: bool,
+                    window: &mut gpui_kit::Window,
+                    cx: &mut gpui_kit::App| {
+            view.update(cx, |v, cx| {
+                if asked {
+                    v.state_mut().arena_history.pending_reopen = Some(session.id);
+                }
+                let session = Box::new(session.clone());
+                v.apply_core_event(CoreEvent::ArenaSessionLoaded { session }, window, cx);
+            });
+        };
+        window.render_frame(cx);
+        // Not rendered again before the checks, because layout would clamp the offset.
+        let scrolled = px(-120.);
+        scroll.set_offset(point(px(0.), scrolled));
+
+        // Another window asked for this run: nothing here may move.
+        load(&first, false, window, cx);
+        assert_eq!(scroll.offset().y, scrolled);
+        assert_eq!(composer.read(cx).value().to_string(), "");
+        assert_eq!(
+            view.read(cx).state().arena_session.as_ref().unwrap().id,
+            shown.id
+        );
+
+        load(&first, true, window, cx);
+        assert_eq!(scroll.offset().y, px(0.));
+        assert_eq!(composer.read(cx).value().to_string(), first.prompt);
+
+        // An untouched restored prompt follows the run on screen.
+        load(&second, true, window, cx);
+        assert_eq!(composer.read(cx).value().to_string(), second.prompt);
+
+        // Text the user wrote stays.
+        composer.update(cx, |s, cx| s.set_value("My own draft", window, cx));
+        load(&first, true, window, cx);
+        assert_eq!(composer.read(cx).value().to_string(), "My own draft");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn arena_history_stops_loading_when_the_list_fails(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Arena;
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("arena-history-toggle", cx);
+        view.update(cx, |v, cx| {
+            assert!(!v.state().arena_history.load_failed);
+            v.apply_core_event(CoreEvent::ArenaSessionsListFailed, window, cx);
+            assert!(v.state().arena_history.load_failed);
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("arena-history").is_some());
+
+        // Opening the list again asks again and waits for the new answer.
+        window.click("arena-history-toggle", cx);
+        window.render_frame(cx);
+        window.click("arena-history-toggle", cx);
+        assert!(!view.read(cx).state().arena_history.load_failed);
+    })
+    .unwrap();
+}

@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::analytics::{CostPeriod, CostSummary, SearchHit};
-use crate::arena::ArenaSession;
+use crate::arena::{ArenaSession, ArenaSessionSummary};
 use crate::context_budget::SpendScope;
 use crate::ids::{
     ArenaSessionId, ConversationId, FolderId, MessageId, PresetId, ProviderId, ToolCallId, WindowId,
@@ -557,6 +557,12 @@ pub enum AppCommand {
         session_id: ArenaSessionId,
         column_index: usize,
     },
+    /// Lists up to `limit` persisted arena sessions, newest first.
+    ListArenaSessions { limit: usize },
+    /// Loads a persisted arena session so it can be viewed again.
+    OpenArenaSession { session_id: ArenaSessionId },
+    /// Permanently deletes a persisted arena session.
+    DeleteArenaSession { session_id: ArenaSessionId },
     /// Streams an ephemeral Quick Ask response in place inside the Quick Ask overlay.
     RunQuickAsk {
         request_id: u64,
@@ -860,6 +866,18 @@ pub enum CoreEvent {
         session_id: ArenaSessionId,
         column_index: usize,
     },
+    /// Persisted arena sessions, newest first, in reply to [`AppCommand::ListArenaSessions`].
+    ArenaSessionsListed {
+        sessions: Vec<ArenaSessionSummary>,
+        /// Whether older sessions exist beyond the requested limit.
+        has_more: bool,
+    },
+    /// [`AppCommand::ListArenaSessions`] failed, so no list will follow.
+    ArenaSessionsListFailed,
+    /// A persisted arena session was loaded in reply to [`AppCommand::OpenArenaSession`].
+    ArenaSessionLoaded { session: Box<ArenaSession> },
+    /// A persisted arena session no longer exists.
+    ArenaSessionDeleted { session_id: ArenaSessionId },
     /// Incremental streamed text delta for an in-place Quick Ask request.
     QuickAskDelta {
         request_id: u64,

@@ -12,9 +12,9 @@ use chrono::{DateTime, Duration, FixedOffset, Local, TimeZone, Utc};
 use serde_json::json;
 use shale_core::mcp::parse_scoped_tool_key;
 use shale_core::{
-    AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget,
-    ArtifactHistory, ArtifactRevision, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
-    AutoTitleMode, BudgetStatus, ContextWindowBudget, Conversation, ConversationId,
+    AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaSessionId, ArenaSessionSummary,
+    ArenaTarget, ArtifactHistory, ArtifactRevision, AssistantPreset, Attachment, AttachmentId,
+    AttachmentKind, AutoTitleMode, BudgetStatus, ContextWindowBudget, Conversation, ConversationId,
     ConversationSummary, ConversationTree, CoreEvent, CostPeriod, CostSummary,
     DEFAULT_DIFF_CONTEXT_LINES, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID,
     DEFAULT_OPENAI_MODEL_ID, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId,
@@ -31,6 +31,28 @@ use shale_core::{
 };
 
 pub use shale_core::SendMode;
+
+/// Number of past Arena runs requested per history page.
+pub const ARENA_HISTORY_PAGE_SIZE: usize = 100;
+
+/// Arena history list shown in place of the comparison columns while open.
+#[derive(Debug, Clone, Default)]
+pub struct ArenaHistoryState {
+    pub open: bool,
+    /// Past runs, newest first. `None` until the engine has answered the first request.
+    pub sessions: Option<Vec<ArenaSessionSummary>>,
+    /// Whether the latest request failed, so that the list stops waiting for an answer.
+    pub load_failed: bool,
+    /// Whether the store holds runs older than the ones in `sessions`.
+    pub has_more: bool,
+    /// Number of runs requested so far; grows by [`ARENA_HISTORY_PAGE_SIZE`].
+    pub limit: usize,
+    /// Row waiting for the user to confirm a permanent delete.
+    pub confirm_delete: Option<ArenaSessionId>,
+    /// Run this window asked to reopen. The engine broadcasts replies to every window, so any
+    /// other loaded session is ignored.
+    pub pending_reopen: Option<ArenaSessionId>,
+}
 
 /// Callback invoked by the UI whenever user interaction emits a [`shale_core::AppCommand`].
 pub type CommandCallback = Arc<dyn Fn(AppCommand) + Send + Sync>;
@@ -1882,7 +1904,15 @@ pub struct ShaleUiState {
     /// Draft replaced by [`Self::begin_message_edit`], restored by [`Self::end_message_edit`].
     stashed_composer_draft: Option<ComposerDraft>,
     pub arena_session: Option<ArenaSession>,
+    /// Provider and model per comparison column. Request parameters are resolved separately by
+    /// [`Self::resolved_arena_targets`], so `params` here may be out of date.
     pub arena_slots: Vec<ArenaTarget>,
+    /// Per-column parameter overrides, indexed like `arena_slots`. A missing or `None` entry
+    /// inherits the active chat preset and parameters.
+    arena_param_overrides: Vec<Option<ModelParams>>,
+    /// Column whose parameter editor is open.
+    pub arena_param_editor: Option<usize>,
+    pub arena_history: ArenaHistoryState,
     pub arena_slots_customized: bool,
     pub arena_sync_scroll: bool,
     pub arena_diff_mode: bool,
@@ -2048,6 +2078,9 @@ impl Default for ShaleUiState {
             stashed_composer_draft: None,
             arena_session: None,
             arena_slots: Vec::new(),
+            arena_param_overrides: Vec::new(),
+            arena_param_editor: None,
+            arena_history: ArenaHistoryState::default(),
             arena_slots_customized: false,
             arena_sync_scroll: true,
             arena_diff_mode: false,
@@ -3219,10 +3252,48 @@ impl ShaleUiState {
                             params: col.params.clone(),
                         })
                         .collect();
+                    // This run was configured elsewhere, so keep the parameters it used.
+                    self.pin_arena_params_from_session(&session);
                 }
                 self.arena_session = Some(*session);
+                self.arena_param_editor = None;
+                self.arena_history.open = false;
                 self.invalidate_arena_text_cache();
                 self.mode = AppMode::Arena;
+            }
+            CoreEvent::ArenaSessionsListed { sessions, has_more } => {
+                self.arena_history.sessions = Some(sessions);
+                self.arena_history.has_more = has_more;
+                self.arena_history.load_failed = false;
+            }
+            CoreEvent::ArenaSessionsListFailed => {
+                self.arena_history.load_failed = true;
+            }
+            CoreEvent::ArenaSessionLoaded { session } => {
+                if self.arena_history.pending_reopen == Some(session.id)
+                    && !self.is_arena_streaming()
+                {
+                    self.reopen_arena_session(*session);
+                }
+            }
+            CoreEvent::ArenaSessionDeleted { session_id } => {
+                if let Some(sessions) = &mut self.arena_history.sessions {
+                    sessions.retain(|s| s.id != session_id);
+                }
+                if self.arena_history.confirm_delete == Some(session_id) {
+                    self.arena_history.confirm_delete = None;
+                }
+                if self
+                    .arena_session
+                    .as_ref()
+                    .is_some_and(|s| s.id == session_id)
+                {
+                    // Keep the columns ready for another run, but stop showing deleted output.
+                    self.arena_slots = self.resolved_arena_targets();
+                    self.arena_slots_customized = true;
+                    self.arena_session = None;
+                    self.invalidate_arena_text_cache();
+                }
             }
             CoreEvent::ArenaDelta {
                 session_id,
@@ -3261,6 +3332,17 @@ impl ShaleUiState {
                     if is_error && session.winner == Some(column_index) {
                         session.winner = None;
                     }
+                }
+                // An open history list was fetched while this run was live; unlock its row.
+                if !self.is_arena_streaming()
+                    && let Some(row) = self
+                        .arena_history
+                        .sessions
+                        .iter_mut()
+                        .flatten()
+                        .find(|row| row.id == session_id)
+                {
+                    row.is_running = false;
                 }
             }
             CoreEvent::ArenaWinnerPicked {
@@ -5207,6 +5289,7 @@ impl ShaleUiState {
     /// when no provider is configured yet.
     #[must_use]
     pub fn default_arena_targets(&self) -> Vec<ArenaTarget> {
+        let params = self.inherited_arena_params();
         let options = self.model_picker_options();
         let ready: Vec<&ModelPickerOption> =
             options.iter().filter(|opt| opt.is_configured).collect();
@@ -5226,7 +5309,7 @@ impl ShaleUiState {
                     provider_id: opt.provider_id,
                     provider_kind: opt.provider,
                     model_id: opt.model_id.clone(),
-                    params: ModelParams::default(),
+                    params: params.clone(),
                 });
             }
         }
@@ -5243,7 +5326,7 @@ impl ShaleUiState {
                         provider_id: opt.provider_id,
                         provider_kind: opt.provider,
                         model_id: opt.model_id.clone(),
-                        params: ModelParams::default(),
+                        params: params.clone(),
                     });
                 }
             }
@@ -5275,7 +5358,7 @@ impl ShaleUiState {
                     provider_id: active_pid,
                     provider_kind: self.active_provider,
                     model_id: self.active_model_id.clone(),
-                    params: ModelParams::default(),
+                    params: params.clone(),
                 });
             }
             for opt in &options {
@@ -5287,7 +5370,7 @@ impl ShaleUiState {
                         provider_id: opt.provider_id,
                         provider_kind: opt.provider,
                         model_id: opt.model_id.clone(),
-                        params: ModelParams::default(),
+                        params: params.clone(),
                     });
                 }
             }
@@ -5301,7 +5384,7 @@ impl ShaleUiState {
                     provider_id: None,
                     provider_kind,
                     model_id: model_id.into(),
-                    params: ModelParams::default(),
+                    params: params.clone(),
                 });
             }
         }
@@ -5317,9 +5400,102 @@ impl ShaleUiState {
         }
     }
 
+    /// Returns the parameters an Arena column uses unless it has its own override: the live chat
+    /// parameters, falling back to the active preset's system prompt when none is set.
+    #[must_use]
+    pub fn inherited_arena_params(&self) -> ModelParams {
+        let is_set = |prompt: &String| !prompt.trim().is_empty();
+        let mut params = self.model_params.clone();
+        params.system_prompt = params.system_prompt.filter(is_set).or_else(|| {
+            self.active_preset()
+                .map(|preset| preset.system_prompt.clone())
+                .filter(is_set)
+        });
+        params
+    }
+
+    /// Returns column `idx`'s own parameters, or `None` when it inherits the chat parameters.
+    #[must_use]
+    pub fn arena_param_override(&self, idx: usize) -> Option<&ModelParams> {
+        self.arena_param_overrides.get(idx)?.as_ref()
+    }
+
+    /// Overrides column `idx`'s parameters for the next run, or restores inheritance with `None`.
+    ///
+    /// Returns `false` for an unknown column or while an Arena session is streaming.
+    pub fn set_arena_param_override(&mut self, idx: usize, params: Option<ModelParams>) -> bool {
+        if self.is_arena_streaming() {
+            return false;
+        }
+        let slots = self.resolved_arena_targets();
+        if idx >= slots.len() {
+            return false;
+        }
+        self.arena_slots = slots;
+        // Default slots are rebuilt when providers change, which would move the override to a
+        // different model.
+        self.arena_slots_customized = true;
+        if self.arena_param_overrides.len() <= idx {
+            self.arena_param_overrides.resize(idx + 1, None);
+        }
+        self.arena_param_overrides[idx] = params;
+        true
+    }
+
+    /// Overrides every column whose recorded parameters differ from the inherited ones, so that
+    /// running `session` again reproduces it.
+    fn pin_arena_params_from_session(&mut self, session: &ArenaSession) {
+        let inherited = self.inherited_arena_params();
+        self.arena_param_overrides = session
+            .columns
+            .iter()
+            .map(|col| (col.params != inherited).then(|| col.params.clone()))
+            .collect();
+    }
+
+    /// Shows a past Arena session and makes its models and parameters the next run's columns.
+    fn reopen_arena_session(&mut self, session: ArenaSession) {
+        self.pin_arena_params_from_session(&session);
+        self.arena_session = Some(session);
+        self.arena_slots = self.resolved_arena_targets();
+        self.arena_slots_customized = true;
+        self.arena_param_editor = None;
+        self.arena_history.open = false;
+        self.arena_history.pending_reopen = None;
+        self.invalidate_arena_text_cache();
+    }
+
+    /// Describes where column `idx`'s parameters come from and their values, for the Arena header.
+    #[must_use]
+    pub fn arena_params_label(&self, idx: usize, params: &ModelParams) -> String {
+        let source = if self.arena_param_override(idx).is_some() {
+            "Custom".to_owned()
+        } else if self.system_prompt_scope_label().1 {
+            "Chat settings".to_owned()
+        } else {
+            self.active_preset()
+                .map_or_else(|| "Chat settings".to_owned(), |p| p.name.clone())
+        };
+        format!("{source} · {}", describe_model_params(params))
+    }
+
     /// Returns the exact [`ArenaTarget`] list that Arena Run will dispatch.
+    ///
+    /// Every target carries its column override, or else the active preset's parameters and
+    /// system prompt. Both are resolved here instead of being stored with the slots, so switching
+    /// presets always applies to the next run.
     #[must_use]
     pub fn resolved_arena_targets(&self) -> Vec<ArenaTarget> {
+        let mut targets = self.arena_models_for_next_run();
+        let inherited = self.inherited_arena_params();
+        for (idx, target) in targets.iter_mut().enumerate() {
+            target.params = self.arena_param_override(idx).unwrap_or(&inherited).clone();
+        }
+        targets
+    }
+
+    /// Returns the provider and model of each column in the next run, without final parameters.
+    fn arena_models_for_next_run(&self) -> Vec<ArenaTarget> {
         if let Some(sess) = &self.arena_session {
             return sess
                 .columns
@@ -5391,14 +5567,14 @@ impl ShaleUiState {
                 provider_id: opt.provider_id,
                 provider_kind: opt.provider,
                 model_id: opt.model_id.clone(),
-                params: ModelParams::default(),
+                params: self.inherited_arena_params(),
             }
         } else {
             ArenaTarget {
                 provider_id: self.matching_active_provider_id(),
                 provider_kind: self.active_provider,
                 model_id: self.active_model_id.clone(),
-                params: ModelParams::default(),
+                params: self.inherited_arena_params(),
             }
         }
     }
@@ -5447,6 +5623,10 @@ impl ShaleUiState {
             return false;
         }
         slots.remove(idx);
+        if idx < self.arena_param_overrides.len() {
+            self.arena_param_overrides.remove(idx);
+        }
+        self.arena_param_editor = None;
         self.arena_slots = slots;
         self.arena_session = None;
         self.invalidate_arena_text_cache();
@@ -5965,6 +6145,36 @@ impl ShaleUiState {
         } else {
             ("Custom override".to_owned(), true)
         }
+    }
+}
+
+/// Summarizes request parameters on one line, listing only the values that are set.
+#[must_use]
+pub fn describe_model_params(params: &ModelParams) -> String {
+    let mut parts = Vec::new();
+    if let Some(temperature) = params.temperature {
+        parts.push(format!("temp {temperature:.2}"));
+    }
+    if let Some(top_p) = params.top_p {
+        parts.push(format!("top-p {top_p:.2}"));
+    }
+    if let Some(max_tokens) = params.max_tokens {
+        parts.push(format!("max {max_tokens} tok"));
+    }
+    if let Some(effort) = params.reasoning_effort {
+        parts.push(format!("{effort} reasoning"));
+    }
+    if params
+        .system_prompt
+        .as_deref()
+        .is_none_or(|prompt| prompt.trim().is_empty())
+    {
+        parts.push("no system prompt".to_owned());
+    }
+    if parts.is_empty() {
+        "provider defaults".to_owned()
+    } else {
+        parts.join(" · ")
     }
 }
 
@@ -7006,6 +7216,12 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
     };
     state.insert_message_citations(active_conv_id, a1_main_id, demo_citations);
     state.models = builtin_model_catalog();
+    let arena_params = state.inherited_arena_params();
+    if let Some(session) = &mut state.arena_session {
+        for col in &mut session.columns {
+            col.params = arena_params.clone();
+        }
+    }
     state.arena_slots = state.resolved_arena_targets();
     state
 }
@@ -8239,6 +8455,164 @@ mod tests {
                 .all(|t| t.provider_kind == ProviderKind::Anthropic),
             "expected all default Arena targets to use configured Anthropic, got {single_provider_targets:?}"
         );
+    }
+
+    fn code_reviewer_preset() -> AssistantPreset {
+        builtin_presets()
+            .into_iter()
+            .find(|p| p.name == "Code Reviewer")
+            .expect("built-in Code Reviewer preset")
+    }
+
+    #[test]
+    fn resolved_arena_targets_carry_active_preset_prompt_and_params() {
+        let mut state = ShaleUiState::default();
+        let preset = code_reviewer_preset();
+
+        // Slots already exist when the preset is selected, so the change must still reach them.
+        assert!(!state.arena_slots.is_empty());
+        state.apply_preset(&preset);
+        assert!(state.add_arena_slot());
+        let targets = state.resolved_arena_targets();
+        assert_eq!(targets.len(), 3);
+        for target in &targets {
+            assert_eq!(
+                target.params.system_prompt.as_deref(),
+                Some(preset.system_prompt.as_str())
+            );
+            assert_eq!(target.params.temperature, preset.default_params.temperature);
+            assert_eq!(
+                target.params.reasoning_effort,
+                preset.default_params.reasoning_effort
+            );
+        }
+        assert!(
+            state
+                .arena_params_label(0, &targets[0].params)
+                .starts_with("Code Reviewer · ")
+        );
+
+        // After a restart only the preset id may be restored; its prompt still applies.
+        state.model_params.system_prompt = None;
+        assert_eq!(
+            state.resolved_arena_targets()[0]
+                .params
+                .system_prompt
+                .as_deref(),
+            Some(preset.system_prompt.as_str())
+        );
+    }
+
+    #[test]
+    fn completed_arena_session_reruns_with_the_newly_selected_preset() {
+        let mut state = ShaleUiState::default();
+        let columns = state
+            .resolved_arena_targets()
+            .into_iter()
+            .map(|t| ArenaColumn::new(t.provider_kind, t.model_id, t.params))
+            .collect();
+        let mut session = ArenaSession::new("Who are you?", columns).expect("valid session");
+        for col in &mut session.columns {
+            col.status = MessageStatus::Complete;
+        }
+        state.apply_core_event(CoreEvent::ArenaStarted {
+            session: Box::new(session),
+        });
+
+        let preset = code_reviewer_preset();
+        state.apply_preset(&preset);
+        for target in state.resolved_arena_targets() {
+            assert_eq!(
+                target.params.system_prompt.as_deref(),
+                Some(preset.system_prompt.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn arena_param_override_follows_its_column_and_can_be_reset() {
+        let mut state = ShaleUiState::default();
+        assert!(state.add_arena_slot());
+        let custom = ModelParams {
+            temperature: Some(1.5),
+            system_prompt: Some("Answer as a pirate.".into()),
+            ..ModelParams::default()
+        };
+        assert!(!state.set_arena_param_override(3, Some(custom.clone())));
+        assert!(state.set_arena_param_override(1, Some(custom.clone())));
+        let targets = state.resolved_arena_targets();
+        assert_eq!(targets[1].params, custom);
+        assert_eq!(targets[0].params, state.inherited_arena_params());
+        assert_eq!(targets[2].params, state.inherited_arena_params());
+
+        // Removing an earlier column shifts the override along with its model.
+        let overridden_model = targets[1].model_id.clone();
+        assert!(state.remove_arena_slot(0));
+        let targets = state.resolved_arena_targets();
+        assert_eq!(targets[0].model_id, overridden_model);
+        assert_eq!(targets[0].params, custom);
+        assert!(state.arena_param_override(1).is_none());
+
+        assert!(state.set_arena_param_override(0, None));
+        assert_eq!(
+            state.resolved_arena_targets()[0].params,
+            state.inherited_arena_params()
+        );
+    }
+
+    #[test]
+    fn reopened_arena_session_keeps_its_params_and_deleting_it_keeps_the_columns() {
+        let mut state = ShaleUiState {
+            mode: AppMode::Arena,
+            ..ShaleUiState::default()
+        };
+        let recorded = ModelParams {
+            system_prompt: Some("Recorded prompt.".into()),
+            ..ModelParams::default()
+        };
+        let mut session = ArenaSession::new(
+            "Old question",
+            vec![
+                ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", recorded.clone()),
+                ArenaColumn::new(
+                    ProviderKind::Google,
+                    "gemini-2.5-pro",
+                    state.inherited_arena_params(),
+                ),
+            ],
+        )
+        .expect("valid session");
+        for col in &mut session.columns {
+            col.status = MessageStatus::Complete;
+        }
+        session.winner = Some(1);
+        let id = session.id;
+
+        // Another window asked for this one.
+        state.apply_core_event(CoreEvent::ArenaSessionLoaded {
+            session: Box::new(session.clone()),
+        });
+        assert!(state.arena_session.is_none());
+
+        state.arena_history.open = true;
+        state.arena_history.pending_reopen = Some(id);
+        state.apply_core_event(CoreEvent::ArenaSessionsListed {
+            sessions: vec![ArenaSessionSummary::new(&session, false)],
+            has_more: false,
+        });
+        state.apply_core_event(CoreEvent::ArenaSessionLoaded {
+            session: Box::new(session),
+        });
+        assert!(!state.arena_history.open);
+        assert_eq!(state.arena_session.as_ref().unwrap().winner, Some(1));
+        let targets = state.resolved_arena_targets();
+        assert_eq!(targets[0].params, recorded);
+        assert!(state.arena_param_override(1).is_none());
+
+        state.apply_core_event(CoreEvent::ArenaSessionDeleted { session_id: id });
+        assert!(state.arena_session.is_none());
+        assert_eq!(state.arena_history.sessions.as_deref(), Some(&[][..]));
+        assert_eq!(state.resolved_arena_targets(), targets);
     }
 
     #[test]

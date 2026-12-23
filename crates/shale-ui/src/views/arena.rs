@@ -242,14 +242,11 @@ impl ShaleRootView {
         let sync_scroll = self.state.arena_sync_scroll;
         let diff_mode = self.state.arena_diff_mode;
         let session = self.state.arena_session.as_ref();
-        let slots = if session.is_none() {
-            Some(self.state.resolved_arena_targets())
-        } else {
-            None
-        };
+        let next_targets = self.state.resolved_arena_targets();
+        let slots = session.is_none().then_some(next_targets.as_slice());
         let col_count = session
             .map(|s| s.columns.len().max(1))
-            .unwrap_or_else(|| slots.as_ref().map_or(1, |s| s.len().max(1)));
+            .unwrap_or_else(|| slots.map_or(1, |s| s.len().max(1)));
         let can_remove_col = col_count > MIN_ARENA_COLUMNS;
         let is_arena_streaming = self.state.is_arena_streaming();
         let layout = compute_arena_layout(
@@ -405,6 +402,7 @@ impl ShaleRootView {
                                 })),
                         )
                     })
+                    .child(self.render_arena_history_toggle(cx))
                     .child(
                         Button::new("arena-diff-toggle")
                             .outline()
@@ -857,6 +855,15 @@ impl ShaleRootView {
                                     ),
                             ),
                     )
+                    .when_some(next_targets.get(idx), |this, target| {
+                        this.child(self.render_arena_params_row(
+                            idx,
+                            &target.params,
+                            Some(&col.params),
+                            p,
+                            cx,
+                        ))
+                    })
                     .when(any_column_has_badges, |this| {
                         let mut strip = h_flex()
                             .id(SharedString::from(format!("arena-col-badges-{idx}")))
@@ -1576,6 +1583,7 @@ impl ShaleRootView {
                                     })),
                             ),
                     )
+                    .child(self.render_arena_params_row(idx, &slot.params, None, p, cx))
                     .child(
                         v_flex()
                             .flex_1()
@@ -1802,6 +1810,7 @@ impl ShaleRootView {
             .min_w_0()
             .bg(p.background)
             .child(top_bar)
+            .children(self.render_arena_param_editor(&next_targets, p, cx))
             .child(
                 v_flex()
                     .flex_1()
@@ -1809,8 +1818,14 @@ impl ShaleRootView {
                     .min_w_0()
                     .w_full()
                     .p(px(12.))
-                    .when_some(column_nav, |this, nav| this.child(nav))
-                    .child(cols_viewport),
+                    .map(|this| {
+                        if self.state.arena_history.open {
+                            this.child(self.render_arena_history(p, cx))
+                        } else {
+                            this.when_some(column_nav, |this, nav| this.child(nav))
+                                .child(cols_viewport)
+                        }
+                    }),
             )
             .child(arena_composer)
     }

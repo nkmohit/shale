@@ -2,6 +2,8 @@
 
 mod approval_args;
 mod arena;
+mod arena_history;
+mod arena_params;
 mod artifact_pane;
 mod composer;
 mod empty_state;
@@ -155,6 +157,9 @@ pub struct ShaleRootView {
     pub(crate) composer_input: Entity<TextareaState>,
     pub(crate) active_prompt_vars: Option<ActivePromptVarFill>,
     pub(crate) arena_composer_input: Entity<TextareaState>,
+    /// Composer text put there by reopening a run, as opposed to typed by the user.
+    pub(crate) arena_restored_prompt: Option<String>,
+    pub(crate) arena_param_form: arena_params::ArenaParamForm,
     pub(crate) quick_ask_input: Entity<InputState>,
     pub(crate) palette_input: Entity<InputState>,
     pub(crate) model_picker_input: Entity<InputState>,
@@ -306,6 +311,7 @@ impl ShaleRootView {
                 .submit_on_enter(enter_sends)
         });
 
+        let arena_param_form = arena_params::ArenaParamForm::new(window, cx);
         let arena_composer_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("Send one prompt to all Arena columns...")
@@ -967,6 +973,8 @@ impl ShaleRootView {
             composer_input,
             active_prompt_vars: None,
             arena_composer_input,
+            arena_restored_prompt: None,
+            arena_param_form,
             quick_ask_input,
             palette_input,
             model_picker_input,
@@ -1064,7 +1072,23 @@ impl ShaleRootView {
         if matches!(event, CoreEvent::ArenaStarted { .. }) {
             self.bump_arena_entrance_generation();
         }
+        // Loaded sessions reach every window, but only the one that asked for it reopens it.
+        let requested_arena_prompt = match &event {
+            CoreEvent::ArenaSessionLoaded { session }
+                if self.state.arena_history.pending_reopen == Some(session.id) =>
+            {
+                Some(session.prompt.clone())
+            }
+            _ => None,
+        };
         let mut effect = self.state.apply_core_event(event);
+        // The state keeps the request pending when it refuses the session.
+        if let Some(prompt) = requested_arena_prompt
+            && self.state.arena_history.pending_reopen.is_none()
+        {
+            self.reset_arena_scroll();
+            self.restore_arena_prompt(prompt, window, cx);
+        }
         if let Some(text) = effect.restore_composer_text.take() {
             self.replace_composer_text(text, window, cx);
         }
@@ -4443,6 +4467,18 @@ impl ShaleRootView {
         self.arena_sync_in_progress = false;
     }
 
+    /// Scrolls every Arena column back to the top without triggering proportional sync.
+    fn reset_arena_scroll(&mut self) {
+        for (handle, last_offset) in self
+            .arena_scroll_handles
+            .iter()
+            .zip(&mut self.arena_last_offsets)
+        {
+            handle.set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)));
+            *last_offset = 0.0;
+        }
+    }
+
     fn sync_arena_scroll_from_drift(&mut self) {
         if self.state.mode != AppMode::Arena || self.arena_sync_in_progress {
             return;
@@ -5419,6 +5455,10 @@ impl ShaleRootView {
         if prompt.is_empty() {
             return;
         }
+        // Running with edits still in the parameter editor must use them, not drop them.
+        if !self.apply_arena_param_editor(cx) {
+            return;
+        }
         let targets: Vec<ArenaTarget> = self.state.resolved_arena_targets();
         if targets.is_empty() {
             return;
@@ -5436,7 +5476,9 @@ impl ShaleRootView {
         self.state.pending_arena_over_budget_confirm = false;
         self.arena_composer_input
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.arena_restored_prompt = None;
         self.state.arena_slots = targets.clone();
+        self.state.arena_history.open = false;
 
         self.emit_command(AppCommand::RunArena { prompt, targets });
         cx.notify();
@@ -5998,6 +6040,12 @@ impl Render for ShaleRootView {
                         this.state.artifact_pane.dropdown_open = false;
                     } else {
                         this.close_artifact_pane(cx);
+                    }
+                } else if !dismissed_transient && this.state.mode == AppMode::Arena {
+                    if this.state.arena_param_editor.is_some() {
+                        this.state.arena_param_editor = None;
+                    } else {
+                        this.state.arena_history.open = false;
                     }
                 }
                 this.focus_handle.focus(window, cx);

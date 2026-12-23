@@ -77,16 +77,23 @@ impl Store {
     }
 
     /// Lists arena sessions, newest first, up to `limit`.
-    pub fn list_arena_sessions(&self, limit: usize) -> StoreResult<Vec<ArenaSession>> {
+    ///
+    /// A row that cannot be decoded, such as one naming a provider kind this version does not
+    /// know, is returned as its own error so that it does not hide the readable ones.
+    pub fn list_arena_sessions(&self, limit: usize) -> StoreResult<Vec<StoreResult<ArenaSession>>> {
         self.with_read_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, prompt, columns_json, winner, created_at FROM arena_sessions
                  ORDER BY created_at DESC, id LIMIT ?1",
             )?;
-            let rows = stmt
-                .query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], arena_row)?
+            let sessions = stmt
+                .query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
+                    Ok(arena_row(r)
+                        .map_err(StoreError::from)
+                        .and_then(arena_from_row))
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
-            rows.into_iter().map(arena_from_row).collect()
+            Ok(sessions)
         })
     }
 
