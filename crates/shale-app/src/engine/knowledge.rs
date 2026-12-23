@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::{Component, Path};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -28,9 +29,102 @@ pub(super) fn knowledge_folder_to_summary(
     }
 }
 
-pub(super) fn cited_passage_to_citation(p: shale_store::CitedPassage) -> KnowledgeCitation {
+/// Path components used to tell folders apart. The home directory becomes `~`, so a
+/// label never shows the full home path.
+fn folder_label_components(root_path: &str, home: Option<&Path>) -> Vec<String> {
+    let path = Path::new(root_path);
+    let (prefix, rest) = match home.and_then(|home| path.strip_prefix(home).ok()) {
+        Some(rest) => (Some("~".to_owned()), rest),
+        None => (None, path),
+    };
+    prefix
+        .into_iter()
+        .chain(rest.components().filter_map(|part| match part {
+            // Windows canonical paths start with `\\?\`, which means nothing to a reader.
+            Component::Prefix(drive) => {
+                let drive = drive.as_os_str().to_string_lossy();
+                Some(drive.trim_start_matches(r"\\?\").to_owned())
+            }
+            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        }))
+        .collect()
+}
+
+/// Maps folder ids to display names. Folders that share a name get as many parent
+/// directories as it takes to tell them apart, for example `project-a/docs`.
+fn distinct_folder_names(
+    folders: Vec<shale_store::KnowledgeFolder>,
+    home: Option<&Path>,
+) -> HashMap<String, String> {
+    let mut same_name: HashMap<String, Vec<(String, Vec<String>)>> = HashMap::new();
+    for folder in folders {
+        let components = folder_label_components(&folder.root_path, home);
+        same_name
+            .entry(folder.name)
+            .or_default()
+            .push((folder.id, components));
+    }
+
+    let tail = |parts: &[String], depth: usize| parts[parts.len().saturating_sub(depth)..].to_vec();
+    let mut names = HashMap::new();
+    for (name, group) in same_name {
+        for (id, parts) in &group {
+            if group.len() == 1 {
+                names.insert(id.clone(), name.clone());
+                continue;
+            }
+            let depth = (1..=parts.len())
+                .find(|&depth| {
+                    let own = tail(parts, depth);
+                    group
+                        .iter()
+                        .all(|(other_id, other)| other_id == id || tail(other, depth) != own)
+                })
+                .unwrap_or(parts.len());
+            let location = tail(parts, depth).join("/");
+            // A name that is not the directory name was chosen by the user, so keep it.
+            let label = if parts.last() == Some(&name) {
+                location
+            } else {
+                format!("{name} ({location})")
+            };
+            names.insert(id.clone(), label);
+        }
+    }
+    names
+}
+
+/// Maps knowledge folder ids to distinct display names. Performs a blocking SQLite read.
+fn knowledge_folder_names(store: &shale_store::Store) -> HashMap<String, String> {
+    match store.list_knowledge_folders() {
+        Ok(folders) => {
+            // Stored folder paths are canonical, so the home directory must be too.
+            let home = dirs::home_dir().map(|home| home.canonicalize().unwrap_or(home));
+            distinct_folder_names(folders, home.as_deref())
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "could not read knowledge folder names");
+            HashMap::new()
+        }
+    }
+}
+
+/// Display name for `folder_id`, or a generic label if the folder is no longer registered.
+fn knowledge_folder_name(names: &HashMap<String, String>, folder_id: &str) -> String {
+    names
+        .get(folder_id)
+        .cloned()
+        .unwrap_or_else(|| "Knowledge".into())
+}
+
+fn cited_passage_to_citation(
+    p: shale_store::CitedPassage,
+    folder_names: &HashMap<String, String>,
+) -> KnowledgeCitation {
     KnowledgeCitation {
         citation_index: p.citation_index,
+        folder_name: knowledge_folder_name(folder_names, &p.folder_id),
         folder_id: p.folder_id,
         relative_path: p.relative_path,
         start_line: p.start_line,
@@ -288,12 +382,7 @@ pub(super) async fn handle_search_knowledge_preview(
     match tokio::task::spawn_blocking(move || {
         let filter = (!folder_ids.is_empty()).then_some(folder_ids.as_slice());
         let res = store.query_knowledge(filter, &q, capped)?;
-        let folder_names: HashMap<String, String> = store
-            .list_knowledge_folders()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|f| (f.id, f.name))
-            .collect();
+        let folder_names = knowledge_folder_names(&store);
         Ok::<_, shale_store::StoreError>((res, folder_names))
     })
     .await
@@ -303,10 +392,7 @@ pub(super) async fn handle_search_knowledge_preview(
                 .passages
                 .into_iter()
                 .map(|p| {
-                    let folder_name = folder_names
-                        .get(&p.folder_id)
-                        .cloned()
-                        .unwrap_or_else(|| "Knowledge".into());
+                    let folder_name = knowledge_folder_name(&folder_names, &p.folder_id);
                     shale_core::KnowledgePreviewHit {
                         folder_id: p.folder_id,
                         folder_name,
@@ -475,36 +561,40 @@ pub(super) async fn inject_knowledge_context(
         let sem_ref = semantic_query
             .as_ref()
             .map(|(model, vec)| (model.as_str(), vec.as_slice()));
-        store.query_knowledge_with_semantic_vector(
+        let search_res = store.query_knowledge_with_semantic_vector(
             None,
             &query_text,
             DEFAULT_KNOWLEDGE_TOP_K,
             sem_ref,
-        )
+        )?;
+        let cited = format_cited_context(&search_res.passages, DEFAULT_KNOWLEDGE_CONTEXT_CHARS);
+        let folder_names = if cited.passages.is_empty() {
+            HashMap::new()
+        } else {
+            knowledge_folder_names(&store)
+        };
+        Ok::<_, shale_store::StoreError>((cited, folder_names))
     })
     .await
     {
-        Ok(Ok(search_res)) if !search_res.passages.is_empty() => {
-            let cited_block =
-                format_cited_context(&search_res.passages, DEFAULT_KNOWLEDGE_CONTEXT_CHARS);
-            if !cited_block.is_empty() {
-                match &mut params.system_prompt {
-                    Some(existing) if !existing.trim().is_empty() => {
-                        existing.push_str("\n\n");
-                        existing.push_str(&cited_block);
-                    }
-                    _ => {
-                        params.system_prompt = Some(cited_block);
-                    }
+        Ok(Ok((cited, folder_names))) if !cited.passages.is_empty() => {
+            match &mut params.system_prompt {
+                Some(existing) if !existing.trim().is_empty() => {
+                    existing.push_str("\n\n");
+                    existing.push_str(&cited.text);
+                }
+                _ => {
+                    params.system_prompt = Some(cited.text);
                 }
             }
             if !suppress_events.load(Ordering::SeqCst)
                 && !state.is_conversation_deleted(conversation_id)
             {
-                let citations: Vec<KnowledgeCitation> = search_res
+                // Only passages that made it into the prompt are sources of the answer.
+                let citations: Vec<KnowledgeCitation> = cited
                     .passages
                     .into_iter()
-                    .map(cited_passage_to_citation)
+                    .map(|p| cited_passage_to_citation(p, &folder_names))
                     .collect();
                 state.emit(CoreEvent::KnowledgeCitationsLoaded {
                     conversation_id,
@@ -523,4 +613,65 @@ pub(super) async fn inject_knowledge_context(
     }
 
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder_labels(folders: &[(&str, &str)]) -> Vec<String> {
+        let stored = folders
+            .iter()
+            .enumerate()
+            .map(|(ix, (name, root_path))| shale_store::KnowledgeFolder {
+                id: ix.to_string(),
+                name: (*name).into(),
+                root_path: (*root_path).into(),
+                enabled: true,
+                doc_count: 0,
+                chunk_count: 0,
+                last_indexed_at: None,
+            })
+            .collect();
+        let names = distinct_folder_names(stored, Some(Path::new("/Users/sam")));
+        (0..folders.len())
+            .map(|ix| names[&ix.to_string()].clone())
+            .collect()
+    }
+
+    #[test]
+    fn folders_with_the_same_name_get_only_the_parents_they_need() {
+        assert_eq!(
+            folder_labels(&[
+                ("docs", "/Users/sam/project-a/docs"),
+                ("docs", "/Users/sam/project-b/docs"),
+                ("notes", "/Users/sam/notes"),
+            ]),
+            ["project-a/docs", "project-b/docs", "notes"]
+        );
+        assert_eq!(
+            folder_labels(&[
+                ("docs", "/Users/sam/a/app/docs"),
+                ("docs", "/Users/sam/b/app/docs"),
+                ("docs", "/Users/sam/site/docs"),
+            ]),
+            ["a/app/docs", "b/app/docs", "site/docs"]
+        );
+    }
+
+    #[test]
+    fn folder_labels_never_show_the_home_path() {
+        assert_eq!(
+            folder_labels(&[("docs", "/Users/sam/docs"), ("docs", "/Volumes/sam/docs")]),
+            ["~/docs", "sam/docs"]
+        );
+    }
+
+    #[test]
+    fn folders_with_the_same_custom_name_keep_it() {
+        assert_eq!(
+            folder_labels(&[("Manuals", "/data/printer"), ("Manuals", "/data/router")]),
+            ["Manuals (printer)", "Manuals (router)"]
+        );
+    }
 }
