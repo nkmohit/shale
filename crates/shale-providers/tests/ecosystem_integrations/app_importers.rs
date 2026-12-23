@@ -921,6 +921,7 @@ fn only_the_built_in_base_url_uses_a_built_in_key_slot() {
     let built_in = [
         ("openai", "openai", "https://API.openai.com:443/v1/"),
         ("anthropic", "anthropic", "https://api.anthropic.com/v1"),
+        ("anthropic", "anthropic", "https://api.anthropic.com"),
         (
             "gemini",
             "google",
@@ -960,6 +961,15 @@ fn only_the_built_in_base_url_uses_a_built_in_key_slot() {
             // Importing again must find the key that was entered for this address.
             assert_eq!(account, &custom[0]);
         }
+    }
+
+    // Presets of local servers are written with `127.0.0.1`.
+    for host in ["localhost", "127.0.0.1"] {
+        let raw = format!(
+            r#"{{"models": [{{"provider": "vllm", "model": "m", "apiBase": "http://{host}:8000/v1"}}]}}"#
+        );
+        let models = import_continue_config_json(&raw).expect(host);
+        assert_eq!(models[0].keychain_account, "provider:vllm", "{host}");
     }
 
     // Lookalikes of a built-in address, and a preset host with another path or subdomain.
@@ -1061,6 +1071,29 @@ fn provider_entries_that_cannot_work_are_skipped_without_their_siblings() {
     assert_eq!(imported.warnings.len(), 2, "{:?}", imported.warnings);
     assert!(imported.warnings.iter().any(|w| w.contains("`Gateway`")));
     assert!(imported.warnings.iter().any(|w| w.contains("`No URL`")));
+}
+
+#[test]
+fn presets_with_a_template_address_need_a_base_url() {
+    let raw = r#"{"models": [
+        {"provider": "azure", "model": "m", "apiKey": "real-key"},
+        {"provider": "cloudflare-ai-gateway", "model": "m", "apiKey": "real-key"},
+        {"title": "Good", "provider": "azure", "model": "m", "apiKey": "real-key",
+         "apiBase": "https://mine.openai.azure.com/openai/v1"}
+    ]}"#;
+    let imported = detect_and_import_external_config(None, raw).expect("continue");
+    assert_eq!(imported.provider_models.len(), 1);
+    assert_eq!(imported.provider_models[0].title, "Good");
+    assert_eq!(imported.warnings.len(), 2, "{:?}", imported.warnings);
+    for warning in &imported.warnings {
+        assert!(warning.contains("has no `apiBase`"), "{warning}");
+    }
+
+    let zed = r#"{"language_models": {"openai_compatible": {
+        "azure-openai": {"api_key": "real-key", "available_models": [{"name": "m"}]}
+    }}}"#;
+    let error = import_zed_settings_json(zed).expect_err("no address");
+    assert!(error.to_string().contains("has no `api_url`"), "{error}");
 }
 
 #[test]

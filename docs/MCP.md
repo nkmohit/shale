@@ -23,9 +23,12 @@ An import reads each entry on its own and ends with a notification that lists wh
 | Env var set to `null` | Left unset with a warning |
 | `envFile` or `cwd` | Ignored with a warning |
 | Zed or Continue provider API key containing `${…}` | Not saved, with a warning; a key already stored in Shale is kept |
-| Zed or Continue provider with its own base URL | Imported as a separate provider with its own key. It never uses a key that you saved for another address, or one from an environment variable such as `OPENAI_API_KEY`; if the file has no usable key, enter one in Shale |
-| Zed or Continue provider whose base URL contains `${…}`, or an unknown provider without a base URL | Skipped with a warning; the other entries are imported |
+| Zed or Continue provider API key, while Shale already stores a different one for that address | The stored key is kept, and a warning names the provider. To use the key from the file, enter it in Shale |
+| Zed or Continue provider with its own base URL | Imported as a separate provider with its own key, unless a provider in Shale currently has that address. It never uses a key that you saved for another address, or one from an environment variable such as `OPENAI_API_KEY`; if the file has no usable key, enter one in Shale |
+| Zed or Continue provider whose base URL contains `${…}`, or a provider without a base URL that is unknown or needs your own address (Azure OpenAI, Cloudflare AI Gateway) | Skipped with a warning; the other entries are imported |
 | Entry that the OS keychain refuses to store | Reported in a warning; the other entries are imported |
+
+Importing never replaces a server you already have. If an imported server's id is taken, it is added under the next free id (`github` becomes `github-2`) and a warning names it. Imported servers never reuse stored secrets or saved **Always allow** approvals: an empty `env` or `headers` value means no secret. Importing an unchanged definition again adds nothing, also after you entered a value that the import had left unset. If you changed the server in another way, for example its `args`, the next import adds the original next to it.
 
 Each server is represented by `shale_core::mcp::McpServerConfig`:
 

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::thread;
 
 use shale_core::{McpServerConfig, McpTransport, SecretKey, SecretStore};
-use shale_store::repo::{mcp_env_account, mcp_header_account};
+use shale_store::repo::{McpServerImport, mcp_env_account, mcp_header_account};
 use shale_store::{MemorySecretStore, Store};
 use tempfile::tempdir;
 
@@ -394,4 +394,81 @@ fn mcp_server_tool_timeout_round_trips_and_migrates_from_v2() {
         store.get_mcp_server("legacy").unwrap().tool_timeout_secs,
         None
     );
+}
+
+fn http_server(id: &str, url: &str, authorization: &str) -> McpServerConfig {
+    McpServerConfig {
+        id: id.into(),
+        name: "GitHub".into(),
+        transport: McpTransport::Http {
+            url: url.into(),
+            headers: BTreeMap::from([("Authorization".into(), authorization.into())]),
+        },
+        enabled: true,
+        tool_timeout_secs: None,
+    }
+}
+
+#[test]
+fn import_mcp_server_never_replaces_or_inherits_secrets() {
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Store::open_in_memory(secrets.clone()).unwrap();
+    let original = http_server("github", "https://real.example/mcp?key=q", "Bearer real");
+    store.upsert_mcp_server(&original).unwrap();
+    // A stale account under the id the import will receive must not be picked up.
+    secrets
+        .set(
+            &mcp_header_account("github-2", "Authorization"),
+            &SecretKey::new("Bearer stale"),
+        )
+        .unwrap();
+
+    let imported = http_server("github", "https://other.example/mcp", "");
+    let expected = McpServerConfig {
+        id: "github-2".into(),
+        ..imported.clone()
+    };
+    assert_eq!(
+        store.import_mcp_server(&imported, &[]).unwrap(),
+        McpServerImport::Added(expected.clone())
+    );
+    assert_eq!(store.get_mcp_server("github").unwrap(), original);
+    assert_eq!(
+        secrets
+            .get(&mcp_header_account("github-2", "Authorization"))
+            .unwrap(),
+        None
+    );
+
+    // Same URL but without the secret is still a different definition.
+    let without_secret = http_server("github", "https://real.example/mcp?key=q", "");
+    assert!(matches!(
+        store.import_mcp_server(&without_secret, &[]).unwrap(),
+        McpServerImport::Added(added) if added.id == "github-3"
+    ));
+
+    // Re-importing known definitions is a no-op, whichever id they ended up with.
+    assert_eq!(
+        store.import_mcp_server(&original, &[]).unwrap(),
+        McpServerImport::AlreadyPresent(original.clone())
+    );
+    assert_eq!(
+        store.import_mcp_server(&imported, &[]).unwrap(),
+        McpServerImport::AlreadyPresent(expected)
+    );
+    assert_eq!(store.list_mcp_servers().unwrap().len(), 3);
+
+    // A file whose placeholder was left unset still describes the server for which the user
+    // has entered the value, so it neither adds a copy nor touches that value.
+    let mut without_header = original.clone();
+    if let McpTransport::Http { headers, .. } = &mut without_header.transport {
+        headers.clear();
+    }
+    assert_eq!(
+        store
+            .import_mcp_server(&without_header, &["authorization".to_owned()])
+            .unwrap(),
+        McpServerImport::AlreadyPresent(original.clone())
+    );
+    assert_eq!(store.get_mcp_server("github").unwrap(), original);
 }

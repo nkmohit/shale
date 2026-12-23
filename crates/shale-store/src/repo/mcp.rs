@@ -265,6 +265,40 @@ fn rollback_secret_ops(secrets: &dyn SecretStore, rollback: Vec<(String, Option<
     }
 }
 
+/// Result of [`Store::import_mcp_server`]. Carries the stored configuration
+/// with its secrets rehydrated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpServerImport {
+    /// A new row was created. Its id differs from the requested one when that
+    /// id already belonged to another server.
+    Added(McpServerConfig),
+    /// A server with the same name, transport and secrets already existed, so
+    /// nothing was written.
+    AlreadyPresent(McpServerConfig),
+}
+
+/// Copy of `transport` without the env vars or headers called one of `names`.
+fn without_names(transport: &McpTransport, names: &[String]) -> McpTransport {
+    let mut transport = transport.clone();
+    match &mut transport {
+        McpTransport::Stdio { env, .. } => env.retain(|key, _| !names.contains(key)),
+        McpTransport::Http { headers, .. } => {
+            headers.retain(|key, _| !names.iter().any(|name| name.eq_ignore_ascii_case(key)));
+        }
+    }
+    transport
+}
+
+/// Whether two transports of server `server_id` would be persisted identically,
+/// including their secret values.
+fn same_stored_transport(
+    server_id: &str,
+    left: &McpTransport,
+    right: &McpTransport,
+) -> StoreResult<bool> {
+    Ok(strip_transport(server_id, left)? == strip_transport(server_id, right)?)
+}
+
 /// Stored transport JSON of MCP server `id`, or `None` if there is no such server.
 fn stored_transport_json(conn: &Connection, id: &str) -> StoreResult<Option<String>> {
     Ok(conn
@@ -400,6 +434,73 @@ impl Store {
     /// If either SQLite or the secret store fails, the changes to both are rolled
     /// back so they cannot diverge.
     pub fn upsert_mcp_server(&self, server: &McpServerConfig) -> StoreResult<()> {
+        self.write_mcp_server(server, true).map(|_| ())
+    }
+
+    /// Adds an MCP server that came from an external file, never replacing an
+    /// existing server.
+    ///
+    /// The requested id is only a suggestion: when another server owns it, the
+    /// import gets the next free `<id>-2`, `<id>-3`, ... suffix. Imported files
+    /// are untrusted (a cloned repository can ship one), and replacing a row
+    /// would hand that server's stored credentials to a command or URL the file
+    /// chose, because [`Self::upsert_mcp_server`] keeps secrets for empty values.
+    /// For the same reason an empty imported value means "no secret" here, and
+    /// any stale secret-store entry under the new id is deleted.
+    ///
+    /// Importing the same definition again returns
+    /// [`McpServerImport::AlreadyPresent`] instead of accumulating copies.
+    ///
+    /// `unset_names` are env vars or headers that the file names without a usable
+    /// value. They are ignored in that comparison, so a value the user has since
+    /// entered for one does not make the next import add a second server.
+    pub fn import_mcp_server(
+        &self,
+        server: &McpServerConfig,
+        unset_names: &[String],
+    ) -> StoreResult<McpServerImport> {
+        let mut candidate = server.clone();
+        let mut suffix = 2usize;
+        loop {
+            match self.get_mcp_server(&candidate.id) {
+                Ok(existing) => {
+                    if existing.name == candidate.name
+                        && same_stored_transport(
+                            &existing.id,
+                            &without_names(&existing.transport, unset_names),
+                            &candidate.transport,
+                        )?
+                    {
+                        return Ok(McpServerImport::AlreadyPresent(existing));
+                    }
+                }
+                Err(StoreError::NotFound { .. }) => {
+                    // The insert re-checks the id inside its transaction, so a row
+                    // created since the lookup is skipped rather than replaced.
+                    if self.write_mcp_server(&candidate, false)? {
+                        // The row is stored, so a failed read-back must not make the
+                        // caller treat this server as not imported.
+                        let added = self.get_mcp_server(&candidate.id).unwrap_or_else(|err| {
+                            tracing::warn!(error = %err, "could not read back an imported MCP server");
+                            candidate
+                        });
+                        return Ok(McpServerImport::Added(added));
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+            candidate.id = format!("{}-{suffix}", server.id);
+            suffix += 1;
+        }
+    }
+
+    /// Shared write path. Returns `false` without changing anything when the id
+    /// is taken and `replace_existing` is not set.
+    fn write_mcp_server(
+        &self,
+        server: &McpServerConfig,
+        replace_existing: bool,
+    ) -> StoreResult<bool> {
         let (stripped, secrets) = strip_transport(&server.id, &server.transport)?;
         let transport_json = serde_json::to_string(&stripped)?;
         let persisted_timeout = server.tool_timeout_secs.and_then(|secs| {
@@ -407,6 +508,9 @@ impl Store {
         });
 
         let secret_ops = |previous: Option<&McpTransport>| {
+            if previous.is_some() && !replace_existing {
+                return None;
+            }
             let previous_accounts =
                 previous.map_or_else(Vec::new, |t| transport_accounts(&server.id, t));
             let mut ops = Vec::with_capacity(secrets.len() + previous_accounts.len());
@@ -445,8 +549,7 @@ impl Store {
                 ],
             )?;
             Ok(())
-        })?;
-        Ok(())
+        })
     }
 
     /// Changes the secrets and then the row of MCP server `id`, or neither.

@@ -39,7 +39,7 @@ use url::Url;
 
 use crate::error::{ProviderError, REDACTED, redact};
 use crate::http::validate_base_url;
-use crate::presets::{find_provider_preset, find_provider_preset_by_url};
+use crate::presets::{ProviderPreset, find_provider_preset, find_provider_preset_by_url};
 use crate::updater::sha256_hex;
 
 /// Maximum input JSON/JSONC byte length accepted by any config importer (4 MiB).
@@ -142,6 +142,9 @@ pub struct ImportedMcpServer {
     pub secret_env_vars: BTreeMap<String, SecretKey>,
     /// Secret-looking HTTP headers (`Header -> SecretKey`) for OS keychain storage ONLY.
     pub secret_headers: BTreeMap<String, SecretKey>,
+    /// Env vars and headers that the file names but that were left unset, because their value
+    /// is `null` or an unresolved placeholder. The user may have set them in Shale since.
+    pub unset_names: Vec<String>,
     /// Non-fatal warnings encountered while parsing this entry.
     pub warnings: Vec<String>,
 }
@@ -166,6 +169,7 @@ impl fmt::Debug for ImportedMcpServer {
             .field("enabled", &self.enabled)
             .field("secret_env_vars", &redacted_env)
             .field("secret_headers", &redacted_headers)
+            .field("unset_names", &self.unset_names)
             .field("warnings", &self.warnings)
             .finish()
     }
@@ -508,16 +512,27 @@ pub fn is_endpoint_keychain_account(account: &str) -> bool {
     account.starts_with(ENDPOINT_ACCOUNT_PREFIX)
 }
 
-/// Normalizes a base URL (host case, default port, trailing slashes) for comparison.
+/// Normalizes a base URL for comparison: host case, default port, trailing slashes, the two
+/// spellings of loopback, and the API version that is often left out for a cloud provider.
 fn endpoint_identity(base_url: &str) -> String {
-    match Url::parse(base_url.trim()) {
-        Ok(url) => format!(
-            "{}{}",
-            url.origin().ascii_serialization(),
-            url.path().trim_end_matches('/')
-        ),
-        Err(_) => base_url.trim().to_owned(),
+    let Ok(mut url) = Url::parse(base_url.trim()) else {
+        return base_url.trim().to_owned();
+    };
+    // Presets are written with `127.0.0.1`, but config files often say `localhost`.
+    if url.host_str() == Some("localhost") {
+        // A failure keeps the name, which only makes the comparison stricter.
+        let _ = url.set_host(Some("127.0.0.1"));
     }
+    let origin = url.origin();
+    let path = url.path().trim_end_matches('/');
+    // `https://api.anthropic.com` and `https://api.anthropic.com/v1` are one endpoint.
+    let default_url = ProviderKind::ALL
+        .iter()
+        .filter(|kind| path.is_empty() && !kind.is_local())
+        .filter_map(|kind| Url::parse(kind.default_base_url()).ok())
+        .find(|default_url| default_url.origin() == origin);
+    let path = default_url.as_ref().map_or(path, |url| url.path());
+    format!("{}{path}", origin.ascii_serialization())
 }
 
 /// Returns `true` if two base URLs are the same address, so that one key fits both.
@@ -527,8 +542,7 @@ pub fn is_same_endpoint(first: &str, second: &str) -> bool {
 }
 
 /// Keychain account that belongs to `base_url` alone, for a provider of `kind`.
-#[must_use]
-pub fn endpoint_keychain_account(kind: ProviderKind, base_url: &str) -> String {
+fn endpoint_keychain_account(kind: ProviderKind, base_url: &str) -> String {
     let kind_slug = kind
         .default_keychain_account()
         .trim_start_matches("provider:");
@@ -536,6 +550,16 @@ pub fn endpoint_keychain_account(kind: ProviderKind, base_url: &str) -> String {
         "{ENDPOINT_ACCOUNT_PREFIX}{kind_slug}:{}",
         sha256_hex(endpoint_identity(base_url).as_bytes())
     )
+}
+
+/// Keychain account that only the provider `id` uses. An import takes it when the usual
+/// account already holds a key, because that key may belong to another address.
+#[must_use]
+pub fn own_endpoint_keychain_account(kind: ProviderKind, id: ProviderId) -> String {
+    let kind_slug = kind
+        .default_keychain_account()
+        .trim_start_matches("provider:");
+    format!("{ENDPOINT_ACCOUNT_PREFIX}{kind_slug}:{id}")
 }
 
 /// Selects the keychain account for an imported provider entry.
@@ -549,22 +573,12 @@ fn keychain_account_for_endpoint(
     built_in: Option<(&str, &str)>,
     base_url: &str,
 ) -> String {
-    if let Some((account, built_in_url)) = built_in {
-        // Ollama and LM Studio have two spellings: `127.0.0.1` in the preset and
-        // `localhost` in the provider default.
-        let default_url = if account == kind.default_keychain_account() {
-            kind.default_base_url()
-        } else {
-            ""
-        };
-        if [built_in_url, default_url]
-            .into_iter()
-            .any(|url| !url.is_empty() && is_same_endpoint(url, base_url))
-        {
-            return account.to_owned();
+    match built_in {
+        Some((account, built_in_url)) if is_same_endpoint(built_in_url, base_url) => {
+            account.to_owned()
         }
+        _ => endpoint_keychain_account(kind, base_url),
     }
-    endpoint_keychain_account(kind, base_url)
 }
 
 /// Validates an imported provider base URL. Like an MCP `url`, it cannot be used while it
@@ -577,6 +591,21 @@ fn validate_imported_base_url(kind: ProviderKind, raw: &str) -> Result<String, P
         ));
     }
     Ok(validate_base_url(kind, raw, false)?.url)
+}
+
+/// Fails for an entry without a base URL if the address of its preset is only a template, such
+/// as `https://your-resource.openai.azure.com/openai/v1`. Its key must not be sent there.
+fn require_real_base_url(
+    preset: Option<&ProviderPreset>,
+    field: &str,
+) -> Result<(), ProviderError> {
+    match preset {
+        Some(preset) if preset.url_is_template => Err(ProviderError::InvalidConfig(format!(
+            "{} needs the address of your own account, but the entry has no `{field}`; add this provider in Shale settings with its URL",
+            preset.display_name
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Reads an API key from the first of `fields` that is present. An unresolved placeholder
@@ -942,6 +971,7 @@ type PartitionedMap = (BTreeMap<String, String>, BTreeMap<String, SecretKey>);
 fn partition_env_map(
     server_name: &str,
     value: Option<&Value>,
+    unset_names: &mut Vec<String>,
     warnings: &mut Vec<String>,
 ) -> Result<PartitionedMap, ProviderError> {
     let mut plain = BTreeMap::new();
@@ -989,6 +1019,12 @@ fn partition_env_map(
             plain.insert(key.to_owned(), val_str);
         }
     }
+    unset_names.extend(
+        null_names
+            .iter()
+            .chain(&placeholder_names)
+            .map(|n| (*n).to_owned()),
+    );
     if !null_names.is_empty() {
         warnings.push(format!(
             "env {} left unset (null in the source file)",
@@ -1007,6 +1043,7 @@ fn partition_env_map(
 fn partition_headers_map(
     server_name: &str,
     value: Option<&Value>,
+    unset_names: &mut Vec<String>,
     warnings: &mut Vec<String>,
 ) -> Result<PartitionedMap, ProviderError> {
     let mut plain = BTreeMap::new();
@@ -1047,6 +1084,7 @@ fn partition_headers_map(
             plain.insert(name.to_owned(), val_str.to_owned());
         }
     }
+    unset_names.extend(placeholder_names.iter().map(|n| (*n).to_owned()));
     if !placeholder_names.is_empty() {
         warnings.push(format!(
             "header {} left unset (unresolved IDE placeholder); set the value in Shale settings",
@@ -1189,6 +1227,7 @@ fn parse_mcp_entry(
             "MCP server `{name}`: configuration must be a JSON object"
         )));
     };
+    let mut unset_names = Vec::new();
     let mut warnings = Vec::new();
     let enabled = entry_enabled(obj);
 
@@ -1228,8 +1267,9 @@ fn parse_mcp_entry(
         };
         let url = validate_mcp_url(name, raw_url)?;
         let (headers, secret_headers) =
-            partition_headers_map(name, obj.get("headers"), &mut warnings)?;
-        let (_, secret_env_vars) = partition_env_map(name, obj.get("env"), &mut warnings)?;
+            partition_headers_map(name, obj.get("headers"), &mut unset_names, &mut warnings)?;
+        let (_, secret_env_vars) =
+            partition_env_map(name, obj.get("env"), &mut unset_names, &mut warnings)?;
         let enabled =
             remote_transport_is_supported(explicit_type.as_deref(), &mut warnings) && enabled;
         return Ok(ImportedMcpServer {
@@ -1244,6 +1284,7 @@ fn parse_mcp_entry(
             enabled,
             secret_env_vars,
             secret_headers,
+            unset_names,
             warnings,
         });
     }
@@ -1265,7 +1306,8 @@ fn parse_mcp_entry(
         }
     };
     let args = parse_string_vec(name, "args", obj.get("args"))?;
-    let (env, secret_env_vars) = partition_env_map(name, obj.get("env"), &mut warnings)?;
+    let (env, secret_env_vars) =
+        partition_env_map(name, obj.get("env"), &mut unset_names, &mut warnings)?;
     let enabled =
         launch_command_is_resolved(&command, &args, obj.get("env"), &mut warnings) && enabled;
 
@@ -1277,6 +1319,7 @@ fn parse_mcp_entry(
         enabled,
         secret_env_vars,
         secret_headers: BTreeMap::new(),
+        unset_names,
         warnings,
     })
 }
@@ -1534,6 +1577,7 @@ fn parse_zed_context_server(name: &str, entry: &Value) -> Result<ImportedMcpServ
         )));
     }
     let enabled = entry_enabled(obj);
+    let mut unset_names = Vec::new();
     let mut warnings = Vec::new();
 
     // Remote HTTP/SSE server
@@ -1545,8 +1589,9 @@ fn parse_zed_context_server(name: &str, entry: &Value) -> Result<ImportedMcpServ
     {
         let url = validate_mcp_url(name, raw_url)?;
         let (headers, secret_headers) =
-            partition_headers_map(name, obj.get("headers"), &mut warnings)?;
-        let (_, secret_env_vars) = partition_env_map(name, obj.get("env"), &mut warnings)?;
+            partition_headers_map(name, obj.get("headers"), &mut unset_names, &mut warnings)?;
+        let (_, secret_env_vars) =
+            partition_env_map(name, obj.get("env"), &mut unset_names, &mut warnings)?;
         let protocol_hint = explicit_transport_type(obj);
         let enabled =
             remote_transport_is_supported(protocol_hint.as_deref(), &mut warnings) && enabled;
@@ -1562,6 +1607,7 @@ fn parse_zed_context_server(name: &str, entry: &Value) -> Result<ImportedMcpServ
             enabled,
             secret_env_vars,
             secret_headers,
+            unset_names,
             warnings,
         });
     }
@@ -1585,7 +1631,8 @@ fn parse_zed_context_server(name: &str, entry: &Value) -> Result<ImportedMcpServ
         }
         let args = parse_string_vec(name, "command.args", cmd_obj.get("args"))?;
         let env_source = cmd_obj.get("env").or_else(|| obj.get("env"));
-        let (env, secret_env_vars) = partition_env_map(name, env_source, &mut warnings)?;
+        let (env, secret_env_vars) =
+            partition_env_map(name, env_source, &mut unset_names, &mut warnings)?;
         warn_unsupported_fields(obj, &mut warnings);
         let enabled = launch_command_is_resolved(path, &args, env_source, &mut warnings) && enabled;
         return Ok(ImportedMcpServer {
@@ -1600,6 +1647,7 @@ fn parse_zed_context_server(name: &str, entry: &Value) -> Result<ImportedMcpServ
             enabled,
             secret_env_vars,
             secret_headers: BTreeMap::new(),
+            unset_names,
             warnings,
         });
     }
@@ -1684,6 +1732,7 @@ fn extract_zed_provider_models(
     let validated_url = if let Some(raw_url) = raw_api_url {
         validate_imported_base_url(provider_kind, raw_url)?
     } else if let Some(preset) = &matched_preset {
+        require_real_base_url(Some(preset), "api_url")?;
         preset.base_url.clone()
     } else {
         let def = provider_kind.default_base_url();
@@ -1884,7 +1933,11 @@ fn parse_continue_model(item: &Value) -> Result<ImportedProviderModel, ProviderE
 
     let base_url = match (api_base_raw, &built_in) {
         (Some(custom_url), _) => validate_imported_base_url(provider_kind, custom_url)?,
-        (None, Some((_, default_url))) => default_url.clone(),
+        (None, Some((_, default_url))) => {
+            let preset = preset_id.as_deref().and_then(find_provider_preset);
+            require_real_base_url(preset.as_ref(), "apiBase")?;
+            default_url.clone()
+        }
         (None, None) => {
             return Err(ProviderError::InvalidConfig(format!(
                 "unrecognized provider `{provider_raw}` has no `apiBase`; add this provider in Shale settings with its URL"
