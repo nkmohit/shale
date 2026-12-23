@@ -315,36 +315,63 @@ pub(super) async fn execute_round_tool_calls(
                     break;
                 }
 
-                let completed = tokio::select! {
-                    _ = ctx.cancel.cancelled() => {
-                        // Dropping `await_and_execute` already ran. If
-                        // `tools/call` was in flight, that drop notified
-                        // the server and stashed a Cancelled record.
-                        // Rewriting it as Denied would hide side effects.
-                        if let Some(cancelled_rec) =
-                            state.mcp.take_cancelled_after_start(tc_id)
-                        {
-                            cancelled_rec
-                        } else {
-                            let _ = state.mcp.deny(tc_id, "generation stopped");
-                            generation_stopped_record(&assistant_msg.tool_calls[idx])
-                        }
-                    }
-                    res = state.mcp.await_and_execute(tc_id, DEFAULT_CALL_TIMEOUT) => {
-                        match res {
-                            Ok(finished) => finished,
-                            Err(err) => {
-                                let mut err_rec = assistant_msg.tool_calls[idx].clone();
-                                err_rec.output = Some(ToolCallOutput {
-                                    content: format!("Tool execution failed: {err}"),
-                                    is_error: true,
-                                    structured_content: None,
-                                });
-                                err_rec.finished_at = Some(Utc::now());
-                                err_rec
+                let completed = loop {
+                    break tokio::select! {
+                        _ = ctx.cancel.cancelled() => {
+                            // Dropping `await_and_execute` already ran. If
+                            // `tools/call` was in flight, that drop notified
+                            // the server and stashed a Cancelled record.
+                            // Rewriting it as Denied would hide side effects.
+                            if let Some(cancelled_rec) =
+                                state.mcp.take_cancelled_after_start(tc_id)
+                            {
+                                cancelled_rec
+                            } else {
+                                let _ = state.mcp.deny(tc_id, "generation stopped");
+                                // Stop may win before the call is awaited (again).
+                                state.mcp.discard_unstarted(tc_id);
+                                generation_stopped_record(&assistant_msg.tool_calls[idx])
                             }
                         }
-                    }
+                        res = state.mcp.await_and_execute(tc_id, DEFAULT_CALL_TIMEOUT) => {
+                            match res {
+                                Ok(finished) => finished,
+                                // The user turned "Always allow" off during the
+                                // persist above. The call was not sent, so ask.
+                                Err(shale_mcp::ApprovalError::GrantWithdrawn(_)) => {
+                                    let asking = &mut assistant_msg.tool_calls[idx];
+                                    asking.approval = ToolApprovalState::Pending;
+                                    let asking = asking.clone();
+                                    persist_tool_calls(
+                                        state,
+                                        conversation_id,
+                                        message_id,
+                                        &assistant_msg.tool_calls,
+                                        ctx.suppress_events,
+                                        ctx.persist_lock,
+                                    )
+                                    .await;
+                                    state.record_tool_call_and_emit(
+                                        conversation_id,
+                                        message_id,
+                                        asking,
+                                        true,
+                                    );
+                                    continue;
+                                }
+                                Err(err) => {
+                                    let mut err_rec = assistant_msg.tool_calls[idx].clone();
+                                    err_rec.output = Some(ToolCallOutput {
+                                        content: format!("Tool execution failed: {err}"),
+                                        is_error: true,
+                                        structured_content: None,
+                                    });
+                                    err_rec.finished_at = Some(Utc::now());
+                                    err_rec
+                                }
+                            }
+                        }
+                    };
                 };
 
                 assistant_msg.tool_calls[idx] = completed.clone();

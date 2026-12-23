@@ -924,6 +924,9 @@ impl McpManager {
     ///   any auto-approved tool schema has not changed, runs `tools/call` with
     ///   the server's configured `tool_timeout_secs` (falling back to `timeout`,
     ///   clamped to 10 minutes), and returns the completed record.
+    /// * Approved only by an `Always allow` grant that has been withdrawn since
+    ///   → [`ApprovalError::GrantWithdrawn`]. Nothing was sent and the call is
+    ///   pending again: ask the user, then call this again with the same id.
     ///
     /// Dropping the future before `tools/call` is sent discards the call.
     /// Dropping it after dispatch sends `notifications/cancelled` with reason
@@ -953,7 +956,21 @@ impl McpManager {
             }
         }
         // Authorization is re-checked under the lock right before dispatch.
-        let (record, auto_approved_schema) = gate.authorize_execution_with_schema(tool_call_id)?;
+        let (record, auto_approved_schema) =
+            match gate.authorize_execution_with_schema(tool_call_id) {
+                Ok(authorized) => authorized,
+                Err(withdrawn @ ApprovalError::GrantWithdrawn(_)) => {
+                    let record = gate
+                        .get(tool_call_id)
+                        .ok_or(ApprovalError::UnknownToolCall(tool_call_id))?;
+                    // The grant may be gone because its server is. A call that cannot
+                    // run is dropped with that error instead of asking about it.
+                    self.callable_tool(&record.server_id, &record.tool_name)?;
+                    guard.armed = false;
+                    return Err(withdrawn);
+                }
+                Err(err) => return Err(err),
+            };
         let output: ToolCallOutput = match self
             .callable_tool_with_timeout(&record.server_id, &record.tool_name)
         {
