@@ -32,7 +32,11 @@ pub(super) async fn handle_check_for_updates(state: &Arc<EngineState>) {
     let checker_res = match &state.config.update_endpoint_override {
         Some(endpoint) => UpdateChecker::with_endpoint(endpoint),
         None => UpdateChecker::new(),
-    };
+    }
+    .and_then(|checker| match &state.config.update_public_key_override {
+        Some(public_key) => checker.with_release_public_key(public_key),
+        None => Ok(checker),
+    });
     let checker = match checker_res {
         Ok(c) => c,
         Err(err) => {
