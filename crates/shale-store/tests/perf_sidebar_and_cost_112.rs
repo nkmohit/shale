@@ -120,7 +120,10 @@ fn v5_migration_backfills_denormalized_summary_status_and_usage_columns() {
 
     // Verify query plans use the partial index for in-progress recovery and
     // avoid correlated subqueries on `list_conversations`.
-    let conn = Connection::open(&db_path).unwrap();
+    let mut conn = Connection::open(&db_path).unwrap();
+    // Writes to `messages` fire triggers that call an application-defined SQL
+    // function, which `migrations::run` registers on the connection.
+    migrations::run(&mut conn).unwrap();
     let recovery_plan: Vec<String> = conn
         .prepare(
             "EXPLAIN QUERY PLAN
