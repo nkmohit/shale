@@ -203,9 +203,21 @@ impl HotkeyDaemon {
     /// Degraded startup or registration failures are logged and emitted on the
     /// event channel without failing application startup.
     pub fn start_with_quick_ask(&mut self) -> DaemonStartOutcome {
+        self.start_with_quick_ask_shortcut(GlobalShortcut::default_quick_ask())
+    }
+
+    /// Like [`Self::start_with_quick_ask`], but binds Quick Ask to `shortcut`
+    /// (the user's saved preference) instead of the built-in default.
+    pub fn start_with_quick_ask_shortcut(
+        &mut self,
+        shortcut: GlobalShortcut,
+    ) -> DaemonStartOutcome {
         let outcome = self.start();
         if let DaemonStartOutcome::Active { backend } = &outcome {
-            match self.register(ShortcutBinding::default_quick_ask()) {
+            match self.register(ShortcutBinding {
+                shortcut,
+                ..ShortcutBinding::default_quick_ask()
+            }) {
                 Ok(registered) => {
                     tracing::info!(
                         backend = %backend,
@@ -217,7 +229,7 @@ impl HotkeyDaemon {
                     tracing::warn!(
                         backend = %backend,
                         error = %err,
-                        "failed to register default global Quick Ask hotkey"
+                        "failed to register global Quick Ask hotkey"
                     );
                 }
             }

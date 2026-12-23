@@ -293,3 +293,99 @@ fn deferred_hotkey_daemon_pending_inline_startup_runs_on_caller_thread_and_cance
     assert_eq!(*stop_tid.lock().unwrap(), Some(caller_tid));
     assert!(pending_live.is_stopped());
 }
+
+/// Sends `command` through the request channel and serves it on this thread.
+fn serve_command(
+    daemon: &DeferredHotkeyDaemon,
+    command: HotkeyCommand,
+) -> shale_core::GlobalHotkeyStatus {
+    let (requests, mut rx) = HotkeyRequestSender::channel();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("test runtime");
+    let (status, ()) = runtime.block_on(async {
+        tokio::join!(requests.request(command), async {
+            daemon.handle_request(rx.recv().await.expect("queued request"));
+        })
+    });
+    status.expect("daemon must reply")
+}
+
+#[test]
+fn deferred_hotkey_refresh_retries_configured_shortcut_after_conflict_clears() {
+    let shortcut = parse_shortcut("Ctrl+Alt+K").expect("shortcut");
+    let (backend, controller) = MockHotkeyBackend::new(Platform::Linux);
+    controller.inject_external_conflict(shortcut, "other-app");
+
+    let (daemon, _rx) = DeferredHotkeyDaemon::pending_with_shortcut("Ctrl+Alt+K");
+    // Before startup a request is answered immediately instead of deadlocking.
+    let status = serve_command(&daemon, HotkeyCommand::RefreshStatus);
+    assert_eq!(status.state, shale_core::GlobalHotkeyState::Inactive);
+
+    daemon.start_inline_with_factory(move || Box::new(backend));
+    assert!(controller.active_bindings().is_empty());
+    let status = serve_command(&daemon, HotkeyCommand::RefreshStatus);
+    assert_eq!(status.state, shale_core::GlobalHotkeyState::Error);
+
+    controller.clear_external_conflict(shortcut);
+    let status = serve_command(&daemon, HotkeyCommand::RefreshStatus);
+    assert_eq!(status.state, shale_core::GlobalHotkeyState::Active);
+    assert_eq!(status.shortcut, "Ctrl+Alt+K");
+
+    // A rebind that fails keeps the previous working shortcut registered.
+    let taken = parse_shortcut("Ctrl+Alt+J").expect("shortcut");
+    controller.inject_external_conflict(taken, "other-app");
+    let status = serve_command(
+        &daemon,
+        HotkeyCommand::RebindQuickAsk {
+            shortcut: "Ctrl+Alt+J".to_owned(),
+        },
+    );
+    assert_eq!(status.state, shale_core::GlobalHotkeyState::Error);
+    assert!(controller.simulate_shortcut_press(shortcut, None));
+
+    assert_eq!(daemon.shutdown_and_wait(Duration::from_secs(2)), Ok(true));
+    let status = serve_command(&daemon, HotkeyCommand::RefreshStatus);
+    assert_eq!(status.state, shale_core::GlobalHotkeyState::Inactive);
+}
+
+#[test]
+fn deferred_hotkey_invalid_saved_shortcut_falls_back_to_default() {
+    let (backend, controller) = MockHotkeyBackend::new(Platform::Linux);
+    let (daemon, _rx) = DeferredHotkeyDaemon::pending_with_shortcut("not a shortcut");
+    daemon.start_inline_with_factory(move || Box::new(backend));
+    assert!(controller.simulate_shortcut_press(GlobalShortcut::default_quick_ask(), None));
+}
+
+#[test]
+fn deferred_hotkey_shutdown_during_slow_rebind_does_not_block_and_unregisters() {
+    let (backend, controller, entered_rx, release_tx) = GatedRegisterBackend::new(Platform::Linux);
+    // "Shift+K" is rejected as unsafe before reaching the backend, so the rebind below is
+    // the first (gated) backend registration.
+    let (daemon, _rx) = DeferredHotkeyDaemon::pending_with_shortcut("Shift+K");
+    daemon.start_inline_with_factory(move || Box::new(backend));
+    assert!(daemon.is_ready());
+
+    let worker_daemon = Arc::clone(&daemon);
+    let worker = std::thread::spawn(move || {
+        serve_command(
+            &worker_daemon,
+            HotkeyCommand::RebindQuickAsk {
+                shortcut: "Ctrl+Alt+K".to_owned(),
+            },
+        )
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("rebind should reach backend.register()");
+
+    // Returns although the backend is still stalled inside the rebind.
+    assert_eq!(daemon.request_shutdown(), Ok(()));
+    assert!(!daemon.is_stopped());
+
+    release_tx.send(()).expect("release slow register");
+    worker.join().expect("rebind worker");
+    assert!(daemon.wait_shutdown(Duration::from_secs(5)));
+    assert!(controller.active_bindings().is_empty());
+    assert_eq!(controller.stopped_count(), 1);
+}

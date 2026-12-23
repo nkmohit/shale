@@ -30,6 +30,7 @@ mod macos;
 mod macos_carbon;
 mod mock;
 mod registry;
+mod request;
 mod shortcut;
 mod status;
 #[cfg(test)]
@@ -57,6 +58,7 @@ pub use macos::{
 };
 pub use mock::{MockHotkeyBackend, MockHotkeyController};
 pub use registry::{DaemonStartOutcome, DaemonState, HotkeyDaemon};
+pub use request::{HotkeyCommand, HotkeyRequest, HotkeyRequestSender};
 pub use shortcut::{GlobalShortcut, ShortcutParseError, parse_shortcut, parse_xdg_trigger};
 pub use status::probe_default_hotkey_status;
 pub use types::{

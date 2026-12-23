@@ -10,6 +10,7 @@ use shale_core::{
 use shale_providers::{UpdateChecker, UpdateStatus};
 
 use crate::cli::APP_VERSION;
+use crate::hotkey::HotkeyCommand;
 
 use super::mcp::reconcile_mcp_always_allow_from_preferences;
 use super::*;
@@ -391,72 +392,49 @@ impl EngineState {
     }
 }
 
-pub(super) fn dispatch_rebind_global_shortcut(state: &Arc<EngineState>, shortcut: String) {
-    let s = Arc::clone(state);
-    let daemon = Arc::clone(&state.hotkey_daemon);
-    tokio::spawn(async move {
-        let fallback_shortcut = shortcut.clone();
-        let status = tokio::task::spawn_blocking(move || match daemon.lock() {
-            Ok(mut guard) => guard.apply_quick_ask_shortcut(&shortcut),
-            Err(_) => shale_core::GlobalHotkeyStatus {
-                state: shale_core::GlobalHotkeyState::Error,
-                backend: "Global Hotkey".into(),
-                shortcut,
-                portal_trigger_description: None,
-                diagnostic: Some("Global hotkey daemon lock was poisoned.".into()),
-                fallback_instructions: None,
-            },
-        })
-        .await
-        .unwrap_or_else(|_| shale_core::GlobalHotkeyStatus {
-            state: shale_core::GlobalHotkeyState::Error,
-            backend: "Global Hotkey".into(),
-            shortcut: fallback_shortcut,
-            portal_trigger_description: None,
-            diagnostic: Some("Hotkey rebind task failed.".into()),
-            fallback_instructions: None,
-        });
-        s.emit(CoreEvent::GlobalHotkeyStatusUpdated { status });
-    });
+/// Reads the saved Quick Ask accelerator so the hotkey daemon can register it at
+/// startup, falling back to the default when none is saved or it is unreadable.
+#[must_use]
+pub fn persisted_quick_ask_shortcut(store: &Store) -> String {
+    let mut preferences = match store.get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY) {
+        Ok(saved) => saved.unwrap_or_default(),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed to load the saved global Quick Ask shortcut; using the default"
+            );
+            AppPreferences::default()
+        }
+    };
+    preferences.sanitize();
+    preferences.global_quick_ask_shortcut
 }
 
-pub(super) fn dispatch_refresh_global_hotkey_status(state: &Arc<EngineState>) {
+/// Forwards `command` to the app's hotkey daemon and broadcasts the resulting
+/// status. Runs on its own FIFO lane so consecutive rebinds apply, and report,
+/// in the order the user made them.
+pub(super) fn dispatch_hotkey_command(state: &Arc<EngineState>, command: HotkeyCommand) {
     let s = Arc::clone(state);
-    let daemon = Arc::clone(&state.hotkey_daemon);
-    tokio::spawn(async move {
-        let store = Arc::clone(&s.store);
-        let status = tokio::task::spawn_blocking(move || {
-            let configured = store
-                .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
-                .ok()
-                .flatten()
-                .map(|p| p.global_quick_ask_shortcut)
-                .unwrap_or_else(|| shale_core::DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into());
-            match daemon.lock() {
-                Ok(mut guard) => {
-                    if matches!(guard.state(), crate::hotkey::DaemonState::Idle) {
-                        guard.apply_quick_ask_shortcut(&configured)
-                    } else {
-                        guard.status_snapshot(crate::hotkey::QUICK_ASK_SHORTCUT_ID, &configured)
-                    }
-                }
-                Err(_) => shale_core::GlobalHotkeyStatus {
-                    state: shale_core::GlobalHotkeyState::Error,
-                    backend: "Global Hotkey".into(),
-                    shortcut: configured,
-                    portal_trigger_description: None,
-                    diagnostic: Some("Global hotkey daemon lock was poisoned.".into()),
-                    fallback_instructions: None,
-                },
-            }
-        })
-        .await
-        .unwrap_or_else(|_| shale_core::GlobalHotkeyStatus {
-            state: shale_core::GlobalHotkeyState::Error,
+    state.enqueue_lane(LaneKey::GlobalHotkey, async move {
+        let shortcut = match &command {
+            HotkeyCommand::RebindQuickAsk { shortcut } => shortcut.clone(),
+            HotkeyCommand::RefreshStatus => s.current_preferences().global_quick_ask_shortcut,
+        };
+        let reply = match &s.config.hotkey_requests {
+            Some(requests) => tokio::select! {
+                biased;
+                // A portal prompt can outlast the app; never delay engine shutdown.
+                () = s.shutdown.cancelled() => return,
+                reply = requests.request(command) => reply,
+            },
+            None => None,
+        };
+        let status = reply.unwrap_or_else(|| shale_core::GlobalHotkeyStatus {
+            state: shale_core::GlobalHotkeyState::Inactive,
             backend: "Global Hotkey".into(),
-            shortcut: shale_core::DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
+            shortcut,
             portal_trigger_description: None,
-            diagnostic: Some("Hotkey status task failed.".into()),
+            diagnostic: Some("Global hotkey daemon is not running.".into()),
             fallback_instructions: None,
         });
         s.emit(CoreEvent::GlobalHotkeyStatusUpdated { status });

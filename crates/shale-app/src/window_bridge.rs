@@ -11,7 +11,7 @@ use shale_app::cli::{
     DbRecoveryNotice, adjust_event_for_secret_status, integrity_check_notification,
     secret_store_status_event,
 };
-use shale_app::{DeferredHotkeyDaemon, HotkeyEvent, hotkey_event_to_core_event};
+use shale_app::{DeferredHotkeyDaemon, HotkeyEvent, HotkeyRequest, hotkey_event_to_core_event};
 use shale_core::{AppCommand, ConversationId, CoreEvent, NotificationLevel};
 use shale_store::Store;
 use shale_store::secrets::{
@@ -270,6 +270,41 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
                 }
             })
             .detach();
+        }
+    })
+    .detach();
+}
+
+/// Serves engine rebind and refresh requests on the app's single hotkey daemon,
+/// one at a time, independently of which windows are open.
+///
+/// macOS Carbon calls must stay on the main thread, where this foreground task
+/// runs. Other backends run on the background executor because a Wayland portal
+/// can block on a user prompt.
+pub(crate) fn spawn_hotkey_request_loop(
+    cx: &mut gpui::App,
+    mut requests: mpsc::UnboundedReceiver<HotkeyRequest>,
+    daemon: Arc<DeferredHotkeyDaemon>,
+    ui_stop: CancellationToken,
+) {
+    cx.spawn(async move |cx| {
+        loop {
+            let request = tokio::select! {
+                biased;
+                () = ui_stop.cancelled() => break,
+                request = requests.recv() => match request {
+                    Some(request) => request,
+                    None => break,
+                },
+            };
+            if cfg!(target_os = "macos") {
+                daemon.handle_request(request);
+            } else {
+                let daemon = Arc::clone(&daemon);
+                cx.background_executor()
+                    .spawn(async move { daemon.handle_request(request) })
+                    .await;
+            }
         }
     })
     .detach();
