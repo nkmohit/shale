@@ -2,7 +2,7 @@ use super::conversations::{
     handle_create_conversation, handle_fork_conversation, handle_select_conversation,
     handle_switch_branch,
 };
-use super::import_export::resolve_export_path;
+use super::import_export::{resolve_export_path, write_generated_file};
 use super::providers::{ProviderCacheKey, resolve_preset_for_config, select_provider_config};
 use super::settings::{
     handle_delete_prompt_template, handle_record_prompt_template_use, handle_save_prompt_template,
@@ -12,7 +12,8 @@ use super::turns::{SendMessageParams, handle_send_message, resolve_cancelled_usa
 use super::*;
 use shale_core::{
     AssistantPreset, Conversation, ConversationTree, ExportFormat, Folder, Message, MessageId,
-    MessageStatus, ModelParams, PresetId, PromptTemplate, ProviderConfig, TokenUsage, WindowId,
+    MessageStatus, ModelParams, PresetId, PromptTemplate, ProviderConfig, SearchIndexStatus,
+    TokenUsage, WindowId,
 };
 use std::sync::atomic::AtomicBool;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -48,6 +49,25 @@ fn resolve_preset_matches_by_keychain_slug_url_and_display_name() {
 }
 
 #[test]
+fn generated_name_rejected_by_the_file_system_falls_back_to_ascii_491() {
+    let dir = tempfile::tempdir().unwrap();
+    // Too long for every file system, which stands in for any rejected name.
+    let rejected = dir.path().join(format!("{}-notes.md", "語".repeat(300)));
+    for expected in ["notes.md", "notes (2).md"] {
+        let written = write_generated_file(&rejected, "conversation", b"text").unwrap();
+        assert_eq!(written, dir.path().join(expected));
+    }
+    let rejected = dir.path().join(format!("{}.py", "語".repeat(300)));
+    let written = write_generated_file(&rejected, "artifact", b"text").unwrap();
+    assert_eq!(written, dir.path().join("artifact.py"));
+
+    // A problem with the target itself is still reported.
+    let folder = dir.path().join("folder.md");
+    std::fs::create_dir(&folder).unwrap();
+    assert!(write_generated_file(&folder, "conversation", b"text").is_err());
+}
+
+#[test]
 fn resolve_export_path_roots_relative_paths_and_blocks_traversal() {
     let base = std::env::temp_dir().join("shale-exports-test");
 
@@ -67,7 +87,7 @@ fn resolve_export_path_roots_relative_paths_and_blocks_traversal() {
         Some(&base),
     )
     .expect("empty path synthesizes sanitized filename");
-    assert_eq!(synthesized, base.join("rust-async-pint-unpin.json"));
+    assert_eq!(synthesized, base.join("rust-async-pint-&-unpin!.json"));
 
     let abs_target = std::env::temp_dir().join("shale-export-abs.md");
     let abs = resolve_export_path(
@@ -735,6 +755,41 @@ fn search_coordinator_isolates_windows_and_coalesces_per_window() {
             (win_a, 4, "alpha4".to_owned()),
         ]
     );
+}
+
+#[test]
+fn incomplete_search_results_follow_a_status_and_never_come_after_ready() {
+    let (state, mut event_rx) = test_engine_state();
+    let window_id = WindowId::new();
+    let updating = SearchIndexStatus::Updating { percent: 40 };
+    let mut events = move || {
+        std::iter::from_fn(|| event_rx.try_recv().ok())
+            .map(|event| match event {
+                CoreEvent::SearchIndexStatusChanged { status } => Some(status),
+                CoreEvent::SearchResults { .. } => None,
+                other => panic!("unexpected event: {other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // The search runs before the update has reported anything.
+    state.enqueue_search(window_id, 1, "first".into(), 50);
+    let first = state.take_next_search().expect("first search");
+    state.emit_incomplete_search_result(first, 40, Vec::new(), 1);
+    assert_eq!(events(), [Some(updating), None]);
+
+    // A window opened now asks for the current state.
+    state.resend_search_index_status();
+    assert_eq!(events(), [Some(updating)]);
+
+    // The update finishes while a search is running: it runs again.
+    state.enqueue_search(window_id, 2, "second".into(), 50);
+    let second = state.take_next_search().expect("second search");
+    state.set_search_index_status(SearchIndexStatus::Ready);
+    state.emit_incomplete_search_result(second, 99, Vec::new(), 1);
+    assert_eq!(events(), [Some(SearchIndexStatus::Ready)]);
+    let again = state.take_next_search().expect("repeated search");
+    assert_eq!((again.request_seq, again.query.as_str()), (2, "second"));
 }
 
 const PARTIAL_REPLY: &str = "PARTIAL-";

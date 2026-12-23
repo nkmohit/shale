@@ -55,10 +55,8 @@ fn rows_from_before_the_migration_have_an_unknown_origin() {
             );",
         )
         .unwrap();
-        for m in migrations::MIGRATIONS
-            .iter()
-            .take_while(|m| m.name != "message_reasoning_origin")
-        {
+        // Later triggers need an SQL function that a plain connection does not have.
+        for m in migrations::MIGRATIONS.iter().filter(|m| m.version <= 8) {
             conn.execute_batch(m.sql).unwrap();
             conn.execute(
                 "INSERT INTO schema_migrations VALUES (?1, ?2, 0)",
