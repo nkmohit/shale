@@ -21,7 +21,7 @@ use tokio::sync::watch;
 
 use crate::approval::{ApprovalError, ApprovalGate, Decision, ToolAllowKey};
 use crate::client::{CallHealth, ClientOptions, McpClient};
-use crate::context::{McpPromptMessage, McpResourceContent};
+use crate::context::{McpParts, McpPromptMessage, McpResourceContent, single_line_label};
 use crate::error::{McpError, McpResult};
 use crate::output::error_output;
 
@@ -107,6 +107,9 @@ fn scrub_server_secrets(config: &McpServerConfig, text: &str) -> String {
     }
     out
 }
+
+/// Maximum byte length of a list failure shown in a server's status.
+const MAX_LIST_FAILURE_BYTES: usize = 300;
 
 /// Whether a failed request means the connection itself is unhealthy.
 fn health_for_error(err: &McpError) -> CallHealth {
@@ -528,14 +531,19 @@ impl McpManager {
     #[must_use]
     pub fn catalog(&self) -> McpCatalog {
         let mut merged = McpCatalog::default();
-        for client in self
-            .inner
-            .servers()
-            .iter()
-            .filter(|s| s.config.enabled)
-            .filter_map(ServerEntry::live_client)
-        {
-            let catalog = client.catalog();
+        for entry in self.inner.servers().iter().filter(|s| s.config.enabled) {
+            let Some(client) = entry.live_client() else {
+                continue;
+            };
+            let mut catalog = client.catalog();
+            for failure in &mut catalog.list_failures {
+                // Scrub before shortening, so that no part of a secret is left.
+                failure.error = single_line_label(
+                    &scrub_server_secrets(&entry.config, &failure.error),
+                    MAX_LIST_FAILURE_BYTES,
+                );
+            }
+            merged.list_failures.append(&mut catalog.list_failures);
             merged.prompts.extend(catalog.prompts);
             merged.resources.extend(catalog.resources);
             merged.resource_templates.extend(catalog.resource_templates);
@@ -693,7 +701,7 @@ impl McpManager {
         server_id: &str,
         name: &str,
         arguments: &BTreeMap<String, String>,
-    ) -> McpResult<Vec<McpPromptMessage>> {
+    ) -> McpResult<McpParts<McpPromptMessage>> {
         let client = self.enabled_client(server_id)?;
         let timeout = self.call_timeout_for_server(server_id);
         let result = client.get_prompt(name, arguments, timeout).await;
@@ -706,7 +714,7 @@ impl McpManager {
         &self,
         server_id: &str,
         uri: &str,
-    ) -> McpResult<Vec<McpResourceContent>> {
+    ) -> McpResult<McpParts<McpResourceContent>> {
         let client = self.enabled_client(server_id)?;
         let timeout = self.call_timeout_for_server(server_id);
         let result = client.read_resource(uri, timeout).await;

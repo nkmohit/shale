@@ -5,7 +5,8 @@
 //! be followed, so they carry a visible external label instead.
 
 use super::citations::{
-    sanitize_citation_path, sanitize_excerpt_text, xml_escape_attr, xml_escape_text,
+    prefix_with_escaped_len, sanitize_citation_path, sanitize_excerpt_text, xml_escape_attr,
+    xml_escape_text,
 };
 use super::truncate_with_ellipsis;
 
@@ -42,11 +43,15 @@ pub fn format_external_resource(
         return (String::new(), !text.is_empty());
     };
 
-    let body = xml_escape_text(&sanitize_excerpt_text(text.trim_end()));
-    (
-        format!("{open}{}{CLOSE}", truncate_with_ellipsis(&body, remaining)),
-        body.chars().count() > remaining,
-    )
+    let clean = sanitize_excerpt_text(text.trim_end());
+    let body = xml_escape_text(&clean);
+    if body.chars().count() <= remaining {
+        return (format!("{open}{body}{CLOSE}"), false);
+    }
+    // Cut the unescaped text, keeping one character for the ellipsis, so that no
+    // entity is split.
+    let kept = xml_escape_text(prefix_with_escaped_len(&clean, remaining - 1));
+    (format!("{open}{kept}…{CLOSE}"), true)
 }
 
 /// Labels expanded MCP prompt text as external before it enters the composer.
@@ -119,6 +124,11 @@ mod tests {
             assert!(truncated);
             assert!(out.chars().count() <= cap, "cap {cap}");
             assert!(out.is_empty() || out.ends_with("…\n</external_resource>"));
+        }
+        // No entity is cut in half, whatever the cap is.
+        for cap in 400..410 {
+            let (out, _) = format_external_resource("s", "u://x", &"&".repeat(1_000), cap);
+            assert!(out.ends_with("&amp;…\n</external_resource>"), "cap {cap}");
         }
         let long_uri = "u".repeat(10_000);
         let (out, truncated) = format_external_resource("s", &long_uri, "hi", 8_000);

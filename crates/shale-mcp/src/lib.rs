@@ -26,7 +26,8 @@ pub use client::{
     SUPPORTED_PROTOCOL_VERSIONS,
 };
 pub use context::{
-    McpPromptContent, McpPromptMessage, McpPromptRole, McpResourceBody, McpResourceContent,
+    McpParts, McpPromptContent, McpPromptMessage, McpPromptRole, McpResourceBody,
+    McpResourceContent, single_line_label,
 };
 pub use error::{McpError, McpResult};
 pub use jsonrpc::{MAX_BATCH_SIZE, MAX_JSON_DEPTH, exceeds_json_depth};

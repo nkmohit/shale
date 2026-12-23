@@ -128,7 +128,7 @@ pub fn format_cited_context(passages: &[CitedPassage], max_chars: usize) -> Cite
 
 /// Longest prefix of `text` whose [`xml_escape_text`] form has at most `max_chars`
 /// Unicode scalar values.
-fn prefix_with_escaped_len(text: &str, max_chars: usize) -> &str {
+pub(super) fn prefix_with_escaped_len(text: &str, max_chars: usize) -> &str {
     let mut used = 0usize;
     for (idx, c) in text.char_indices() {
         used += match c {

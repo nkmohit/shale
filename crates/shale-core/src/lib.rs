@@ -79,8 +79,9 @@ pub use mcp::{
     ToolApprovalState, ToolCallOutput, ToolCallRecord, USER_CANCELLED_REASON,
 };
 pub use mcp_context::{
-    McpCatalog, McpCompletionRef, McpPromptArgument, McpPromptSpec, McpResourceSpec,
-    McpResourceTemplateSpec, UriTemplateVariable, expand_uri_template, uri_template_variables,
+    McpCatalog, McpCompletionRef, McpListFailure, McpPromptArgument, McpPromptSpec,
+    McpResourceSpec, McpResourceTemplateSpec, UriTemplateVariable, expand_uri_template,
+    uri_template_variables,
 };
 pub use mention::{
     MentionCategory, MentionTrigger, decode_base64, decode_base64_utf8, encode_base64,

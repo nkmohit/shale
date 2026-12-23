@@ -704,13 +704,18 @@ impl ShaleRootView {
             ));
 
         for (idx, (cfg, status)) in self.state.mcp_servers.iter().enumerate() {
+            let list_failure = self.state.mcp_list_failure(&cfg.id);
             let dot_color = match status {
+                McpServerStatus::Connected { .. } if list_failure.is_some() => p.warning,
                 McpServerStatus::Connected { .. } => p.success,
                 McpServerStatus::Connecting => p.warning,
                 McpServerStatus::Error(_) => p.danger,
                 McpServerStatus::Disconnected => p.tertiary,
             };
             let tool_text = match status {
+                McpServerStatus::Connected { tool_count } if list_failure.is_some() => {
+                    format!("{tool_count} tools · list error")
+                }
                 McpServerStatus::Connected { tool_count } => format!("{tool_count} tools"),
                 McpServerStatus::Connecting => "connecting".into(),
                 McpServerStatus::Error(_) => "error".into(),

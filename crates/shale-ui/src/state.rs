@@ -104,6 +104,29 @@ pub struct PendingMcpRequest {
     pub label: String,
 }
 
+/// Characters that take no visible form on their own, such as zero-width
+/// spaces, direction marks, variation selectors, and blank letters.
+fn is_invisible_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
+}
+
 /// Maximum MCP prompts listed in the `/` menu at once; typing narrows the list.
 const MAX_MCP_PROMPT_MENU_ITEMS: usize = 50;
 
@@ -4241,6 +4264,20 @@ impl ShaleUiState {
             .unwrap_or_else(|| server_id.to_owned())
     }
 
+    /// Why prompt or resource lists of a server are missing or outdated, one line
+    /// per list, or `None` when all of them loaded.
+    #[must_use]
+    pub fn mcp_list_failure(&self, server_id: &str) -> Option<String> {
+        let reasons: Vec<String> = self
+            .mcp_catalog
+            .list_failures
+            .iter()
+            .filter(|failure| failure.server_id == server_id)
+            .map(|failure| format!("Could not load {}: {}", failure.list, failure.error))
+            .collect();
+        (!reasons.is_empty()).then(|| reasons.join("\n"))
+    }
+
     /// Removes a pending MCP request, returning its label if this window made it.
     pub(crate) fn take_mcp_request(&mut self, id: McpRequestId) -> Option<String> {
         let idx = self.pending_mcp_requests.iter().position(|p| p.id == id)?;
@@ -5840,8 +5877,15 @@ impl ShaleUiState {
         }
     }
 
-    /// Filters saved [`PromptTemplate`]s (sorted by fuzzy relevance & `use_count`),
-    /// MCP server prompts (grouped by server), and built-in slash action commands (`/fork`, `/arena`, `/system`, `/export`, `/theme`, `/clear`).
+    /// Lists everything the Composer `/` menu offers for `draft`.
+    ///
+    /// The order decides what `Enter` runs, so nothing an MCP server supplies may
+    /// come before Shale's own entries:
+    /// 1. the built-in action (`/fork`, `/arena`, `/system`, `/export`, `/theme`,
+    ///    `/clear`) whose name was typed in full,
+    /// 2. saved [`PromptTemplate`]s (sorted by fuzzy relevance & `use_count`),
+    /// 3. other matching built-in actions,
+    /// 4. MCP server prompts, grouped by server and always named `/server:prompt`.
     ///
     /// Returns matches only when `draft` starts with `/` and contains no whitespace yet.
     #[must_use]
@@ -5851,23 +5895,36 @@ impl ShaleUiState {
             return Vec::new();
         }
         let needle = trimmed.to_ascii_lowercase();
-        let mut items: Vec<SlashMenuItem> = self
-            .prompt_library
-            .search(trimmed)
-            .into_iter()
-            .map(|m| SlashMenuItem::Prompt(m.template.clone()))
-            .collect();
-
         let rest = needle.trim_start_matches('/');
+        let exact_action = BUILTIN_SLASH_ACTIONS.iter().find(|cmd| cmd.name == needle);
+        let mut items: Vec<SlashMenuItem> = exact_action
+            .into_iter()
+            .map(|cmd| SlashMenuItem::Action(*cmd))
+            .collect();
+        items.extend(
+            self.prompt_library
+                .search(trimmed)
+                .into_iter()
+                .map(|m| SlashMenuItem::Prompt(m.template.clone())),
+        );
+        items.extend(
+            BUILTIN_SLASH_ACTIONS
+                .iter()
+                .filter(|cmd| exact_action.is_none_or(|exact| exact.name != cmd.name))
+                .filter(|cmd| {
+                    needle == "/"
+                        || cmd.name.to_ascii_lowercase().starts_with(&needle)
+                        || cmd.description.to_ascii_lowercase().contains(rest)
+                })
+                .map(|cmd| SlashMenuItem::Action(*cmd)),
+        );
         // The catalog lists one server after another, so order gives the groups.
         items.extend(
             self.mcp_catalog
                 .prompts
                 .iter()
                 .filter_map(|prompt| {
-                    let server_name = self.mcp_server_name(&prompt.server_id);
-                    let command =
-                        format!("/{server_name}:{}", prompt.name).replace(char::is_whitespace, "-");
+                    let command = self.mcp_prompt_command(prompt);
                     let matched = [
                         command.as_str(),
                         prompt.title.as_deref().unwrap_or(""),
@@ -5878,22 +5935,32 @@ impl ShaleUiState {
                     matched.then(|| {
                         SlashMenuItem::McpPrompt(McpPromptMenuItem {
                             command,
-                            server_name,
+                            server_name: self.mcp_server_name(&prompt.server_id),
                             prompt: prompt.clone(),
                         })
                     })
                 })
                 .take(MAX_MCP_PROMPT_MENU_ITEMS),
         );
-        for cmd in BUILTIN_SLASH_ACTIONS {
-            if needle == "/"
-                || cmd.name.to_ascii_lowercase().starts_with(&needle)
-                || cmd.description.to_ascii_lowercase().contains(rest)
-            {
-                items.push(SlashMenuItem::Action(*cmd));
-            }
-        }
         items
+    }
+
+    /// Name under which a server prompt is shown and typed: `/server:prompt`.
+    ///
+    /// The prefix is always there, so no prompt name can pass for a built-in
+    /// command, whatever letters or case it uses. Spaces and invisible characters
+    /// become `-`, so a name can neither look blank nor hide a part of itself.
+    #[must_use]
+    pub fn mcp_prompt_command(&self, prompt: &McpPromptSpec) -> String {
+        format!(
+            "/{}:{}",
+            self.mcp_server_name(&prompt.server_id),
+            prompt.name
+        )
+        .replace(
+            |c: char| c.is_whitespace() || c.is_control() || is_invisible_char(c),
+            "-",
+        )
     }
 
     /// Returns `(scope_chip_label, is_custom_override)` for the active thread's effective system prompt.

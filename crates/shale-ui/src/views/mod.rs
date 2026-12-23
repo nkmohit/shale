@@ -531,9 +531,9 @@ impl ShaleRootView {
                     };
                     let matches = this.state.filtered_slash_menu_items(&val);
                     this.state.slash_menu_open = !matches.is_empty();
-                    if this.state.slash_menu_selected >= matches.len() {
-                        this.state.slash_menu_selected = 0;
-                    }
+                    // Typing re-sorts the list. A selection kept by position could
+                    // point at a server prompt after a command was typed in full.
+                    this.state.slash_menu_selected = 0;
                     if this.state.slash_menu_open {
                         this.state.mention_menu_open = false;
                         this.state.mention_trigger = None;

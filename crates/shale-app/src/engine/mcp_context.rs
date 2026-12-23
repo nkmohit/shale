@@ -8,8 +8,8 @@ use shale_core::{
     decode_base64,
 };
 use shale_mcp::{
-    McpPromptContent, McpPromptMessage, McpPromptRole, McpResourceBody, McpResourceContent,
-    McpResult,
+    McpParts, McpPromptContent, McpPromptMessage, McpPromptRole, McpResourceBody,
+    McpResourceContent, McpResult, single_line_label,
 };
 use shale_store::{extract_pdf_text, format_external_prompt, format_external_resource};
 
@@ -38,12 +38,13 @@ struct AttachmentBuilder<'a> {
 }
 
 impl<'a> AttachmentBuilder<'a> {
-    fn new(server: &'a str) -> Self {
+    /// Starts with a warning for each part the parser already left out.
+    fn new(server: &'a str, dropped: Vec<String>) -> Self {
         Self {
             server,
             remaining_chars: DEFAULT_KNOWLEDGE_CONTEXT_CHARS,
             attachments: Vec::new(),
-            warnings: Vec::new(),
+            warnings: dropped,
         }
     }
 
@@ -140,9 +141,9 @@ fn supported_image_mime(mime_type: Option<&str>) -> Option<&'static str> {
         .find(|allowed| allowed.eq_ignore_ascii_case(essence))
 }
 
-fn build_resource_context(server: &str, contents: &[McpResourceContent]) -> ComposerContext {
-    let mut builder = AttachmentBuilder::new(server);
-    for content in contents {
+fn build_resource_context(server: &str, parts: McpParts<McpResourceContent>) -> ComposerContext {
+    let mut builder = AttachmentBuilder::new(server, parts.dropped);
+    for content in &parts.items {
         builder.push_resource(content);
     }
     ComposerContext {
@@ -155,9 +156,10 @@ fn build_resource_context(server: &str, contents: &[McpResourceContent]) -> Comp
 fn build_prompt_context(
     server: &str,
     prompt: &str,
-    messages: &[McpPromptMessage],
+    parts: McpParts<McpPromptMessage>,
 ) -> ComposerContext {
-    let mut builder = AttachmentBuilder::new(server);
+    let mut builder = AttachmentBuilder::new(server, parts.dropped);
+    let messages = &parts.items;
     let mut blocks: Vec<String> = Vec::new();
     // The composer drafts a single user turn, so roles only need spelling out
     // when the prompt scripts both sides of a conversation.
@@ -177,7 +179,10 @@ fn build_prompt_context(
                     (Some(mime_type), Some(bytes)) => {
                         builder.push_image(prompt, mime_type, &bytes);
                     }
-                    _ => builder.warnings.push("Skipped an unsupported image".into()),
+                    _ => builder.warnings.push(format!(
+                        "Skipped an image that is not supported or not valid (type `{}`)",
+                        single_line_label(mime_type, 64)
+                    )),
                 }
                 continue;
             }
@@ -273,7 +278,7 @@ pub(super) async fn handle_get_mcp_prompt(
         request_id,
         &server_id,
         result,
-        move |server, messages| build_prompt_context(server, &name, &messages),
+        move |server, parts| build_prompt_context(server, &name, parts),
     )
     .await;
 }
@@ -285,9 +290,13 @@ pub(super) async fn handle_read_mcp_resource(
     uri: String,
 ) {
     let result = state.mcp.read_resource(&server_id, &uri).await;
-    finish_context_request(state, request_id, &server_id, result, |server, contents| {
-        build_resource_context(server, &contents)
-    })
+    finish_context_request(
+        state,
+        request_id,
+        &server_id,
+        result,
+        build_resource_context,
+    )
     .await;
 }
 
@@ -336,6 +345,13 @@ mod tests {
         }
     }
 
+    fn parts<T: Clone>(items: &[T]) -> McpParts<T> {
+        McpParts {
+            items: items.to_vec(),
+            dropped: Vec::new(),
+        }
+    }
+
     fn blob(bytes: &[u8]) -> McpResourceBody {
         McpResourceBody::Blob(shale_core::encode_base64(bytes))
     }
@@ -369,7 +385,7 @@ mod tests {
                 content: McpPromptContent::Unsupported("audio".into()),
             },
         ];
-        let context = build_prompt_context("Docs", "review", &messages);
+        let context = build_prompt_context("Docs", "review", parts(&messages));
         let prompt = context.text.unwrap();
         assert!(prompt.starts_with("[External prompt \"review\" from MCP server \"Docs\"]"));
         assert!(prompt.contains("User: Review this\n\nAssistant: Sure"));
@@ -389,7 +405,7 @@ mod tests {
             McpPromptRole::User,
             &"x".repeat(MAX_MCP_PROMPT_CHARS * 2),
         )];
-        let context = build_prompt_context("s", "p", &messages);
+        let context = build_prompt_context("s", "p", parts(&messages));
         assert!(context.text.unwrap().chars().count() < MAX_MCP_PROMPT_CHARS + 200);
         assert_eq!(context.warnings.len(), 1);
     }
@@ -401,7 +417,7 @@ mod tests {
             resource("t://1", "text/plain", big.clone()),
             resource("t://2", "text/plain", big),
         ];
-        let context = build_resource_context("s", &contents);
+        let context = build_resource_context("s", parts(&contents));
         assert_eq!(context.attachments.len(), 1);
         assert!(
             body_of(&context.attachments[0]).chars().count() <= DEFAULT_KNOWLEDGE_CONTEXT_CHARS
@@ -421,10 +437,39 @@ mod tests {
                 McpResourceBody::Blob("not base64!".into()),
             ),
         ];
-        let context = build_resource_context("s", &contents);
+        let context = build_resource_context("s", parts(&contents));
         assert!(body_of(&context.attachments[0]).contains("héllo"));
         assert_eq!(context.attachments[1].kind, AttachmentKind::Image);
         assert_eq!(context.attachments.len(), 2);
         assert_eq!(context.warnings.len(), 2);
+    }
+
+    #[test]
+    fn dropped_parts_are_named_in_the_warnings() {
+        let context = build_resource_context(
+            "s",
+            McpParts {
+                items: vec![resource(
+                    "t://a",
+                    "text/plain",
+                    McpResourceBody::Text("a".into()),
+                )],
+                dropped: vec!["Left out `t://b`: it has neither text nor data".into()],
+            },
+        );
+        assert_eq!(context.attachments.len(), 1);
+        assert_eq!(
+            context.warnings,
+            ["Left out `t://b`: it has neither text nor data"]
+        );
+        let image = McpPromptMessage {
+            role: McpPromptRole::User,
+            content: McpPromptContent::Image {
+                mime_type: "image/tiff".into(),
+                data_base64: "AAAA".into(),
+            },
+        };
+        let context = build_prompt_context("s", "p", parts(&[image]));
+        assert!(context.warnings[0].contains("`image/tiff`"));
     }
 }

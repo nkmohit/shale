@@ -11,15 +11,16 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use shale_core::{
-    MAX_MCP_TOOL_TIMEOUT_SECS, McpCatalog, McpCompletionRef, McpPromptSpec, McpResourceSpec,
-    McpResourceTemplateSpec, McpServerConfig, McpToolSpec, McpTransport, ToolCallOutput,
-    USER_CANCELLED_REASON,
+    MAX_MCP_TOOL_TIMEOUT_SECS, McpCatalog, McpCompletionRef, McpListFailure, McpPromptSpec,
+    McpResourceSpec, McpResourceTemplateSpec, McpServerConfig, McpToolSpec, McpTransport,
+    ToolCallOutput, USER_CANCELLED_REASON,
 };
 use tokio::sync::{Notify, watch};
 
 use crate::context::{
-    CatalogEntry, McpPromptMessage, McpResourceContent, parse_completion_values, parse_prompt,
-    parse_prompt_messages, parse_resource, parse_resource_contents, parse_resource_template,
+    CatalogEntry, McpParts, McpPromptMessage, McpResourceContent, parse_completion_values,
+    parse_prompt, parse_prompt_messages, parse_resource, parse_resource_contents,
+    parse_resource_template,
 };
 use crate::error::{McpError, McpResult};
 use crate::http::HttpTransport;
@@ -148,6 +149,8 @@ struct ClientState {
     prompts: Vec<McpPromptSpec>,
     resources: Vec<McpResourceSpec>,
     resource_templates: Vec<McpResourceTemplateSpec>,
+    /// Error of the latest request for each list that failed, by list name.
+    list_errors: BTreeMap<&'static str, String>,
     supports_prompts: bool,
     supports_resources: bool,
     supports_completions: bool,
@@ -307,7 +310,8 @@ impl McpClient {
     /// Snapshot of the discovered prompts and resources.
     ///
     /// Filled in the background after connecting; [`Self::subscribe`] reports
-    /// each change.
+    /// each change. Failure texts are the server's own words; use
+    /// [`McpManager::catalog`](crate::McpManager::catalog) for display.
     #[must_use]
     pub fn catalog(&self) -> McpCatalog {
         let state = lock(&self.state);
@@ -319,6 +323,15 @@ impl McpClient {
                 .supports_completions
                 .then(|| self.server_id.clone())
                 .into_iter()
+                .collect(),
+            list_failures: state
+                .list_errors
+                .iter()
+                .map(|(list, error)| McpListFailure {
+                    server_id: self.server_id.clone(),
+                    list: (*list).to_owned(),
+                    error: error.clone(),
+                })
                 .collect(),
         }
     }
@@ -734,11 +747,8 @@ impl McpClient {
 
     /// Lists every prompt and replaces the cached list.
     pub async fn refresh_prompts(&self) -> McpResult<()> {
-        let prompts = self
-            .list_all("prompts/list", "prompts", parse_prompt)
-            .await?;
-        self.replace_cached(|state| &mut state.prompts, prompts);
-        Ok(())
+        let prompts = self.list_all("prompts/list", "prompts", parse_prompt).await;
+        self.store_list("prompts", |state| &mut state.prompts, prompts)
     }
 
     /// Lists every resource and resource template and replaces both cached lists.
@@ -752,32 +762,49 @@ impl McpClient {
             ),
         );
         // Either list is useful alone, so keep whichever one succeeded.
-        let resources =
-            resources.map(|list| self.replace_cached(|state| &mut state.resources, list));
+        let resources = self.store_list("resources", |state| &mut state.resources, resources);
         let templates = match templates {
             // Templates are optional for servers with the `resources` capability.
             Err(McpError::Rpc { code, .. }) if code == codes::METHOD_NOT_FOUND => Ok(Vec::new()),
             other => other,
-        }
-        .map(|list| self.replace_cached(|state| &mut state.resource_templates, list));
+        };
+        let templates = self.store_list(
+            "resource templates",
+            |state| &mut state.resource_templates,
+            templates,
+        );
         resources.and(templates)
     }
 
-    fn replace_cached<T: PartialEq>(
+    /// Replaces a cached list, or keeps it and records why the request failed so
+    /// that the server's status can show it.
+    fn store_list<T: PartialEq>(
         &self,
+        list: &'static str,
         slot: fn(&mut ClientState) -> &mut Vec<T>,
-        items: Vec<T>,
-    ) {
-        let changed = {
+        result: McpResult<Vec<T>>,
+    ) -> McpResult<()> {
+        let (changed, outcome) = {
             let mut state = lock(&self.state);
-            let cached = slot(&mut state);
-            let changed = *cached != items;
-            *cached = items;
-            changed
+            match result {
+                Ok(items) => {
+                    let had_error = state.list_errors.remove(list).is_some();
+                    let cached = slot(&mut state);
+                    let changed = *cached != items;
+                    *cached = items;
+                    (changed || had_error, Ok(()))
+                }
+                Err(err) => {
+                    let text = err.to_string();
+                    let previous = state.list_errors.insert(list, text.clone());
+                    (previous.as_ref() != Some(&text), Err(err))
+                }
+            }
         };
         if changed {
             self.bump();
         }
+        outcome
     }
 
     /// Expands a prompt through `prompts/get`.
@@ -786,7 +813,7 @@ impl McpClient {
         name: &str,
         arguments: &BTreeMap<String, String>,
         timeout: Duration,
-    ) -> McpResult<Vec<McpPromptMessage>> {
+    ) -> McpResult<McpParts<McpPromptMessage>> {
         let params = json!({"name": name, "arguments": arguments});
         let result = self
             .request("prompts/get", Some(params), timeout, false)
@@ -800,7 +827,7 @@ impl McpClient {
         &self,
         uri: &str,
         timeout: Duration,
-    ) -> McpResult<Vec<McpResourceContent>> {
+    ) -> McpResult<McpParts<McpResourceContent>> {
         let result = self
             .request("resources/read", Some(json!({"uri": uri})), timeout, false)
             .await?;

@@ -23,6 +23,10 @@ pub const MAX_PROMPT_ARGUMENTS: usize = 32;
 pub const MAX_PROMPT_MESSAGES: usize = 64;
 /// Maximum number of contents kept from a `resources/read` result.
 pub const MAX_RESOURCE_CONTENTS: usize = 16;
+/// Maximum number of dropped parts named one by one in a result.
+const MAX_NAMED_DROPPED_PARTS: usize = 8;
+/// Maximum byte length of the name given to a dropped part.
+const MAX_DROPPED_LABEL_BYTES: usize = 120;
 /// Maximum number of suggestions kept from a `completion/complete` result.
 pub const MAX_COMPLETION_VALUES: usize = 100;
 
@@ -71,6 +75,46 @@ pub struct McpPromptMessage {
     pub content: McpPromptContent,
 }
 
+/// Usable parts of a server response, plus a description of every part left out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpParts<T> {
+    pub items: Vec<T>,
+    /// One line per dropped part, or one line for the rest when there are many.
+    pub dropped: Vec<String>,
+}
+
+/// Collects descriptions of dropped parts without letting a server flood them.
+#[derive(Default)]
+struct DroppedParts {
+    named: Vec<String>,
+    unnamed: usize,
+}
+
+impl DroppedParts {
+    fn push(&mut self, name: impl FnOnce() -> String, reason: &str) {
+        if self.named.len() < MAX_NAMED_DROPPED_PARTS {
+            self.named.push(format!("Left out {}: {reason}", name()));
+        } else {
+            self.unnamed += 1;
+        }
+    }
+
+    fn into_lines(mut self) -> Vec<String> {
+        if self.unnamed > 0 {
+            self.named
+                .push(format!("Left out {} more parts", self.unnamed));
+        }
+        self.named
+    }
+}
+
+/// Turns untrusted text into one short line without control or bidi characters.
+#[must_use]
+pub fn single_line_label(text: &str, max_bytes: usize) -> String {
+    let clean = text.replace(is_hidden_control, " ");
+    truncate_utf8(clean.trim(), max_bytes).replace('\n', " ")
+}
+
 /// Catalog entry with the key and size used for deduplication and byte caps.
 pub(crate) struct CatalogEntry<T> {
     pub(crate) key: String,
@@ -98,14 +142,8 @@ fn identifier(raw: &Value, field: &str, max_bytes: usize) -> Option<String> {
 
 /// Single-line text that is only ever displayed.
 fn display_text(raw: &Value, field: &str, max_bytes: usize) -> Option<String> {
-    let text: String = raw
-        .get(field)
-        .and_then(Value::as_str)?
-        .chars()
-        .map(|c| if is_hidden_control(c) { ' ' } else { c })
-        .collect();
-    let text = text.trim();
-    (!text.is_empty()).then(|| truncate_utf8(text, max_bytes).replace('\n', " "))
+    let text = single_line_label(raw.get(field).and_then(Value::as_str)?, max_bytes);
+    (!text.is_empty()).then_some(text)
 }
 
 fn text_bytes(parts: &[Option<&str>]) -> usize {
@@ -245,40 +283,69 @@ fn parse_prompt_content(raw: &Value) -> McpPromptContent {
         "resource_link" => text_field("uri").map(|uri| McpPromptContent::ResourceLink { uri }),
         _ => None,
     };
-    parsed.unwrap_or_else(|| {
-        McpPromptContent::Unsupported(truncate_utf8(&kind.replace(is_hidden_control, " "), 64))
-    })
+    parsed.unwrap_or_else(|| McpPromptContent::Unsupported(single_line_label(kind, 64)))
 }
 
 /// Parses a `prompts/get` result, or returns `None` when it has no messages array.
-pub(crate) fn parse_prompt_messages(result: &Value) -> Option<Vec<McpPromptMessage>> {
+pub(crate) fn parse_prompt_messages(result: &Value) -> Option<McpParts<McpPromptMessage>> {
     let messages = result.get("messages")?.as_array()?;
-    let mut parsed = Vec::new();
-    for raw in messages.iter().take(MAX_PROMPT_MESSAGES) {
+    let mut items = Vec::new();
+    let mut dropped = DroppedParts::default();
+    for (idx, raw) in messages.iter().enumerate() {
+        let name = || format!("prompt message {}", idx + 1);
+        let Some(content) = raw.get("content") else {
+            dropped.push(name, "it has no content");
+            continue;
+        };
+        if items.len() >= MAX_PROMPT_MESSAGES {
+            dropped.push(
+                name,
+                &format!("only {MAX_PROMPT_MESSAGES} messages are accepted"),
+            );
+            continue;
+        }
         let role = match raw.get("role").and_then(Value::as_str) {
             Some("assistant") => McpPromptRole::Assistant,
             _ => McpPromptRole::User,
         };
-        if let Some(content) = raw.get("content") {
-            parsed.push(McpPromptMessage {
-                role,
-                content: parse_prompt_content(content),
-            });
-        }
+        items.push(McpPromptMessage {
+            role,
+            content: parse_prompt_content(content),
+        });
     }
-    Some(parsed)
+    Some(McpParts {
+        items,
+        dropped: dropped.into_lines(),
+    })
 }
 
 /// Parses a `resources/read` result, or returns `None` when it has no contents array.
-pub(crate) fn parse_resource_contents(result: &Value) -> Option<Vec<McpResourceContent>> {
+pub(crate) fn parse_resource_contents(result: &Value) -> Option<McpParts<McpResourceContent>> {
     let contents = result.get("contents")?.as_array()?;
-    Some(
-        contents
-            .iter()
-            .filter_map(parse_resource_content)
-            .take(MAX_RESOURCE_CONTENTS)
-            .collect(),
-    )
+    let mut items = Vec::new();
+    let mut dropped = DroppedParts::default();
+    for (idx, raw) in contents.iter().enumerate() {
+        let name = || {
+            display_text(raw, "uri", MAX_DROPPED_LABEL_BYTES)
+                .map_or_else(|| format!("part {}", idx + 1), |uri| format!("`{uri}`"))
+        };
+        // Checked first so that parts over the limit are not copied.
+        if items.len() >= MAX_RESOURCE_CONTENTS {
+            dropped.push(
+                name,
+                &format!("only {MAX_RESOURCE_CONTENTS} parts are accepted"),
+            );
+            continue;
+        }
+        match parse_resource_content(raw) {
+            Some(content) => items.push(content),
+            None => dropped.push(name, "it has neither text nor data"),
+        }
+    }
+    Some(McpParts {
+        items,
+        dropped: dropped.into_lines(),
+    })
 }
 
 /// Parses `completion/complete` values, dropping any that cannot be typed into

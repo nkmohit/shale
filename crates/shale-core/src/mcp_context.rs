@@ -59,6 +59,16 @@ pub struct McpResourceTemplateSpec {
     pub mime_type: Option<String>,
 }
 
+/// A prompt or resource list that a connected server failed to deliver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpListFailure {
+    pub server_id: String,
+    /// What is missing: `prompts`, `resources`, or `resource templates`.
+    pub list: String,
+    /// Secret-free reason, short enough for one status line.
+    pub error: String,
+}
+
 /// Prompts and resources of every connected MCP server.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -68,6 +78,9 @@ pub struct McpCatalog {
     pub resource_templates: Vec<McpResourceTemplateSpec>,
     /// Servers that advertise the `completions` capability.
     pub completion_server_ids: Vec<String>,
+    /// Lists whose latest request failed. Entries of an earlier successful
+    /// request stay in the catalog.
+    pub list_failures: Vec<McpListFailure>,
 }
 
 impl McpCatalog {

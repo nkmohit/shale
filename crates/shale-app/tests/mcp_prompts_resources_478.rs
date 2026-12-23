@@ -15,6 +15,8 @@ use tokio::sync::mpsc;
 const SERVER: &str = r#"
 import json, sys
 
+prompts_broken = False
+
 def reply(msg_id, **body):
     sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg_id, **body}) + "\n")
     sys.stdout.flush()
@@ -32,7 +34,7 @@ for raw in sys.stdin:
             "capabilities": {"prompts": {}, "resources": {}, "completions": {}},
             "serverInfo": {"name": "ctx", "version": "1"},
         })
-    elif method == "prompts/list":
+    elif method == "prompts/list" and not prompts_broken:
         reply(msg_id, result={"prompts": [
             {"name": "review", "arguments": [{"name": "lang", "required": True}]}]})
     elif method == "resources/list":
@@ -49,6 +51,9 @@ for raw in sys.stdin:
         reply(msg_id, result={"completion": {"values": [params["argument"]["value"] + "st"]}})
     else:
         reply(msg_id, error={"code": -32002, "message": "no such thing, token=hunter2-secret"})
+        if method == "resources/read":
+            prompts_broken = True
+            print(json.dumps({"jsonrpc": "2.0", "method": "notifications/prompts/list_changed"}), flush=True)
 "#;
 
 async fn recv_until<T>(
@@ -197,6 +202,20 @@ async fn prompts_resources_and_completions_round_trip() {
     .await;
     assert!(error.contains("no such thing"));
     assert!(!error.contains("hunter2-secret"), "leaked: {error}");
+
+    // The server then breaks its prompt list. The catalog names the list and the
+    // reason, also without credentials.
+    let failures = recv_until(&mut rx, |ev| match ev {
+        CoreEvent::McpCatalogUpdated { catalog } if !catalog.list_failures.is_empty() => {
+            Some(catalog.list_failures)
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(failures[0].server_id, "ctx");
+    assert_eq!(failures[0].list, "prompts");
+    assert!(failures[0].error.contains("no such thing"));
+    assert!(!failures[0].error.contains("hunter2-secret"));
 
     // Disconnecting withdraws the catalog.
     engine

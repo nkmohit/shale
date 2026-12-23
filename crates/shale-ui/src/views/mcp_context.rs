@@ -25,7 +25,11 @@ const MAX_VISIBLE_SUGGESTIONS: usize = 6;
 /// What the inline fill form expands when it is committed.
 pub(crate) enum FillSource {
     Template(PromptTemplate),
-    McpPrompt(McpPromptSpec),
+    McpPrompt {
+        prompt: McpPromptSpec,
+        /// `/server:prompt`, as listed in the `/` menu.
+        command: String,
+    },
     McpResourceTemplate(McpResourceTemplateSpec),
 }
 
@@ -34,7 +38,7 @@ impl FillSource {
     pub(crate) fn label(&self) -> &str {
         match self {
             Self::Template(template) => &template.command,
-            Self::McpPrompt(prompt) => &prompt.name,
+            Self::McpPrompt { command, .. } => command,
             Self::McpResourceTemplate(template) => &template.name,
         }
     }
@@ -43,7 +47,7 @@ impl FillSource {
     fn completion_target(&self) -> Option<(&str, McpCompletionRef)> {
         match self {
             Self::Template(_) => None,
-            Self::McpPrompt(prompt) => Some((
+            Self::McpPrompt { prompt, .. } => Some((
                 &prompt.server_id,
                 McpCompletionRef::Prompt {
                     name: prompt.name.clone(),
@@ -140,7 +144,13 @@ impl ShaleRootView {
                 (field, arg.description.clone())
             })
             .collect();
-        self.open_mcp_fill_form(FillSource::McpPrompt(prompt), fields, window, cx);
+        let command = self.state.mcp_prompt_command(&prompt);
+        self.open_mcp_fill_form(
+            FillSource::McpPrompt { prompt, command },
+            fields,
+            window,
+            cx,
+        );
     }
 
     /// Attaches a templated resource, first asking for its URI variables.
@@ -239,7 +249,7 @@ impl ShaleRootView {
         }
         match active.source {
             FillSource::Template(_) => {}
-            FillSource::McpPrompt(prompt) => self.request_mcp_prompt(prompt, values),
+            FillSource::McpPrompt { prompt, .. } => self.request_mcp_prompt(prompt, values),
             FillSource::McpResourceTemplate(template) => {
                 if let Some(uri) = expand_uri_template(&template.uri_template, &values) {
                     self.request_mcp_resource(template.server_id, uri);
@@ -456,17 +466,24 @@ impl ShaleRootView {
         None
     }
 
-    /// Adds prompt text after whatever was typed while the request was running.
+    /// Adds prompt text below whatever was typed while the request was running.
+    ///
+    /// The reply can arrive at any moment, so the draft, the selection, and the
+    /// focus stay as the user left them.
     fn append_to_composer(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let current = self.composer_input.read(cx).value();
-        let next = if current.trim().is_empty() {
-            text.to_owned()
-        } else {
-            format!("{}\n\n{text}", current.trim_end())
-        };
-        self.composer_input.update(cx, |s, cx| {
-            s.set_value(next, window, cx);
-            s.focus(window, cx);
+        self.composer_input.update(cx, |input, cx| {
+            let current = input.value();
+            let separator = if current.is_empty() || current.ends_with("\n\n") {
+                ""
+            } else if current.ends_with('\n') {
+                "\n"
+            } else {
+                "\n\n"
+            };
+            let selections = input.selections();
+            input.set_selected_range(current.len()..current.len(), cx);
+            input.insert(format!("{separator}{text}"), window, cx);
+            input.set_selections(selections, cx);
         });
     }
 }

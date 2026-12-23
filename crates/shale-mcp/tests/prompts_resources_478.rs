@@ -212,6 +212,89 @@ async fn unadvertised_or_failing_lists_do_not_affect_the_connection() {
     assert!(client.has_tool("t"));
     assert_eq!(client.closed_reason(), None);
     assert_eq!(transport.calls_to("prompts/list").len(), 1);
+    // The missing prompts are reported. Templates are optional, so they are not.
+    let catalog = wait_for(&client, |c| !c.list_failures.is_empty()).await;
+    assert_eq!(catalog.list_failures.len(), 1);
+    assert_eq!(catalog.list_failures[0].server_id, "srv");
+    assert_eq!(catalog.list_failures[0].list, "prompts");
+    assert!(
+        catalog.list_failures[0].error.contains("Method not found"),
+        "{:?}",
+        catalog.list_failures
+    );
+}
+
+#[tokio::test]
+async fn failed_refresh_is_reported_until_the_list_loads_again() {
+    let broken = Arc::new(Mutex::new(false));
+    let is_broken = Arc::clone(&broken);
+    let (client, _transport, tx) = connect("2025-06-18", json!({"prompts": {}}), move |_, _| {
+        if *is_broken.lock().unwrap() {
+            return Err(method_not_found());
+        }
+        Ok(json!({"prompts": [{"name": "review"}]}))
+    })
+    .await;
+    wait_for(&client, |c| c.prompts.len() == 1).await;
+
+    *broken.lock().unwrap() = true;
+    tx.send_notification("notifications/prompts/list_changed".into(), None);
+    let catalog = wait_for(&client, |c| !c.list_failures.is_empty()).await;
+    assert_eq!(catalog.prompts.len(), 1, "the last good list stays usable");
+
+    *broken.lock().unwrap() = false;
+    tx.send_notification("notifications/prompts/list_changed".into(), None);
+    wait_for(&client, |c| c.list_failures.is_empty()).await;
+}
+
+#[tokio::test]
+async fn dropped_parts_are_named_and_bounded() {
+    let (client, _transport, _tx) = connect("2025-06-18", json!({"tools": {}}), |method, _| {
+        Ok(match method {
+            "prompts/get" => {
+                let mut messages = vec![json!({"role": "user"})];
+                messages.extend((0..66).map(
+                    |i| json!({"role": "user", "content": {"type": "text", "text": i.to_string()}}),
+                ));
+                json!({ "messages": messages })
+            }
+            "resources/read" => {
+                let contents: Vec<Value> = (0..30)
+                    .map(|i| json!({"uri": format!("a://{i}\u{202e}"), "text": "x"}))
+                    .collect();
+                json!({ "contents": contents })
+            }
+            _ => json!({"tools": []}),
+        })
+    })
+    .await;
+
+    let prompt = client
+        .get_prompt("p", &BTreeMap::new(), Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(prompt.items.len(), 64);
+    assert_eq!(
+        prompt.dropped,
+        [
+            "Left out prompt message 1: it has no content",
+            "Left out prompt message 66: only 64 messages are accepted",
+            "Left out prompt message 67: only 64 messages are accepted",
+        ]
+    );
+
+    let contents = client
+        .read_resource("a://0", Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(contents.items.len(), 16);
+    // 14 parts are over the limit: eight are named and six are counted.
+    assert_eq!(contents.dropped.len(), 9);
+    assert_eq!(
+        contents.dropped[0],
+        "Left out `a://16`: only 16 parts are accepted"
+    );
+    assert_eq!(contents.dropped[8], "Left out 6 more parts");
 }
 
 #[tokio::test]
@@ -287,6 +370,8 @@ async fn get_prompt_and_read_resource_parse_every_content_type() {
         .get_prompt("review", &arguments, Duration::from_secs(2))
         .await
         .unwrap();
+    assert!(messages.dropped.is_empty());
+    let messages = messages.items;
     assert_eq!(messages.len(), 5);
     assert_eq!(messages[1].role, McpPromptRole::Assistant);
     assert!(
@@ -306,6 +391,11 @@ async fn get_prompt_and_read_resource_parse_every_content_type() {
         .read_resource("a://b", Duration::from_secs(2))
         .await
         .unwrap();
+    assert_eq!(
+        contents.dropped,
+        ["Left out `a://neither`: it has neither text nor data"]
+    );
+    let contents = contents.items;
     assert_eq!(contents.len(), 2);
     assert_eq!(contents[0].body, McpResourceBody::Text("body".into()));
     assert_eq!(contents[1].body, McpResourceBody::Blob("AAAA".into()));

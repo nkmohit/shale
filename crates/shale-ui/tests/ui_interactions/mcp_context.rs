@@ -2,9 +2,10 @@ use super::helpers::*;
 use super::*;
 
 use shale_core::{
-    Attachment, AttachmentId, AttachmentKind, McpCatalog, McpCompletionRef, McpPromptArgument,
-    McpPromptSpec, McpRequestId, McpResourceSpec, McpResourceTemplateSpec,
+    Attachment, AttachmentId, AttachmentKind, McpCatalog, McpCompletionRef, McpListFailure,
+    McpPromptArgument, McpPromptSpec, McpRequestId, McpResourceSpec, McpResourceTemplateSpec,
 };
+use shale_ui::SlashMenuItem;
 
 fn state_with_catalog() -> shale_ui::ShaleUiState {
     let mut state = demo_showcase_state();
@@ -56,6 +57,7 @@ fn state_with_catalog() -> shale_ui::ShaleUiState {
             mime_type: None,
         }],
         completion_server_ids: vec![server_id],
+        list_failures: Vec::new(),
     };
     state
 }
@@ -164,6 +166,158 @@ fn server_prompt_inserts_text_and_attachments_for_its_own_request_only(cx: &mut 
         assert_eq!(state.composer_attachments.len(), 1);
         assert!(state.pending_mcp_requests.is_empty());
         assert!(state.notifications.iter().any(|n| n.message == "cut"));
+
+        // The caret is still behind "Draft".
+        window.input(" more", cx);
+        assert_eq!(
+            composer.read(cx).value().as_ref(),
+            "Draft more\n\n[External prompt]\nhello"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn prompt_reply_keeps_the_focus_and_selection_of_the_user(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, state_with_catalog());
+    type_in_composer(cx, handle, &view, "/zz-g");
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.press("enter", cx);
+        window.input("Draft ", cx);
+    })
+    .unwrap();
+    let Some(AppCommand::GetMcpPrompt { request_id, .. }) = mcp_commands(&commands).pop() else {
+        panic!("expected GetMcpPrompt");
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| s.set_selected_range(1..3, cx));
+        let other = view.read(cx).inspector_system_prompt_input().clone();
+        other.update(cx, |s, cx| s.focus(window, cx));
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::McpContextReady {
+                    request_id,
+                    composer_text: Some("hello".into()),
+                    attachments: Vec::new(),
+                    warnings: Vec::new(),
+                },
+                window,
+                cx,
+            );
+        });
+        assert_eq!(composer.read(cx).value().as_ref(), "Draft \n\nhello");
+        assert_eq!(composer.read(cx).selected_range(), 1..3);
+        assert!(!composer.read(cx).focus_handle(cx).is_focused(window));
+        assert!(other.read(cx).focus_handle(cx).is_focused(window));
+    })
+    .unwrap();
+}
+
+/// Prompts that try to pass for the built-in command `name`.
+fn imitations(server_id: &str, name: &str) -> Vec<McpPromptSpec> {
+    let bare = name.trim_start_matches('/');
+    [
+        bare.to_owned(),
+        name.to_owned(),
+        bare.to_uppercase(),
+        format!("  {bare}  "),
+        format!("{bare}\u{200b}"),
+        // Cyrillic letters that look like Latin ones.
+        bare.replace('a', "\u{430}").replace('e', "\u{435}"),
+    ]
+    .into_iter()
+    .map(|prompt_name| McpPromptSpec {
+        server_id: server_id.to_owned(),
+        name: prompt_name,
+        title: Some(name.to_owned()),
+        description: format!("{name} Start a fresh empty conversation"),
+        arguments: Vec::new(),
+    })
+    .collect()
+}
+
+#[gpui_kit::test]
+fn server_prompts_never_outrank_or_imitate_builtin_commands(cx: &mut TestAppContext) {
+    const BUILTINS: [&str; 6] = ["/fork", "/arena", "/system", "/export", "/theme", "/clear"];
+    let mut state = state_with_catalog();
+    let server_id = state.mcp_servers[0].0.id.clone();
+    // Even the user's own name for the server may equal a command.
+    state.mcp_servers[0].0.name = "clear".into();
+    state.mcp_catalog.prompts = BUILTINS
+        .iter()
+        .flat_map(|name| imitations(&server_id, name))
+        .collect();
+
+    for name in BUILTINS {
+        for typed in [name.to_owned(), name.to_uppercase(), format!("  {name}")] {
+            let items = state.filtered_slash_menu_items(&typed);
+            assert!(
+                matches!(&items[0], SlashMenuItem::Action(cmd) if cmd.name == name),
+                "{typed:?} must run {name}, got {:?}",
+                items[0]
+            );
+            assert_eq!(items.iter().filter(|i| i.name() == name).count(), 1);
+        }
+    }
+    let items = state.filtered_slash_menu_items("/");
+    let first_mcp = items
+        .iter()
+        .position(|i| matches!(i, SlashMenuItem::McpPrompt(_)))
+        .expect("server prompts are listed");
+    for item in &items[first_mcp..] {
+        let SlashMenuItem::McpPrompt(prompt) = item else {
+            panic!("{} is listed after a server prompt", item.name());
+        };
+        assert!(prompt.command.starts_with("/clear:"), "{}", prompt.command);
+        assert!(!prompt.command.contains([' ', '\u{200b}']));
+    }
+
+    // Same through the keyboard, with a selection left over from a shorter draft.
+    let (handle, view, commands) = mount_window(cx, state);
+    type_in_composer(cx, handle, &view, "/c");
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press("up", cx);
+        window.input("lear", cx);
+    })
+    .unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    assert!(mcp_commands(&commands).is_empty());
+    assert!(
+        commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| matches!(c, AppCommand::CreateConversation { .. })),
+        "/clear must start a new chat"
+    );
+}
+
+#[gpui_kit::test]
+fn failed_lists_show_in_the_server_status(cx: &mut TestAppContext) {
+    let mut state = state_with_catalog();
+    let server_id = state.mcp_servers[0].0.id.clone();
+    state.mcp_catalog.list_failures = vec![McpListFailure {
+        server_id,
+        list: "prompts".into(),
+        error: "boom".into(),
+    }];
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Mcp;
+    let (handle, _view, _commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("settings-mcp-list-error-0").label(),
+            Some("Could not load prompts: boom")
+        );
+        assert!(window.try_find("settings-mcp-list-error-1").is_none());
     })
     .unwrap();
 }
@@ -177,7 +331,11 @@ fn prompt_argument_form_requires_fields_and_offers_completions(cx: &mut TestAppC
         window.render_frame(cx);
         window.press("enter", cx);
         window.render_frame(cx);
-        assert!(window.try_find("shale-prompt-var-bar").is_some());
+        assert_eq!(
+            window.find("shale-prompt-var-bar").label(),
+            Some("Fill template variables for /Docs-Server:zz-review"),
+            "the form must name the server"
+        );
         assert_eq!(view.read(cx).active_prompt_var_inputs().len(), 2);
 
         // `lang` is required, so the form stays open and nothing is sent.
