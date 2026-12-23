@@ -7,10 +7,14 @@ use shale_core::Role;
 
 use crate::error::{StoreError, StoreResult};
 
+use super::attachments::{
+    is_media_part, listed_media, media_attachments, placeholder_if_empty, split_media_parts,
+};
 use super::common::{
     ParsedBody, ParsedConversation, ParsedMessage, extract_content_and_reasoning,
     extract_model_name, extract_str, infer_provider, parse_role, parse_timestamp,
 };
+use super::reasoning::separate_inline_reasoning;
 use super::types::ImportReport;
 
 pub(super) fn parse_cherry_studio(
@@ -271,7 +275,8 @@ fn parse_cherry_messages(
         };
 
         let msg_id = extract_str(mobj, &["id", "uuid"]);
-        let (mut content, mut reasoning) = extract_content_and_reasoning(mobj.get("content"));
+        let (text_parts, mut media) = split_media_parts(mobj.get("content"));
+        let (mut content, mut reasoning) = extract_content_and_reasoning(text_parts.as_deref());
 
         if let Some(explicit_reasoning) = extract_str(
             mobj,
@@ -281,39 +286,49 @@ fn parse_cherry_messages(
             reasoning = Some(explicit_reasoning);
         }
 
-        // Resolve Cherry Studio v1.2+ message blocks if content is empty or blocks are linked.
-        if content.trim().is_empty() {
-            let mut block_values: Vec<&Value> = Vec::new();
-            if let Some(block_refs) = mobj.get("blocks").and_then(Value::as_array) {
-                for br in block_refs {
-                    match br {
-                        Value::String(bid) => {
-                            if let Some(&bv) = blocks_by_id.get(bid) {
-                                block_values.push(bv);
-                            }
+        // Resolve Cherry Studio v1.2+ message blocks, embedded or linked by ID.
+        let mut block_values: Vec<&Value> = Vec::new();
+        if let Some(block_refs) = mobj.get("blocks").and_then(Value::as_array) {
+            for br in block_refs {
+                match br {
+                    Value::String(bid) => {
+                        if let Some(&bv) = blocks_by_id.get(bid) {
+                            block_values.push(bv);
                         }
-                        Value::Object(_) => block_values.push(br),
-                        _ => {}
                     }
-                }
-            }
-            if block_values.is_empty()
-                && let Some(mid) = msg_id.as_deref()
-                && let Some(bvs) = blocks_by_msg.get(mid)
-            {
-                block_values.extend(bvs.iter().copied());
-            }
-            if !block_values.is_empty() {
-                let arr = Value::Array(block_values.into_iter().cloned().collect());
-                let (b_text, b_reasoning) = extract_content_and_reasoning(Some(&arr));
-                if !b_text.trim().is_empty() {
-                    content = b_text;
-                }
-                if reasoning.is_none() {
-                    reasoning = b_reasoning;
+                    Value::Object(_) => block_values.push(br),
+                    _ => {}
                 }
             }
         }
+        if block_values.is_empty()
+            && let Some(mid) = msg_id.as_deref()
+            && let Some(bvs) = blocks_by_msg.get(mid)
+        {
+            block_values.extend(bvs.iter().copied());
+        }
+        let (media_blocks, text_blocks): (Vec<&Value>, Vec<&Value>) =
+            block_values.into_iter().partition(|b| is_media_part(b));
+        media.extend(media_blocks);
+        media.extend(listed_media(mobj, &["files", "images"]));
+
+        // Text blocks only fill in for messages without inline content.
+        if content.trim().is_empty() && !text_blocks.is_empty() {
+            let arr = Value::Array(text_blocks.into_iter().cloned().collect());
+            let (b_text, b_reasoning) = extract_content_and_reasoning(Some(&arr));
+            if !b_text.trim().is_empty() {
+                content = b_text;
+            }
+            if reasoning.is_none() {
+                reasoning = b_reasoning;
+            }
+        }
+        let (content, reasoning) = separate_inline_reasoning(role, content, reasoning);
+        let attachments = media_attachments(
+            "cherrystudio",
+            msg_id.as_deref().unwrap_or(&content),
+            &media,
+        );
 
         let model_id = if role == Role::Assistant {
             extract_model_name(mobj.get("model"))
@@ -331,12 +346,12 @@ fn parse_cherry_messages(
         out.push(ParsedMessage {
             source_id: msg_id,
             role,
-            content,
+            content: placeholder_if_empty(content, &attachments),
             reasoning,
             model_id,
             provider_id,
             created_at,
-            attachments: Vec::new(),
+            attachments,
         });
     }
     out

@@ -21,6 +21,7 @@ pub mod prompts;
 pub mod provider;
 pub mod proxy_env;
 pub mod theme;
+pub mod think;
 pub mod tokens;
 pub mod tree;
 
@@ -102,6 +103,7 @@ pub use theme::{
     LayoutTokens, RgbaColor, ShaleThemeTokens, SyntaxColors, ThemeAppearance, TypographyTokens,
     builtin_community_themes, import_zed_theme_json,
 };
+pub use think::{ThinkSegment, ThinkTagSplitter};
 pub use tokens::{
     ContextBudget, IMAGE_ATTACHMENT_ESTIMATE_TOKENS, MAX_INLINE_TEXT_ATTACHMENT_BYTES,
     MESSAGE_OVERHEAD_TOKENS, estimate_attachment_tokens, estimate_context_usage,

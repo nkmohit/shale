@@ -11,7 +11,7 @@ Switching from a browser tab, Electron wrapper, or IDE chat panel to Shale takes
 | **ChatGPT** | **Settings → Data → Universal Chat Import** (`conversations.json`, branches preserved) | OpenAI key (`OPENAI_API_KEY` / Keychain) | — | Assistant Presets (`⌘1`–`⌘5`) | **Settings → Data → Local Knowledge Base (RAG)** | 6 built-in + Zed JSON |
 | **Claude (claude.ai)** | **Settings → Data → Universal Chat Import** (`conversations.json` / Markdown) | Anthropic key (`ANTHROPIC_API_KEY` / Keychain) | — | Projects & Custom Instructions → Presets | Project files → Local Knowledge Base | 6 built-in + Zed JSON |
 | **Cherry Studio** | **Settings → Data → Universal Chat Import** (Cherry Studio JSON / Markdown) | Native + Built-in Presets (Groq, DeepSeek, Together, Mistral, …) | `McpServerConfig` (**Settings → MCP Servers**) | Assistants → `AssistantPreset` | Folders → Local Knowledge Base | 6 built-in + Zed JSON |
-| **Chatbox** | **Settings → Data → Universal Chat Import** (Chatbox JSON / Markdown) | Native + OpenAI-Compatible + local runtime auto-detect | `McpServerConfig` (**Settings → MCP Servers**) | Copilots → `AssistantPreset` | Folders → Local Knowledge Base | 6 built-in + Zed JSON |
+| **Chatbox** | **Settings → Data → Universal Chat Import** (Chatbox ZIP / JSON / Markdown, forks preserved) | Native + OpenAI-Compatible + local runtime auto-detect | `McpServerConfig` (**Settings → MCP Servers**) | Copilots → `AssistantPreset` | Folders → Local Knowledge Base | 6 built-in + Zed JSON |
 | **Open WebUI** | **Settings → Data → Universal Chat Import** (branching JSON / Markdown) | Same Ollama `:11434` / vLLM / LiteLLM + Cloud keys | Streamable HTTP / stdio MCP | Modelfiles / Prompts → `AssistantPreset` | Collections → Local Knowledge Base | 6 built-in + Zed JSON |
 | **Claude Desktop** | — | Anthropic key (`ANTHROPIC_API_KEY` / Keychain) | **Settings → MCP Servers → Claude Desktop** (one-click) or **Settings → Data → Import External IDE / App Config** (`claude_desktop_config.json`) | Custom prompts → `AssistantPreset` | Local Knowledge Base | 6 built-in + Zed JSON |
 | **Cursor** | — | OpenAI / Anthropic / Gemini / OpenRouter / Presets | **Settings → MCP Servers → Cursor** (one-click) or **Settings → Data** (`.cursor/mcp.json`) | `.cursorrules` → `AssistantPreset` | Repo folder → Knowledge Base (`[1]` file:line) | 6 built-in + Zed JSON |
@@ -29,7 +29,7 @@ Shale's **Universal Chat Import** (`shale_store::import_auto_file` / `AppCommand
 
 1. **Export from ChatGPT**: In ChatGPT, go to **Settings → Data Controls → Export data** and download the `.zip` archive sent to your email.
 2. **Unzip the archive**: Extract the `.zip` file so you have `conversations.json` (or sharded `conversations-000.json`, `conversations-001.json`, … inside the extracted folder).
-   > **Note:** Shale does not read `.zip` archives directly—unzip first and point Shale at `conversations.json` or the extracted folder.
+   > **Note:** Shale does not read ChatGPT `.zip` archives directly—unzip first and point Shale at `conversations.json` or the extracted folder.
 3. **Import into Shale**:
    - Open **Settings → Data** (`⌘,` / `Ctrl+,` → **Data**, or click **Import chats** on the empty start screen).
    - Under **Universal Chat Import (8 Formats)**, enter the path to `conversations.json` (or the extracted folder) and click **Import** (`AppCommand::ImportAuto`).
@@ -69,7 +69,10 @@ Cherry Studio users rely on multi-provider routing, local knowledge folders, MCP
 
 ## 4. Migrating from Chatbox
 
-1. **Import Chat History**: Export your Chatbox history as JSON or Markdown, open **Settings → Data → Universal Chat Import (8 Formats)**, enter the file path, and click **Import** (`AppCommand::ImportAuto`).
+1. **Import Chat History**: Export your Chatbox history, open **Settings → Data → Universal Chat Import (8 Formats)**, enter the file path, and click **Import** (`AppCommand::ImportAuto`).
+   - Shale reads the backup `.zip` with `sessions/<id>.jsonl` files (also as an extracted folder), the `-v1.json` file, older `chat-sessions` JSON, and Markdown.
+   - Message forks become `< 2/3 >` sibling branches, and archived threads become earlier branches of the same chat. `settings.json` and API keys are never read.
+   - Images and files are imported by name and type only, without their contents.
 2. **Providers & Local Models**:
    - Enter your OpenAI, Anthropic, Gemini, or OpenRouter keys in **Settings → Providers** (or reuse existing `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` / `OPENROUTER_API_KEY` environment variables).
    - If you use **Ollama** or **LM Studio** in Chatbox, start the local server as usual—Shale auto-detects `127.0.0.1:11434` and `127.0.0.1:1234` with zero configuration and bills local runs at `$0.00`.
@@ -84,7 +87,7 @@ Cherry Studio users rely on multi-provider routing, local knowledge folders, MCP
 
 If you run Open WebUI locally for Ollama, vLLM, or LiteLLM and want a single `< 30 MB` native binary with zero Docker containers, Python virtualenvs, or browser tabs:
 
-1. **Import Chat History**: Export your Open WebUI conversations as JSON (preserving branching trees) or Markdown, open **Settings → Data → Universal Chat Import (8 Formats)**, enter the file path, and click **Import** (`AppCommand::ImportAuto`).
+1. **Import Chat History**: Export your Open WebUI conversations as JSON (preserving branching trees) or Markdown, open **Settings → Data → Universal Chat Import (8 Formats)**, enter the file path, and click **Import** (`AppCommand::ImportAuto`). Inline reasoning moves to the Reasoning panel; images and files are imported by name and type only, without their contents.
 2. **Connect Directly to Your Existing Local Runtime**:
    - **Ollama (`:11434`)**: Already auto-detected on startup—no Docker networking (`host.docker.internal`) workarounds needed. Remember to keep `OLLAMA_CONTEXT_LENGTH` raised (e.g., `32768`) if you rely on long multi-turn context.
    - **vLLM / llama.cpp / LiteLLM**: Add your loopback endpoint (e.g., `http://127.0.0.1:8080/v1` or `http://127.0.0.1:4000/v1`) under **Settings → Providers → OpenAI-Compatible** (or accept auto-discovered local runtimes).

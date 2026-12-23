@@ -21,6 +21,7 @@ use shale_store::{
 
 use tempfile::tempdir;
 
+mod chatbox_and_inline_markup;
 mod markdown_and_jsonl;
 mod provider_formats;
 mod validation_and_limits;

@@ -5,10 +5,14 @@ use shale_core::Role;
 
 use crate::error::{StoreError, StoreResult};
 
+use super::attachments::{
+    listed_media, media_attachments, placeholder_if_empty, split_media_parts,
+};
 use super::common::{
     ParsedBody, ParsedConversation, ParsedGraphNode, ParsedMessage, extract_content_and_reasoning,
     extract_model_name, extract_str, infer_provider, parse_role, parse_timestamp,
 };
+use super::reasoning::separate_inline_reasoning;
 use super::types::ImportReport;
 
 pub(super) fn parse_open_webui(
@@ -144,10 +148,20 @@ fn parse_open_webui_message(
         return None;
     };
 
-    let (content, mut reasoning) = extract_content_and_reasoning(mobj.get("content"));
+    let (text_parts, mut media) = split_media_parts(mobj.get("content"));
+    let (content, mut reasoning) = extract_content_and_reasoning(text_parts.as_deref());
     if reasoning.is_none() {
         reasoning = extract_str(mobj, &["reasoning", "reasoning_content", "thinking"]);
     }
+    let (content, reasoning) = separate_inline_reasoning(role, content, reasoning);
+
+    let source_id = extract_str(mobj, &["id"]);
+    media.extend(listed_media(mobj, &["files"]));
+    let attachments = media_attachments(
+        "openwebui",
+        source_id.as_deref().unwrap_or(&content),
+        &media,
+    );
 
     let model_id = if role == Role::Assistant {
         extract_model_name(mobj.get("model"))
@@ -164,13 +178,13 @@ fn parse_open_webui_message(
     );
 
     Some(ParsedMessage {
-        source_id: extract_str(mobj, &["id"]),
+        source_id,
         role,
-        content,
+        content: placeholder_if_empty(content, &attachments),
         reasoning,
         model_id,
         provider_id,
         created_at,
-        attachments: Vec::new(),
+        attachments,
     })
 }
