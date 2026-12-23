@@ -584,6 +584,23 @@ fn issue_497_default_focus_ring_has_3_to_1_contrast_in_every_theme(cx: &mut Test
             let ring = &shale_ui::focus_ring_shadow_for(palette, false)[0];
             assert_eq!(ring.spread_radius, gpui_kit::px(2.0));
 
+            // Controls without an opaque background use the inset ring. An outer shadow would be
+            // painted behind their content too. Many of them have an accent-tinted fill.
+            let inset_rings = shale_ui::focus_ring_inset_shadow(palette);
+            assert!(inset_rings.iter().all(|shadow| shadow.inset));
+            let inset_color = hsla_to_core(inset_rings[0].color);
+            let tint = hsla_to_core(palette.primary.opacity(0.14));
+            for surface in [tokens.background, tokens.surface, tokens.elevated_surface] {
+                for fill in [surface, shale_core::composite_over(tint, surface)] {
+                    let ratio = inset_color.contrast_ratio(fill);
+                    assert!(
+                        ratio >= 3.0,
+                        "{}: inset focus ring is {ratio:.2}:1 on {fill}",
+                        tokens.name
+                    );
+                }
+            }
+
             let ring_color = hsla_to_core(ring.color);
             for surface in [tokens.background, tokens.surface, tokens.elevated_surface] {
                 let ratio = shale_core::composite_over(ring_color, surface).contrast_ratio(surface);

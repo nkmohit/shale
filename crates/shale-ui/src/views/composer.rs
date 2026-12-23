@@ -1354,9 +1354,7 @@ impl ShaleRootView {
                                     .border_color(p.border_subtle)
                                     .hover(|s| s.bg(p.sidebar_hover).border_color(p.border))
                                     .active(|s| s.bg(p.elevated))
-                                    .focus_visible(|s| {
-                                        s.border_color(p.primary).shadow(focus_ring_shadow(p))
-                                    })
+                                    .shale_focus_ring(p)
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -1713,9 +1711,7 @@ impl ShaleRootView {
                                         .border_1()
                                         .border_color(gauge_color.opacity(0.42))
                                         .hover(|s| s.bg(gauge_color.opacity(0.22)))
-                                        .focus_visible(|s| {
-                                            s.border_color(p.primary).shadow(focus_ring_shadow(p))
-                                        })
+                                        .shale_focus_ring(p)
                                         .tooltip(text_tooltip(format!(
                                             "Summarize & compact active branch ({})",
                                             platform_shortcut("⌘⇧M", "Ctrl+Shift+M")
@@ -1775,9 +1771,7 @@ impl ShaleRootView {
                                         },
                                     )
                                     .hover(|s| s.bg(p.sidebar_hover))
-                                    .focus_visible(|s| {
-                                        s.border_color(p.primary).shadow(focus_ring_shadow(p))
-                                    })
+                                    .shale_focus_ring(p)
                                     .tooltip(text_tooltip(gauge_tooltip))
                                     .justify_center()
                                     .gap(px(2.))
