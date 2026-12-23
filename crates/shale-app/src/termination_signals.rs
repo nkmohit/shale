@@ -57,9 +57,11 @@ pub(crate) fn watch() -> io::Result<TerminationSignalReceiver> {
         .spawn(move || {
             runtime.block_on(async move {
                 let first = signals.recv().await;
-                tracing::info!(signal = first, "termination signal received; shutting down");
-                // The receiver is gone if the application is already quitting.
+                // Before anything else, so that nothing can keep the shutdown from
+                // starting. The receiver is gone if the application is already quitting.
                 let _ = first_signal_tx.send(());
+                // A closed terminal fails this write; `init_logging` makes that harmless.
+                tracing::info!(signal = first, "termination signal received; shutting down");
 
                 let duplicates_end = tokio::time::Instant::now() + DUPLICATE_SIGNAL_WINDOW;
                 let repeated = loop {
@@ -164,6 +166,13 @@ mod tests {
             send_signal(name, self.0.id());
         }
 
+        /// Breaks the child's stdout and stderr, as closing its terminal does. The
+        /// child must come from [`with_closable_output`] and be past its startup.
+        fn close_output(&mut self) {
+            drop(self.0.stdout.take().expect("piped stdout"));
+            drop(self.0.stderr.take().expect("piped stderr"));
+        }
+
         fn wait_exit(&mut self) -> ExitStatus {
             let deadline = Instant::now() + WAIT;
             loop {
@@ -223,7 +232,15 @@ mod tests {
                 "--nocapture",
             ])
             .env(CHILD_DIR_ENV, dir)
+            // The default level logs the signal, which these tests rely on.
+            .env_remove("RUST_LOG")
             .stdout(Stdio::null());
+        command
+    }
+
+    /// Pipes stdout and stderr so that [`ChildGuard::close_output`] can break them.
+    fn with_closable_output(mut command: Command) -> Command {
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
         command
     }
 
@@ -233,9 +250,15 @@ mod tests {
         let Some(dir) = std::env::var_os(CHILD_DIR_ENV).map(PathBuf::from) else {
             return;
         };
+        crate::init_logging();
         let first_signal = watch().expect("install signal handlers");
         match std::env::var(CHILD_PROVIDER_URL_ENV) {
-            Ok(provider_url) => stream_until_signalled(&dir, provider_url, first_signal),
+            Ok(provider_url) => {
+                stream_until_signalled(&dir, provider_url, first_signal);
+                // Returning would let the test harness print its result, which
+                // fails when the parent has closed stdout.
+                std::process::exit(0);
+            }
             Err(_) => {
                 fs::write(dir.join("ready"), "ready\n").expect("write ready");
                 first_signal.blocking_recv().expect("first signal");
@@ -386,6 +409,19 @@ mod tests {
 
     #[test]
     fn sigterm_mid_stream_persists_the_whole_reply_and_reaps_mcp_processes() {
+        assert_signal_mid_stream_drains("TERM", false);
+    }
+
+    #[test]
+    fn signals_drain_cleanly_after_the_terminal_is_closed() {
+        for signal in ["HUP", "TERM", "INT"] {
+            assert_signal_mid_stream_drains(signal, true);
+        }
+    }
+
+    /// Signals a child in the middle of a stream and checks that it drained fully,
+    /// optionally with its stdout and stderr broken first.
+    fn assert_signal_mid_stream_drains(signal: &str, close_output: bool) {
         let dir = tempfile::tempdir().expect("create tempdir");
         let runtime = RuntimeBuilder::new_multi_thread()
             .worker_threads(1)
@@ -399,12 +435,12 @@ mod tests {
             )))
             .expect("spawn mock provider");
 
-        let mut child = ChildGuard(
-            child_command("", dir.path())
-                .env(CHILD_PROVIDER_URL_ENV, provider.base_url_v1())
-                .spawn()
-                .expect("spawn child"),
-        );
+        let mut command = child_command("", dir.path());
+        command.env(CHILD_PROVIDER_URL_ENV, provider.base_url_v1());
+        if close_output {
+            command = with_closable_output(command);
+        }
+        let mut child = ChildGuard(command.spawn().expect("spawn child"));
         wait_for_file(&dir.path().join("ready"));
         let mcp_pids = ["server.pid", "grandchild.pid"].map(|name| {
             wait_for_file(&dir.path().join(name))
@@ -414,7 +450,10 @@ mod tests {
         assert!(mcp_pids.iter().all(|pid| process_exists(*pid)));
         thread::sleep(Duration::from_millis(300));
 
-        child.signal("TERM");
+        if close_output {
+            child.close_output();
+        }
+        child.signal(signal);
         let status = child.wait_exit();
         let survivors: Vec<u32> = mcp_pids
             .into_iter()
@@ -423,7 +462,10 @@ mod tests {
         for pid in &survivors {
             send_signal("KILL", *pid);
         }
-        assert!(status.success(), "child did not exit cleanly: {status}");
+        assert!(
+            status.success(),
+            "child did not exit cleanly after {signal}: {status}"
+        );
         assert!(
             survivors.is_empty(),
             "orphaned MCP processes: {survivors:?}"
@@ -464,6 +506,25 @@ mod tests {
         let status = child.wait_exit();
         assert_eq!(status.signal(), None);
         assert_eq!(status.code(), Some(130));
+    }
+
+    #[test]
+    fn repeated_signal_forces_exit_after_the_terminal_is_closed() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let mut child = ChildGuard(
+            with_closable_output(child_command("", dir.path()))
+                .spawn()
+                .expect("spawn child"),
+        );
+        wait_for_file(&dir.path().join("ready"));
+        child.close_output();
+
+        child.signal("HUP");
+        wait_for_file(&dir.path().join("signalled"));
+        // Passes only if logging the first signal left the signal thread alive.
+        thread::sleep(DUPLICATE_SIGNAL_WINDOW + Duration::from_millis(200));
+        child.signal("TERM");
+        assert_eq!(child.wait_exit().code(), Some(143));
     }
 
     #[test]

@@ -64,12 +64,7 @@ fn main() -> ExitCode {
         CliAction::Run(cfg) => cfg,
     };
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    init_logging();
 
     if let Err(err) = run_app(config) {
         attach_parent_console();
@@ -78,6 +73,20 @@ fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+/// Sends log lines to stdout, filtered by `RUST_LOG` or at `info` by default.
+fn init_logging() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        // By default a failed write is reported with `eprintln!`, which panics
+        // when stderr is gone too. Closing the terminal that launched Shale
+        // breaks both, so any log line would then abort the clean shutdown.
+        .log_internal_errors(false)
+        .init();
 }
 
 fn run_app(config: CliConfig) -> anyhow::Result<()> {
