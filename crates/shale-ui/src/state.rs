@@ -14,7 +14,7 @@ use shale_core::mcp::parse_scoped_tool_key;
 use shale_core::{
     AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget,
     ArtifactHistory, ArtifactRevision, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
-    AutoTitleMode, BudgetStatus, ContextWindowBudget, Conversation, ConversationId,
+    AutoTitleMode, BranchMapRow, BudgetStatus, ContextWindowBudget, Conversation, ConversationId,
     ConversationSummary, ConversationTree, CoreEvent, CostPeriod, CostSummary,
     DEFAULT_DIFF_CONTEXT_LINES, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID,
     DEFAULT_OPENAI_MODEL_ID, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId,
@@ -1301,11 +1301,12 @@ impl SidebarCache {
     }
 }
 
-/// Cached bounded branch-map layout for the right Inspector panel.
+/// Cached whole-tree branch-map topology for the right Inspector panel.
 ///
-/// Keyed by [`ShaleUiState::branch_map_generation`] and active-tree identity so
-/// streaming token deltas do not walk `ConversationTree::subtree_map()` or allocate
-/// previews and child vectors every frame.
+/// Holds one row per message at every conversation size, so no turn or fork is ever
+/// left out; the Inspector virtualizes the rows and resolves preview text only for the
+/// visible ones. Keyed by [`ShaleUiState::branch_map_generation`] and active-tree
+/// identity so streaming token deltas do not walk the tree every frame.
 #[derive(Debug, Clone, Default)]
 struct BranchMapCache {
     valid: bool,
@@ -1313,15 +1314,15 @@ struct BranchMapCache {
     conversation_id: Option<ConversationId>,
     active_leaf: Option<MessageId>,
     tree_len: usize,
-    limit: usize,
-    nodes: Arc<Vec<shale_core::SubtreeNode>>,
+    rows: Arc<Vec<BranchMapRow>>,
+    active_leaf_row: Option<usize>,
     fork_count: usize,
     rebuild_count: u64,
 }
 
 impl BranchMapCache {
-    fn is_fresh_for(&self, state: &ShaleUiState, limit: usize) -> bool {
-        if !self.valid || self.generation != state.branch_map_generation || self.limit != limit {
+    fn is_fresh_for(&self, state: &ShaleUiState) -> bool {
+        if !self.valid || self.generation != state.branch_map_generation {
             return false;
         }
         match state.active_tree.as_ref() {
@@ -1336,71 +1337,29 @@ impl BranchMapCache {
         }
     }
 
-    fn rebuild_from(&mut self, state: &ShaleUiState, limit: usize) {
-        let (nodes, forks) = match state.active_tree.as_ref() {
+    fn rebuild_from(&mut self, state: &ShaleUiState) {
+        let rows = match state.active_tree.as_ref() {
             None => {
                 self.conversation_id = None;
                 self.active_leaf = None;
                 self.tree_len = 0;
-                (Vec::new(), 0)
+                Vec::new()
             }
             Some(tree) => {
                 self.conversation_id = Some(tree.conversation().id);
                 self.active_leaf = tree.conversation().active_leaf;
                 self.tree_len = tree.len();
 
-                if tree.len() <= 200 {
-                    let mut nodes = tree.subtree_map();
-                    let forks = nodes
-                        .iter()
-                        .filter(|n| n.sibling_count > 1 && n.sibling_index > 0)
-                        .count();
-                    nodes.truncate(limit);
-                    (nodes, forks)
-                } else {
-                    let active_leaf = tree.conversation().active_leaf;
-                    let total = state.active_message_count();
-                    let start = total.saturating_sub(limit);
-                    let mut nodes = Vec::with_capacity(limit.min(total));
-                    let mut forks = 0usize;
-                    for (offset, row_ix) in (start..total).enumerate() {
-                        let Some(cached) = state.active_path_node(row_ix) else {
-                            continue;
-                        };
-                        let Some(msg) = tree.get(cached.message_id) else {
-                            continue;
-                        };
-                        let sib_idx = cached.sibling_index;
-                        let sib_total = cached.sibling_count;
-                        if sib_total > 1 {
-                            forks += sib_total - 1;
-                        }
-                        let preview = format_branch_preview(&msg.content, 56);
-                        nodes.push(shale_core::SubtreeNode {
-                            message_id: msg.id,
-                            parent_id: msg.parent_id,
-                            role: msg.role,
-                            preview,
-                            depth: offset.min(6),
-                            sibling_index: sib_idx,
-                            sibling_count: sib_total,
-                            is_on_active_path: true,
-                            is_active_leaf: active_leaf == Some(msg.id),
-                            model_id: msg.model_id.clone(),
-                            status: msg.status.clone(),
-                            children: tree.children_of(Some(msg.id)).to_vec(),
-                        });
-                    }
-                    (nodes, forks)
-                }
+                tree.branch_map_rows()
             }
         };
 
         self.valid = true;
         self.generation = state.branch_map_generation;
-        self.limit = limit;
-        self.nodes = Arc::new(nodes);
-        self.fork_count = forks;
+        self.active_leaf_row = rows.iter().position(|row| row.is_active_leaf);
+        // Every sibling after the first is one fork, wherever it sits in the tree.
+        self.fork_count = rows.iter().filter(|row| row.sibling_index > 0).count();
+        self.rows = Arc::new(rows);
         self.rebuild_count = self.rebuild_count.saturating_add(1);
     }
 }
@@ -2047,15 +2006,27 @@ impl ShaleUiState {
         self.branch_map_generation
     }
 
-    /// Returns the cached bounded inspector branch map and fork count in `O(1)` time on cache hits.
-    #[must_use]
-    pub fn cached_branch_map(&self, limit: usize) -> (Arc<Vec<shale_core::SubtreeNode>>, usize) {
-        let is_fresh = self.branch_map_cache.borrow().is_fresh_for(self, limit);
+    fn ensure_branch_map_cache(&self) {
+        let is_fresh = self.branch_map_cache.borrow().is_fresh_for(self);
         if !is_fresh {
-            self.branch_map_cache.borrow_mut().rebuild_from(self, limit);
+            self.branch_map_cache.borrow_mut().rebuild_from(self);
         }
+    }
+
+    /// Returns the cached whole-tree inspector branch map and its fork count in `O(1)` time
+    /// on cache hits. Callers must virtualize: there is one row per message in the tree.
+    #[must_use]
+    pub fn cached_branch_map(&self) -> (Arc<Vec<BranchMapRow>>, usize) {
+        self.ensure_branch_map_cache();
         let cache = self.branch_map_cache.borrow();
-        (Arc::clone(&cache.nodes), cache.fork_count)
+        (Arc::clone(&cache.rows), cache.fork_count)
+    }
+
+    /// Row index of the active leaf within [`Self::cached_branch_map`].
+    #[must_use]
+    pub fn branch_map_active_leaf_row(&self) -> Option<usize> {
+        self.ensure_branch_map_cache();
+        self.branch_map_cache.borrow().active_leaf_row
     }
 
     /// Returns how many times the inspector branch-map cache has been rebuilt.
@@ -8622,7 +8593,7 @@ mod tests {
             tree: Box::new(tree),
         });
 
-        let (nodes, forks) = state.cached_branch_map(40);
+        let (nodes, forks) = state.cached_branch_map();
         assert_eq!(nodes.len(), 3);
         assert_eq!(forks, 1);
         let branch_rebuilds = state.branch_map_cache_rebuilds();
@@ -8637,7 +8608,7 @@ mod tests {
                 text_delta: format!("word{i} "),
                 reasoning_delta: None,
             });
-            let _ = state.cached_branch_map(40);
+            let _ = state.cached_branch_map();
             let _ = state.active_path_usage_and_cost();
         }
         assert_eq!(
@@ -8670,15 +8641,21 @@ mod tests {
         assert_eq!(usage.output_tokens, 250);
         assert!(cost > 0.0);
 
-        let (nodes_after, forks_after) = state.cached_branch_map(40);
+        let (nodes_after, forks_after) = state.cached_branch_map();
         assert_eq!(nodes_after.len(), 3);
         assert_eq!(forks_after, 1);
         assert_eq!(state.branch_map_cache_rebuilds(), branch_rebuilds + 1);
         assert!(
             nodes_after
                 .iter()
-                .any(|n| n.message_id == a2_id && n.preview.starts_with("word0"))
+                .any(|row| row.message_id == a2_id && row.is_active_leaf)
         );
+        let finished = state
+            .active_tree
+            .as_ref()
+            .and_then(|tree| tree.get(a2_id))
+            .expect("finished message");
+        assert!(finished.preview_line(64).starts_with("word0"));
     }
 
     #[test]

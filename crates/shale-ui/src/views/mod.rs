@@ -16,7 +16,7 @@ mod titlebar;
 mod toast;
 pub mod tool_output_preview;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,7 +29,7 @@ use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
     ListAlignment, ListOffset, ListState, ParentElement as _, Pixels, Render, ScrollHandle,
-    Styled as _, Subscription, Task, Window, div, point, prelude::*, px,
+    Styled as _, Subscription, Task, UniformListScrollHandle, Window, div, point, prelude::*, px,
 };
 use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
@@ -138,6 +138,9 @@ pub struct ShaleRootView {
     pane_cycle_index: usize,
     pub(crate) sidebar_list_state: ListState,
     pub(crate) sidebar_list_sync_key: SidebarListSyncKey,
+    pub(crate) branch_map_scroll: UniformListScrollHandle,
+    /// Leaf (and row density) the branch map was last scrolled to; see `sync_branch_map_scroll`.
+    pub(crate) branch_map_scroll_anchor: Cell<Option<(MessageId, bool)>>,
     pub(crate) scroller: Entity<MessageScrollerState>,
     pub(crate) arena_scroll_handles: Vec<ScrollHandle>,
     arena_last_offsets: Vec<f32>,
@@ -940,6 +943,8 @@ impl ShaleRootView {
             pane_cycle_index: 0,
             sidebar_list_state,
             sidebar_list_sync_key: SidebarListSyncKey::default(),
+            branch_map_scroll: UniformListScrollHandle::new(),
+            branch_map_scroll_anchor: Cell::new(None),
             scroller,
             arena_scroll_handles,
             arena_last_offsets,
