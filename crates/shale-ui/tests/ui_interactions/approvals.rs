@@ -407,6 +407,8 @@ fn approval_shortcuts_answer_from_an_empty_composer(cx: &mut TestAppContext) {
             cmds.lock().unwrap().clear();
 
             window.press(&mod_shortcut(key), cx);
+            // All windows share the repeat guard, so end this press before the next window.
+            set_shortcut_modifier(false, window, cx);
         })
         .unwrap();
 
@@ -1030,4 +1032,92 @@ fn unsent_draft_turns_the_shortcuts_off_outside_the_composer(cx: &mut TestAppCon
     press_or_release_modifier(true, handle.into(), cx);
     press_mod_enter(handle.into(), cx);
     assert!(answered_tool_call(&cmds));
+}
+
+#[gpui_kit::test]
+fn repeating_the_key_that_opened_a_window_does_not_approve_the_call_there(cx: &mut TestAppContext) {
+    let (handle, view, cmds) = mount_window(cx, pending_approval_state(json!({"cmd": "ls -la"})));
+    let requested = Arc::new(Mutex::new(None));
+    let request_sink = Arc::clone(&requested);
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_new_window_callback(Arc::new(move |conversation_id| {
+                *request_sink.lock().unwrap() = conversation_id;
+            }));
+            view.open_command_palette(window, cx);
+            let input = view.palette_input().clone();
+            input.update(cx, |input, cx| {
+                input.set_value("Open in New Window", window, cx);
+            });
+            view.state_mut().command_palette_query = "Open in New Window".into();
+        });
+    })
+    .unwrap();
+    press_or_release_modifier(true, handle.into(), cx);
+    press_mod_enter(handle.into(), cx);
+    let conversation_id = requested.lock().unwrap().take();
+    assert!(
+        conversation_id.is_some(),
+        "the palette entry must ask for a window"
+    );
+
+    // The new window shows the same chat, with the call still waiting, while the key is held.
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = view.read_with(cx, |view, _| view.state().active_tree.clone());
+    let (new_handle, new_view, new_cmds) = mount_window(cx, state);
+    new_view.read_with(cx, |view, _| {
+        assert!(view.state().has_active_pending_approval());
+    });
+    press_mod_enter(new_handle.into(), cx);
+    press_mod_enter(new_handle.into(), cx);
+    assert!(!answered_tool_call(&new_cmds));
+    assert!(!answered_tool_call(&cmds));
+
+    // The new window hears the release, and the next press is a deliberate answer.
+    press_or_release_modifier(false, new_handle.into(), cx);
+    press_or_release_modifier(true, new_handle.into(), cx);
+    press_mod_enter(new_handle.into(), cx);
+    assert!(answered_tool_call(&new_cmds));
+}
+
+#[gpui_kit::test]
+fn a_key_without_the_modifier_ends_an_approval_press(cx: &mut TestAppContext) {
+    let (handle, _view, cmds) = mount_window(cx, pending_approval_state(json!({"cmd": "ls -la"})));
+    // An input tool may post keys without any modifier events, as `press` does here.
+    press_mod_enter(handle.into(), cx);
+    assert!(answered_tool_call(&cmds));
+    cmds.lock().unwrap().clear();
+
+    let (handle, _view, cmds) = mount_window(cx, pending_approval_state(json!({"cmd": "ls -la"})));
+    press_mod_enter(handle.into(), cx);
+    assert!(!answered_tool_call(&cmds));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press("f13", cx);
+    })
+    .unwrap();
+    press_mod_enter(handle.into(), cx);
+    assert!(answered_tool_call(&cmds));
+}
+
+#[gpui_kit::test]
+fn shortcuts_off_note_keeps_its_width_beside_a_long_tool_name(cx: &mut TestAppContext) {
+    let state = pending_approval_named(
+        "filesystem-server-with-a-long-name",
+        "read_every_file_in_the_workspace_recursively",
+        json!({"path": "."}),
+    );
+    let (handle, view, _cmds) = mount_window_with_size(cx, state, size(px(900.), px(700.)));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let approve_before = window.find("mcp-approve-btn").bounds();
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |input, cx| input.set_value("Draft", window, cx));
+        window.render_frame(cx);
+        let note = window.find("mcp-shortcuts-off-note");
+        assert_eq!(note.label(), Some("Shortcuts off: unsent draft"));
+        assert!(note.bounds().size.width >= px(170.));
+        assert_eq!(window.find("mcp-approve-btn").bounds(), approve_before);
+    })
+    .unwrap();
 }

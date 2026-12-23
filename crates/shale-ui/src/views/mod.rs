@@ -129,6 +129,39 @@ pub(crate) struct ActivePromptVarFill {
     pub(crate) inputs: Vec<Entity<InputState>>,
 }
 
+/// Decides which press of an approve or deny key may answer a tool call.
+///
+/// Only the first press after the shortcut modifier goes down may answer one. A key that is held
+/// or tapped again could otherwise answer a call that appeared after the press began, for example
+/// the next call in the same reply, or a call that waited under an overlay that this press closed.
+/// `KeyDownEvent::is_held` cannot tell, because it is always `false` on X11.
+///
+/// All windows share one guard, because a press can also open or activate another window, and the
+/// next press or key repeat then arrives there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ApprovalKeyGuard {
+    /// Whether an approve or deny key was pressed since the shortcut modifier went down.
+    used_since_modifier_press: bool,
+    /// Whether the key press being handled repeats an earlier one with the modifier still down.
+    press_is_repeat: bool,
+}
+
+impl gpui_kit::Global for ApprovalKeyGuard {}
+
+impl ApprovalKeyGuard {
+    fn current(cx: &App) -> Self {
+        cx.try_global::<Self>().copied().unwrap_or_default()
+    }
+
+    /// Replaces the shared guard. Setting a global redraws every window, so an unchanged guard is
+    /// left alone.
+    fn store(self, cx: &mut App) {
+        if Self::current(cx) != self {
+            cx.set_global(self);
+        }
+    }
+}
+
 /// Root GPUI workspace view.
 pub struct ShaleRootView {
     pub state: ShaleUiState,
@@ -154,11 +187,6 @@ pub struct ShaleRootView {
     /// Whether the composer held a draft at any time since the last modifier key change. See
     /// [`Self::approval_shortcut_applies`].
     composer_had_draft_since_modifier_change: bool,
-    /// Whether an approve or deny key was pressed since the shortcut modifier went down. See
-    /// [`Self::track_approval_key_press`].
-    approval_key_used_since_modifier_press: bool,
-    /// Whether the key press being handled repeats an earlier one with the modifier still down.
-    approval_key_press_is_repeat: bool,
     /// Focus target for the parts of the composer that are not focusable themselves, so that
     /// clicking one does not count as leaving the composer.
     pub(crate) composer_area_focus: FocusHandle,
@@ -959,13 +987,15 @@ impl ShaleRootView {
                 });
             }
         }));
-        // The modifier can be released while another window is active, which this window never
+        // The modifier can be released while another application is active, which no Shale window
         // hears about.
-        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+        subscriptions.push(cx.observe_window_activation(window, |_, window, cx| {
             if !window.modifiers().secondary(cx) {
-                this.rearm_approval_keys();
+                ApprovalKeyGuard::default().store(cx);
             }
         }));
+        // The hints on the approval card depend on the guard, which any window can change.
+        subscriptions.push(cx.observe_global::<ApprovalKeyGuard>(|_, cx| cx.notify()));
 
         focus_handle.focus(window, cx);
 
@@ -992,8 +1022,6 @@ impl ShaleRootView {
             rename_input,
             composer_input,
             composer_had_draft_since_modifier_change: false,
-            approval_key_used_since_modifier_press: false,
-            approval_key_press_is_repeat: false,
             composer_area_focus: cx.focus_handle(),
             approval_hints_visible: false,
             active_prompt_vars: None,
@@ -5638,34 +5666,30 @@ impl ShaleRootView {
                 .any(|context| context.contains("Input"))
     }
 
-    /// Records a press of an approve or deny key, whatever that press goes on to do.
-    ///
-    /// Only the first press after the shortcut modifier goes down may answer a tool call. A key
-    /// that is held or tapped again could otherwise answer a call that appeared after the press
-    /// began, for example the next call in the same reply, or a call that waited under an overlay
-    /// that this press closed. `KeyDownEvent::is_held` cannot tell, because it is always `false`
-    /// on X11.
-    fn track_approval_key_press(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) {
-        let is_approval_key = keystroke.modifiers.secondary(cx)
-            && matches!(keystroke.key.as_str(), "enter" | "backspace");
-        self.approval_key_press_is_repeat =
-            is_approval_key && self.approval_key_used_since_modifier_press;
-        if is_approval_key && !self.approval_key_used_since_modifier_press {
-            self.approval_key_used_since_modifier_press = true;
-            // The hints on the approval card depend on this flag.
-            cx.notify();
-        }
-    }
-
-    fn rearm_approval_keys(&mut self) {
-        self.approval_key_used_since_modifier_press = false;
-        self.approval_key_press_is_repeat = false;
+    /// Records a press of an approve or deny key, whatever that press goes on to do. See
+    /// [`ApprovalKeyGuard`].
+    fn track_approval_key_press(&self, keystroke: &Keystroke, cx: &mut Context<Self>) {
+        let guard = if !keystroke.modifiers.secondary(cx) {
+            // The modifier is up. Input tools can post keys without separate modifier events, so
+            // this may be the only sign of its release.
+            ApprovalKeyGuard::default()
+        } else {
+            let used_before = ApprovalKeyGuard::current(cx).used_since_modifier_press;
+            let is_approval_key = matches!(keystroke.key.as_str(), "enter" | "backspace");
+            ApprovalKeyGuard {
+                used_since_modifier_press: used_before || is_approval_key,
+                press_is_repeat: used_before && is_approval_key,
+            }
+        };
+        guard.store(cx);
     }
 
     /// Returns `true` when the approve or deny key that is being handled may answer the pending
     /// tool call. Otherwise the key goes on to its usual command.
     fn approval_key_answers(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
-        if !self.approval_key_press_is_repeat && self.approval_shortcut_applies(window, cx) {
+        if !ApprovalKeyGuard::current(cx).press_is_repeat
+            && self.approval_shortcut_applies(window, cx)
+        {
             return true;
         }
         // The composer may consume this key and end up empty without a text change event, for
@@ -5686,7 +5710,7 @@ impl ShaleRootView {
         // With no modifier held, the shortcut starts with a modifier press, which resets the
         // flags. Only a modifier that is already down keeps the keys blocked.
         if window.modifiers().modified()
-            && (self.approval_key_used_since_modifier_press
+            && (ApprovalKeyGuard::current(cx).used_since_modifier_press
                 || !self.approval_shortcut_applies(window, cx))
         {
             return false;
@@ -5848,7 +5872,7 @@ impl Render for ShaleRootView {
             .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
                 // Other modifiers may change while the key itself is still held down.
                 if !event.modifiers.secondary(cx) {
-                    this.rearm_approval_keys();
+                    ApprovalKeyGuard::default().store(cx);
                 }
                 this.composer_had_draft_since_modifier_change = this.composer_holds_draft(cx);
                 if this.state.has_active_pending_approval() {

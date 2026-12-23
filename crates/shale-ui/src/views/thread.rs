@@ -1539,6 +1539,8 @@ fn render_citation_location(cite: &KnowledgeCitation) -> Div {
 
 /// Shown on the approval card in place of the key hints while the composer holds a draft.
 const SHORTCUTS_OFF_NOTE: &str = "Shortcuts off: unsent draft";
+/// Room for [`SHORTCUTS_OFF_NOTE`] at its 11px text size.
+const SHORTCUTS_OFF_NOTE_MIN_WIDTH: f32 = 170.;
 
 #[allow(clippy::too_many_arguments)]
 fn render_tool_call_card(
@@ -1895,20 +1897,26 @@ fn render_tool_call_card(
                                 });
                             }),
                     )
-                    // Always present and only as wide as the free space, so that the text can come
-                    // and go without moving the buttons or changing the height of the row.
+                    // Always present and equally wide with and without the text, so that the text
+                    // can come and go without moving the buttons or changing the height of the
+                    // row. If the row is too narrow for it, the row wraps in both cases.
                     .child(
                         div()
                             .id("mcp-shortcuts-off-note")
                             .test_support()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(if is_primary_pending {
+                                SHORTCUTS_OFF_NOTE_MIN_WIDTH
+                            } else {
+                                0.
+                            }))
                             .truncate()
                             .text_right()
                             .text_size(px(11.))
                             .text_color(p.tertiary)
                             .when(draft_blocks_shortcuts, |this| {
                                 this.aria_label(SHORTCUTS_OFF_NOTE)
+                                    .tooltip(text_tooltip(SHORTCUTS_OFF_NOTE))
                                     .child(SHORTCUTS_OFF_NOTE)
                             }),
                     )
