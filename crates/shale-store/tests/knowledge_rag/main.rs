@@ -24,6 +24,7 @@ mod conversation_folders;
 mod indexing_and_search;
 mod pdf_extraction;
 mod scale_and_edge_cases;
+mod unicode_file_names;
 
 fn mem_store() -> Store {
     Store::open_in_memory(Arc::new(MemorySecretStore::new())).expect("in-memory store")

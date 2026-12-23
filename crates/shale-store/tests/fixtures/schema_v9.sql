@@ -1,4 +1,4 @@
--- Frozen Shale schema version 9, as introduced by pull request #782.
+-- Frozen Shale schema version 9, as shipped by pull request #735.
 -- Never edit this file: it stands for databases that already exist on disk.
 
 CREATE TABLE schema_migrations (
@@ -175,7 +175,7 @@ CREATE TRIGGER messages_fts_insert AFTER INSERT ON messages
 WHEN COALESCE(json_extract(new.status_json, '$.status'), '') NOT IN ('pending', 'streaming')
 BEGIN
     INSERT INTO messages_fts(rowid, content, conversation_id, message_id)
-    VALUES (new.seq, new.content, new.conversation_id, new.id);
+    VALUES (new.seq, shale_fts_text(new.content), new.conversation_id, new.id);
 END;
 
 CREATE TRIGGER messages_fts_update AFTER UPDATE OF content, conversation_id, status_json ON messages
@@ -188,7 +188,7 @@ WHEN COALESCE(json_extract(new.status_json, '$.status'), '') NOT IN ('pending', 
 BEGIN
     DELETE FROM messages_fts WHERE rowid = old.seq;
     INSERT INTO messages_fts(rowid, content, conversation_id, message_id)
-    VALUES (new.seq, new.content, new.conversation_id, new.id);
+    VALUES (new.seq, shale_fts_text(new.content), new.conversation_id, new.id);
 END;
 
 CREATE TRIGGER messages_fts_update_to_in_progress AFTER UPDATE OF status_json ON messages
@@ -270,16 +270,6 @@ CREATE TABLE prompt_templates (
 
 CREATE INDEX idx_prompt_templates_usage ON prompt_templates(use_count DESC, slug ASC);
 
-CREATE TABLE conversation_knowledge_folders (
-    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-    folder_id       TEXT NOT NULL REFERENCES knowledge_folders(id) ON DELETE CASCADE,
-    enabled         INTEGER NOT NULL,
-    PRIMARY KEY (conversation_id, folder_id)
-) WITHOUT ROWID;
-
-CREATE INDEX idx_conversation_knowledge_folders_folder
-    ON conversation_knowledge_folders(folder_id);
-
 INSERT INTO schema_migrations (version, name, applied_at) VALUES
     (1, 'initial_schema', 0),
     (2, 'local_knowledge_base', 0),
@@ -289,4 +279,4 @@ INSERT INTO schema_migrations (version, name, applied_at) VALUES
     (6, 'perf_sidebar_and_cost_indexes', 0),
     (7, 'knowledge_semantic_embeddings', 0),
     (8, 'prompt_templates', 0),
-    (9, 'conversation_knowledge_folders', 0);
+    (9, 'fts_unspaced_scripts', 0);

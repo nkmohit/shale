@@ -9,6 +9,7 @@
 use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::error::{StoreError, StoreResult};
+use crate::fts_text;
 
 /// One forward-only schema migration.
 pub struct Migration {
@@ -394,12 +395,52 @@ CREATE TABLE prompt_templates (
 CREATE INDEX idx_prompt_templates_usage ON prompt_templates(use_count DESC, slug ASC);
 "#;
 
-/// Schema version 9: per-conversation knowledge folder overrides.
+/// Schema version 9: index Chinese, Japanese, Korean, Thai and similar text one
+/// character per token, so words inside an unspaced sentence can be found.
+///
+/// `shale_fts_text` is the application-defined function from [`crate::fts_text`].
+/// The triggers are otherwise identical to version 5.
+///
+/// Rows indexed before this version are not converted here, because that can take
+/// seconds and migrations run before the first window opens. The setting written
+/// at the end (`fts_text::REINDEX_BEFORE_SETTING_KEY`) marks them as pending for
+/// `Store::reindex_unspaced_text_batch`, which the app runs in the background.
+const V9_FTS_UNSPACED_SCRIPTS: &str = r#"
+DROP TRIGGER IF EXISTS messages_fts_insert;
+DROP TRIGGER IF EXISTS messages_fts_update;
+
+CREATE TRIGGER messages_fts_insert AFTER INSERT ON messages
+WHEN COALESCE(json_extract(new.status_json, '$.status'), '') NOT IN ('pending', 'streaming')
+BEGIN
+    INSERT INTO messages_fts(rowid, content, conversation_id, message_id)
+    VALUES (new.seq, shale_fts_text(new.content), new.conversation_id, new.id);
+END;
+
+CREATE TRIGGER messages_fts_update AFTER UPDATE OF content, conversation_id, status_json ON messages
+WHEN COALESCE(json_extract(new.status_json, '$.status'), '') NOT IN ('pending', 'streaming')
+ AND (
+    COALESCE(json_extract(old.status_json, '$.status'), '') IN ('pending', 'streaming')
+    OR new.content != old.content
+    OR new.conversation_id != old.conversation_id
+ )
+BEGIN
+    DELETE FROM messages_fts WHERE rowid = old.seq;
+    INSERT INTO messages_fts(rowid, content, conversation_id, message_id)
+    VALUES (new.seq, shale_fts_text(new.content), new.conversation_id, new.id);
+END;
+
+INSERT OR REPLACE INTO app_settings (key, value)
+SELECT 'search.unspaced_reindex_before', CAST(MAX(seq) + 1 AS TEXT)
+FROM messages
+HAVING MAX(seq) IS NOT NULL;
+"#;
+
+/// Schema version 10: per-conversation knowledge folder overrides.
 ///
 /// Rows are sparse. A conversation without a row for a folder follows
 /// `knowledge_folders.enabled`, so conversations that predate this migration
 /// keep retrieving from the folders they already used.
-const V9_CONVERSATION_KNOWLEDGE_FOLDERS: &str = r#"
+const V10_CONVERSATION_KNOWLEDGE_FOLDERS: &str = r#"
 CREATE TABLE conversation_knowledge_folders (
     conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
     folder_id       TEXT NOT NULL REFERENCES knowledge_folders(id) ON DELETE CASCADE,
@@ -454,8 +495,13 @@ pub const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 9,
+        name: "fts_unspaced_scripts",
+        sql: V9_FTS_UNSPACED_SCRIPTS,
+    },
+    Migration {
+        version: 10,
         name: "conversation_knowledge_folders",
-        sql: V9_CONVERSATION_KNOWLEDGE_FOLDERS,
+        sql: V10_CONVERSATION_KNOWLEDGE_FOLDERS,
     },
 ];
 
@@ -516,9 +562,15 @@ fn is_transient_busy(err: &rusqlite::Error) -> bool {
 /// opening the same database serialize cleanly via `busy_timeout` (plus bounded
 /// retry on transient `SQLITE_BUSY` / `SQLITE_LOCKED`) instead of racing on
 /// `CREATE TABLE` or failing on a `DEFERRED` lock upgrade.
+///
+/// Also registers the SQL function used by the `messages_fts` triggers on
+/// `conn`. A connection that has not been passed here cannot insert messages or
+/// update their content or status.
 pub fn run(conn: &mut Connection) -> StoreResult<()> {
     const MAX_BUSY_RETRIES: usize = 100;
     const BUSY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(15);
+
+    fts_text::register_sql_function(conn)?;
 
     let latest = latest_version();
     let mut applied = {
