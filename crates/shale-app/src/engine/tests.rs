@@ -3,7 +3,7 @@ use super::conversations::{
     handle_create_conversation, handle_fork_conversation, handle_select_conversation,
     handle_switch_branch,
 };
-use super::import_export::{handle_import_external_config, resolve_export_path};
+use super::import_export::resolve_export_path;
 use super::mcp::{
     handle_save_mcp_server, handle_set_tool_always_allow, reconcile_saved_always_allow,
     saved_grant_fingerprint, settle_saved_always_allow_for_tool,
