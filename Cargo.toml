@@ -9,6 +9,7 @@ members = [
     "crates/shale-app",
     "crates/shale-bench",
 ]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"

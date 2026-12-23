@@ -1062,10 +1062,15 @@ impl ShaleRootView {
                     s.scroll_to_end(cx);
                 }
             });
-        } else if let Some(row_ix) = effect.remeasure_row {
-            self.scroller.update(cx, |s, cx| {
-                s.remeasure_items(row_ix..row_ix + 1, cx);
-            });
+        } else {
+            let remeasure_rows = effect.remeasure_rows();
+            if !remeasure_rows.is_empty() {
+                self.scroller.update(cx, |s, cx| {
+                    for row_ix in remeasure_rows {
+                        s.remeasure_items(row_ix..row_ix + 1, cx);
+                    }
+                });
+            }
         }
         if let Some(theme) = effect.imported_theme {
             apply_shale_theme_with_typography(
@@ -3883,14 +3888,7 @@ impl ShaleRootView {
                 preset_id: self.state.active_preset_id,
             });
         } else {
-            self.emit_command(AppCommand::PromoteQuickAsk {
-                prompt,
-                response,
-                provider,
-                model_id,
-                usage,
-                latency,
-            });
+            self.emit_promote_to_chat(prompt, response, provider, model_id, usage, latency);
         }
 
         if self.state.standalone_quick_ask {
@@ -3900,6 +3898,37 @@ impl ShaleRootView {
             self.focus_handle.focus(window, cx);
         }
         cx.notify();
+    }
+
+    /// Allocates a `ConversationId` for a promoted Quick Ask or Arena exchange and
+    /// registers it in `pending_conversation_id` on the initiating window so the
+    /// multi-window `ConversationLoaded` filter switches this window directly to
+    /// the promoted thread while leaving other windows on their own selections.
+    pub(crate) fn emit_promote_to_chat(
+        &mut self,
+        prompt: String,
+        response: String,
+        provider: ProviderKind,
+        model_id: String,
+        usage: Option<shale_core::TokenUsage>,
+        latency: Option<shale_core::ResponseLatency>,
+    ) -> ConversationId {
+        let conversation_id = ConversationId::new();
+        if !self.state.standalone_quick_ask {
+            self.state.pending_conversation_id = Some(conversation_id);
+            self.state.highlighted_message_id = None;
+            self.active_prompt_vars = None;
+        }
+        self.emit_command(AppCommand::PromoteQuickAsk {
+            conversation_id: Some(conversation_id),
+            prompt,
+            response,
+            provider,
+            model_id,
+            usage,
+            latency,
+        });
+        conversation_id
     }
 
     /// Transfers Quick Ask's prompt into the Arena composer and opens Arena mode (#29).

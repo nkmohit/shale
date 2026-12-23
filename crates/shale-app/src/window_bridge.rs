@@ -11,7 +11,7 @@ use shale_app::cli::{
     DbRecoveryNotice, adjust_event_for_secret_status, integrity_check_notification,
     secret_store_status_event,
 };
-use shale_app::{HotkeyEvent, hotkey_event_to_core_event};
+use shale_app::{DeferredHotkeyDaemon, HotkeyEvent, hotkey_event_to_core_event};
 use shale_core::{AppCommand, ConversationId, CoreEvent, NotificationLevel, WindowId};
 use shale_store::Store;
 use shale_store::secrets::{
@@ -54,6 +54,9 @@ pub(crate) struct PrimaryWindowBridgeConfig {
     pub(crate) on_new_window: NewWindowCallback,
     pub(crate) event_rx: mpsc::UnboundedReceiver<CoreEvent>,
     pub(crate) hotkey_rx: mpsc::UnboundedReceiver<HotkeyEvent>,
+    /// Optional main-thread hotkey starter scheduled after the first frame
+    /// (populated on macOS where Carbon HIToolbox APIs are main-thread-only).
+    pub(crate) deferred_hotkey_inline: Option<Arc<DeferredHotkeyDaemon>>,
     pub(crate) deferred_secrets: Arc<DeferredSecretStore>,
     pub(crate) rss_atomic: Arc<AtomicU64>,
     pub(crate) integrity_store: Weak<Store>,
@@ -301,6 +304,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         on_new_window,
         mut event_rx,
         mut hotkey_rx,
+        deferred_hotkey_inline,
         deferred_secrets,
         rss_atomic,
         integrity_store,
@@ -341,6 +345,14 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
                         "failed to write SHALE_BENCH_READY_FILE sentinel"
                     );
                 }
+            });
+        }
+        if let Some(hotkey_starter) = deferred_hotkey_inline {
+            window.on_next_frame(move |_window, app| {
+                app.spawn(async move |_cx| {
+                    let _outcome = hotkey_starter.start_default_inline();
+                })
+                .detach();
             });
         }
         view

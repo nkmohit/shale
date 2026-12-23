@@ -433,6 +433,212 @@ fn headless_ui_gates_measure_scroll_token_and_keystroke_and_enforce_p95() {
     }
 }
 
+#[cfg(target_os = "windows")]
+const MOCK_APP_STARTUP_TIMEOUT_MS: u64 = 20_000;
+#[cfg(not(target_os = "windows"))]
+const MOCK_APP_STARTUP_TIMEOUT_MS: u64 = 5_000;
+
+const FLAKY_MOCK_COUNTER_FILENAME: &str = "run_count.txt";
+
+fn windows_ready_mock_cmd_script() -> &'static str {
+    "@echo off\r\n\
+     if defined SHALE_BENCH_READY_FILE echo ready>\"%SHALE_BENCH_READY_FILE%\"\r\n\
+     ping -n 31 127.0.0.1 >nul\r\n"
+}
+
+fn windows_flaky_mock_cmd_script() -> &'static str {
+    "@echo off\r\n\
+     if exist \"%~dp0run_count.txt\" goto crash_after_ready\r\n\
+     echo seen>\"%~dp0run_count.txt\"\r\n\
+     if defined SHALE_BENCH_READY_FILE echo ready>\"%SHALE_BENCH_READY_FILE%\"\r\n\
+     ping -n 31 127.0.0.1 >nul\r\n\
+     exit /b 0\r\n\
+     :crash_after_ready\r\n\
+     if defined SHALE_BENCH_READY_FILE echo ready>\"%SHALE_BENCH_READY_FILE%\"\r\n\
+     exit /b 0\r\n"
+}
+
+#[cfg(target_os = "windows")]
+fn windows_cmd_exe() -> PathBuf {
+    std::env::var_os("ComSpec")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from("cmd.exe"))
+}
+
+fn write_partial_crash_mock(dir: &std::path::Path) -> (PathBuf, Vec<String>, PathBuf) {
+    let counter_file = dir.join(FLAKY_MOCK_COUNTER_FILENAME);
+
+    #[cfg(not(target_os = "windows"))]
+    let (binary, extra_args) = {
+        let script = dir.join("mock_flaky.py");
+        fs::write(
+            &script,
+            r#"import os, sys, time
+counter_path = sys.argv[1]
+count = 0
+if os.path.exists(counter_path):
+    with open(counter_path, "r", encoding="utf-8") as f:
+        count = int(f.read().strip() or "0")
+count += 1
+with open(counter_path, "w", encoding="utf-8") as f:
+    f.write(str(count))
+rf = os.environ.get("SHALE_BENCH_READY_FILE")
+if rf:
+    with open(rf, "w", encoding="utf-8") as f:
+        f.write("ready\n")
+if count == 1:
+    time.sleep(10)
+"#,
+        )
+        .expect("write mock flaky script");
+        (
+            PathBuf::from("python3"),
+            vec![
+                script.to_string_lossy().into_owned(),
+                counter_file.to_string_lossy().into_owned(),
+            ],
+        )
+    };
+
+    #[cfg(target_os = "windows")]
+    let (binary, extra_args) = {
+        let script = dir.join("mock_flaky.cmd");
+        fs::write(&script, windows_flaky_mock_cmd_script()).expect("write mock flaky cmd script");
+        (
+            windows_cmd_exe(),
+            vec![
+                "/D".to_owned(),
+                "/C".to_owned(),
+                script.to_string_lossy().into_owned(),
+            ],
+        )
+    };
+
+    (binary, extra_args, counter_file)
+}
+
+fn assert_partial_crash_after_ready_in_dir(mock_dir: &std::path::Path) {
+    let (binary, extra_args, counter_file) = write_partial_crash_mock(mock_dir);
+
+    let opts = AppRuntimeGateOptions {
+        runs: 2,
+        settle_ms: 250,
+        idle_cpu_window_ms: 250,
+        startup_timeout_ms: MOCK_APP_STARTUP_TIMEOUT_MS,
+        pass_db_flag: false,
+        extra_args: extra_args.clone(),
+        software_rasterizer: true,
+    };
+
+    let budgets = CiBudgets {
+        cold_start_headless_p50_ms: MOCK_APP_STARTUP_TIMEOUT_MS as f64,
+        idle_rss_headless_p50_mib: 4_096.0,
+        idle_cpu_p50_pct: 100.0,
+        idle_cpu_p95_pct: 100.0,
+        ..Default::default()
+    };
+
+    let gates =
+        bench_app_runtime_gates_with_binary(&binary, &opts, &budgets, &DesktopBudgets::default())
+            .expect("run app runtime gates with partial-crash mock binary");
+    assert!(
+        counter_file.is_file(),
+        "first run must create sibling marker file at {}",
+        counter_file.display()
+    );
+    assert_eq!(gates.len(), 3);
+    assert_eq!(
+        gates[0].status,
+        GateStatus::Pass,
+        "Gate 9a should pass when all runs reached SHALE_BENCH_READY_FILE: {}",
+        gates[0].notes
+    );
+    assert_eq!(
+        gates[0].stats.expect("Gate 9a stats").count,
+        2,
+        "Gate 9a must record both startup samples: {}",
+        gates[0].notes
+    );
+    assert_eq!(
+        gates[1].status,
+        GateStatus::Fail,
+        "Gate 9b must FAIL when only 1/2 runs survived settle window: {}",
+        gates[1].notes
+    );
+    assert_eq!(
+        gates[1].stats.expect("Gate 9b stats").count,
+        1,
+        "Gate 9b must record only 1 surviving sample: {}",
+        gates[1].notes
+    );
+    assert!(
+        gates[1].notes.contains("1/2"),
+        "Gate 9b notes must report 1/2 surviving runs: {}",
+        gates[1].notes
+    );
+    assert_eq!(
+        gates[2].status,
+        GateStatus::Fail,
+        "Gate 9c must FAIL when only 1/2 runs survived idle CPU window: {}",
+        gates[2].notes
+    );
+    assert_eq!(
+        gates[2].stats.expect("Gate 9c stats").count,
+        1,
+        "Gate 9c must record only 1 surviving sample: {}",
+        gates[2].notes
+    );
+    assert!(
+        gates[2].notes.contains("1/2"),
+        "Gate 9c notes must report 1/2 surviving runs: {}",
+        gates[2].notes
+    );
+
+    // Directly verify that once the sibling marker exists, a subsequent run writes
+    // SHALE_BENCH_READY_FILE and exits immediately instead of entering the keep-alive sleep.
+    let ready_file = mock_dir.join("ready_after_marker.flag");
+    let mut child = std::process::Command::new(&binary)
+        .args(&extra_args)
+        .env("SHALE_BENCH_READY_FILE", &ready_file)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn second mock run after marker exists");
+
+    #[cfg(target_os = "windows")]
+    let immediate_exit_budget = Duration::from_secs(15);
+    #[cfg(not(target_os = "windows"))]
+    let immediate_exit_budget = Duration::from_secs(5);
+
+    let t0 = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll mock child exit") {
+            break status;
+        }
+        if t0.elapsed() >= immediate_exit_budget {
+            shale_bench::terminate_process_tree(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "mock did not exit immediately after readiness when marker {} existed (exceeded {:.1}s)",
+                counter_file.display(),
+                immediate_exit_budget.as_secs_f64()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        status.success(),
+        "second mock run should exit cleanly after readiness, got status {status}"
+    );
+    assert!(
+        ready_file.is_file(),
+        "second mock run must still write SHALE_BENCH_READY_FILE before exiting"
+    );
+}
+
 #[test]
 fn app_runtime_gates_measure_cold_start_idle_rss_and_idle_cpu_with_mock_binary() {
     let dir = TempDir::new().expect("tempdir");
@@ -459,22 +665,13 @@ time.sleep(10)
 
     #[cfg(target_os = "windows")]
     let (binary, extra_args) = {
-        let script = dir.path().join("mock_shale.ps1");
-        fs::write(
-            &script,
-            "if ($env:SHALE_BENCH_READY_FILE) {\n\
-                 Set-Content -Path $env:SHALE_BENCH_READY_FILE -Value 'ready'\n\
-             }\n\
-             Start-Sleep -Seconds 10\n",
-        )
-        .expect("write mock powershell script");
+        let script = dir.path().join("mock_shale.cmd");
+        fs::write(&script, windows_ready_mock_cmd_script()).expect("write mock cmd script");
         (
-            PathBuf::from("powershell"),
+            windows_cmd_exe(),
             vec![
-                "-NoProfile".to_owned(),
-                "-ExecutionPolicy".to_owned(),
-                "Bypass".to_owned(),
-                "-File".to_owned(),
+                "/D".to_owned(),
+                "/C".to_owned(),
                 script.to_string_lossy().into_owned(),
             ],
         )
@@ -484,14 +681,14 @@ time.sleep(10)
         runs: 2,
         settle_ms: 150,
         idle_cpu_window_ms: 350,
-        startup_timeout_ms: 5_000,
+        startup_timeout_ms: MOCK_APP_STARTUP_TIMEOUT_MS,
         pass_db_flag: false,
         extra_args,
         software_rasterizer: true,
     };
 
     let mut budgets = CiBudgets {
-        cold_start_headless_p50_ms: 5_000.0,
+        cold_start_headless_p50_ms: MOCK_APP_STARTUP_TIMEOUT_MS as f64,
         idle_rss_headless_p50_mib: 512.0,
         idle_cpu_p50_pct: 25.0,
         idle_cpu_p95_pct: 50.0,
@@ -651,107 +848,31 @@ fn app_runtime_gates_fail_all_gates_on_startup_timeout_without_sleeping_settle()
 #[test]
 fn app_runtime_gates_fail_9b_and_9c_on_partial_crash_after_ready() {
     let dir = TempDir::new().expect("tempdir");
-    let counter_file = dir.path().join("run_count.txt");
+    assert_partial_crash_after_ready_in_dir(dir.path());
+}
 
-    #[cfg(not(target_os = "windows"))]
-    let (binary, extra_args) = {
-        let script = dir.path().join("mock_flaky.py");
-        fs::write(
-            &script,
-            r#"import os, sys, time
-counter_path = sys.argv[1]
-count = 0
-if os.path.exists(counter_path):
-    with open(counter_path, "r", encoding="utf-8") as f:
-        count = int(f.read().strip() or "0")
-count += 1
-with open(counter_path, "w", encoding="utf-8") as f:
-    f.write(str(count))
-rf = os.environ.get("SHALE_BENCH_READY_FILE")
-if rf:
-    with open(rf, "w", encoding="utf-8") as f:
-        f.write("ready\n")
-if count == 1:
-    time.sleep(10)
-"#,
-        )
-        .expect("write mock flaky script");
-        (
-            PathBuf::from("python3"),
-            vec![
-                script.to_string_lossy().into_owned(),
-                counter_file.to_string_lossy().into_owned(),
-            ],
-        )
-    };
-
-    #[cfg(target_os = "windows")]
-    let (binary, extra_args) = {
-        let script = dir.path().join("mock_flaky.ps1");
-        fs::write(
-            &script,
-            "param([string]$CounterPath)\n\
-             $count = 0\n\
-             if (Test-Path $CounterPath) { $count = [int](Get-Content $CounterPath) }\n\
-             $count = $count + 1\n\
-             Set-Content -Path $CounterPath -Value $count\n\
-             if ($env:SHALE_BENCH_READY_FILE) {\n\
-                 Set-Content -Path $env:SHALE_BENCH_READY_FILE -Value 'ready'\n\
-             }\n\
-             if ($count -eq 1) { Start-Sleep -Seconds 10 }\n",
-        )
-        .expect("write mock flaky ps1");
-        (
-            PathBuf::from("powershell"),
-            vec![
-                "-NoProfile".to_owned(),
-                "-ExecutionPolicy".to_owned(),
-                "Bypass".to_owned(),
-                "-File".to_owned(),
-                script.to_string_lossy().into_owned(),
-                counter_file.to_string_lossy().into_owned(),
-            ],
-        )
-    };
-
-    let opts = AppRuntimeGateOptions {
-        runs: 2,
-        settle_ms: 250,
-        idle_cpu_window_ms: 250,
-        startup_timeout_ms: 5_000,
-        pass_db_flag: false,
-        extra_args,
-        software_rasterizer: true,
-    };
-
-    let budgets = CiBudgets {
-        cold_start_headless_p50_ms: 5_000.0,
-        idle_rss_headless_p50_mib: 4_096.0,
-        idle_cpu_p50_pct: 100.0,
-        idle_cpu_p95_pct: 100.0,
-        ..Default::default()
-    };
-
-    let gates =
-        bench_app_runtime_gates_with_binary(&binary, &opts, &budgets, &DesktopBudgets::default())
-            .expect("run app runtime gates with partial-crash mock binary");
-    assert_eq!(gates.len(), 3);
-    assert_eq!(
-        gates[0].status,
-        GateStatus::Pass,
-        "Gate 9a should pass when all runs reached SHALE_BENCH_READY_FILE: {}",
-        gates[0].notes
+#[test]
+fn app_runtime_gates_partial_crash_mock_handles_non_ascii_directory() {
+    // Windows batch scripts are decoded with the console OEM code page (e.g. CP437),
+    // so they must stay pure ASCII and reference sibling markers via `%~dp0` rather
+    // than embedding UTF-8 directory paths.
+    let ready_cmd = windows_ready_mock_cmd_script();
+    let flaky_cmd = windows_flaky_mock_cmd_script();
+    assert!(
+        ready_cmd.is_ascii(),
+        "Windows ready mock must be pure ASCII"
     );
-    assert_eq!(
-        gates[1].status,
-        GateStatus::Fail,
-        "Gate 9b must FAIL when only 1/2 runs survived settle window: {}",
-        gates[1].notes
+    assert!(
+        flaky_cmd.is_ascii(),
+        "Windows flaky mock must be pure ASCII"
     );
-    assert_eq!(
-        gates[2].status,
-        GateStatus::Fail,
-        "Gate 9c must FAIL when only 1/2 runs survived idle CPU window: {}",
-        gates[2].notes
+    assert!(
+        flaky_cmd.contains(&format!("%~dp0{FLAKY_MOCK_COUNTER_FILENAME}")),
+        "Windows flaky mock must reference sibling marker via %~dp0"
     );
+
+    let dir = TempDir::new().expect("tempdir");
+    let non_ascii_dir = dir.path().join("Tést");
+    fs::create_dir_all(&non_ascii_dir).expect("create non-ASCII mock directory");
+    assert_partial_crash_after_ready_in_dir(&non_ascii_dir);
 }

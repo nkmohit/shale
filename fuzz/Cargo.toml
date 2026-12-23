@@ -1,0 +1,99 @@
+[package]
+name = "shale-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[features]
+# Enabled by default so `cargo +nightly fuzz build` and `cargo +nightly fuzz run`
+# work without extra flags. Pass `--no-default-features` to run the stable-Rust
+# corpus replay and smoke test suite without compiling/linking libFuzzer.
+default = ["libfuzzer"]
+libfuzzer = ["dep:libfuzzer-sys"]
+
+[dependencies]
+libfuzzer-sys = { version = "0.4", optional = true }
+shale-core = { path = "../crates/shale-core" }
+shale-mcp = { path = "../crates/shale-mcp" }
+shale-providers = { path = "../crates/shale-providers" }
+shale-store = { path = "../crates/shale-store", default-features = false }
+tokio = { version = "1", features = ["io-util"] }
+
+[[bin]]
+name = "fuzz_sse"
+path = "fuzz_targets/fuzz_sse.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "fuzz_markdown"
+path = "fuzz_targets/fuzz_markdown.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "fuzz_math"
+path = "fuzz_targets/fuzz_math.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "fuzz_mermaid"
+path = "fuzz_targets/fuzz_mermaid.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "fuzz_pdf"
+path = "fuzz_targets/fuzz_pdf.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "fuzz_importers"
+path = "fuzz_targets/fuzz_importers.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "fuzz_config_import"
+path = "fuzz_targets/fuzz_config_import.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "fuzz_theme_json"
+path = "fuzz_targets/fuzz_theme_json.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "fuzz_mcp_jsonrpc"
+path = "fuzz_targets/fuzz_mcp_jsonrpc.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]

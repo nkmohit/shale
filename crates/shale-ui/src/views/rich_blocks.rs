@@ -5,6 +5,12 @@
 //! math (`$$...$$`, `\[...\]`) and Mermaid diagrams (`flowchart`, `sequenceDiagram`,
 //! `stateDiagram-v2`) using pure-Rust GPUI primitives and `PathBuilder` vectors.
 
+use std::borrow::Borrow;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::sync::Arc;
+
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::text::TextView;
@@ -16,11 +22,11 @@ use gpui_kit::{
 use shale_core::MessageId;
 use shale_core::markdown::{MarkdownBlockKind, RichBlock, split_rich_blocks};
 use shale_core::math::{
-    AccentKind, MathNode, MathSpace, MathStyle, MatrixStyle, find_math_spans, parse_latex_detailed,
-    render_inline_math_unicode,
+    AccentKind, MathNode, MathSpace, MathStyle, MatrixStyle, ParsedMath, find_math_spans,
+    parse_latex_detailed, render_inline_math_unicode,
 };
 use shale_core::mermaid::{
-    DiagramKind, EdgeStyle, FlowDirection, LayoutGraph, LayoutPoint, NodeShape,
+    DiagramKind, EdgeStyle, FlowDirection, LayoutGraph, LayoutPoint, MermaidError, NodeShape,
     parse_and_layout_mermaid,
 };
 
@@ -128,6 +134,395 @@ fn render_plain_markdown(
     }
 }
 
+/// Entries per generation in the LaTeX AST cache (total max entries = `2 * 64 = 128`).
+const MATH_PARSE_CACHE_GEN_CAP: usize = 64;
+/// Maximum input byte length eligible for memoization in the LaTeX AST cache.
+const MAX_CACHED_MATH_BYTES: usize = 16 * 1024;
+
+/// Entries per generation in the Mermaid layout cache (total max entries = `2 * 32 = 64`).
+const MERMAID_LAYOUT_CACHE_GEN_CAP: usize = 32;
+/// Maximum input byte length eligible for memoization in the Mermaid layout cache.
+const MAX_CACHED_MERMAID_BYTES: usize = 32 * 1024;
+
+/// Entries per generation in the inline math cache (total max entries = `2 * 128 = 256`).
+const INLINE_MATH_CACHE_GEN_CAP: usize = 128;
+/// Maximum input byte length eligible for memoization in the inline math cache.
+const MAX_CACHED_INLINE_MATH_BYTES: usize = 16 * 1024;
+
+/// Strictly bounded two-generation cache with `O(1)` average lookup and insertion.
+///
+/// Entries live in `current` until it reaches `gen_cap` or `gen_weight_cap`, at which
+/// point `current` rotates into `previous` (dropping the older `previous` generation).
+/// Hits in `previous` promote back into `current`, retaining hot working sets while
+/// keeping total entry count strictly `<= 2 * gen_cap` and total retained weight
+/// strictly `<= 2 * gen_weight_cap`.
+#[derive(Debug)]
+pub(crate) struct BoundedGenCache<K, V> {
+    gen_cap: usize,
+    gen_weight_cap: usize,
+    current_weight: usize,
+    previous_weight: usize,
+    current: HashMap<K, (V, usize)>,
+    previous: HashMap<K, (V, usize)>,
+}
+
+impl<K, V> BoundedGenCache<K, V> {
+    /// Creates a new cache storing at most `2 * gen_cap` entries across two generations.
+    #[must_use]
+    pub(crate) fn new(gen_cap: usize) -> Self {
+        Self::with_weight_cap(gen_cap, usize::MAX)
+    }
+
+    /// Creates a new cache bounded by both entry count (`<= 2 * gen_cap`) and retained
+    /// weight (`<= 2 * gen_weight_cap`) across two generations.
+    #[must_use]
+    pub(crate) fn with_weight_cap(gen_cap: usize, gen_weight_cap: usize) -> Self {
+        assert!(gen_cap > 0, "BoundedGenCache gen_cap must be non-zero");
+        assert!(
+            gen_weight_cap > 0,
+            "BoundedGenCache gen_weight_cap must be non-zero"
+        );
+        Self {
+            gen_cap,
+            gen_weight_cap,
+            current_weight: 0,
+            previous_weight: 0,
+            current: HashMap::new(),
+            previous: HashMap::new(),
+        }
+    }
+
+    /// Maximum retained weight permitted within a single generation.
+    #[must_use]
+    pub(crate) const fn gen_weight_cap(&self) -> usize {
+        self.gen_weight_cap
+    }
+
+    /// Maximum number of entries retained across both generations.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn max_entries(&self) -> usize {
+        self.gen_cap.saturating_mul(2)
+    }
+
+    /// Maximum total weight retained across both generations.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn max_weight(&self) -> usize {
+        self.gen_weight_cap.saturating_mul(2)
+    }
+
+    /// Current number of cached entries across both generations.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        self.current.len() + self.previous.len()
+    }
+
+    /// Current retained weight across both generations.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn retained_weight(&self) -> usize {
+        self.current_weight.saturating_add(self.previous_weight)
+    }
+
+    /// Drops all cached entries across both generations.
+    pub(crate) fn clear(&mut self) {
+        self.current.clear();
+        self.previous.clear();
+        self.current_weight = 0;
+        self.previous_weight = 0;
+    }
+
+    fn rotate(&mut self) {
+        self.previous = std::mem::take(&mut self.current);
+        self.previous_weight = std::mem::take(&mut self.current_weight);
+    }
+}
+
+impl<K, V> BoundedGenCache<K, V>
+where
+    K: Eq + Hash,
+{
+    /// Looks up `key` without allocating an owned key, promoting hits from `previous`
+    /// into `current` and cloning the cached value (`Arc`/handle refcount bump).
+    pub(crate) fn get_cloned<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: ?Sized + Eq + Hash,
+        V: Clone,
+    {
+        if let Some((value, _)) = self.current.get(key) {
+            return Some(value.clone());
+        }
+        if let Some((owned_key, (value, weight))) = self.previous.remove_entry(key) {
+            self.previous_weight = self.previous_weight.saturating_sub(weight);
+            let out = value.clone();
+            if self.current.len() >= self.gen_cap
+                || self.current_weight.saturating_add(weight) > self.gen_weight_cap
+            {
+                self.rotate();
+            }
+            self.current.insert(owned_key, (value, weight));
+            self.current_weight = self.current_weight.saturating_add(weight);
+            return Some(out);
+        }
+        None
+    }
+
+    /// Inserts `(key, value)` into `current`, rotating generations when `current` is full.
+    pub(crate) fn insert(&mut self, key: K, value: V) {
+        self.insert_weighted(key, value, 0);
+    }
+
+    /// Inserts `(key, value)` with an associated `weight`, rotating generations whenever
+    /// adding the entry would exceed either `gen_cap` or `gen_weight_cap`.
+    ///
+    /// Entries whose individual `weight` exceeds `gen_weight_cap` are not admitted.
+    pub(crate) fn insert_weighted(&mut self, key: K, value: V, weight: usize) {
+        if let Some((_, old_weight)) = self.previous.remove(&key) {
+            self.previous_weight = self.previous_weight.saturating_sub(old_weight);
+        }
+        if let Some((_, old_weight)) = self.current.remove(&key) {
+            self.current_weight = self.current_weight.saturating_sub(old_weight);
+        }
+        if weight > self.gen_weight_cap {
+            return;
+        }
+        if self.current.len() >= self.gen_cap
+            || self.current_weight.saturating_add(weight) > self.gen_weight_cap
+        {
+            self.rotate();
+        }
+        self.current.insert(key, (value, weight));
+        self.current_weight = self.current_weight.saturating_add(weight);
+    }
+}
+
+/// Cached output of [`parse_latex_detailed`] plus its precomputed Unicode label.
+#[derive(Debug, Clone)]
+struct CachedParsedMath {
+    parsed: Arc<ParsedMath>,
+    unicode_label: SharedString,
+}
+
+#[derive(Debug)]
+struct MathParseCache {
+    inner: BoundedGenCache<Box<str>, CachedParsedMath>,
+}
+
+impl Default for MathParseCache {
+    fn default() -> Self {
+        Self {
+            inner: BoundedGenCache::new(MATH_PARSE_CACHE_GEN_CAP),
+        }
+    }
+}
+
+impl MathParseCache {
+    #[cfg(test)]
+    fn with_gen_cap(gen_cap: usize) -> Self {
+        Self {
+            inner: BoundedGenCache::new(gen_cap),
+        }
+    }
+
+    fn get_or_parse_with(
+        &mut self,
+        trimmed: &str,
+        parse: impl FnOnce(&str) -> ParsedMath,
+    ) -> CachedParsedMath {
+        if trimmed.len() > MAX_CACHED_MATH_BYTES {
+            let parsed = parse(trimmed);
+            let unicode_label = SharedString::from(parsed.ast.render_unicode());
+            return CachedParsedMath {
+                parsed: Arc::new(parsed),
+                unicode_label,
+            };
+        }
+        if let Some(hit) = self.inner.get_cloned(trimmed) {
+            return hit;
+        }
+        let parsed = parse(trimmed);
+        let unicode_label = SharedString::from(parsed.ast.render_unicode());
+        let entry = CachedParsedMath {
+            parsed: Arc::new(parsed),
+            unicode_label,
+        };
+        self.inner.insert(trimmed.into(), entry.clone());
+        entry
+    }
+}
+
+#[derive(Debug)]
+struct MermaidLayoutCache {
+    inner: BoundedGenCache<Box<str>, Option<Arc<LayoutGraph>>>,
+}
+
+impl Default for MermaidLayoutCache {
+    fn default() -> Self {
+        Self {
+            inner: BoundedGenCache::new(MERMAID_LAYOUT_CACHE_GEN_CAP),
+        }
+    }
+}
+
+impl MermaidLayoutCache {
+    #[cfg(test)]
+    fn with_gen_cap(gen_cap: usize) -> Self {
+        Self {
+            inner: BoundedGenCache::new(gen_cap),
+        }
+    }
+
+    fn get_or_layout_with(
+        &mut self,
+        trimmed: &str,
+        layout: impl FnOnce(&str) -> Result<LayoutGraph, MermaidError>,
+    ) -> Option<Arc<LayoutGraph>> {
+        if trimmed.len() > MAX_CACHED_MERMAID_BYTES {
+            return layout(trimmed).ok().map(Arc::new);
+        }
+        if let Some(hit) = self.inner.get_cloned(trimmed) {
+            return hit;
+        }
+        let entry = layout(trimmed).ok().map(Arc::new);
+        self.inner.insert(trimmed.into(), entry.clone());
+        entry
+    }
+}
+
+#[derive(Debug)]
+struct InlineMathCache {
+    inner: BoundedGenCache<Box<str>, Option<SharedString>>,
+}
+
+impl Default for InlineMathCache {
+    fn default() -> Self {
+        Self {
+            inner: BoundedGenCache::new(INLINE_MATH_CACHE_GEN_CAP),
+        }
+    }
+}
+
+impl InlineMathCache {
+    #[cfg(test)]
+    fn with_gen_cap(gen_cap: usize) -> Self {
+        Self {
+            inner: BoundedGenCache::new(gen_cap),
+        }
+    }
+
+    fn get_or_render_with(
+        &mut self,
+        raw: &str,
+        render: impl FnOnce(&str) -> Option<SharedString>,
+    ) -> Option<SharedString> {
+        if !may_contain_inline_math(raw) {
+            return None;
+        }
+        if raw.len() > MAX_CACHED_INLINE_MATH_BYTES {
+            return render(raw);
+        }
+        if let Some(hit) = self.inner.get_cloned(raw) {
+            return hit;
+        }
+        let entry = render(raw);
+        self.inner.insert(raw.into(), entry.clone());
+        entry
+    }
+}
+
+thread_local! {
+    static MATH_PARSE_CACHE: RefCell<MathParseCache> = RefCell::new(MathParseCache::default());
+    static MERMAID_LAYOUT_CACHE: RefCell<MermaidLayoutCache> =
+        RefCell::new(MermaidLayoutCache::default());
+    static INLINE_MATH_CACHE: RefCell<InlineMathCache> =
+        RefCell::new(InlineMathCache::default());
+}
+
+fn may_contain_inline_math(text: &str) -> bool {
+    text.contains('$') || text.contains("\\[")
+}
+
+fn render_inline_math_block(raw: &str) -> Option<SharedString> {
+    if find_math_spans(raw).is_empty() {
+        None
+    } else {
+        Some(SharedString::from(render_inline_math_unicode(raw)))
+    }
+}
+
+fn cached_parse_latex_detailed(trimmed: &str) -> CachedParsedMath {
+    MATH_PARSE_CACHE.with(|cache| {
+        if let Ok(mut cache) = cache.try_borrow_mut() {
+            cache.get_or_parse_with(trimmed, parse_latex_detailed)
+        } else {
+            let parsed = parse_latex_detailed(trimmed);
+            let unicode_label = SharedString::from(parsed.ast.render_unicode());
+            CachedParsedMath {
+                parsed: Arc::new(parsed),
+                unicode_label,
+            }
+        }
+    })
+}
+
+fn cached_parse_and_layout_mermaid(trimmed: &str) -> Option<Arc<LayoutGraph>> {
+    MERMAID_LAYOUT_CACHE.with(|cache| {
+        if let Ok(mut cache) = cache.try_borrow_mut() {
+            cache.get_or_layout_with(trimmed, parse_and_layout_mermaid)
+        } else {
+            parse_and_layout_mermaid(trimmed).ok().map(Arc::new)
+        }
+    })
+}
+
+fn cached_inline_math_block(raw: &str) -> Option<SharedString> {
+    if !may_contain_inline_math(raw) {
+        return None;
+    }
+    INLINE_MATH_CACHE.with(|cache| {
+        if let Ok(mut cache) = cache.try_borrow_mut() {
+            cache.get_or_render_with(raw, render_inline_math_block)
+        } else {
+            render_inline_math_block(raw)
+        }
+    })
+}
+
+/// Scans `blocks` once to detect rich cards and pre-resolve inline math for
+/// non-code-fence Markdown blocks, eliminating duplicate `find_math_spans` passes.
+fn analyze_rich_blocks(
+    content: &str,
+    blocks: &[RichBlock],
+    mut resolve_inline: impl FnMut(&str) -> Option<SharedString>,
+) -> (bool, bool, Vec<Option<SharedString>>) {
+    let mut has_rich_card = false;
+    let mut has_inline_math = false;
+    let mut inline_math_rendered: Vec<Option<SharedString>> = Vec::new();
+
+    for (idx, block) in blocks.iter().enumerate() {
+        match block {
+            RichBlock::MathDisplay { .. } | RichBlock::Mermaid { .. } => {
+                has_rich_card = true;
+            }
+            RichBlock::Markdown(mb) if !matches!(mb.kind, MarkdownBlockKind::CodeFence { .. }) => {
+                if let Some(rendered) = resolve_inline(mb.as_str(content)) {
+                    has_inline_math = true;
+                    if inline_math_rendered.is_empty() {
+                        inline_math_rendered.resize(blocks.len(), None);
+                    }
+                    inline_math_rendered[idx] = Some(rendered);
+                }
+            }
+            RichBlock::Markdown(_) => {}
+        }
+    }
+
+    (has_rich_card, has_inline_math, inline_math_rendered)
+}
+
 /// Renders a message body, seamlessly mixing Markdown, native LaTeX math display cards,
 /// inline Unicode math, and native GPUI Mermaid vector diagrams.
 #[must_use]
@@ -165,17 +560,8 @@ pub(crate) fn render_rich_message_body(
     let raw_content = content.as_str();
     let blocks = split_rich_blocks(raw_content);
 
-    let has_rich_card = blocks
-        .iter()
-        .any(|b| matches!(b, RichBlock::MathDisplay { .. } | RichBlock::Mermaid { .. }));
-
-    let has_inline_math = !has_rich_card
-        && blocks.iter().any(|b| match b {
-            RichBlock::Markdown(mb) if !matches!(mb.kind, MarkdownBlockKind::CodeFence { .. }) => {
-                !find_math_spans(mb.as_str(raw_content)).is_empty()
-            }
-            _ => false,
-        });
+    let (has_rich_card, has_inline_math, mut inline_math_rendered) =
+        analyze_rich_blocks(raw_content, &blocks, cached_inline_math_block);
 
     // Fallback fast path when delimiters appeared (e.g. `$100` currency or `mermaid` in a code
     // block body) but no actual math spans or Mermaid cards were produced.
@@ -237,10 +623,11 @@ pub(crate) fn render_rich_message_body(
                         md_buf.push_str("\n\n");
                     }
                 }
-                if matches!(mb.kind, MarkdownBlockKind::CodeFence { .. }) {
-                    md_buf.push_str(raw);
-                } else if !find_math_spans(raw).is_empty() {
-                    md_buf.push_str(&render_inline_math_unicode(raw));
+                if let Some(rendered) = inline_math_rendered
+                    .get_mut(block_idx)
+                    .and_then(Option::take)
+                {
+                    md_buf.push_str(rendered.as_ref());
                 } else {
                     md_buf.push_str(raw);
                 }
@@ -286,20 +673,20 @@ fn render_math_display_card(
     let copy_latex = trimmed.to_owned();
 
     let parsed = if closed {
-        Some(parse_latex_detailed(trimmed))
+        Some(cached_parse_latex_detailed(trimmed))
     } else {
         None
     };
-    let unicode_label = parsed
-        .as_ref()
-        .map(|pm| pm.ast.render_unicode())
-        .unwrap_or_else(|| trimmed.to_owned());
+    let aria_label = match &parsed {
+        Some(pm) => format!("Math: {}", pm.unicode_label),
+        None => format!("Math: {trimmed}"),
+    };
 
     let card_id: SharedString = format!("math-card-r{row_ix}-b{block_idx}").into();
     let copy_id: SharedString = format!("copy-latex-r{row_ix}-b{block_idx}").into();
 
     let body = if let Some(pm) = parsed {
-        if pm.ast.is_empty() {
+        if pm.parsed.ast.is_empty() {
             div()
                 .text_size(px(13.))
                 .font_family(mono.clone())
@@ -307,7 +694,7 @@ fn render_math_display_card(
                 .child(trimmed.to_owned())
                 .into_any_element()
         } else {
-            render_math_node(&pm.ast, 0, p, &mono, false).into_any_element()
+            render_math_node(&pm.parsed.ast, 0, p, &mono, false).into_any_element()
         }
     } else {
         div()
@@ -322,7 +709,7 @@ fn render_math_display_card(
     v_flex()
         .id(card_id)
         .test_support()
-        .aria_label(format!("Math: {unicode_label}"))
+        .aria_label(aria_label)
         .w_full()
         .rounded(px(8.))
         .bg(p.surface)
@@ -788,20 +1175,17 @@ pub(crate) fn render_mermaid_diagram_card_with_id_suffix(
         .into_any_element();
     }
 
-    let graph = match parse_and_layout_mermaid(trimmed) {
-        Ok(g) => g,
-        Err(_) => {
-            return render_mermaid_fallback_card(
-                card_id,
-                copy_id,
-                "Mermaid source",
-                trimmed,
-                copy_source,
-                p,
-                mono,
-            )
-            .into_any_element();
-        }
+    let Some(graph) = cached_parse_and_layout_mermaid(trimmed) else {
+        return render_mermaid_fallback_card(
+            card_id,
+            copy_id,
+            "Mermaid source",
+            trimmed,
+            copy_source,
+            p,
+            mono,
+        )
+        .into_any_element();
     };
 
     let kind_label = match (graph.kind, graph.direction) {
@@ -814,7 +1198,7 @@ pub(crate) fn render_mermaid_diagram_card_with_id_suffix(
     };
     let stats_label = format!("{} nodes · {} edges", graph.nodes.len(), graph.edges.len());
 
-    let diagram_body = render_mermaid_canvas(&graph, id_suffix, p, &mono);
+    let diagram_body = render_mermaid_canvas(graph, id_suffix, p, &mono);
 
     v_flex()
         .id(card_id)
@@ -970,7 +1354,7 @@ fn render_mermaid_fallback_card(
 }
 
 fn render_mermaid_canvas(
-    graph: &LayoutGraph,
+    graph: Arc<LayoutGraph>,
     id_suffix: &str,
     p: ShalePalette,
     mono: &SharedString,
@@ -984,7 +1368,7 @@ fn render_mermaid_canvas(
     let canvas_w = (graph.width * scale).max(180.0);
     let canvas_h = (graph.height * scale).max(96.0);
 
-    let edges_for_paint = graph.edges.clone();
+    let graph_for_paint = Arc::clone(&graph);
     let lifelines: Vec<(f32, f32, f32)> = if graph.kind == DiagramKind::Sequence {
         let bottom_y = (graph.height - 14.0).max(40.0);
         graph
@@ -1023,7 +1407,7 @@ fn render_mermaid_canvas(
             }
 
             // Paint every routed edge polyline + arrowhead.
-            for edge in &edges_for_paint {
+            for edge in &graph_for_paint.edges {
                 if edge.points.len() < 2 {
                     continue;
                 }
@@ -1347,10 +1731,7 @@ fn paint_arrowhead(
 
 #[cfg(test)]
 mod tests {
-    use shale_core::markdown::{MarkdownBlockKind, RichBlock, split_rich_blocks};
-    use shale_core::math::find_math_spans;
-
-    use super::{may_contain_rich_blocks, uuid_element_key};
+    use super::*;
 
     #[test]
     fn may_contain_rich_blocks_detects_all_math_triggers() {
@@ -1480,5 +1861,220 @@ mod tests {
         assert_ne!(uuid_element_key(u1, 0), uuid_element_key(u2, 0));
         assert_ne!(uuid_element_key(u1, 0), uuid_element_key(u1, 1));
         assert_ne!(uuid_element_key(u1, 1), uuid_element_key(u1, 2));
+    }
+
+    #[test]
+    fn bounded_gen_cache_promotes_hot_entries_and_enforces_cap() {
+        let mut cache: BoundedGenCache<Box<str>, usize> = BoundedGenCache::new(4);
+        assert_eq!(cache.max_entries(), 8);
+
+        for i in 0..4 {
+            cache.insert(format!("k{i}").into_boxed_str(), i);
+        }
+        assert_eq!(cache.len(), 4);
+
+        // Insert 4 more to rotate k0..k3 into `previous`.
+        for i in 4..8 {
+            cache.insert(format!("k{i}").into_boxed_str(), i);
+        }
+        assert_eq!(cache.len(), 8);
+
+        // Touch `k0` while in `previous` so it promotes to `current`.
+        assert_eq!(cache.get_cloned("k0"), Some(0));
+
+        // Insert many unique keys and verify strict entry bound is never exceeded.
+        for i in 8..200 {
+            cache.insert(format!("k{i}").into_boxed_str(), i);
+            assert!(
+                cache.len() <= cache.max_entries(),
+                "cache length {} exceeded bound {}",
+                cache.len(),
+                cache.max_entries()
+            );
+        }
+        assert!(cache.len() <= cache.max_entries());
+    }
+
+    #[test]
+    fn bounded_gen_cache_enforces_weight_budget_across_rotations_and_promotions() {
+        let mut cache: BoundedGenCache<Box<str>, usize> = BoundedGenCache::with_weight_cap(16, 100);
+        assert_eq!(cache.max_weight(), 200);
+
+        // Two entries of weight 40 fit in `current` (weight 80 <= 100).
+        cache.insert_weighted("a".into(), 1, 40);
+        cache.insert_weighted("b".into(), 2, 40);
+        assert_eq!(cache.retained_weight(), 80);
+
+        // Third entry of weight 40 rotates `a,b` into `previous` and places `c` in `current`.
+        cache.insert_weighted("c".into(), 3, 40);
+        assert_eq!(cache.retained_weight(), 120);
+        assert!(cache.retained_weight() <= cache.max_weight());
+
+        // Promoting `a` from `previous` (40) into `current` (40) fits within 100 without rotating.
+        assert_eq!(cache.get_cloned("a"), Some(1));
+        assert_eq!(cache.retained_weight(), 120);
+
+        // Entry exceeding `gen_weight_cap` is not admitted.
+        cache.insert_weighted("huge".into(), 99, 101);
+        assert_eq!(cache.get_cloned("huge"), None);
+        assert_eq!(cache.retained_weight(), 120);
+
+        // Cycling many weighted entries strictly enforces both generation and total weight caps.
+        for i in 0..200 {
+            let weight = 10 + (i % 70);
+            cache.insert_weighted(format!("w{i}").into_boxed_str(), i, weight);
+            assert!(
+                cache.retained_weight() <= cache.max_weight(),
+                "retained weight {} exceeded max {}",
+                cache.retained_weight(),
+                cache.max_weight()
+            );
+            assert!(cache.len() <= cache.max_entries());
+        }
+
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.retained_weight(), 0);
+    }
+
+    #[test]
+    fn math_parse_cache_hits_and_enforces_eviction_bound() {
+        let mut cache = MathParseCache::with_gen_cap(4);
+        let expr = r"\frac{-b \pm \sqrt{b^2 - 4ac}}{2a}";
+        let mut parse_calls = 0usize;
+
+        let first = cache.get_or_parse_with(expr, |src| {
+            parse_calls += 1;
+            parse_latex_detailed(src)
+        });
+        let second = cache.get_or_parse_with(expr, |src| {
+            parse_calls += 1;
+            parse_latex_detailed(src)
+        });
+
+        assert_eq!(parse_calls, 1, "repeated render must hit math parse cache");
+        assert!(Arc::ptr_eq(&first.parsed, &second.parsed));
+        assert_eq!(first.unicode_label.as_ptr(), second.unicode_label.as_ptr());
+        assert_eq!(cache.inner.len(), 1);
+
+        // Thread-local helper also returns identical Arc allocation on repeated calls.
+        let tl_first = cached_parse_latex_detailed(expr);
+        let tl_second = cached_parse_latex_detailed(expr);
+        assert!(Arc::ptr_eq(&tl_first.parsed, &tl_second.parsed));
+
+        // Many unique expressions remain strictly bounded.
+        for i in 0..64 {
+            let unique = format!(r"x_{{{i}}} + \frac{{{i}}}{{2}}");
+            let _ = cache.get_or_parse_with(&unique, parse_latex_detailed);
+            assert!(cache.inner.len() <= cache.inner.max_entries());
+        }
+        assert!(cache.inner.len() <= cache.inner.max_entries());
+    }
+
+    #[test]
+    fn mermaid_layout_cache_hits_valid_and_invalid_and_enforces_bound() {
+        let mut cache = MermaidLayoutCache::with_gen_cap(4);
+        let diagram = "flowchart TD\n    A[Start] --> B[End]";
+        let mut layout_calls = 0usize;
+
+        let first = cache.get_or_layout_with(diagram, |src| {
+            layout_calls += 1;
+            parse_and_layout_mermaid(src)
+        });
+        let second = cache.get_or_layout_with(diagram, |src| {
+            layout_calls += 1;
+            parse_and_layout_mermaid(src)
+        });
+
+        assert_eq!(
+            layout_calls, 1,
+            "repeated render must hit mermaid layout cache"
+        );
+        let g1 = first.expect("valid diagram should lay out");
+        let g2 = second.expect("cached diagram should return Some");
+        assert!(Arc::ptr_eq(&g1, &g2));
+
+        // Malformed syntax is also memoized as `None` so it does not re-parse every frame.
+        let bad = "not a valid diagram header";
+        let mut bad_calls = 0usize;
+        let b1 = cache.get_or_layout_with(bad, |src| {
+            bad_calls += 1;
+            parse_and_layout_mermaid(src)
+        });
+        let b2 = cache.get_or_layout_with(bad, |src| {
+            bad_calls += 1;
+            parse_and_layout_mermaid(src)
+        });
+        assert!(b1.is_none());
+        assert!(b2.is_none());
+        assert_eq!(bad_calls, 1, "malformed mermaid should not re-parse");
+
+        // Thread-local helper returns identical Arc on repeated calls.
+        let tl1 = cached_parse_and_layout_mermaid(diagram).expect("valid mermaid");
+        let tl2 = cached_parse_and_layout_mermaid(diagram).expect("cached mermaid");
+        assert!(Arc::ptr_eq(&tl1, &tl2));
+
+        // Many unique diagrams stay strictly within the cap.
+        for i in 0..48 {
+            let unique = format!("flowchart LR\n    N{i}[Node {i}] --> M{i}[Out {i}]");
+            let _ = cache.get_or_layout_with(&unique, parse_and_layout_mermaid);
+            assert!(cache.inner.len() <= cache.inner.max_entries());
+        }
+        assert!(cache.inner.len() <= cache.inner.max_entries());
+    }
+
+    #[test]
+    fn inline_math_cache_and_single_pass_block_analysis() {
+        let mut cache = InlineMathCache::with_gen_cap(4);
+        let content = concat!(
+            "Plain prose paragraph without math.\n\n",
+            "Inline formula $x^2 + y^2 = z^2$ here.\n\n",
+            "```rust\nlet cost = \"$x$\";\n```\n\n",
+            "Currency only: $50 and $100.\n"
+        );
+        let blocks = split_rich_blocks(content);
+
+        // Verify `analyze_rich_blocks` inspects each non-code-fence Markdown block ONCE.
+        let mut per_block_calls = 0usize;
+        let mut cache_misses = 0usize;
+        let (has_rich_card, has_inline_math, rendered) =
+            analyze_rich_blocks(content, &blocks, |raw| {
+                per_block_calls += 1;
+                cache.get_or_render_with(raw, |s| {
+                    cache_misses += 1;
+                    render_inline_math_block(s)
+                })
+            });
+
+        assert!(!has_rich_card);
+        assert!(has_inline_math);
+        // 3 non-code-fence blocks (plain, inline math, currency); code fence is skipped.
+        assert_eq!(per_block_calls, 3);
+        // Plain prose has no `$` or `\[` and bypasses the cache; only the 2 `$`-bearing blocks miss.
+        assert_eq!(cache_misses, 2);
+        assert_eq!(cache.inner.len(), 2);
+        assert!(rendered.iter().flatten().count() == 1);
+
+        // Second render pass hits cache for every block (zero misses).
+        let (has_rich_2, has_inline_2, rendered_2) = analyze_rich_blocks(content, &blocks, |raw| {
+            cache.get_or_render_with(raw, |s| {
+                cache_misses += 1;
+                render_inline_math_block(s)
+            })
+        });
+        assert!(!has_rich_2);
+        assert!(has_inline_2);
+        assert_eq!(cache_misses, 2, "second render must hit inline math cache");
+        let first_str = rendered.iter().flatten().next().expect("rendered math");
+        let second_str = rendered_2.iter().flatten().next().expect("cached math");
+        assert_eq!(first_str.as_ptr(), second_str.as_ptr());
+
+        // Eviction bound holds under many unique inline math blocks.
+        for i in 0..48 {
+            let unique = format!("Value $\\alpha_{{{i}}}$ computed");
+            let _ = cache.get_or_render_with(&unique, render_inline_math_block);
+            assert!(cache.inner.len() <= cache.inner.max_entries());
+        }
+        assert!(cache.inner.len() <= cache.inner.max_entries());
     }
 }
