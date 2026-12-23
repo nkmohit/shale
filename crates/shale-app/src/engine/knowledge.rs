@@ -1952,9 +1952,12 @@ mod folder_change_tests {
         });
         super::super::dispatch::dispatch_command(
             &state,
-            AppCommand::ToggleKnowledgeFolder {
-                folder_id: folder.id,
-                enabled: false,
+            WindowCommand {
+                window_id: None,
+                command: AppCommand::ToggleKnowledgeFolder {
+                    folder_id: folder.id,
+                    enabled: false,
+                },
             },
         );
         let sender = Arc::clone(&state);
@@ -1987,9 +1990,12 @@ mod folder_change_tests {
         assert!(in_time(retrieve(&state)).await.is_some());
         super::super::dispatch::dispatch_command(
             &state,
-            AppCommand::ToggleKnowledgeFolder {
-                folder_id: folder.id,
-                enabled: false,
+            WindowCommand {
+                window_id: None,
+                command: AppCommand::ToggleKnowledgeFolder {
+                    folder_id: folder.id,
+                    enabled: false,
+                },
             },
         );
         assert_eq!(in_time(retrieve(&state)).await, None);
@@ -2028,8 +2034,11 @@ mod folder_change_tests {
         in_time(lookup_started).await.expect("lookup started");
         super::super::dispatch::dispatch_command(
             &state,
-            AppCommand::RemoveKnowledgeFolder {
-                folder_id: folder.id,
+            WindowCommand {
+                window_id: None,
+                command: AppCommand::RemoveKnowledgeFolder {
+                    folder_id: folder.id,
+                },
             },
         );
         in_time(state.wait_for_knowledge_folder_changes()).await;
@@ -2058,7 +2067,13 @@ mod folder_change_tests {
             _ => None,
         };
 
-        super::super::dispatch::dispatch_command(&state, AppCommand::SyncWindowState);
+        super::super::dispatch::dispatch_command(
+            &state,
+            WindowCommand {
+                window_id: None,
+                command: AppCommand::SyncWindowState,
+            },
+        );
         assert_eq!(
             next_event(&mut rx, running).await,
             [KnowledgeIndexRun {
@@ -2069,14 +2084,23 @@ mod folder_change_tests {
         );
 
         drop((job, queued));
-        super::super::dispatch::dispatch_command(&state, AppCommand::SyncWindowState);
+        super::super::dispatch::dispatch_command(
+            &state,
+            WindowCommand {
+                window_id: None,
+                command: AppCommand::SyncWindowState,
+            },
+        );
         assert!(next_event(&mut rx, running).await.is_empty());
 
         // A window that still shows the finished run offers Cancel.
         super::super::dispatch::dispatch_command(
             &state,
-            AppCommand::CancelKnowledgeIndex {
-                folder_id: "docs".into(),
+            WindowCommand {
+                window_id: None,
+                command: AppCommand::CancelKnowledgeIndex {
+                    folder_id: "docs".into(),
+                },
             },
         );
         next_event(&mut rx, |event| match event {

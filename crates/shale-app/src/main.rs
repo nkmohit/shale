@@ -37,7 +37,7 @@ use shale_app::{
     StartupTracer, backup_summary, execute_backup_db, execute_restore_db, help_text, parse_args,
     persisted_quick_ask_shortcut, restore_summary, version_text,
 };
-use shale_core::{AppCommand, ConversationId, CoreEvent, SecretStore};
+use shale_core::{AppCommand, ConversationId, CoreEvent, SecretStore, WindowId};
 use shale_store::Store;
 use shale_store::secrets::DeferredSecretStore;
 use shale_ui::{
@@ -223,6 +223,7 @@ struct PreparedApp {
     primary_event_rx: mpsc::UnboundedReceiver<CoreEvent>,
     new_window_rx: mpsc::UnboundedReceiver<Option<ConversationId>>,
     on_command: CommandCallback,
+    on_window_command: Arc<dyn Fn(WindowId, AppCommand) + Send + Sync>,
     on_new_window: NewWindowCallback,
     rss_atomic: Arc<AtomicU64>,
     rss_coordinator: Arc<RssWindowCoordinator>,
@@ -286,9 +287,15 @@ impl PreparedApp {
         engine_handle.follow_secret_store(&deferred_secrets);
 
         let event_broadcaster = engine_handle.event_broadcaster();
-        let cmd_tx = engine_handle.command_sender();
+        let command_sender = engine_handle.command_sender();
+        let primary_sender = command_sender.clone();
         let on_command: CommandCallback = Arc::new(move |cmd: AppCommand| {
-            if let Err(err) = cmd_tx.send(cmd) {
+            if let Err(err) = primary_sender.send(cmd) {
+                tracing::warn!(error = %err, "engine command channel closed");
+            }
+        });
+        let on_window_command = Arc::new(move |window_id: WindowId, cmd: AppCommand| {
+            if let Err(err) = command_sender.send_from_window(window_id, cmd) {
                 tracing::warn!(error = %err, "engine command channel closed");
             }
         });
@@ -355,6 +362,7 @@ impl PreparedApp {
             primary_event_rx,
             new_window_rx,
             on_command,
+            on_window_command,
             on_new_window,
             rss_atomic,
             rss_coordinator,
@@ -397,7 +405,7 @@ impl PreparedApp {
                 bench_ready_file: self.bench_ready_file,
                 bench_latency: self.bench_latency,
                 startup_trace: self.startup_trace,
-                on_command: Arc::clone(&self.on_command),
+                on_command: self.on_command,
                 on_new_window: Arc::clone(&self.on_new_window),
                 event_rx: self.primary_event_rx,
                 hotkey_rx: self.hotkey_rx,
@@ -431,7 +439,7 @@ impl PreparedApp {
             SecondaryWindowBridgeConfig {
                 event_broadcaster: self.event_broadcaster,
                 new_window_rx: self.new_window_rx,
-                on_command: self.on_command,
+                on_window_command: self.on_window_command,
                 on_new_window: self.on_new_window,
                 rss_atomic: self.rss_atomic,
                 rss_coordinator: self.rss_coordinator,

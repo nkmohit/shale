@@ -759,15 +759,27 @@ impl EngineState {
         &self,
         mut tree: ConversationTree,
         conversation_id: ConversationId,
-        selection_seq: u64,
+        selection: SelectionToken,
         pre_load_terminal_seq: u64,
     ) {
         let Ok(reg) = self.streams.lock() else {
             return;
         };
-        if self.current_selection_seq() != selection_seq
-            || reg.deleted_conversations.contains(&conversation_id)
-        {
+        if !self.is_current_selection(selection) {
+            return;
+        }
+        if reg.deleted_conversations.contains(&conversation_id) {
+            // A delete started while the chat was loading. It may still fail and then
+            // sends no event, so end the window's wait here.
+            self.emit(CoreEvent::ConversationLoadFailed {
+                window_id: selection.window_id,
+                conversation_id,
+            });
+            self.notify(
+                NotificationLevel::Warning,
+                "Load Failed",
+                "Could not load conversation: it is marked as deleted.",
+            );
             return;
         }
         if let Some(active) = reg.active.get(&conversation_id)
