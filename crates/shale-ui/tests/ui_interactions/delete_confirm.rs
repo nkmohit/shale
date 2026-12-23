@@ -235,6 +235,88 @@ fn settings_deletes_wait_for_confirmation(cx: &mut TestAppContext) {
     .unwrap();
 }
 
+/// Opens provider settings with a removable provider in the second row, right column, so that its
+/// card can be scrolled up under the delete dialog.
+fn removable_provider_state() -> shale_ui::ShaleUiState {
+    let mut state = demo_showcase_state();
+    state.sidebar_collapsed = true;
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Providers;
+    let mut groq = shale_core::ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    groq.display_name = "Groq".into();
+    groq.base_url = "https://api.groq.com/openai/v1".into();
+    state.providers.insert(3, groq);
+    state
+}
+
+/// The first click opens the dialog, so the second one can land on its confirm button.
+#[gpui_kit::test]
+fn double_click_on_a_delete_button_does_not_press_the_confirm_button_under_it(
+    cx: &mut TestAppContext,
+) {
+    const DELETE_BUTTON: &str = "provider-delete-config-Groq-3";
+    // Bounds of the delete button, and of the confirm button that its dialog shows.
+    let measure = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+        window.render_frame(cx);
+        scroll_settings_until_visible(window, DELETE_BUTTON, cx);
+        window.click(DELETE_BUTTON, cx);
+        let accept = window.find("delete-confirm-accept").bounds();
+        window.press("escape", cx);
+        (window.find(DELETE_BUTTON).bounds(), accept)
+    };
+
+    // Settings content is aligned to the left and the dialog is centered, so the window width
+    // decides whether the two buttons line up. Derive it, because text widths differ by platform.
+    let (handle, _, _) = mount_window(cx, removable_provider_state());
+    let (delete, accept) = cx
+        .update_window(handle.into(), |_, window, cx| measure(window, cx))
+        .unwrap();
+    let window_width = px(1440.) - (accept.center().x - delete.center().x) * 2.;
+
+    // A low window leaves enough room to scroll the delete button up to the confirm button.
+    let (handle, view, commands) =
+        mount_window_with_size(cx, removable_provider_state(), size(window_width, px(600.)));
+    cx.update_window(handle.into(), |_, window, cx| {
+        let (delete, accept) = measure(window, cx);
+        window.scroll(
+            "settings-content-pane",
+            gpui_kit::ScrollDelta::Pixels(point(px(0.), accept.center().y - delete.center().y)),
+            cx,
+        );
+        let delete = window.find(DELETE_BUTTON).bounds();
+        let overlap = delete.intersect(&accept);
+        assert!(
+            overlap.size.width > px(2.) && overlap.size.height > px(2.),
+            "the buttons must overlap: delete {delete:?}, confirm {accept:?}"
+        );
+
+        window.click_with_options(
+            DELETE_BUTTON,
+            gpui_kit::test::ClickOptions::new()
+                .with_offset(overlap.center() - delete.origin)
+                .with_count(2),
+            cx,
+        );
+        assert!(deletes(&commands).is_empty(), "double-click deleted");
+        assert!(view.read(cx).state().pending_delete.is_some());
+        assert!(
+            window
+                .find("delete-confirm-accept")
+                .bounds()
+                .contains(&overlap.center()),
+            "the second click must land on the confirm button"
+        );
+
+        // A separate single click still confirms.
+        window.click("delete-confirm-accept", cx);
+        assert!(matches!(
+            deletes(&commands).as_slice(),
+            [AppCommand::DeleteProviderConfig { .. }]
+        ));
+    })
+    .unwrap();
+}
+
 /// The global shortcut arrives as a core event, so it reaches the window whatever overlay is open.
 fn trigger_global_quick_ask(
     view: &Entity<ShaleRootView>,

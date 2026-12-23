@@ -9,8 +9,8 @@ use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    Styled as _, Window, div, prelude::*, px,
+    ClickEvent, Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Styled as _, Window, div, prelude::*, px,
 };
 use shale_core::{AppCommand, ConversationId, ProviderKind};
 
@@ -321,7 +321,14 @@ impl ShaleRootView {
                             .danger()
                             .small()
                             .label(confirm_label)
-                            .on_click(cx.listener(|this, _, window, cx| {
+                            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                                // The first click of a double-click can open this dialog with
+                                // this button under the pointer. Platforms count clicks by
+                                // position and time, not by element, so the second one arrives
+                                // here with a count of 2. Keyboard clicks always count as 1.
+                                if event.click_count() > 1 {
+                                    return;
+                                }
                                 this.confirm_pending_delete(window, cx);
                             })),
                     ),
