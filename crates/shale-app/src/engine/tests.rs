@@ -515,6 +515,8 @@ fn registry_snapshot_reports_live_entries_and_caps_retained_ones() {
     assert!(settled.is_quiescent());
     assert_eq!(settled.terminal_snapshots, MAX_TERMINAL_SNAPSHOTS);
     assert_eq!(settled.cached_trees, MAX_CACHED_TREES);
+    // Not capped by the engine: every conversation written to keeps one entry.
+    assert_eq!(settled.tree_versions, MAX_TERMINAL_SNAPSHOTS + 8);
 }
 
 #[tokio::test]

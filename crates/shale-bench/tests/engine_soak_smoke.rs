@@ -35,6 +35,8 @@ async fn engine_soak_keeps_registries_and_tasks_bounded() {
     let last = report.trajectory.last().expect("final sample");
     assert_eq!(last.registries.terminal_snapshots, MAX_TERMINAL_SNAPSHOTS);
     assert_eq!(last.registries.cached_trees, MAX_CACHED_TREES);
+    // Warmup writes to every pooled conversation once, two per cycle.
+    assert_eq!(last.registries.tree_versions, MIN_ENGINE_SOAK_WARMUP * 2);
 
     let workload = &report.workload;
     assert_eq!(workload.conversation_selections, config.cycles * 2);

@@ -59,6 +59,10 @@ impl TreeCache {
         self.entries.len()
     }
 
+    pub(super) fn version_count(&self) -> usize {
+        self.versions.len()
+    }
+
     fn bump_seq(&mut self) -> u64 {
         self.next_seq = self.next_seq.saturating_add(1);
         self.next_seq
