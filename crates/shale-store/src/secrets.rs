@@ -19,8 +19,10 @@
 //! `Debug`/`Display` and zeroes its buffer on drop. Error messages produced here
 //! never include secret values.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
+use std::collections::{HashMap, HashSet};
+use std::sync::{
+    Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, TryLockError,
+};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -440,6 +442,20 @@ impl SecretServiceClient {
         Ok(())
     }
 
+    /// Returns `true` if [`Self::set`] can add an item without any prompt, which
+    /// needs a default collection that is already unlocked.
+    async fn default_collection_is_unlocked(&self) -> CoreResult<bool> {
+        let default_collection = self
+            .service
+            .with_alias(oo7::dbus::Service::DEFAULT_COLLECTION)
+            .await
+            .map_err(keychain_error)?;
+        match default_collection {
+            Some(collection) => Ok(!collection.is_locked().await.map_err(keychain_error)?),
+            None => Ok(false),
+        }
+    }
+
     async fn overwrite(item: &oo7::dbus::Item, secret: &SecretKey) -> CoreResult<()> {
         item.unlock(None).await.map_err(keychain_error)?;
         item.set_secret(oo7::Secret::text(secret.expose()))
@@ -479,6 +495,17 @@ impl SecretStore for KeyringSecretStore {
         futures::executor::block_on(async {
             let client = SecretServiceClient::connect_session().await?;
             client.delete(&self.service, account).await
+        })
+    }
+
+    fn stores_new_secrets_without_prompt(&self) -> bool {
+        futures::executor::block_on(async {
+            let client = SecretServiceClient::connect_session().await?;
+            client.default_collection_is_unlocked().await
+        })
+        .unwrap_or_else(|err: CoreError| {
+            tracing::warn!(error = %err, "could not look up the default keyring");
+            false
         })
     }
 }
@@ -661,6 +688,10 @@ struct ProbeInner {
     /// While the keychain is in use this holds only changes that it rejected in an
     /// upgrade, and secrets that the user declined to create a keyring for.
     session_changes: Mutex<HashMap<String, Option<SecretKey>>>,
+    /// Accounts in `session_changes` whose secret stayed in memory because the user
+    /// declined to create a keyring. Other changes that the keychain rejected are
+    /// not listed: writing those again could open another prompt.
+    declined_accounts: Mutex<HashSet<String>>,
     /// Held shared by `set`, `delete` and [`SessionTransaction`], and exclusively
     /// while `session_changes` are moved to the keychain, so no write can slip
     /// between the replay and the switch to the keychain. Never held while waiting
@@ -685,6 +716,7 @@ impl ProbeInner {
             ready: Condvar::new(),
             timeout,
             session_changes: Mutex::new(HashMap::new()),
+            declined_accounts: Mutex::new(HashSet::new()),
             mutation_gate: RwLock::new(()),
             late: Mutex::new(LateProbe::default()),
         })
@@ -700,6 +732,59 @@ impl ProbeInner {
             ProbeState::Resolved { keychain, .. } => keychain.clone(),
             ProbeState::Pending { .. } => None,
         }
+    }
+
+    /// Keeps `secret` in memory because the user declined to create a keyring.
+    fn keep_declined(&self, account: &str, secret: &SecretKey) {
+        lock_ignoring_poison(&self.session_changes)
+            .insert(account.to_owned(), Some(secret.clone()));
+        lock_ignoring_poison(&self.declined_accounts).insert(account.to_owned());
+    }
+
+    /// Drops the recorded change of `account`: the keychain is authoritative again.
+    fn forget_session_change(&self, account: &str) {
+        lock_ignoring_poison(&self.session_changes).remove(account);
+        lock_ignoring_poison(&self.declined_accounts).remove(account);
+    }
+
+    /// Writes secrets that the user declined to create a keyring for, once there is
+    /// one, and returns the accounts that were saved. It never opens a prompt.
+    ///
+    /// The caller must hold `mutation_gate` exclusively, so that a newer value saved
+    /// at the same time is not overwritten.
+    fn save_declined_secrets(&self, keychain: &dyn SecretStore) -> Vec<String> {
+        let mut declined: Vec<(String, SecretKey)> = {
+            let accounts = lock_ignoring_poison(&self.declined_accounts).clone();
+            let changes = lock_ignoring_poison(&self.session_changes);
+            accounts
+                .into_iter()
+                .filter_map(|account| {
+                    let secret = changes.get(&account)?.clone()?;
+                    Some((account, secret))
+                })
+                .collect()
+        };
+        if declined.is_empty() || !keychain.stores_new_secrets_without_prompt() {
+            return Vec::new();
+        }
+        declined.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let mut saved = Vec::new();
+        for (account, secret) in declined {
+            match keychain.set(&account, &secret) {
+                Ok(()) => {
+                    self.forget_session_change(&account);
+                    saved.push(account);
+                }
+                // The keyring is gone again. Do not ask for every other secret.
+                Err(CoreError::SecretStorageDeclined(_)) => break,
+                Err(err) => tracing::warn!(
+                    account = %account,
+                    error = %err,
+                    "failed to move a session credential to the new keyring"
+                ),
+            }
+        }
+        saved
     }
 
     /// Applies the probe result, either as the first resolution or as a late one.
@@ -776,19 +861,25 @@ impl ProbeInner {
                         error = %err,
                         "failed to move a session credential change to the OS keychain"
                     );
+                    if matches!(err, CoreError::SecretStorageDeclined(_)) {
+                        lock_ignoring_poison(&self.declined_accounts).insert(account.clone());
+                    }
                     unsaved_accounts.push(account);
                 }
             }
         }
-        unsaved_accounts.sort();
 
         // Switch backends before dropping the replayed changes: `get` looks at the
         // changes first, so every key stays readable throughout.
-        self.resolve(Some(keychain), SecretBackendStatus::Keychain);
-        let mut session_changes = lock_ignoring_poison(&self.session_changes);
+        self.resolve(Some(Arc::clone(&keychain)), SecretBackendStatus::Keychain);
         for account in &applied {
-            session_changes.remove(account);
+            self.forget_session_change(account);
         }
+        // The user may have declined a keyring for one secret and agreed for a later one.
+        let saved_after_all = self.save_declined_secrets(&*keychain);
+        saved_keys += saved_after_all.len();
+        unsaved_accounts.retain(|account| !saved_after_all.contains(account));
+        unsaved_accounts.sort();
         tracing::info!(
             saved_keys,
             unsaved = unsaved_accounts.len(),
@@ -1009,6 +1100,29 @@ impl DeferredSecretStore {
     /// active backend.
     fn apply_change(&self, account: &str, change: Option<&SecretKey>) -> CoreResult<()> {
         let _ = self.wait_status();
+        let result = self.apply_change_to_backend(account, change);
+        self.save_declined_secrets_if_idle();
+        result
+    }
+
+    /// Saves secrets that were declined earlier if this change led to a keyring.
+    fn save_declined_secrets_if_idle(&self) {
+        if lock_ignoring_poison(&self.inner.declined_accounts).is_empty() {
+            return;
+        }
+        // Do not wait: another change can hold the gate for as long as its prompt is
+        // open. That change comes here itself when it is done.
+        let _exclusive = match self.inner.mutation_gate.try_write() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        };
+        if let Some(keychain) = self.inner.keychain() {
+            self.inner.save_declined_secrets(&*keychain);
+        }
+    }
+
+    fn apply_change_to_backend(&self, account: &str, change: Option<&SecretKey>) -> CoreResult<()> {
         // Taken only after the wait, and the backend is read under it: a late probe
         // needs the gate exclusively to switch backends.
         let _shared = self
@@ -1031,8 +1145,7 @@ impl DeferredSecretStore {
                         reason,
                         "keeping a credential for this session only"
                     );
-                    lock_ignoring_poison(&self.inner.session_changes)
-                        .insert(account.to_owned(), Some(secret.clone()));
+                    self.inner.keep_declined(account, secret);
                     return Ok(());
                 }
                 result => result?,
@@ -1040,7 +1153,7 @@ impl DeferredSecretStore {
             None => keychain.delete(account)?,
         }
         // The keychain is now authoritative for an account it rejected earlier.
-        lock_ignoring_poison(&self.inner.session_changes).remove(account);
+        self.inner.forget_session_change(account);
         Ok(())
     }
 }
@@ -1105,13 +1218,17 @@ impl SecretStore for DeferredSecretStore {
         match &change {
             Some(Some(secret)) => match keychain.set(account, secret) {
                 // Declined again: it stays in memory, as `is_session_only` reports.
-                Err(CoreError::SecretStorageDeclined(_)) => return Ok(()),
+                Err(CoreError::SecretStorageDeclined(_)) => {
+                    self.inner.keep_declined(account, secret);
+                    return Ok(());
+                }
                 result => result?,
             },
             Some(None) => keychain.delete(account)?,
             None => return Ok(()),
         }
-        lock_ignoring_poison(&self.inner.session_changes).remove(account);
+        self.inner.forget_session_change(account);
+        self.inner.save_declined_secrets(&*keychain);
         Ok(())
     }
 
@@ -1286,10 +1403,11 @@ mod oo7_tests {
         /// Every served collection and whether it is locked.
         collections: HashMap<String, bool>,
         default_alias: Option<String>,
-        /// `Unlock` returns a prompt that is never completed, like a password
-        /// dialog that nobody answers.
+        /// `Unlock` of a locked object returns a prompt that is never completed,
+        /// like a password dialog that nobody answers.
         unlock_waits_for_user: bool,
-        /// `Unlock` and `CreateCollection` return a prompt that the user cancels.
+        /// `Unlock` of a locked object and `CreateCollection` return a prompt that
+        /// the user cancels.
         user_dismisses_prompts: bool,
         /// Every `SearchItems` call fails.
         search_fails: bool,
@@ -1314,6 +1432,17 @@ mod oo7_tests {
                     .collections
                     .iter()
                     .any(|(path, locked)| *locked && in_collection(&item.path, path))
+        }
+
+        fn is_locked_path(&self, path: &OwnedObjectPath) -> bool {
+            self.collections
+                .get(path.as_str())
+                .copied()
+                .unwrap_or(false)
+                || self
+                    .items
+                    .iter()
+                    .any(|item| item.path == *path && self.is_locked(item))
         }
 
         /// Paths of matching items under `collection`, split as unlocked and locked.
@@ -1420,6 +1549,14 @@ mod oo7_tests {
             }
         }
 
+        /// Not part of the Secret Service API: the user agrees from now on.
+        fn accept_prompts(&self) {
+            self.state
+                .lock()
+                .expect("lock mock secret service")
+                .user_dismisses_prompts = false;
+        }
+
         async fn create_collection(
             &self,
             #[zbus(object_server)] server: &zbus::ObjectServer,
@@ -1464,11 +1601,17 @@ mod oo7_tests {
         ) -> Result<(Vec<OwnedObjectPath>, OwnedObjectPath), zbus::fdo::Error> {
             let mut guard = self.state.lock().expect("lock mock secret service");
             guard.unlock_calls += 1;
-            if guard.unlock_waits_for_user {
-                return Ok((Vec::new(), object_path(PENDING_PROMPT_PATH)?));
+            // A real service returns unlocked objects at once and only asks the user
+            // about locked ones.
+            let (locked, unlocked): (Vec<_>, Vec<_>) = objects
+                .iter()
+                .cloned()
+                .partition(|path| guard.is_locked_path(path));
+            if !locked.is_empty() && guard.unlock_waits_for_user {
+                return Ok((unlocked, object_path(PENDING_PROMPT_PATH)?));
             }
-            if guard.user_dismisses_prompts {
-                return Ok((Vec::new(), object_path(DISMISSED_PROMPT_PATH)?));
+            if !locked.is_empty() && guard.user_dismisses_prompts {
+                return Ok((unlocked, object_path(DISMISSED_PROMPT_PATH)?));
             }
             for path in &objects {
                 // Unlocking an item unlocks its collection, as GNOME Keyring does.
@@ -2661,10 +2804,15 @@ mod oo7_tests {
                     false,
                 )
                 .await;
-            let before = harness.snapshot_items();
             harness.run_child("declined_keyring");
-            assert_eq!(harness.inspect(|state| state.create_collection_calls), 2);
-            assert_eq!(harness.snapshot_items(), before);
+            // Declined twice, then accepted once. The declined key needs no prompt.
+            assert_eq!(harness.inspect(|state| state.create_collection_calls), 3);
+            let secrets: Vec<String> = harness
+                .snapshot_items()
+                .into_iter()
+                .map(|(_, secret)| secret)
+                .collect();
+            assert_eq!(secrets, ["sk-saved", "sk-second", "sk-typed"]);
         });
     }
 
@@ -2840,6 +2988,36 @@ mod oo7_tests {
                 assert_eq!(store.try_status(), Some(SecretBackendStatus::Keychain));
                 assert_eq!(read("provider:openai").as_deref(), Some("sk-saved"));
                 assert!(!store.is_session_only("provider:openai"));
+                assert_eq!(
+                    KeyringSecretStore::new()
+                        .get("provider:anthropic")
+                        .expect("read the keychain"),
+                    None
+                );
+
+                // Agreeing to a keyring for another key also saves the declined one.
+                let client = futures::executor::block_on(SecretServiceClient::connect_session())
+                    .expect("connect to the session bus");
+                futures::executor::block_on(client.connection.call_method(
+                    Some(SECRET_SERVICE_NAME),
+                    SERVICE_PATH,
+                    Some("org.freedesktop.Secret.Service"),
+                    "AcceptPrompts",
+                    &(),
+                ))
+                .expect("agree to the next prompt");
+                store
+                    .set("provider:google", &SecretKey::new("sk-second"))
+                    .expect("save a key in the new keyring");
+                for account in ["provider:google", "provider:anthropic"] {
+                    assert!(!store.is_session_only(account), "{account}");
+                }
+                assert_eq!(
+                    KeyringSecretStore::new()
+                        .get("provider:anthropic")
+                        .expect("read the keychain"),
+                    Some(typed)
+                );
             }
             "slow_search" => {
                 let client = futures::executor::block_on(SecretServiceClient::connect_session())

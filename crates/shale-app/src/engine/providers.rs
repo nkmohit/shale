@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use shale_core::{
     CoreEvent, NotificationLevel, ProviderConfig, ProviderId, ProviderKind, SecretKey,
@@ -61,6 +61,50 @@ impl Drop for InFlightGuard {
         }
         drop(cache);
         let _ = self.tx.send(true);
+    }
+}
+
+/// Keychain accounts whose newly typed key is still being saved.
+///
+/// **Save** on a provider card sends the typed key and the settings as two
+/// commands that run at the same time. While the first one is asking the user to
+/// create a keyring, the second one must not ask again for the same key.
+#[derive(Default)]
+pub(super) struct KeySaves(Mutex<Vec<String>>);
+
+impl KeySaves {
+    /// Marks `account` until the returned guard is dropped.
+    pub(super) fn begin(self: &Arc<Self>, account: &str) -> KeySaveGuard {
+        self.accounts().push(account.to_owned());
+        KeySaveGuard {
+            saves: Arc::clone(self),
+            account: account.to_owned(),
+        }
+    }
+
+    pub(super) fn contains(&self, account: &str) -> bool {
+        self.accounts().iter().any(|saving| saving == account)
+    }
+
+    fn accounts(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Ends one save marked by [`KeySaves::begin`].
+pub(super) struct KeySaveGuard {
+    saves: Arc<KeySaves>,
+    account: String,
+}
+
+impl Drop for KeySaveGuard {
+    fn drop(&mut self) {
+        let mut accounts = self.saves.accounts();
+        if let Some(index) = accounts.iter().position(|saving| *saving == self.account) {
+            accounts.swap_remove(index);
+        }
     }
 }
 
@@ -133,9 +177,12 @@ pub(super) fn resolve_env_api_key(cfg: &ProviderConfig) -> Option<SecretKey> {
     None
 }
 
+/// `new_key_is_being_saved` tells that a `SaveApiKey` command for this provider is
+/// still running. It stores the key and reports the outcome itself.
 pub(super) async fn handle_save_provider_config(
     state: &Arc<EngineState>,
     mut config: ProviderConfig,
+    new_key_is_being_saved: bool,
 ) {
     let store = Arc::clone(&state.store);
     let secrets = Arc::clone(&state.secrets);
@@ -157,6 +204,9 @@ pub(super) async fn handle_save_provider_config(
             config.id = matched.id;
         }
         store.upsert_provider_config(&config)?;
+        if new_key_is_being_saved {
+            return Ok(Ok(false));
+        }
         // The form keeps an existing key without showing it. If the keychain
         // rejected that key earlier, it must be written now or reported.
         let kept_key = secrets
@@ -206,13 +256,16 @@ pub(super) async fn handle_save_api_key(
     provider: ProviderKind,
     account: String,
     api_key: SecretKey,
+    saving: KeySaveGuard,
 ) {
     let store = Arc::clone(&state.store);
     let secrets = Arc::clone(&state.secrets);
     match tokio::task::spawn_blocking(move || {
         let (resolved_account, label) =
             resolve_api_key_target(&store, provider_id, provider, account);
-        secrets.set(&resolved_account, &api_key)?;
+        let stored = secrets.set(&resolved_account, &api_key);
+        drop(saving);
+        stored?;
         Ok::<_, shale_core::CoreError>((label, secrets.is_session_only(&resolved_account)))
     })
     .await

@@ -469,13 +469,14 @@ impl ShaleRootView {
                 let kind = cfg.kind;
                 let provider_id = cfg.id;
                 let has_key = self.state.is_provider_configured(cfg);
+                let key_is_session_only = self.state.is_provider_key_session_only(cfg);
                 let is_active = if kind.is_local() {
                     self.state.is_local_provider_online(kind)
                 } else {
                     has_key
                 };
                 let status_color = if is_active {
-                    if !kind.is_local() && self.state.secret_store_volatile {
+                    if !kind.is_local() && key_is_session_only {
                         p.warning
                     } else {
                         p.success
@@ -552,7 +553,7 @@ impl ShaleRootView {
                             ),
                     )
                     .when(kind.requires_api_key(), |this| {
-                        let key_storage_label = if self.state.secret_store_volatile {
+                        let key_storage_label = if key_is_session_only {
                             "Session only (volatile memory)"
                         } else {
                             "Stored in OS Keychain"
@@ -578,7 +579,7 @@ impl ShaleRootView {
                                                 .aria_label(key_storage_label)
                                                 .text_size(px(11.))
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(if self.state.secret_store_volatile {
+                                                .text_color(if key_is_session_only {
                                                     p.warning
                                                 } else {
                                                     p.tertiary
@@ -687,6 +688,9 @@ impl ShaleRootView {
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.state
                                                     .configured_provider_ids
+                                                    .retain(|id| *id != provider_id);
+                                                this.state
+                                                    .session_only_provider_ids
                                                     .retain(|id| *id != provider_id);
                                                 if kind != ProviderKind::OpenAiCompatible {
                                                     this.state
@@ -803,7 +807,16 @@ impl ShaleRootView {
             .gap(px(16.))
             .child(settings_page_heading(
                 "Providers",
-                "API keys live exclusively in your OS keychain and are never stored in the database.",
+                if self
+                    .state
+                    .providers
+                    .iter()
+                    .any(|cfg| self.state.is_provider_key_session_only(cfg))
+                {
+                    "API keys are never stored in the database. Keys marked \"Session only\" are held in memory and lost on restart."
+                } else {
+                    "API keys live exclusively in your OS keychain and are never stored in the database."
+                },
                 p,
             ))
             .child(discovery_card)

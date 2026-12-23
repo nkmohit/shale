@@ -187,6 +187,8 @@ fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>)
         model_catalog: Mutex::new(HashMap::new()),
         model_catalog_by_provider: Mutex::new(HashMap::new()),
         provider_cache: Mutex::new(ProviderClientCache::default()),
+        key_saves: Arc::default(),
+        session_only_keys_shown: AtomicBool::new(false),
         http_client_pool: Arc::new(HttpClientPool::new()),
         saved_always_allow: Mutex::new(Vec::new()),
         preferences: Mutex::new(AppPreferences::default()),

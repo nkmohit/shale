@@ -784,6 +784,7 @@ fn titlebar_and_composer_model_pickers_open_filterable_grouped_popover(cx: &mut 
         providers,
         configured_keys: vec![ProviderKind::OpenAi],
         configured_provider_ids: vec![openai_id],
+        session_only_provider_ids: Vec::new(),
     });
     state.active_provider = ProviderKind::Anthropic;
     state.active_model_id = "claude-sonnet-4-20250514".into();

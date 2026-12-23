@@ -76,6 +76,7 @@ fn provider_url_sync_preset_sliders_ollama_detection_and_theme_bootstrap(cx: &mu
                     providers: custom_providers,
                     configured_keys: vec![],
                     configured_provider_ids: vec![],
+                    session_only_provider_ids: Vec::new(),
                 },
                 window,
                 cx,
@@ -836,12 +837,19 @@ fn issue_150_honest_local_detection_session_only_badges_and_pluralization(cx: &m
                 pricing: None,
             })
             .collect();
+        let session_only_event = CoreEvent::ProvidersUpdated {
+            providers: providers.clone(),
+            configured_keys: vec![ProviderKind::OpenAiCompatible],
+            configured_provider_ids: vec![custom_id],
+            session_only_provider_ids: vec![custom_id],
+        };
         view.update(cx, |v, cx| {
             v.apply_core_event(
                 CoreEvent::ProvidersUpdated {
                     providers,
                     configured_keys: vec![ProviderKind::OpenAiCompatible],
                     configured_provider_ids: vec![custom_id],
+                    session_only_provider_ids: Vec::new(),
                 },
                 window,
                 cx,
@@ -875,7 +883,7 @@ fn issue_150_honest_local_detection_session_only_badges_and_pluralization(cx: &m
             Some("Session only · 4 models")
         );
         assert_eq!(
-            window.find(storage_id).label(),
+            window.find(storage_id.clone()).label(),
             Some("Session only (volatile memory)")
         );
 
@@ -903,8 +911,35 @@ fn issue_150_honest_local_detection_session_only_badges_and_pluralization(cx: &m
         });
         window.render_frame(cx);
         assert_eq!(
+            window.find(status_id.clone()).label(),
+            Some("Session only · 1 model")
+        );
+
+        // A key that stayed in memory beside a working keychain says so too, and only
+        // that key: OpenAI shares the store but not the label.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::SecretStoreStatusChanged {
+                    volatile: false,
+                    reason: None,
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(session_only_event, window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
             window.find(status_id).label(),
             Some("Session only · 1 model")
+        );
+        assert_eq!(
+            window.find(storage_id).label(),
+            Some("Session only (volatile memory)")
+        );
+        assert_eq!(
+            window.find("provider-storage-OpenAI").label(),
+            Some("Stored in OS Keychain")
         );
     })
     .unwrap();

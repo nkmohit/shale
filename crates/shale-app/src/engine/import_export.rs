@@ -419,6 +419,7 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
         ))
     })
     .await;
+    state.refresh_session_only_keys();
 
     match res {
         Ok(Ok((source_app, rehydrated_servers, providers_imported, session_only))) => {

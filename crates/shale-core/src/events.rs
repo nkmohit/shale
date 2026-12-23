@@ -891,6 +891,10 @@ pub enum CoreEvent {
         configured_keys: Vec<ProviderKind>,
         #[serde(default)]
         configured_provider_ids: Vec<ProviderId>,
+        /// Providers whose key is held in memory only although the OS keychain is
+        /// in use. See [`crate::SecretStore::is_session_only`].
+        #[serde(default)]
+        session_only_provider_ids: Vec<ProviderId>,
     },
     /// Assistant presets updated.
     PresetsUpdated {

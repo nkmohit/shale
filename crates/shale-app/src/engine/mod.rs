@@ -36,7 +36,7 @@ pub use settings::persisted_quick_ask_shortcut;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -58,7 +58,7 @@ use self::arena::ArenaRun;
 use self::bootstrap::run_engine_loop;
 use self::costs::{BudgetAlertState, CostSummaryCache};
 use self::models::initial_model_catalog_map;
-use self::providers::ProviderClientCache;
+use self::providers::{KeySaves, ProviderClientCache};
 use self::quick_ask::QuickAskRun;
 use self::scheduler::{
     BackgroundTaskRegistry, KeyedLaneMap, LaneKey, SearchCoordinator, run_search_worker,
@@ -416,6 +416,10 @@ struct EngineState {
     model_catalog: Mutex<HashMap<ProviderKind, Vec<ModelInfo>>>,
     model_catalog_by_provider: Mutex<HashMap<ProviderId, Vec<ModelInfo>>>,
     provider_cache: Mutex<ProviderClientCache>,
+    /// Keychain accounts for which a `SaveApiKey` command is not finished yet.
+    key_saves: Arc<KeySaves>,
+    /// Whether the last `ProvidersUpdated` listed keys that are held in memory only.
+    session_only_keys_shown: AtomicBool,
     http_client_pool: Arc<HttpClientPool>,
     saved_always_allow: Mutex<Vec<String>>,
     preferences: Mutex<AppPreferences>,
@@ -500,6 +504,8 @@ impl ShaleEngine {
             model_catalog: Mutex::new(initial_model_catalog_map()),
             model_catalog_by_provider: Mutex::new(HashMap::new()),
             provider_cache: Mutex::new(ProviderClientCache::default()),
+            key_saves: Arc::default(),
+            session_only_keys_shown: AtomicBool::new(false),
             http_client_pool: Arc::new(HttpClientPool::new()),
             saved_always_allow: Mutex::new(Vec::new()),
             preferences: Mutex::new(AppPreferences::default()),

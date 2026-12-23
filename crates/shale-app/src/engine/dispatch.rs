@@ -386,8 +386,9 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
         }
         AppCommand::SaveProviderConfig { config } => {
             let s = Arc::clone(state);
+            let new_key_is_being_saved = state.key_saves.contains(&config.keychain_account);
             state.enqueue_lane(LaneKey::Providers, async move {
-                handle_save_provider_config(&s, config).await;
+                handle_save_provider_config(&s, config, new_key_is_being_saved).await;
             });
         }
         AppCommand::DeleteProviderConfig { provider_id } => {
@@ -409,8 +410,10 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             api_key,
         } => {
             let s = Arc::clone(state);
+            // Marked here, because commands are dispatched in the order they were sent.
+            let saving = state.key_saves.begin(&account);
             state.enqueue_lane(LaneKey::Secrets, async move {
-                handle_save_api_key(&s, provider_id, provider, account, api_key).await;
+                handle_save_api_key(&s, provider_id, provider, account, api_key, saving).await;
             });
         }
         AppCommand::DeleteApiKey {

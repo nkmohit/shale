@@ -194,6 +194,7 @@ fn arena_empty_slots_choose_add_remove_and_run_selected_targets(cx: &mut TestApp
         providers,
         configured_keys: vec![ProviderKind::Anthropic],
         configured_provider_ids: vec![anthropic_id],
+        session_only_provider_ids: Vec::new(),
     });
     let _ = state.apply_core_event(CoreEvent::LocalRuntimesDiscovered {
         runtimes: vec![shale_core::DiscoveredRuntimeSummary {

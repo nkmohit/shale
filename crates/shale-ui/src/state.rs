@@ -1828,6 +1828,8 @@ pub struct ShaleUiState {
     pub providers: Vec<ProviderConfig>,
     pub configured_keys: Vec<ProviderKind>,
     pub configured_provider_ids: Vec<ProviderId>,
+    /// Providers whose key is held in memory only although the OS keychain is in use.
+    pub session_only_provider_ids: Vec<ProviderId>,
     pub discovered_runtimes: Vec<DiscoveredRuntimeSummary>,
     pub local_discovery_in_progress: bool,
     pub last_import_summary: Option<ImportSummary>,
@@ -1994,6 +1996,7 @@ impl Default for ShaleUiState {
             providers: ProviderConfig::default_configs(),
             configured_keys: Vec::new(),
             configured_provider_ids: Vec::new(),
+            session_only_provider_ids: Vec::new(),
             discovered_runtimes: Vec::new(),
             local_discovery_in_progress: false,
             last_import_summary: None,
@@ -3396,10 +3399,12 @@ impl ShaleUiState {
                 providers,
                 configured_keys,
                 configured_provider_ids,
+                session_only_provider_ids,
             } => {
                 self.providers = providers;
                 self.configured_keys = configured_keys;
                 self.configured_provider_ids = configured_provider_ids;
+                self.session_only_provider_ids = session_only_provider_ids;
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
                 effect.sync_provider_urls = true;
@@ -5473,6 +5478,13 @@ impl ShaleUiState {
         self.provider_model_count(cfg)
     }
 
+    /// Returns `true` if a key saved for `cfg` is lost on exit, because the whole
+    /// secret store is volatile or because this key could not be written to it.
+    #[must_use]
+    pub fn is_provider_key_session_only(&self, cfg: &ProviderConfig) -> bool {
+        self.secret_store_volatile || self.session_only_provider_ids.contains(&cfg.id)
+    }
+
     /// Formats the status badge text shown on a provider card in Settings → Providers.
     #[must_use]
     pub fn provider_status_badge(&self, cfg: &ProviderConfig) -> String {
@@ -5484,7 +5496,7 @@ impl ShaleUiState {
                 "Local · Not detected".to_owned()
             }
         } else if self.is_provider_configured(cfg) {
-            let storage_label = if self.secret_store_volatile {
+            let storage_label = if self.is_provider_key_session_only(cfg) {
                 "Session only"
             } else {
                 "Keychain"
@@ -7284,6 +7296,39 @@ mod tests {
     }
 
     #[test]
+    fn key_kept_in_memory_beside_a_working_keychain_is_labelled_session_only() {
+        let mut state = ShaleUiState::default();
+        let providers: Vec<ProviderConfig> = ["Declined", "Saved"]
+            .into_iter()
+            .map(|name| ProviderConfig {
+                display_name: name.into(),
+                ..ProviderConfig::for_kind(ProviderKind::OpenAiCompatible)
+            })
+            .collect();
+        let ids: Vec<ProviderId> = providers.iter().map(|cfg| cfg.id).collect();
+        for (session_only, expected) in [
+            (
+                vec![ids[0]],
+                ["Session only · 0 models", "Keychain · 0 models"],
+            ),
+            (Vec::new(), ["Keychain · 0 models", "Keychain · 0 models"]),
+        ] {
+            let _ = state.apply_core_event(CoreEvent::ProvidersUpdated {
+                providers: providers.clone(),
+                configured_keys: vec![ProviderKind::OpenAiCompatible],
+                configured_provider_ids: ids.clone(),
+                session_only_provider_ids: session_only,
+            });
+            assert!(!state.secret_store_volatile);
+            let badges: Vec<String> = providers
+                .iter()
+                .map(|cfg| state.provider_status_badge(cfg))
+                .collect();
+            assert_eq!(badges, expected);
+        }
+    }
+
+    #[test]
     fn find_case_insensitive_ranges_counts_multiple_occurrences_and_handles_unicode() {
         let text = "Verified once, VERIFIED twice, verified thrice.";
         let ranges = find_case_insensitive_ranges(text, "verified");
@@ -7597,6 +7642,7 @@ mod tests {
             providers,
             configured_keys: vec![ProviderKind::OpenAi],
             configured_provider_ids: Vec::new(),
+            session_only_provider_ids: Vec::new(),
         });
         assert!(!state.is_quick_ask_provider_missing_key());
         assert_eq!(state.quick_ask.error, None);
@@ -7999,6 +8045,7 @@ mod tests {
             providers,
             configured_keys: vec![ProviderKind::Anthropic],
             configured_provider_ids: vec![anthropic_id],
+            session_only_provider_ids: Vec::new(),
         });
         let _ = state.apply_core_event(CoreEvent::LocalRuntimesDiscovered {
             runtimes: vec![DiscoveredRuntimeSummary {
@@ -8088,6 +8135,7 @@ mod tests {
             providers,
             configured_keys: vec![ProviderKind::Anthropic],
             configured_provider_ids: vec![anthropic_id],
+            session_only_provider_ids: Vec::new(),
         });
         let _ = state.apply_core_event(CoreEvent::LocalRuntimesDiscovered {
             runtimes: vec![DiscoveredRuntimeSummary {
@@ -8142,6 +8190,7 @@ mod tests {
             providers,
             configured_keys: vec![ProviderKind::Anthropic, ProviderKind::Google],
             configured_provider_ids: vec![anthropic_id, google_id],
+            session_only_provider_ids: Vec::new(),
         });
 
         assert_eq!(state.arena_slots.len(), 2);
@@ -8205,6 +8254,7 @@ mod tests {
             providers,
             configured_keys: vec![ProviderKind::Anthropic],
             configured_provider_ids: vec![anthropic_id],
+            session_only_provider_ids: Vec::new(),
         });
         let _ = state.apply_core_event(CoreEvent::LocalRuntimesDiscovered {
             runtimes: vec![DiscoveredRuntimeSummary {
@@ -8271,6 +8321,7 @@ mod tests {
             providers: updated_providers,
             configured_keys: vec![ProviderKind::Anthropic],
             configured_provider_ids: vec![anthropic_id],
+            session_only_provider_ids: Vec::new(),
         });
         let options_matched = state.model_picker_options();
         let matched_opt = options_matched

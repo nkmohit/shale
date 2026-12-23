@@ -604,13 +604,14 @@ pub(super) async fn handle_save_mcp_server(state: &Arc<EngineState>, config: Mcp
     let server_id = config.id.clone();
     let name = config.name.clone();
     let cfg_for_store = config;
-    match tokio::task::spawn_blocking(move || {
+    let result = tokio::task::spawn_blocking(move || {
         store.upsert_mcp_server(&cfg_for_store)?;
         let session_only = store.mcp_server_has_session_only_secrets(&cfg_for_store);
         Ok::<_, shale_store::StoreError>((store.get_mcp_server(&cfg_for_store.id)?, session_only))
     })
-    .await
-    {
+    .await;
+    state.refresh_session_only_keys();
+    match result {
         Ok(Ok((rehydrated, session_only))) => {
             let should_connect = rehydrated.enabled;
             state.mcp.upsert_server(rehydrated).await;
