@@ -60,7 +60,7 @@ use crate::state::{
 };
 use crate::theme::{
     ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_typography,
-    apply_typography_settings, builtin_all_themes, is_high_contrast_theme_name,
+    apply_typography_settings, builtin_all_themes, is_high_contrast_theme_name, platform_shortcut,
 };
 
 /// Callback invoked when the user requests opening a new independent workspace window
@@ -5203,6 +5203,28 @@ impl ShaleRootView {
             return;
         };
         let conversation_id = tree.conversation().id;
+        // The palette and the shortcut reach this even while the compact buttons are disabled.
+        if self.state.compaction_in_progress {
+            self.state.push_notification(
+                NotificationLevel::Info,
+                "Compaction In Progress",
+                format!(
+                    "This conversation is already being compacted. Press {} to stop.",
+                    platform_shortcut("⌘.", "Ctrl+.")
+                ),
+            );
+            cx.notify();
+            return;
+        }
+        if self.state.is_streaming() {
+            self.state.push_notification(
+                NotificationLevel::Info,
+                "Reply In Progress",
+                "Wait for the reply to finish or stop it, then compact.",
+            );
+            cx.notify();
+            return;
+        }
         self.state.begin_compaction(conversation_id);
         self.state.context_budget_popover_open = false;
         self.emit_command(AppCommand::CompactBranch {

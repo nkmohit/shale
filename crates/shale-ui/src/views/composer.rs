@@ -1726,9 +1726,7 @@ impl ShaleRootView {
                                         .flex_shrink_0()
                                         .whitespace_nowrap()
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            if !this.state.compaction_in_progress {
-                                                this.compact_active_branch(cx);
-                                            }
+                                            this.compact_active_branch(cx);
                                         }))
                                         .child(
                                             div()
@@ -2012,7 +2010,7 @@ impl ShaleRootView {
                                 } else {
                                     "Compact branch"
                                 })
-                                .disabled(compacting)
+                                .disabled(compacting || self.state.is_streaming())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.compact_active_branch(cx);
                                 })),

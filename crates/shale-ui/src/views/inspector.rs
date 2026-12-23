@@ -472,7 +472,7 @@ impl ShaleRootView {
                                         } else {
                                             "Compact"
                                         })
-                                        .disabled(compacting)
+                                        .disabled(compacting || self.state.is_streaming())
                                         .tooltip(
                                             "Summarize & compact active branch non-destructively",
                                         )

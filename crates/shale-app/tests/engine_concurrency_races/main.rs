@@ -29,6 +29,7 @@ use tokio::net::TcpListener;
 
 use tokio::sync::{Notify, mpsc};
 
+mod compaction_lane;
 mod conversation_switching;
 mod search_keychain_and_persistence;
 mod stream_supersede_and_delete;

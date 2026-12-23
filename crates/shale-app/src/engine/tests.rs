@@ -174,6 +174,7 @@ fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>)
         streams: Mutex::new(StreamRegistry::new()),
         tree_cache: Mutex::new(TreeCache::new(MAX_CACHED_TREES)),
         lanes: Arc::new(KeyedLaneMap::new()),
+        compactions: Mutex::new(CompactionRegistry::default()),
         background_tasks: Mutex::new(BackgroundTaskRegistry::new()),
         active_background_task_count: Arc::new(AtomicUsize::new(0)),
         search: SearchCoordinator::new(),

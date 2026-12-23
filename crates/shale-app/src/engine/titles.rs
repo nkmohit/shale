@@ -7,8 +7,14 @@ use shale_core::{
     NotificationLevel, ProviderId, ProviderKind, Role,
 };
 use shale_providers::ChatRequest;
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
+use super::scheduler::BackgroundTaskKey;
 use super::*;
+
+/// Longest time the provider gets to answer before the heuristic title is used.
+const TITLE_PROVIDER_TIMEOUT: Duration = Duration::from_secs(12);
 
 pub(super) fn derive_conversation_title(content: &str) -> Option<String> {
     let mut in_fence = false;
@@ -92,33 +98,46 @@ pub(super) fn sanitize_llm_title(raw: &str) -> Option<String> {
     }
 }
 
+pub(super) struct CompletionRequest {
+    pub(super) provider_id: Option<ProviderId>,
+    pub(super) provider: ProviderKind,
+    pub(super) model_id: String,
+    pub(super) prompt: String,
+    pub(super) params: ModelParams,
+    /// Limit for the whole request, including the provider lookup, which may wait for the
+    /// OS keychain.
+    pub(super) timeout: Duration,
+}
+
 /// Runs a lightweight non-streaming text collection against a resolved provider client
 /// (used for background auto-titling and branch compaction).
+///
+/// Returns `None` as soon as `cancel` fires, on timeout, and if the provider is unavailable.
 pub(super) async fn collect_provider_completion(
     state: &Arc<EngineState>,
-    provider_id: Option<ProviderId>,
-    provider: ProviderKind,
-    model_id: &str,
-    prompt: String,
-    params: ModelParams,
-    timeout: Duration,
+    req: CompletionRequest,
+    cancel: &CancellationToken,
 ) -> Option<String> {
-    let (_cfg, client) = state
-        .resolve_provider_client(provider_id, provider)
-        .await
-        .ok()?;
-    let cancel = state.shutdown.child_token();
-    let synthetic_conv = ConversationId::new();
-    let user_msg = Message::user(synthetic_conv, None, prompt);
-    let chat_req = ChatRequest::new(model_id.to_owned(), vec![user_msg], params);
+    let CompletionRequest {
+        provider_id,
+        provider,
+        model_id,
+        prompt,
+        params,
+        timeout,
+    } = req;
 
     let fut = async {
+        let (_cfg, client) = state
+            .resolve_provider_client(provider_id, provider)
+            .await
+            .ok()?;
+        let synthetic_conv = ConversationId::new();
+        let user_msg = Message::user(synthetic_conv, None, prompt);
+        let chat_req = ChatRequest::new(model_id, vec![user_msg], params);
         let mut part_stream = client.stream_chat(chat_req, cancel.clone()).await.ok()?;
         let mut collected = String::new();
         while let Some(item) = part_stream.next().await {
-            if cancel.is_cancelled() {
-                return None;
-            }
             if let Ok(shale_providers::StreamPart::Text(delta)) = item {
                 collected.push_str(&delta);
             }
@@ -126,7 +145,11 @@ pub(super) async fn collect_provider_completion(
         Some(collected)
     };
 
-    tokio::time::timeout(timeout, fut).await.ok().flatten()
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        result = tokio::time::timeout(timeout, fut) => result.ok().flatten(),
+    }
 }
 
 /// Spawns a fire-and-forget background task to refine a new conversation's title
@@ -204,12 +227,15 @@ pub(super) fn maybe_spawn_background_auto_title(
 
         let Some(raw) = collect_provider_completion(
             &state,
-            provider_id,
-            provider,
-            &target_model,
-            prompt,
-            params,
-            Duration::from_secs(12),
+            CompletionRequest {
+                provider_id,
+                provider,
+                model_id: target_model,
+                prompt,
+                params,
+                timeout: TITLE_PROVIDER_TIMEOUT,
+            },
+            &state.shutdown,
         )
         .await
         else {
@@ -256,13 +282,52 @@ pub(super) fn maybe_spawn_background_auto_title(
     });
 }
 
-pub(super) async fn handle_regenerate_title(
+/// Text of the first turn, which the title is generated from.
+struct TitleSource {
+    first_user: String,
+    first_assistant: Option<String>,
+}
+
+/// Starts a title regeneration. Only reading the first turn and saving the title use the
+/// conversation lane; the provider call in between runs as a tracked background task.
+pub(super) fn dispatch_regenerate_title(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,
     provider_id: Option<ProviderId>,
     provider: ProviderKind,
     model_id: String,
 ) {
+    let s = Arc::clone(state);
+    if !state.try_spawn_background_task(
+        BackgroundTaskKey::RegenerateTitle(conversation_id),
+        move |cancel| {
+            let source = s.run_conversation_step(
+                conversation_id,
+                load_title_source(Arc::clone(&s), conversation_id),
+            );
+            run_title_regeneration(
+                s,
+                conversation_id,
+                provider_id,
+                provider,
+                model_id,
+                source,
+                cancel.token().clone(),
+            )
+        },
+    ) {
+        tracing::debug!(
+            %conversation_id,
+            "deduplicated in-flight RegenerateTitle request"
+        );
+    }
+}
+
+/// Reads the first turn of the active branch. Runs on the conversation lane.
+async fn load_title_source(
+    state: Arc<EngineState>,
+    conversation_id: ConversationId,
+) -> Option<TitleSource> {
     state.flush_dirty_active_streams().await;
     let cached = state.cached_tree_clone(conversation_id);
     let store = Arc::clone(&state.store);
@@ -301,20 +366,38 @@ pub(super) async fn handle_regenerate_title(
                 "Regenerate Title Failed",
                 format!("{err}"),
             );
-            return;
+            return None;
         }
         Err(err) => {
             tracing::error!(error = %err, "regenerate title load panicked");
-            return;
+            return None;
         }
     };
 
-    let Some(first_user) = extracted.0 else {
+    let (Some(first_user), first_assistant) = extracted else {
         state.notify(
             NotificationLevel::Info,
             "Nothing to Title",
             "Send a message first before regenerating the conversation title.",
         );
+        return None;
+    };
+    Some(TitleSource {
+        first_user,
+        first_assistant,
+    })
+}
+
+async fn run_title_regeneration(
+    state: Arc<EngineState>,
+    conversation_id: ConversationId,
+    provider_id: Option<ProviderId>,
+    provider: ProviderKind,
+    model_id: String,
+    source: oneshot::Receiver<Option<TitleSource>>,
+    cancel: CancellationToken,
+) {
+    let Ok(Some(source)) = source.await else {
         return;
     };
 
@@ -324,9 +407,9 @@ pub(super) async fn handle_regenerate_title(
         AutoTitleMode::Off | AutoTitleMode::ActiveModel => model_id,
     };
 
-    let user_snippet: String = first_user.chars().take(600).collect();
-    let assistant_snippet: String = extracted
-        .1
+    let user_snippet: String = source.first_user.chars().take(600).collect();
+    let assistant_snippet: String = source
+        .first_assistant
         .as_deref()
         .unwrap_or("")
         .chars()
@@ -343,20 +426,47 @@ pub(super) async fn handle_regenerate_title(
         ..ModelParams::default()
     };
 
-    let new_title = collect_provider_completion(
-        state,
-        provider_id,
-        provider,
-        &target_model,
-        prompt,
-        params,
-        Duration::from_secs(12),
+    let completion = collect_provider_completion(
+        &state,
+        CompletionRequest {
+            provider_id,
+            provider,
+            model_id: target_model,
+            prompt,
+            params,
+            timeout: TITLE_PROVIDER_TIMEOUT,
+        },
+        &cancel,
     )
-    .await
-    .and_then(|raw| sanitize_llm_title(&raw))
-    .or_else(|| derive_conversation_title(&first_user))
-    .unwrap_or_else(|| FALLBACK_CONVERSATION_TITLE.to_owned());
+    .await;
+    if cancel.is_cancelled() {
+        return;
+    }
+    let new_title = completion
+        .and_then(|raw| sanitize_llm_title(&raw))
+        .or_else(|| derive_conversation_title(&source.first_user))
+        .unwrap_or_else(|| FALLBACK_CONVERSATION_TITLE.to_owned());
 
+    // Waiting for the step keeps the task registered, and so cancellable, until the title is saved.
+    let _ = state
+        .run_conversation_step(
+            conversation_id,
+            persist_regenerated_title(Arc::clone(&state), conversation_id, new_title, cancel),
+        )
+        .await;
+}
+
+/// Saves a regenerated title. Runs on the conversation lane.
+async fn persist_regenerated_title(
+    state: Arc<EngineState>,
+    conversation_id: ConversationId,
+    new_title: String,
+    cancel: CancellationToken,
+) {
+    // Stop, Delete or a manual rename may have arrived while this step was queued.
+    if cancel.is_cancelled() {
+        return;
+    }
     let store = Arc::clone(&state.store);
     let title_for_db = new_title.clone();
     match tokio::task::spawn_blocking(move || {

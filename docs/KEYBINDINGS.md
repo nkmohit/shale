@@ -33,7 +33,7 @@ Shale is keyboard-first: every panel, mode, preset, search view, and streaming c
 | Send message | `↵` | `Enter` | Submits the composer or Arena prompt (`submit_on_enter` via `InputEvent::PressEnter`) |
 | Insert newline | `⇧↵` | `Shift+Enter` | Inserts a line break without submitting |
 | Send prompt (global) | `⌘↵` | `Ctrl+Enter` | Registered as `SendPrompt` in `"Shale"` context; submits the active chat or Arena composer |
-| Stop generation | `⌘.` | `Ctrl+.` | Cancels active chat or Arena streams (`StopGeneration` → `AppCommand::StopGeneration`) |
+| Stop generation | `⌘.` | `Ctrl+.` | Cancels active chat or Arena streams, or a running branch compaction or title regeneration (`StopGeneration` → `AppCommand::StopGeneration`) |
 
 **MCP tool approvals:** Pending MCP tool calls pause execution and display an inline approval card with the server name, tool name, and pretty-printed JSON arguments. Click **Approve** (`AppCommand::ApproveToolCall`) or **Deny** (`AppCommand::DenyToolCall`) on the card, or press `⌘.` / `Ctrl+.` (`StopGeneration`) to cancel the turn. (Global approve/deny keybindings are not currently bound in `actions.rs`.)
 
