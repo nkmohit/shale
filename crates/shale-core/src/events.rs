@@ -798,6 +798,12 @@ pub enum CoreEvent {
         conversation_id: ConversationId,
         message: Box<Message>,
     },
+    /// A new message node was saved on a branch that is not open. The open branch and its scroll
+    /// position stay as they are.
+    InactiveMessageAdded {
+        conversation_id: ConversationId,
+        message: Box<Message>,
+    },
     /// Incremental streamed text and/or reasoning chunk for an assistant message.
     StreamDelta {
         conversation_id: ConversationId,

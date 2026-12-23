@@ -419,7 +419,7 @@ async fn load_branch_snapshot(
         return Err(CompactionFailure::with_notice(
             NotificationLevel::Info,
             "Compaction Not Started",
-            "This branch has a reply in progress. Wait for it to finish or stop it, then compact.",
+            "This conversation has a reply in progress. Wait for it to finish or stop it, then compact.",
         ));
     }
 
@@ -601,9 +601,17 @@ async fn persist_summary(
     state.cache_loaded_tree_if_fresh(tree, stamp);
     // Use conversation-scoped incremental events instead of `ConversationLoaded` so
     // navigating to another conversation while compaction was in flight is not hijacked.
-    state.emit(CoreEvent::MessageAdded {
-        conversation_id,
-        message: Box::new(summary_msg),
+    let message = Box::new(summary_msg);
+    state.emit(if activated {
+        CoreEvent::MessageAdded {
+            conversation_id,
+            message,
+        }
+    } else {
+        CoreEvent::InactiveMessageAdded {
+            conversation_id,
+            message,
+        }
     });
     state.emit(CoreEvent::ConversationUpdated {
         conversation: updated_conv,

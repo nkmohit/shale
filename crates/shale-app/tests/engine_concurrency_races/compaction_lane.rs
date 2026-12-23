@@ -346,7 +346,15 @@ async fn branch_opened_during_compaction_stays_active() {
     .await;
 
     release.notify_one();
+    // `MessageAdded` would open the summary in the UI and scroll the chat to its end.
+    let announced_id = recv_until(&mut fx.rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::InactiveMessageAdded { message, .. } => Some(message.id),
+        CoreEvent::MessageAdded { .. } => panic!("the summary must not be opened"),
+        _ => None,
+    })
+    .await;
     let summary_id = fx.wait_compacted().await;
+    assert_eq!(announced_id, summary_id);
     let stored = fx.store.load_tree(fx.conv_id).expect("load tree");
     assert_eq!(stored.conversation().active_leaf, Some(other_id));
     assert!(stored.get(summary_id).is_some(), "the summary is kept");
@@ -386,7 +394,10 @@ async fn compaction_during_a_streaming_reply_is_rejected_and_keeps_the_reply() {
 
     fx.compact();
     let reason = fx.wait_compaction_failure(PROMPT).await;
-    assert!(reason.contains("reply in progress"), "got: {reason}");
+    assert!(
+        reason.contains("conversation has a reply in progress"),
+        "got: {reason}"
+    );
 
     release.notify_one();
     let reply_id = fx.wait_reply_complete().await;
