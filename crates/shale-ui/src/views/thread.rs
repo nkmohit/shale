@@ -385,17 +385,21 @@ fn render_message_row(
                 .aria_label("Stopped")
                 .flex_shrink_0()
                 .child(
-                    Tag::custom(p.warning.opacity(0.14), p.warning, p.warning.opacity(0.45))
-                        .outline()
-                        .small()
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .font_family(mono.clone())
-                                .whitespace_nowrap()
-                                .child("Stopped"),
-                        ),
+                    Tag::custom(
+                        p.warning_tint(0.14),
+                        p.warning_on_tint,
+                        p.warning.opacity(0.45),
+                    )
+                    .outline()
+                    .small()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .font_family(mono.clone())
+                            .whitespace_nowrap()
+                            .child("Stopped"),
+                    ),
                 )
         });
 
@@ -1559,18 +1563,20 @@ fn render_tool_call_card(
     let is_pending = tc.approval == ToolApprovalState::Pending;
 
     let state_tag = match &tc.approval {
-        ToolApprovalState::Pending => {
-            Tag::custom(p.warning.opacity(0.14), p.warning, p.warning.opacity(0.45))
-                .outline()
-                .small()
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .whitespace_nowrap()
-                        .child("Pending approval"),
-                )
-        }
+        ToolApprovalState::Pending => Tag::custom(
+            p.warning_tint(0.14),
+            p.warning_on_tint,
+            p.warning.opacity(0.45),
+        )
+        .outline()
+        .small()
+        .child(
+            div()
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .whitespace_nowrap()
+                .child("Pending approval"),
+        ),
         ToolApprovalState::Approved => {
             Tag::custom(p.success.opacity(0.14), p.success, p.success.opacity(0.45))
                 .outline()
@@ -1595,18 +1601,20 @@ fn render_tool_call_card(
                         .child("Denied"),
                 )
         }
-        ToolApprovalState::Cancelled { .. } => {
-            Tag::custom(p.warning.opacity(0.14), p.warning, p.warning.opacity(0.45))
-                .outline()
-                .small()
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .whitespace_nowrap()
-                        .child("Cancelled"),
-                )
-        }
+        ToolApprovalState::Cancelled { .. } => Tag::custom(
+            p.warning_tint(0.14),
+            p.warning_on_tint,
+            p.warning.opacity(0.45),
+        )
+        .outline()
+        .small()
+        .child(
+            div()
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .whitespace_nowrap()
+                .child("Cancelled"),
+        ),
     };
 
     let approve_id: gpui_kit::ElementId = if is_primary_pending {
@@ -2207,12 +2215,12 @@ fn approval_note(
         .px(px(8.))
         .py(px(6.))
         .rounded(px(6.))
-        .bg(p.warning.opacity(0.12))
+        .bg(p.warning_tint(0.12))
         .border_1()
         .border_color(p.warning.opacity(0.45))
         .text_size(px(11.5))
         .font_family(mono)
-        .text_color(p.warning)
+        .text_color(p.warning_on_tint)
         .whitespace_normal()
         .child(text.into())
 }
@@ -2479,7 +2487,9 @@ pub(crate) fn build_in_chat_highlight_styles(
             }
         } else {
             HighlightStyle {
-                background_color: Some(p.warning.opacity(0.32)),
+                background_color: Some(p.find_match_tint()),
+                // Reasoning and quotes use muted text, which is too faint on the highlight.
+                color: Some(p.foreground),
                 ..Default::default()
             }
         };
@@ -2876,6 +2886,7 @@ mod in_chat_find_highlight_tests {
             selection: primary,
             success: primary,
             warning,
+            warning_on_tint: warning,
             danger: warning,
             info: primary,
             syntax_key: primary,
@@ -2909,10 +2920,10 @@ mod in_chat_find_highlight_tests {
             "malformed, overlapping, non-char-boundary, and out-of-bounds ranges must be skipped"
         );
 
-        // Inactive match 0: translucent warning fill, no foreground override
+        // Inactive match 0: translucent warning fill with full-strength text
         assert_eq!(styles[0].0, 0..8);
-        assert_eq!(styles[0].1.background_color, Some(p.warning.opacity(0.32)));
-        assert_eq!(styles[0].1.color, None);
+        assert_eq!(styles[0].1.background_color, Some(p.find_match_tint()));
+        assert_eq!(styles[0].1.color, Some(p.foreground));
         assert_eq!(styles[0].1.font_weight, None);
 
         // Active match 1: strong primary accent fill + contrasting foreground + semibold

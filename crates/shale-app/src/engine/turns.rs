@@ -443,11 +443,22 @@ pub(super) fn resolve_cancelled_usage(
     provider_usage: Option<TokenUsage>,
     assistant_msg: &Message,
 ) -> Option<TokenUsage> {
-    let est_content = shale_core::estimate_tokens(&assistant_msg.content) as u64;
-    let est_reasoning = assistant_msg
-        .reasoning
-        .as_deref()
-        .map_or(0, |r| shale_core::estimate_tokens(r) as u64);
+    resolve_partial_usage(
+        provider_usage,
+        &assistant_msg.content,
+        assistant_msg.reasoning.as_deref(),
+    )
+}
+
+/// Text-based core of [`resolve_cancelled_usage`], shared with Arena columns,
+/// which are not [`Message`]s.
+pub(super) fn resolve_partial_usage(
+    provider_usage: Option<TokenUsage>,
+    content: &str,
+    reasoning: Option<&str>,
+) -> Option<TokenUsage> {
+    let est_content = shale_core::estimate_tokens(content) as u64;
+    let est_reasoning = reasoning.map_or(0, |r| shale_core::estimate_tokens(r) as u64);
     let est_output = est_content.saturating_add(est_reasoning);
 
     match provider_usage {

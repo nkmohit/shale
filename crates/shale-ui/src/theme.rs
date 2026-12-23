@@ -1,7 +1,7 @@
 //! Shale theme tokens, GPUI `Theme` integration, 8 built-in themes, Zed live import, and micro-primitives.
 //!
-//! All colors follow the flat, hairline-driven Shale stone palette with WCAG AA contrast
-//! (`>= 5.1:1` even on `tertiary` metadata), unified warm-stone Light ink, Indigo-tinted
+//! All built-in themes maintain WCAG 2.1 AA contrast (`>= 4.5:1`) for primary text, muted labels,
+//! `tertiary` metadata, and syntax tokens across their painted surfaces, with Indigo-tinted
 //! popover shadows, focus rings, and tabular mono telemetry.
 
 use std::sync::{Arc, LazyLock};
@@ -9,13 +9,13 @@ use std::sync::{Arc, LazyLock};
 use gpui_kit::component::highlighter::{HighlightTheme, HighlightThemeStyle};
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeColor, ThemeMode, box_shadow};
 use gpui_kit::{
-    AnyView, App, BoxShadow, Div, FontFeatures, FontId, FontWeight, Hsla, SharedString,
+    AnyView, App, BoxShadow, Div, FontFeatures, FontId, FontWeight, Hsla, Rgba, SharedString,
     Styled as _, TextSystem, Window, div, font, hsla, prelude::*, px, rgb, rgba,
 };
 use serde_json::json;
 use shale_core::{
     CoreResult, ProviderKind, RgbaColor, ShaleThemeTokens, ThemeAppearance,
-    builtin_community_themes, import_zed_theme_json,
+    builtin_community_themes, contrasting_accent_foreground, import_zed_theme_json,
 };
 
 static TABULAR_MONO_FEATURES: LazyLock<FontFeatures> =
@@ -72,6 +72,22 @@ pub fn core_rgba_to_hsla(c: RgbaColor) -> Hsla {
     rgba(packed).into()
 }
 
+/// Converts a GPUI [`Hsla`] color to an 8-bit sRGBA [`RgbaColor`].
+#[must_use]
+pub fn hsla_to_core_rgba(c: Hsla) -> RgbaColor {
+    let rgba = Rgba::from(c);
+    let to_u8 = |v: f32| -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 };
+    RgbaColor::rgba(to_u8(rgba.r), to_u8(rgba.g), to_u8(rgba.b), to_u8(rgba.a))
+}
+
+/// Computes the WCAG 2.1 contrast ratio (`1.0..=21.0`) of `fg` composited over `bg` in sRGB.
+#[must_use]
+pub fn hsla_contrast_ratio_over(fg: Hsla, bg: Hsla) -> f64 {
+    let composited_fg = hsla_to_core_rgba(bg.blend(fg));
+    let opaque_bg = hsla_to_core_rgba(bg);
+    composited_fg.contrast_ratio(opaque_bg)
+}
+
 /// Additional derived UI surface colors resolved from the active GPUI [`Theme`].
 #[derive(Debug, Clone, Copy)]
 pub struct ShalePalette {
@@ -95,6 +111,9 @@ pub struct ShalePalette {
     pub selection: Hsla,
     pub success: Hsla,
     pub warning: Hsla,
+    /// `warning` text for use on a [`ShalePalette::warning_tint`] fill. Plain `warning` is only
+    /// tuned for opaque surfaces and can miss WCAG AA on a tint of itself.
+    pub warning_on_tint: Hsla,
     pub danger: Hsla,
     pub info: Hsla,
     pub syntax_key: Hsla,
@@ -105,6 +124,31 @@ pub struct ShalePalette {
     pub high_visibility_focus_ring: bool,
     /// True when Always-Visible Focus Rings is enabled (rings also show on pointer focus).
     pub always_visible_focus_rings: bool,
+}
+
+/// Opacity of the success / danger tint behind added and removed diff rows.
+const DIFF_ROW_TINT_OPACITY: f32 = 0.14;
+
+/// Opacity of the accent tint behind the active diff hunk header.
+const ACTIVE_HUNK_TINT_OPACITY: f32 = 0.16;
+
+/// Strongest `warning` tint that small `warning_on_tint` text is painted on.
+const WARNING_TINT_MAX_OPACITY: f32 = 0.14;
+
+/// Opacity of the `warning` highlight behind inactive find-in-chat matches. Message text sits
+/// on it, so it must stay light enough for WCAG AA in themes with a dark `warning`.
+const FIND_MATCH_TINT_OPACITY: f32 = 0.25;
+
+/// Colors of a row painted with a translucent tint, with small text kept readable on the
+/// tint as composited over the opaque surface behind it.
+#[derive(Debug, Clone, Copy)]
+pub struct TintedRowColors {
+    /// Translucent row background.
+    pub tint: Hsla,
+    /// Text in the tint's own hue, such as the `+` / `-` marker or the hunk header.
+    pub accent_text: Hsla,
+    /// Neutral metadata such as line numbers. `tertiary` is only tuned for opaque surfaces.
+    pub muted_text: Hsla,
 }
 
 /// Global focus-ring accessibility preferences synced with the active theme and user settings.
@@ -136,45 +180,154 @@ pub fn set_high_contrast_theme_global(enabled: bool, cx: &mut App) {
     cx.set_global(cfg);
 }
 
+/// Theme colors that the derived text colors depend on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DerivedTextInputs {
+    is_dark: bool,
+    background: Hsla,
+    surface: Hsla,
+    elevated: Hsla,
+    sidebar_hover: Hsla,
+    popover: Hsla,
+    muted: Hsla,
+    foreground: Hsla,
+    muted_foreground: Hsla,
+    warning: Hsla,
+}
+
+impl DerivedTextInputs {
+    fn from_theme(t: &Theme) -> Self {
+        Self {
+            is_dark: t.is_dark(),
+            background: t.background,
+            surface: t.sidebar,
+            elevated: t.secondary,
+            sidebar_hover: t.sidebar_accent,
+            popover: t.popover,
+            muted: t.muted,
+            foreground: t.foreground,
+            muted_foreground: t.muted_foreground,
+            warning: t.warning,
+        }
+    }
+}
+
+/// Text colors found by a contrast search. [`ShalePalette::from_app`] runs for every rendered
+/// row, so the search runs once when a theme is applied and the result is stored globally.
+#[derive(Debug, Clone, Copy)]
+struct DerivedTextColors {
+    inputs: DerivedTextInputs,
+    tertiary: Hsla,
+    warning_on_tint: Hsla,
+}
+
+impl gpui_kit::Global for DerivedTextColors {}
+
+impl DerivedTextColors {
+    fn derive(inputs: DerivedTextInputs) -> Self {
+        // Every opaque surface the views paint a warning tint over.
+        let warning_tinted_surfaces = [
+            inputs.background,
+            inputs.surface,
+            inputs.popover,
+            inputs.muted,
+        ]
+        .map(|surface| surface.blend(inputs.warning.opacity(WARNING_TINT_MAX_OPACITY)));
+
+        Self {
+            inputs,
+            tertiary: derive_theme_tertiary(&inputs),
+            warning_on_tint: strengthen_toward_foreground(
+                inputs.warning,
+                inputs.foreground,
+                &warning_tinted_surfaces,
+            ),
+        }
+    }
+}
+
+/// Resolves the `tertiary` metadata color of a theme.
+///
+/// The default Shale themes use explicit WCAG AA tokens: dark `#838896` (>= 4.59:1 on elevated /
+/// 5.19:1 on surface / 5.36:1 on bg) and light `#65645E` (>= 4.88:1 / 5.49:1 / 5.94:1). All other
+/// built-in and imported themes derive the softest hue-faithful blend that still clears WCAG AA
+/// (>= 4.5:1) against every painted surface.
+fn derive_theme_tertiary(inputs: &DerivedTextInputs) -> Hsla {
+    let (default_background, default_surface, default_tertiary) = if inputs.is_dark {
+        (rgb(0x0F_10_13), rgb(0x13_14_18), rgb(0x83_88_96))
+    } else {
+        (rgb(0xFF_FF_FF), rgb(0xF6_F6_F4), rgb(0x65_64_5E))
+    };
+    if approx_hsla_eq(inputs.background, default_background.into())
+        && approx_hsla_eq(inputs.surface, default_surface.into())
+    {
+        return default_tertiary.into();
+    }
+
+    derive_wcag_aa_tertiary(
+        inputs.background,
+        inputs.muted_foreground,
+        inputs.foreground,
+        &[
+            inputs.background,
+            inputs.surface,
+            inputs.elevated,
+            inputs.sidebar_hover,
+            inputs.popover,
+            inputs.muted,
+        ],
+        inputs.is_dark,
+    )
+}
+
 impl ShalePalette {
     /// Derives the Shale palette from the active GPUI theme with WCAG AA `tertiary` contrast.
     #[must_use]
     pub fn from_app(cx: &App) -> Self {
         let t = cx.theme();
         let is_dark = t.is_dark();
-        let default_dark_bg: Hsla = rgb(0x0F_10_13).into();
-        let default_light_bg: Hsla = rgb(0xFF_FF_FF).into();
+        let inputs = DerivedTextInputs::from_theme(t);
+        // The stored colors belong to one theme. If something else changed the theme since,
+        // derive them here rather than return stale ones.
+        let derived = cx
+            .try_global::<DerivedTextColors>()
+            .copied()
+            .filter(|stored| stored.inputs == inputs)
+            .unwrap_or_else(|| DerivedTextColors::derive(inputs));
 
-        // Explicit WCAG AA tertiary tokens:
-        // Dark `#838896` (>= 5.18:1 on surface / 5.35:1 on bg),
-        // Light `#65645E` (>= 5.51:1 on surface / 5.97:1 on bg).
-        let tertiary = if is_dark {
-            if approx_hsla_eq(t.background, default_dark_bg) {
-                rgb(0x83_88_96).into()
+        let (default_key, default_string, default_number, default_punct): (Hsla, Hsla, Hsla, Hsla) =
+            if is_dark {
+                (
+                    rgb(0x8F_B4_FF).into(),
+                    rgb(0x9B_D8_A4).into(),
+                    rgb(0xF0_A4_6A).into(),
+                    rgb(0x8A_8F_9C).into(),
+                )
             } else {
-                t.background.blend(t.muted_foreground.opacity(0.84))
-            }
-        } else if approx_hsla_eq(t.background, default_light_bg) {
-            rgb(0x65_64_5E).into()
-        } else {
-            t.background.blend(t.muted_foreground.opacity(0.86))
-        };
-
-        let (syntax_key, syntax_string, syntax_number, syntax_punct) = if is_dark {
-            (
-                rgb(0x8F_B4_FF).into(),
-                rgb(0x9B_D8_A4).into(),
-                rgb(0xF0_A4_6A).into(),
-                rgb(0x8A_8F_9C).into(),
-            )
-        } else {
-            (
-                rgb(0x30_46_C9).into(),
-                rgb(0x28_73_47).into(),
-                rgb(0xAE_53_17).into(),
-                rgb(0x65_64_5E).into(),
-            )
-        };
+                (
+                    rgb(0x30_46_C9).into(),
+                    rgb(0x28_73_47).into(),
+                    rgb(0xA64F16).into(),
+                    rgb(0x65_64_5E).into(),
+                )
+            };
+        let hl_syntax = &t.highlight_theme.style.syntax;
+        let syntax_key = hl_syntax
+            .style("function")
+            .and_then(|s| s.color)
+            .unwrap_or(default_key);
+        let syntax_string = hl_syntax
+            .style("string")
+            .and_then(|s| s.color)
+            .unwrap_or(default_string);
+        let syntax_number = hl_syntax
+            .style("number")
+            .and_then(|s| s.color)
+            .unwrap_or(default_number);
+        let syntax_punct = hl_syntax
+            .style("punctuation")
+            .and_then(|s| s.color)
+            .unwrap_or(default_punct);
 
         let focus_cfg = cx
             .try_global::<ShaleFocusRingConfig>()
@@ -197,7 +350,7 @@ impl ShalePalette {
             input_border: t.input,
             foreground: t.foreground,
             muted_foreground: t.muted_foreground,
-            tertiary,
+            tertiary: derived.tertiary,
             primary: t.primary,
             primary_hover: t.primary_hover,
             primary_foreground: t.primary_foreground,
@@ -205,6 +358,7 @@ impl ShalePalette {
             selection: t.selection,
             success: t.success,
             warning: t.warning,
+            warning_on_tint: derived.warning_on_tint,
             danger: t.danger,
             info: t.info,
             syntax_key,
@@ -214,6 +368,46 @@ impl ShalePalette {
             high_visibility_focus_ring,
             always_visible_focus_rings,
         }
+    }
+
+    /// Colors for an added (`success`) or removed (`danger`) diff row painted over `base`,
+    /// the opaque surface behind the diff.
+    #[must_use]
+    pub fn diff_row_colors(self, accent: Hsla, base: Hsla) -> TintedRowColors {
+        self.tinted_row_colors(accent, DIFF_ROW_TINT_OPACITY, base)
+    }
+
+    /// Colors for the active diff hunk header painted over `base`, the opaque surface behind it.
+    #[must_use]
+    pub fn active_hunk_colors(self, base: Hsla) -> TintedRowColors {
+        self.tinted_row_colors(self.primary, ACTIVE_HUNK_TINT_OPACITY, base)
+    }
+
+    fn tinted_row_colors(self, accent: Hsla, tint_opacity: f32, base: Hsla) -> TintedRowColors {
+        let tint = accent.opacity(tint_opacity);
+        let painted = [base.blend(tint)];
+        TintedRowColors {
+            tint,
+            accent_text: strengthen_toward_foreground(accent, self.foreground, &painted),
+            muted_text: strengthen_toward_foreground(
+                self.muted_foreground,
+                self.foreground,
+                &painted,
+            ),
+        }
+    }
+
+    /// Returns a `warning` background tint. `warning_on_tint` text stays readable on it, so the
+    /// opacity is capped at the strongest tint that color is derived for.
+    #[must_use]
+    pub fn warning_tint(self, opacity: f32) -> Hsla {
+        self.warning.opacity(opacity.min(WARNING_TINT_MAX_OPACITY))
+    }
+
+    /// Returns the highlight behind inactive find-in-chat matches, for `foreground` text.
+    #[must_use]
+    pub fn find_match_tint(self) -> Hsla {
+        self.warning.opacity(FIND_MATCH_TINT_OPACITY)
     }
 
     /// Returns a hue-consistent modal overlay backdrop color.
@@ -237,6 +431,79 @@ impl ShalePalette {
     pub fn focus_ring_shadow(self) -> Vec<BoxShadow> {
         focus_ring_shadow(self)
     }
+}
+
+/// Contrast target for derived text colors: WCAG AA (`4.5:1`) plus a margin for 8-bit rounding.
+const DERIVED_TEXT_MIN_CONTRAST: f64 = 4.55;
+
+/// Returns the lowest contrast ratio of `text` against the opaque `surfaces`.
+fn min_contrast_over(text: Hsla, surfaces: &[Hsla]) -> f64 {
+    surfaces
+        .iter()
+        .map(|&surface| hsla_contrast_ratio_over(text, surface))
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// Derives a hue-faithful `tertiary` metadata color by softening `muted_fg` toward `bg`
+/// only as far as WCAG 2.1 AA (`>= 4.5:1`) permits against every surface in `surfaces`.
+fn derive_wcag_aa_tertiary(
+    bg: Hsla,
+    muted_fg: Hsla,
+    foreground: Hsla,
+    surfaces: &[Hsla],
+    is_dark: bool,
+) -> Hsla {
+    let min_contrast = |candidate: Hsla| min_contrast_over(candidate, surfaces);
+
+    let preferred_alpha = if is_dark { 0.84 } else { 0.86 };
+    let preferred = bg.blend(muted_fg.opacity(preferred_alpha));
+    if min_contrast(preferred) >= DERIVED_TEXT_MIN_CONTRAST {
+        return preferred;
+    }
+
+    if min_contrast(muted_fg) >= DERIVED_TEXT_MIN_CONTRAST {
+        let mut lo = preferred_alpha;
+        let mut hi = 1.0_f32;
+        let mut best = muted_fg;
+        for _ in 0..16 {
+            let mid = (lo + hi) * 0.5;
+            let candidate = bg.blend(muted_fg.opacity(mid));
+            if min_contrast(candidate) >= DERIVED_TEXT_MIN_CONTRAST {
+                best = candidate;
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        return best;
+    }
+
+    strengthen_toward_foreground(muted_fg, foreground, surfaces)
+}
+
+/// Blends `text` toward `foreground` only as far as WCAG AA requires on every opaque surface in
+/// `surfaces`. Returns `text` unchanged if it already passes, or if `foreground` itself fails.
+fn strengthen_toward_foreground(text: Hsla, foreground: Hsla, surfaces: &[Hsla]) -> Hsla {
+    let passes =
+        |candidate: Hsla| min_contrast_over(candidate, surfaces) >= DERIVED_TEXT_MIN_CONTRAST;
+    if passes(text) || !passes(foreground) {
+        return text;
+    }
+
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    let mut best = foreground;
+    for _ in 0..16 {
+        let mid = (lo + hi) * 0.5;
+        let candidate = text.blend(foreground.opacity(mid));
+        if passes(candidate) {
+            best = candidate;
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    best
 }
 
 fn approx_hsla_eq(a: Hsla, b: Hsla) -> bool {
@@ -643,8 +910,9 @@ pub fn apply_shale_theme_with_typography(
         ThemeMode::Light
     };
 
+    let is_high_contrast = is_high_contrast_theme_name(&tokens.name);
     Theme::change(mode, None, cx);
-    set_high_contrast_theme_global(is_high_contrast_theme_name(&tokens.name), cx);
+    set_high_contrast_theme_global(is_high_contrast, cx);
 
     let bg = core_rgba_to_hsla(tokens.background);
     let surface = core_rgba_to_hsla(tokens.surface);
@@ -660,15 +928,19 @@ pub fn apply_shale_theme_with_typography(
     let success = core_rgba_to_hsla(tokens.success);
     let warning = core_rgba_to_hsla(tokens.warning);
     let danger = core_rgba_to_hsla(tokens.error);
-    let info: Hsla = if is_dark {
-        rgb(0x5A_B8_E8).into()
+    let info_rgba = if is_dark {
+        RgbaColor::rgb(0x5A, 0xB8, 0xE8)
+    } else if is_high_contrast {
+        RgbaColor::rgb(0x1A, 0x54, 0x80)
     } else {
-        rgb(0x2B_7F_B8).into()
+        RgbaColor::rgb(0x24, 0x6B, 0x9C)
     };
+    let info = core_rgba_to_hsla(info_rgba);
 
     let (sidebar_hover, popover_bg, muted_bg, input_border, ring, scrollbar_thumb, overlay) =
         if is_dark {
-            let is_default_dark = tokens.background == RgbaColor::rgb(0x0F, 0x10, 0x13);
+            let is_default_dark = tokens.background == RgbaColor::rgb(0x0F, 0x10, 0x13)
+                && tokens.surface == RgbaColor::rgb(0x13, 0x14, 0x18);
             if is_default_dark {
                 (
                     rgb(0x1B_1D_22).into(),
@@ -691,7 +963,8 @@ pub fn apply_shale_theme_with_typography(
                 )
             }
         } else {
-            let is_default_light = tokens.background == RgbaColor::rgb(0xFF, 0xFF, 0xFF);
+            let is_default_light = tokens.background == RgbaColor::rgb(0xFF, 0xFF, 0xFF)
+                && tokens.surface == RgbaColor::rgb(0xF6, 0xF6, 0xF4);
             if is_default_light {
                 (
                     rgb(0xED_ED_EA).into(),
@@ -800,13 +1073,23 @@ pub fn apply_shale_theme_with_typography(
     colors.tab_active_foreground = fg;
 
     colors.success = success;
-    colors.success_foreground = accent_fg;
+    colors.success_foreground = core_rgba_to_hsla(contrasting_accent_foreground(
+        tokens.success,
+        tokens.background,
+    ));
     colors.warning = warning;
-    colors.warning_foreground = accent_fg;
+    colors.warning_foreground = core_rgba_to_hsla(contrasting_accent_foreground(
+        tokens.warning,
+        tokens.background,
+    ));
     colors.danger = danger;
-    colors.danger_foreground = rgb(0xFF_FF_FF).into();
+    colors.danger_foreground = core_rgba_to_hsla(contrasting_accent_foreground(
+        tokens.error,
+        tokens.background,
+    ));
     colors.info = info;
-    colors.info_foreground = accent_fg;
+    colors.info_foreground =
+        core_rgba_to_hsla(contrasting_accent_foreground(info_rgba, tokens.background));
 
     colors.slider_bar = accent;
     colors.slider_thumb = if is_dark {
@@ -874,6 +1157,9 @@ pub fn apply_shale_theme_with_typography(
         Theme::sync_base(cx);
         cx.refresh_windows();
     }
+
+    let derived = DerivedTextColors::derive(DerivedTextInputs::from_theme(cx.theme()));
+    cx.set_global(derived);
 }
 
 /// Parses a Zed theme JSON document and live-applies its first variant to GPUI's [`Theme`].
@@ -1713,6 +1999,102 @@ mod tests {
             );
             assert_fixed_width_advances(cx.text_system(), cx.theme().mono_font_family.as_ref());
             assert_proportional_advances(cx.text_system(), cx.theme().font_family.as_ref());
+        });
+    }
+
+    #[test]
+    fn builtin_all_themes_meet_wcag_aa_across_core_surfaces() {
+        const WCAG_AA: f64 = 4.5;
+
+        let themes = builtin_all_themes();
+        assert_eq!(themes.len(), 8);
+
+        for theme in &themes {
+            let surfaces = [
+                ("background", theme.background),
+                ("surface", theme.surface),
+                ("elevated_surface", theme.elevated_surface),
+            ];
+            let foregrounds = [
+                ("text", theme.text),
+                ("text_muted", theme.text_muted),
+                ("text_accent", theme.text_accent),
+                ("accent", theme.accent),
+                ("success", theme.success),
+                ("warning", theme.warning),
+                ("error", theme.error),
+                ("syntax.keyword", theme.syntax.keyword),
+                ("syntax.string", theme.syntax.string),
+                ("syntax.comment", theme.syntax.comment),
+                ("syntax.function", theme.syntax.function),
+                ("syntax.type_name", theme.syntax.type_name),
+                ("syntax.number", theme.syntax.number),
+                ("syntax.operator", theme.syntax.operator),
+                ("syntax.constant", theme.syntax.constant),
+                ("syntax.variable", theme.syntax.variable),
+                ("syntax.punctuation", theme.syntax.punctuation),
+            ];
+
+            for (fg_name, fg) in foregrounds {
+                for (bg_name, bg) in surfaces {
+                    let ratio = fg.contrast_ratio_over(bg);
+                    assert!(
+                        ratio >= WCAG_AA,
+                        "{}: {fg_name} ({fg}) on {bg_name} ({bg}) = {ratio:.2}:1 < {WCAG_AA:.1}:1",
+                        theme.name
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn derive_wcag_aa_tertiary_preserves_contrast_even_for_tight_custom_palettes() {
+        let bg = core_rgba_to_hsla(RgbaColor::rgb(0x1E, 0x1E, 0x2E));
+        let surface = core_rgba_to_hsla(RgbaColor::rgb(0x18, 0x18, 0x25));
+        let elevated = core_rgba_to_hsla(RgbaColor::rgb(0x31, 0x32, 0x44));
+        let fg = core_rgba_to_hsla(RgbaColor::rgb(0xCD, 0xD6, 0xF4));
+        // Deliberately under-contrasted muted color (~3.0:1 on elevated) as from a Zed theme.
+        let weak_muted = core_rgba_to_hsla(RgbaColor::rgb(0x75, 0x7A, 0x90));
+
+        let surfaces = [bg, surface, elevated];
+        let tertiary = derive_wcag_aa_tertiary(bg, weak_muted, fg, &surfaces, true);
+        for surface in surfaces {
+            let ratio = hsla_contrast_ratio_over(tertiary, surface);
+            assert!(
+                ratio >= 4.5,
+                "derived tertiary must meet WCAG AA on every surface, got {ratio:.2}:1"
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn derived_text_colors_are_stored_once_per_theme(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::component::init(cx);
+
+            for theme in builtin_all_themes() {
+                apply_shale_theme(&theme, cx);
+                let inputs = DerivedTextInputs::from_theme(cx.theme());
+                let mut stored = *cx.global::<DerivedTextColors>();
+                assert_eq!(stored.inputs, inputs, "{}: stale colors", theme.name);
+
+                // A marker color shows that `from_app` reads the stored value, not a new search.
+                let marker = hsla(0.5, 1.0, 0.5, 1.0);
+                stored.tertiary = marker;
+                stored.warning_on_tint = marker;
+                cx.set_global(stored);
+                let p = ShalePalette::from_app(cx);
+                assert_eq!(p.tertiary, marker, "{}: tertiary", theme.name);
+                assert_eq!(p.warning_on_tint, marker, "{}: warning", theme.name);
+            }
+
+            // A theme changed behind Shale's back must not get the stored colors.
+            Theme::update(cx, |theme| theme.colors.background = rgb(0x20_20_20).into());
+            let expected = DerivedTextColors::derive(DerivedTextInputs::from_theme(cx.theme()));
+            let p = ShalePalette::from_app(cx);
+            assert_eq!(p.tertiary, expected.tertiary);
+            assert_eq!(p.warning_on_tint, expected.warning_on_tint);
         });
     }
 }
