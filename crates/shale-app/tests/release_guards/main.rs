@@ -13,6 +13,9 @@ use std::process::{Command, Output};
 
 mod packaging_and_manifests;
 mod signing_and_workflow;
+mod windows_executable;
+#[path = "../../build_support/windows_resource.rs"]
+mod windows_resource;
 
 const RELEASE_WORKFLOW: &str = include_str!("../../../../.github/workflows/release.yml");
 

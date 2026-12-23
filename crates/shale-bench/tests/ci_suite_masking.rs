@@ -250,9 +250,47 @@ fn ci_workflow_enforces_pr_and_headline_budget_gates() {
         "perf-and-size-gates must enforce real-binary --app-gates"
     );
     assert!(
+        perf_job.contains("--app-log-dir \"${RUNNER_TEMP}/bench-report/app-gate-logs\"")
+            && perf_job.contains("path: ${{ runner.temp }}/bench-report")
+            && perf_job.contains("if: ${{ !cancelled() }}"),
+        "perf-and-size-gates must upload the app gate logs even when a gate fails"
+    );
+    assert!(
         perf_job.contains("COMP_HEADROOM_MB") && perf_job.contains("LOW_HEADROOM_BYTES"),
         "perf-and-size-gates must track and warn on binary size headroom"
     );
+}
+
+/// Without `-noreset`, Xvfb can drop an app that is still connecting (issue #419).
+#[test]
+fn ci_and_release_run_the_same_app_gates_on_an_xvfb_that_never_resets() {
+    let release_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/release.yml");
+    let release_yaml = fs::read_to_string(&release_path)
+        .unwrap_or_else(|err| panic!("read {}: {err}", release_path.display()))
+        .replace("\r\n", "\n");
+    let ci_command = xvfb_command(job_body(
+        &split_jobs(&read_ci_workflow()),
+        "perf-and-size-gates",
+    ));
+    let release_command = xvfb_command(job_body(&split_jobs(&release_yaml), "perf-gate"));
+
+    assert!(ci_command.contains(" -noreset"), "{ci_command}");
+    assert!(ci_command.contains(" --app-gates "), "{ci_command}");
+    assert!(ci_command.ends_with(" --fail-on-budget"), "{ci_command}");
+    assert_eq!(release_command, ci_command);
+}
+
+/// Returns the only `xvfb-run` command of a job as one line.
+fn xvfb_command(job: &str) -> String {
+    let joined = job.replace("\\\n", " ");
+    let mut commands = joined
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("xvfb-run "));
+    let command = commands.next().expect("job must start Xvfb");
+    assert!(commands.next().is_none(), "expected one xvfb-run command");
+    command.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// `fuzz/` is outside the workspace, so only fuzz.yml notices when a parser crate

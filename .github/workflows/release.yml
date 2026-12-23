@@ -420,14 +420,9 @@ jobs:
         # x86_64-pc-windows-msvc requires SEH unwind tables; do not pass -C force-unwind-tables=no.
         run: cargo build --release -p shale-app --locked --target x86_64-pc-windows-msvc
 
-      - name: Generate Windows application icon
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          python packaging/scripts/generate_icons.py --ico dist/shale.ico
-          if (-not (Test-Path "dist/shale.ico")) {
-            throw "Expected generated icon at dist/shale.ico"
-          }
+      - name: Verify shale.exe subsystem, icon and version resources
+        shell: bash
+        run: bash packaging/scripts/release_guards.sh verify-windows-exe target/x86_64-pc-windows-msvc/release/shale.exe
 
       - name: Sign shale.exe
         shell: pwsh
@@ -512,7 +507,7 @@ jobs:
             -d BinaryPath="target/x86_64-pc-windows-msvc/release/shale.exe" `
             -d LicensePath="LICENSE" `
             -d ThirdPartyLicensesPath="dist/notices/THIRD_PARTY_LICENSES" `
-            -d IconPath="dist/shale.ico" `
+            -d IconPath="packaging/windows/shale.ico" `
             -o "dist/artifacts/shale-$version-x86_64.msi"
           if ($LASTEXITCODE -ne 0) { throw "wix build failed (exit $LASTEXITCODE)" }
 
@@ -717,12 +712,29 @@ jobs:
               fi
             done
           fi
-          xvfb-run -a cargo run --release -p shale-bench --locked -- ci \
+          # By default Xvfb resets, and drops clients that are still connecting, whenever its last
+          # client disconnects. The app's hotkey probe opens and closes a connection while the
+          # window backend is connecting, so without `-noreset` a launch can lose its display.
+          # `-s` replaces xvfb-run's default arguments, so the default screen is repeated.
+          xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" \
+            cargo run --release -p shale-bench --locked -- ci \
             --binary target/release/shale \
             --require-binary \
             --app-gates \
             --require-app-gates \
+            --app-log-dir "${RUNNER_TEMP}/bench-report/app-gate-logs" \
+            --out-md "${RUNNER_TEMP}/bench-report/BENCHMARKS.md" \
+            --out-csv "${RUNNER_TEMP}/bench-report/ci_results.csv" \
             --fail-on-budget
+
+      # Also on failure: the app logs show why a launch missed its ready file.
+      - name: Upload benchmark report & app gate logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-report
+          path: ${{ runner.temp }}/bench-report
+          if-no-files-found: ignore
 
       - name: Run memory & WAL soak smoke (50 cycles)
         run: cargo run --release -p shale-bench --locked -- soak --cycles 50 --warmup 10 --fail-on-budget
