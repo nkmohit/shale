@@ -211,6 +211,9 @@ pub struct ShaleRootView {
     arena_diff_cache: RefCell<arena::ArenaDiffCache>,
     /// Bounded cache of decoded composer attachment preview snippets (`SharedString`).
     composer_attachment_preview_cache: RefCell<composer::ComposerAttachmentPreviewCache>,
+    /// Focus handle of the attachment chip that opened the current preview, so closing the preview
+    /// from the keyboard can return focus to it.
+    attachment_preview_opener: Option<FocusHandle>,
     /// Rolling GPUI frame-interval tracker driving the titlebar perf chip when enabled.
     frame_timing: FrameTimingTracker,
     /// Whether an `on_next_frame` sampling chain is currently active.
@@ -1015,6 +1018,7 @@ impl ShaleRootView {
             tool_output_preview_cache: RefCell::default(),
             arena_diff_cache: RefCell::default(),
             composer_attachment_preview_cache: RefCell::default(),
+            attachment_preview_opener: None,
             frame_timing: FrameTimingTracker::new(),
             frame_sampler_scheduled: false,
             frame_sampler_generation: 0,
@@ -5904,7 +5908,7 @@ impl Render for ShaleRootView {
                 this.state.mention_menu_open = false;
                 this.state.mention_trigger = None;
                 this.state.mention_selected = 0;
-                this.state.preview_attachment_id = None;
+                let preview_opener = this.close_attachment_preview();
                 this.state.context_budget_popover_open = false;
                 this.state.pending_over_budget_confirm = false;
                 this.state.pending_arena_over_budget_confirm = false;
@@ -5934,7 +5938,10 @@ impl Render for ShaleRootView {
                         this.close_artifact_pane(cx);
                     }
                 }
-                this.focus_handle.focus(window, cx);
+                preview_opener
+                    .as_ref()
+                    .unwrap_or(&this.focus_handle)
+                    .focus(window, cx);
                 cx.notify();
             }))
             .on_mouse_move(

@@ -362,3 +362,72 @@ fn user_message_actions_are_visible_while_one_has_keyboard_focus(cx: &mut TestAp
     })
     .unwrap();
 }
+
+/// Tabs to a control that is only a few stops away from the current focus.
+fn tab_to_nearby(id: &'static str, window: &mut Window, cx: &mut gpui_kit::App) {
+    for _ in 0..5 {
+        window.press("tab", cx);
+        if window.find(id).focused() == Some(true) {
+            return;
+        }
+    }
+    panic!("Tab does not reach {id}");
+}
+
+/// Whether the second attachment chip itself has focus. A chip also reports focus while its nested
+/// remove button has it.
+fn second_chip_has_focus(window: &Window) -> bool {
+    window.find("composer-att-1").focused() == Some(true)
+        && window.find("remove-att-1").focused() == Some(false)
+}
+
+#[gpui_kit::test]
+fn closing_the_attachment_preview_from_the_keyboard_returns_focus_to_its_attachment(
+    cx: &mut TestAppContext,
+) {
+    // Two attachments, so focus on the first chip or on the composer would not pass.
+    let state = demo_state_with(|state| {
+        let mut second = state.composer_attachments[0].clone();
+        second.id = shale_core::AttachmentId::new();
+        state.composer_attachments.push(second);
+    });
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let second_id = view.read(cx).state().composer_attachments[1].id;
+        window.click("composer-att-1", cx);
+        assert_eq!(view.read(cx).state().preview_attachment_id, Some(second_id));
+
+        tab_to_nearby("composer-att-preview-close", window, cx);
+        window.press("enter", cx);
+        assert_eq!(view.read(cx).state().preview_attachment_id, None);
+        assert!(
+            second_chip_has_focus(window),
+            "the close button returns focus to the attachment"
+        );
+
+        window.press("enter", cx);
+        assert_eq!(
+            view.read(cx).state().preview_attachment_id,
+            Some(second_id),
+            "Enter on the chip opens its preview"
+        );
+        tab_to_nearby("composer-att-preview-close", window, cx);
+        assert!(
+            (0..5).any(|_| {
+                window.press("shift-tab", cx);
+                second_chip_has_focus(window)
+            }),
+            "the chip is a tab stop"
+        );
+        tab_to_nearby("composer-att-preview-close", window, cx);
+        window.press("escape", cx);
+        assert_eq!(view.read(cx).state().preview_attachment_id, None);
+        assert!(
+            second_chip_has_focus(window),
+            "Escape returns focus to the attachment"
+        );
+    })
+    .unwrap();
+}
