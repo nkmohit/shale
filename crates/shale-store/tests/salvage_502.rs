@@ -221,6 +221,21 @@ fn damaged_settings_index_loses_nothing() {
 }
 
 #[test]
+fn words_inside_unspaced_text_are_found_after_a_recovery() {
+    let library = Library::create();
+    let store = open(&library.path);
+    let message = Message::user(library.conversations[0], None, "今日は天気がいいです");
+    store.insert_message(&message).expect("message");
+    checkpoint_store_wal(&store).expect("checkpoint");
+    drop(store);
+    library.overwrite_page(library.root_page("sqlite_autoindex_app_settings_1"));
+
+    let (store, _) = library.salvage();
+    let (found, _) = store.search_messages("天気", 10).expect("search");
+    assert_eq!(found.len(), 1);
+}
+
+#[test]
 fn damaged_message_pages_cost_only_their_own_rows() {
     let library = Library::create();
     library.overwrite_message_page("needle0x0y");

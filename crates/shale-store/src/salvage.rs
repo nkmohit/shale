@@ -266,7 +266,7 @@ SET message_count = (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c
         ORDER BY m.created_at DESC, m.seq DESC LIMIT 1
     );
 INSERT INTO messages_fts(rowid, content, conversation_id, message_id)
-SELECT seq, content, conversation_id, id FROM messages
+SELECT seq, shale_fts_text(content), conversation_id, id FROM messages
 WHERE status NOT IN ('pending', 'streaming');
 INSERT INTO knowledge_chunks_fts(knowledge_chunks_fts) VALUES ('rebuild');
 ";

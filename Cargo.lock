@@ -7342,6 +7342,7 @@ name = "shale-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ashpd 0.13.13",
  "chrono",
  "dirs 7.0.0",
  "embed-resource",
@@ -7362,6 +7363,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "x11rb",
+ "zbus 5.19.0",
 ]
 
 [[package]]
