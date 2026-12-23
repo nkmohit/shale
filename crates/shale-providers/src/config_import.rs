@@ -286,7 +286,7 @@ pub struct ZedSettingsImport {
     pub mcp_servers: Vec<ImportedMcpServer>,
     /// Provider/model entries parsed from Zed's `language_models` map.
     pub provider_models: Vec<ImportedProviderModel>,
-    /// Non-fatal top-level warnings.
+    /// Non-fatal top-level warnings, including one per server skipped for its URL.
     pub warnings: Vec<String>,
 }
 
@@ -299,7 +299,8 @@ pub struct ExternalConfigImport {
     pub mcp_servers: Vec<ImportedMcpServer>,
     /// Imported LLM provider/model definitions (API keys isolated).
     pub provider_models: Vec<ImportedProviderModel>,
-    /// Non-fatal warnings across the imported config.
+    /// Non-fatal warnings across the imported config, including one per server
+    /// skipped for its URL.
     pub warnings: Vec<String>,
 }
 
@@ -715,12 +716,76 @@ fn entry_enabled(obj: &Map<String, Value>) -> bool {
     obj.get("enabled").and_then(Value::as_bool).unwrap_or(true)
 }
 
+/// Validates a server's URL. A refused URL adds one message to `skipped` and
+/// returns `None`, so the other servers in the file still import.
+fn accept_mcp_url(name: &str, raw_url: &str, skipped: &mut Vec<String>) -> Option<String> {
+    match validate_mcp_url(name, raw_url) {
+        Ok(url) => Some(url),
+        Err(err) => {
+            let reason = match err {
+                ProviderError::InvalidConfig(message) => message,
+                other => other.to_string(),
+            };
+            skipped.push(format!("Skipped {reason}"));
+            None
+        }
+    }
+}
+
+/// Fails an import that produced nothing because every URL was refused, so that
+/// callers do not report success.
+fn reject_empty_import(
+    label: &str,
+    is_empty: bool,
+    skipped: &[String],
+) -> Result<(), ProviderError> {
+    if !is_empty || skipped.is_empty() {
+        return Ok(());
+    }
+    const MAX_LISTED: usize = 5;
+    let mut message = format!(
+        "{label}: nothing could be imported. {}",
+        skipped[..skipped.len().min(MAX_LISTED)].join("; ")
+    );
+    if skipped.len() > MAX_LISTED {
+        message.push_str(&format!("; and {} more", skipped.len() - MAX_LISTED));
+    }
+    Err(ProviderError::InvalidConfig(message))
+}
+
+/// Servers parsed from one MCP-only config, with one warning per skipped server.
+type McpServersWithWarnings = (Vec<ImportedMcpServer>, Vec<String>);
+
+fn parse_server_map(
+    label: &str,
+    source: ExternalAppKind,
+    servers_map: &Map<String, Value>,
+    allow_http: bool,
+) -> Result<McpServersWithWarnings, ProviderError> {
+    let mut servers = Vec::with_capacity(servers_map.len());
+    let mut skipped = Vec::new();
+    for (name, entry) in servers_map {
+        servers.extend(parse_mcp_entry(
+            source,
+            name,
+            entry,
+            allow_http,
+            &mut skipped,
+        )?);
+    }
+    reject_empty_import(label, servers.is_empty(), &skipped)?;
+    Ok((servers, skipped))
+}
+
+/// Parses one server entry. Returns `None` when its URL was refused (see
+/// [`accept_mcp_url`]).
 fn parse_mcp_entry(
     source: ExternalAppKind,
     name: &str,
     entry: &Value,
     allow_http: bool,
-) -> Result<ImportedMcpServer, ProviderError> {
+    skipped: &mut Vec<String>,
+) -> Result<Option<ImportedMcpServer>, ProviderError> {
     let Some(obj) = entry.as_object() else {
         return Err(ProviderError::InvalidConfig(format!(
             "MCP server `{name}`: configuration must be a JSON object"
@@ -765,11 +830,13 @@ fn parse_mcp_entry(
                 "MCP server `{name}`: HTTP/SSE server requires a non-empty `url`"
             )));
         };
-        let url = validate_mcp_url(name, raw_url)?;
+        let Some(url) = accept_mcp_url(name, raw_url, skipped) else {
+            return Ok(None);
+        };
         let (headers, secret_headers) =
             partition_headers_map(name, obj.get("headers"), &mut warnings)?;
         let (_, secret_env_vars) = partition_env_map(name, obj.get("env"), &mut warnings)?;
-        return Ok(ImportedMcpServer {
+        return Ok(Some(ImportedMcpServer {
             id: slugify(name),
             name: name.to_owned(),
             source,
@@ -782,7 +849,7 @@ fn parse_mcp_entry(
             secret_env_vars,
             secret_headers,
             warnings,
-        });
+        }));
     }
 
     // Stdio transport
@@ -804,7 +871,7 @@ fn parse_mcp_entry(
     let args = parse_string_vec(name, "args", obj.get("args"))?;
     let (env, secret_env_vars) = partition_env_map(name, obj.get("env"), &mut warnings)?;
 
-    Ok(ImportedMcpServer {
+    Ok(Some(ImportedMcpServer {
         id: slugify(name),
         name: name.to_owned(),
         source,
@@ -813,7 +880,7 @@ fn parse_mcp_entry(
         secret_env_vars,
         secret_headers: BTreeMap::new(),
         warnings,
-    })
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -828,12 +895,20 @@ fn parse_mcp_entry(
 /// [`ImportedMcpServer::secret_env_vars`] as [`SecretKey`]s so callers store
 /// them exclusively in the OS keychain.
 ///
+/// Servers with a refused URL are skipped. Use [`detect_and_import_external_config`]
+/// to also receive one warning per skipped server.
+///
 /// # Errors
 /// Returns [`ProviderError::InvalidConfig`] on malformed JSON, missing
-/// `mcpServers` map, or invalid server entries.
+/// `mcpServers` map, invalid server entries, or if every
+/// server was skipped.
 pub fn import_claude_desktop_mcp_json(
     json_str: &str,
 ) -> Result<Vec<ImportedMcpServer>, ProviderError> {
+    parse_claude_desktop_mcp_json(json_str).map(|(servers, _)| servers)
+}
+
+fn parse_claude_desktop_mcp_json(json_str: &str) -> Result<McpServersWithWarnings, ProviderError> {
     let root = parse_config_root("Claude Desktop config", json_str, false)?;
     let Some(servers_val) = root.get("mcpServers") else {
         return Err(ProviderError::InvalidConfig(
@@ -846,16 +921,12 @@ pub fn import_claude_desktop_mcp_json(
         ));
     };
 
-    let mut out = Vec::with_capacity(servers_map.len());
-    for (name, entry) in servers_map {
-        out.push(parse_mcp_entry(
-            ExternalAppKind::ClaudeDesktop,
-            name,
-            entry,
-            false,
-        )?);
-    }
-    Ok(out)
+    parse_server_map(
+        "Claude Desktop config",
+        ExternalAppKind::ClaudeDesktop,
+        servers_map,
+        false,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -868,10 +939,18 @@ pub fn import_claude_desktop_mcp_json(
 /// Secret environment variables and secret HTTP headers (e.g. `Authorization`,
 /// `x-api-key`) are isolated in [`SecretKey`]s.
 ///
+/// Servers with a refused URL are skipped. Use [`detect_and_import_external_config`]
+/// to also receive one warning per skipped server.
+///
 /// # Errors
 /// Returns [`ProviderError::InvalidConfig`] on malformed JSON, missing
-/// `mcpServers` object, invalid entries, or unsafe HTTP URLs.
+/// `mcpServers` object, invalid entries, or if every server was
+/// skipped.
 pub fn import_cursor_mcp_json(json_str: &str) -> Result<Vec<ImportedMcpServer>, ProviderError> {
+    parse_cursor_mcp_json(json_str).map(|(servers, _)| servers)
+}
+
+fn parse_cursor_mcp_json(json_str: &str) -> Result<McpServersWithWarnings, ProviderError> {
     let root = parse_config_root("Cursor MCP config", json_str, true)?;
     let Some(servers_val) = root.get("mcpServers") else {
         return Err(ProviderError::InvalidConfig(
@@ -884,11 +963,12 @@ pub fn import_cursor_mcp_json(json_str: &str) -> Result<Vec<ImportedMcpServer>, 
         ));
     };
 
-    let mut out = Vec::with_capacity(servers_map.len());
-    for (name, entry) in servers_map {
-        out.push(parse_mcp_entry(ExternalAppKind::Cursor, name, entry, true)?);
-    }
-    Ok(out)
+    parse_server_map(
+        "Cursor MCP config",
+        ExternalAppKind::Cursor,
+        servers_map,
+        true,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -899,10 +979,18 @@ pub fn import_cursor_mcp_json(json_str: &str) -> Result<Vec<ImportedMcpServer>, 
 /// `mcp.servers` from `settings.json`) supporting stdio and HTTP/SSE servers
 /// as well as JSONC comments and trailing commas.
 ///
+/// Servers with a refused URL are skipped. Use [`detect_and_import_external_config`]
+/// to also receive one warning per skipped server.
+///
 /// # Errors
 /// Returns [`ProviderError::InvalidConfig`] on malformed JSON, missing
-/// `servers` map, invalid entries, or unsafe HTTP URLs.
+/// `servers` map, invalid entries, or if every server was
+/// skipped.
 pub fn import_vscode_mcp_json(json_str: &str) -> Result<Vec<ImportedMcpServer>, ProviderError> {
+    parse_vscode_mcp_json(json_str).map(|(servers, _)| servers)
+}
+
+fn parse_vscode_mcp_json(json_str: &str) -> Result<McpServersWithWarnings, ProviderError> {
     let root = parse_config_root("VS Code MCP config", json_str, true)?;
     let servers_val = root
         .get("servers")
@@ -918,11 +1006,12 @@ pub fn import_vscode_mcp_json(json_str: &str) -> Result<Vec<ImportedMcpServer>, 
         ));
     };
 
-    let mut out = Vec::with_capacity(servers_map.len());
-    for (name, entry) in servers_map {
-        out.push(parse_mcp_entry(ExternalAppKind::VsCode, name, entry, true)?);
-    }
-    Ok(out)
+    parse_server_map(
+        "VS Code MCP config",
+        ExternalAppKind::VsCode,
+        servers_map,
+        true,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -935,11 +1024,12 @@ pub fn import_vscode_mcp_json(json_str: &str) -> Result<Vec<ImportedMcpServer>, 
 /// `google`).
 ///
 /// # Errors
-/// Returns [`ProviderError::InvalidConfig`] on malformed JSON or invalid
-/// server/provider definitions.
+/// Returns [`ProviderError::InvalidConfig`] on malformed JSON, invalid
+/// server/provider definitions, or if refused URLs left nothing to import.
 pub fn import_zed_settings_json(json_str: &str) -> Result<ZedSettingsImport, ProviderError> {
     let root = parse_config_root("Zed settings", json_str, true)?;
     let mut result = ZedSettingsImport::default();
+    let mut skipped = Vec::new();
 
     if let Some(ctx_val) = root.get("context_servers") {
         let Some(ctx_map) = ctx_val.as_object() else {
@@ -950,7 +1040,7 @@ pub fn import_zed_settings_json(json_str: &str) -> Result<ZedSettingsImport, Pro
         for (name, entry) in ctx_map {
             result
                 .mcp_servers
-                .push(parse_zed_context_server(name, entry)?);
+                .extend(parse_zed_context_server(name, entry, &mut skipped)?);
         }
     }
 
@@ -963,10 +1053,18 @@ pub fn import_zed_settings_json(json_str: &str) -> Result<ZedSettingsImport, Pro
         parse_zed_language_models(lm_map, &mut result.provider_models, &mut result.warnings)?;
     }
 
+    let is_empty = result.mcp_servers.is_empty() && result.provider_models.is_empty();
+    reject_empty_import("Zed settings", is_empty, &skipped)?;
+    result.warnings.extend(skipped);
+
     Ok(result)
 }
 
-fn parse_zed_context_server(name: &str, entry: &Value) -> Result<ImportedMcpServer, ProviderError> {
+fn parse_zed_context_server(
+    name: &str,
+    entry: &Value,
+    skipped: &mut Vec<String>,
+) -> Result<Option<ImportedMcpServer>, ProviderError> {
     let Some(obj) = entry.as_object() else {
         return Err(ProviderError::InvalidConfig(format!(
             "Zed context server `{name}`: configuration must be a JSON object"
@@ -982,11 +1080,13 @@ fn parse_zed_context_server(name: &str, entry: &Value) -> Result<ImportedMcpServ
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let url = validate_mcp_url(name, raw_url)?;
+        let Some(url) = accept_mcp_url(name, raw_url, skipped) else {
+            return Ok(None);
+        };
         let (headers, secret_headers) =
             partition_headers_map(name, obj.get("headers"), &mut warnings)?;
         let (_, secret_env_vars) = partition_env_map(name, obj.get("env"), &mut warnings)?;
-        return Ok(ImportedMcpServer {
+        return Ok(Some(ImportedMcpServer {
             id: slugify(name),
             name: name.to_owned(),
             source: ExternalAppKind::Zed,
@@ -1002,7 +1102,7 @@ fn parse_zed_context_server(name: &str, entry: &Value) -> Result<ImportedMcpServ
             secret_env_vars,
             secret_headers,
             warnings,
-        });
+        }));
     }
 
     // Classic Zed nested shape: { "command": { "path": "...", "args": [...], "env": {...} } }
@@ -1025,7 +1125,7 @@ fn parse_zed_context_server(name: &str, entry: &Value) -> Result<ImportedMcpServ
         let args = parse_string_vec(name, "command.args", cmd_obj.get("args"))?;
         let env_source = cmd_obj.get("env").or_else(|| obj.get("env"));
         let (env, secret_env_vars) = partition_env_map(name, env_source, &mut warnings)?;
-        return Ok(ImportedMcpServer {
+        return Ok(Some(ImportedMcpServer {
             id: slugify(name),
             name: name.to_owned(),
             source: ExternalAppKind::Zed,
@@ -1038,11 +1138,11 @@ fn parse_zed_context_server(name: &str, entry: &Value) -> Result<ImportedMcpServ
             secret_env_vars,
             secret_headers: BTreeMap::new(),
             warnings,
-        });
+        }));
     }
 
     // Flat Zed shape: { "command": "npx", "args": [...], "env": {...} }
-    parse_mcp_entry(ExternalAppKind::Zed, name, entry, true)
+    parse_mcp_entry(ExternalAppKind::Zed, name, entry, true, skipped)
 }
 
 fn parse_zed_language_models(
@@ -1516,30 +1616,30 @@ pub fn detect_and_import_external_config(
 
     match source {
         ExternalAppKind::ClaudeDesktop => {
-            let mcp_servers = import_claude_desktop_mcp_json(json_str)?;
+            let (mcp_servers, warnings) = parse_claude_desktop_mcp_json(json_str)?;
             Ok(ExternalConfigImport {
                 source,
                 mcp_servers,
                 provider_models: Vec::new(),
-                warnings: Vec::new(),
+                warnings,
             })
         }
         ExternalAppKind::Cursor => {
-            let mcp_servers = import_cursor_mcp_json(json_str)?;
+            let (mcp_servers, warnings) = parse_cursor_mcp_json(json_str)?;
             Ok(ExternalConfigImport {
                 source,
                 mcp_servers,
                 provider_models: Vec::new(),
-                warnings: Vec::new(),
+                warnings,
             })
         }
         ExternalAppKind::VsCode => {
-            let mcp_servers = import_vscode_mcp_json(json_str)?;
+            let (mcp_servers, warnings) = parse_vscode_mcp_json(json_str)?;
             Ok(ExternalConfigImport {
                 source,
                 mcp_servers,
                 provider_models: Vec::new(),
-                warnings: Vec::new(),
+                warnings,
             })
         }
         ExternalAppKind::Zed => {

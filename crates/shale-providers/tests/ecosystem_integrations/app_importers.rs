@@ -587,3 +587,30 @@ fn continue_config_import_rejects_malformed_models_and_unsafe_api_base() {
         );
     }
 }
+
+/// One refused URL must not discard the other servers in the file.
+#[test]
+fn refused_mcp_url_skips_only_that_server_with_a_warning() {
+    let servers = r#"{
+        "local": {"command": "npx", "args": ["server"]},
+        "tailnet": {"url": "https://100.101.102.103/mcp"},
+        "remote": {"url": "https://mcp.example.com/mcp"}
+    }"#;
+    for (path, key) in [
+        (".cursor/mcp.json", "mcpServers"),
+        (".vscode/mcp.json", "servers"),
+        ("zed/settings.json", "context_servers"),
+    ] {
+        let raw = format!(r#"{{"{key}": {servers}}}"#);
+        let imported = detect_and_import_external_config(Some(path), &raw).expect(path);
+        let mut names: Vec<_> = imported.mcp_servers.iter().map(|s| &*s.name).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["local", "remote"], "{path}");
+        assert_eq!(imported.warnings.len(), 1, "{path}");
+        let warning = &imported.warnings[0];
+        assert!(
+            warning.starts_with("Skipped MCP server `tailnet`: URL targets a blocked"),
+            "{path}: {warning}"
+        );
+    }
+}

@@ -18,7 +18,7 @@ use shale_core::provider::{ProviderKind, SecretKey};
 use shale_net::{
     DnsPolicy, DnsProxyGuard, PreflightError, ProxyCheck, SystemDnsResolver, SystemProxySnapshot,
     ValidatingDnsResolver, authority_has_at, has_control_chars, is_blocked_host,
-    is_loopback_host_name, is_loopback_ip, is_private_ip,
+    is_loopback_host_name, is_loopback_ip, is_private_ip, proxy_host,
 };
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -204,7 +204,10 @@ pub(crate) fn validate_base_url(
 pub(crate) enum ProxyMode {
     Direct,
     System(SystemProxySnapshot),
-    Explicit(reqwest::Proxy),
+    Explicit {
+        proxy: reqwest::Proxy,
+        host: Option<String>,
+    },
 }
 
 impl ProxyMode {
@@ -225,7 +228,10 @@ impl ProxyMode {
     pub(crate) fn explicit(raw: &str) -> Result<Self, ProviderError> {
         let proxy = reqwest::Proxy::all(raw)
             .map_err(|_| ProviderError::InvalidConfig("proxy URL is not valid".to_owned()))?;
-        Ok(Self::Explicit(proxy))
+        Ok(Self::Explicit {
+            proxy,
+            host: proxy_host(raw),
+        })
     }
 }
 
@@ -238,6 +244,10 @@ impl ProxyMode {
 #[derive(Clone)]
 pub(crate) struct HardenedClient {
     client: reqwest::Client,
+    /// Sends the proxied requests when the proxy is configured by name. Only
+    /// this client's resolver accepts the proxy's hostname on loopback or a
+    /// private address, so a direct request to that hostname stays restricted.
+    proxied_client: Option<reqwest::Client>,
     guard: DnsProxyGuard,
     /// Bounds proxied target DNS. Total request timeout when the client has
     /// one, otherwise the connect timeout.
@@ -364,7 +374,11 @@ impl HardenedClient {
                 .await
                 .map_err(HttpSendError::Preflight)?;
         }
-        self.client
+        let client = match &self.proxied_client {
+            Some(proxied) if self.guard.is_proxied(request.url()) => proxied,
+            _ => &self.client,
+        };
+        client
             .execute(request)
             .await
             .map_err(HttpSendError::Transport)
@@ -583,35 +597,39 @@ pub(crate) fn build_hardened_client(
         Some(resolver) => resolver,
         None => Arc::new(SystemDnsResolver),
     };
-    let validating = Arc::new(ValidatingDnsResolver::with_resolver(inner, policy));
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(connect_timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .dns_resolver(Arc::clone(&validating))
-        .user_agent(concat!("Shale/", env!("CARGO_PKG_VERSION")));
-    if let Some(timeout) = total_timeout {
-        builder = builder.timeout(timeout);
-    }
     let check = match &mode {
-        ProxyMode::Direct => {
-            builder = builder.no_proxy();
-            ProxyCheck::Never
-        }
+        ProxyMode::Direct => ProxyCheck::Never,
         ProxyMode::System(snapshot) => ProxyCheck::System(snapshot.clone()),
-        ProxyMode::Explicit(proxy) => {
-            builder = builder.proxy(proxy.clone());
-            ProxyCheck::Always
-        }
+        ProxyMode::Explicit { host, .. } => ProxyCheck::Always {
+            proxy_host: host.clone(),
+        },
     };
-    let client = builder.build().map_err(|err| {
-        ProviderError::InvalidConfig(format!(
-            "failed to build HTTP client: {}",
-            err.without_url()
-        ))
-    })?;
+    let guard = DnsProxyGuard::new(inner, policy, check);
+    let build = |resolver: Arc<ValidatingDnsResolver>| {
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(resolver)
+            .user_agent(concat!("Shale/", env!("CARGO_PKG_VERSION")));
+        if let Some(timeout) = total_timeout {
+            builder = builder.timeout(timeout);
+        }
+        match &mode {
+            ProxyMode::Direct => builder = builder.no_proxy(),
+            ProxyMode::System(_) => {}
+            ProxyMode::Explicit { proxy, .. } => builder = builder.proxy(proxy.clone()),
+        }
+        builder.build().map_err(|err| {
+            ProviderError::InvalidConfig(format!(
+                "failed to build HTTP client: {}",
+                err.without_url()
+            ))
+        })
+    };
     Ok(HardenedClient {
-        client,
-        guard: DnsProxyGuard::new(validating, check),
+        client: build(guard.target_resolver())?,
+        proxied_client: guard.proxy_resolver().map(build).transpose()?,
+        guard,
         dns_timeout: total_timeout.unwrap_or(connect_timeout),
     })
 }
@@ -1789,6 +1807,54 @@ mod tests {
             .await
             .expect("direct skips preflight");
         assert_eq!(quiet.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn direct_request_to_the_proxy_hostname_keeps_the_target_policy() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind canary");
+        let port = listener.local_addr().expect("canary addr").port();
+        // `NO_PROXY` sends this target straight to the host that also runs the
+        // proxy, so the proxy's exemption must not apply.
+        let snapshot = shale_net::SystemProxySnapshot::from_values(
+            "",
+            &format!("http://gateway.example.com:{port}"),
+            "",
+            "gateway.example.com",
+            false,
+        );
+        let client = build_hardened_client(
+            ProxyMode::System(snapshot),
+            Some(Duration::from_secs(2)),
+            Duration::from_secs(2),
+            DnsPolicy::PublicOnly,
+            Some(Arc::new(FixedResolver {
+                addrs: vec![SocketAddr::new(
+                    IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    0,
+                )],
+                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            })),
+        )
+        .expect("client");
+        assert!(client.proxied_client.is_some());
+
+        let err = client
+            .get(format!("https://gateway.example.com:{port}/v1"))
+            .send()
+            .await
+            .expect_err("loopback target");
+        assert!(
+            format!("{err:?}").contains("blocked by SSRF policy"),
+            "{err:?}"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
+            "blocked target was dialled"
+        );
     }
 
     struct HangResolver;

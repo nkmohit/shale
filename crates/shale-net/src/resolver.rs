@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
-use crate::ip::DnsPolicy;
+use crate::ip::{DnsPolicy, is_blocked_ip};
 
 /// Default system DNS resolver backed by `tokio::net::lookup_host`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -31,6 +31,7 @@ impl Resolve for SystemDnsResolver {
 pub struct ValidatingDnsResolver {
     inner: Arc<dyn Resolve>,
     policy: DnsPolicy,
+    proxy_hosts: Vec<String>,
 }
 
 impl ValidatingDnsResolver {
@@ -40,13 +41,31 @@ impl ValidatingDnsResolver {
         Self {
             inner: Arc::new(SystemDnsResolver),
             policy,
+            proxy_hosts: Vec::new(),
         }
     }
 
     /// Wraps a custom [`Resolve`] implementation (useful for testing).
     #[must_use]
     pub fn with_resolver(inner: Arc<dyn Resolve>, policy: DnsPolicy) -> Self {
-        Self { inner, policy }
+        Self {
+            inner,
+            policy,
+            proxy_hosts: Vec::new(),
+        }
+    }
+
+    /// Lets exactly the names in `proxy_hosts` resolve to loopback and private
+    /// addresses, where proxies chosen by the user commonly run. Addresses in
+    /// [`is_blocked_ip`] stay refused, and every other name keeps the policy.
+    ///
+    /// The resolver cannot tell why a name is looked up, so it may only serve
+    /// connections that go to a proxy. [`DnsProxyGuard`](crate::DnsProxyGuard)
+    /// makes that choice.
+    #[must_use]
+    pub(crate) fn allowing_proxy_hosts(mut self, proxy_hosts: Vec<String>) -> Self {
+        self.proxy_hosts = proxy_hosts;
+        self
     }
 
     /// Returns the active [`DnsPolicy`] enforced by this resolver.
@@ -60,6 +79,10 @@ impl Resolve for ValidatingDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let inner = Arc::clone(&self.inner);
         let policy = self.policy;
+        let is_proxy = self
+            .proxy_hosts
+            .iter()
+            .any(|host| host.eq_ignore_ascii_case(name.as_str()));
         Box::pin(async move {
             let resolved = inner.resolve(name).await?;
             let addrs: Vec<SocketAddr> = resolved.collect();
@@ -72,7 +95,12 @@ impl Resolve for ValidatingDnsResolver {
             }
             for addr in &addrs {
                 let ip = addr.ip();
-                if !policy.allows(ip) {
+                let allowed = if is_proxy {
+                    !is_blocked_ip(ip)
+                } else {
+                    policy.allows(ip)
+                };
+                if !allowed {
                     return Err(Box::new(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         format!("resolved IP `{ip}` is blocked by SSRF policy ({policy:?})"),

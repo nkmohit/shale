@@ -15,7 +15,7 @@ pub mod resolver;
 pub mod url_guard;
 
 pub use ip::{DnsPolicy, is_blocked_ip, is_loopback_ip, is_private_ip};
-pub use proxy::{DnsProxyGuard, PreflightError, ProxyCheck, SystemProxySnapshot};
+pub use proxy::{DnsProxyGuard, PreflightError, ProxyCheck, SystemProxySnapshot, proxy_host};
 pub use resolver::{SystemDnsResolver, ValidatingDnsResolver};
 pub use url_guard::{
     authority_has_at, has_control_chars, is_blocked_host, is_loopback_host, is_loopback_host_name,

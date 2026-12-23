@@ -11,7 +11,14 @@
 //! validation, which pins the addresses reqwest actually dials. Preflight
 //! accepts a time-of-check/time-of-use window because the proxy resolves the
 //! name again.
+//!
+//! The proxy itself is chosen by the user and often runs on this machine or the
+//! LAN, so its hostname may resolve to addresses the target policy refuses.
+//! [`DnsProxyGuard::resolver_for`] grants that only to connections that go to
+//! the proxy. The target is always checked against the plain policy, even when
+//! it has the same hostname as the proxy.
 
+use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +26,10 @@ use std::time::Duration;
 use reqwest::Url;
 use reqwest::dns::{Name, Resolve};
 
-pub use shale_core::proxy_env::SystemProxySnapshot;
+pub use shale_core::proxy_env::{SystemProxySnapshot, proxy_host};
+
+use crate::ip::DnsPolicy;
+use crate::resolver::ValidatingDnsResolver;
 
 /// How [`DnsProxyGuard`] decides whether the target hostname must be resolved
 /// before the request is handed to reqwest.
@@ -30,7 +40,24 @@ pub enum ProxyCheck {
     /// Honor the process proxy environment captured at client construction.
     System(SystemProxySnapshot),
     /// An explicit proxy is installed. Every domain target is resolved first.
-    Always,
+    /// `proxy_host` is that proxy's host, as returned by [`proxy_host`].
+    Always { proxy_host: Option<String> },
+}
+
+impl ProxyCheck {
+    /// Proxy hostnames that reqwest looks up. IP literals never reach a resolver.
+    fn proxy_host_names(&self) -> Vec<String> {
+        let hosts: Vec<&str> = match self {
+            Self::Never => Vec::new(),
+            Self::System(snapshot) => snapshot.proxy_hosts().collect(),
+            Self::Always { proxy_host } => proxy_host.as_deref().into_iter().collect(),
+        };
+        hosts
+            .into_iter()
+            .filter(|host| host.parse::<IpAddr>().is_err())
+            .map(str::to_owned)
+            .collect()
+    }
 }
 
 /// Failure of a proxied target lookup.
@@ -47,7 +74,11 @@ pub enum PreflightError {
 /// Holds the validating resolver and applies it to proxied target hostnames.
 #[derive(Clone)]
 pub struct DnsProxyGuard {
-    resolver: Arc<dyn Resolve>,
+    /// Applies the plain policy to every name.
+    target_resolver: Arc<ValidatingDnsResolver>,
+    /// Also accepts the proxy's own hostname on loopback or a private address.
+    /// `None` when no proxy is configured by name.
+    proxy_resolver: Option<Arc<ValidatingDnsResolver>>,
     check: ProxyCheck,
 }
 
@@ -60,10 +91,44 @@ impl std::fmt::Debug for DnsProxyGuard {
 }
 
 impl DnsProxyGuard {
-    /// Applies `resolver` to the targets selected by `check`.
+    /// Validates the addresses returned by `inner` against `policy`, and
+    /// preflights the targets selected by `check`.
     #[must_use]
-    pub fn new(resolver: Arc<dyn Resolve>, check: ProxyCheck) -> Self {
-        Self { resolver, check }
+    pub fn new(inner: Arc<dyn Resolve>, policy: DnsPolicy, check: ProxyCheck) -> Self {
+        let proxy_hosts = check.proxy_host_names();
+        let proxy_resolver = (!proxy_hosts.is_empty()).then(|| {
+            Arc::new(
+                ValidatingDnsResolver::with_resolver(Arc::clone(&inner), policy)
+                    .allowing_proxy_hosts(proxy_hosts),
+            )
+        });
+        Self {
+            target_resolver: Arc::new(ValidatingDnsResolver::with_resolver(inner, policy)),
+            proxy_resolver,
+            check,
+        }
+    }
+
+    /// Connect-time resolver for a client that opens connections to targets.
+    #[must_use]
+    pub fn target_resolver(&self) -> Arc<ValidatingDnsResolver> {
+        Arc::clone(&self.target_resolver)
+    }
+
+    /// Connect-time resolver for a client that sends only proxied requests, or
+    /// `None` when [`Self::target_resolver`] serves those as well.
+    #[must_use]
+    pub fn proxy_resolver(&self) -> Option<Arc<ValidatingDnsResolver>> {
+        self.proxy_resolver.clone()
+    }
+
+    /// Connect-time resolver for a client that sends requests only to `url`.
+    #[must_use]
+    pub fn resolver_for(&self, url: &Url) -> Arc<ValidatingDnsResolver> {
+        match &self.proxy_resolver {
+            Some(resolver) if self.is_proxied(url) => Arc::clone(resolver),
+            _ => self.target_resolver(),
+        }
     }
 
     /// Resolves `url`'s hostname when a proxy would otherwise hide it from the
@@ -81,11 +146,11 @@ impl DnsProxyGuard {
         let Some(host) = url.domain() else {
             return Ok(());
         };
-        if !self.must_preflight(url) {
+        if !self.is_proxied(url) {
             return Ok(());
         }
         let name = Name::from_str(host).map_err(|err| PreflightError::Failed(err.to_string()))?;
-        let resolved = tokio::time::timeout(timeout, self.resolver.resolve(name)).await;
+        let resolved = tokio::time::timeout(timeout, self.target_resolver.resolve(name)).await;
         let addrs = match resolved {
             Ok(Ok(addrs)) => addrs,
             Ok(Err(err)) => return Err(PreflightError::Failed(err.to_string())),
@@ -97,10 +162,12 @@ impl DnsProxyGuard {
         Ok(())
     }
 
-    fn must_preflight(&self, url: &Url) -> bool {
+    /// Returns `true` when a request to `url` goes through a proxy.
+    #[must_use]
+    pub fn is_proxied(&self, url: &Url) -> bool {
         match &self.check {
             ProxyCheck::Never => false,
-            ProxyCheck::Always => true,
+            ProxyCheck::Always { .. } => true,
             ProxyCheck::System(snapshot) => {
                 let Some(host) = host_for_no_proxy(url) else {
                     return false;
@@ -126,7 +193,8 @@ fn host_for_no_proxy(url: &Url) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reqwest::dns::Resolving;
+    use reqwest::dns::{Addrs, Resolving};
+    use std::net::SocketAddr;
 
     struct HangResolver;
 
@@ -141,7 +209,11 @@ mod tests {
         let url = Url::parse("https://rebind.example.com/v1").expect("url");
         let timeout = Duration::from_millis(40);
         let snapshot = SystemProxySnapshot::from_values("", "http://127.0.0.1:9", "", "", false);
-        let guard = DnsProxyGuard::new(Arc::new(HangResolver), ProxyCheck::System(snapshot));
+        let guard = DnsProxyGuard::new(
+            Arc::new(HangResolver),
+            DnsPolicy::PublicOnly,
+            ProxyCheck::System(snapshot),
+        );
         let started = tokio::time::Instant::now();
         let err = guard
             .preflight(&url, timeout)
@@ -153,12 +225,76 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_millis(500));
 
-        let direct = DnsProxyGuard::new(Arc::new(HangResolver), ProxyCheck::Never);
+        let direct = DnsProxyGuard::new(
+            Arc::new(HangResolver),
+            DnsPolicy::PublicOnly,
+            ProxyCheck::Never,
+        );
         let started = tokio::time::Instant::now();
         direct
             .preflight(&url, timeout)
             .await
             .expect("direct mode skips DNS");
         assert!(started.elapsed() < Duration::from_millis(200));
+    }
+
+    struct FixedResolver(IpAddr);
+
+    impl Resolve for FixedResolver {
+        fn resolve(&self, _name: Name) -> Resolving {
+            let addr = SocketAddr::new(self.0, 0);
+            Box::pin(async move { Ok(Box::new(std::iter::once(addr)) as Addrs) })
+        }
+    }
+
+    async fn resolves(resolver: &ValidatingDnsResolver, host: &str) -> bool {
+        let name = Name::from_str(host).expect("name");
+        resolver.resolve(name).await.is_ok()
+    }
+
+    #[tokio::test]
+    async fn only_the_exact_proxy_host_may_be_local_and_only_when_proxied() {
+        let timeout = Duration::from_secs(1);
+        let guard = |ip: &str| {
+            let snapshot = SystemProxySnapshot::from_values(
+                "",
+                "http://Proxy.internal:8080",
+                "",
+                "direct.example.com,direct.proxy.internal",
+                false,
+            );
+            DnsProxyGuard::new(
+                Arc::new(FixedResolver(ip.parse().expect("ip"))),
+                DnsPolicy::PublicOnly,
+                ProxyCheck::System(snapshot),
+            )
+        };
+        let proxied = Url::parse("https://api.example.com/").expect("url");
+        for ip in ["127.0.0.1", "::1", "10.0.0.8"] {
+            let guard = guard(ip);
+            let resolver = guard.resolver_for(&proxied);
+            assert!(resolves(&resolver, "proxy.internal").await, "{ip}");
+            for other in ["api.example.com", "sub.proxy.internal", "internal"] {
+                assert!(!resolves(&resolver, other).await, "{other} at {ip}");
+            }
+
+            // A target is refused even if it shares the proxy's hostname.
+            for target in ["https://api.example.com/", "https://proxy.internal/"] {
+                let url = Url::parse(target).expect("url");
+                let err = guard.preflight(&url, timeout).await.expect_err(target);
+                assert!(err.to_string().contains("blocked by SSRF policy"), "{err}");
+            }
+
+            // Direct connections never get the exemption: `NO_PROXY` hits, and
+            // schemes without a proxy.
+            for direct in ["https://direct.example.com/", "http://proxy.internal/"] {
+                let url = Url::parse(direct).expect("url");
+                let resolver = guard.resolver_for(&url);
+                assert!(!resolves(&resolver, "proxy.internal").await, "{direct}");
+            }
+        }
+
+        let resolver = guard("169.254.169.254").resolver_for(&proxied);
+        assert!(!resolves(&resolver, "proxy.internal").await);
     }
 }

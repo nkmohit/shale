@@ -3,19 +3,19 @@
 //!
 //! This module reads those environment variables and compares hostnames. It
 //! does not open sockets, resolve DNS, or retain proxy URLs (they can embed
-//! credentials). IP and CIDR `NO_PROXY` entries are not interpreted: proxied
+//! credentials), only their hosts. IP and CIDR `NO_PROXY` entries are not interpreted: proxied
 //! preflight only runs for domain hosts, and IP literals are rejected when the
 //! URL is validated. Reqwest still applies its own matcher, including CIDR,
 //! when it dials.
 
 /// Proxy environment captured when a client is built.
 ///
-/// Bools record whether a usable proxy was configured. Proxy URLs are not
-/// stored.
+/// Holds the host of each usable proxy, without its scheme, port, or
+/// credentials.
 #[derive(Clone, Debug)]
 pub struct SystemProxySnapshot {
-    http: bool,
-    https: bool,
+    http: Option<String>,
+    https: Option<String>,
     no_proxy: NoProxy,
 }
 
@@ -47,16 +47,16 @@ impl SystemProxySnapshot {
     ) -> Self {
         if cgi {
             return Self {
-                http: false,
-                https: false,
+                http: None,
+                https: None,
                 no_proxy: NoProxy::empty(),
             };
         }
         // An unusable scheme-specific value falls through to `ALL_PROXY`,
         // matching `parse_env_uri(specific).or(all)`.
         Self {
-            http: proxy_value_usable(http_proxy) || proxy_value_usable(all_proxy),
-            https: proxy_value_usable(https_proxy) || proxy_value_usable(all_proxy),
+            http: proxy_host(http_proxy).or_else(|| proxy_host(all_proxy)),
+            https: proxy_host(https_proxy).or_else(|| proxy_host(all_proxy)),
             no_proxy: NoProxy::parse(no_proxy),
         }
     }
@@ -68,10 +68,18 @@ impl SystemProxySnapshot {
             return false;
         }
         match scheme {
-            "http" => self.http,
-            "https" => self.https,
+            "http" => self.http.is_some(),
+            "https" => self.https.is_some(),
             _ => false,
         }
+    }
+
+    /// Hosts of the configured proxies. The same host may appear twice.
+    pub fn proxy_hosts(&self) -> impl Iterator<Item = &str> {
+        self.http
+            .as_deref()
+            .into_iter()
+            .chain(self.https.as_deref())
     }
 }
 
@@ -84,31 +92,33 @@ fn first_set(names: &[&str]) -> String {
     String::new()
 }
 
-fn proxy_value_usable(val: &str) -> bool {
+/// Returns the host of a proxy setting (`scheme://user:pass@host:port` or
+/// `host:port`), or `None` when reqwest could not use the value as a proxy.
+/// IPv6 literals are returned without brackets.
+#[must_use]
+pub fn proxy_host(val: &str) -> Option<String> {
     let val = val.trim();
     if val.is_empty() {
-        return false;
+        return None;
     }
-    if proxy_url_usable(val) {
-        return true;
+    if let Some(host) = proxy_url_host(val) {
+        return Some(host.to_owned());
     }
     // Reqwest accepts schemeless proxy values (`host:port`). Do not prepend a
     // scheme when one is already present; `ftp://...` is not an HTTP proxy.
     if val.contains("://") {
-        return false;
+        return None;
     }
-    proxy_url_usable(&format!("http://{val}"))
+    proxy_url_host(&format!("http://{val}")).map(str::to_owned)
 }
 
-fn proxy_url_usable(val: &str) -> bool {
-    let Some((scheme, rest)) = val.split_once("://") else {
-        return false;
-    };
+fn proxy_url_host(val: &str) -> Option<&str> {
+    let (scheme, rest) = val.split_once("://")?;
     if !matches!(
         scheme,
         "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h"
     ) {
-        return false;
+        return None;
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let hostport = authority
@@ -123,7 +133,7 @@ fn proxy_url_usable(val: &str) -> bool {
             .map(|(host, _)| host)
             .unwrap_or(hostport)
     };
-    !host.is_empty()
+    (!host.is_empty()).then_some(host)
 }
 
 #[derive(Clone, Debug)]
@@ -244,6 +254,36 @@ mod tests {
             true,
         );
         assert!(!cgi.intercepts("https", "rebind.example.com"));
+    }
+
+    #[test]
+    fn proxy_hosts_omit_credentials_and_skip_unused_settings() {
+        for (value, host) in [
+            ("http://localhost:8080", Some("localhost")),
+            ("proxy.internal:3128", Some("proxy.internal")),
+            (
+                "http://user:secret@proxy.internal:3128/",
+                Some("proxy.internal"),
+            ),
+            ("http://[::1]:8080", Some("::1")),
+            ("ftp://proxy.internal", None),
+            ("", None),
+        ] {
+            assert_eq!(proxy_host(value).as_deref(), host, "{value}");
+        }
+
+        let snap = SystemProxySnapshot::from_values(
+            "http://a.internal:1",
+            "http://user:secret@b.internal:2",
+            "http://unused.internal:3",
+            "",
+            false,
+        );
+        assert_eq!(
+            snap.proxy_hosts().collect::<Vec<_>>(),
+            ["a.internal", "b.internal"]
+        );
+        assert!(!format!("{snap:?}").contains("secret"));
     }
 
     #[test]

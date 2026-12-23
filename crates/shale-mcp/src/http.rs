@@ -16,7 +16,7 @@ use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, redirect};
 use serde_json::Value;
 use shale_net::{
     DnsProxyGuard, PreflightError, ProxyCheck, SystemDnsResolver, SystemProxySnapshot,
-    authority_has_at, has_control_chars, is_blocked_host, is_loopback_host,
+    authority_has_at, has_control_chars, is_blocked_host, is_loopback_host, proxy_host,
 };
 
 use crate::error::{McpError, McpResult};
@@ -318,27 +318,30 @@ impl HttpTransport {
         } else {
             DnsPolicy::PrivateOrPublic
         };
-        let validating = Arc::new(ValidatingDnsResolver::with_resolver(resolver, dns_policy));
         let mut builder = Client::builder()
             .redirect(redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT)
-            .dns_resolver(Arc::clone(&validating))
             .user_agent(concat!("shale-mcp/", env!("CARGO_PKG_VERSION")));
         let check = if let Some(raw_proxy) = explicit_proxy {
             let proxy = reqwest::Proxy::all(raw_proxy)
                 .map_err(|_| McpError::InvalidConfig("proxy URL is not valid".to_owned()))?;
             builder = builder.proxy(proxy);
-            ProxyCheck::Always
+            ProxyCheck::Always {
+                proxy_host: proxy_host(raw_proxy),
+            }
         } else if is_loopback || hermetic_direct {
             builder = builder.no_proxy();
             ProxyCheck::Never
         } else {
             ProxyCheck::System(SystemProxySnapshot::from_env())
         };
-        let client = builder.build()?;
+        // The policy above is for the server. When a proxy is used, only its own
+        // hostname may also resolve to an address the policy refuses.
+        let guard = DnsProxyGuard::new(resolver, dns_policy, check);
+        let client = builder.dns_resolver(guard.resolver_for(&url)).build()?;
         Ok(Self {
             client,
-            guard: DnsProxyGuard::new(validating, check),
+            guard,
             url,
             base_headers,
             state: Mutex::new(SessionState::default()),
