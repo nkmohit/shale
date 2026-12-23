@@ -63,7 +63,7 @@ body:
     id: logs
     attributes:
       label: Logs or Crash Output
-      description: Relevant terminal output or `RUST_LOG=shale=debug` logs (redact any personal paths or secrets).
+      description: Open `shale.log` or the newest `crash-*.log` from the `logs` folder next to the default database and read it first. Remove any personal paths or secrets, then paste the relevant part here. Do the same with terminal output or `RUST_LOG=shale=debug` logs.
       render: shell
     validations:
       required: false

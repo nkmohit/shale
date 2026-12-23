@@ -152,6 +152,9 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             conversation_id,
             message_id,
             done_tx,
+            initial_message: assistant_msg.clone(),
+            suppress_events: Arc::clone(&suppress_events),
+            persist_lock: Arc::clone(&persist_lock),
         };
 
         let overall_started = Instant::now();

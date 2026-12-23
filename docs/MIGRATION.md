@@ -82,7 +82,7 @@ Cherry Studio users rely on multi-provider routing, local knowledge folders, MCP
 
 ## 5. Migrating from Open WebUI
 
-If you run Open WebUI locally for Ollama, vLLM, or LiteLLM and want a single native binary (a ~21 MB download, 49 MB on disk) with zero Docker containers, Python virtualenvs, or browser tabs:
+If you run Open WebUI locally for Ollama, vLLM, or LiteLLM and want a single native binary (a ~24 MB download, 56 MB on disk) with zero Docker containers, Python virtualenvs, or browser tabs:
 
 1. **Import Chat History**: Export your Open WebUI conversations as JSON (preserving branching trees) or Markdown, open **Settings → Data → Universal Chat Import (8 Formats)**, enter the file path, and click **Import** (`AppCommand::ImportAuto`).
 2. **Connect Directly to Your Existing Local Runtime**:

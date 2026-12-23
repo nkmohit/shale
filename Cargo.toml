@@ -90,4 +90,5 @@ lto = "fat"
 strip = "symbols"
 codegen-units = 1
 opt-level = 3
-panic = "abort"
+# Engine tasks recover from panics, so release builds must unwind like debug ones.
+panic = "unwind"

@@ -11,6 +11,7 @@ mod quick_ask;
 pub mod rich_blocks;
 mod settings;
 mod sidebar;
+pub mod startup_error;
 pub mod thread;
 pub mod titlebar;
 mod toast;
