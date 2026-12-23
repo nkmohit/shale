@@ -4826,13 +4826,18 @@ impl ShaleRootView {
         }
     }
 
-    /// Shows `text` in the composer after its draft was swapped, without moving focus.
+    /// Shows `text` in the composer after its draft was swapped, with the caret at the end so that
+    /// typing continues it. Focus does not move, because background events also swap drafts.
     fn replace_composer_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         if let Ok(mut cache) = self.composer_attachment_preview_cache.try_borrow_mut() {
             cache.clear();
         }
-        self.composer_input
-            .update(cx, |s, cx| s.set_value(text, window, cx));
+        self.composer_input.update(cx, |s, cx| {
+            let end = text.len();
+            s.set_value(text, window, cx);
+            // `set_value` leaves a multi-line caret at 0; `set_cursor_position` would take focus.
+            s.set_selected_range(end..end, cx);
+        });
         cx.notify();
     }
 

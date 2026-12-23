@@ -873,6 +873,8 @@ fn edit_and_branch_carries_attachments_and_restores_draft_on_cancel_and_submit(
         window.render_frame(cx);
         assert_eq!(view.read(cx).state().editing_message_id, None);
         assert_eq!(composer_snapshot(&view, cx), draft);
+        // Typing continues the restored draft instead of landing in front of it.
+        assert_eq!(composer.read(cx).cursor(), "follow-up idea".len());
 
         // The per-message Edit button behaves like the shortcut.
         window.hover(("msg-row", 0usize), cx);
@@ -889,6 +891,8 @@ fn edit_and_branch_carries_attachments_and_restores_draft_on_cancel_and_submit(
         window.render_frame(cx);
         assert_eq!(view.read(cx).state().editing_message_id, None);
         assert_eq!(composer_snapshot(&view, cx), draft);
+        let composer = view.read(cx).composer_input().clone();
+        assert_eq!(composer.read(cx).cursor(), "follow-up idea".len());
     })
     .unwrap();
 

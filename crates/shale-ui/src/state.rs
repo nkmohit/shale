@@ -728,6 +728,8 @@ pub struct ToastMessage {
 struct ComposerDraft {
     text: String,
     attachments: Vec<Attachment>,
+    /// `@url` pages still loading for this draft; see [`ShaleUiState::pending_url_fetches`].
+    pending_url_fetches: Vec<String>,
 }
 
 /// Side effects requested by [`ShaleUiState::apply_core_event`] for the view layer.
@@ -2704,10 +2706,12 @@ impl ShaleUiState {
         let target_attachments = target.attachments.clone();
         let previous_attachments =
             std::mem::replace(&mut self.composer_attachments, target_attachments);
+        let previous_url_fetches = std::mem::take(&mut self.pending_url_fetches);
         if self.editing_message_id.replace(target_id).is_none() {
             self.stashed_composer_draft = Some(ComposerDraft {
                 text: current_text.to_owned(),
                 attachments: previous_attachments,
+                pending_url_fetches: previous_url_fetches,
             });
         }
         self.reset_composer_transients();
@@ -2716,12 +2720,15 @@ impl ShaleUiState {
 
     /// Leaves Edit & Branch mode and puts the stashed attachments back in the composer.
     ///
+    /// Pages still loading for the edit are forgotten, so they cannot land in the draft later.
+    ///
     /// Returns the stashed text to load into the composer, or `None` when no edit was active.
     #[must_use]
     pub fn end_message_edit(&mut self) -> Option<String> {
         self.editing_message_id.take()?;
         let draft = self.stashed_composer_draft.take().unwrap_or_default();
         self.composer_attachments = draft.attachments;
+        self.pending_url_fetches = draft.pending_url_fetches;
         self.reset_composer_transients();
         Some(draft.text)
     }
@@ -3398,14 +3405,31 @@ impl ShaleUiState {
                 attachment,
                 source_url,
             } => {
-                if let Some(url) = source_url {
-                    self.pending_url_fetches.retain(|u| u != &url);
+                // A page belongs to the composer contents that asked for it, which Edit & Branch
+                // may have set aside or discarded while the page was loading.
+                match source_url {
+                    Some(url) => {
+                        if let Some(draft) = self
+                            .stashed_composer_draft
+                            .as_mut()
+                            .filter(|draft| draft.pending_url_fetches.contains(&url))
+                        {
+                            draft.pending_url_fetches.retain(|u| u != &url);
+                            draft.attachments.push(attachment);
+                        } else if self.pending_url_fetches.contains(&url) {
+                            self.pending_url_fetches.retain(|u| u != &url);
+                            self.composer_attachments.push(attachment);
+                        }
+                    }
+                    None => self.composer_attachments.push(attachment),
                 }
-                self.composer_attachments.push(attachment);
             }
             CoreEvent::ContextAttachmentFailed { source_url, .. } => {
                 if let Some(url) = source_url {
                     self.pending_url_fetches.retain(|u| u != &url);
+                    if let Some(draft) = self.stashed_composer_draft.as_mut() {
+                        draft.pending_url_fetches.retain(|u| u != &url);
+                    }
                 }
             }
             CoreEvent::UpdateCheckCompleted { status } => {
@@ -9506,6 +9530,68 @@ mod tests {
         assert_eq!(ended.restore_composer_text.as_deref(), Some("draft"));
         assert_eq!(state.editing_message_id, None);
         assert_eq!(state.end_message_edit(), None);
+    }
+
+    #[test]
+    fn url_pages_arriving_around_a_message_edit_stay_with_the_text_that_requested_them() {
+        let page_ready = |url: &str| CoreEvent::ContextAttachmentReady {
+            attachment: Attachment {
+                id: AttachmentId::new(),
+                name: url.into(),
+                mime_type: "text/plain".into(),
+                kind: AttachmentKind::TextSnippet,
+                size_bytes: 4,
+                path: Some(url.into()),
+                data_base64: Some("cGFnZQ==".into()),
+            },
+            source_url: Some(url.into()),
+        };
+        let page_failed = |url: &str| CoreEvent::ContextAttachmentFailed {
+            label: url.into(),
+            error: "timed out".into(),
+            source_url: Some(url.into()),
+        };
+        let staged = |state: &ShaleUiState| -> Vec<String> {
+            state
+                .composer_attachments
+                .iter()
+                .map(|a| a.name.clone())
+                .collect()
+        };
+        let conv = Conversation::new("Slow pages");
+        let msg = Message::user(conv.id, None, "original prompt");
+        let msg_id = msg.id;
+        let mut tree = ConversationTree::new(conv);
+        tree.insert_message(msg).unwrap();
+        let mut state = ShaleUiState {
+            active_tree: Some(tree),
+            pending_url_fetches: vec!["draft".into(), "broken".into(), "slow".into()],
+            ..ShaleUiState::default()
+        };
+
+        assert!(state.begin_message_edit(msg_id, "draft text").is_some());
+        assert!(state.pending_url_fetches.is_empty());
+        state.pending_url_fetches = vec!["edit".into(), "late edit".into()];
+        for event in [
+            page_ready("draft"),
+            page_failed("broken"),
+            page_ready("edit"),
+        ] {
+            let _ = state.apply_core_event(event);
+        }
+        assert_eq!(staged(&state), ["edit"]);
+        assert_eq!(state.pending_url_fetches, ["late edit"]);
+
+        // The draft gets its own page back and still waits for the slow one; the edit's
+        // unfinished page is dropped with the edit.
+        assert_eq!(state.end_message_edit().as_deref(), Some("draft text"));
+        assert_eq!(staged(&state), ["draft"]);
+        assert_eq!(state.pending_url_fetches, ["slow"]);
+        for event in [page_ready("late edit"), page_ready("slow")] {
+            let _ = state.apply_core_event(event);
+        }
+        assert_eq!(staged(&state), ["draft", "slow"]);
+        assert!(state.pending_url_fetches.is_empty());
     }
 
     #[test]
