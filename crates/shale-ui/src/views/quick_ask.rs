@@ -207,7 +207,20 @@ impl ShaleRootView {
                 this.child(self.render_over_budget_banner(
                     "quick-ask",
                     confirm_label,
+                    None,
                     Self::confirm_over_budget_quick_ask,
+                    p,
+                    cx,
+                ))
+            })
+            // A compact or retitle shortcut pressed over the card asks here, because the
+            // composer behind it is covered. It uses the chat's model, not the card's.
+            .when_some(self.state.active_pending_paid_command(), |this, held| {
+                this.child(self.render_over_budget_banner(
+                    "quick-ask-command",
+                    held.action.confirm_label(),
+                    Some(&held.model_id),
+                    Self::confirm_paid_command,
                     p,
                     cx,
                 ))

@@ -1263,6 +1263,7 @@ impl ShaleRootView {
             arena_composer_card = arena_composer_card.child(self.render_over_budget_banner(
                 "arena",
                 "Run anyway",
+                None,
                 Self::confirm_over_budget_arena_send,
                 p,
                 cx,

@@ -24,7 +24,7 @@ use shale_core::{
 };
 
 use crate::state::{
-    MentionEntry, PaidAction, SendMode, ShaleUiState, SlashMenuItem, short_preset_label,
+    MentionEntry, SendMode, ShaleUiState, SlashMenuItem, short_model_label, short_preset_label,
 };
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_bytes, format_number,
@@ -247,17 +247,22 @@ pub(crate) fn cached_attachment_preview_body(
 
 impl ShaleRootView {
     /// Renders the over-budget confirmation strip shared by the composer, Arena, and Quick Ask.
-    /// Element ids are `{surface}-over-budget-{banner,confirm,cancel}`.
+    /// Element ids are `{surface}-over-budget-{banner,confirm,cancel}`. `model_id` names the
+    /// model that will be billed, for a held command that is not sent from the visible input.
     pub(crate) fn render_over_budget_banner(
         &self,
         surface: &'static str,
         confirm_label: &'static str,
+        model_id: Option<&str>,
         on_confirm: fn(&mut Self, &mut Window, &mut Context<Self>),
         p: ShalePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let spend = self.state.monthly_cost_summary().total_cost_usd;
         let limit = self.state.monthly_budget_usd;
+        let with_model = model_id
+            .map(|id| format!(" with {}", short_model_label(id)))
+            .unwrap_or_default();
         h_flex()
             .id(SharedString::from(format!("{surface}-over-budget-banner")))
             .test_support()
@@ -276,7 +281,7 @@ impl ShaleRootView {
                     .text_color(p.danger)
                     .truncate()
                     .child(format!(
-                        "Monthly spend ({}) reached your {} budget. {confirm_label}?",
+                        "Monthly spend ({}) reached your {} budget. {confirm_label}{with_model}?",
                         format_usd(spend),
                         format_usd(limit),
                     )),
@@ -914,16 +919,14 @@ impl ShaleRootView {
             );
         }
 
-        let pending_paid_action = self
-            .state
-            .active_pending_paid_command()
-            .map(|pending| pending.action);
-        if self.state.pending_over_budget_confirm || pending_paid_action.is_some() {
+        let held_command = self.state.active_pending_paid_command();
+        if self.state.pending_over_budget_confirm || held_command.is_some() {
             let confirm_label =
-                pending_paid_action.map_or("Send anyway", PaidAction::confirm_label);
+                held_command.map_or("Send anyway", |held| held.action.confirm_label());
             card = card.child(self.render_over_budget_banner(
                 "composer",
                 confirm_label,
+                held_command.map(|held| held.model_id.as_str()),
                 Self::confirm_over_budget_send,
                 p,
                 cx,

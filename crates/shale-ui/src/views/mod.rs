@@ -55,8 +55,8 @@ use crate::actions::{
 };
 use crate::state::{
     AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, MentionEntry,
-    ModelPickerOption, ModelPickerTarget, PaidAction, PendingPaidCommand, PendingSend,
-    ProviderPreset, QuickAskPaidAction, SendMode, SettingsTab, ShaleUiState, SlashMenuItem,
+    ModelPickerOption, ModelPickerTarget, PaidAction, PendingSend, ProviderPreset,
+    QuickAskPaidAction, SendMode, SettingsTab, ShaleUiState, SlashMenuItem,
 };
 use crate::theme::{
     ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_typography,
@@ -3815,6 +3815,7 @@ impl ShaleRootView {
         let is_remote = !self.state.quick_ask.provider.is_local();
         let hold = self.state.requires_over_budget_confirm(is_remote);
         if hold {
+            self.state.clear_over_budget_confirms();
             self.state.quick_ask.pending_over_budget_confirm = Some(action);
             cx.notify();
         }
@@ -4041,7 +4042,11 @@ impl ShaleRootView {
         let quick_ask = &mut self.state.quick_ask;
         if quick_ask.model_picker_open {
             quick_ask.model_picker_open = false;
-        } else if quick_ask.pending_over_budget_confirm.take().is_none() {
+        } else if quick_ask.pending_over_budget_confirm.is_some()
+            || self.state.active_pending_paid_command().is_some()
+        {
+            self.state.clear_over_budget_confirms();
+        } else {
             return false;
         }
         self.quick_ask_input
@@ -4061,6 +4066,10 @@ impl ShaleRootView {
             return;
         }
         self.state.quick_ask_open = false;
+        if self.state.mode != AppMode::Chat {
+            // The card was the only place that showed this question.
+            self.state.pending_paid_command = None;
+        }
         if let Some(prev) = self.quick_ask_previous_focus.take() {
             prev.focus(window, cx);
         } else {
@@ -5196,18 +5205,24 @@ impl ShaleRootView {
 
     /// Confirms the composer banner: replays the held command, or sends the draft.
     pub(crate) fn confirm_over_budget_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.state.pending_over_budget_confirm = false;
-        if self.state.active_pending_paid_command().is_some()
-            && let Some(pending) = self.state.pending_paid_command.take()
-        {
-            self.dispatch_paid_command(pending.command, cx);
-            return;
+        if self.state.pending_paid_command.is_some() {
+            self.confirm_paid_command(window, cx);
+        } else if std::mem::take(&mut self.state.pending_over_budget_confirm) {
+            self.submit_composer_inner(true, window, cx);
         }
-        self.submit_composer_inner(true, window, cx);
+    }
+
+    /// Replays the held command, unless what it was built from changed since it was held.
+    pub(crate) fn confirm_paid_command(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.state.drop_stale_paid_command();
+        if let Some(pending) = self.state.pending_paid_command.take() {
+            self.dispatch_paid_command(pending.command, cx);
+        }
+        cx.notify();
     }
 
     /// Emits a command that calls the active model on the open conversation, or holds it
-    /// behind the composer's over-budget banner until the user confirms.
+    /// behind the over-budget banner until the user confirms.
     pub(crate) fn request_paid_command(
         &mut self,
         action: PaidAction,
@@ -5223,17 +5238,14 @@ impl ShaleRootView {
             return;
         }
         // Shortcuts and the command palette also work outside Chat, where the composer
-        // (and so its banner) is not visible.
-        if self.state.mode != AppMode::Chat || self.state.quick_ask_open {
+        // (and so its banner) is not visible. An open Quick Ask card shows the banner itself:
+        // changing the mode would close the card and stop an answer that is still streaming.
+        if self.state.mode != AppMode::Chat && !self.state.quick_ask_open {
             self.set_mode(AppMode::Chat, window, cx);
         }
         self.state.context_budget_popover_open = false;
-        self.state.pending_over_budget_confirm = false;
-        self.state.pending_paid_command = Some(PendingPaidCommand {
-            action,
-            conversation_id,
-            command,
-        });
+        self.state
+            .hold_paid_command(action, conversation_id, command);
         cx.notify();
     }
 
@@ -5656,6 +5668,9 @@ impl Render for ShaleRootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_arena_scroll_from_drift();
         self.sync_live_input_values(cx);
+        // The model, chat and branch can change in many places (pickers, presets, shortcuts,
+        // engine events), so the held command is checked here, before its banner is drawn.
+        self.state.drop_stale_paid_command();
 
         let p = ShalePalette::from_app(cx);
         let sans = cx.theme().font_family.clone();
