@@ -32,7 +32,7 @@ use crate::state::{
 };
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut,
-    popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features,
+    popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features, text_tooltip,
 };
 use crate::views::artifact_pane::compute_artifact_pane_effective_width;
 use crate::views::rich_blocks::uuid_element_key;
@@ -785,6 +785,30 @@ fn render_message_row(
         // for older messages while remaining immediately visible on the latest or stopped assistant message.
         let always_show_secondary = is_assistant && (is_last || is_cancelled);
 
+        // Set when a sibling of this row leads to a reply that is still generating. The approval
+        // card lives on that branch, so say when the reply is waiting for one.
+        let generating_sibling = root
+            .state
+            .generating_branch()
+            .filter(|(row, _)| *row == ix)
+            .map(|(_, reply)| {
+                if reply
+                    .tool_calls
+                    .iter()
+                    .any(|tc| tc.approval == ToolApprovalState::Pending)
+                {
+                    (
+                        "approval needed",
+                        "A reply on another branch is waiting for tool approval",
+                    )
+                } else {
+                    (
+                        "generating…",
+                        "A reply is still generating on another branch",
+                    )
+                }
+            });
+
         let branch_switcher = (sib_total > 1).then(|| {
             let view_prev = view.clone();
             let view_next = view.clone();
@@ -853,6 +877,21 @@ fn render_message_row(
                             });
                         }),
                 )
+                .when_some(generating_sibling, |this, (label, tooltip)| {
+                    this.child(
+                        div()
+                            .id("branch-generating")
+                            .test_support()
+                            .aria_label(label)
+                            .px(px(4.))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.primary)
+                            .whitespace_nowrap()
+                            .tooltip(text_tooltip(tooltip))
+                            .child(label),
+                    )
+                })
         });
 
         let mut secondary_left = h_flex().items_center().gap(px(4.)).flex_wrap();
