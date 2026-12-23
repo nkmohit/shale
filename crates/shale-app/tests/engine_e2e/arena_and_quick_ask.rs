@@ -640,6 +640,7 @@ async fn quick_asks_in_two_windows_run_independently() {
                     },
                     2 => AppCommand::PromoteQuickAsk {
                         window_id: window_a,
+                        conversation_id: None,
                         prompt: "Earlier question".into(),
                         response: "Earlier answer".into(),
                         provider: ProviderKind::OpenAiCompatible,
