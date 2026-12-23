@@ -1160,6 +1160,58 @@ fn streaming_caret_appears_during_active_streaming_and_clears_on_complete(cx: &m
 }
 
 #[gpui_kit::test]
+fn composer_followup_during_compaction_defers_parent_resolution_to_engine(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    let conv = shale_core::Conversation::new("Compacting Thread");
+    let conv_id = conv.id;
+    let u1 = shale_core::Message::user(conv_id, None, "Long earlier prompt");
+    let a1 = shale_core::Message::assistant(
+        conv_id,
+        Some(u1.id),
+        shale_core::ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "Long earlier reply",
+        shale_core::MessageStatus::Complete,
+    );
+    let tree = shale_core::ConversationTree::from_messages(conv, vec![u1, a1.clone()])
+        .expect("build conversation tree");
+    state.active_tree = Some(tree);
+    state.rebuild_active_path_cache();
+    state.begin_compaction(conv_id);
+
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| {
+            s.set_value("Follow-up sent while compacting", window, cx);
+        });
+        window.render_frame(cx);
+        commands.lock().unwrap().clear();
+
+        window.click("composer-send-btn", cx);
+        let emitted: Vec<AppCommand> = commands.lock().unwrap().drain(..).collect();
+        assert_eq!(emitted.len(), 1);
+        assert!(
+            matches!(
+                &emitted[0],
+                AppCommand::SendMessage {
+                    conversation_id,
+                    parent_id: None,
+                    content,
+                    ..
+                } if *conversation_id == conv_id && content == "Follow-up sent while compacting"
+            ),
+            "ordinary composer follow-ups must defer parent_id (None) to the engine instead of snapshotting pre-compaction leaf {:?}, got {:?}",
+            a1.id,
+            emitted[0]
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn active_citation_eviction_remeasures_both_evicted_and_incoming_scroller_rows(
     cx: &mut TestAppContext,
 ) {

@@ -1739,7 +1739,7 @@ fn render_mermaid_canvas(
                     ),
                     NodeShape::Diamond => (
                         px(10.),
-                        p.warning.opacity(0.12),
+                        p.warning_tint(0.12),
                         p.warning.opacity(0.50),
                         false,
                         true,
@@ -1780,7 +1780,11 @@ fn render_mermaid_canvas(
                             .text_center()
                             .text_size(px(font_sz))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(if is_decision { p.warning } else { p.foreground })
+                            .text_color(if is_decision {
+                                p.warning_on_tint
+                            } else {
+                                p.foreground
+                            })
                             .truncate()
                             .child(node.label.clone()),
                     )

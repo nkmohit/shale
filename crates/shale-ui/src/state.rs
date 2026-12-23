@@ -27,7 +27,7 @@ use shale_core::{
     ToolCallId, ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog,
     builtin_presets, calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
     estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
-    extract_tree_artifacts,
+    extract_tree_artifacts, fold_for_match, normalize_lowercase_char,
 };
 
 pub use shale_core::SendMode;
@@ -745,6 +745,15 @@ pub struct ToastMessage {
     pub paused: bool,
 }
 
+/// Unsent composer contents set aside while Edit & Branch borrows the shared composer.
+#[derive(Debug, Clone, Default)]
+struct ComposerDraft {
+    text: String,
+    attachments: Vec<Attachment>,
+    /// `@url` pages still loading for this draft; see [`ShaleUiState::pending_url_fetches`].
+    pending_url_fetches: Vec<String>,
+}
+
 /// Side effects requested by [`ShaleUiState::apply_core_event`] for the view layer.
 #[derive(Debug, Default)]
 pub struct CoreEventEffect {
@@ -766,6 +775,9 @@ pub struct CoreEventEffect {
     pub auto_approve_tool_call: Option<(ConversationId, MessageId, ToolCallId)>,
     pub flush_pending_send: Option<ConversationId>,
     pub open_quick_ask: bool,
+    /// Text the composer must show because the event ended Edit & Branch mode. The matching
+    /// attachments are already back in [`ShaleUiState::composer_attachments`].
+    pub restore_composer_text: Option<String>,
 }
 
 impl CoreEventEffect {
@@ -1704,6 +1716,13 @@ impl ArtifactPaneState {
     }
 }
 
+/// Names of one indexed file, folded with [`fold_for_match`] for `@` mention filtering.
+#[derive(Debug, Clone)]
+struct IndexedFileMatchKeys {
+    relative_path: String,
+    folder_name: String,
+}
+
 /// Complete presentation state for [`crate::ShaleRootView`].
 #[derive(Debug, Clone)]
 pub struct ShaleUiState {
@@ -1733,7 +1752,12 @@ pub struct ShaleUiState {
     pub mention_menu_open: bool,
     pub mention_trigger: Option<MentionTrigger>,
     pub mention_selected: usize,
-    pub indexed_files: Vec<IndexedFileEntry>,
+    /// Written only by the [`CoreEvent::IndexedFilesLoaded`] reducer, which keeps
+    /// `indexed_file_match_keys` in step.
+    pub(crate) indexed_files: Vec<IndexedFileEntry>,
+    /// Folded names of `indexed_files`, index for index, computed once per load because
+    /// [`Self::mention_entries`] runs on every composer render.
+    indexed_file_match_keys: Vec<IndexedFileMatchKeys>,
     pub knowledge_preview_hits: Vec<KnowledgePreviewHit>,
     pub pending_url_fetches: Vec<String>,
     pub preview_attachment_id: Option<AttachmentId>,
@@ -1846,6 +1870,8 @@ pub struct ShaleUiState {
     pub copied_plain_message_id: Option<MessageId>,
     pub editing_message_id: Option<MessageId>,
     pub composer_attachments: Vec<Attachment>,
+    /// Draft replaced by [`Self::begin_message_edit`], restored by [`Self::end_message_edit`].
+    stashed_composer_draft: Option<ComposerDraft>,
     pub arena_session: Option<ArenaSession>,
     pub arena_slots: Vec<ArenaTarget>,
     pub arena_slots_customized: bool,
@@ -1918,6 +1944,7 @@ impl Default for ShaleUiState {
             mention_trigger: None,
             mention_selected: 0,
             indexed_files: Vec::new(),
+            indexed_file_match_keys: Vec::new(),
             knowledge_preview_hits: Vec::new(),
             pending_url_fetches: Vec::new(),
             preview_attachment_id: None,
@@ -2006,6 +2033,7 @@ impl Default for ShaleUiState {
             copied_plain_message_id: None,
             editing_message_id: None,
             composer_attachments: Vec::new(),
+            stashed_composer_draft: None,
             arena_session: None,
             arena_slots: Vec::new(),
             arena_slots_customized: false,
@@ -2798,6 +2826,62 @@ impl ShaleUiState {
         self.sync_quick_ask_model();
     }
 
+    /// Enters Edit & Branch mode for `target_id`, staging its attachments and setting the
+    /// unsent draft (`current_text` plus the staged attachments) aside.
+    ///
+    /// Returns the text to load into the composer, or `None` when the active conversation has
+    /// no such message. Switching targets while already editing keeps the original draft
+    /// stashed, because the composer then holds edit text rather than a draft.
+    #[must_use]
+    pub fn begin_message_edit(
+        &mut self,
+        target_id: MessageId,
+        current_text: &str,
+    ) -> Option<String> {
+        let target = self.active_tree.as_ref()?.get(target_id)?;
+        let content = target.content.clone();
+        let target_attachments = target.attachments.clone();
+        let previous_attachments =
+            std::mem::replace(&mut self.composer_attachments, target_attachments);
+        let previous_url_fetches = std::mem::take(&mut self.pending_url_fetches);
+        if self.editing_message_id.replace(target_id).is_none() {
+            self.stashed_composer_draft = Some(ComposerDraft {
+                text: current_text.to_owned(),
+                attachments: previous_attachments,
+                pending_url_fetches: previous_url_fetches,
+            });
+        }
+        self.reset_composer_transients();
+        Some(content)
+    }
+
+    /// Leaves Edit & Branch mode and puts the stashed attachments back in the composer.
+    ///
+    /// Pages still loading for the edit are forgotten, so they cannot land in the draft later.
+    ///
+    /// Returns the stashed text to load into the composer, or `None` when no edit was active.
+    #[must_use]
+    pub fn end_message_edit(&mut self) -> Option<String> {
+        self.editing_message_id.take()?;
+        let draft = self.stashed_composer_draft.take().unwrap_or_default();
+        self.composer_attachments = draft.attachments;
+        self.pending_url_fetches = draft.pending_url_fetches;
+        self.reset_composer_transients();
+        Some(draft.text)
+    }
+
+    /// Closes composer menus, previews, and confirmations that refer to replaced contents.
+    fn reset_composer_transients(&mut self) {
+        self.slash_menu_open = false;
+        self.slash_menu_selected = 0;
+        self.mention_menu_open = false;
+        self.mention_trigger = None;
+        self.mention_selected = 0;
+        self.knowledge_preview_hits.clear();
+        self.preview_attachment_id = None;
+        self.pending_over_budget_confirm = false;
+    }
+
     /// Applies an incoming [`CoreEvent`] from the background engine.
     pub fn apply_core_event(&mut self, event: CoreEvent) -> CoreEventEffect {
         let mut effect = CoreEventEffect::default();
@@ -2850,7 +2934,17 @@ impl ShaleUiState {
                 let target_row = self.pending_scroll_message_id.take().and_then(|target_id| {
                     self.active_row_index(target_id).map(|ix| (target_id, ix))
                 });
-                self.editing_message_id = None;
+                // Reloads of the same conversation (branch switch, finished turn) keep the edit
+                // alive. Otherwise the edit text must leave the composer together with edit
+                // mode, or the next send would post it as a new turn in the loaded chat.
+                let edit_target_exists = self.editing_message_id.is_some_and(|id| {
+                    self.active_tree
+                        .as_ref()
+                        .is_some_and(|tree| tree.get(id).is_some())
+                });
+                if switched_conversation || !edit_target_exists {
+                    effect.restore_composer_text = self.end_message_edit();
+                }
                 if let Some((target_id, row_ix)) = target_row {
                     self.highlighted_message_id = Some(target_id);
                     effect.scroll_to_row = Some(row_ix);
@@ -2928,6 +3022,7 @@ impl ShaleUiState {
                     .is_some_and(|t| t.conversation().id == conversation_id)
                 {
                     self.active_tree = None;
+                    effect.restore_composer_text = self.end_message_edit();
                     self.invalidate_message_text_cache();
                     self.invalidate_active_path_cache();
                     self.artifact_pane.reset_for_conversation_change();
@@ -3463,20 +3558,44 @@ impl ShaleUiState {
                 }
             }
             CoreEvent::IndexedFilesLoaded { files } => {
+                self.indexed_file_match_keys = files
+                    .iter()
+                    .map(|file| IndexedFileMatchKeys {
+                        relative_path: fold_for_match(&file.relative_path),
+                        folder_name: fold_for_match(&file.folder_name),
+                    })
+                    .collect();
                 self.indexed_files = files;
             }
             CoreEvent::ContextAttachmentReady {
                 attachment,
                 source_url,
             } => {
-                if let Some(url) = source_url {
-                    self.pending_url_fetches.retain(|u| u != &url);
+                // A page belongs to the composer contents that asked for it, which Edit & Branch
+                // may have set aside or discarded while the page was loading.
+                match source_url {
+                    Some(url) => {
+                        if let Some(draft) = self
+                            .stashed_composer_draft
+                            .as_mut()
+                            .filter(|draft| draft.pending_url_fetches.contains(&url))
+                        {
+                            draft.pending_url_fetches.retain(|u| u != &url);
+                            draft.attachments.push(attachment);
+                        } else if self.pending_url_fetches.contains(&url) {
+                            self.pending_url_fetches.retain(|u| u != &url);
+                            self.composer_attachments.push(attachment);
+                        }
+                    }
+                    None => self.composer_attachments.push(attachment),
                 }
-                self.composer_attachments.push(attachment);
             }
             CoreEvent::ContextAttachmentFailed { source_url, .. } => {
                 if let Some(url) = source_url {
                     self.pending_url_fetches.retain(|u| u != &url);
+                    if let Some(draft) = self.stashed_composer_draft.as_mut() {
+                        draft.pending_url_fetches.retain(|u| u != &url);
+                    }
                 }
             }
             CoreEvent::UpdateCheckCompleted { status } => {
@@ -4198,39 +4317,28 @@ impl ShaleUiState {
         let Some(trigger) = self.mention_trigger.as_ref() else {
             return Vec::new();
         };
-        let filter_lower = trigger.filter.trim().to_ascii_lowercase();
+        let filter_key = fold_for_match(trigger.filter.trim());
 
         match trigger.category {
             None => {
                 let mut entries: Vec<MentionEntry> = MentionCategory::ALL
                     .into_iter()
                     .filter(|cat| {
-                        filter_lower.is_empty()
-                            || cat.keyword().contains(&filter_lower)
-                            || cat
-                                .description()
-                                .to_ascii_lowercase()
-                                .contains(&filter_lower)
+                        filter_key.is_empty()
+                            || cat.keyword().contains(&filter_key)
+                            || cat.description().to_ascii_lowercase().contains(&filter_key)
                     })
                     .map(MentionEntry::SelectCategory)
                     .collect();
 
-                if !filter_lower.is_empty() {
-                    for file in self
-                        .indexed_files
-                        .iter()
-                        .filter(|f| {
-                            f.relative_path.to_ascii_lowercase().contains(&filter_lower)
-                                || f.folder_name.to_ascii_lowercase().contains(&filter_lower)
-                        })
-                        .take(6)
-                    {
+                if !filter_key.is_empty() {
+                    for file in self.indexed_files_matching(&filter_key).take(6) {
                         entries.push(MentionEntry::AttachIndexedFile(file.clone()));
                     }
                     for folder in self
                         .knowledge_folders
                         .iter()
-                        .filter(|f| f.name.to_ascii_lowercase().contains(&filter_lower))
+                        .filter(|f| fold_for_match(&f.name).contains(&filter_key))
                         .take(4)
                     {
                         entries.push(MentionEntry::AttachKnowledgeFolder {
@@ -4245,13 +4353,7 @@ impl ShaleUiState {
             }
             Some(MentionCategory::File) => {
                 let mut entries: Vec<MentionEntry> = self
-                    .indexed_files
-                    .iter()
-                    .filter(|f| {
-                        filter_lower.is_empty()
-                            || f.relative_path.to_ascii_lowercase().contains(&filter_lower)
-                            || f.folder_name.to_ascii_lowercase().contains(&filter_lower)
-                    })
+                    .indexed_files_matching(&filter_key)
                     .take(8)
                     .cloned()
                     .map(MentionEntry::AttachIndexedFile)
@@ -4264,9 +4366,9 @@ impl ShaleUiState {
                     .knowledge_folders
                     .iter()
                     .filter(|f| {
-                        filter_lower.is_empty()
-                            || f.name.to_ascii_lowercase().contains(&filter_lower)
-                            || f.path.to_ascii_lowercase().contains(&filter_lower)
+                        filter_key.is_empty()
+                            || fold_for_match(&f.name).contains(&filter_key)
+                            || fold_for_match(&f.path).contains(&filter_key)
                     })
                     .take(8)
                     .map(|f| MentionEntry::AttachKnowledgeFolder {
@@ -4298,6 +4400,21 @@ impl ShaleUiState {
                 vec![MentionEntry::FetchUrl(url)]
             }
         }
+    }
+
+    /// Iterates indexed files whose relative path or folder name contains `filter_key`,
+    /// which must already be folded with [`fold_for_match`]. An empty key matches every file.
+    fn indexed_files_matching<'a>(
+        &'a self,
+        filter_key: &'a str,
+    ) -> impl Iterator<Item = &'a IndexedFileEntry> {
+        self.indexed_files
+            .iter()
+            .zip(&self.indexed_file_match_keys)
+            .filter(move |(_, keys)| {
+                keys.relative_path.contains(filter_key) || keys.folder_name.contains(filter_key)
+            })
+            .map(|(file, _)| file)
     }
 
     /// Cycles the model assigned to an Arena column through the loaded model catalog.
@@ -5936,13 +6053,6 @@ pub fn word_count(text: &str) -> usize {
     text.split_whitespace().count()
 }
 
-/// Normalizes Greek final sigma (`'ς'`, U+03C2) to standard lowercase sigma (`'σ'`, U+03C3)
-/// so `"ΟΔΟΣ"`, `"οδος"`, and `"οδοσ"` all match each other under per-character lowercasing.
-#[inline]
-fn normalize_lowercase_char(c: char) -> char {
-    if c == 'ς' { 'σ' } else { c }
-}
-
 /// Lowercases a trimmed search query consistently per character (matching the haystack
 /// lowercasing path) with Greek final-sigma normalization (`ς` → `σ`).
 fn lowercase_find_needle(trimmed_query: &str) -> String {
@@ -7037,6 +7147,63 @@ mod tests {
             supports_reasoning: false,
             pricing: None,
         }
+    }
+
+    fn mention_names(state: &mut ShaleUiState, draft: &str) -> Vec<String> {
+        state.mention_trigger = shale_core::parse_mention_trigger(draft, draft.len());
+        state
+            .mention_entries()
+            .into_iter()
+            .filter_map(|entry| match entry {
+                MentionEntry::AttachIndexedFile(file) => Some(file.relative_path),
+                MentionEntry::AttachKnowledgeFolder { name, .. } => Some(name),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mention_entries_ignore_unicode_case_and_normalization_form() {
+        let mut state = ShaleUiState::default();
+        let file = |relative_path: &str| IndexedFileEntry {
+            folder_id: "docs".into(),
+            folder_name: "Über".into(),
+            relative_path: relative_path.into(),
+            absolute_path: format!("docs/{relative_path}"),
+            size_bytes: 1,
+        };
+        state.apply_core_event(CoreEvent::IndexedFilesLoaded {
+            files: vec![
+                file("Résumé.md"),
+                file("cafe\u{301}.md"),
+                file("ОТЧЁТ.md"),
+                file("plain.md"),
+            ],
+        });
+        state.knowledge_folders = vec![KnowledgeFolder {
+            id: "docs".into(),
+            name: "U\u{308}ber".into(),
+            path: "docs".into(),
+            indexed_files: 4,
+            chunk_count: 4,
+            enabled: true,
+        }];
+
+        assert_eq!(mention_names(&mut state, "@file résumé"), ["Résumé.md"]);
+        assert_eq!(mention_names(&mut state, "@file café"), ["cafe\u{301}.md"]);
+        assert_eq!(mention_names(&mut state, "@file отчёт"), ["ОТЧЁТ.md"]);
+        assert_eq!(mention_names(&mut state, "@résumé"), ["Résumé.md"]);
+        assert_eq!(mention_names(&mut state, "@file über").len(), 4);
+        assert_eq!(mention_names(&mut state, "@file").len(), 4);
+        assert_eq!(mention_names(&mut state, "@folder über"), ["U\u{308}ber"]);
+        assert!(mention_names(&mut state, "@folder uber").is_empty());
+
+        // A reload replaces the cached keys together with the files.
+        state.apply_core_event(CoreEvent::IndexedFilesLoaded {
+            files: vec![file("Ärger.md")],
+        });
+        assert_eq!(mention_names(&mut state, "@file ärger"), ["Ärger.md"]);
+        assert!(mention_names(&mut state, "@file résumé").is_empty());
     }
 
     #[test]
@@ -9633,6 +9800,102 @@ mod tests {
         });
         assert!(!state.compaction_in_progress);
         assert_eq!(state.compacting_conversation_id, None);
+    }
+
+    #[test]
+    fn message_edit_ends_when_a_reload_drops_the_target_message() {
+        let conv = Conversation::new("Edit target");
+        let bare_tree = ConversationTree::new(conv.clone());
+        let msg = Message::user(conv.id, None, "original prompt");
+        let msg_id = msg.id;
+        let mut tree = ConversationTree::new(conv);
+        tree.insert_message(msg).unwrap();
+        let mut state = ShaleUiState {
+            active_tree: Some(tree.clone()),
+            ..ShaleUiState::default()
+        };
+
+        assert_eq!(state.begin_message_edit(MessageId::new(), "draft"), None);
+        assert_eq!(state.editing_message_id, None);
+        assert_eq!(
+            state.begin_message_edit(msg_id, "draft").as_deref(),
+            Some("original prompt")
+        );
+
+        let kept = state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+        assert_eq!(kept.restore_composer_text, None);
+        assert_eq!(state.editing_message_id, Some(msg_id));
+
+        let ended = state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(bare_tree),
+        });
+        assert_eq!(ended.restore_composer_text.as_deref(), Some("draft"));
+        assert_eq!(state.editing_message_id, None);
+        assert_eq!(state.end_message_edit(), None);
+    }
+
+    #[test]
+    fn url_pages_arriving_around_a_message_edit_stay_with_the_text_that_requested_them() {
+        let page_ready = |url: &str| CoreEvent::ContextAttachmentReady {
+            attachment: Attachment {
+                id: AttachmentId::new(),
+                name: url.into(),
+                mime_type: "text/plain".into(),
+                kind: AttachmentKind::TextSnippet,
+                size_bytes: 4,
+                path: Some(url.into()),
+                data_base64: Some("cGFnZQ==".into()),
+            },
+            source_url: Some(url.into()),
+        };
+        let page_failed = |url: &str| CoreEvent::ContextAttachmentFailed {
+            label: url.into(),
+            error: "timed out".into(),
+            source_url: Some(url.into()),
+        };
+        let staged = |state: &ShaleUiState| -> Vec<String> {
+            state
+                .composer_attachments
+                .iter()
+                .map(|a| a.name.clone())
+                .collect()
+        };
+        let conv = Conversation::new("Slow pages");
+        let msg = Message::user(conv.id, None, "original prompt");
+        let msg_id = msg.id;
+        let mut tree = ConversationTree::new(conv);
+        tree.insert_message(msg).unwrap();
+        let mut state = ShaleUiState {
+            active_tree: Some(tree),
+            pending_url_fetches: vec!["draft".into(), "broken".into(), "slow".into()],
+            ..ShaleUiState::default()
+        };
+
+        assert!(state.begin_message_edit(msg_id, "draft text").is_some());
+        assert!(state.pending_url_fetches.is_empty());
+        state.pending_url_fetches = vec!["edit".into(), "late edit".into()];
+        for event in [
+            page_ready("draft"),
+            page_failed("broken"),
+            page_ready("edit"),
+        ] {
+            let _ = state.apply_core_event(event);
+        }
+        assert_eq!(staged(&state), ["edit"]);
+        assert_eq!(state.pending_url_fetches, ["late edit"]);
+
+        // The draft gets its own page back and still waits for the slow one; the edit's
+        // unfinished page is dropped with the edit.
+        assert_eq!(state.end_message_edit().as_deref(), Some("draft text"));
+        assert_eq!(staged(&state), ["draft"]);
+        assert_eq!(state.pending_url_fetches, ["slow"]);
+        for event in [page_ready("late edit"), page_ready("slow")] {
+            let _ = state.apply_core_event(event);
+        }
+        assert_eq!(staged(&state), ["draft", "slow"]);
+        assert!(state.pending_url_fetches.is_empty());
     }
 
     #[test]

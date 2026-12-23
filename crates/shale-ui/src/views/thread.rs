@@ -388,17 +388,21 @@ fn render_message_row(
                 .aria_label("Stopped")
                 .flex_shrink_0()
                 .child(
-                    Tag::custom(p.warning.opacity(0.14), p.warning, p.warning.opacity(0.45))
-                        .outline()
-                        .small()
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .font_family(mono.clone())
-                                .whitespace_nowrap()
-                                .child("Stopped"),
-                        ),
+                    Tag::custom(
+                        p.warning_tint(0.14),
+                        p.warning_on_tint,
+                        p.warning.opacity(0.45),
+                    )
+                    .outline()
+                    .small()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .font_family(mono.clone())
+                            .whitespace_nowrap()
+                            .child("Stopped"),
+                    ),
                 )
         });
 
@@ -530,20 +534,7 @@ fn render_message_row(
                             .tooltip("Edit & branch")
                             .on_click(move |_, window, cx| {
                                 view_edit.update(cx, |this, cx| {
-                                    if let Some(content_for_edit) = this
-                                        .state
-                                        .active_tree
-                                        .as_ref()
-                                        .and_then(|t| t.get(msg_id))
-                                        .map(|m| m.content.clone())
-                                    {
-                                        this.state.editing_message_id = Some(msg_id);
-                                        this.composer_input.update(cx, |s, cx| {
-                                            s.set_value(content_for_edit, window, cx);
-                                            s.focus(window, cx);
-                                        });
-                                        cx.notify();
-                                    }
+                                    this.start_edit_and_branch(msg_id, window, cx);
                                 });
                             }),
                     ),
@@ -1569,18 +1560,20 @@ fn render_tool_call_card(
     let is_pending = tc.approval == ToolApprovalState::Pending;
 
     let state_tag = match &tc.approval {
-        ToolApprovalState::Pending => {
-            Tag::custom(p.warning.opacity(0.14), p.warning, p.warning.opacity(0.45))
-                .outline()
-                .small()
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .whitespace_nowrap()
-                        .child("Pending approval"),
-                )
-        }
+        ToolApprovalState::Pending => Tag::custom(
+            p.warning_tint(0.14),
+            p.warning_on_tint,
+            p.warning.opacity(0.45),
+        )
+        .outline()
+        .small()
+        .child(
+            div()
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .whitespace_nowrap()
+                .child("Pending approval"),
+        ),
         ToolApprovalState::Approved => {
             Tag::custom(p.success.opacity(0.14), p.success, p.success.opacity(0.45))
                 .outline()
@@ -1605,18 +1598,20 @@ fn render_tool_call_card(
                         .child("Denied"),
                 )
         }
-        ToolApprovalState::Cancelled { .. } => {
-            Tag::custom(p.warning.opacity(0.14), p.warning, p.warning.opacity(0.45))
-                .outline()
-                .small()
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .whitespace_nowrap()
-                        .child("Cancelled"),
-                )
-        }
+        ToolApprovalState::Cancelled { .. } => Tag::custom(
+            p.warning_tint(0.14),
+            p.warning_on_tint,
+            p.warning.opacity(0.45),
+        )
+        .outline()
+        .small()
+        .child(
+            div()
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .whitespace_nowrap()
+                .child("Cancelled"),
+        ),
     };
 
     let approve_id: gpui_kit::ElementId = if is_primary_pending {
@@ -2217,12 +2212,12 @@ fn approval_note(
         .px(px(8.))
         .py(px(6.))
         .rounded(px(6.))
-        .bg(p.warning.opacity(0.12))
+        .bg(p.warning_tint(0.12))
         .border_1()
         .border_color(p.warning.opacity(0.45))
         .text_size(px(11.5))
         .font_family(mono)
-        .text_color(p.warning)
+        .text_color(p.warning_on_tint)
         .whitespace_normal()
         .child(text.into())
 }
@@ -2362,6 +2357,13 @@ pub fn build_markdown_style_with_typography(
     table.overflow.x = Some(Overflow::Scroll);
 
     let table_head = StyleRefinement::default().bg(p.muted);
+    // Explicit pixel horizontal cell padding overrides `gpui-kit`'s default `.px_3()`
+    // (`0.75rem` per side) so `table_cell_padding_x` matches the actual rendered padding
+    // at every `rem_size` / UI font scale (85%–140% and 12px–20px prose). Without this,
+    // `gpui-kit` budgets a fixed `24px` (`CELL_PAD_PX`) while `.px_3()` expands with
+    // `rem_size` (e.g. `29.4px` at 140%), shrinking available cell text width and causing
+    // short words and numbers (`Budget`, `#9999`, `10,000`) to wrap mid-word / mid-digit.
+    let table_cell = StyleRefinement::default().px(px(12.)).py(px(7.));
 
     TextViewStyle::default()
         .paragraph_gap(gpui_kit::rems(gap_rem))
@@ -2375,6 +2377,7 @@ pub fn build_markdown_style_with_typography(
         .code_block(code_block)
         .table(table)
         .table_head(table_head)
+        .table_cell(table_cell)
 }
 
 /// Builds Shale's hanging blockquote container refinement (`border_l_2` primary accent + `14px` indent).
@@ -2481,7 +2484,9 @@ pub(crate) fn build_in_chat_highlight_styles(
             }
         } else {
             HighlightStyle {
-                background_color: Some(p.warning.opacity(0.32)),
+                background_color: Some(p.find_match_tint()),
+                // Reasoning and quotes use muted text, which is too faint on the highlight.
+                color: Some(p.foreground),
                 ..Default::default()
             }
         };
@@ -2889,6 +2894,7 @@ mod in_chat_find_highlight_tests {
             selection: primary,
             success: primary,
             warning,
+            warning_on_tint: warning,
             danger: warning,
             info: primary,
             syntax_key: primary,
@@ -2922,10 +2928,10 @@ mod in_chat_find_highlight_tests {
             "malformed, overlapping, non-char-boundary, and out-of-bounds ranges must be skipped"
         );
 
-        // Inactive match 0: translucent warning fill, no foreground override
+        // Inactive match 0: translucent warning fill with full-strength text
         assert_eq!(styles[0].0, 0..8);
-        assert_eq!(styles[0].1.background_color, Some(p.warning.opacity(0.32)));
-        assert_eq!(styles[0].1.color, None);
+        assert_eq!(styles[0].1.background_color, Some(p.find_match_tint()));
+        assert_eq!(styles[0].1.color, Some(p.foreground));
         assert_eq!(styles[0].1.font_weight, None);
 
         // Active match 1: strong primary accent fill + contrasting foreground + semibold
@@ -2981,5 +2987,40 @@ mod in_chat_find_highlight_tests {
         assert_eq!(format_tokens_per_sec(f64::INFINITY), None);
         assert_eq!(format_tokens_per_sec(42.4), Some("42 tok/s".to_string()));
         assert_eq!(format_tokens_per_sec(185.7), Some("186 tok/s".to_string()));
+    }
+
+    #[test]
+    fn build_markdown_style_uses_explicit_pixel_table_cell_padding_and_scroll() {
+        use gpui_kit::{AbsoluteLength, DefiniteLength};
+
+        let p = test_palette();
+        let expected_px = Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(12.))));
+        let expected_py = Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(7.))));
+
+        for style in [
+            build_markdown_style(p),
+            build_markdown_style_with_typography(p, 14.0, 1.55),
+            build_markdown_style_with_typography(p, 20.0, 1.90),
+        ] {
+            assert_eq!(
+                style.table.overflow.x,
+                Some(Overflow::Scroll),
+                "tables must scroll horizontally on genuine overflow"
+            );
+            assert_eq!(
+                style.table_cell.padding.left, expected_px,
+                "table_cell left padding must be explicit pixels so it stays in sync with gpui-kit measurement across rem scales"
+            );
+            assert_eq!(
+                style.table_cell.padding.right, expected_px,
+                "table_cell right padding must be explicit pixels so it stays in sync with gpui-kit measurement across rem scales"
+            );
+            assert_eq!(style.table_cell.padding.top, expected_py);
+            assert_eq!(style.table_cell.padding.bottom, expected_py);
+            assert_eq!(
+                style.table_cell.text.white_space, None,
+                "table cells should still allow long prose columns to wrap"
+            );
+        }
     }
 }

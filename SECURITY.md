@@ -15,6 +15,7 @@ Shale is designed as a **local-first** AI desktop client with strict credential 
 - **OS keychain with a volatile fallback:** Provider API keys and MCP server credentials are stored in the operating system's secret store via `shale_core::SecretStore` (`keyring` v3: macOS Keychain, Windows Credential Manager, and the Linux D-Bus Secret Service used by GNOME Keyring and KWallet). Linux requires a Secret Service daemon on the session bus. When that daemon is unavailable (headless, minimal, or window-manager-only setups), Shale falls back to a volatile in-memory `MemorySecretStore`. Those keys last only for the current process, are discarded on exit, and are never written to SQLite or a plaintext file. Headless tests and CI use that same in-memory store.
 - **In-Memory Redaction & Zeroization:** Credentials are held in `shale_core::provider::SecretKey`, which renders as `"[REDACTED]"` in both `Debug` and `Display`, intentionally does not implement `serde::Serialize` or `serde::Deserialize`, and zeroes its memory buffer on `Drop`.
 - **Zero Plaintext Persistence or Logging:** API keys and MCP secret env/header values are never written to SQLite tables, FTS5 search indexes, JSON configuration files, conversation exports, or `tracing` logs.
+- **Attachment Sources:** Attaching a local file stores its name and content, not its path. `@url` attachments store the page's text and only the scheme and host of its URL, because the rest of a link can be a secret. Exports apply the same rule to conversations saved by older versions, and imports apply it to files those versions exported. Existing rows in the local database are not rewritten, and links typed into a message are kept as message text.
 - **Transport Hardening:**
   - Google Gemini authentication uses the `x-goog-api-key` HTTP header — never URL query parameters (`?key=...`).
   - Automatic HTTP redirects are disabled on authenticated provider requests so credentials cannot be forwarded across origins.
@@ -42,6 +43,46 @@ All nine parsers that process untrusted bytes (provider SSE streams, Markdown bl
 - **Stable corpus replay:** `cargo test --manifest-path fuzz/Cargo.toml --no-default-features`
 - **Coverage-guided fuzzing (nightly):** `cargo +nightly fuzz build` and `cargo +nightly fuzz run <target> -- -max_total_time=60 -rss_limit_mb=2048`
 - **Automated smoke runs:** `.github/workflows/fuzz.yml` runs the stable corpus replay check on pull requests that touch the fuzz harness or the parser crates, and runs both the replay and time-bounded nightly `libFuzzer` smoke runs on schedule and on demand. Any crasher discovered by fuzzing is fixed with a dedicated regression test and added to the seed corpus.
+
+### 5. Release Integrity & Provenance
+
+Every tagged release is published by `.github/workflows/release.yml` with:
+
+- **A signed checksum manifest:** `SHA256SUMS.txt` with a detached minisign signature, `SHA256SUMS.txt.minisig`. The public key is committed at `crates/shale-providers/release-signing.pub` and compiled into Shale, and the update checker rejects a manifest that is missing, unsigned, tampered with, or signed for another release. The checker does not download the release itself, so [check the file you download](#checking-a-download-yourself).
+- **Build provenance:** a keyless GitHub attestation for every asset. Verify it with `gh attestation verify <asset> --repo nkmohit/shale`.
+- **An SBOM:** `shale-<version>-sbom.cdx.json` (CycloneDX) lists the Cargo dependencies for all targets and the WiX Toolset version that built the MSI.
+
+A tag cannot be released until the maintainer has configured the signing key. See [Release Signing](CONTRIBUTING.md#release-signing).
+
+#### Checking a download yourself
+
+A valid signature only proves that the manifest is genuine. The downloaded file is genuine only if its hash is also in that manifest, so do both steps.
+
+1. Put the downloaded file, `SHA256SUMS.txt`, and `SHA256SUMS.txt.minisig` from the same release in one folder. Add `release-signing.pub` from `crates/shale-providers/` on the `main` branch of this repository, not from the release page.
+2. Verify the signature on the manifest:
+
+   ```bash
+   minisign -V -p release-signing.pub -m SHA256SUMS.txt -x SHA256SUMS.txt.minisig
+   ```
+
+   It must report that the signature was verified, with the trusted comment `shale release <tag>` for the release you downloaded. Stop if it does not.
+3. Compare the hash of the downloaded file with the verified manifest:
+
+   ```bash
+   # Linux
+   sha256sum --ignore-missing -c SHA256SUMS.txt
+   # macOS
+   shasum -a 256 --ignore-missing -c SHA256SUMS.txt
+   ```
+
+   ```powershell
+   # Windows: prints True only if the manifest lists this exact name and hash
+   $file = "<downloaded file>"
+   $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLower()
+   (Get-Content SHA256SUMS.txt) -ccontains "$hash  $file"
+   ```
+
+   On Linux and macOS, the name of the downloaded file must appear followed by `OK`. Do not rename the file first. Do not run it if the name is missing, the check reports `FAILED`, or PowerShell prints `False`.
 
 ## Reporting a Vulnerability
 
