@@ -636,6 +636,7 @@ async fn run_soak_with_provider(
                 .map(|p| KnowledgeCitation {
                     citation_index: p.citation_index,
                     folder_id: p.folder_id,
+                    folder_name: kb_folder.name.clone(),
                     relative_path: p.relative_path,
                     start_line: p.start_line,
                     end_line: p.end_line,
@@ -919,7 +920,7 @@ async fn run_single_soak_stream(
                         cancel.cancel();
                     }
                 }
-                Ok(CoalescedEvent::ToolCall { .. }) => {}
+                Ok(CoalescedEvent::OutputStarted | CoalescedEvent::ToolCall { .. }) => {}
                 Ok(CoalescedEvent::Usage(u)) => {
                     usage = Some(u);
                 }
@@ -1087,7 +1088,7 @@ async fn run_arena_soak_session(
                             cancel_clone.cancel();
                         }
                     }
-                    Ok(CoalescedEvent::ToolCall { .. }) => {}
+                    Ok(CoalescedEvent::OutputStarted | CoalescedEvent::ToolCall { .. }) => {}
                     Ok(CoalescedEvent::Usage(u)) => usage = Some(u),
                     Ok(CoalescedEvent::Finished(s)) => {
                         terminal_outcome = ObservedStreamOutcome::Completed;
