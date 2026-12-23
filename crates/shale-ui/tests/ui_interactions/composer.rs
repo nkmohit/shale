@@ -215,7 +215,7 @@ fn escape_cancels_edit_and_branch_mode_from_composer(cx: &mut TestAppContext) {
         assert!(view.read(cx).state().editing_message_id.is_some());
         assert!(!view.read(cx).composer_input().read(cx).value().is_empty());
 
-        // Pressing Esc cancels edit-and-branch mode and clears the composer draft.
+        // Pressing Esc cancels edit-and-branch mode and restores the (empty) pre-edit draft.
         window.press("escape", cx);
         window.render_frame(cx);
         assert_eq!(view.read(cx).state().editing_message_id, None);
@@ -800,6 +800,208 @@ fn composer_context_gauge_reacts_to_model_switch_and_surfaces_compact_branch_chi
             .any(|cmd| matches!(cmd, AppCommand::CompactBranch { .. })),
         "clicking Compact branch chip must emit AppCommand::CompactBranch"
     );
+}
+
+fn edit_test_attachment(name: &str) -> shale_core::Attachment {
+    shale_core::Attachment {
+        id: shale_core::AttachmentId::new(),
+        name: name.into(),
+        mime_type: "image/png".into(),
+        kind: shale_core::AttachmentKind::Image,
+        size_bytes: 4,
+        path: None,
+        data_base64: Some("iVBORw==".into()),
+    }
+}
+
+/// One-message conversation whose user prompt carries `screenshot.png`.
+fn tree_with_image_prompt(prompt: &str) -> (ConversationTree, shale_core::MessageId) {
+    let conv = Conversation::new("Edit with image");
+    let mut msg = shale_core::Message::user(conv.id, None, prompt);
+    msg.attachments = vec![edit_test_attachment("screenshot.png")];
+    let msg_id = msg.id;
+    let mut tree = ConversationTree::new(conv);
+    tree.insert_message(msg).expect("insert user prompt");
+    (tree, msg_id)
+}
+
+/// Mounts an image prompt with the draft "follow-up idea" plus `draft.png` staged.
+fn state_with_draft_attachment(tree: ConversationTree) -> shale_ui::ShaleUiState {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.apply_core_event(CoreEvent::ConversationLoaded {
+        tree: Box::new(tree),
+    });
+    state.composer_attachments = vec![edit_test_attachment("draft.png")];
+    state
+}
+
+fn composer_snapshot(view: &Entity<ShaleRootView>, cx: &gpui_kit::App) -> (String, Vec<String>) {
+    let view = view.read(cx);
+    (
+        view.composer_input().read(cx).value().to_string(),
+        view.state()
+            .composer_attachments
+            .iter()
+            .map(|a| a.name.clone())
+            .collect(),
+    )
+}
+
+#[gpui_kit::test]
+fn edit_and_branch_carries_attachments_and_restores_draft_on_cancel_and_submit(
+    cx: &mut TestAppContext,
+) {
+    let (tree, msg_id) = tree_with_image_prompt("describe this");
+    let (handle, view, commands) = mount_window(cx, state_with_draft_attachment(tree));
+    let draft = ("follow-up idea".to_owned(), vec!["draft.png".to_owned()]);
+    let editing = (
+        "describe this".to_owned(),
+        vec!["screenshot.png".to_owned()],
+    );
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| s.set_value("follow-up idea", window, cx));
+        window.render_frame(cx);
+
+        window.press(&mod_shortcut("e"), cx);
+        window.render_frame(cx);
+        assert_eq!(composer_snapshot(&view, cx), editing);
+
+        // Re-entering edit mode must not stash the edit text over the real draft.
+        window.press(&mod_shortcut("e"), cx);
+        window.render_frame(cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().editing_message_id, None);
+        assert_eq!(composer_snapshot(&view, cx), draft);
+        // Typing continues the restored draft instead of landing in front of it.
+        assert_eq!(composer.read(cx).cursor(), "follow-up idea".len());
+
+        // The per-message Edit button behaves like the shortcut.
+        window.hover(("msg-row", 0usize), cx);
+        window.click(("msg-edit-branch", 0usize), cx);
+        window.render_frame(cx);
+        assert_eq!(composer_snapshot(&view, cx), editing);
+        composer.update(cx, |s, cx| s.set_value("describe that", window, cx));
+        window.press("enter", cx);
+    })
+    .unwrap();
+
+    // The composer's Enter event is delivered once the window update above has finished.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().editing_message_id, None);
+        assert_eq!(composer_snapshot(&view, cx), draft);
+        let composer = view.read(cx).composer_input().clone();
+        assert_eq!(composer.read(cx).cursor(), "follow-up idea".len());
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    let sent = cmds
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::EditAndBranch {
+                target_message_id,
+                new_content,
+                attachments,
+                ..
+            } => Some((*target_message_id, new_content.clone(), attachments.clone())),
+            _ => None,
+        })
+        .expect("EditAndBranch emitted");
+    assert_eq!(sent.0, msg_id);
+    assert_eq!(sent.1, "describe that");
+    assert_eq!(sent.2.len(), 1);
+    assert_eq!(sent.2[0].name, "screenshot.png");
+}
+
+#[gpui_kit::test]
+fn conversation_changes_never_leave_edit_text_in_the_composer(cx: &mut TestAppContext) {
+    let (tree, msg_id) = tree_with_image_prompt("describe this");
+    let conversation_id = tree.conversation().id;
+    let (other_tree, _) = tree_with_image_prompt("other chat");
+    let (handle, view, _) = mount_window(cx, state_with_draft_attachment(tree.clone()));
+    let draft = ("follow-up idea".to_owned(), vec!["draft.png".to_owned()]);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| s.set_value("follow-up idea", window, cx));
+        let load = |tree: &ConversationTree| CoreEvent::ConversationLoaded {
+            tree: Box::new(tree.clone()),
+        };
+
+        // Reloading the same conversation keeps the edit in progress.
+        window.press(&mod_shortcut("e"), cx);
+        composer.update(cx, |s, cx| s.set_value("half-typed edit", window, cx));
+        view.update(cx, |v, cx| v.apply_core_event(load(&tree), window, cx));
+        assert_eq!(view.read(cx).state().editing_message_id, Some(msg_id));
+        assert_eq!(composer_snapshot(&view, cx).0, "half-typed edit");
+
+        // Another conversation ends the edit and brings the draft back.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(load(&other_tree), window, cx);
+        });
+        assert_eq!(view.read(cx).state().editing_message_id, None);
+        assert_eq!(composer_snapshot(&view, cx), draft);
+
+        // So does deleting the conversation being edited.
+        view.update(cx, |v, cx| v.apply_core_event(load(&tree), window, cx));
+        window.render_frame(cx);
+        window.press(&mod_shortcut("e"), cx);
+        assert_eq!(view.read(cx).state().editing_message_id, Some(msg_id));
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ConversationDeleted { conversation_id },
+                window,
+                cx,
+            );
+        });
+        assert_eq!(view.read(cx).state().editing_message_id, None);
+        assert_eq!(composer_snapshot(&view, cx), draft);
+
+        // And starting a new chat.
+        view.update(cx, |v, cx| v.apply_core_event(load(&tree), window, cx));
+        window.render_frame(cx);
+        window.press(&mod_shortcut("e"), cx);
+        assert_eq!(view.read(cx).state().editing_message_id, Some(msg_id));
+        window.press(&mod_shortcut("n"), cx);
+        assert_eq!(view.read(cx).state().editing_message_id, None);
+        assert_eq!(composer_snapshot(&view, cx), draft);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn deleting_the_edited_chat_from_the_sidebar_restores_the_draft(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| s.set_value("follow-up idea", window, cx));
+        window.render_frame(cx);
+        window.press(&mod_shortcut("e"), cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().editing_message_id.is_some());
+
+        window.hover("sidebar-thread-0", cx);
+        window.click("sidebar-thread-menu-0", cx);
+        window.render_frame(cx);
+        window.click("thread-action-delete", cx);
+        window.render_frame(cx);
+
+        assert!(view.read(cx).state().active_tree.is_none());
+        assert_eq!(view.read(cx).state().editing_message_id, None);
+        assert_eq!(
+            composer_snapshot(&view, cx),
+            (
+                "follow-up idea".to_owned(),
+                vec!["shale_architecture.md".to_owned()]
+            )
+        );
+    })
+    .unwrap();
 }
 
 /// Chat state with one staged PNG and `model-under-test` selected on Ollama, whose catalog
