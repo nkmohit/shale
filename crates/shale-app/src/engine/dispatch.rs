@@ -566,6 +566,12 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 handle_save_preferences(&s, preferences).await;
             });
         }
+        AppCommand::ChangePreference { change } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Preferences, async move {
+                super::settings::handle_change_preference(&s, change).await;
+            });
+        }
         AppCommand::SelectPreset { preset_id } => {
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Presets, async move {

@@ -3964,7 +3964,6 @@ impl ShaleRootView {
         let status = self.state.global_hotkey_status.clone();
         let recording = self.state.recording_global_shortcut;
         let conflict = self.state.global_shortcut_conflict.clone();
-        let keep_in_tray = self.state.keep_in_tray;
         let current_shortcut_label =
             format_global_shortcut_display(&self.state.global_quick_ask_shortcut);
 
@@ -4033,7 +4032,7 @@ impl ShaleRootView {
                                     .text_size(px(12.))
                                     .text_color(p.muted_foreground)
                                     .child(
-                                        "Summon Quick Ask from any app via Wayland XDG GlobalShortcuts portal, X11, macOS, or Windows.",
+                                        "Summon Quick Ask from any app via Wayland XDG GlobalShortcuts portal, X11, macOS, or Windows. Works while Shale is open: closing the last window quits Shale.",
                                     ),
                             ),
                     )
@@ -4155,43 +4154,6 @@ impl ShaleRootView {
                                 .child(msg),
                         )
                     }),
-            )
-            // Keep resident in system tray / menu bar toggle
-            .child(
-                h_flex()
-                    .p(px(14.))
-                    .border_t_1()
-                    .border_color(p.border_subtle)
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.))
-                    .child(
-                        v_flex()
-                            .gap(px(2.))
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.foreground)
-                                    .child("Keep Shale resident in system tray / menu bar"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(p.muted_foreground)
-                                    .child(
-                                        "Keep global Quick Ask active in the background when the main window is closed.",
-                                    ),
-                            ),
-                    )
-                    .child(
-                        Switch::new("keep-in-tray-switch")
-                            .checked(keep_in_tray)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.set_keep_in_tray(*checked, cx);
-                            })),
-                    ),
             )
             // Active backend + portal trigger diagnostics
             .child(
@@ -4638,8 +4600,10 @@ impl ShaleRootView {
                                     .small()
                                     .checked(show_timestamps)
                                     .on_change(cx.listener(|this, checked, _, cx| {
-                                        this.state.show_timestamps = *checked;
-                                        cx.notify();
+                                        this.change_preference(
+                                            shale_core::PreferenceChange::ShowTimestamps(*checked),
+                                            cx,
+                                        );
                                     })),
                             ),
                     )

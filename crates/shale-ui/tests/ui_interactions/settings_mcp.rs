@@ -745,7 +745,8 @@ fn settings_keybindings_global_hotkey_recorder_and_portal_diagnostics(cx: &mut T
         assert!(window.try_find("global-hotkey-status-badge").is_some());
         assert!(window.try_find("global-hotkey-current-chip").is_some());
         assert!(window.try_find("global-hotkey-record-btn").is_some());
-        assert!(window.try_find("keep-in-tray-switch").is_some());
+        // Shale has no tray icon, so Settings must not offer to stay resident without one.
+        assert!(window.try_find("keep-in-tray-switch").is_none());
         assert!(window.try_find("global-hotkey-diagnostics-panel").is_some());
         assert!(window.try_find("global-hotkey-conflict-banner").is_none());
 
@@ -870,21 +871,7 @@ fn settings_keybindings_global_hotkey_recorder_and_portal_diagnostics(cx: &mut T
             "valid recorded shortcut must emit RebindGlobalShortcut"
         );
 
-        // 6. Toggling "Keep Shale resident in system tray / menu bar" persists preference.
-        commands.lock().unwrap().clear();
-        assert!(!view.read(cx).state().keep_in_tray);
-        window.click("keep-in-tray-switch", cx);
-        window.render_frame(cx);
-        assert!(view.read(cx).state().keep_in_tray);
-        assert!(
-            commands.lock().unwrap().iter().any(|c| matches!(
-                c,
-                AppCommand::SavePreferences { preferences } if preferences.keep_in_tray
-            )),
-            "toggling keep-in-tray must emit SavePreferences with keep_in_tray=true"
-        );
-
-        // 7. Navigating to another Settings tab or leaving Settings clears shortcut recording state.
+        // 6. Navigating to another Settings tab or leaving Settings clears shortcut recording state.
         window.click("global-hotkey-record-btn", cx);
         window.render_frame(cx);
         assert!(view.read(cx).state().recording_global_shortcut);

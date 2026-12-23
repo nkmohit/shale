@@ -1,5 +1,7 @@
 use super::*;
 
+use shale_core::PreferenceChange;
+
 #[tokio::test]
 async fn preferences_roundtrip_across_restart_and_full_folder_preset_crud() {
     let dir = tempdir().unwrap();
@@ -718,4 +720,69 @@ async fn exports_and_artifact_saves_never_replace_unconfirmed_files_491() {
     }
 
     handle.shutdown();
+}
+
+/// Two windows save from what each of them last saw. A change to one setting must keep what
+/// the other window saved in the meantime, reach both windows, and survive a restart.
+#[tokio::test]
+async fn one_changed_preference_keeps_newer_settings_of_another_window_573_575() {
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let runtime = tokio::runtime::Handle::current();
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &runtime,
+        Arc::clone(&store),
+        secrets.clone(),
+        base_test_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    let mut other_window = handle.subscribe();
+
+    handle
+        .send(AppCommand::SavePreferences {
+            preferences: AppPreferences {
+                active_theme_name: "Tokyo Night".into(),
+                keep_in_tray: true,
+                ..AppPreferences::default()
+            },
+        })
+        .unwrap();
+    let prompt = Some("Answer in French.".to_owned());
+    for change in [
+        PreferenceChange::SystemPrompt(prompt.clone()),
+        PreferenceChange::MaxTokens(Some(2048)),
+        PreferenceChange::ShowTimestamps(false),
+    ] {
+        handle
+            .send(AppCommand::ChangePreference { change })
+            .unwrap();
+    }
+
+    let is_final = |prefs: &AppPreferences| !prefs.show_timestamps;
+    let shown = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PreferencesLoaded { preferences } if is_final(&preferences) => Some(preferences),
+        _ => None,
+    })
+    .await;
+    assert_eq!(shown.active_theme_name, "Tokyo Night");
+    assert_eq!(shown.model_params.system_prompt, prompt);
+    assert_eq!(shown.model_params.max_tokens, Some(2048));
+    assert!(shown.keep_in_tray);
+
+    let shown_in_other_window = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let CoreEvent::PreferencesLoaded { preferences } = other_window.recv().await.unwrap()
+                && is_final(&preferences)
+            {
+                break preferences;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(shown_in_other_window, shown);
+    handle.shutdown_and_wait().await;
+
+    let (_handle, mut rx) = ShaleEngine::spawn_on(&runtime, store, secrets, base_test_config());
+    assert_eq!(wait_bootstrap(&mut rx).await, shown);
 }

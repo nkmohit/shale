@@ -205,6 +205,8 @@ pub struct AppPreferences {
     pub line_height: f32,
     pub compact_density: bool,
     pub show_perf_chip: bool,
+    /// Whether message headers show the time each message was sent.
+    pub show_timestamps: bool,
     pub sidebar_collapsed: bool,
     pub inspector_collapsed: bool,
     pub reduced_motion: bool,
@@ -220,7 +222,9 @@ pub struct AppPreferences {
     /// Canonical portable accelerator string for the global Quick Ask shortcut
     /// (e.g. `"CmdOrCtrl+Shift+Space"` or `"Alt+Space"`).
     pub global_quick_ask_shortcut: String,
-    /// Whether closing the main window keeps Shale resident in the system tray / menu bar.
+    /// Reserved: nothing acts on it and no control changes it. Shale has no tray or menu
+    /// bar item, so staying resident would leave a process the user can neither see nor
+    /// quit. The field keeps a value saved by an earlier version from being dropped.
     pub keep_in_tray: bool,
     /// Seconds a chat request may wait for response headers before it fails.
     /// Separate from the idle timeout, which only starts once headers arrive.
@@ -249,6 +253,7 @@ impl Default for AppPreferences {
             line_height: 1.55,
             compact_density: false,
             show_perf_chip: false,
+            show_timestamps: true,
             sidebar_collapsed: false,
             inspector_collapsed: true,
             reduced_motion: false,
@@ -329,6 +334,20 @@ impl AppPreferences {
         );
         self.knowledge_embeddings.sanitize();
 
+        self.model_params.temperature = self
+            .model_params
+            .temperature
+            .filter(|value| value.is_finite())
+            .map(|value| value.clamp(0.0, 2.0));
+        self.model_params.top_p = self
+            .model_params
+            .top_p
+            .filter(|value| value.is_finite())
+            .map(|value| value.clamp(0.0, 1.0));
+        // Earlier versions stored 0, which cut every reply to one token. Raising it to 1
+        // would do the same, so it becomes "not set".
+        self.model_params.max_tokens = self.model_params.max_tokens.filter(|limit| *limit > 0);
+
         let mut deduped = Vec::with_capacity(self.always_allow_tools.len());
         for raw in std::mem::take(&mut self.always_allow_tools) {
             let trimmed = raw.trim();
@@ -339,6 +358,43 @@ impl AppPreferences {
             }
         }
         self.always_allow_tools = deduped;
+    }
+}
+
+/// A change to one preference, applied by the engine to the preferences stored at that moment.
+///
+/// [`AppCommand::SavePreferences`] writes everything the sending window knows, so it can put
+/// back an older value of a setting that another window has just changed. This cannot.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PreferenceChange {
+    SystemPrompt(Option<String>),
+    MaxTokens(Option<u32>),
+    TopP(Option<f32>),
+    ShowTimestamps(bool),
+}
+
+impl PreferenceChange {
+    /// Writes the new value into `preferences` and leaves every other field alone.
+    pub fn apply_to(&self, preferences: &mut AppPreferences) {
+        match self {
+            Self::SystemPrompt(prompt) => {
+                preferences.model_params.system_prompt.clone_from(prompt);
+            }
+            Self::MaxTokens(limit) => preferences.model_params.max_tokens = *limit,
+            Self::TopP(top_p) => preferences.model_params.top_p = *top_p,
+            Self::ShowTimestamps(show) => preferences.show_timestamps = *show,
+        }
+    }
+
+    /// Whether `preferences` already hold the new value.
+    #[must_use]
+    pub fn is_applied_in(&self, preferences: &AppPreferences) -> bool {
+        match self {
+            Self::SystemPrompt(prompt) => preferences.model_params.system_prompt == *prompt,
+            Self::MaxTokens(limit) => preferences.model_params.max_tokens == *limit,
+            Self::TopP(top_p) => preferences.model_params.top_p == *top_p,
+            Self::ShowTimestamps(show) => preferences.show_timestamps == *show,
+        }
     }
 }
 
@@ -733,6 +789,8 @@ pub enum AppCommand {
     CheckForUpdates,
     /// Persists user workspace preferences under `ui.preferences.v1`.
     SavePreferences { preferences: AppPreferences },
+    /// Persists one preference without touching the others.
+    ChangePreference { change: PreferenceChange },
     /// Activates an assistant preset for the current workspace context.
     SelectPreset { preset_id: PresetId },
     /// Creates or updates a custom assistant preset.

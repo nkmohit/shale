@@ -58,7 +58,7 @@ pub use events::{
     DiscoveredRuntimeSummary, ExportFormat, GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary,
     IndexedFileEntry, KnowledgeCitation, KnowledgeEmbeddingConfig, KnowledgeFolderSummary,
     KnowledgePreviewHit, MAX_RESPONSE_HEADER_TIMEOUT_SECS, MIN_RESPONSE_HEADER_TIMEOUT_SECS,
-    NotificationLevel, SearchIndexStatus, SendMode, UpdateCheckStatus,
+    NotificationLevel, PreferenceChange, SearchIndexStatus, SendMode, UpdateCheckStatus,
 };
 pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file_name};
 pub use ids::{
@@ -1034,6 +1034,45 @@ mod tests {
         let roundtrip: AppPreferences =
             serde_json::from_str(&roundtrip_json).expect("deserialize roundtrip");
         assert_eq!(prefs, roundtrip);
+    }
+
+    #[test]
+    fn app_preferences_sanitize_bounds_model_params() {
+        let sanitized = |temperature, top_p, max_tokens| {
+            let mut prefs = AppPreferences {
+                model_params: ModelParams {
+                    temperature,
+                    top_p,
+                    max_tokens,
+                    ..ModelParams::default()
+                },
+                ..AppPreferences::default()
+            };
+            prefs.sanitize();
+            let params = prefs.model_params;
+            (params.temperature, params.top_p, params.max_tokens)
+        };
+        assert_eq!(
+            sanitized(Some(9.0), Some(1.5), Some(0)),
+            (Some(2.0), Some(1.0), None)
+        );
+        assert_eq!(
+            sanitized(Some(-1.0), Some(-0.5), Some(1)),
+            (Some(0.0), Some(0.0), Some(1))
+        );
+        assert_eq!(
+            sanitized(Some(f32::NAN), Some(f32::INFINITY), None),
+            (None, None, None)
+        );
+    }
+
+    #[test]
+    fn preferences_saved_before_show_timestamps_existed_keep_timestamps_on() {
+        let prefs: AppPreferences =
+            serde_json::from_str(r#"{"keep_in_tray": true}"#).expect("older preferences");
+        assert!(prefs.show_timestamps);
+        // No longer offered in Settings, but an earlier choice stays readable.
+        assert!(prefs.keep_in_tray);
     }
 
     #[test]
