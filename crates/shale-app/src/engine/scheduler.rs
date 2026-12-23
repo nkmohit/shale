@@ -44,6 +44,14 @@ impl KeyedLaneMap {
         }
     }
 
+    /// Number of lanes with a live worker (an idle lane removes its entry).
+    pub(super) fn lane_count(&self) -> usize {
+        self.queues
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
     pub(super) fn enqueue<F>(self: &Arc<Self>, key: LaneKey, shutdown: &CancellationToken, fut: F)
     where
         F: Future<Output = ()> + Send + 'static,

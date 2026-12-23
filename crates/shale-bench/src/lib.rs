@@ -4,6 +4,7 @@
 
 pub mod budgets;
 pub mod compare;
+pub mod engine_soak;
 pub mod hardware;
 pub mod knowledge;
 pub mod mock_server;
@@ -13,13 +14,21 @@ pub mod soak;
 pub mod stats;
 pub mod ui_gates;
 
-pub use budgets::{CiBudgets, DesktopBudgets, GateMeasurement, GateStatus};
+pub use budgets::{
+    CiBudgets, DEFAULT_SOAK_MAX_RSS_GROWTH_MIB, DEFAULT_SOAK_MAX_RSS_GROWTH_PCT,
+    DEFAULT_SOAK_MAX_WAL_MIB, DesktopBudgets, GateMeasurement, GateStatus,
+};
 pub use compare::{
     AppComparisonSummary, AppTargetSpec, COMPARE_CSV_HEADER, CacheDropOutcome, CacheDropPolicy,
     CompareConfig, CompareDataset, CompareReport, CompareRunMode, CompareRunRow,
     IsolatedLaunchSpec, LaunchPhase, PhaseComparisonStats, ProfileDatasetStatus,
     attempt_drop_os_page_cache, build_isolated_launch_spec, candidate_paths_for_platform,
     format_compare_csv, format_compare_markdown, run_comparison,
+};
+pub use engine_soak::{
+    EngineRegistryCounts, EngineSoakConfig, EngineSoakEvaluation, EngineSoakReport,
+    EngineSoakSample, EngineSoakWorkload, MIN_ENGINE_SOAK_WARMUP, format_engine_soak_json,
+    format_engine_soak_markdown, run_engine_soak,
 };
 pub use hardware::{
     HardwareInfo, ProcessTreeMemory, WindowsHardwareFields, current_process_rss_bytes,
@@ -51,8 +60,7 @@ pub use seed::{
     seed_sqlite_database,
 };
 pub use soak::{
-    DEFAULT_SOAK_CYCLES, DEFAULT_SOAK_MAX_RSS_GROWTH_MIB, DEFAULT_SOAK_MAX_RSS_GROWTH_PCT,
-    DEFAULT_SOAK_MAX_WAL_MIB, DEFAULT_SOAK_WARMUP, SoakBudgetEvaluation, SoakConfig, SoakReport,
+    DEFAULT_SOAK_CYCLES, DEFAULT_SOAK_WARMUP, SoakBudgetEvaluation, SoakConfig, SoakReport,
     SoakSample, SoakWorkloadStats, format_soak_json, format_soak_markdown, linear_regression_slope,
     run_soak_benchmark,
 };

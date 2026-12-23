@@ -7384,6 +7384,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "shale-app",
  "shale-core",
  "shale-providers",
  "shale-store",
