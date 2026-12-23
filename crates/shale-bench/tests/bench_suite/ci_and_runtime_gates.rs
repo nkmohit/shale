@@ -179,6 +179,104 @@ async fn ci_suite_executes_all_gates_and_formats_honest_reports() {
     assert!(csv.contains("gate9a_cold_start_first_frame"));
     assert!(csv.contains("gate9b_idle_rss"));
     assert!(csv.contains("gate9c_idle_cpu"));
+
+    assert_published_docs_cover_every_gate(&report);
+}
+
+fn read_repo_doc(rel_path: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(rel_path);
+    fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("read {rel_path}: {err}"))
+        .replace("\r\n", "\n")
+}
+
+/// Returns every gate count a document states, such as `13` in "13-gate CI", "runs 13 gates"
+/// and "all 13 CI gates".
+fn stated_gate_counts(doc: &str) -> Vec<usize> {
+    let words: Vec<&str> = doc
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let mut counts = Vec::new();
+    for (ix, word) in words.iter().enumerate() {
+        // Up to three words may sit between the number and "gates" ("7 deterministic headless CI").
+        let Ok(count) = word.parse::<usize>() else {
+            continue;
+        };
+        let follows = &words[ix + 1..words.len().min(ix + 5)];
+        let is_total = follows.first() == Some(&"gate")
+            || follows.first() == Some(&"gates")
+            || (ix > 0 && words[ix - 1] == "all" && follows.contains(&"gates"));
+        if is_total {
+            counts.push(count);
+        }
+    }
+    counts
+}
+
+fn assert_published_docs_cover_every_gate(report: &shale_bench::CiSuiteReport) {
+    let readme = read_repo_doc("README.md");
+    let benchmarks = read_repo_doc("BENCHMARKS.md");
+    for (name, doc) in [("README.md", &readme), ("BENCHMARKS.md", &benchmarks)] {
+        let counts = stated_gate_counts(doc);
+        assert!(!counts.is_empty(), "{name} must state the gate count");
+        assert!(
+            counts.iter().all(|count| *count == report.gates.len()),
+            "{name} states gate counts {counts:?}, but `shale-bench ci` runs {} gates",
+            report.gates.len()
+        );
+        assert!(
+            doc.lines()
+                .filter(|line| line.contains("shale-bench") && line.contains(" ci "))
+                .filter(|line| line.contains("--fail-on-budget"))
+                .all(|line| line.contains("--app-gates")),
+            "{name} must pass --app-gates, otherwise gates 9a-9c are skipped"
+        );
+    }
+
+    // `gate_id` is the sixth column, and no column before it can contain a quoted comma.
+    let published_csv = read_repo_doc("benchmarks/ci_results.csv");
+    let published_ids: Vec<&str> = published_csv
+        .lines()
+        .skip(1)
+        .filter_map(|row| row.split(',').nth(5))
+        .collect();
+    let report_ids: Vec<&str> = report.gates.iter().map(|g| g.gate_id.as_str()).collect();
+    assert_eq!(published_ids, report_ids);
+
+    let section_1 = benchmarks
+        .split("\n## ")
+        .find(|section| section.starts_with("1. "))
+        .expect("BENCHMARKS.md section 1");
+    let published_rows = section_1
+        .lines()
+        .filter(|line| line.starts_with("| **"))
+        .count();
+    assert_eq!(published_rows, report.gates.len());
+}
+
+#[test]
+fn stated_gate_counts_finds_totals_only() {
+    assert_eq!(
+        stated_gate_counts(
+            "Reproduce all 7 deterministic headless CI gates, the 13-gate CI, and gates 8a and 9."
+        ),
+        [7, 13]
+    );
+}
+
+#[test]
+fn readme_gallery_caption_matches_the_builtin_presets() {
+    use shale_providers::presets::{PresetCategory, builtin_provider_presets, presets_by_category};
+
+    let total = builtin_provider_presets().len();
+    let local = presets_by_category(PresetCategory::Local).len();
+    let readme = read_repo_doc("README.md");
+    assert!(readme.contains(&format!("{total} Provider Presets")));
+    assert!(readme.contains(&format!("{local} local runtimes")));
+    assert!(readme.contains(&format!("({} cloud + {local} local)", total - local)));
 }
 
 #[test]
@@ -529,6 +627,7 @@ fn assert_partial_crash_after_ready_in_dir(mock_dir: &std::path::Path) {
         pass_db_flag: false,
         extra_args: extra_args.clone(),
         software_rasterizer: true,
+        log_dir: None,
     };
 
     let budgets = CiBudgets {
@@ -594,6 +693,16 @@ fn assert_partial_crash_after_ready_in_dir(mock_dir: &std::path::Path) {
         "Gate 9c notes must report 1/2 surviving runs: {}",
         gates[2].notes
     );
+
+    for gate in &gates[1..] {
+        assert!(
+            gate.notes.contains("; run 2 was ready after")
+                && gate.notes.contains("then exited by itself"),
+            "{} notes must name the launch that exited after readiness: {}",
+            gate.gate_id,
+            gate.notes
+        );
+    }
 
     // Directly verify that once the sibling marker exists, a subsequent run writes
     // SHALE_BENCH_READY_FILE and exits immediately instead of entering the keep-alive sleep.
@@ -685,6 +794,7 @@ time.sleep(10)
         pass_db_flag: false,
         extra_args,
         software_rasterizer: true,
+        log_dir: None,
     };
 
     let mut budgets = CiBudgets {
@@ -807,6 +917,7 @@ fn app_runtime_gates_fail_all_gates_on_startup_timeout_without_sleeping_settle()
         pass_db_flag: false,
         extra_args,
         software_rasterizer: true,
+        log_dir: None,
     };
 
     let budgets = CiBudgets {
@@ -842,7 +953,218 @@ fn app_runtime_gates_fail_all_gates_on_startup_timeout_without_sleeping_settle()
             "gate {} must not record bogus samples on missed startup",
             gate.gate_id
         );
+        assert!(
+            gate.notes
+                .contains("; run 1 was still running at the 120 ms timeout"),
+            "gate {} must report that the app hung: {}",
+            gate.gate_id,
+            gate.notes
+        );
     }
+}
+
+/// Builds a mock app that prints 45 numbered lines and a final error to stderr, then exits
+/// with code 7 without writing `SHALE_BENCH_READY_FILE`.
+fn write_early_exit_mock(dir: &std::path::Path) -> (PathBuf, Vec<String>) {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let script = dir.join("mock_early_exit.py");
+        fs::write(
+            &script,
+            r#"import sys
+print("mock stdout log line", flush=True)
+for n in range(1, 46):
+    print(f"startup line {n:02}", file=sys.stderr)
+print("vulkan | init failed", file=sys.stderr)
+sys.exit(7)
+"#,
+        )
+        .expect("write mock early-exit script");
+        (
+            PathBuf::from("python3"),
+            vec![script.to_string_lossy().into_owned()],
+        )
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let script = dir.join("mock_early_exit.cmd");
+        fs::write(
+            &script,
+            "@echo off\r\n\
+             echo mock stdout log line\r\n\
+             for /L %%n in (101,1,145) do echo startup line %%n 1>&2\r\n\
+             echo vulkan ^| init failed 1>&2\r\n\
+             exit 7\r\n",
+        )
+        .expect("write mock early-exit cmd script");
+        (
+            windows_cmd_exe(),
+            vec![
+                "/D".to_owned(),
+                "/C".to_owned(),
+                script.to_string_lossy().into_owned(),
+            ],
+        )
+    }
+}
+
+#[test]
+fn app_runtime_gates_report_exit_code_and_stderr_tail_when_the_app_exits_early() {
+    let dir = TempDir::new().expect("tempdir");
+    let (binary, extra_args) = write_early_exit_mock(dir.path());
+    let log_dir = dir.path().join("logs");
+    let opts = AppRuntimeGateOptions {
+        runs: 2,
+        settle_ms: 0,
+        idle_cpu_window_ms: 250,
+        startup_timeout_ms: MOCK_APP_STARTUP_TIMEOUT_MS,
+        pass_db_flag: false,
+        extra_args,
+        software_rasterizer: true,
+        log_dir: Some(log_dir.clone()),
+    };
+
+    let gates = bench_app_runtime_gates_with_binary(
+        &binary,
+        &opts,
+        &CiBudgets::default(),
+        &DesktopBudgets::default(),
+    )
+    .expect("run app runtime gates with early-exit mock binary");
+
+    for gate in &gates {
+        assert_eq!(gate.status, GateStatus::Fail, "{}", gate.gate_id);
+        // `ExitStatus` displays as "exit status: 7" on Unix and "exit code: 7" on Windows.
+        assert!(
+            gate.notes.contains("; run 2 exited after") && gate.notes.contains(": 7)"),
+            "{} notes must contain the exit code: {}",
+            gate.gate_id,
+            gate.notes
+        );
+    }
+
+    let cold_start_notes = &gates[0].notes;
+    assert!(cold_start_notes.contains("2/2 runs missed SHALE_BENCH_READY_FILE"));
+    assert!(
+        cold_start_notes.contains("vulkan | init failed"),
+        "cold start notes must quote the stderr tail: {cold_start_notes}"
+    );
+    assert_eq!(
+        cold_start_notes.matches("startup line").count(),
+        2 * 39,
+        "each launch must quote its last 40 lines: {cold_start_notes}"
+    );
+    for gate in &gates[1..] {
+        assert!(
+            !gate.notes.contains("startup line"),
+            "only the cold start gate should quote the output of a missed launch"
+        );
+    }
+
+    for run in 1..=2 {
+        let log = fs::read_to_string(log_dir.join(format!("run_{run}.log"))).expect("launch log");
+        assert!(log.starts_with(&format!("# run {run} exited after")));
+        assert!(log.contains("mock stdout log line"));
+        assert_eq!(log.matches("startup line").count(), 45);
+    }
+}
+
+/// Mock app whose first launch exits with code 3 before readiness, and whose later launches
+/// signal readiness and then exit with code 9.
+fn write_miss_then_crash_mock(dir: &std::path::Path) -> (PathBuf, Vec<String>) {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let script = dir.join("mock_miss_then_crash.py");
+        fs::write(
+            &script,
+            r#"import os, sys
+marker = os.path.join(os.path.dirname(os.path.abspath(__file__)), "first_launch_done")
+if not os.path.exists(marker):
+    open(marker, "w").close()
+    sys.exit(3)
+with open(os.environ["SHALE_BENCH_READY_FILE"], "w", encoding="utf-8") as f:
+    f.write("ready\n")
+print("crashed after ready", file=sys.stderr)
+sys.exit(9)
+"#,
+        )
+        .expect("write mock miss-then-crash script");
+        (
+            PathBuf::from("python3"),
+            vec![script.to_string_lossy().into_owned()],
+        )
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let script = dir.join("mock_miss_then_crash.cmd");
+        fs::write(
+            &script,
+            "@echo off\r\n\
+             if exist \"%~dp0first_launch_done\" goto ready\r\n\
+             echo done> \"%~dp0first_launch_done\"\r\n\
+             exit 3\r\n\
+             :ready\r\n\
+             echo ready> \"%SHALE_BENCH_READY_FILE%\"\r\n\
+             echo crashed after ready 1>&2\r\n\
+             exit 9\r\n",
+        )
+        .expect("write mock miss-then-crash cmd script");
+        (
+            windows_cmd_exe(),
+            vec![
+                "/D".to_owned(),
+                "/C".to_owned(),
+                script.to_string_lossy().into_owned(),
+            ],
+        )
+    }
+}
+
+#[test]
+fn app_runtime_gates_report_a_crash_after_ready_even_when_another_launch_was_missed() {
+    let dir = TempDir::new().expect("tempdir");
+    let (binary, extra_args) = write_miss_then_crash_mock(dir.path());
+    let opts = AppRuntimeGateOptions {
+        runs: 2,
+        settle_ms: 250,
+        idle_cpu_window_ms: 250,
+        startup_timeout_ms: MOCK_APP_STARTUP_TIMEOUT_MS,
+        pass_db_flag: false,
+        extra_args,
+        software_rasterizer: true,
+        log_dir: None,
+    };
+
+    let gates = bench_app_runtime_gates_with_binary(
+        &binary,
+        &opts,
+        &CiBudgets::default(),
+        &DesktopBudgets::default(),
+    )
+    .expect("run app runtime gates with miss-then-crash mock binary");
+
+    for gate in &gates[1..] {
+        assert_eq!(gate.status, GateStatus::Fail, "{}", gate.gate_id);
+        assert!(
+            gate.notes.contains("; run 1 exited after") && gate.notes.contains(": 3)"),
+            "{} notes must describe the missed launch: {}",
+            gate.gate_id,
+            gate.notes
+        );
+        assert!(
+            gate.notes.contains("; run 2 was ready after") && gate.notes.contains(": 9)"),
+            "{} notes must describe the crash after readiness: {}",
+            gate.gate_id,
+            gate.notes
+        );
+    }
+    assert!(
+        gates[1].notes.contains("crashed after ready"),
+        "gate 9b must quote the output of the crash: {}",
+        gates[1].notes
+    );
 }
 
 #[test]
@@ -927,6 +1249,7 @@ time.sleep(10)
         pass_db_flag: false,
         extra_args,
         software_rasterizer: false,
+        log_dir: None,
     };
 
     let budgets = CiBudgets {
