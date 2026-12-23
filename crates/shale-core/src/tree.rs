@@ -51,7 +51,7 @@ impl BuildHasher for FastIdBuildHasher {
     }
 }
 
-struct FastIdHasher {
+pub(crate) struct FastIdHasher {
     state: u64,
 }
 
