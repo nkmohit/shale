@@ -449,6 +449,15 @@ impl Store {
         Ok(())
     }
 
+    /// Whether a secret of `server` (environment variable, header or URL query)
+    /// is held in memory only and will be lost on restart.
+    #[must_use]
+    pub fn mcp_server_has_session_only_secret(&self, server: &McpServerConfig) -> bool {
+        transport_accounts(&server.id, &server.transport)
+            .iter()
+            .any(|account| self.secrets().is_session_only(account))
+    }
+
     /// Changes the secrets and then the row of MCP server `id`, or neither.
     ///
     /// `secret_ops` derives the secret changes from the stored transport; `None`

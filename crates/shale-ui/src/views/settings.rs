@@ -11,8 +11,8 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Window, div, prelude::*, px, relative,
+    Context, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
+    SharedString, Styled as _, Window, div, prelude::*, px, relative,
 };
 use shale_core::{
     AppCommand, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat, GlobalHotkeyState,
@@ -736,11 +736,9 @@ impl ShaleRootView {
                                     .xsmall()
                                     .label("Save")
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        let mut saved_api_key = false;
                                         if let Some(input) = &key_input {
                                             let raw = input.read(cx).value().to_string();
                                             if !raw.trim().is_empty() {
-                                                saved_api_key = true;
                                                 this.emit_command(AppCommand::SaveApiKey {
                                                     provider_id: Some(provider_id),
                                                     provider: kind,
@@ -810,19 +808,14 @@ impl ShaleRootView {
                             .text_color(p.foreground)
                             .child("Providers"),
                     )
-                    .child(
-                        div()
-                            .id("settings-providers-subtitle")
-                            .test_support()
-                            .aria_label(providers_subtitle)
-                            .text_size(px(12.5))
-                            .text_color(if self.state.secret_store_volatile {
-                                p.warning
-                            } else {
-                                p.muted_foreground
-                            })
-                            .child(providers_subtitle),
-                    ),
+                    .child(secret_storage_text(
+                        "settings-providers-subtitle",
+                        providers_subtitle,
+                        px(12.5),
+                        p.muted_foreground,
+                        self.state.secret_store_volatile,
+                        p,
+                    )),
             )
             .child(discovery_card)
             .child(
@@ -1137,7 +1130,7 @@ impl ShaleRootView {
             McpFormTransport::Stdio => "Add variable",
             McpFormTransport::Http => "Add header",
         };
-        let secrets_help = self.state.mcp_secrets_help(is_editing);
+        let secrets_help = self.state.mcp_secrets_help(self.mcp_secrets_form());
 
         let mut secret_rows_col = v_flex()
             .id("settings-mcp-secrets-list")
@@ -1355,19 +1348,14 @@ impl ShaleRootView {
                             ),
                     )
                     .child(secret_rows_col)
-                    .child(
-                        div()
-                            .id("settings-mcp-secrets-help")
-                            .test_support()
-                            .aria_label(secrets_help)
-                            .text_size(px(11.))
-                            .text_color(if self.state.secret_store_volatile {
-                                p.warning
-                            } else {
-                                p.tertiary
-                            })
-                            .child(secrets_help),
-                    ),
+                    .child(secret_storage_text(
+                        "settings-mcp-secrets-help",
+                        secrets_help,
+                        px(11.),
+                        p.tertiary,
+                        self.state.secret_store_volatile,
+                        p,
+                    )),
             )
             .child(
                 h_flex()
@@ -1430,19 +1418,14 @@ impl ShaleRootView {
                             .text_color(p.foreground)
                             .child("Import from Claude Desktop, Cursor, VS Code, or Zed"),
                     )
-                    .child(
-                        div()
-                            .id("settings-mcp-import-desc")
-                            .test_support()
-                            .aria_label(mcp_import_desc)
-                            .text_size(px(12.))
-                            .text_color(if self.state.secret_store_volatile {
-                                p.warning
-                            } else {
-                                p.muted_foreground
-                            })
-                            .child(mcp_import_desc),
-                    ),
+                    .child(secret_storage_text(
+                        "settings-mcp-import-desc",
+                        mcp_import_desc,
+                        px(12.),
+                        p.muted_foreground,
+                        self.state.secret_store_volatile,
+                        p,
+                    )),
             )
             .child(
                 h_flex()
@@ -5365,20 +5348,14 @@ impl ShaleRootView {
                     .text_color(p.foreground)
                     .child("Import External IDE / App Config"),
             )
-            .child({
-                let ext_config_desc = self.state.data_external_config_description();
-                div()
-                    .id("settings-external-config-desc")
-                    .test_support()
-                    .aria_label(ext_config_desc)
-                    .text_size(px(12.))
-                    .text_color(if self.state.secret_store_volatile {
-                        p.warning
-                    } else {
-                        p.muted_foreground
-                    })
-                    .child(ext_config_desc)
-            })
+            .child(secret_storage_text(
+                "settings-external-config-desc",
+                self.state.data_external_config_description(),
+                px(12.),
+                p.muted_foreground,
+                self.state.secret_store_volatile,
+                p,
+            ))
             .child(format_pills(&[
                 "Claude Desktop",
                 "Cursor",
@@ -5562,6 +5539,44 @@ fn theme_tile_id(name: &str) -> &'static str {
         "Rosé Pine Dawn" => "theme-tile-rose-pine-dawn",
         _ => "theme-tile-custom",
     }
+}
+
+/// Sentence about where secrets are kept, with a warning icon while they are
+/// kept for this session only. The text keeps its normal color, because the
+/// warning color is too faint for small text in light themes.
+fn secret_storage_text(
+    id: &'static str,
+    text: &'static str,
+    size: Pixels,
+    color: Hsla,
+    session_only: bool,
+    p: ShalePalette,
+) -> impl IntoElement {
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .gap(px(6.))
+        .items_start()
+        .when(session_only, |this| {
+            this.child(
+                Icon::new(IconName::TriangleAlert)
+                    .xsmall()
+                    .mt(px(2.))
+                    .flex_shrink_0()
+                    .text_color(p.warning),
+            )
+        })
+        .child(
+            div()
+                .id(id)
+                .test_support()
+                .aria_label(text)
+                .flex_1()
+                .min_w_0()
+                .text_size(size)
+                .text_color(color)
+                .child(text),
+        )
 }
 
 fn settings_page_heading(

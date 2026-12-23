@@ -395,7 +395,8 @@ pub fn open_store_with_recovery(
 
 /// Adjusts [`CoreEvent::Notification`] messages when Shale is running with a
 /// volatile in-memory secret store so saving an API key never falsely claims
-/// durable keychain persistence.
+/// durable keychain persistence, and removing one never falsely claims that a
+/// key in the keychain is gone.
 #[must_use]
 pub fn adjust_event_for_secret_status(
     event: CoreEvent,
@@ -418,6 +419,17 @@ pub fn adjust_event_for_secret_status(
             title: "API Key Saved (Session Only)".to_owned(),
             message: format!(
                 "{message} OS keychain is unavailable — this key is held in volatile memory only and will be lost on restart. Set the provider environment variable (e.g. OPENAI_API_KEY, ANTHROPIC_API_KEY) for persistent storage."
+            ),
+        },
+        CoreEvent::Notification {
+            level,
+            title,
+            message,
+        } if title == "API Key Removed" => CoreEvent::Notification {
+            level,
+            title: "API Key Removed (Session Only)".to_owned(),
+            message: format!(
+                "{message} OS keychain is unavailable: a key saved there earlier cannot be deleted now and may be used again after a restart."
             ),
         },
         other => other,

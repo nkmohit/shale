@@ -3176,6 +3176,8 @@ impl ShaleUiState {
             CoreEvent::McpServersUpdated { servers, tools } => {
                 self.mcp_servers = servers;
                 self.mcp_tools = tools;
+                // An open edit form may show a server that this changed or removed.
+                effect.sync_secret_store_placeholders = true;
             }
             CoreEvent::SearchResults {
                 window_id,
@@ -5318,7 +5320,7 @@ impl ShaleUiState {
     #[must_use]
     pub fn empty_state_description(&self) -> &'static str {
         if self.secret_store_volatile {
-            "Local-first. Any model. OS keychain unavailable — keys stay in memory for this session only (cleared on restart)."
+            "Local-first. Any model. OS keychain unavailable — keys you enter now stay in memory for this session only (cleared on restart)."
         } else {
             "Local-first. Any model. Your keys stay in the OS keychain."
         }
@@ -5328,7 +5330,7 @@ impl ShaleUiState {
     #[must_use]
     pub fn providers_settings_subtitle(&self) -> &'static str {
         if self.secret_store_volatile {
-            "OS keychain is unavailable — API keys are held in volatile memory for this session only (cleared on restart) and are never stored in the database."
+            "OS keychain is unavailable — API keys you enter now are held in volatile memory for this session only (cleared on restart) and are never stored in the database."
         } else {
             "API keys live exclusively in your OS keychain and are never stored in the database."
         }
@@ -5355,28 +5357,43 @@ impl ShaleUiState {
     }
 
     /// Help text shown below MCP secret key/value rows in `Settings → MCP Servers`.
+    ///
+    /// While the keychain is unavailable, a secret saved there earlier cannot be
+    /// read, but it still exists and a blank value keeps it.
     #[must_use]
-    pub fn mcp_secrets_help(&self, is_editing: bool) -> &'static str {
-        match (self.secret_store_volatile, is_editing) {
-            (true, true) => {
-                "OS keychain is unavailable — values are masked and kept in volatile memory for this session only (cleared on restart); never written to SQLite. Leave a value blank to keep its secret from this session, or re-enter it if the app has restarted; remove a row to delete it."
+    pub fn mcp_secrets_help(&self, form: McpSecretsForm) -> &'static str {
+        match (self.secret_store_volatile, form) {
+            (true, McpSecretsForm::Add) => {
+                "OS keychain is unavailable. Values are masked and kept in volatile memory for this session only (cleared on restart); never written to SQLite."
             }
-            (true, false) => {
-                "OS keychain is unavailable — values are masked and kept in volatile memory for this session only (cleared on restart); never written to SQLite."
+            (true, McpSecretsForm::Edit) => {
+                "OS keychain is unavailable. Values you enter now are masked and kept in volatile memory for this session only (cleared on restart); never written to SQLite. A blank value keeps any secret already saved for that key, including one in the OS keychain that Shale cannot read right now. Removing a row cannot delete a secret from the OS keychain while it is unavailable."
             }
-            (false, true) => {
-                "Values are masked and stored in the OS keychain; never written to SQLite. Leave a value blank to keep its existing secret; remove a row to delete it."
+            (true, McpSecretsForm::EditOtherTransport) => {
+                "Secrets saved for the previous transport are not carried over: enter each value again. OS keychain is unavailable. Values you enter now are masked and kept in volatile memory for this session only (cleared on restart); never written to SQLite. Switching the transport cannot delete a secret from the OS keychain while it is unavailable."
             }
-            (false, false) => {
+            (false, McpSecretsForm::Add) => {
                 "Values are masked and stored in the OS keychain; never written to SQLite."
+            }
+            (false, McpSecretsForm::Edit) => {
+                "Values are masked and stored in the OS keychain; never written to SQLite. A blank value keeps any secret already saved for that key; remove a row to delete it."
+            }
+            (false, McpSecretsForm::EditOtherTransport) => {
+                "Secrets saved for the previous transport are not carried over and are deleted when you save: enter each value again. Values are masked and stored in the OS keychain; never written to SQLite."
             }
         }
     }
 
     /// Placeholder text shown in MCP masked secret value inputs.
     #[must_use]
-    pub fn mcp_secret_value_placeholder(&self, is_existing: bool) -> &'static str {
-        mcp_secret_value_placeholder_for(self.secret_store_volatile, is_existing)
+    pub fn mcp_secret_value_placeholder(&self, blank: McpBlankValue) -> &'static str {
+        match (self.secret_store_volatile, blank) {
+            (true, McpBlankValue::New) => "Secret value (masked, session only)",
+            (false, McpBlankValue::New) => "Secret value (masked)",
+            (true, McpBlankValue::KeepsSaved) => "Leave blank to keep saved secret",
+            (false, McpBlankValue::KeepsSaved) => "Leave blank to keep existing secret",
+            (_, McpBlankValue::NotCarriedOver) => "Enter this value again",
+        }
     }
 
     /// Description text shown on the external MCP config import card in `Settings → MCP Servers`.
@@ -5400,18 +5417,27 @@ impl ShaleUiState {
     }
 }
 
-/// Returns the placeholder text for an MCP masked secret value input for a given secret store mode.
-#[must_use]
-pub fn mcp_secret_value_placeholder_for(
-    secret_store_volatile: bool,
-    is_existing: bool,
-) -> &'static str {
-    match (secret_store_volatile, is_existing) {
-        (true, true) => "Leave blank to keep (re-enter after a restart)",
-        (true, false) => "Secret value (masked, session only)",
-        (false, true) => "Leave blank to keep existing secret",
-        (false, false) => "Secret value (masked)",
-    }
+/// What the MCP add/edit form does with the secrets it shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpSecretsForm {
+    /// Adds a new server.
+    Add,
+    /// Edits a server without changing between Stdio and HTTP.
+    Edit,
+    /// Edits a server and changes between Stdio and HTTP. Environment variables
+    /// and headers are stored separately, so no saved value is kept.
+    EditOtherTransport,
+}
+
+/// What saving a blank value in an MCP secret row means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpBlankValue {
+    /// The row was added in this form, so there is nothing to keep.
+    New,
+    /// The secret already saved for that key is kept.
+    KeepsSaved,
+    /// The row came from a saved server, but its secret will not be kept.
+    NotCarriedOver,
 }
 
 /// Formats a model count with grammatically exact singular/plural wording
@@ -7206,14 +7232,22 @@ mod tests {
             state.provider_api_key_placeholder(),
             "Enter API key (stored in OS keychain)"
         );
-        assert!(state.mcp_secrets_help(false).contains("OS keychain"));
-        assert!(state.mcp_secrets_help(true).contains("OS keychain"));
+        assert!(
+            state
+                .mcp_secrets_help(McpSecretsForm::Add)
+                .contains("OS keychain")
+        );
+        assert!(
+            state
+                .mcp_secrets_help(McpSecretsForm::Edit)
+                .contains("OS keychain")
+        );
         assert_eq!(
-            state.mcp_secret_value_placeholder(false),
+            state.mcp_secret_value_placeholder(McpBlankValue::New),
             "Secret value (masked)"
         );
         assert_eq!(
-            state.mcp_secret_value_placeholder(true),
+            state.mcp_secret_value_placeholder(McpBlankValue::KeepsSaved),
             "Leave blank to keep existing secret"
         );
         assert!(state.mcp_import_description().contains("OS keychain"));
@@ -7252,20 +7286,28 @@ mod tests {
             state.provider_api_key_placeholder(),
             "Enter API key (session only — cleared on restart)"
         );
-        assert!(state.mcp_secrets_help(false).contains("this session only"));
-        assert!(state.mcp_secrets_help(true).contains("this session only"));
         assert!(
             state
-                .mcp_secrets_help(true)
-                .contains("re-enter it if the app has restarted")
+                .mcp_secrets_help(McpSecretsForm::Add)
+                .contains("this session only")
+        );
+        assert!(
+            state
+                .mcp_secrets_help(McpSecretsForm::Edit)
+                .contains("this session only")
+        );
+        assert!(
+            state
+                .mcp_secrets_help(McpSecretsForm::Edit)
+                .contains("including one in the OS keychain that Shale cannot read right now")
         );
         assert_eq!(
-            state.mcp_secret_value_placeholder(false),
+            state.mcp_secret_value_placeholder(McpBlankValue::New),
             "Secret value (masked, session only)"
         );
         assert_eq!(
-            state.mcp_secret_value_placeholder(true),
-            "Leave blank to keep (re-enter after a restart)"
+            state.mcp_secret_value_placeholder(McpBlankValue::KeepsSaved),
+            "Leave blank to keep saved secret"
         );
         assert!(state.mcp_import_description().contains("this session only"));
         assert!(

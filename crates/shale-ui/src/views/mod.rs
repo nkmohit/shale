@@ -31,6 +31,7 @@ use gpui_kit::{
     ListAlignment, ListOffset, ListState, ParentElement as _, Pixels, Render, ScrollHandle,
     Styled as _, Subscription, Task, Window, div, point, prelude::*, px,
 };
+use shale_core::mcp::strip_redacted_query;
 use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
     ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, Folder, FolderId, MAX_ARENA_COLUMNS,
@@ -54,9 +55,9 @@ use crate::actions::{
     ZoomOut, ZoomReset,
 };
 use crate::state::{
-    AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, MentionEntry,
-    ModelPickerOption, ModelPickerTarget, PendingSend, ProviderPreset, SendMode, SettingsTab,
-    ShaleUiState, SlashMenuItem, mcp_secret_value_placeholder_for,
+    AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, McpBlankValue,
+    McpSecretsForm, MentionEntry, ModelPickerOption, ModelPickerTarget, PendingSend,
+    ProviderPreset, SendMode, SettingsTab, ShaleUiState, SlashMenuItem,
 };
 use crate::theme::{
     ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_typography,
@@ -103,7 +104,9 @@ pub(crate) enum McpExternalImportSource {
 pub(crate) struct McpSecretRowInput {
     pub(crate) key_input: Entity<InputState>,
     pub(crate) value_input: Entity<InputState>,
-    pub(crate) is_existing: bool,
+    /// Key under which the row was loaded from a saved server, or `None` for a
+    /// row added in the form.
+    pub(crate) saved_key: Option<String>,
 }
 
 /// Tracks when the virtualized sidebar [`ListState`] needs a structural reset, count splice, or height remeasure.
@@ -500,7 +503,7 @@ impl ShaleRootView {
             "",
             McpFormTransport::Stdio,
             false,
-            state.secret_store_volatile,
+            state.mcp_secret_value_placeholder(McpBlankValue::New),
             window,
             cx,
         )];
@@ -1852,10 +1855,46 @@ impl ShaleRootView {
                 input.set_placeholder(key_placeholder, window, cx);
             });
         }
+        self.sync_mcp_secret_value_placeholders(window, cx);
+    }
+
+    /// Saved transport of the MCP server in the edit form, if there is one.
+    fn edited_mcp_transport(&self) -> Option<&McpTransport> {
+        let id = self.editing_mcp_server_id.as_deref()?;
+        self.state
+            .mcp_servers
+            .iter()
+            .find(|(cfg, _)| cfg.id == id)
+            .map(|(cfg, _)| &cfg.transport)
+    }
+
+    /// What the MCP form currently does with saved secrets.
+    pub(crate) fn mcp_secrets_form(&self) -> McpSecretsForm {
+        match (self.edited_mcp_transport(), self.mcp_form_transport) {
+            (None, _) => McpSecretsForm::Add,
+            (Some(McpTransport::Stdio { .. }), McpFormTransport::Stdio)
+            | (Some(McpTransport::Http { .. }), McpFormTransport::Http) => McpSecretsForm::Edit,
+            _ => McpSecretsForm::EditOtherTransport,
+        }
+    }
+
+    /// Updates what each MCP secret row says about leaving its value blank.
+    fn sync_mcp_secret_value_placeholders(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let saved_secrets = match (self.mcp_secrets_form(), self.edited_mcp_transport()) {
+            (McpSecretsForm::Edit, Some(transport)) => Some(mcp_transport_secrets(transport)),
+            _ => None,
+        };
         for row in &self.mcp_secret_rows {
-            let val_placeholder = self.state.mcp_secret_value_placeholder(row.is_existing);
+            let blank = match &row.saved_key {
+                None => McpBlankValue::New,
+                Some(key) if saved_secrets.is_some_and(|saved| saved.contains_key(key)) => {
+                    McpBlankValue::KeepsSaved
+                }
+                Some(_) => McpBlankValue::NotCarriedOver,
+            };
+            let placeholder = self.state.mcp_secret_value_placeholder(blank);
             row.value_input.update(cx, |input, cx| {
-                input.set_placeholder(val_placeholder, window, cx);
+                input.set_placeholder(placeholder, window, cx);
             });
         }
     }
@@ -2670,12 +2709,11 @@ impl ShaleRootView {
         key: &str,
         transport: McpFormTransport,
         is_existing: bool,
-        secret_store_volatile: bool,
+        val_placeholder: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> McpSecretRowInput {
         let key_placeholder = mcp_secret_key_placeholder(transport);
-        let val_placeholder = mcp_secret_value_placeholder_for(secret_store_volatile, is_existing);
         let key_owned = key.to_owned();
         let key_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -2690,7 +2728,7 @@ impl ShaleRootView {
         McpSecretRowInput {
             key_input,
             value_input,
-            is_existing,
+            saved_key: is_existing.then(|| key.to_owned()),
         }
     }
 
@@ -2700,7 +2738,7 @@ impl ShaleRootView {
             "",
             self.mcp_form_transport,
             false,
-            self.state.secret_store_volatile,
+            self.state.mcp_secret_value_placeholder(McpBlankValue::New),
             window,
             cx,
         );
@@ -2747,6 +2785,7 @@ impl ShaleRootView {
             row.key_input
                 .update(cx, |s, cx| s.set_placeholder(key_placeholder, window, cx));
         }
+        self.sync_mcp_secret_value_placeholders(window, cx);
     }
 
     /// Resets the MCP add/edit form fields, secret rows, and transport placeholders back to Stdio.
@@ -2766,7 +2805,7 @@ impl ShaleRootView {
             "",
             McpFormTransport::Stdio,
             false,
-            self.state.secret_store_volatile,
+            self.state.mcp_secret_value_placeholder(McpBlankValue::New),
             window,
             cx,
         )];
@@ -2807,7 +2846,10 @@ impl ShaleRootView {
             return;
         };
 
-        let secret_store_volatile = self.state.secret_store_volatile;
+        let new_placeholder = self.state.mcp_secret_value_placeholder(McpBlankValue::New);
+        let saved_placeholder = self
+            .state
+            .mcp_secret_value_placeholder(McpBlankValue::KeepsSaved);
         self.editing_mcp_server_id = Some(cfg.id.clone());
         self.new_mcp_name_input
             .update(cx, |s, cx| s.set_value(cfg.name.clone(), window, cx));
@@ -2834,7 +2876,7 @@ impl ShaleRootView {
                         "",
                         McpFormTransport::Stdio,
                         false,
-                        secret_store_volatile,
+                        new_placeholder,
                         window,
                         cx,
                     )]
@@ -2845,7 +2887,7 @@ impl ShaleRootView {
                                 k,
                                 McpFormTransport::Stdio,
                                 true,
-                                secret_store_volatile,
+                                saved_placeholder,
                                 window,
                                 cx,
                             )
@@ -2866,7 +2908,7 @@ impl ShaleRootView {
                         "",
                         McpFormTransport::Http,
                         false,
-                        secret_store_volatile,
+                        new_placeholder,
                         window,
                         cx,
                     )]
@@ -2878,7 +2920,7 @@ impl ShaleRootView {
                                 k,
                                 McpFormTransport::Http,
                                 true,
-                                secret_store_volatile,
+                                saved_placeholder,
                                 window,
                                 cx,
                             )
@@ -2927,9 +2969,6 @@ impl ShaleRootView {
             .trim()
             .to_owned();
         let secrets = self.collect_mcp_secret_rows(cx);
-        // Blank values mean "keep whatever is stored". The UI only knows key names, so it cannot
-        // tell whether a session-only secret survived a restart; only newly entered values count.
-        let has_new_secret_values = secrets.values().any(|value| !value.is_empty());
 
         if name.is_empty() || raw_target.is_empty() {
             self.state.push_notification(
@@ -3010,6 +3049,7 @@ impl ShaleRootView {
         };
 
         let mut target_changed_with_kept_secrets = false;
+        let mut keys_without_value: Vec<String> = Vec::new();
         let (id, enabled) = if let Some(edit_id) = self.editing_mcp_server_id.take() {
             let existing = self
                 .state
@@ -3018,22 +3058,32 @@ impl ShaleRootView {
                 .find(|(c, _)| c.id == edit_id)
                 .map(|(c, _)| c);
             if let Some(prev) = existing {
-                let has_kept_secret = match &transport {
-                    McpTransport::Stdio { env, .. } => env.values().any(String::is_empty),
-                    McpTransport::Http { headers, .. } => headers.values().any(String::is_empty),
-                };
-                if has_kept_secret {
-                    target_changed_with_kept_secrets = match (&prev.transport, &transport) {
-                        (
-                            McpTransport::Stdio { command: old_c, .. },
-                            McpTransport::Stdio { command: new_c, .. },
-                        ) => old_c != new_c,
-                        (
-                            McpTransport::Http { url: old_u, .. },
-                            McpTransport::Http { url: new_u, .. },
-                        ) => !mcp_http_origin(old_u).eq_ignore_ascii_case(mcp_http_origin(new_u)),
-                        _ => true,
-                    };
+                let new_secrets = mcp_transport_secrets(&transport);
+                let keeps_secret = mcp_transport_secrets(&prev.transport)
+                    .keys()
+                    .any(|key| new_secrets.get(key).is_some_and(String::is_empty));
+                match (&prev.transport, &transport) {
+                    (
+                        McpTransport::Stdio { command: old_c, .. },
+                        McpTransport::Stdio { command: new_c, .. },
+                    ) => target_changed_with_kept_secrets = keeps_secret && old_c != new_c,
+                    (
+                        McpTransport::Http { url: old_u, .. },
+                        McpTransport::Http { url: new_u, .. },
+                    ) => {
+                        let keeps_query = has_redacted_query(old_u) && has_redacted_query(new_u);
+                        target_changed_with_kept_secrets = (keeps_secret || keeps_query)
+                            && !mcp_http_origin(old_u).eq_ignore_ascii_case(mcp_http_origin(new_u));
+                    }
+                    // Environment variables and headers are stored separately, so
+                    // the store keeps no value across this change.
+                    _ => {
+                        keys_without_value = new_secrets
+                            .iter()
+                            .filter(|(_, value)| value.is_empty())
+                            .map(|(key, _)| key.clone())
+                            .collect();
+                    }
                 }
             }
             let existing_enabled = existing.is_none_or(|c| c.enabled);
@@ -3072,7 +3122,18 @@ impl ShaleRootView {
                 ),
             );
         }
-        // The engine reports success once the keychain has accepted the secrets.
+        if !keys_without_value.is_empty() {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "MCP server transport changed",
+                format!(
+                    "Secrets saved for the previous transport of \"{name}\" are not carried over. Edit the server and enter a value for: {}.",
+                    keys_without_value.join(", ")
+                ),
+            );
+        }
+        // The engine reports success once the keychain has accepted the secrets, and
+        // whether they are kept for this session only.
         cx.notify();
     }
 
@@ -6134,6 +6195,21 @@ pub(crate) fn mcp_secret_key_placeholder(transport: McpFormTransport) -> &'stati
         McpFormTransport::Stdio => "ENV_KEY (e.g. GITHUB_TOKEN)",
         McpFormTransport::Http => "Header-Name (e.g. Authorization)",
     }
+}
+
+/// Secret values of `transport` by key: environment variables or HTTP headers.
+fn mcp_transport_secrets(transport: &McpTransport) -> &BTreeMap<String, String> {
+    match transport {
+        McpTransport::Stdio { env, .. } => env,
+        McpTransport::Http { headers, .. } => headers,
+    }
+}
+
+/// Whether `url` stands for one with a saved query, which saving it again keeps.
+/// The store ignores a fragment, so this does too.
+fn has_redacted_query(url: &str) -> bool {
+    let without_fragment = url.split_once('#').map_or(url, |(before, _)| before);
+    strip_redacted_query(without_fragment).is_some()
 }
 
 /// Extracts the `scheme://authority` prefix from an HTTP(S) URL for target-change comparison.

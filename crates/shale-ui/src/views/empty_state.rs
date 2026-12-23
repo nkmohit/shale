@@ -345,20 +345,24 @@ impl ShaleRootView {
                                                                     self.state.empty_state_description();
                                                                 EmptyDescription::new()
                                                                     .text_center()
+                                                                    .when(
+                                                                        self.state
+                                                                            .secret_store_volatile,
+                                                                        |d| {
+                                                                            d.child(
+                                                                                h_flex().justify_center().child(
+                                                                                    Icon::new(IconName::TriangleAlert)
+                                                                                        .small()
+                                                                                        .text_color(p.warning),
+                                                                                ),
+                                                                            )
+                                                                        },
+                                                                    )
                                                                     .child(
                                                                         div()
                                                                             .id("empty-state-description")
                                                                             .test_support()
                                                                             .aria_label(empty_desc)
-                                                                            .when(
-                                                                                self.state
-                                                                                    .secret_store_volatile,
-                                                                                |d| {
-                                                                                    d.text_color(
-                                                                                        p.warning,
-                                                                                    )
-                                                                                },
-                                                                            )
                                                                             .child(empty_desc),
                                                                     )
                                                             }),

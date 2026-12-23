@@ -605,20 +605,32 @@ pub(super) async fn handle_save_mcp_server(state: &Arc<EngineState>, config: Mcp
     let cfg_for_store = config;
     match tokio::task::spawn_blocking(move || {
         store.upsert_mcp_server(&cfg_for_store)?;
-        store.get_mcp_server(&cfg_for_store.id)
+        // Read after the write, so that a switch to the keychain meanwhile counts.
+        let session_only = store.mcp_server_has_session_only_secret(&cfg_for_store);
+        Ok::<_, shale_store::StoreError>((store.get_mcp_server(&cfg_for_store.id), session_only))
     })
     .await
     {
-        Ok(Ok(rehydrated)) => {
+        Ok(Ok((Ok(rehydrated), session_only))) => {
             let should_connect = rehydrated.enabled;
             state.mcp.upsert_server(rehydrated).await;
             prune_saved_always_allow_for_server(state, &server_id).await;
             state.emit_mcp_snapshot();
-            state.notify(
-                NotificationLevel::Success,
-                "MCP Server Saved",
-                format!("Saved MCP server \"{name}\"."),
-            );
+            if session_only {
+                state.notify(
+                    NotificationLevel::Warning,
+                    "MCP Server Saved (Session Only)",
+                    format!(
+                        "Saved MCP server \"{name}\". OS keychain is unavailable: secrets entered this session are held in volatile memory only and will be lost on restart, unless the keychain becomes available first."
+                    ),
+                );
+            } else {
+                state.notify(
+                    NotificationLevel::Success,
+                    "MCP Server Saved",
+                    format!("Saved MCP server \"{name}\"."),
+                );
+            }
 
             if should_connect {
                 let s = Arc::clone(state);
@@ -634,11 +646,24 @@ pub(super) async fn handle_save_mcp_server(state: &Arc<EngineState>, config: Mcp
                 });
             }
         }
+        Ok(Ok((Err(err), _))) => {
+            state.notify(
+                NotificationLevel::Error,
+                "MCP Reload Failed",
+                format!("Saved MCP server \"{name}\", but could not load it again: {err}"),
+            );
+        }
         Ok(Err(err)) => {
+            // The form already lists the server as saved and has dropped the typed
+            // values. Show what is really stored, so that editing the server does
+            // not offer to keep a secret that was never saved.
+            state.emit_mcp_snapshot();
             state.notify(
                 NotificationLevel::Error,
                 "MCP Save Failed",
-                format!("{err}"),
+                format!(
+                    "The changes to MCP server \"{name}\" were not saved: {err}. Enter them again, including any secret values."
+                ),
             );
         }
         Err(err) => tracing::error!(error = %err, "save mcp server panicked"),

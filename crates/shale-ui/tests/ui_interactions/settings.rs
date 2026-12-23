@@ -977,7 +977,8 @@ fn settings_provider_and_empty_state_hints_reflect_secret_store_backend(cx: &mut
             Some("Enter API key (session only — cleared on restart)")
         );
 
-        // Saving a synthetic key in volatile mode emits a session-only warning toast and Session only badge.
+        // Saving a synthetic key in volatile mode shows the session-only badge. The engine, not the
+        // form, reports the result.
         let openai_input = view
             .read(cx)
             .provider_key_input(ProviderKind::OpenAi)
@@ -987,6 +988,8 @@ fn settings_provider_and_empty_state_hints_reflect_secret_store_backend(cx: &mut
             s.set_value("sk-synthetic-test-key", window, cx);
         });
         window.render_frame(cx);
+        // Installing the preset above has already added its own notification.
+        let notifications_before_save = view.read(cx).state().notifications.len();
         window.click("provider-save-OpenAI", cx);
         window.render_frame(cx);
         assert!(
@@ -996,15 +999,10 @@ fn settings_provider_and_empty_state_hints_reflect_secret_store_backend(cx: &mut
                 .unwrap()
                 .starts_with("Session only · ")
         );
-        let last_toast = view
-            .read(cx)
-            .state()
-            .notifications
-            .last()
-            .expect("save toast");
-        assert_eq!(last_toast.level, shale_core::NotificationLevel::Warning);
-        assert_eq!(last_toast.title, "Saved for this session only");
-        assert!(last_toast.message.contains("cleared on restart"));
+        assert_eq!(
+            view.read(cx).state().notifications.len(),
+            notifications_before_save
+        );
 
         // Returning to empty chat state reflects session-only storage honestly.
         view.update(cx, |v, cx| {

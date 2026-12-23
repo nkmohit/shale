@@ -250,6 +250,12 @@ pub trait SecretStore: Send + Sync {
         Ok(())
     }
 
+    /// Whether the store holds a secret for `account` in memory only, so that it
+    /// is lost on restart. `false` if it holds none, or holds it persistently.
+    fn is_session_only(&self, _account: &str) -> bool {
+        false
+    }
+
     /// Starts a group of changes that may need to be undone, for stores that
     /// cannot currently see every persisted secret.
     ///

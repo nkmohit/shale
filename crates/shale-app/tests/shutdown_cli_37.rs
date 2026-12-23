@@ -231,6 +231,23 @@ fn volatile_secret_backend_rewrites_api_key_saved_toast_to_session_only_warning(
         other => panic!("expected Notification, got {other:?}"),
     }
 
+    // Removing a key cannot delete one that is in the unreachable keychain.
+    let removed = CoreEvent::Notification {
+        level: NotificationLevel::Info,
+        title: "API Key Removed".to_owned(),
+        message: "Removed credential for OpenAI from secret store.".to_owned(),
+    };
+    match adjust_event_for_secret_status(removed.clone(), Some(&volatile_status)) {
+        CoreEvent::Notification { message, .. } => {
+            assert!(message.contains("cannot be deleted now"), "{message}");
+        }
+        other => panic!("expected Notification, got {other:?}"),
+    }
+    assert_eq!(
+        adjust_event_for_secret_status(removed.clone(), Some(&SecretBackendStatus::Keychain)),
+        removed
+    );
+
     // Persistent keychain leaves the green confirmation toast unchanged.
     let persistent =
         adjust_event_for_secret_status(raw_event.clone(), Some(&SecretBackendStatus::Keychain));

@@ -960,8 +960,8 @@ fn settings_mcp_hints_and_placeholders_reflect_secret_store_backend(cx: &mut Tes
             Some("Secret value (masked, session only)")
         );
 
-        // 3. Saving a synthetic MCP server with secrets while volatile emits a session-only
-        //    warning toast and resets the form with a session-only placeholder.
+        // 3. Saving claims nothing about the secret here: only the engine knows whether and
+        //    where it was stored. The form resets with a session-only placeholder.
         let name_in = view.read(cx).new_mcp_name_input().clone();
         let cmd_in = view.read(cx).new_mcp_cmd_input().clone();
         name_in.update(cx, |s, cx| s.set_value("SynthMCP", window, cx));
@@ -974,15 +974,7 @@ fn settings_mcp_hints_and_placeholders_reflect_secret_store_backend(cx: &mut Tes
         window.click("settings-add-mcp-btn", cx);
         window.render_frame(cx);
 
-        let last_toast = view
-            .read(cx)
-            .state()
-            .notifications
-            .last()
-            .expect("MCP save toast");
-        assert_eq!(last_toast.level, shale_core::NotificationLevel::Warning);
-        assert_eq!(last_toast.title, "MCP server added (session-only secrets)");
-        assert!(last_toast.message.contains("cleared on restart"));
+        assert!(view.read(cx).state().notifications.is_empty());
         assert_eq!(
             window.find("settings-mcp-secret-val-0").placeholder(),
             Some("Secret value (masked, session only)")
@@ -997,36 +989,24 @@ fn settings_mcp_hints_and_placeholders_reflect_secret_store_backend(cx: &mut Tes
             .unwrap()
             .to_owned();
         assert!(volatile_edit_help.contains("this session only"));
-        assert!(volatile_edit_help.contains("re-enter it if the app has restarted"));
+        assert!(
+            volatile_edit_help
+                .contains("including one in the OS keychain that Shale cannot read right now")
+        );
         assert_eq!(
             window.find("settings-mcp-secret-val-0").placeholder(),
-            Some("Leave blank to keep (re-enter after a restart)")
+            Some("Leave blank to keep saved secret")
         );
 
-        // 5. Saving an edit that leaves the existing secret blank must not claim a secret is held:
-        //    after a restart only the key name survives, and the UI cannot tell the difference.
+        // 5. An edit that leaves the target alone and the existing secret blank says nothing.
         let name_in = view.read(cx).new_mcp_name_input().clone();
         name_in.update(cx, |s, cx| s.set_value("SynthMCP renamed", window, cx));
         window.render_frame(cx);
         window.click("settings-add-mcp-btn", cx);
         window.render_frame(cx);
-        let blank_edit_toast = view
-            .read(cx)
-            .state()
-            .notifications
-            .last()
-            .expect("MCP edit toast");
-        assert_eq!(
-            blank_edit_toast.level,
-            shale_core::NotificationLevel::Success
-        );
-        assert_eq!(blank_edit_toast.title, "MCP server updated");
-        assert_eq!(
-            blank_edit_toast.message,
-            "Saved MCP server \"SynthMCP renamed\"."
-        );
+        assert!(view.read(cx).state().notifications.is_empty());
 
-        // 6. Changing the target with a blank secret only claims what this session may still hold.
+        // 6. Changing the target warns that saved secrets follow, also ones that cannot be read now.
         window.click("settings-mcp-edit-0", cx);
         window.render_frame(cx);
         let cmd_in = view.read(cx).new_mcp_cmd_input().clone();
@@ -1040,12 +1020,8 @@ fn settings_mcp_hints_and_placeholders_reflect_secret_store_backend(cx: &mut Tes
             .notifications
             .last()
             .expect("MCP target change toast");
-        assert_eq!(target_toast.title, "MCP server updated (target changed)");
-        assert!(
-            target_toast
-                .message
-                .contains("re-enter them if the app has restarted")
-        );
+        assert_eq!(target_toast.title, "MCP server target changed");
+        assert!(target_toast.message.contains("are kept for the new target"));
 
         window.click("settings-mcp-edit-0", cx);
         window.render_frame(cx);
@@ -1066,7 +1042,7 @@ fn settings_mcp_hints_and_placeholders_reflect_secret_store_backend(cx: &mut Tes
         assert_eq!(
             window.find("settings-mcp-secrets-help").label(),
             Some(
-                "Values are masked and stored in the OS keychain; never written to SQLite. Leave a value blank to keep its existing secret; remove a row to delete it."
+                "Values are masked and stored in the OS keychain; never written to SQLite. A blank value keeps any secret already saved for that key; remove a row to delete it."
             )
         );
         assert_eq!(
@@ -1079,6 +1055,126 @@ fn settings_mcp_hints_and_placeholders_reflect_secret_store_backend(cx: &mut Tes
             window.find("settings-mcp-secret-val-0").placeholder(),
             Some("Leave blank to keep existing secret")
         );
+    })
+    .unwrap();
+}
+
+/// Switching between Stdio and HTTP keeps no saved secret, so neither the form nor
+/// the toast may say so. A saved query in the URL does follow to a new host.
+#[gpui_kit::test]
+fn settings_mcp_form_tells_which_saved_secrets_are_kept(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Mcp;
+    state.mcp_servers = vec![(
+        shale_core::McpServerConfig {
+            id: "synth".into(),
+            name: "Synth".into(),
+            transport: shale_core::McpTransport::Stdio {
+                command: "npx".into(),
+                args: vec![],
+                env: std::collections::BTreeMap::from([("SYNTH_TOKEN".into(), String::new())]),
+            },
+            enabled: true,
+            tool_timeout_secs: None,
+        },
+        shale_core::McpServerStatus::Disconnected,
+    )];
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        for volatile in [false, true] {
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::SecretStoreStatusChanged {
+                        volatile,
+                        reason: None,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            window.click("settings-mcp-edit-0", cx);
+            window.render_frame(cx);
+            window.click("settings-mcp-transport-http", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("settings-mcp-secret-val-0").placeholder(),
+                Some("Enter this value again")
+            );
+            let help = window
+                .find("settings-mcp-secrets-help")
+                .label()
+                .unwrap()
+                .to_owned();
+            assert!(help.contains("are not carried over"), "{help}");
+            assert!(!help.contains("blank value keeps"), "{help}");
+
+            // Switching back keeps the saved secret again.
+            window.click("settings-mcp-transport-stdio", cx);
+            window.render_frame(cx);
+            let kept = window
+                .find("settings-mcp-secret-val-0")
+                .placeholder()
+                .unwrap()
+                .to_owned();
+            assert!(kept.starts_with("Leave blank to keep"), "{kept}");
+            let help = window
+                .find("settings-mcp-secrets-help")
+                .label()
+                .unwrap()
+                .to_owned();
+            assert!(help.contains("blank value keeps"), "{help}");
+        }
+
+        // Save as HTTP with the value left blank.
+        window.click("settings-mcp-transport-http", cx);
+        let target = view.read(cx).new_mcp_cmd_input().clone();
+        target.update(cx, |s, cx| {
+            s.set_value("https://one.example/mcp?key=synthetic", window, cx);
+        });
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+        let toast = view.read(cx).state().notifications.last().unwrap().clone();
+        assert_eq!(toast.title, "MCP server transport changed");
+        assert!(toast.message.contains("SYNTH_TOKEN"), "{}", toast.message);
+        assert!(!toast.message.contains("synthetic"), "{}", toast.message);
+
+        // Remove the header, so that the redacted query is the only secret, and move host.
+        window.click("settings-mcp-edit-0", cx);
+        window.render_frame(cx);
+        window.click("settings-mcp-secret-remove-0", cx);
+        target.update(cx, |s, cx| {
+            s.set_value("https://two.example/mcp?[REDACTED]", window, cx);
+        });
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+        let toast = view.read(cx).state().notifications.last().unwrap().clone();
+        assert_eq!(toast.title, "MCP server target changed");
+
+        // A server that a rejected save removed again has nothing to keep.
+        window.click("settings-mcp-edit-0", cx);
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::McpServersUpdated {
+                    servers: Vec::new(),
+                    tools: Vec::new(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let help = window
+            .find("settings-mcp-secrets-help")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert!(!help.contains("keeps"), "{help}");
     })
     .unwrap();
 }

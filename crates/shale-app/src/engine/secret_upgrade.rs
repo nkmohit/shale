@@ -69,15 +69,35 @@ fn upgrade_message(report: &LateProbeReport) -> (NotificationLevel, String) {
             report.saved_keys
         ));
     }
-    if report.unsaved_accounts.is_empty() {
+    if report.unsaved_accounts.is_empty() && report.unremoved_accounts.is_empty() {
         return (NotificationLevel::Info, message);
     }
-    message.push_str(&format!(
-        " Changes to these credentials could not be written and will be lost on restart: {}. Save or remove them again.",
-        report.unsaved_accounts.join(", ")
-    ));
+    if !report.unsaved_accounts.is_empty() {
+        message.push_str(&format!(
+            " These credentials could not be saved and will be lost on restart: {}. Save them again.",
+            report.unsaved_accounts.join(", ")
+        ));
+    }
+    if !report.unremoved_accounts.is_empty() {
+        // The provider or MCP server may be gone, so there may be no form left in
+        // which to remove the secret again.
+        message.push_str(&format!(
+            " These removed credentials could not be deleted and are still in the OS keychain: {}. {KEYCHAIN_DELETE_HINT}",
+            report.unremoved_accounts.join(", ")
+        ));
+    }
     (NotificationLevel::Warning, message)
 }
+
+/// How to delete an entry by hand. Every entry has the service name
+/// [`shale_store::secrets::KEYCHAIN_SERVICE`].
+const KEYCHAIN_DELETE_HINT: &str = if cfg!(target_os = "macos") {
+    "To delete them, open Keychain Access, search for \"shale\", and delete the entries with these account names."
+} else if cfg!(target_os = "windows") {
+    "To delete them, open Credential Manager, choose Windows Credentials, and remove the entries with these names followed by \".shale\"."
+} else {
+    "To delete them, open your keyring app (such as Passwords and Keys or KWalletManager), search for \"shale\", and delete the entries with these user names."
+};
 
 /// Re-registers and reconnects MCP servers whose credentials changed with the
 /// backend, leaving every other server's connection and approvals untouched.
@@ -139,4 +159,36 @@ async fn reconnect_mcp_server(state: &Arc<EngineState>, server_id: &str) {
         ),
     }
     state.emit_mcp_snapshot();
+}
+
+#[cfg(test)]
+mod tests {
+    use shale_store::secrets::SecretBackendStatus;
+
+    use super::*;
+
+    #[test]
+    fn rejected_removals_are_reported_as_still_in_the_keychain() {
+        let mut report = LateProbeReport {
+            status: SecretBackendStatus::Keychain,
+            saved_keys: 0,
+            unsaved_accounts: Vec::new(),
+            unremoved_accounts: vec!["mcp:docs:header:Authorization".to_owned()],
+        };
+        let (level, message) = upgrade_message(&report);
+        assert_eq!(level, NotificationLevel::Warning);
+        assert!(
+            message.contains("still in the OS keychain: mcp:docs:header:Authorization."),
+            "{message}"
+        );
+        assert!(message.contains(KEYCHAIN_DELETE_HINT), "{message}");
+        assert!(!message.contains("lost on restart"), "{message}");
+
+        report.unsaved_accounts = vec!["provider:openai".to_owned()];
+        let (_, message) = upgrade_message(&report);
+        assert!(
+            message.contains("lost on restart: provider:openai. Save them again."),
+            "{message}"
+        );
+    }
 }
