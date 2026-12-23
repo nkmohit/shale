@@ -4610,7 +4610,14 @@ impl ShaleUiState {
         if self.configured_provider_ids.contains(&cfg.id) {
             return true;
         }
-        cfg.kind != ProviderKind::OpenAiCompatible && self.configured_keys.contains(&cfg.kind)
+        // `configured_keys` is per kind, so it says nothing about a provider with a key of its own.
+        Self::uses_default_key_slot(cfg) && self.configured_keys.contains(&cfg.kind)
+    }
+
+    /// Whether the key of `cfg` is the one that stands for its whole [`ProviderKind`].
+    pub(crate) fn uses_default_key_slot(cfg: &ProviderConfig) -> bool {
+        cfg.kind != ProviderKind::OpenAiCompatible
+            && cfg.keychain_account == cfg.kind.default_keychain_account()
     }
 
     /// Returns `true` when an `OpenAiCompatible` provider has a non-empty endpoint `base_url`
