@@ -2383,6 +2383,13 @@ pub fn build_markdown_style_with_typography(
     table.overflow.x = Some(Overflow::Scroll);
 
     let table_head = StyleRefinement::default().bg(p.muted);
+    // Explicit pixel horizontal cell padding overrides `gpui-kit`'s default `.px_3()`
+    // (`0.75rem` per side) so `table_cell_padding_x` matches the actual rendered padding
+    // at every `rem_size` / UI font scale (85%–140% and 12px–20px prose). Without this,
+    // `gpui-kit` budgets a fixed `24px` (`CELL_PAD_PX`) while `.px_3()` expands with
+    // `rem_size` (e.g. `29.4px` at 140%), shrinking available cell text width and causing
+    // short words and numbers (`Budget`, `#9999`, `10,000`) to wrap mid-word / mid-digit.
+    let table_cell = StyleRefinement::default().px(px(12.)).py(px(7.));
 
     TextViewStyle::default()
         .paragraph_gap(gpui_kit::rems(gap_rem))
@@ -2396,6 +2403,7 @@ pub fn build_markdown_style_with_typography(
         .code_block(code_block)
         .table(table)
         .table_head(table_head)
+        .table_cell(table_cell)
 }
 
 /// Builds Shale's hanging blockquote container refinement (`border_l_2` primary accent + `14px` indent).
@@ -2991,5 +2999,40 @@ mod in_chat_find_highlight_tests {
         assert_eq!(format_tokens_per_sec(f64::INFINITY), None);
         assert_eq!(format_tokens_per_sec(42.4), Some("42 tok/s".to_string()));
         assert_eq!(format_tokens_per_sec(185.7), Some("186 tok/s".to_string()));
+    }
+
+    #[test]
+    fn build_markdown_style_uses_explicit_pixel_table_cell_padding_and_scroll() {
+        use gpui_kit::{AbsoluteLength, DefiniteLength};
+
+        let p = test_palette();
+        let expected_px = Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(12.))));
+        let expected_py = Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(7.))));
+
+        for style in [
+            build_markdown_style(p),
+            build_markdown_style_with_typography(p, 14.0, 1.55),
+            build_markdown_style_with_typography(p, 20.0, 1.90),
+        ] {
+            assert_eq!(
+                style.table.overflow.x,
+                Some(Overflow::Scroll),
+                "tables must scroll horizontally on genuine overflow"
+            );
+            assert_eq!(
+                style.table_cell.padding.left, expected_px,
+                "table_cell left padding must be explicit pixels so it stays in sync with gpui-kit measurement across rem scales"
+            );
+            assert_eq!(
+                style.table_cell.padding.right, expected_px,
+                "table_cell right padding must be explicit pixels so it stays in sync with gpui-kit measurement across rem scales"
+            );
+            assert_eq!(style.table_cell.padding.top, expected_py);
+            assert_eq!(style.table_cell.padding.bottom, expected_py);
+            assert_eq!(
+                style.table_cell.text.white_space, None,
+                "table cells should still allow long prose columns to wrap"
+            );
+        }
     }
 }

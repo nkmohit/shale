@@ -385,7 +385,7 @@ impl Message {
     }
 
     /// Estimates the USD cost for this message using its own recorded
-    /// `provider_id`, `model_id`, and `usage`.
+    /// `provider_id`, `model_id`, and `usage`, at the rates in effect when it was created.
     ///
     /// Returns `None` when token usage, provider/model metadata, or model
     /// pricing is unavailable.
@@ -394,7 +394,7 @@ impl Message {
         let usage = self.usage.as_ref()?;
         let provider = self.provider_id?;
         let model_id = self.model_id.as_deref()?;
-        crate::provider::estimate_cost_for_model(provider, model_id, usage)
+        crate::provider::estimate_cost_for_model_at(provider, model_id, usage, self.created_at)
     }
 }
 
