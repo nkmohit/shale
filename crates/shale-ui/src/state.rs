@@ -847,10 +847,45 @@ struct ActivePathCache {
     active_usage: TokenUsage,
     active_cost_usd: f64,
     history_tokens: usize,
+    /// Message last known to be generating anywhere in the tree, on or off the active path.
+    /// Readers must re-check its status, which changes in place without a rebuild.
+    generating_message_id: Option<MessageId>,
+    /// Row whose sibling group contains the generating branch, when that branch is not the
+    /// one being viewed.
+    generating_branch_row: Option<usize>,
     rebuild_count: u64,
 }
 
 impl ActivePathCache {
+    /// Records `message_id` as generating and, if it is off the active path, finds the row
+    /// where its branch leaves the path by walking up its ancestors in `O(depth)` time.
+    fn track_generating_message(&mut self, tree: &ConversationTree, message_id: MessageId) {
+        self.generating_message_id = Some(message_id);
+        self.generating_branch_row = None;
+        if self.row_index_by_id.contains_key(&message_id) {
+            return;
+        }
+        let mut cursor = message_id;
+        for _ in 0..tree.len() {
+            let Some(msg) = tree.get(cursor) else {
+                return;
+            };
+            let sibling_row = match msg.parent_id {
+                // A different root: the branches split at the first row.
+                None => Some(0),
+                Some(parent_id) => self.row_index_by_id.get(&parent_id).map(|row| row + 1),
+            };
+            if let Some(row) = sibling_row {
+                self.generating_branch_row = (row < self.nodes.len()).then_some(row);
+                return;
+            }
+            let Some(parent_id) = msg.parent_id else {
+                return;
+            };
+            cursor = parent_id;
+        }
+    }
+
     fn is_fresh_for(&self, tree: Option<&ConversationTree>) -> bool {
         if !self.valid {
             return false;
@@ -875,6 +910,8 @@ impl ActivePathCache {
         self.active_usage = TokenUsage::default();
         self.active_cost_usd = 0.0;
         self.history_tokens = 0;
+        self.generating_message_id = None;
+        self.generating_branch_row = None;
 
         match tree {
             None => {
@@ -925,6 +962,16 @@ impl ActivePathCache {
                         next_sibling_id,
                     });
                     self.row_index_by_id.insert(msg.id, ix);
+                }
+
+                // The engine runs at most one stream per conversation, so the newest
+                // in-progress message is the live one.
+                if let Some(generating) = t
+                    .all_messages()
+                    .filter(|msg| msg.status.is_in_progress())
+                    .max_by_key(|msg| msg.created_at)
+                {
+                    self.track_generating_message(t, generating.id);
                 }
             }
         }
@@ -2370,25 +2417,16 @@ impl ShaleUiState {
             .map_or("New chat", |tree| tree.conversation().title.as_str())
     }
 
-    /// Returns `true` if any message on the active path is currently pending or streaming.
+    /// Returns `true` if a reply is pending or streaming on any branch of the active conversation.
     #[must_use]
     pub fn is_streaming(&self) -> bool {
-        let Some(tree) = self.active_tree.as_ref() else {
-            return false;
-        };
-        self.ensure_active_path_cache();
-        let cache = self.active_path_cache.borrow();
-        cache.nodes.iter().rev().any(|node| {
-            tree.get(node.message_id).is_some_and(|msg| {
-                matches!(
-                    msg.status,
-                    MessageStatus::Pending | MessageStatus::Streaming
-                )
-            })
-        })
+        self.streaming_message_id().is_some()
     }
 
     /// Returns the currently streaming message ID, if any.
+    ///
+    /// Prefers a message on the active path, then falls back to a reply still generating on
+    /// another branch so Stop keeps working after the user navigates away from it.
     #[must_use]
     pub fn streaming_message_id(&self) -> Option<MessageId> {
         let tree = self.active_tree.as_ref()?;
@@ -2407,6 +2445,24 @@ impl ShaleUiState {
                 })
             })
             .map(|node| node.message_id)
+            .or_else(|| {
+                cache.generating_message_id.filter(|&message_id| {
+                    tree.get(message_id)
+                        .is_some_and(|msg| msg.status.is_in_progress())
+                })
+            })
+    }
+
+    /// Returns the reply generating on a branch other than the viewed one, with the active-path
+    /// row whose `< 2/3 >` sibling group leads to it.
+    #[must_use]
+    pub fn generating_branch(&self) -> Option<(usize, &Message)> {
+        let tree = self.active_tree.as_ref()?;
+        self.ensure_active_path_cache();
+        let cache = self.active_path_cache.borrow();
+        let row = cache.generating_branch_row?;
+        let msg = tree.get(cache.generating_message_id?)?;
+        msg.status.is_in_progress().then_some((row, msg))
     }
 
     /// Returns `(conversation_id, message_id, tool_call_id)` for the first pending
@@ -2763,10 +2819,22 @@ impl ShaleUiState {
                     }
                     matched_active = true;
                 }
-                if matched_active && let Some(ix) = self.active_row_index(message_id) {
+                if matched_active {
+                    // Also for replies on another branch, whose cached text would otherwise be
+                    // stale when the user navigates back.
                     if !text_delta.is_empty() {
                         self.mark_message_text_dirty(message_id);
                     }
+                    let cache = self.active_path_cache.get_mut();
+                    if cache.generating_message_id != Some(message_id)
+                        && let Some(tree) = self.active_tree.as_ref()
+                        && cache.is_fresh_for(Some(tree))
+                        && tree.get(message_id).is_some()
+                    {
+                        cache.track_generating_message(tree, message_id);
+                    }
+                }
+                if matched_active && let Some(ix) = self.active_row_index(message_id) {
                     if let Some((before, after)) = token_delta {
                         let cache = self.active_path_cache.get_mut();
                         cache.history_tokens = cache
@@ -8075,6 +8143,75 @@ mod tests {
         assert!(!state.has_active_pending_approval());
         state.standalone_quick_ask = false;
         assert!(state.has_active_pending_approval());
+    }
+
+    #[test]
+    fn generating_branch_points_at_row_where_branches_split() {
+        let conv = Conversation::new("Split");
+        let conv_id = conv.id;
+        let mut tree = ConversationTree::new(conv);
+        let assistant = |parent, text: &str| {
+            Message::assistant(
+                conv_id,
+                Some(parent),
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                text,
+                MessageStatus::Complete,
+            )
+        };
+        let mut insert = |msg| tree.insert_message(msg).expect("insert");
+        let prompt_id = insert(Message::user(conv_id, None, "Prompt"));
+        let viewed_id = insert(assistant(prompt_id, "Viewed"));
+        let other_id = insert(assistant(prompt_id, "Other"));
+        let follow_up_id = insert(Message::user(conv_id, Some(other_id), "Follow-up"));
+        let live_id = insert(assistant(follow_up_id, ""));
+        let other_root_id = insert(Message::user(conv_id, None, "Edited prompt"));
+        tree.switch_to_branch(viewed_id).expect("view first reply");
+
+        let mut state = ShaleUiState::default();
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+        assert!(state.generating_branch().is_none());
+        assert!(!state.is_streaming());
+        let rebuilds = state.active_path_cache_rebuilds();
+
+        // The first delta of an off-path reply is tracked without rebuilding the cache.
+        state.apply_core_event(CoreEvent::StreamDelta {
+            conversation_id: conv_id,
+            message_id: live_id,
+            text_delta: "Hi".into(),
+            reasoning_delta: None,
+        });
+        let generating = |state: &ShaleUiState| state.generating_branch().map(|(r, m)| (r, m.id));
+        assert_eq!(generating(&state), Some((1, live_id)));
+        assert_eq!(state.streaming_message_id(), Some(live_id));
+        assert_eq!(state.active_path_cache_rebuilds(), rebuilds);
+
+        // From another root, the branches split at the first row.
+        let view = |state: &mut ShaleUiState, id| {
+            let tree = state.active_tree.as_mut().expect("tree");
+            tree.switch_to_branch(id).expect("switch");
+        };
+        view(&mut state, other_root_id);
+        assert_eq!(generating(&state), Some((0, live_id)));
+
+        // Viewing the streaming branch itself leaves nothing to point at.
+        view(&mut state, live_id);
+        assert_eq!(generating(&state), None);
+        assert!(state.is_streaming());
+
+        view(&mut state, viewed_id);
+        state.apply_core_event(CoreEvent::StreamFinished {
+            conversation_id: conv_id,
+            message_id: live_id,
+            usage: None,
+            latency: None,
+            status: MessageStatus::Complete,
+        });
+        assert_eq!(generating(&state), None);
+        assert!(!state.is_streaming());
     }
 
     #[test]

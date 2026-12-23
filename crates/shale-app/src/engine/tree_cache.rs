@@ -105,6 +105,17 @@ impl TreeCache {
         }
     }
 
+    /// Points the cached tree at the branch ending in `leaf`, leaving messages untouched.
+    fn set_active_branch(&mut self, conversation_id: ConversationId, leaf: MessageId) {
+        let Some(entry) = self.entries.get_mut(&conversation_id) else {
+            return;
+        };
+        if entry.tree.switch_to_branch(leaf).is_err() {
+            // The entry no longer matches SQLite, so drop it and reload on next use.
+            self.entries.remove(&conversation_id);
+        }
+    }
+
     fn update_message(&mut self, conversation_id: ConversationId, msg: &Message) {
         if let Some(entry) = self.entries.get_mut(&conversation_id)
             && let Some(slot) = entry.tree.get_mut(msg.id)
@@ -309,6 +320,16 @@ impl EngineState {
     pub(super) fn update_cached_conversation(&self, conversation: &Conversation) {
         if let Ok(mut cache) = self.tree_cache.lock() {
             cache.update_conversation(conversation);
+        }
+    }
+
+    pub(super) fn set_cached_active_branch(
+        &self,
+        conversation_id: ConversationId,
+        leaf: MessageId,
+    ) {
+        if let Ok(mut cache) = self.tree_cache.lock() {
+            cache.set_active_branch(conversation_id, leaf);
         }
     }
 
