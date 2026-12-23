@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use shale_app::cli::{
     database_location_error_message, database_location_notices, open_store_with_recovery,
-    prepare_startup_database,
+    prepare_startup_database, shared_folder_warning,
 };
 use shale_app::{
     APP_ID, APP_NAME, CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig,
@@ -125,6 +125,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
     let store = opened.store;
     let recovery_notice = opened.recovery_notice;
     let location_notices = database_location_notices(&store, &database);
+    let folder_warning = shared_folder_warning(&db_path);
 
     if config.demo_seed {
         let seeded = seed_demo_data(&store)?;
@@ -252,6 +253,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                     quick_ask,
                     recovery_notice,
                     location_notices,
+                    folder_warning,
                     bench_ready_file,
                     on_command,
                     on_new_window,
