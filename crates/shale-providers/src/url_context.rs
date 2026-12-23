@@ -1,4 +1,4 @@
-//! SSRF-hardened `@url` context fetcher with 512 KiB streaming cap and HTML-to-text extraction.
+//! SSRF-hardened `@url` context fetcher with bounded, streaming text extraction.
 //!
 //! Enforces:
 //! - Scheme allowlist (`https://` and `http://` only; rejects `file://`, `ftp://`, `data:`, etc.)
@@ -6,22 +6,42 @@
 //! - Strict [`DnsPolicy::PublicOnly`] on both URL host literals and connect-time DNS resolution
 //!   (blocks loopback `127.0.0.0/8`/`::1`, cloud metadata `169.254.169.254`, RFC 1918, ULA, CGNAT)
 //! - Manual redirect validation (every redirect target re-checked against SSRF rules)
-//! - Bounded chunked body reading capped at [`MAX_URL_CONTEXT_BYTES`] (512 KiB)
+//! - A hard download cap of [`MAX_URL_DOWNLOAD_BYTES`] (8 MiB)
+//! - A cap of [`MAX_URL_CONTEXT_BYTES`] (512 KiB) on the extracted text
+//!
+//! The body is decoded and converted chunk by chunk while it downloads. That keeps scripts and
+//! styles out of the text budget, bounds the work done between two `await` points, and lets the
+//! download stop as soon as the text budget is used up.
 
 use std::net::IpAddr;
 use std::time::Duration;
 
+use encoding_rs::{Decoder, Encoding, UTF_8, UTF_16BE, UTF_16LE};
 use futures::StreamExt as _;
 use reqwest::header::{CONTENT_TYPE, LOCATION};
 use url::{Host, Url};
 
+use crate::html_text::HtmlTextExtractor;
 use crate::http::{
     CONNECT_TIMEOUT, DnsPolicy, HardenedClient, HttpSendError, ProxyMode, build_hardened_client,
     is_blocked_host,
 };
 
-/// Maximum response body bytes read for an `@url` context attachment (512 KiB).
+/// Maximum extracted text kept for an `@url` context attachment (512 KiB).
 pub const MAX_URL_CONTEXT_BYTES: usize = 512 * 1024;
+
+/// Maximum raw response body downloaded for an `@url` context attachment (8 MiB).
+///
+/// Larger than [`MAX_URL_CONTEXT_BYTES`] because many pages carry more script and style than text.
+pub const MAX_URL_DOWNLOAD_BYTES: usize = 8 * 1024 * 1024;
+
+/// How much of the body is searched for a `<meta charset>` declaration.
+const CHARSET_SNIFF_BYTES: usize = 4096;
+
+/// HTML pages that yield less text than this, and less than 1/[`LOW_TEXT_RATIO`] of their
+/// download size, are reported as having little readable text.
+const LOW_TEXT_BYTES: usize = 1024;
+const LOW_TEXT_RATIO: usize = 20;
 
 /// Total request timeout for `@url` context fetches.
 pub const URL_CONTEXT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -38,10 +58,14 @@ pub struct FetchedUrlContext {
     pub label: String,
     /// Clean plain-text / Markdown body (HTML stripped if applicable).
     pub content: String,
-    /// Raw UTF-8 byte length of `content`.
+    /// UTF-8 byte length of `content`.
     pub size_bytes: u64,
-    /// `true` if the upstream response exceeded [`MAX_URL_CONTEXT_BYTES`] and was truncated.
+    /// `true` if the text exceeded [`MAX_URL_CONTEXT_BYTES`] or the page could not be
+    /// downloaded completely within the limits.
     pub truncated: bool,
+    /// Something the user should know although the fetch succeeded, for example that the page
+    /// had almost no readable text.
+    pub warning: Option<String>,
 }
 
 /// Validates that `raw` is a safe, public HTTP(S) URL suitable for `@url` context ingestion.
@@ -134,7 +158,7 @@ pub fn validate_context_url(raw: &str) -> Result<Url, String> {
 
 /// Fetches a public URL using an SSRF-hardened [`HardenedClient`] (`DnsPolicy::PublicOnly`,
 /// `DnsProxyGuard` preflight when system HTTP proxies are active, manual redirect validation,
-/// and 512 KiB streaming cap) and returns clean plain text.
+/// and streaming size caps) and returns clean plain text.
 pub async fn fetch_url_context(raw_url: &str) -> Result<FetchedUrlContext, String> {
     let initial_url = validate_context_url(raw_url)?;
     let client = build_hardened_client(
@@ -188,10 +212,11 @@ async fn fetch_with_client(
     Err(format!("Too many redirects (exceeded {MAX_URL_REDIRECTS})"))
 }
 
+/// Reads `resp`, keeping at most `max_text_bytes` of extracted text.
 async fn read_bounded_response(
     url: &Url,
     resp: reqwest::Response,
-    max_bytes: usize,
+    max_text_bytes: usize,
 ) -> Result<FetchedUrlContext, String> {
     let content_type = resp
         .headers()
@@ -214,46 +239,64 @@ async fn read_bounded_response(
         ));
     }
 
-    let mut raw_bytes = Vec::with_capacity(max_bytes.min(64 * 1024));
-    let mut truncated = false;
+    let mut converter = BodyConverter::new(content_type, max_text_bytes);
+    let mut downloaded = 0usize;
+    let mut download_cut_short = false;
     let mut stream = resp.bytes_stream();
 
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|err| format!("Error reading response body: {err}"))?;
-        let remaining = max_bytes.saturating_sub(raw_bytes.len());
-        if chunk.len() > remaining {
-            if let Some(slice) = chunk.get(..remaining) {
-                raw_bytes.extend_from_slice(slice);
+    while !converter.is_full()
+        && let Some(chunk_res) = stream.next().await
+    {
+        let chunk = match chunk_res {
+            Ok(chunk) => chunk,
+            // A slow page that already sent this much is still worth attaching.
+            Err(err) if err.is_timeout() && downloaded >= max_text_bytes => {
+                download_cut_short = true;
+                break;
             }
-            truncated = true;
+            Err(err) => return Err(format!("Error reading response body: {err}")),
+        };
+        let remaining = MAX_URL_DOWNLOAD_BYTES - downloaded;
+        let kept = chunk.get(..remaining).unwrap_or(&chunk);
+        downloaded += kept.len();
+        converter.push(kept)?;
+        if kept.len() < chunk.len() {
+            download_cut_short = true;
             break;
         }
-        raw_bytes.extend_from_slice(&chunk);
     }
+    drop(stream);
 
-    if raw_bytes.contains(&0) {
-        return Err("Fetched URL returned binary content".into());
-    }
+    // Finishing may re-read a tag that was never closed, which can be most of the page, so this
+    // is the one step that is not limited to a single chunk.
+    let extracted = tokio::task::spawn_blocking(move || converter.finish(download_cut_short))
+        .await
+        .map_err(|err| format!("Failed to extract text from URL: {err}"))??;
 
-    let raw_text = String::from_utf8_lossy(&raw_bytes).into_owned();
-    let is_html = content_type.contains("html")
-        || raw_text.trim_start().get(..15).is_some_and(|head| {
-            let lower = head.to_ascii_lowercase();
-            lower.starts_with("<!doctype html") || lower.starts_with("<html")
-        });
-
-    let mut content = if is_html {
-        strip_html_to_text(&raw_text)
-    } else {
-        raw_text.trim().to_owned()
-    };
-
+    let mut content = extracted.text;
     if content.is_empty() {
-        return Err("Fetched URL contained no readable text".into());
+        return Err(if extracted.is_html {
+            "Fetched URL contained no readable text (the page may need JavaScript)".into()
+        } else {
+            "Fetched URL contained no readable text".into()
+        });
     }
 
-    if truncated {
+    let has_little_text = extracted.is_html
+        && content.len() < LOW_TEXT_BYTES
+        && content.len().saturating_mul(LOW_TEXT_RATIO) < downloaded;
+    let warning = has_little_text.then(|| {
+        format!(
+            "{} had little readable text (likely JavaScript-rendered), so the attachment may be \
+             missing the page's main content.",
+            url.host_str().unwrap_or("The page")
+        )
+    });
+
+    if extracted.text_cut_short {
         content.push_str("\n\n[Truncated at 512 KiB limit]");
+    } else if download_cut_short {
+        content.push_str("\n\n[Truncated: page too large or too slow to download completely]");
     }
 
     let size_bytes = content.len() as u64;
@@ -264,8 +307,268 @@ async fn read_bounded_response(
         label,
         content,
         size_bytes,
-        truncated,
+        truncated: extracted.text_cut_short || download_cut_short,
+        warning,
     })
+}
+
+struct ExtractedText {
+    text: String,
+    is_html: bool,
+    /// `true` if text was dropped because it exceeded the text budget.
+    text_cut_short: bool,
+}
+
+/// Turns a response body, received in arbitrary chunks, into bounded plain text.
+struct BodyConverter {
+    content_type: String,
+    max_text_bytes: usize,
+    /// Start of the body, held back until there is enough of it to detect the encoding.
+    head: Vec<u8>,
+    /// Decoder and output, set once the encoding is known.
+    active: Option<(Decoder, TextOutput)>,
+}
+
+enum TextOutput {
+    Html(HtmlTextExtractor),
+    Plain {
+        text: String,
+        max_bytes: usize,
+        full: bool,
+    },
+}
+
+impl BodyConverter {
+    fn new(content_type: String, max_text_bytes: usize) -> Self {
+        Self {
+            content_type,
+            max_text_bytes,
+            head: Vec::new(),
+            active: None,
+        }
+    }
+
+    /// `true` once the text budget is used up, so that further input would be ignored.
+    fn is_full(&self) -> bool {
+        match &self.active {
+            Some((_, TextOutput::Html(extractor))) => extractor.is_full(),
+            Some((_, TextOutput::Plain { full, .. })) => *full,
+            None => false,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if self.active.is_some() {
+            return self.decode(bytes, false);
+        }
+        self.head.extend_from_slice(bytes);
+        if self.head.len() < CHARSET_SNIFF_BYTES {
+            return Ok(());
+        }
+        self.start(false)
+    }
+
+    /// Picks the encoding and output format from the held-back start of the body and converts it.
+    fn start(&mut self, is_last: bool) -> Result<(), String> {
+        let head = std::mem::take(&mut self.head);
+        let encoding = detect_encoding(&self.content_type, &head);
+        let is_html = self.content_type.contains("html")
+            || looks_like_html(&encoding.decode(sniff_window(&head)).0);
+        let output = if is_html {
+            TextOutput::Html(HtmlTextExtractor::new(self.max_text_bytes))
+        } else {
+            TextOutput::Plain {
+                text: String::new(),
+                max_bytes: self.max_text_bytes,
+                full: false,
+            }
+        };
+        self.active = Some((encoding.new_decoder(), output));
+        self.decode(&head, is_last)
+    }
+
+    fn decode(&mut self, bytes: &[u8], is_last: bool) -> Result<(), String> {
+        let Some((decoder, output)) = self.active.as_mut() else {
+            return Ok(());
+        };
+        let capacity = decoder
+            .max_utf8_buffer_length(bytes.len())
+            .ok_or("Fetched URL returned too much data")?;
+        let mut decoded = String::with_capacity(capacity);
+        // With this capacity one call always consumes all of `bytes`.
+        let _ = decoder.decode_to_string(bytes, &mut decoded, is_last);
+
+        // Checked after decoding because UTF-16 text is full of NUL bytes.
+        if decoded.contains('\0') {
+            return Err("Fetched URL returned binary content".into());
+        }
+        match output {
+            TextOutput::Html(extractor) => extractor.push(&decoded),
+            TextOutput::Plain {
+                text,
+                max_bytes,
+                full,
+            } => {
+                let end = decoded.floor_char_boundary(max_bytes.saturating_sub(text.len()));
+                text.push_str(&decoded[..end]);
+                *full |= end < decoded.len();
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, download_cut_short: bool) -> Result<ExtractedText, String> {
+        if self.active.is_none() {
+            self.start(!download_cut_short)?;
+        } else if !download_cut_short && !self.is_full() {
+            // Flushes a character that was cut off at the end of the body.
+            self.decode(&[], true)?;
+        }
+        Ok(match self.active {
+            Some((_, TextOutput::Html(extractor))) => {
+                let (text, text_cut_short) = extractor.finish(download_cut_short);
+                ExtractedText {
+                    text,
+                    is_html: true,
+                    text_cut_short,
+                }
+            }
+            Some((_, TextOutput::Plain { text, full, .. })) => ExtractedText {
+                text: text.trim().to_owned(),
+                is_html: false,
+                text_cut_short: full,
+            },
+            None => ExtractedText {
+                text: String::new(),
+                is_html: false,
+                text_cut_short: false,
+            },
+        })
+    }
+}
+
+fn sniff_window(body: &[u8]) -> &[u8] {
+    body.get(..CHARSET_SNIFF_BYTES).unwrap_or(body)
+}
+
+fn looks_like_html(text: &str) -> bool {
+    let start = text.trim_start().as_bytes();
+    ["<!doctype html", "<html"].iter().any(|prefix| {
+        start
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    })
+}
+
+/// Picks the encoding: byte order mark, then the `Content-Type` charset, then a `<meta>`
+/// declaration in HTML, then UTF-8. Unknown labels are ignored.
+fn detect_encoding(content_type: &str, body: &[u8]) -> &'static Encoding {
+    if let Some((encoding, _bom_len)) = Encoding::for_bom(body) {
+        return encoding;
+    }
+    if let Some(encoding) = charset_parameter(content_type).and_then(encoding_for_label) {
+        return encoding;
+    }
+    // Every encoding that a `<meta>` tag can declare is ASCII-compatible, so the markup is
+    // readable before the encoding is known.
+    let head = String::from_utf8_lossy(sniff_window(body));
+    if content_type.contains("html") || looks_like_html(&head) {
+        match meta_charset(&head) {
+            // The tag was readable as ASCII, so the page cannot really be UTF-16.
+            Some(encoding) if encoding == UTF_16LE || encoding == UTF_16BE => UTF_8,
+            Some(encoding) => encoding,
+            None => UTF_8,
+        }
+    } else {
+        UTF_8
+    }
+}
+
+fn encoding_for_label(label: &str) -> Option<&'static Encoding> {
+    Encoding::for_label_no_replacement(label.as_bytes())
+}
+
+/// Returns the `charset` parameter of a MIME type such as `text/html; charset="utf-8"`.
+fn charset_parameter(content_type: &str) -> Option<&str> {
+    content_type.split(';').skip(1).find_map(|parameter| {
+        let (name, value) = parameter.split_once('=')?;
+        name.trim()
+            .eq_ignore_ascii_case("charset")
+            .then(|| value.trim().trim_matches(['"', '\'']))
+    })
+}
+
+/// Finds the encoding declared by `<meta charset>` or `<meta http-equiv="Content-Type">`.
+fn meta_charset(head: &str) -> Option<&'static Encoding> {
+    let mut rest = head;
+    while let Some(at) = rest.find('<') {
+        rest = &rest[at + 1..];
+        if let Some(comment) = rest.strip_prefix("!--") {
+            rest = &comment[comment.find("-->")?..];
+            continue;
+        }
+        let is_meta = rest
+            .get(..4)
+            .is_some_and(|name| name.eq_ignore_ascii_case("meta"))
+            && rest[4..].starts_with(|c: char| c.is_ascii_whitespace() || c == '/');
+        if !is_meta {
+            continue;
+        }
+
+        let mut attributes = &rest[4..];
+        let mut charset = None;
+        let mut content = None;
+        let mut declares_content_type = false;
+        while let Some((name, value, after)) = next_attribute(attributes) {
+            attributes = after;
+            if name.eq_ignore_ascii_case("charset") {
+                charset = Some(value);
+            } else if name.eq_ignore_ascii_case("content") {
+                content = Some(value);
+            } else if name.eq_ignore_ascii_case("http-equiv") {
+                declares_content_type = value.trim().eq_ignore_ascii_case("content-type");
+            }
+        }
+        rest = attributes;
+
+        let label = charset.or_else(|| {
+            content
+                .filter(|_| declares_content_type)
+                .and_then(charset_parameter)
+        });
+        if let Some(encoding) = label.and_then(encoding_for_label) {
+            return Some(encoding);
+        }
+    }
+    None
+}
+
+/// Splits the next `name=value` off the inside of a tag. Returns `None` at the end of the tag.
+fn next_attribute(tag: &str) -> Option<(&str, &str, &str)> {
+    let tag = tag.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/');
+    if tag.is_empty() || tag.starts_with('>') {
+        return None;
+    }
+    // Searching from the second character guarantees progress on a stray leading `=`.
+    let first_len = tag.chars().next().map_or(0, char::len_utf8);
+    let name_end = tag[first_len..]
+        .find(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>' | '='))
+        .map_or(tag.len(), |at| at + first_len);
+    let (name, after_name) = tag.split_at(name_end);
+    let Some(value) = after_name.trim_ascii_start().strip_prefix('=') else {
+        return Some((name, "", after_name));
+    };
+    let value = value.trim_ascii_start();
+    if let Some(quote) = value.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+        let quoted = &value[1..];
+        let (value, after) = quoted.split_once(quote).unwrap_or((quoted, ""));
+        return Some((name, value, after));
+    }
+    let value_end = value
+        .find(|c: char| c.is_ascii_whitespace() || c == '>')
+        .unwrap_or(value.len());
+    let (value, after) = value.split_at(value_end);
+    Some((name, value, after))
 }
 
 fn build_url_label(url: &Url) -> String {
@@ -284,177 +587,13 @@ fn build_url_label(url: &Url) -> String {
     }
 }
 
-/// Converts an HTML document into clean, readable plain text by stripping scripts,
-/// styles, comments, and markup tags while preserving paragraph boundaries.
-#[must_use]
-pub fn strip_html_to_text(html: &str) -> String {
-    let bytes = html.as_bytes();
-    let mut out = String::with_capacity(html.len().min(64 * 1024));
-    let mut i = 0usize;
-    let mut skip_tag: Option<&'static str> = None;
-
-    while i < bytes.len() {
-        if let Some(end_tag) = skip_tag {
-            if let Some(rest) = html.get(i..)
-                && let Some(found) = find_ascii_case_insensitive(rest, end_tag)
-            {
-                i += found + end_tag.len();
-                skip_tag = None;
-                continue;
-            }
-            break;
-        }
-
-        if bytes[i] == b'<' {
-            // HTML comment: <!-- ... -->
-            if html.get(i..).is_some_and(|s| s.starts_with("<!--")) {
-                if let Some(end) = html.get(i + 4..).and_then(|s| s.find("-->")) {
-                    i += 4 + end + 3;
-                    continue;
-                }
-                break;
-            }
-
-            if let Some(close_rel) = html.get(i + 1..).and_then(|s| s.find('>')) {
-                let tag_inner = html.get(i + 1..i + 1 + close_rel).unwrap_or("").trim();
-                let tag_name = tag_inner
-                    .trim_start_matches('/')
-                    .split(|c: char| c.is_whitespace() || c == '/')
-                    .next()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let is_closing = tag_inner.starts_with('/');
-                let is_self_closing = tag_inner.ends_with('/');
-
-                if !is_closing && !is_self_closing {
-                    skip_tag = match tag_name.as_str() {
-                        "script" => Some("</script>"),
-                        "style" => Some("</style>"),
-                        "noscript" => Some("</noscript>"),
-                        "svg" => Some("</svg>"),
-                        _ => None,
-                    };
-                }
-
-                if matches!(
-                    tag_name.as_str(),
-                    "p" | "div"
-                        | "br"
-                        | "li"
-                        | "tr"
-                        | "h1"
-                        | "h2"
-                        | "h3"
-                        | "h4"
-                        | "h5"
-                        | "h6"
-                        | "pre"
-                        | "section"
-                        | "article"
-                        | "blockquote"
-                ) && !out.ends_with('\n')
-                {
-                    out.push('\n');
-                }
-
-                i += close_rel + 2;
-                continue;
-            }
-        }
-
-        if let Some(ch) = html.get(i..).and_then(|s| s.chars().next()) {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-
-    let decoded = decode_html_entities(&out);
-    normalize_whitespace(&decoded)
-}
-
-fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() || h.len() < n.len() {
-        return None;
-    }
-    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
-}
-
-fn decode_html_entities(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let after = &rest[amp..];
-        if let Some(semi) = after.find(';')
-            && semi <= 10
-        {
-            let entity = &after[1..semi];
-            let replacement = match entity {
-                "amp" => Some("&".to_owned()),
-                "lt" => Some("<".to_owned()),
-                "gt" => Some(">".to_owned()),
-                "quot" => Some("\"".to_owned()),
-                "apos" | "#39" | "#x27" | "#X27" => Some("'".to_owned()),
-                "nbsp" => Some(" ".to_owned()),
-                _ if entity.starts_with('#') => decode_numeric_entity(&entity[1..]),
-                _ => None,
-            };
-            if let Some(rep) = replacement {
-                out.push_str(&rep);
-                rest = &after[semi + 1..];
-                continue;
-            }
-        }
-        out.push('&');
-        rest = &after[1..];
-    }
-    out.push_str(rest);
-    out
-}
-
-fn decode_numeric_entity(spec: &str) -> Option<String> {
-    let code = if let Some(hex) = spec.strip_prefix('x').or_else(|| spec.strip_prefix('X')) {
-        u32::from_str_radix(hex, 16).ok()?
-    } else {
-        spec.parse::<u32>().ok()?
-    };
-    char::from_u32(code).map(|c| c.to_string())
-}
-
-fn normalize_whitespace(input: &str) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    let mut blank_run = 0usize;
-
-    for raw_line in input.lines() {
-        let collapsed: String = raw_line.split_whitespace().collect::<Vec<_>>().join(" ");
-        if collapsed.is_empty() {
-            blank_run += 1;
-            if blank_run <= 1 && !lines.is_empty() {
-                lines.push(String::new());
-            }
-        } else {
-            blank_run = 0;
-            lines.push(collapsed);
-        }
-    }
-
-    while lines.last().is_some_and(String::is_empty) {
-        lines.pop();
-    }
-
-    lines.join("\n")
-}
-
 #[cfg(test)]
 mod tests {
     use axum::{Router, routing::get};
     use tokio::net::TcpListener;
 
     use super::*;
+    use crate::html_text::strip_html_to_text;
 
     #[test]
     fn ssrf_guard_rejects_loopback_metadata_file_and_userinfo_urls() {
@@ -519,6 +658,202 @@ mod tests {
         assert!(!text.contains("alert"), "script leaked: {text}");
         assert!(!text.contains("color: red"), "style leaked: {text}");
         assert!(!text.contains("hidden comment"), "comment leaked: {text}");
+    }
+
+    /// Serves `body` from a loopback server and reads it back like a real page.
+    async fn fetch_fixture(
+        content_type: &'static str,
+        body: impl Into<Vec<u8>>,
+    ) -> Result<FetchedUrlContext, String> {
+        let body: Vec<u8> = body.into();
+        let app = Router::new().route(
+            "/page",
+            get(move || {
+                let body = body.clone();
+                async move { ([(CONTENT_TYPE, content_type)], body) }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let url = Url::parse(&format!("http://{addr}/page")).expect("url");
+        let resp = reqwest::Client::new()
+            .get(url.clone())
+            .send()
+            .await
+            .expect("send");
+        let fetched = read_bounded_response(&url, resp, MAX_URL_CONTEXT_BYTES).await;
+        server.abort();
+        fetched
+    }
+
+    fn utf16le(text: &str) -> Vec<u8> {
+        text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    #[tokio::test]
+    async fn response_charset_is_honored() {
+        let mut utf16_with_bom = vec![0xFF, 0xFE];
+        utf16_with_bom.extend(utf16le("Hello UTF-16 world"));
+
+        let cases: [(&'static str, Vec<u8>, &str); 7] = [
+            (
+                "text/html; charset=windows-1252",
+                b"<p>Caf\xe9 \x97 na\xefve</p>".to_vec(),
+                "Café — naïve",
+            ),
+            (
+                "text/html",
+                b"<meta charset=\"shift_jis\"><p>\x93\xFA\x96\x7B\x8C\xEA</p>".to_vec(),
+                "日本語",
+            ),
+            (
+                "text/html",
+                b"<META content='text/html; charset=Shift_JIS' http-equiv=Content-Type>\
+                  \x93\xFA\x96\x7B\x8C\xEA"
+                    .to_vec(),
+                "日本語",
+            ),
+            (
+                "text/plain; charset=utf-16",
+                utf16_with_bom.clone(),
+                "Hello UTF-16 world",
+            ),
+            // A byte order mark wins over a wrong header.
+            (
+                "text/plain; charset=iso-8859-1",
+                utf16_with_bom,
+                "Hello UTF-16 world",
+            ),
+            (
+                "text/plain; charset=\"UTF-16LE\"",
+                utf16le("No BOM"),
+                "No BOM",
+            ),
+            // The header wins over `<meta>`, and unknown labels fall through.
+            (
+                "text/html; charset=nonsense",
+                "<!-- <meta charset=shift_jis> --><meta charset=utf-8><p>é</p>".into(),
+                "é",
+            ),
+        ];
+        for (content_type, body, expected) in cases {
+            let fetched = fetch_fixture(content_type, body).await.expect(content_type);
+            assert_eq!(fetched.content, expected, "{content_type}");
+        }
+    }
+
+    #[tokio::test]
+    async fn multibyte_characters_survive_chunk_boundaries_on_long_pages() {
+        let paragraph = "日本語テキスト".repeat(10_000);
+        let html = format!("<meta charset=shift_jis><p>{paragraph}</p>");
+        let (body, _, _) = encoding_rs::SHIFT_JIS.encode(&html);
+        let fetched = fetch_fixture("text/html", body.into_owned())
+            .await
+            .expect("fetch");
+        assert_eq!(fetched.content, paragraph);
+    }
+
+    #[tokio::test]
+    async fn nul_bytes_are_still_rejected_as_binary() {
+        let err = fetch_fixture("text/plain", b"abc\0def".to_vec())
+            .await
+            .expect_err("binary");
+        assert!(err.contains("binary content"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn scripts_and_styles_do_not_use_up_the_text_budget() {
+        let article = "The actual article text. ".repeat(100);
+        for (open, filler, close) in [
+            ("<script>", "var x = '<p>no</p>';", "</script>"),
+            ("<style>", ".a > b { color: red }", "</style>"),
+        ] {
+            let filler = filler.repeat(700 * 1024 / filler.len());
+            let html = format!(
+                "<!doctype html><html><head><title>Docs page</title>{open}{filler}{close}</head>\
+                 <body><article><p>{article}</p></article></body></html>"
+            );
+            let fetched = fetch_fixture("text/html", html).await.expect("fetch");
+            assert_eq!(
+                fetched.content,
+                format!("Docs page\n\n{}", article.trim_end())
+            );
+            assert!(!fetched.truncated);
+            assert_eq!(fetched.warning, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn pages_with_little_text_carry_a_warning() {
+        let html = format!(
+            "<title>App</title><div id=root></div><script>{}</script>",
+            "x".repeat(4096)
+        );
+        let fetched = fetch_fixture("text/html", html).await.expect("fetch");
+        assert_eq!(fetched.content, "App");
+        let warning = fetched.warning.expect("warning");
+        assert!(warning.contains("little readable text"), "got: {warning}");
+
+        let short_page = fetch_fixture("text/html", "<title>Hi</title><p>A short page.</p>")
+            .await
+            .expect("fetch");
+        assert_eq!(short_page.warning, None);
+    }
+
+    #[tokio::test]
+    async fn html_text_budget_and_download_cap_are_enforced() {
+        let long_text = "<p>word</p>".repeat(MAX_URL_CONTEXT_BYTES / 4);
+        let fetched = fetch_fixture("text/html", long_text).await.expect("fetch");
+        assert!(fetched.truncated);
+        assert!(fetched.content.ends_with("[Truncated at 512 KiB limit]"));
+        assert!(fetched.content.len() <= MAX_URL_CONTEXT_BYTES + 64);
+
+        // Text behind more script than the download cap allows is never reached.
+        let html = format!(
+            "<title>Start</title><script>{}</script><p>unreachable</p>",
+            "x".repeat(MAX_URL_DOWNLOAD_BYTES)
+        );
+        let fetched = fetch_fixture("text/html", html).await.expect("fetch");
+        assert!(fetched.truncated);
+        assert!(fetched.content.starts_with("Start\n\n[Truncated: "));
+        assert!(!fetched.content.contains("unreachable"));
+        assert!(fetched.warning.is_some());
+    }
+
+    #[tokio::test]
+    async fn page_that_stalls_after_enough_data_is_attached_as_truncated() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let _ = socket.read(&mut [0; 1024]).await;
+            let head =
+                "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 9999999\r\n\r\n";
+            let body = format!("<p>Lead</p><script>{}", "x".repeat(MAX_URL_CONTEXT_BYTES));
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(body.as_bytes()).await;
+            // Keep the connection open without ever sending the rest.
+            std::future::pending::<()>().await;
+        });
+
+        let url = Url::parse(&format!("http://{addr}/slow")).expect("url");
+        let resp = reqwest::Client::new()
+            .get(url.clone())
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .expect("send");
+        let fetched = read_bounded_response(&url, resp, MAX_URL_CONTEXT_BYTES)
+            .await
+            .expect("partial page");
+        assert!(fetched.truncated);
+        assert!(fetched.content.starts_with("Lead\n\n[Truncated: "));
+        server.abort();
     }
 
     #[tokio::test]

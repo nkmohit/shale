@@ -264,21 +264,7 @@ pub(super) fn infer_text_mime_for_extension(ext: &str) -> &'static str {
 
 pub(super) async fn handle_fetch_url_context(state: &Arc<EngineState>, url: String) {
     match shale_providers::fetch_url_context(&url).await {
-        Ok(fetched) => {
-            let attachment = Attachment {
-                id: shale_core::AttachmentId::new(),
-                name: fetched.label,
-                mime_type: "text/plain".into(),
-                kind: shale_core::AttachmentKind::TextSnippet,
-                size_bytes: fetched.size_bytes,
-                path: Some(fetched.url),
-                data_base64: Some(shale_core::encode_base64(fetched.content.as_bytes())),
-            };
-            state.emit(CoreEvent::ContextAttachmentReady {
-                attachment,
-                source_url: Some(url),
-            });
-        }
+        Ok(fetched) => publish_url_context(state, fetched, url),
         Err(err) => {
             state.emit(CoreEvent::ContextAttachmentFailed {
                 label: url.clone(),
@@ -287,5 +273,29 @@ pub(super) async fn handle_fetch_url_context(state: &Arc<EngineState>, url: Stri
             });
             state.notify(NotificationLevel::Warning, "URL Context Error", err);
         }
+    }
+}
+
+/// Attaches a fetched page and tells the user if its text is probably incomplete.
+pub(super) fn publish_url_context(
+    state: &EngineState,
+    fetched: shale_providers::FetchedUrlContext,
+    source_url: String,
+) {
+    let attachment = Attachment {
+        id: shale_core::AttachmentId::new(),
+        name: fetched.label,
+        mime_type: "text/plain".into(),
+        kind: shale_core::AttachmentKind::TextSnippet,
+        size_bytes: fetched.size_bytes,
+        path: Some(fetched.url),
+        data_base64: Some(shale_core::encode_base64(fetched.content.as_bytes())),
+    };
+    state.emit(CoreEvent::ContextAttachmentReady {
+        attachment,
+        source_url: Some(source_url),
+    });
+    if let Some(warning) = fetched.warning {
+        state.notify(NotificationLevel::Warning, "Little Text on Page", warning);
     }
 }

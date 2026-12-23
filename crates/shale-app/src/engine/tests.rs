@@ -501,3 +501,39 @@ async fn prompt_template_handlers_persist_and_emit_events() {
         other => panic!("expected PromptTemplatesUpdated, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn url_context_with_little_text_is_attached_and_warned_about() {
+    let (state, mut rx) = test_engine_state();
+    let source_url = "https://example.com/app".to_owned();
+    let mut fetched = shale_providers::FetchedUrlContext {
+        url: source_url.clone(),
+        label: "example.com/app".into(),
+        content: "App".into(),
+        size_bytes: 3,
+        truncated: false,
+        warning: Some("little readable text".into()),
+    };
+
+    super::attachments::publish_url_context(&state, fetched.clone(), source_url.clone());
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(CoreEvent::ContextAttachmentReady { source_url: Some(url), .. }) if url == source_url
+    ));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(CoreEvent::Notification { level: NotificationLevel::Warning, message, .. })
+            if message == "little readable text"
+    ));
+
+    fetched.warning = None;
+    super::attachments::publish_url_context(&state, fetched, source_url);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(CoreEvent::ContextAttachmentReady { .. })
+    ));
+    assert!(
+        rx.try_recv().is_err(),
+        "a normal page must not raise a notification"
+    );
+}
