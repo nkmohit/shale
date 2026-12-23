@@ -705,13 +705,20 @@ fn render_math_display_card(
     let body = if let Some(pm) = parsed {
         if pm.parsed.ast.is_empty() {
             div()
+                .mx_auto()
                 .text_size(ui.px(13.))
                 .font_family(mono.clone())
                 .text_color(p.muted_foreground)
                 .child(trimmed.to_owned())
                 .into_any_element()
         } else {
-            render_math_node(&pm.parsed.ast, 0, p, ui, &mono, false).into_any_element()
+            // Auto margins center a formula that fits and, unlike `justify_center`, keep the start
+            // of an enlarged one reachable by scrolling.
+            div()
+                .mx_auto()
+                .flex_shrink_0()
+                .child(render_math_node(&pm.parsed.ast, 0, p, ui, &mono, false))
+                .into_any_element()
         }
     } else {
         div()
@@ -798,9 +805,7 @@ fn render_math_display_card(
                 .py(px(18.))
                 .flex()
                 .items_center()
-                // Auto margins center a formula that fits and, unlike `justify_center`, keep the
-                // start of an enlarged one reachable by scrolling.
-                .child(div().mx_auto().flex_shrink_0().child(body)),
+                .child(body),
         )
 }
 
@@ -1253,8 +1258,7 @@ pub(crate) fn render_mermaid_diagram_card_with_id_suffix(
             trimmed,
             copy_source,
             p,
-            ui,
-            mono,
+            cx,
         )
         .into_any_element();
     }
@@ -1267,8 +1271,7 @@ pub(crate) fn render_mermaid_diagram_card_with_id_suffix(
             trimmed,
             copy_source,
             p,
-            ui,
-            mono,
+            cx,
         )
         .into_any_element();
     };
@@ -1398,9 +1401,10 @@ fn render_mermaid_fallback_card(
     source: &str,
     copy_source: String,
     p: ShalePalette,
-    ui: UiFontScale,
-    mono: SharedString,
-) -> impl IntoElement {
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let mono = cx.theme().mono_font_family.clone();
+    let ui = UiFontScale::from_app(cx);
     v_flex()
         .id(card_id)
         .test_support()
