@@ -187,16 +187,11 @@ ollama serve
 
 ### Reasoning shown as part of the answer
 
-Some chat templates inject the opening tag, so a server without a reasoning parser (LM Studio, vLLM, llama.cpp, a gateway) streams only `reasoning...</think>answer`. On local runtimes and OpenAI-compatible endpoints, Shale moves such text into the reasoning block, depending on the model name:
+Some chat templates inject the opening tag, so a server without a reasoning parser (LM Studio, vLLM, llama.cpp, a gateway) streams only `reasoning...</think>answer`. Shale cannot know that such text is reasoning before `</think>` arrives. The reasoning therefore streams as part of the answer at first and moves into the reasoning block, whatever its length, as soon as the tag arrives. This works for every model on local runtimes and OpenAI-compatible endpoints, and for reasoning models on OpenRouter, and needs no setting.
 
-| Model name | What to do |
-| --- | --- |
-| Always reasons: `*-Thinking*`, DeepSeek-R1, DeepSeek-Reasoner, DeepCoder, QwQ, MiniMax-M2 | Nothing. Shale recognizes the name. |
-| Reasoning can be switched off (GLM-4.7, Kimi-K2.5, DeepSeek-V3.1, Nemotron-3-Nano, Qwen3 hybrids), or a custom alias | Pick a **Reasoning** level (Low, Med or High) in the Inspector or in the assistant preset. Without a level, the reasoning appears as part of the answer. |
-| Does not use this format: `*-Instruct*`, other `*coder*` models, `llama*`, `mistral*`, `gemma*`, `phi*`, `qwen2*`, GPT, Claude, Gemini, Grok | Nothing. A level has no effect on how the reply is split. |
-
-- While Shale waits for `</think>`, it holds the text back until the tag, the end of the response, or 64 KiB. An answer without reasoning therefore appears all at once, and **Stop** drops text that is still held back. If replies no longer stream, set **Reasoning** to **Off**.
-- `</think>` ends the reasoning only at the very start of a line or directly after plain text, and only if a line break, or an answer that starts with a letter or digit, follows directly. In code, block quotes, quotations and other unclear places it stays in the answer as text, together with everything before it.
+- `</think>` ends the reasoning only at the very start of a line or directly after plain text, and only if a line break, the end of the response, or the start of the answer (a letter, a digit, a `#` heading or a code fence) follows directly. After text that does not end a sentence, only a line break counts.
+- In code, block quotes, quotations and other unclear places, the tag stays in the answer as text, together with everything before it.
+- If you press **Stop** or the connection fails before `</think>` arrives, the text stays in the answer.
 
 ---
 

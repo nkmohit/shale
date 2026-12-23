@@ -3,11 +3,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use futures::StreamExt as _;
 use serde_json::Value;
 use shale_core::{
     ConversationId, CoreEvent, Message, MessageStatus, ModelParams, NotificationLevel, ProviderId,
-    ProviderKind, ResponseLatency, Role, TokenUsage,
+    ProviderKind, ResponseLatency, Role, TokenUsage, move_text_to_reasoning,
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
@@ -21,7 +20,7 @@ use super::mcp::{
     PendingWireToolCall, RefusedToolCallParams, ToolRoundContext, execute_round_tool_calls,
     record_refused_tool_call,
 };
-use super::streaming::ActiveStreamGuard;
+use super::streaming::{ActiveStreamGuard, next_stream_event};
 use super::titles::maybe_spawn_background_auto_title;
 use super::turns::{combine_usage, finalize_cancelled, persist_and_emit_stream_error};
 use super::{EngineState, FILTERED_TOOL_CALL_REASON, TRUNCATED_TOOL_CALL_REASON};
@@ -115,6 +114,53 @@ async fn checkpoint_stream_progress(
                 );
             }
         }
+    }
+}
+
+/// Moves the text of the current round, which starts at `content_start`, to the
+/// reasoning: in `assistant_msg`, in the live stream, in the UI, and in storage if
+/// a checkpoint already wrote it there.
+async fn move_streamed_text_to_reasoning(
+    state: &Arc<EngineState>,
+    assistant_msg: &mut Message,
+    content_start: usize,
+    persist_lock: &AsyncMutex<()>,
+) {
+    // Checkpoints append to the stored text, so none may run in between.
+    let _persist_guard = persist_lock.lock().await;
+    move_text_to_reasoning(
+        &mut assistant_msg.content,
+        &mut assistant_msg.reasoning,
+        content_start,
+    );
+    let conversation_id = assistant_msg.conversation_id;
+    let must_rewrite = state.move_stream_text_to_reasoning_and_emit(
+        conversation_id,
+        assistant_msg.id,
+        content_start,
+    );
+    if !must_rewrite {
+        return;
+    }
+
+    let store = Arc::clone(&state.store);
+    let snapshot = assistant_msg.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        store.update_message_content(
+            snapshot.id,
+            &snapshot.content,
+            snapshot.reasoning.as_deref(),
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => state.update_cached_message(conversation_id, assistant_msg),
+        Ok(Err(shale_store::StoreError::NotFound { .. }))
+            if state.is_conversation_deleted(conversation_id) => {}
+        // The stored text is complete but still all in the answer. The write at the
+        // end of the turn corrects it.
+        Ok(Err(err)) => state.report_persistence_error("Failed to checkpoint reasoning", err),
+        Err(err) => state.report_persistence_error("Reasoning checkpoint task failed", err),
     }
 }
 
@@ -368,18 +414,20 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             let round_content_start = assistant_msg.content.len();
 
             loop {
-                let item = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => break,
-                    next_item = stream.next() => match next_item {
-                        Some(item) => item,
-                        None => break,
-                    },
+                let Some(item) = next_stream_event(&mut stream, &cancel).await else {
+                    break;
                 };
                 match item {
-                    Ok(CoalescedEvent::OutputStarted) => {
-                        first_token_ms
-                            .get_or_insert_with(|| overall_started.elapsed().as_millis() as u64);
+                    Ok(CoalescedEvent::TextWasReasoning) => {
+                        round_reasoning.push_str(round_text.trim_start_matches(['\n', '\r']));
+                        round_text.clear();
+                        move_streamed_text_to_reasoning(
+                            &state,
+                            &mut assistant_msg,
+                            round_content_start,
+                            &persist_lock,
+                        )
+                        .await;
                     }
                     Ok(CoalescedEvent::Delta(delta)) => {
                         if first_token_ms.is_none()

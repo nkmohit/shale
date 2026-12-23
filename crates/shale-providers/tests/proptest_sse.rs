@@ -76,22 +76,15 @@ proptest! {
                 ".{0,32}",
             ],
             0..30
-        ),
-        implicit_open in any::<bool>()
+        )
     ) {
         let full = parts.concat();
-        let new_splitter = || if implicit_open {
-            ThinkTagSplitter::with_implicit_open()
-        } else {
-            ThinkTagSplitter::new()
-        };
-
-        let mut single = new_splitter();
+        let mut single = ThinkTagSplitter::new();
         let mut single_out = Vec::new();
         single.push(&full, &mut single_out);
         single.finish(&mut single_out);
 
-        let mut incremental = new_splitter();
+        let mut incremental = ThinkTagSplitter::new();
         let mut inc_out = Vec::new();
         for p in &parts {
             incremental.push(p, &mut inc_out);
@@ -100,14 +93,19 @@ proptest! {
 
         let flatten = |segs: Vec<ThinkSegment>| -> (String, String) {
             let mut text = String::new();
-            let mut think = String::new();
+            let mut think = None;
             for s in segs {
                 match s {
                     ThinkSegment::Text(c) => text.push_str(&c),
-                    ThinkSegment::Reasoning(r) => think.push_str(&r),
+                    ThinkSegment::Reasoning(r) => {
+                        think.get_or_insert_with(String::new).push_str(&r);
+                    }
+                    ThinkSegment::TextWasReasoning => {
+                        shale_core::move_text_to_reasoning(&mut text, &mut think, 0);
+                    }
                 }
             }
-            (text, think)
+            (text, think.unwrap_or_default())
         };
 
         prop_assert_eq!(flatten(single_out), flatten(inc_out));

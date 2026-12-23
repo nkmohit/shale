@@ -69,7 +69,7 @@ flowchart LR
 
 ### Command & Event Lifecycle
 
-- **Chat streaming**: `AppCommand::SendMessage` persists the user turn in `shale-store`, emits `CoreEvent::MessageAdded`, opens a provider stream on Tokio, coalesces token deltas into `CoreEvent::StreamDelta`, periodically checkpoints assistant content, and finishes with `CoreEvent::StreamFinished` (carrying `TokenUsage`, `ResponseLatency`, and final `MessageStatus`) or `CoreEvent::StreamError`.
+- **Chat streaming**: `AppCommand::SendMessage` persists the user turn in `shale-store`, emits `CoreEvent::MessageAdded`, opens a provider stream on Tokio, coalesces token deltas into `CoreEvent::StreamDelta`, moves text that turns out to be reasoning with `CoreEvent::StreamTextWasReasoning`, periodically checkpoints assistant content, and finishes with `CoreEvent::StreamFinished` (carrying `TokenUsage`, `ResponseLatency`, and final `MessageStatus`) or `CoreEvent::StreamError`.
 - **Multi-model Arena**: `AppCommand::RunArena` fans out up to `MAX_ARENA_COLUMNS` (4) concurrent provider streams under one `ArenaSession`, streaming independent `CoreEvent::ArenaDelta` and `CoreEvent::ArenaColumnFinished` events per column until the user records a winner (`AppCommand::PickArenaWinner`).
 - **Tool execution**: When a model stream concludes with tool calls, the engine creates `ToolCallRecord` entries in `ToolApprovalState::Pending`, emits `CoreEvent::ToolApprovalRequested`, and suspends the tool turn on a oneshot channel until the UI sends `AppCommand::ApproveToolCall` or `AppCommand::DenyToolCall`.
 
@@ -99,7 +99,7 @@ Raw SSE streams from fast models—or 4 concurrent Arena columns running at `80 
 `shale-providers` passes incoming `StreamPart::Text` and `StreamPart::Reasoning` chunks through an **8 ms frame-coalescing batcher** (`DEFAULT_COALESCE_WINDOW`) aligned to 120 Hz vsync:
 
 - Text and reasoning deltas arriving within an 8 ms window are concatenated into a single `CoreEvent::StreamDelta` (or `CoreEvent::ArenaDelta`).
-- Control boundaries (`StreamPart::ToolCall`, `StreamPart::Usage`, `StreamPart::Finish`, or any error) flush immediately with zero added latency.
+- Control boundaries (`StreamPart::TextWasReasoning`, `StreamPart::ToolCall`, `StreamPart::Usage`, `StreamPart::Finish`, or any error) flush immediately with zero added latency.
 - Result: zero dropped characters, bounded UI invalidations (`<= total_ms / 8`), and `< 2.0 ms` per-flush CPU overhead.
 
 ### 4. `O(depth)` `ConversationTree` Branch Switching

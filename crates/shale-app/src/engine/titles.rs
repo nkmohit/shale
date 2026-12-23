@@ -6,7 +6,7 @@ use shale_core::{
     AutoTitleMode, ConversationId, CoreEvent, FALLBACK_CONVERSATION_TITLE, Message, ModelParams,
     NotificationLevel, ProviderId, ProviderKind, Role, truncate_conversation_title,
 };
-use shale_providers::{ChatRequest, PromptReuse};
+use shale_providers::{ChatRequest, PromptReuse, StreamPart};
 
 use super::*;
 
@@ -106,8 +106,10 @@ pub(super) async fn collect_provider_completion(
             if cancel.is_cancelled() {
                 return None;
             }
-            if let Ok(shale_providers::StreamPart::Text(delta)) = item {
-                collected.push_str(&delta);
+            match item {
+                Ok(StreamPart::Text(delta)) => collected.push_str(&delta),
+                Ok(StreamPart::TextWasReasoning) => collected.clear(),
+                _ => {}
             }
         }
         Some(collected)

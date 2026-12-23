@@ -162,7 +162,7 @@ async fn anthropic_full_sse_thinking_signature_tool_use_cache_accounting_and_rep
             }
             StreamPart::Usage(u) => usage = Some(u),
             StreamPart::Finish(f) => finish = Some(f),
-            StreamPart::OutputStarted => {}
+            StreamPart::TextWasReasoning => {}
         }
     }
 
@@ -392,7 +392,7 @@ async fn gemini_crlf_sse_thought_function_call_usage_and_no_key_in_uri() {
             } => call = Some((provider_call_id, name, arguments, provider_state)),
             StreamPart::Usage(u) => usage = Some(u),
             StreamPart::Finish(f) => finish = Some(f),
-            StreamPart::OutputStarted => {}
+            StreamPart::TextWasReasoning => {}
         }
     }
 

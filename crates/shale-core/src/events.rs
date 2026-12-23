@@ -799,6 +799,14 @@ pub enum CoreEvent {
         text_delta: String,
         reasoning_delta: Option<String>,
     },
+    /// The streamed text from byte `content_start` on was reasoning, so it moves
+    /// to the end of the message's reasoning
+    /// (see [`move_text_to_reasoning`](crate::move_text_to_reasoning)).
+    StreamTextWasReasoning {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        content_start: usize,
+    },
     /// Streaming finished (completed or cancelled) with final metrics.
     StreamFinished {
         conversation_id: ConversationId,
@@ -822,6 +830,11 @@ pub enum CoreEvent {
         text_delta: String,
         reasoning_delta: Option<String>,
     },
+    /// The text streamed so far for one arena column was reasoning.
+    ArenaTextWasReasoning {
+        session_id: ArenaSessionId,
+        column_index: usize,
+    },
     /// One column of an arena session finished streaming.
     ArenaColumnFinished {
         session_id: ArenaSessionId,
@@ -842,6 +855,8 @@ pub enum CoreEvent {
         text_delta: String,
         reasoning_delta: Option<String>,
     },
+    /// The text streamed so far for a Quick Ask request was reasoning.
+    QuickAskTextWasReasoning { request_id: u64 },
     /// An in-place Quick Ask stream finished (completed or cancelled).
     QuickAskCompleted {
         request_id: u64,

@@ -1564,8 +1564,9 @@ pub(crate) trait SseDecoder: Send + 'static {
     /// Called once at EOF if the decoder never returned `Flow::Done`.
     fn on_eof(&mut self, out: &mut VecDeque<StreamPart>) -> Result<(), ProviderError>;
 
-    /// Called once when the stream fails before the decoder finished, so that
-    /// content it was still holding back is delivered ahead of the error.
+    /// Called once when the stream fails or is cancelled before the decoder
+    /// finished, so that content it was still holding back is delivered ahead of
+    /// the error.
     fn on_abort(&mut self, _out: &mut VecDeque<StreamPart>) {}
 }
 
@@ -1681,11 +1682,7 @@ pub(crate) fn drive_sse<D: SseDecoder>(
                 },
             };
             match step {
-                Step::Cancelled => {
-                    st.queue.clear();
-                    st.pending_err = Some(ProviderError::Cancelled);
-                    st.done = true;
-                }
+                Step::Cancelled => st.abort(ProviderError::Cancelled),
                 Step::IdleTimeout => {
                     let err = ProviderError::Network(format!(
                         "{}: no data received for {}s",
