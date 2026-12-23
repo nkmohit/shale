@@ -386,7 +386,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     Shortcut {
         section: ShortcutSection::Conversation,
         label: "Edit & Branch",
-        notes: "Loads your latest message into the composer to create a sibling branch. Press `Esc` to cancel",
+        notes: "Loads your latest message and its attachments into the composer to create a sibling branch. Press `Esc` to cancel. An unsent draft is set aside and comes back after you cancel or send",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
         actions: &[keys::<EditAndBranch>(&["cmd-e"], &["ctrl-e"])],
