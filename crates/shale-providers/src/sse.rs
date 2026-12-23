@@ -214,11 +214,19 @@ pub enum ThinkSegment {
 const OPEN_TAG: &str = "<think>";
 const CLOSE_TAG: &str = "</think>";
 
+/// Most response bytes held back while waiting for a `</think>` whose opening
+/// tag was injected by the server's chat template. A tag ending beyond this
+/// point is treated as text.
+const MAX_IMPLICIT_THINK_BYTES: usize = 64 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum ThinkState {
     /// Before the first non-whitespace content has been resolved.
     #[default]
     Leading,
+    /// No leading `<think>` was seen, but the prefix may still turn out to be
+    /// reasoning closed by a lone `</think>`. Everything so far is in `pending`.
+    ImplicitOpen,
     /// Inside the leading `<think>…</think>` block.
     Inside,
     /// Past the leading think block (either none was present, or `</think>` closed it).
@@ -234,11 +242,19 @@ enum ThinkState {
 /// in prose or code blocks (or after `</think>`) is emitted verbatim as text.
 /// Tags split across chunks are handled by holding back any partial tag prefix
 /// until the next chunk disambiguates it.
+///
+/// A splitter built with [`Self::with_implicit_open`] also recognizes
+/// `reasoning…</think>answer`, which servers without a reasoning parser stream
+/// when the chat template already contains the opening tag.
 #[derive(Debug, Default)]
 pub struct ThinkTagSplitter {
     state: ThinkState,
     pending: String,
     trim_leading: bool,
+    allow_implicit_open: bool,
+    /// Bytes of `pending` already searched for tags in `ImplicitOpen`, so that
+    /// a long buffered prefix is not searched again for every delta.
+    scanned: usize,
 }
 
 impl ThinkTagSplitter {
@@ -246,6 +262,21 @@ impl ThinkTagSplitter {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a splitter that also accepts a missing opening tag.
+    ///
+    /// The kind of a response without a leading `<think>` is unknown until its
+    /// first think tag, so its text is held back until that tag, the end of the
+    /// response, or a 64 KiB limit. Use this only for responses that are likely
+    /// to contain reasoning, because an ordinary answer does not stream while it
+    /// is held back.
+    #[must_use]
+    pub fn with_implicit_open() -> Self {
+        Self {
+            allow_implicit_open: true,
+            ..Self::default()
+        }
     }
 
     /// Returns `true` while inside an open `<think>` block.
@@ -258,6 +289,11 @@ impl ThinkTagSplitter {
     pub fn push(&mut self, input: &str, out: &mut Vec<ThinkSegment>) {
         if self.state == ThinkState::Done {
             self.emit(input, out);
+            return;
+        }
+        if self.state == ThinkState::ImplicitOpen {
+            self.pending.push_str(input);
+            self.resolve_implicit_open(false, out);
             return;
         }
         let mut buf = std::mem::take(&mut self.pending);
@@ -281,6 +317,12 @@ impl ThinkTagSplitter {
                         self.pending = rest.to_owned();
                         break;
                     }
+                    if self.allow_implicit_open {
+                        self.state = ThinkState::ImplicitOpen;
+                        self.pending = rest.to_owned();
+                        self.resolve_implicit_open(false, out);
+                        break;
+                    }
                     self.state = ThinkState::Done;
                     self.emit(rest, out);
                     break;
@@ -299,7 +341,7 @@ impl ThinkTagSplitter {
                     self.pending = keep.to_owned();
                     break;
                 }
-                ThinkState::Done => {
+                ThinkState::ImplicitOpen | ThinkState::Done => {
                     self.emit(rest, out);
                     break;
                 }
@@ -309,11 +351,68 @@ impl ThinkTagSplitter {
 
     /// Flushes any held-back partial tag as literal text of the current mode.
     pub fn finish(&mut self, out: &mut Vec<ThinkSegment>) {
+        if self.state == ThinkState::ImplicitOpen {
+            self.resolve_implicit_open(true, out);
+        }
         let pending = std::mem::take(&mut self.pending);
         if self.state == ThinkState::Leading {
             self.state = ThinkState::Done;
         }
         self.emit(&pending, out);
+    }
+
+    /// Routes the buffered prefix once its first think tag, the size limit, or
+    /// the end of the response (`at_end`) decides whether it was reasoning.
+    fn resolve_implicit_open(&mut self, at_end: bool, out: &mut Vec<ThinkSegment>) {
+        let mut from = self.scanned;
+        while !self.pending.is_char_boundary(from) {
+            from -= 1;
+        }
+        let unscanned = &self.pending[from..];
+        let close = unscanned.find(CLOSE_TAG).map(|pos| from + pos);
+        let open = unscanned.find(OPEN_TAG).map(|pos| from + pos);
+
+        let role = match (close, open) {
+            // An opening tag this late is a literal mention, so its closing tag is too.
+            (_, Some(open)) if close.is_none_or(|close| open < close) => CloseTagRole::Literal,
+            (Some(close), _) if close + CLOSE_TAG.len() <= MAX_IMPLICIT_THINK_BYTES => {
+                close_tag_role(
+                    &self.pending[..close],
+                    &self.pending[close + CLOSE_TAG.len()..],
+                    at_end,
+                )
+            }
+            (Some(_), _) => CloseTagRole::Literal,
+            (None, _) if at_end || self.pending.len() >= MAX_IMPLICIT_THINK_BYTES => {
+                CloseTagRole::Literal
+            }
+            (None, _) => {
+                // The tail may hold the start of a tag split across deltas.
+                self.scanned = self.pending.len().saturating_sub(CLOSE_TAG.len() - 1);
+                CloseTagRole::Undecided
+            }
+        };
+
+        match (role, close) {
+            (CloseTagRole::Undecided, _) => {}
+            (CloseTagRole::Delimiter, Some(close)) => {
+                let buffered = std::mem::take(&mut self.pending);
+                let reasoning = &buffered[..close];
+                if !reasoning.trim().is_empty() {
+                    self.state = ThinkState::Inside;
+                    self.trim_leading = true;
+                    self.emit(reasoning, out);
+                }
+                self.state = ThinkState::Done;
+                self.trim_leading = true;
+                self.emit(&buffered[close + CLOSE_TAG.len()..], out);
+            }
+            _ => {
+                let buffered = std::mem::take(&mut self.pending);
+                self.state = ThinkState::Done;
+                self.emit(&buffered, out);
+            }
+        }
     }
 
     fn emit(&mut self, text: &str, out: &mut Vec<ThinkSegment>) {
@@ -337,6 +436,79 @@ impl ThinkTagSplitter {
             (_, false) => out.push(ThinkSegment::Text(text.to_owned())),
         }
     }
+}
+
+/// What a `</think>` without a leading `<think>` means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseTagRole {
+    /// It ends reasoning whose opening tag was in the chat template.
+    Delimiter,
+    /// The answer mentions the tag.
+    Literal,
+    /// The next character is needed to tell.
+    Undecided,
+}
+
+/// Classifies the first `</think>` of a response from the text around it.
+///
+/// Models put the closing tag on its own line or directly after a sentence.
+/// Anything else (code, quotes, mid-sentence) reads as a mention and stays
+/// visible: showing reasoning is a smaller fault than hiding part of an answer.
+fn close_tag_role(before: &str, after: &str, at_end: bool) -> CloseTagRole {
+    let line_start = before.rfind('\n').map_or(0, |pos| pos + 1);
+    let (previous_lines, line) = before.split_at(line_start);
+
+    let in_code_span = line.matches('`').count() % 2 == 1;
+    if in_code_span || ends_inside_code_fence(previous_lines) {
+        return CloseTagRole::Literal;
+    }
+    if !line.trim().is_empty() {
+        return if line.ends_with(['.', '!', '?', '…', '。', '！', '？']) {
+            CloseTagRole::Delimiter
+        } else {
+            CloseTagRole::Literal
+        };
+    }
+    // Four spaces or a tab make an indented code block.
+    if line.starts_with("    ") || line.contains('\t') {
+        return CloseTagRole::Literal;
+    }
+    let no_reasoning = before.trim().is_empty();
+    match after.chars().next() {
+        Some('\n' | '\r') => CloseTagRole::Delimiter,
+        // "</think> is the closing tag" is prose that starts a line.
+        Some(next) if no_reasoning || next.is_whitespace() => CloseTagRole::Literal,
+        Some(_) => CloseTagRole::Delimiter,
+        None if !at_end => CloseTagRole::Undecided,
+        // A response of only `</think>` has nothing to hide.
+        None if no_reasoning => CloseTagRole::Literal,
+        None => CloseTagRole::Delimiter,
+    }
+}
+
+/// Returns `true` when `text` (whole lines) leaves a Markdown code fence open.
+fn ends_inside_code_fence(text: &str) -> bool {
+    let mut open_fence: Option<(char, usize)> = None;
+    for line in text.lines().map(str::trim) {
+        let Some(marker) = line.chars().next().filter(|c| matches!(c, '`' | '~')) else {
+            continue;
+        };
+        let info = line.trim_start_matches(marker);
+        let marker_len = line.len() - info.len();
+        match open_fence {
+            Some((open_marker, open_len)) => {
+                if marker == open_marker && marker_len >= open_len && info.is_empty() {
+                    open_fence = None;
+                }
+            }
+            // A backtick in the info string means an inline span such as ```x```.
+            None if marker_len >= 3 && !(marker == '`' && info.contains('`')) => {
+                open_fence = Some((marker, marker_len));
+            }
+            None => {}
+        }
+    }
+    open_fence.is_some()
 }
 
 /// Length of the longest proper suffix of `text` that is a prefix of `tag`.
@@ -426,7 +598,10 @@ mod tests {
     }
 
     fn split_all(chunks: &[&str]) -> (String, String) {
-        let mut s = ThinkTagSplitter::new();
+        split_with(ThinkTagSplitter::new(), chunks)
+    }
+
+    fn split_with(mut s: ThinkTagSplitter, chunks: &[&str]) -> (String, String) {
         let mut out = Vec::new();
         for c in chunks {
             s.push(c, &mut out);
@@ -534,6 +709,105 @@ mod tests {
         let (text, reasoning) = split_all(&refs);
         assert_eq!(reasoning, "Plan.\n");
         assert_eq!(text, "Use <think>example</think> in prose.");
+    }
+
+    /// Splits `full` in one delta, at every offset, and per character, with a
+    /// missing opening tag allowed, and requires the same result each time.
+    fn split_implicit(full: &str) -> (String, String) {
+        let split = |chunks: &[&str]| split_with(ThinkTagSplitter::with_implicit_open(), chunks);
+        let whole = split(&[full]);
+        for (cut, _) in full.char_indices() {
+            assert_eq!(split(&[&full[..cut], &full[cut..]]), whole, "cut={cut}");
+        }
+        let chars: Vec<String> = full.chars().map(String::from).collect();
+        let refs: Vec<&str> = chars.iter().map(String::as_str).collect();
+        assert_eq!(split(&refs), whole);
+        whole
+    }
+
+    #[test]
+    fn lone_closing_tag_routes_prefix_to_reasoning() {
+        for (full, expected_reasoning, expected_text) in [
+            (
+                "step 1\nstep 2 🤔\n</think>\n\nFinal answer",
+                "step 1\nstep 2 🤔\n",
+                "Final answer",
+            ),
+            ("\nPlan.\r\n</think>\r\n\r\nDone", "Plan.\r\n", "Done"),
+            ("reasoning...</think>answer", "reasoning...", "answer"),
+            ("Plan\n</think>answer", "Plan\n", "answer"),
+            ("Cut off\n</think>", "Cut off\n", ""),
+            ("</think>\n\nNo reasoning", "", "No reasoning"),
+            (
+                "Try `x`:\n```rust\nlet x = 1;\n```\nGood.\n</think>\n\nUse `</think>`.",
+                "Try `x`:\n```rust\nlet x = 1;\n```\nGood.\n",
+                "Use `</think>`.",
+            ),
+            // A complete leading block behaves as it does without the option.
+            ("<think>\nPlan.\n</think>\n\nDone", "Plan.\n", "Done"),
+        ] {
+            let (text, reasoning) = split_implicit(full);
+            assert_eq!(reasoning, expected_reasoning, "{full:?}");
+            assert_eq!(text, expected_text, "{full:?}");
+        }
+    }
+
+    #[test]
+    fn answers_mentioning_the_closing_tag_stay_text() {
+        for full in [
+            "Close the block with `</think>` and continue.",
+            "Close the block with </think> and continue.",
+            "The tag \"</think>\" ends it.",
+            "Example:\n```xml\nstep 1\n</think>\n```\nDone.",
+            "Example:\n~~~\nstep 1.</think>\n~~~\nDone.",
+            "1. Example:\n   ````md\n   ```\n   </think>\n   ````",
+            "Example:\n\n    </think>\n\nDone.",
+            "Stop at\n</think> when parsing.",
+            "</think> is the closing tag.",
+            "</think>",
+            "Wrap it in <think>\nstep 1\n</think>\ntags.",
+            "Plain answer, 1 < 2, ending in </thi",
+            "  \n<p>hello</p>",
+        ] {
+            let (text, reasoning) = split_implicit(full);
+            assert_eq!(text, full);
+            assert!(reasoning.is_empty(), "{full:?}");
+        }
+    }
+
+    #[test]
+    fn implicit_reasoning_buffer_is_bounded() {
+        let suffix = "\n</think>\n\nAnswer";
+        let fits = "a".repeat(MAX_IMPLICIT_THINK_BYTES - 1 - CLOSE_TAG.len());
+        let too_long = format!("{fits}a");
+        for chunk_len in [1, 7, usize::MAX] {
+            for (prefix, is_reasoning) in [(&fits, true), (&too_long, false)] {
+                let full = format!("{prefix}{suffix}");
+                let chunks: Vec<&str> = full
+                    .as_bytes()
+                    .chunks(chunk_len.min(full.len()))
+                    .map(|chunk| std::str::from_utf8(chunk).expect("ASCII"))
+                    .collect();
+                let (text, reasoning) = split_with(ThinkTagSplitter::with_implicit_open(), &chunks);
+                if is_reasoning {
+                    assert_eq!(reasoning.len(), prefix.len() + 1);
+                    assert_eq!(text, "Answer");
+                } else {
+                    assert!(reasoning.is_empty());
+                    assert_eq!(text, full);
+                }
+            }
+        }
+
+        // Once the limit is reached, text streams again without waiting for the end.
+        let mut s = ThinkTagSplitter::with_implicit_open();
+        let mut out = Vec::new();
+        s.push(&"a".repeat(MAX_IMPLICIT_THINK_BYTES - 1), &mut out);
+        assert!(out.is_empty());
+        s.push("a", &mut out);
+        s.push("b", &mut out);
+        let expected = format!("{}b", "a".repeat(MAX_IMPLICIT_THINK_BYTES));
+        assert_eq!(out, vec![ThinkSegment::Text(expected)]);
     }
 
     #[test]

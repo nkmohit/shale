@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::catalog::{
     compat_meta, emits_inline_think, is_compat_chat_model, is_openai_chat_model,
-    is_openai_reasoning_model, local_model, openai_meta,
+    is_openai_reasoning_model, local_model, openai_meta, uses_implicit_open_think,
 };
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, assistant_has_payload,
@@ -556,11 +556,9 @@ impl LlmProvider for OpenAiProvider {
         };
 
         let bytes = byte_stream(resp, self.label(), self.api_key.clone());
-        let decoder = OpenAiSseDecoder::new(
-            self.label(),
-            self.api_key.clone(),
-            should_split_inline_think(self.kind, &req.model),
-        );
+        let think =
+            inline_think_splitter(self.kind, &req.model, req.params.reasoning_effort.is_some());
+        let decoder = OpenAiSseDecoder::new(self.label(), self.api_key.clone(), think);
         Ok(drive_sse(
             bytes,
             decoder,
@@ -812,6 +810,28 @@ fn should_split_inline_think(kind: ProviderKind, model: &str) -> bool {
     emits_inline_think(model)
 }
 
+/// Selects the inline `<think>` splitter for one response, if any.
+///
+/// Accepting a `</think>` without its opening tag means holding back the start
+/// of the response, so an answer without reasoning would not stream. That is
+/// limited to responses expected to contain reasoning: known think-tag model
+/// families, or an unrecognized model (such as a custom served alias) for which
+/// the user set a reasoning effort.
+fn inline_think_splitter(
+    kind: ProviderKind,
+    model: &str,
+    reasoning_requested: bool,
+) -> Option<ThinkTagSplitter> {
+    if !should_split_inline_think(kind, model) {
+        return None;
+    }
+    Some(if uses_implicit_open_think(model, reasoning_requested) {
+        ThinkTagSplitter::with_implicit_open()
+    } else {
+        ThinkTagSplitter::new()
+    })
+}
+
 struct OpenAiSseDecoder {
     label: &'static str,
     secret: Option<SecretKey>,
@@ -823,11 +843,15 @@ struct OpenAiSseDecoder {
 }
 
 impl OpenAiSseDecoder {
-    fn new(label: &'static str, secret: Option<SecretKey>, enable_inline_think: bool) -> Self {
+    fn new(
+        label: &'static str,
+        secret: Option<SecretKey>,
+        think: Option<ThinkTagSplitter>,
+    ) -> Self {
         Self {
             label,
             secret,
-            think: enable_inline_think.then(ThinkTagSplitter::new),
+            think,
             tool_calls: ToolCallAccumulator::default(),
             last_usage: None,
             finish_reason: None,
@@ -1007,6 +1031,10 @@ impl SseDecoder for OpenAiSseDecoder {
         }
         self.finalize(out);
         Ok(())
+    }
+
+    fn on_abort(&mut self, out: &mut VecDeque<StreamPart>) {
+        self.finish_inline_think(out);
     }
 }
 
@@ -1282,6 +1310,27 @@ mod tests {
                     "{kind:?} must allow inline <think> for {model}"
                 );
             }
+        }
+
+        // A missing opening tag is accepted only where reasoning is expected,
+        // because it holds the start of the response back.
+        for (model, by_name, with_effort) in [
+            ("Qwen/Qwen3-235B-A22B-Thinking-2507", true, true),
+            ("deepseek-ai/DeepSeek-R1-0528", true, true),
+            ("qwen3:8b", true, true),
+            ("Qwen/Qwen3-Coder-30B-A3B-Instruct", false, true),
+            ("prod-reasoner", false, true),
+            ("llama3.2", false, true),
+            ("openai/gpt-5", false, false),
+            ("o3", false, false),
+            ("anthropic/claude-sonnet-4", false, false),
+        ] {
+            assert_eq!(uses_implicit_open_think(model, false), by_name, "{model}");
+            assert_eq!(
+                uses_implicit_open_think(model, true),
+                with_effort,
+                "{model}"
+            );
         }
 
         // OpenRouter: disabled for non-inline-think cloud models, including

@@ -1,7 +1,8 @@
 //! Regression wire tests for issue #128: inline `<think>` splitting must not
 //! run on standard OpenAI / non-think-tag cloud models, and when enabled for
 //! local runtimes or known think-tag reasoning models it must only match a
-//! leading `<think>` tag at the start of the response.
+//! leading `<think>` tag at the start of the response. Reasoning models may also
+//! omit that tag when the chat template injects it (issue #447).
 
 use axum::Router;
 use axum::body::Body;
@@ -12,7 +13,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use serde_json::json;
 use shale_core::ids::ConversationId;
-use shale_core::provider::{ModelParams, ProviderConfig, ProviderKind, SecretKey};
+use shale_core::provider::{ModelParams, ProviderConfig, ProviderKind, ReasoningEffort, SecretKey};
 use shale_core::tree::Message;
 use shale_providers::{ChatRequest, FinishReason, StreamPart, build_provider};
 use tokio_util::sync::CancellationToken;
@@ -63,6 +64,16 @@ async fn run_stream(
     api_key: Option<SecretKey>,
     model: &str,
 ) -> (String, String, Option<FinishReason>) {
+    run_stream_with(kind, base_url, api_key, model, ModelParams::default()).await
+}
+
+async fn run_stream_with(
+    kind: ProviderKind,
+    base_url: String,
+    api_key: Option<SecretKey>,
+    model: &str,
+    params: ModelParams,
+) -> (String, String, Option<FinishReason>) {
     let provider = build_provider(&provider_cfg(kind, base_url), api_key).expect("build provider");
     let req = ChatRequest::new(
         model,
@@ -71,7 +82,7 @@ async fn run_stream(
             None,
             "how do DeepSeek models format reasoning?",
         )],
-        ModelParams::default(),
+        params,
     );
     let mut stream = provider
         .stream_chat(req, CancellationToken::new())
@@ -290,5 +301,127 @@ async fn local_runtimes_split_leading_think_and_preserve_mid_response_think() {
         );
         assert_eq!(text, "Answer explaining <think>tags</think> in prose.");
         assert_eq!(finish, Some(FinishReason::Stop));
+    }
+}
+
+#[tokio::test]
+async fn reasoning_with_only_a_closing_think_tag_is_split() {
+    let app = Router::new()
+        .route(
+            "/implicit/chat/completions",
+            post(|| async {
+                sse_chunks(&["step 1\nst", "ep 2\n</th", "ink>", "\n\nFinal answer"])
+            }),
+        )
+        .route(
+            "/mention/chat/completions",
+            post(|| async {
+                sse_chunks(&["Example:\n```\nstep 1\n</th", "ink>\n```\nand `</think>`."])
+            }),
+        );
+    let base = spawn_mock(app).await;
+    let with_effort = ModelParams {
+        reasoning_effort: Some(ReasoningEffort::Medium),
+        ..ModelParams::default()
+    };
+
+    for (kind, model, params) in [
+        (
+            ProviderKind::OpenAiCompatible,
+            "Qwen/Qwen3-235B-A22B-Thinking-2507",
+            ModelParams::default(),
+        ),
+        (
+            ProviderKind::OpenAiCompatible,
+            "deepseek-ai/DeepSeek-R1-0528",
+            ModelParams::default(),
+        ),
+        (
+            ProviderKind::LmStudio,
+            "qwen3-4b-thinking-2507",
+            ModelParams::default(),
+        ),
+        // A custom served alias opts in through the reasoning effort setting.
+        (ProviderKind::OpenAiCompatible, "prod-reasoner", with_effort),
+    ] {
+        let (text, reasoning, finish) = run_stream_with(
+            kind,
+            format!("{base}/implicit"),
+            None,
+            model,
+            params.clone(),
+        )
+        .await;
+        assert_eq!(reasoning, "step 1\nstep 2\n", "{model}");
+        assert_eq!(text, "Final answer", "{model}");
+        assert_eq!(finish, Some(FinishReason::Stop));
+
+        let (text, reasoning, _) =
+            run_stream_with(kind, format!("{base}/mention"), None, model, params).await;
+        assert!(reasoning.is_empty(), "{model} must keep a literal </think>");
+        assert_eq!(
+            text,
+            "Example:\n```\nstep 1\n</think>\n```\nand `</think>`."
+        );
+    }
+}
+
+/// Holding text back for a possible `</think>` must not delay models that are
+/// not expected to reason, and must not lose text when the stream fails.
+#[tokio::test]
+async fn held_back_text_is_limited_to_reasoning_models_and_survives_errors() {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            let frames: Vec<Result<Bytes, std::io::Error>> = vec![
+                Ok(Bytes::from_static(
+                    b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Partial \"}}]}\n\n",
+                )),
+                Ok(Bytes::from_static(
+                    b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"}}]}\n\n",
+                )),
+                Ok(Bytes::from_static(
+                    b"data: {\"error\":{\"message\":\"overloaded\"}}\n\n",
+                )),
+            ];
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(futures::stream::iter(frames)))
+                .expect("sse response")
+        }),
+    );
+    let base = spawn_mock(app).await;
+
+    for (model, expected_parts) in [
+        ("llama3.2", vec!["Partial ", "answer"]),
+        ("qwen3-coder:30b", vec!["Partial ", "answer"]),
+        ("deepseek-r1-0528", vec!["Partial answer"]),
+    ] {
+        let provider = build_provider(
+            &provider_cfg(ProviderKind::OpenAiCompatible, format!("{base}/v1")),
+            None,
+        )
+        .expect("build provider");
+        let req = ChatRequest::new(
+            model,
+            vec![Message::user(ConversationId::new(), None, "hi")],
+            ModelParams::default(),
+        );
+        let mut stream = provider
+            .stream_chat(req, CancellationToken::new())
+            .await
+            .expect("stream chat");
+        let mut parts = Vec::new();
+        let mut failed = false;
+        while let Some(part) = stream.next().await {
+            match part {
+                Ok(StreamPart::Text(t)) => parts.push(t),
+                Ok(other) => panic!("{model}: unexpected part {other:?}"),
+                Err(_) => failed = true,
+            }
+        }
+        assert_eq!(parts, expected_parts, "{model}");
+        assert!(failed, "{model} must still report the stream error");
     }
 }

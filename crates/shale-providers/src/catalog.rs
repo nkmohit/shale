@@ -149,6 +149,28 @@ pub(crate) fn emits_inline_think(id: &str) -> bool {
     INLINE_THINK_NEEDLES.iter().any(|k| bare.contains(k)) || bare.starts_with("r1-")
 }
 
+/// Returns `true` when `id` may stream reasoning that ends in `</think>` with
+/// the opening tag left in the server's chat template (e.g. Qwen3
+/// Thinking-2507, DeepSeek-R1-0528).
+///
+/// This is [`emits_inline_think`] without the Qwen3 `Coder` and `Instruct`
+/// variants, which never reason and whose answers must not be held back.
+/// `reasoning_requested` extends it to unrecognized ids such as custom served
+/// aliases, but not to GPT, Claude and Gemini models, which never use think tags.
+pub(crate) fn uses_implicit_open_think(id: &str, reasoning_requested: bool) -> bool {
+    let bare = bare_model(id);
+    if reasoning_requested {
+        let never_uses_think_tags = ["gpt-", "chatgpt-", "claude-", "gemini-"]
+            .iter()
+            .any(|prefix| bare.starts_with(prefix))
+            || is_openai_reasoning_model(&bare);
+        return !never_uses_think_tags;
+    }
+    let is_reasoning_variant = bare.contains("think") || bare.contains("r1");
+    let is_plain_variant = bare.contains("coder") || bare.contains("instruct");
+    emits_inline_think(&bare) && (is_reasoning_variant || !is_plain_variant)
+}
+
 /// Infers metadata for OpenAI-compatible models (Together, Groq, DeepSeek,
 /// Mistral, vLLM, etc.), including non-OpenAI reasoning and vision families.
 pub(crate) fn compat_meta(id: &str) -> ModelMeta {
