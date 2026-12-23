@@ -356,7 +356,7 @@ impl Store {
     ) -> StoreResult<(bool, Vec<DeletedUsageEntry>)> {
         self.with_tx(|tx| {
             let mut stmt = tx.prepare_cached(&format!(
-                "SELECT {MESSAGE_USAGE_COLUMNS}, created_at
+                "SELECT {MESSAGE_USAGE_COLUMNS}
                  FROM messages
                  WHERE conversation_id = ?1
                    AND usage_input_tokens IS NOT NULL

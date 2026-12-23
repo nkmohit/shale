@@ -6,7 +6,8 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, Row, params};
 use shale_core::{
     ArenaColumn, CostPeriod, CostSummary, ModelCostBreakdown, ModelPricing, ProviderKind,
-    TokenUsage, estimate_cost_for_model, pricing_for_model, turn_request_count,
+    TokenUsage, estimate_cost_for_model_at, pricing_change_instants, pricing_for_model_at,
+    turn_request_count,
 };
 
 use crate::db::Store;
@@ -19,9 +20,10 @@ impl Store {
     /// Aggregates request counts, token usage, and USD cost per provider/model
     /// from the usage recorded on stored messages and arena session columns.
     ///
-    /// Cost is priced per message like [`shale_core::Message::estimated_cost_usd`];
-    /// arena columns use their recorded `cost_usd` when finite and non-negative,
-    /// falling back to [`shale_core::estimate_cost_for_model`]. Models without
+    /// Messages are priced one by one like [`shale_core::Message::estimated_cost_usd`], at
+    /// the rates in effect when they were created. Arena columns use their recorded
+    /// `cost_usd` when finite and non-negative, falling back to
+    /// [`shale_core::estimate_cost_for_model_at`] at session creation. Models without
     /// known pricing contribute tokens and increment `unpriced_requests` instead
     /// of silently counting as `$0.00`.
     pub fn compute_cost_summary(&self) -> StoreResult<CostSummary> {
@@ -57,6 +59,8 @@ impl Store {
                     else {
                         return Ok(());
                     };
+                    let created_at = DateTime::from_timestamp_micros(row.get(1)?)
+                        .unwrap_or(DateTime::<Utc>::MIN_UTC);
                     for col in columns {
                         let Some(usage) = col.usage else {
                             continue;
@@ -68,7 +72,12 @@ impl Store {
                             .cost_usd
                             .filter(|usd| usd.is_finite() && *usd >= 0.0)
                             .or_else(|| {
-                                estimate_cost_for_model(col.provider_kind, &col.model_id, &usage)
+                                estimate_cost_for_model_at(
+                                    col.provider_kind,
+                                    &col.model_id,
+                                    &usage,
+                                    created_at,
+                                )
                             });
                         record_request_cost(acc, col.provider_kind, col.model_id, usage, cost);
                     }
@@ -94,8 +103,9 @@ impl Store {
                 }
             }
 
-            let mut arena_stmt = conn
-                .prepare_cached("SELECT columns_json FROM arena_sessions WHERE created_at >= ?1")?;
+            let mut arena_stmt = conn.prepare_cached(
+                "SELECT columns_json, created_at FROM arena_sessions WHERE created_at >= ?1",
+            )?;
             let mut arena_rows = arena_stmt.query(params![cutoff_micros])?;
             while let Some(row) = arena_rows.next()? {
                 accumulate_arena_row(&mut acc, row)?;
@@ -129,7 +139,7 @@ impl Store {
 pub(super) const MESSAGE_USAGE_COLUMNS: &str = "provider_id, model_id, usage_input_tokens, \
      COALESCE(usage_output_tokens, 0), COALESCE(usage_reasoning_tokens, 0), \
      COALESCE(usage_cached_tokens, 0), COALESCE(usage_cache_creation_tokens, 0), \
-     status = 'complete', seq";
+     status = 'complete', seq, created_at";
 
 /// Provider, model, usage, and USD cost of one stored message. The cost is `None` when
 /// the model has no known price.
@@ -137,10 +147,21 @@ type PricedUsage = (ProviderKind, String, TokenUsage, Option<f64>);
 
 /// Prices stored messages one at a time, with the same result as
 /// [`shale_core::Message::estimated_cost_usd`] but without loading their content.
-#[derive(Default)]
 pub(super) struct MessagePricer {
-    /// Price lookups scan a table, so each provider/model pair is resolved once.
-    pricing: HashMap<(ProviderKind, String), Option<ModelPricing>>,
+    /// Instants at which built-in prices change, ascending.
+    price_changes: Vec<DateTime<Utc>>,
+    /// Price lookups scan a table, so each provider/model pair is resolved once per
+    /// price period. The period is the number of `price_changes` already in effect.
+    pricing: HashMap<(ProviderKind, String, usize), Option<ModelPricing>>,
+}
+
+impl Default for MessagePricer {
+    fn default() -> Self {
+        Self {
+            price_changes: pricing_change_instants(),
+            pricing: HashMap::new(),
+        }
+    }
 }
 
 impl MessagePricer {
@@ -165,11 +186,16 @@ impl MessagePricer {
             cached_tokens: tokens(5)?,
             cache_creation_tokens: tokens(6)?,
         };
-        let key = (kind, row.get::<_, String>(1)?);
+        let created_at =
+            DateTime::from_timestamp_micros(row.get(9)?).unwrap_or(DateTime::<Utc>::MIN_UTC);
+        let period = self
+            .price_changes
+            .partition_point(|change| *change <= created_at);
+        let key = (kind, row.get::<_, String>(1)?, period);
         let pricing = match self.pricing.get(&key) {
             Some(known) => *known,
             None => {
-                let looked_up = pricing_for_model(kind, &key.1);
+                let looked_up = pricing_for_model_at(kind, &key.1, created_at);
                 self.pricing.insert(key.clone(), looked_up);
                 looked_up
             }
