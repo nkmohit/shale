@@ -6,6 +6,7 @@ mod artifact_pane;
 mod composer;
 mod empty_state;
 mod inspector;
+mod mcp_context;
 pub mod overlays;
 mod quick_ask;
 pub mod rich_blocks;
@@ -36,12 +37,13 @@ use shale_core::{
     ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, Folder, FolderId, MAX_ARENA_COLUMNS,
     MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpTransport,
     MentionCategory, Message, MessageId, ModelParams, NotificationLevel, PresetId,
-    PromptBuiltinContext, PromptCategory, PromptImportMode, PromptTemplate, PromptVariable,
-    ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ShaleThemeTokens, ThemeAppearance,
+    PromptBuiltinContext, PromptCategory, PromptImportMode, PromptTemplate, ProviderConfig,
+    ProviderId, ProviderKind, ReasoningEffort, ShaleThemeTokens, ThemeAppearance,
     ToolApprovalState, ToolCallId, builtin_presets, decode_base64_utf8, encode_base64,
     parse_mention_trigger, strip_mention_trigger,
 };
 
+use self::mcp_context::{ActivePromptVarFill, FillField, FillSource};
 use crate::actions::{
     ApprovePendingTool, AttachFile, CompactActiveBranch, CopyActiveArtifact, CycleArtifactViewMode,
     CyclePaneNext, CyclePanePrev, DenyPendingTool, DismissOverlay, EditAndBranch, FocusSearch,
@@ -118,14 +120,6 @@ pub(crate) struct SidebarListSyncKey {
 }
 
 /// Root application view mounted inside the main Shale window (or standalone Quick Ask window).
-/// Active inline template variable fill session inside the Composer card.
-pub(crate) struct ActivePromptVarFill {
-    pub(crate) template: PromptTemplate,
-    pub(crate) variables: Vec<PromptVariable>,
-    pub(crate) inputs: Vec<Entity<InputState>>,
-}
-
-/// Root GPUI workspace view.
 pub struct ShaleRootView {
     pub state: ShaleUiState,
     on_command: CommandCallback,
@@ -851,8 +845,16 @@ impl ShaleRootView {
                                 this.cycle_prompt_var_focus(shift, window, cx);
                                 cx.stop_propagation();
                             }
+                            "down" | "up" if !shift => {
+                                let delta = if key == "down" { 1 } else { -1 };
+                                if this.move_fill_suggestion(delta, cx) {
+                                    cx.stop_propagation();
+                                }
+                            }
                             "enter" if !shift => {
-                                this.commit_prompt_var_fill(window, cx);
+                                if !this.accept_selected_fill_suggestion(window, cx) {
+                                    this.commit_prompt_var_fill(window, cx);
+                                }
                                 cx.stop_propagation();
                             }
                             "escape" => {
@@ -1048,6 +1050,9 @@ impl ShaleRootView {
         if matches!(event, CoreEvent::ArenaStarted { .. }) {
             self.bump_arena_entrance_generation();
         }
+        let Some(event) = self.apply_mcp_context_event(event, window, cx) else {
+            return;
+        };
         let effect = self.state.apply_core_event(event);
         if let Some(ref edit_id) = self.editing_mcp_server_id
             && !self.state.mcp_servers.iter().any(|(c, _)| c.id == *edit_id)
@@ -3147,11 +3152,18 @@ impl ShaleRootView {
 
         self.composer_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.active_prompt_vars = Some(ActivePromptVarFill {
-            template,
-            variables,
+        let fields = variables
+            .into_iter()
+            .map(|var| FillField {
+                name: var.name,
+                required: false,
+            })
+            .collect();
+        self.active_prompt_vars = Some(ActivePromptVarFill::new(
+            FillSource::Template(template),
+            fields,
             inputs,
-        });
+        ));
         cx.notify();
     }
 
@@ -3189,15 +3201,13 @@ impl ShaleRootView {
         let Some(active) = self.active_prompt_vars.take() else {
             return;
         };
-        let mut values = BTreeMap::new();
-        for (var, input) in active.variables.iter().zip(active.inputs.iter()) {
-            let val = input.read(cx).value().to_string();
-            if !val.is_empty() {
-                values.insert(var.name.clone(), val);
-            }
-        }
+        let FillSource::Template(ref template) = active.source else {
+            self.commit_mcp_fill(active, window, cx);
+            return;
+        };
+        let values = active.values(cx);
         let builtins = self.build_prompt_builtin_context(cx);
-        let rendered = active.template.render_with_context(&values, &builtins);
+        let rendered = template.render_with_context(&values, &builtins);
         self.composer_input.update(cx, |s, cx| {
             s.set_value(rendered.text, window, cx);
             s.focus(window, cx);
@@ -3288,6 +3298,7 @@ impl ShaleRootView {
                     _ => {}
                 }
             }
+            SlashMenuItem::McpPrompt(item) => self.begin_mcp_prompt(item.prompt, window, cx),
             SlashMenuItem::Prompt(tpl) => {
                 let cmd_name = tpl.command.clone();
                 self.state.prompt_library.record_use(&cmd_name);
@@ -3465,6 +3476,16 @@ impl ShaleRootView {
                     self.state.pending_url_fetches.push(url.clone());
                 }
                 self.emit_command(AppCommand::FetchUrlContext { url });
+                cx.notify();
+            }
+            MentionEntry::AttachMcpResource(resource) => {
+                self.strip_active_mention_from_composer(&val, trigger.as_ref(), window, cx);
+                self.request_mcp_resource(resource.server_id, resource.uri);
+                cx.notify();
+            }
+            MentionEntry::FillMcpResourceTemplate(template) => {
+                self.strip_active_mention_from_composer(&val, trigger.as_ref(), window, cx);
+                self.begin_mcp_resource_template(template, window, cx);
                 cx.notify();
             }
         }

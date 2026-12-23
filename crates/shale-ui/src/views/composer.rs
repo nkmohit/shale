@@ -71,6 +71,18 @@ pub(crate) fn composer_preset_pill_max_width(center_w: f32) -> f32 {
     }
 }
 
+/// Name of an MCP resource, cut so that it leaves room for its description.
+fn short_mcp_label(title: Option<&str>, name: &str) -> String {
+    const MAX_CHARS: usize = 40;
+    let label = title.unwrap_or(name);
+    if label.chars().count() <= MAX_CHARS {
+        return label.to_owned();
+    }
+    let mut short: String = label.chars().take(MAX_CHARS - 1).collect();
+    short.push('…');
+    short
+}
+
 fn format_compact_tokens(tokens: usize) -> String {
     if tokens >= 1_000_000 {
         format!("{:.1}M", tokens as f64 / 1_000_000.0)
@@ -321,7 +333,13 @@ impl ShaleRootView {
             .count();
         let attachments = &self.state.composer_attachments;
         let has_sendable = has_text || !attachments.is_empty();
-        let pending_urls = self.state.pending_url_fetches.clone();
+        let pending_fetches: Vec<String> = self
+            .state
+            .pending_url_fetches
+            .iter()
+            .chain(self.state.pending_mcp_requests.iter().map(|p| &p.label))
+            .cloned()
+            .collect();
         let preview_attachment_id = self.state.preview_attachment_id;
         let knowledge_folders = self.state.knowledge_folders.clone();
         let editing_id = self.state.editing_message_id;
@@ -344,36 +362,33 @@ impl ShaleRootView {
                 .py(px(6.))
                 .max_h(px(320.))
                 .overflow_y_scrollbar();
-            let mut rendered_prompts_hdr = false;
-            let mut rendered_commands_hdr = false;
+            let mut last_header: Option<String> = None;
 
             for (idx, item) in slash_items.iter().enumerate() {
                 let is_sel = idx == slash_selected;
-                let is_prompt = matches!(item, SlashMenuItem::Prompt(_));
-                if is_prompt && !rendered_prompts_hdr {
-                    rendered_prompts_hdr = true;
+                let header = match item {
+                    SlashMenuItem::Prompt(_) => "PROMPTS".to_owned(),
+                    SlashMenuItem::McpPrompt(item) => {
+                        format!("MCP · {}", item.server_name.to_uppercase())
+                    }
+                    SlashMenuItem::Action(_) => "COMMANDS".to_owned(),
+                };
+                if last_header.as_ref() != Some(&header) {
                     list = list.child(
                         div()
                             .px(px(12.))
-                            .pt(px(2.))
+                            .pt(if last_header.is_some() {
+                                px(6.)
+                            } else {
+                                px(2.)
+                            })
                             .pb(px(4.))
                             .text_size(px(10.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.tertiary)
-                            .child("PROMPTS"),
+                            .child(header.clone()),
                     );
-                } else if !is_prompt && !rendered_commands_hdr {
-                    rendered_commands_hdr = true;
-                    list = list.child(
-                        div()
-                            .px(px(12.))
-                            .pt(if rendered_prompts_hdr { px(6.) } else { px(2.) })
-                            .pb(px(4.))
-                            .text_size(px(10.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.tertiary)
-                            .child("COMMANDS"),
-                    );
+                    last_header = Some(header);
                 }
 
                 let (cmd_name, description, badge_label, var_count): (
@@ -395,6 +410,16 @@ impl ShaleRootView {
                         };
                         (tpl.command.clone(), desc, badge, tpl.user_variables().len())
                     }
+                    SlashMenuItem::McpPrompt(item) => (
+                        item.command.clone(),
+                        if item.prompt.description.is_empty() {
+                            item.prompt.title.clone().unwrap_or_default()
+                        } else {
+                            item.prompt.description.clone()
+                        },
+                        "MCP".to_owned(),
+                        item.prompt.arguments.len(),
+                    ),
                     SlashMenuItem::Action(cmd) => (
                         cmd.name.to_owned(),
                         cmd.description.to_owned(),
@@ -542,7 +567,7 @@ impl ShaleRootView {
                 .child(list)
         });
 
-        // Floating `@` Context Mention Popover (`@file`, `@folder`, `@knowledge`, `@url`)
+        // Floating `@` Context Mention Popover (`@file`, `@folder`, `@knowledge`, `@url`, `@mcp`)
         let mention_entries = if self.state.mention_menu_open && slash_menu.is_none() {
             self.state.mention_entries()
         } else {
@@ -559,6 +584,7 @@ impl ShaleRootView {
             Some(MentionCategory::Folder) => "@FOLDER — LOCAL KNOWLEDGE",
             Some(MentionCategory::Knowledge) => "@KNOWLEDGE — CITED PASSAGES",
             Some(MentionCategory::Url) => "@URL — FETCH WEB CONTEXT",
+            Some(MentionCategory::Mcp) => "@MCP — SERVER RESOURCES",
         };
         let show_mention_menu = self.state.mention_menu_open && slash_menu.is_none();
         let mention_menu = show_mention_menu.then(|| {
@@ -593,6 +619,7 @@ impl ShaleRootView {
                                 MentionCategory::Folder => IconName::FolderOpen,
                                 MentionCategory::Knowledge => IconName::BookOpen,
                                 MentionCategory::Url => IconName::Globe,
+                                MentionCategory::Mcp => IconName::HardDrive,
                             },
                             cat.as_prefix().to_owned(),
                             cat.description().to_owned(),
@@ -660,6 +687,25 @@ impl ShaleRootView {
                             },
                             "SSRF-validated · 512 KiB max · HTML stripped".to_owned(),
                             "Web".to_owned(),
+                        ),
+                        MentionEntry::AttachMcpResource(resource) => (
+                            IconName::HardDrive,
+                            short_mcp_label(resource.title.as_deref(), &resource.name),
+                            if resource.description.is_empty() {
+                                resource.uri.clone()
+                            } else {
+                                resource.description.clone()
+                            },
+                            self.state.mcp_server_name(&resource.server_id),
+                        ),
+                        MentionEntry::FillMcpResourceTemplate(template) => (
+                            IconName::HardDrive,
+                            format!(
+                                "{}…",
+                                short_mcp_label(template.title.as_deref(), &template.name)
+                            ),
+                            template.uri_template.clone(),
+                            self.state.mcp_server_name(&template.server_id),
                         ),
                     };
 
@@ -905,8 +951,8 @@ impl ShaleRootView {
             );
         }
 
-        // Context chips: local knowledge folder pills + pending URL pills + attached files
-        if !attachments.is_empty() || !knowledge_folders.is_empty() || !pending_urls.is_empty() {
+        // Context chips: local knowledge folder pills + pending URL and MCP pills + attached files
+        if !attachments.is_empty() || !knowledge_folders.is_empty() || !pending_fetches.is_empty() {
             let mut chip_row = h_flex().px(px(12.)).pt(px(10.)).gap(px(6.)).flex_wrap();
             for (idx, folder) in knowledge_folders.into_iter().enumerate() {
                 let enabled = folder.enabled && rag_enabled;
@@ -976,7 +1022,7 @@ impl ShaleRootView {
                             ),
                     );
             }
-            for (idx, pending_url) in pending_urls.into_iter().enumerate() {
+            for (idx, pending_url) in pending_fetches.into_iter().enumerate() {
                 let short_url: String = pending_url.chars().take(36).collect();
                 chip_row = chip_row.child(
                     h_flex()
@@ -1208,8 +1254,8 @@ impl ShaleRootView {
                 .flex_wrap()
                 .items_center()
                 .gap(px(6.));
-            for (idx, (var, input_entity)) in active_vars
-                .variables
+            for (idx, (field, input_entity)) in active_vars
+                .fields
                 .iter()
                 .zip(active_vars.inputs.iter())
                 .enumerate()
@@ -1224,14 +1270,18 @@ impl ShaleRootView {
                                 .font_family(mono.clone())
                                 .text_color(p.tertiary)
                                 .whitespace_nowrap()
-                                .child(format!("{}:", var.name)),
+                                .child(if field.required {
+                                    format!("{}*:", field.name)
+                                } else {
+                                    format!("{}:", field.name)
+                                }),
                         )
                         .child(
                             div().w(px(140.)).child(
                                 Input::new(input_entity)
                                     .id(SharedString::from(format!("prompt-var-input-{idx}")))
                                     .small()
-                                    .aria_label(format!("Template variable {}", var.name)),
+                                    .aria_label(format!("Template variable {}", field.name)),
                             ),
                         ),
                 );
@@ -1243,7 +1293,7 @@ impl ShaleRootView {
                     .test_support()
                     .aria_label(format!(
                         "Fill template variables for {}",
-                        active_vars.template.command
+                        active_vars.source.label()
                     ))
                     .w_full()
                     .px(px(10.))
@@ -1266,7 +1316,9 @@ impl ShaleRootView {
                             .text_color(p.primary)
                             .whitespace_nowrap()
                             .flex_shrink_0()
-                            .child(active_vars.template.command.clone()),
+                            .max_w(px(200.))
+                            .truncate()
+                            .child(active_vars.source.label().to_owned()),
                     )
                     .child(fields_row)
                     .child(
@@ -1294,6 +1346,48 @@ impl ShaleRootView {
                             ),
                     ),
             );
+
+            if let Some(suggestions) = &active_vars.suggestions {
+                let mut row = h_flex()
+                    .id("prompt-var-suggestions")
+                    .test_support()
+                    .aria_label("Argument suggestions")
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .gap(px(4.))
+                    .flex_wrap()
+                    .items_center()
+                    .bg(p.surface)
+                    .border_b_1()
+                    .border_color(p.border_subtle);
+                for (idx, value) in suggestions.values.iter().enumerate() {
+                    let is_sel = suggestions.selected == Some(idx);
+                    row = row.child(
+                        div()
+                            .id(SharedString::from(format!("prompt-var-suggestion-{idx}")))
+                            .test_support()
+                            .aria_label(value.clone())
+                            .cursor_pointer()
+                            .max_w(px(220.))
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(if is_sel { p.primary } else { p.border_subtle })
+                            .text_size(px(11.))
+                            .font_family(mono.clone())
+                            .text_color(if is_sel { p.primary } else { p.foreground })
+                            .hover(|s| s.bg(p.sidebar_hover))
+                            .truncate()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.accept_fill_suggestion(idx, window, cx);
+                            }))
+                            .child(value.clone()),
+                    );
+                }
+                card = card.child(row);
+            }
         }
 
         card = card

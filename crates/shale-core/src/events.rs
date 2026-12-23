@@ -3,6 +3,8 @@
 //! The UI sends [`AppCommand`] messages to the background engine and renders state
 //! updates driven exclusively by incoming [`CoreEvent`] notifications.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -10,11 +12,13 @@ use crate::analytics::{CostPeriod, CostSummary, SearchHit};
 use crate::arena::ArenaSession;
 use crate::context_budget::SpendScope;
 use crate::ids::{
-    ArenaSessionId, ConversationId, FolderId, MessageId, PresetId, ProviderId, ToolCallId,
+    ArenaSessionId, ConversationId, FolderId, McpRequestId, MessageId, PresetId, ProviderId,
+    ToolCallId,
 };
 use crate::mcp::{
     McpServerConfig, McpServerStatus, McpToolSpec, ToolCallRecord, parse_scoped_tool_key,
 };
+use crate::mcp_context::{McpCatalog, McpCompletionRef};
 use crate::preset::AssistantPreset;
 use crate::prompts::{PromptImportMode, PromptTemplate};
 use crate::provider::{
@@ -692,6 +696,32 @@ pub enum AppCommand {
     SetMcpServerEnabled { server_id: String, enabled: bool },
     /// Removes an MCP server definition.
     DeleteMcpServer { server_id: String },
+    /// Expands a prompt offered by an MCP server, emitting
+    /// [`CoreEvent::McpContextReady`] or [`CoreEvent::McpContextFailed`].
+    GetMcpPrompt {
+        request_id: McpRequestId,
+        server_id: String,
+        name: String,
+        arguments: BTreeMap<String, String>,
+    },
+    /// Reads a resource from an MCP server, emitting
+    /// [`CoreEvent::McpContextReady`] or [`CoreEvent::McpContextFailed`].
+    ReadMcpResource {
+        request_id: McpRequestId,
+        server_id: String,
+        uri: String,
+    },
+    /// Asks an MCP server for argument suggestions, emitting
+    /// [`CoreEvent::McpCompletionsReady`].
+    CompleteMcpArgument {
+        request_id: McpRequestId,
+        server_id: String,
+        reference: McpCompletionRef,
+        argument_name: String,
+        value: String,
+        /// Other arguments that already have a value.
+        context: BTreeMap<String, String>,
+    },
     /// Parses and imports a Zed theme JSON document.
     ImportZedTheme { json: String },
     /// Requests a refreshed workspace cost analytics summary for the given period.
@@ -832,6 +862,31 @@ pub enum CoreEvent {
     McpServersUpdated {
         servers: Vec<(McpServerConfig, McpServerStatus)>,
         tools: Vec<McpToolSpec>,
+    },
+    /// Prompts and resources offered by connected MCP servers updated.
+    McpCatalogUpdated { catalog: McpCatalog },
+    /// An MCP prompt or resource is ready for the composer that requested it.
+    ///
+    /// Text is already size-capped and labelled as external content.
+    McpContextReady {
+        request_id: McpRequestId,
+        /// Prompt text to insert into the composer draft.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        composer_text: Option<String>,
+        attachments: Vec<Attachment>,
+        /// Parts that could not be attached, with secret-free reasons.
+        #[serde(default)]
+        warnings: Vec<String>,
+    },
+    /// An MCP prompt or resource request failed with a secret-free message.
+    McpContextFailed {
+        request_id: McpRequestId,
+        error: String,
+    },
+    /// Suggestions for an MCP argument (empty when the server has none).
+    McpCompletionsReady {
+        request_id: McpRequestId,
+        values: Vec<String>,
     },
     /// Full-text search hits returned along with server-side query latency.
     SearchResults {

@@ -4,6 +4,7 @@
 //! after the exact [`ToolCallId`] has gone through `Pending → Approved` in the
 //! [`ApprovalGate`].
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -13,13 +14,14 @@ use shale_core::mcp::{
     REDACTED_PLACEHOLDER, redact_url,
 };
 use shale_core::{
-    ConversationId, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport, ToolCallId,
-    ToolCallOutput, ToolCallRecord,
+    ConversationId, McpCatalog, McpCompletionRef, McpServerConfig, McpServerStatus, McpToolSpec,
+    McpTransport, ToolCallId, ToolCallOutput, ToolCallRecord,
 };
 use tokio::sync::watch;
 
 use crate::approval::{ApprovalError, ApprovalGate, Decision, ToolAllowKey};
 use crate::client::{CallHealth, ClientOptions, McpClient};
+use crate::context::{McpPromptMessage, McpResourceContent};
 use crate::error::{McpError, McpResult};
 use crate::output::error_output;
 
@@ -104,6 +106,19 @@ fn scrub_server_secrets(config: &McpServerConfig, text: &str) -> String {
         }
     }
     out
+}
+
+/// Whether a failed request means the connection itself is unhealthy.
+fn health_for_error(err: &McpError) -> CallHealth {
+    match err {
+        // The server answered; it just rejected the request.
+        McpError::Rpc { .. } => CallHealth::Healthy,
+        McpError::Closed(_)
+        | McpError::Unauthorized
+        | McpError::UnsupportedVersion(_)
+        | McpError::SessionExpired => CallHealth::FatalFailure(err.to_string()),
+        _ => CallHealth::TransientFailure(err.to_string()),
+    }
 }
 
 struct ServerEntry {
@@ -455,6 +470,11 @@ impl McpManager {
                 inner.bump();
             }
         });
+        // The background prompt and resource listing may have finished before
+        // `rx` existed, in which case nothing above would announce it.
+        if client.catalog() != McpCatalog::default() {
+            self.inner.bump();
+        }
     }
 
     // ---- inspection --------------------------------------------------------
@@ -494,6 +514,52 @@ impl McpManager {
             .filter_map(ServerEntry::live_client)
             .flat_map(|c| c.tools())
             .collect()
+    }
+
+    /// Prompts and resources of every enabled, connected server.
+    #[must_use]
+    pub fn catalog(&self) -> McpCatalog {
+        let mut merged = McpCatalog::default();
+        for client in self
+            .inner
+            .servers()
+            .iter()
+            .filter(|s| s.config.enabled)
+            .filter_map(ServerEntry::live_client)
+        {
+            let catalog = client.catalog();
+            merged.prompts.extend(catalog.prompts);
+            merged.resources.extend(catalog.resources);
+            merged.resource_templates.extend(catalog.resource_templates);
+            merged
+                .completion_server_ids
+                .extend(catalog.completion_server_ids);
+        }
+        merged
+    }
+
+    /// Configured display name of a server, falling back to its id.
+    #[must_use]
+    pub fn server_label(&self, server_id: &str) -> String {
+        self.inner
+            .servers()
+            .iter()
+            .find(|s| s.config.id == server_id)
+            .map(|s| s.config.name.clone())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| server_id.to_owned())
+    }
+
+    /// Error text with the server's configured credentials removed, safe for
+    /// UI state and events.
+    #[must_use]
+    pub fn describe_error(&self, server_id: &str, err: &McpError) -> String {
+        let text = err.to_string();
+        self.inner
+            .servers()
+            .iter()
+            .find(|s| s.config.id == server_id)
+            .map_or_else(|| text.clone(), |s| scrub_server_secrets(&s.config, &text))
     }
 
     /// Recent diagnostics (e.g. stderr tail) for a server.
@@ -589,6 +655,72 @@ impl McpManager {
                 Err(err)
             }
         }
+    }
+
+    // ---- prompts and resources ---------------------------------------------
+    //
+    // These are only sent for an explicit user action in the composer, never for
+    // a model request, so they do not go through the tool approval gate.
+
+    fn enabled_client(&self, server_id: &str) -> McpResult<Arc<McpClient>> {
+        self.inner
+            .servers()
+            .iter()
+            .find(|s| s.config.id == server_id && s.config.enabled)
+            .and_then(ServerEntry::live_client)
+            .cloned()
+            .ok_or_else(|| McpError::NotConnected(server_id.to_owned()))
+    }
+
+    async fn record_result<T>(&self, server_id: &str, result: &McpResult<T>) {
+        let health = result
+            .as_ref()
+            .map_or_else(health_for_error, |_| CallHealth::Healthy);
+        self.record_health(server_id, health).await;
+    }
+
+    /// Expands a prompt the user picked.
+    pub async fn get_prompt(
+        &self,
+        server_id: &str,
+        name: &str,
+        arguments: &BTreeMap<String, String>,
+    ) -> McpResult<Vec<McpPromptMessage>> {
+        let client = self.enabled_client(server_id)?;
+        let timeout = self.call_timeout_for_server(server_id);
+        let result = client.get_prompt(name, arguments, timeout).await;
+        self.record_result(server_id, &result).await;
+        result
+    }
+
+    /// Reads a resource the user picked.
+    pub async fn read_resource(
+        &self,
+        server_id: &str,
+        uri: &str,
+    ) -> McpResult<Vec<McpResourceContent>> {
+        let client = self.enabled_client(server_id)?;
+        let timeout = self.call_timeout_for_server(server_id);
+        let result = client.read_resource(uri, timeout).await;
+        self.record_result(server_id, &result).await;
+        result
+    }
+
+    /// Fetches suggestions for an argument the user is typing.
+    ///
+    /// Failures do not count against the server's health: suggestions are
+    /// optional and requested as often as the user pauses typing.
+    pub async fn complete_argument(
+        &self,
+        server_id: &str,
+        reference: &McpCompletionRef,
+        argument_name: &str,
+        value: &str,
+        context: &BTreeMap<String, String>,
+    ) -> McpResult<Vec<String>> {
+        self.enabled_client(server_id)?
+            .complete_argument(reference, argument_name, value, context)
+            .await
     }
 
     // ---- server-scoped always-allow policy --------------------------------

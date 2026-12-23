@@ -2,13 +2,15 @@
 //!
 //! * [`jsonrpc`] — explicit JSON-RPC 2.0 message classification and builders.
 //! * [`stdio`] / [`http`] — the two transports behind the [`Transport`] trait.
-//! * [`McpClient`] — handshake, paginated tool discovery, `tools/call`.
+//! * [`McpClient`] — handshake, paginated tool, prompt and resource discovery,
+//!   `tools/call`, `prompts/get`, `resources/read` and `completion/complete`.
 //! * [`McpManager`] + [`approval`] — multi-server management and the explicit
 //!   approval gate: a tool call is executed only after the exact
 //!   [`shale_core::ToolCallId`] transitions `Pending → Approved`.
 
 pub mod approval;
 pub mod client;
+pub mod context;
 pub mod error;
 pub mod http;
 pub mod jsonrpc;
@@ -22,6 +24,9 @@ pub use approval::{ApprovalError, ApprovalGate, MAX_ARGUMENT_BYTES, MAX_ARGUMENT
 pub use client::{
     ClientOptions, DEFAULT_LIST_CHANGED_DEBOUNCE, McpClient, PROTOCOL_VERSION,
     SUPPORTED_PROTOCOL_VERSIONS,
+};
+pub use context::{
+    McpPromptContent, McpPromptMessage, McpPromptRole, McpResourceBody, McpResourceContent,
 };
 pub use error::{McpError, McpResult};
 pub use jsonrpc::{MAX_BATCH_SIZE, MAX_JSON_DEPTH, exceeds_json_depth};

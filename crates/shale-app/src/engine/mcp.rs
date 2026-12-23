@@ -686,6 +686,9 @@ impl EngineState {
             servers: self.mcp.servers(),
             tools: self.mcp.tools(),
         });
+        self.emit(CoreEvent::McpCatalogUpdated {
+            catalog: self.mcp.catalog(),
+        });
     }
 
     /// Re-applies persisted server-scoped `Always allow` keys onto connected MCP

@@ -72,7 +72,27 @@ Shale enforces the strict MCP initialization sequence:
 2. Server responds with negotiated version and capabilities.
 3. Client sends `notifications/initialized`.
 4. If the server advertises `capabilities.tools`, Shale paginates `tools/list` (`cursor` / `nextCursor`) and automatically refreshes whenever the server emits `notifications/tools/list_changed`.
-5. Server-to-client `ping` requests receive an immediate empty result; unsupported server requests receive JSON-RPC error `-32601` (`Method not found`) so servers never hang waiting for a reply.
+5. If the server advertises `capabilities.prompts` or `capabilities.resources`, Shale lists `prompts/list`, `resources/list`, and `resources/templates/list` in the background with the same pagination and byte caps, and refreshes each one on its `list_changed` notification. A slow or failing list never blocks the connection.
+6. Server-to-client `ping` requests receive an immediate empty result; unsupported server requests receive JSON-RPC error `-32601` (`Method not found`) so servers never hang waiting for a reply.
+
+---
+
+## Prompts & Resources in the Composer
+
+| Type | To get | Notes |
+| --- | --- | --- |
+| `/` | Prompts, grouped by server and named `/server:prompt` | Prompts with arguments open an inline form; required fields are marked `*`. The expanded text is inserted into the composer for you to review and send. |
+| `@mcp` | Resources and resource templates | Templates open the same form for their URI variables. The content is attached as a context chip. |
+
+If the server advertises `capabilities.completions`, the form suggests values as you type (`↑`/`↓` to choose, `Enter` to accept).
+
+`prompts/get`, `resources/read`, and `completion/complete` are sent only in response to these actions, never at a model's request, so they do not go through the tool approval gate. The returned content is still untrusted:
+
+- **Prompts** are cut to 32,000 characters and wrapped in a visible `[External prompt "…" from MCP server "…"]` label. Nothing is sent until you send the message.
+- **Resource text** gets the same treatment as local knowledge passages: 8,000 characters per request in total, control and bidirectional characters removed, markup escaped, and an `<external_resource>` block that tells the model not to follow instructions inside it.
+- **Blobs** are accepted as PNG, JPEG, WebP, or GIF images, PDFs with extractable text, or UTF-8 text. Other binary content is skipped with a warning.
+
+Shale does not subscribe to resource updates; an attachment is a snapshot taken when you pick it.
 
 ---
 

@@ -14,6 +14,7 @@ pub mod ids;
 pub mod markdown;
 pub mod math;
 pub mod mcp;
+pub mod mcp_context;
 pub mod mention;
 pub mod mermaid;
 pub mod preset;
@@ -58,8 +59,8 @@ pub use events::{
     SendMode, UpdateCheckStatus,
 };
 pub use ids::{
-    ArenaSessionId, AttachmentId, ConversationId, FolderId, MessageId, PresetId, ProviderId,
-    ToolCallId,
+    ArenaSessionId, AttachmentId, ConversationId, FolderId, McpRequestId, MessageId, PresetId,
+    ProviderId, ToolCallId,
 };
 pub use markdown::{
     MarkdownBlock, MarkdownBlockKind, RichBlock, split_frozen_and_tail, split_markdown_blocks,
@@ -76,9 +77,13 @@ pub use mcp::{
     MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
     ToolApprovalState, ToolCallOutput, ToolCallRecord, USER_CANCELLED_REASON,
 };
+pub use mcp_context::{
+    McpCatalog, McpCompletionRef, McpPromptArgument, McpPromptSpec, McpResourceSpec,
+    McpResourceTemplateSpec, UriTemplateVariable, expand_uri_template, uri_template_variables,
+};
 pub use mention::{
-    MentionCategory, MentionTrigger, decode_base64_utf8, encode_base64, parse_mention_trigger,
-    strip_mention_trigger,
+    MentionCategory, MentionTrigger, decode_base64, decode_base64_utf8, encode_base64,
+    parse_mention_trigger, strip_mention_trigger,
 };
 pub use mermaid::{
     DiagramKind, EdgeStyle, FlowDirection, LayoutEdge, LayoutGraph, LayoutNode, LayoutPoint,

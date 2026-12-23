@@ -22,6 +22,50 @@ pub const MAX_NOTIFICATION_METHOD_BYTES: usize = 256;
 pub const MAX_NOTIFICATION_PARAMS_BYTES: usize = 16 * 1024;
 
 pub(crate) const TOOLS_LIST_CHANGED_METHOD: &str = "notifications/tools/list_changed";
+pub(crate) const PROMPTS_LIST_CHANGED_METHOD: &str = "notifications/prompts/list_changed";
+pub(crate) const RESOURCES_LIST_CHANGED_METHOD: &str = "notifications/resources/list_changed";
+
+/// Number of `list_changed` notifications seen for each list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ListChangedCounts {
+    tools: u64,
+    prompts: u64,
+    resources: u64,
+}
+
+impl ListChangedCounts {
+    fn slot_mut(&mut self, method: &str) -> Option<&mut u64> {
+        match method {
+            TOOLS_LIST_CHANGED_METHOD => Some(&mut self.tools),
+            PROMPTS_LIST_CHANGED_METHOD => Some(&mut self.prompts),
+            RESOURCES_LIST_CHANGED_METHOD => Some(&mut self.resources),
+            _ => None,
+        }
+    }
+
+    /// Marks one list that differs from `current` as seen, returning its method.
+    fn take_next_change(&mut self, current: Self) -> Option<&'static str> {
+        for (seen, now, method) in [
+            (&mut self.tools, current.tools, TOOLS_LIST_CHANGED_METHOD),
+            (
+                &mut self.prompts,
+                current.prompts,
+                PROMPTS_LIST_CHANGED_METHOD,
+            ),
+            (
+                &mut self.resources,
+                current.resources,
+                RESOURCES_LIST_CHANGED_METHOD,
+            ),
+        ] {
+            if *seen != now {
+                *seen = now;
+                return Some(method);
+            }
+        }
+        None
+    }
+}
 
 /// Asynchronous events surfaced by a transport outside of request/response.
 #[derive(Debug, Clone, PartialEq)]
@@ -79,7 +123,8 @@ pub(crate) fn json_exceeds_bytes(value: &Value, limit: usize) -> bool {
 ///   are dropped and counted rather than growing memory without bound.
 /// * Notification `params` larger than [`MAX_NOTIFICATION_PARAMS_BYTES`] are
 ///   stripped before queueing, and overly long method names are dropped.
-/// * `notifications/tools/list_changed` is coalesced out-of-band so bursts
+/// * Tool, prompt, and resource `list_changed` notifications are coalesced
+///   out-of-band so bursts
 ///   occupy O(1) memory and cannot be starved by other notification floods.
 /// * [`TransportEvent::Closed`] is delivered out-of-band and is never dropped
 ///   or delayed behind queued notifications.
@@ -87,7 +132,7 @@ pub(crate) fn json_exceeds_bytes(value: &Value, limit: usize) -> bool {
 pub struct TransportEventSender {
     notifications: mpsc::Sender<TransportEvent>,
     closed: watch::Sender<Option<String>>,
-    tools_list_changed: watch::Sender<u64>,
+    list_changed: watch::Sender<ListChangedCounts>,
     stats: Arc<TransportEventStats>,
 }
 
@@ -96,9 +141,9 @@ pub struct TransportEventSender {
 pub struct TransportEventReceiver {
     notifications: mpsc::Receiver<TransportEvent>,
     closed: watch::Receiver<Option<String>>,
-    tools_list_changed: watch::Receiver<u64>,
+    list_changed: watch::Receiver<ListChangedCounts>,
     closed_emitted: bool,
-    last_list_changed_seen: u64,
+    list_changed_seen: ListChangedCounts,
     stats: Arc<TransportEventStats>,
 }
 
@@ -108,21 +153,21 @@ pub struct TransportEventReceiver {
 pub fn transport_event_channel(capacity: usize) -> (TransportEventSender, TransportEventReceiver) {
     let (notifications_tx, notifications_rx) = mpsc::channel(capacity.max(1));
     let (closed_tx, closed_rx) = watch::channel(None);
-    let (tools_list_changed_tx, tools_list_changed_rx) = watch::channel(0u64);
+    let (list_changed_tx, list_changed_rx) = watch::channel(ListChangedCounts::default());
     let stats = Arc::new(TransportEventStats::default());
     (
         TransportEventSender {
             notifications: notifications_tx,
             closed: closed_tx,
-            tools_list_changed: tools_list_changed_tx,
+            list_changed: list_changed_tx,
             stats: Arc::clone(&stats),
         },
         TransportEventReceiver {
             notifications: notifications_rx,
             closed: closed_rx,
-            tools_list_changed: tools_list_changed_rx,
+            list_changed: list_changed_rx,
             closed_emitted: false,
-            last_list_changed_seen: 0,
+            list_changed_seen: ListChangedCounts::default(),
             stats,
         },
     )
@@ -140,7 +185,7 @@ impl TransportEventSender {
     }
 
     /// Sends a server notification, applying size bounds, coalescing for
-    /// `notifications/tools/list_changed`, and drop-on-full backpressure.
+    /// `list_changed` notifications, and drop-on-full backpressure.
     pub fn send_notification(&self, method: String, params: Option<Value>) {
         if method.len() > MAX_NOTIFICATION_METHOD_BYTES {
             let dropped = self
@@ -162,8 +207,17 @@ impl TransportEventSender {
             self.stats
                 .coalesced_tools_list_changed
                 .fetch_add(1, Ordering::Relaxed);
-            self.tools_list_changed
-                .send_modify(|v| *v = v.wrapping_add(1));
+        }
+        let coalesced =
+            self.list_changed
+                .send_if_modified(|counts| match counts.slot_mut(&method) {
+                    Some(count) => {
+                        *count = count.wrapping_add(1);
+                        true
+                    }
+                    None => false,
+                });
+        if coalesced {
             return;
         }
         let params = match params {
@@ -266,11 +320,13 @@ impl TransportEventReceiver {
             if let Some(reason) = self.try_take_closed() {
                 return Some(TransportEvent::Closed(reason));
             }
-            let current_list_changed = *self.tools_list_changed.borrow_and_update();
-            if current_list_changed != self.last_list_changed_seen {
-                self.last_list_changed_seen = current_list_changed;
+            let current_list_changed = *self.list_changed.borrow_and_update();
+            if let Some(method) = self
+                .list_changed_seen
+                .take_next_change(current_list_changed)
+            {
                 return Some(TransportEvent::Notification {
-                    method: TOOLS_LIST_CHANGED_METHOD.to_owned(),
+                    method: method.to_owned(),
                     params: None,
                 });
             }
@@ -285,7 +341,7 @@ impl TransportEventReceiver {
                         closed_open = false;
                     }
                 }
-                res = self.tools_list_changed.changed(), if list_changed_open => {
+                res = self.list_changed.changed(), if list_changed_open => {
                     if res.is_err() {
                         list_changed_open = false;
                     }

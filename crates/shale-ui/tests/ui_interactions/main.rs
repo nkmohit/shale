@@ -38,6 +38,7 @@ mod composer;
 mod cost_and_inspector;
 mod helpers;
 mod layout_and_chrome;
+mod mcp_context;
 mod overlays;
 mod quick_ask;
 mod quick_ask_models;
