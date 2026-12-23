@@ -5,11 +5,12 @@
 //! a program and an `smb:` or UNC link sends credentials to its host. Views of untrusted
 //! Markdown must therefore come from [`model_markdown`], which opens web and mail links only.
 //! It opens one without a question only if the link text is plain words or names exactly the
-//! host that opens; whatever the check does not recognize asks. A site that the user agreed to
-//! open is not asked about again until Shale closes. `clippy.toml` rejects direct `TextView`
+//! host that opens; whatever the check does not recognize asks. An approval is remembered until
+//! Shale closes, but only for the same origin, and only for texts that Shale cannot judge. A
+//! text that may show another address asks every time. `clippy.toml` rejects direct `TextView`
 //! constructors so that a new call site cannot skip this.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv6Addr;
 use std::ops::Range;
 use std::sync::LazyLock;
@@ -21,12 +22,20 @@ use gpui_kit::{
 };
 use markdown::ParseOptions;
 use markdown::mdast::{Node, Text};
-use url::Url;
+use url::{Origin, Url};
 
 use crate::theme::text_tooltip;
 
 /// Longest destination shown in a tooltip or dialog, in characters.
 const MAX_SHOWN_URL_CHARS: usize = 300;
+
+/// Longest message whose links are checked, in bytes. The check parses the message on the UI
+/// thread, so links in longer ones ask instead.
+const MAX_CHECKED_SOURCE_BYTES: usize = 256 * 1024;
+
+/// Most characters that may be markup in a message whose links are checked. The time that the
+/// `markdown` crate needs grows with the square of the number of links and similar elements.
+const MAX_CHECKED_MARKERS: usize = 4_000;
 
 /// Stands in extracted text for content that is drawn, but whose look is unknown here, such as
 /// an image. It is no plain text, so a link that holds or touches it asks.
@@ -62,12 +71,23 @@ static TOP_LEVEL_DOMAINS: LazyLock<HashSet<&str>> = LazyLock::new(|| {
         .collect()
 });
 
-/// Hosts of web links that the user agreed to open. Kept in memory only, so that the question
-/// comes back after a restart.
-#[derive(Default)]
-struct ApprovedHosts(HashSet<String>);
+/// All endings of host names by their [`skeleton`], so that a look-alike is found without a
+/// comparison with every ending.
+static ENDINGS_BY_SKELETON: LazyLock<HashMap<String, Vec<&str>>> = LazyLock::new(|| {
+    let mut endings: HashMap<String, Vec<&str>> = HashMap::new();
+    for ending in TOP_LEVEL_DOMAINS.iter().chain(LOCAL_ENDINGS) {
+        endings.entry(skeleton(ending)).or_default().push(ending);
+    }
+    endings
+});
 
-impl Global for ApprovedHosts {}
+/// Origins (scheme, host and port) of web links that the user agreed to open although Shale
+/// could not judge their text. Kept in memory only, so that the question comes back after a
+/// restart.
+#[derive(Default)]
+struct ApprovedOrigins(HashSet<Origin>);
+
+impl Global for ApprovedOrigins {}
 
 /// What to do with a clicked link.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,11 +100,23 @@ enum LinkDecision {
         target: String,
         /// Normalized URL.
         url: String,
-        /// Whether agreeing once is enough for other links to the same `target`.
-        can_remember: bool,
+        /// Set if agreeing once is enough for links to this origin whose text is just as
+        /// [`Unfamiliar`](LabelVerdict::Unfamiliar).
+        remember_as: Option<Origin>,
     },
     /// Never open it.
     Block,
+}
+
+/// What the text of a web link says about where the link goes, from harmless to risky.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LabelVerdict {
+    /// Plain words, or exactly the host that opens.
+    Honest,
+    /// Shows no address, but holds writing that Shale does not know well enough to be sure.
+    Unfamiliar,
+    /// Shows, or may show, another address.
+    Misleading,
 }
 
 /// Creates a view of untrusted Markdown whose links are safe to click.
@@ -130,23 +162,23 @@ fn follow_link(raw_url: &str, source: &str, window: &mut Window, cx: &mut App) {
         LinkDecision::Confirm {
             target,
             url,
-            can_remember: true,
-        } if cx
-            .try_global::<ApprovedHosts>()
-            .is_some_and(|approved| approved.0.contains(&target)) =>
-        {
-            cx.open_url(&url);
-        }
-        LinkDecision::Confirm {
-            target,
-            url,
-            can_remember,
+            remember_as,
         } => {
-            let note = if can_remember {
-                "\n\nIf you open it, Shale will not ask about this site again until you quit."
-            } else {
-                ""
-            };
+            if let Some(origin) = &remember_as
+                && cx
+                    .try_global::<ApprovedOrigins>()
+                    .is_some_and(|approved| approved.0.contains(origin))
+            {
+                cx.open_url(&url);
+                return;
+            }
+            let note = remember_as.as_ref().map_or_else(String::new, |origin| {
+                format!(
+                    "\n\nIf you open it, Shale will ask less about links to {} until you quit. It \
+                     still asks when the text of a link may show another address.",
+                    printable(&origin.ascii_serialization())
+                )
+            });
             let answer = window.prompt(
                 PromptLevel::Warning,
                 &format!("Open a link to {target}?"),
@@ -163,8 +195,8 @@ fn follow_link(raw_url: &str, source: &str, window: &mut Window, cx: &mut App) {
             cx.spawn(async move |cx| {
                 if answer.await == Ok(0) {
                     cx.update(|cx| {
-                        if can_remember {
-                            cx.default_global::<ApprovedHosts>().0.insert(target);
+                        if let Some(origin) = remember_as {
+                            cx.default_global::<ApprovedOrigins>().0.insert(origin);
                         }
                         cx.open_url(&url);
                     });
@@ -196,16 +228,22 @@ fn decide(raw_url: &str, source: &str) -> LinkDecision {
         return LinkDecision::Block;
     };
     let labels = link_labels(source, raw_url);
-    let (target, trusted, can_remember) = match url.scheme() {
+    let (target, verdict) = match url.scheme() {
         "http" | "https" => {
             let Some(host) = url.host_str() else {
                 return LinkDecision::Block;
             };
             // `https://github.com@evil.example/` reads like a link to github.com.
             let has_user_info = !url.username().is_empty() || url.password().is_some();
-            let honest = labels
-                .is_some_and(|labels| labels.iter().all(|label| is_honest_web_label(label, host)));
-            (host.to_owned(), honest && !has_user_info, !has_user_info)
+            let verdict = match labels {
+                Some(labels) if !has_user_info => labels
+                    .iter()
+                    .map(|label| judge_web_label(label, host))
+                    .max()
+                    .unwrap_or(LabelVerdict::Misleading),
+                _ => LabelVerdict::Misleading,
+            };
+            (host.to_owned(), verdict)
         }
         "mailto" => {
             // A query can add recipients, text and, in some mail programs, attachments.
@@ -215,27 +253,34 @@ fn decide(raw_url: &str, source: &str) -> LinkDecision {
                         .iter()
                         .all(|label| trim_punctuation(label).eq_ignore_ascii_case(url.path()))
                 });
-            (printable(url.path()), honest, false)
+            let verdict = if honest {
+                LabelVerdict::Honest
+            } else {
+                LabelVerdict::Misleading
+            };
+            (printable(url.path()), verdict)
         }
         _ => return LinkDecision::Block,
     };
-    let url = String::from(url);
-    if trusted {
-        LinkDecision::Open(url)
-    } else {
-        LinkDecision::Confirm {
-            target,
-            url,
-            can_remember,
-        }
+    if verdict == LabelVerdict::Honest {
+        return LinkDecision::Open(url.into());
+    }
+    LinkDecision::Confirm {
+        target,
+        remember_as: (verdict == LabelVerdict::Unfamiliar).then(|| url.origin()),
+        url: url.into(),
     }
 }
 
 /// The visible texts of all links to `raw_url` in `source`, each with the text that touches it.
 ///
 /// Returns `None` when the text of a link to it may be missing from the list: for raw HTML
-/// links, and links between double dollar signs, which the parser takes for math.
+/// links, and links between double dollar signs, which the parser takes for math. Also returns
+/// `None` for a `source` that would take too long to check.
 fn link_labels(source: &str, raw_url: &str) -> Option<Vec<String>> {
+    if !is_quick_to_check(source) {
+        return None;
+    }
     // The same constructs that gpui-kit parses with, so that both see the same links.
     let mut options = ParseOptions::gfm();
     options.constructs.math_text = true;
@@ -245,16 +290,31 @@ fn link_labels(source: &str, raw_url: &str) -> Option<Vec<String>> {
     options.constructs.math_flow = false;
     replace_inline_math(&mut root, source, &options);
 
-    let mut identifiers = Vec::new();
+    let mut identifiers = HashSet::new();
     collect_definitions(&root, raw_url, &mut identifiers);
     let is_match = |node: &Node| match node {
         Node::Link(link) => link.url == raw_url,
-        Node::LinkReference(link) => identifiers.contains(&link.identifier.as_str()),
+        Node::LinkReference(link) => identifiers.contains(link.identifier.as_str()),
         _ => false,
     };
     let mut labels = Vec::new();
     collect_labels(&root, &is_match, &mut labels)?;
     (!labels.is_empty()).then_some(labels)
+}
+
+/// Whether the check of `source` cannot hold up the window. This may only count, not parse.
+fn is_quick_to_check(source: &str) -> bool {
+    // What starts or ends links, emphasis, code, math, HTML, table cells, lines and bare URLs.
+    const MARKERS: &[u8] = b"[]*_~`<>$!&\\|:@\r\n";
+    let bytes = source.as_bytes();
+    bytes.len() <= MAX_CHECKED_SOURCE_BYTES && {
+        let markers = bytes.iter().filter(|byte| MARKERS.contains(byte)).count();
+        let bare_hosts = bytes
+            .windows(4)
+            .filter(|window| window.eq_ignore_ascii_case(b"www."))
+            .count();
+        markers + bare_hosts <= MAX_CHECKED_MARKERS
+    }
 }
 
 /// Replaces inline math by what gpui-kit draws for it. "$5 and $10" parses as math, so gpui-kit
@@ -263,23 +323,20 @@ fn replace_inline_math(node: &mut Node, source: &str, prose: &ParseOptions) {
     let Some(children) = node.children_mut() else {
         return;
     };
-    let mut index = 0;
-    while index < children.len() {
-        let drawn = match &children[index] {
+    // Builds a new list, because inserting into a long one moves everything behind it each time.
+    for mut child in std::mem::take(children) {
+        let literal = match &child {
             Node::InlineMath(math) => math
                 .position
                 .as_ref()
-                .and_then(|position| source.get(position.start.offset..position.end.offset))
-                .map(|literal| parse_as_prose(literal, prose)),
+                .and_then(|position| source.get(position.start.offset..position.end.offset)),
             _ => None,
         };
-        if let Some(drawn) = drawn {
-            let count = drawn.len();
-            children.splice(index..=index, drawn);
-            index += count;
+        if let Some(literal) = literal {
+            children.extend(parse_as_prose(literal, prose));
         } else {
-            replace_inline_math(&mut children[index], source, prose);
-            index += 1;
+            replace_inline_math(&mut child, source, prose);
+            children.push(child);
         }
     }
 }
@@ -301,11 +358,11 @@ fn parse_as_prose(literal: &str, prose: &ParseOptions) -> Vec<Node> {
 }
 
 /// Collects the identifiers of the reference definitions that point to `raw_url`.
-fn collect_definitions<'a>(node: &'a Node, raw_url: &str, identifiers: &mut Vec<&'a str>) {
+fn collect_definitions<'a>(node: &'a Node, raw_url: &str, identifiers: &mut HashSet<&'a str>) {
     if let Node::Definition(definition) = node
         && definition.url == raw_url
     {
-        identifiers.push(&definition.identifier);
+        identifiers.insert(&definition.identifier);
     }
     for child in node.children().into_iter().flatten() {
         collect_definitions(child, raw_url, identifiers);
@@ -322,7 +379,7 @@ fn collect_labels(
         Node::Paragraph(_) | Node::Heading(_) | Node::TableCell(_) => {
             let mut line = InlineText::default();
             line.append(node, is_match)?;
-            labels.extend(line.links.iter().map(|link| line.touching(link).to_owned()));
+            labels.extend(line.link_labels());
             return Some(());
         }
         Node::Html(html) if holds_html_link(&html.value) => return None,
@@ -386,16 +443,32 @@ impl InlineText {
         Some(())
     }
 
-    /// The text of `link` and what touches it on both sides, up to the next space: a reader
-    /// cannot see where one of two touching links ends.
-    fn touching(&self, link: &Range<usize>) -> &str {
-        let start = self.text[..link.start]
-            .rfind(is_word_separator)
-            .map_or(0, |index| index + 1);
-        let end = self.text[link.end..]
-            .find(is_word_separator)
-            .map_or(self.text.len(), |index| link.end + index);
-        &self.text[start..end]
+    /// The text of each matching link and what touches it on both sides, up to the next space:
+    /// a reader cannot see where one of two touching links ends.
+    ///
+    /// Links that touch share one entry, so that a long row of them is not copied and checked
+    /// once per link.
+    fn link_labels(&self) -> Vec<String> {
+        let mut labels = Vec::new();
+        let mut covered_until = 0;
+        // Links cannot be nested, so they are in the order of the text.
+        for link in &self.links {
+            let (before, after) = (&self.text[..link.start], &self.text[link.end..]);
+            // A link without text that touches nothing has an empty label, which must ask.
+            let is_isolated = link.is_empty()
+                && before.chars().next_back().is_none_or(is_word_separator)
+                && after.chars().next().is_none_or(is_word_separator);
+            if !labels.is_empty() && link.end <= covered_until && !is_isolated {
+                continue;
+            }
+            let start = before.rfind(is_word_separator).map_or(0, |index| index + 1);
+            let end = after
+                .find(is_word_separator)
+                .map_or(self.text.len(), |index| link.end + index);
+            labels.push(self.text[start..end].to_owned());
+            covered_until = end;
+        }
+        labels
     }
 }
 
@@ -412,26 +485,70 @@ fn is_word_separator(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r')
 }
 
-/// Whether a link with this text may open `host` without a question: each word is either plain
-/// or names exactly this host.
-fn is_honest_web_label(label: &str, host: &str) -> bool {
-    let mut words = label
-        .split(is_word_separator)
-        .filter(|word| !word.is_empty())
-        .peekable();
+/// Judges the text of a link that opens `host`, by its most risky word.
+fn judge_web_label(label: &str, host: &str) -> LabelVerdict {
     // Mixed reading directions can draw words in another order than they are checked in.
     let is_mixed_direction = label
         .chars()
         .any(|c| script_of(c) == Some(Script::RightToLeft))
         && label.contains(|c: char| c.is_ascii_alphanumeric());
-    words.peek().is_some()
-        && !is_mixed_direction
-        && words.all(|word| {
-            is_plain_word(word)
-                || host_written_in(word).is_some_and(|named| {
-                    named.eq_ignore_ascii_case(host) && !named.split('.').any(hides_i_or_l)
-                })
+    if is_mixed_direction {
+        return LabelVerdict::Misleading;
+    }
+    label
+        .split(is_word_separator)
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            if is_plain_word(word) || names_host(word, host) {
+                return LabelVerdict::Honest;
+            }
+            // Only around a word without dots: anywhere else, a symbol can pose as a dot, a slash
+            // or the last letter of a host.
+            let inner = trim_punctuation(word.trim_matches(is_unfamiliar_symbol));
+            if (is_plain_word(inner) && !inner.contains(DOTS))
+                || inner.chars().all(is_unfamiliar_letter)
+            {
+                LabelVerdict::Unfamiliar
+            } else {
+                LabelVerdict::Misleading
+            }
         })
+        .max()
+        .unwrap_or(LabelVerdict::Misleading)
+}
+
+/// Whether `word` names exactly `host`, without letters that disguise it.
+fn names_host(word: &str, host: &str) -> bool {
+    host_written_in(word).is_some_and(|named| {
+        named.eq_ignore_ascii_case(host) && !named.split('.').any(hides_i_or_l)
+    })
+}
+
+/// Emoji, and quotation marks and the like of other languages. They are drawn as what they are,
+/// which cannot be said of every symbol. Emoji that show letters are not in these ranges.
+fn is_unfamiliar_symbol(c: char) -> bool {
+    matches!(
+        c,
+        '«' | '»' | '¿' | '„' | '《' | '》' | '「' | '」' | '『' | '』' | '【' | '】'
+            | '✅' | '✨' | '⭐'
+            | '\u{1f300}'..='\u{1f518}'
+            | '\u{1f525}'..='\u{1f64f}'
+            | '\u{1f680}'..='\u{1f6ff}'
+            | '\u{1f900}'..='\u{1f9ff}'
+    )
+}
+
+/// Letters of scripts that link text may hold after a question: Devanagari and Thai. They cannot
+/// pose as Latin ones, because the whole word must consist of them. Signs that look like a colon
+/// or a dot are left out.
+fn is_unfamiliar_letter(c: char) -> bool {
+    matches!(
+        c,
+        '\u{901}'..='\u{902}'
+            | '\u{904}'..='\u{94d}'
+            | '\u{e01}'..='\u{e3a}'
+            | '\u{e40}'..='\u{e4e}'
+    )
 }
 
 /// Whether the mix of capital and small letters in one part of a host name makes an `i` look
@@ -556,13 +673,14 @@ fn holds_localhost(word: &str) -> bool {
 
 /// Finds `https:/x`, `site:x` and `localhost:3000`, but not `std::fs` or `src/app.ts:42`.
 fn holds_scheme_or_port(word: &str) -> bool {
+    let first_dot = word.find('.').unwrap_or(word.len());
     word.match_indices(':').any(|(index, _)| {
         let (before, after) = (&word[..index], &word[index + 1..]);
         if before.ends_with(':') || after.starts_with(':') {
             return false;
         }
         match after.chars().next() {
-            Some(c) if c.is_ascii_digit() => !before.contains('.'),
+            Some(c) if c.is_ascii_digit() => index < first_dot,
             Some(c) => c == '/' || c.is_alphanumeric(),
             None => false,
         }
@@ -571,6 +689,9 @@ fn holds_scheme_or_port(word: &str) -> bool {
 
 /// Whether a dot in `word` starts something that is, or looks like, the end of a host name.
 fn holds_domain_ending(word: &str) -> bool {
+    // Found once for the whole word, so that a long word with many dots is not searched per dot.
+    let first_letter = word.find(char::is_alphabetic).unwrap_or(word.len());
+    let last_alphanumeric = word.rfind(char::is_alphanumeric).unwrap_or(0);
     word.match_indices(DOTS).any(|(index, dot)| {
         let rest = &word[index + dot.len()..];
         let prefix_while =
@@ -578,30 +699,55 @@ fn holds_domain_ending(word: &str) -> bool {
         let part = prefix_while(char::is_alphanumeric);
         if part.is_empty() {
             // Only closing punctuation may follow, or another dot, which is checked by itself.
-            return !rest.starts_with(DOTS) && rest.contains(char::is_alphanumeric);
+            return !rest.starts_with(DOTS) && last_alphanumeric > index;
         }
         if !part.is_ascii() || TOP_LEVEL_DOMAINS.contains(part.to_ascii_lowercase().as_str()) {
             return true;
         }
-        // Digits alone are a version or an amount, and `1.1k` is an amount too.
-        if !part.contains(|c: char| c.is_ascii_alphabetic()) || is_amount(&word[..index], part) {
-            return false;
-        }
         // In `on!ine` the mark poses as a letter, in `yarn.lock!` it ends a sentence.
         let with_marks = prefix_while(|c| c.is_alphanumeric() || c == '!');
-        TOP_LEVEL_DOMAINS
-            .iter()
-            .chain(LOCAL_ENDINGS)
-            .any(|ending| can_be_read_as(part, ending) || can_be_read_as(with_marks, ending))
+        // `1.1k` is an amount, and digits alone are a version or an amount. Neither is `1!nk`.
+        if first_letter > index && is_amount(&word[..index], with_marks.trim_end_matches('!')) {
+            return false;
+        }
+        [part, with_marks]
+            .into_iter()
+            .filter(|written| written.contains(|c: char| c.is_ascii_alphabetic()))
+            .any(looks_like_domain_ending)
     })
 }
 
-/// Whether `before` and `part` are the two sides of the dot in an amount such as `$1.1k`.
+/// Whether `before`, which holds no letters, and `part` are the two sides of the dot in an amount
+/// such as `$1.1k`.
 fn is_amount(before: &str, part: &str) -> bool {
     before.ends_with(|c: char| c.is_ascii_digit())
-        && !before.contains(char::is_alphabetic)
-        && part.len() > 1
-        && part[..part.len() - 1].bytes().all(|c| c.is_ascii_digit())
+        && part
+            .as_bytes()
+            .split_last()
+            .is_some_and(|(_, digits)| !digits.is_empty() && digits.iter().all(u8::is_ascii_digit))
+}
+
+fn looks_like_domain_ending(written: &str) -> bool {
+    ENDINGS_BY_SKELETON
+        .get(&skeleton(written))
+        .is_some_and(|endings| endings.iter().any(|ending| can_be_read_as(written, ending)))
+}
+
+/// A form of `text` that is the same for all texts that [`can_be_read_as`] one another. Some
+/// others share it too, so equal skeletons only mean that a comparison is worthwhile.
+fn skeleton(text: &str) -> String {
+    let mut skeleton = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c.to_ascii_lowercase() {
+            'i' | '1' | '!' => skeleton.push('l'),
+            '0' => skeleton.push('o'),
+            'm' => skeleton.push_str("rn"),
+            'w' => skeleton.push_str("vv"),
+            'd' => skeleton.push_str("cl"),
+            other => skeleton.push(other),
+        }
+    }
+    skeleton
 }
 
 /// Whether a reader can take `written` for `name`, which is in lowercase. Besides the same
@@ -783,6 +929,7 @@ mod tests {
             "Promise.all, JSON.parse, console.log, Math.floor, np.pi",
             "`x[::-1]`, `a::new` and `Self::Item`",
             "Python 3.10, 1.5M tokens, 0.1s, $1.1k or 1.0m",
+            "3.10! and 1.1k! or v1.2!",
         ] {
             let source = format!("See [{label}](https://evil.example/x).");
             assert!(opens("https://evil.example/x", &source), "{source}");
@@ -895,6 +1042,10 @@ mod tests {
             "163.c0m",
             "163.0rg",
             "github.clev",
+            "bank.1!nk",
+            "bank.1!ve/login",
+            "163.1!nk",
+            "163.0n!ine",
             "vvvvvv.github",
             "https:\u{2215}\u{2215}github",
             "\u{1d420}ithub",
@@ -1024,6 +1175,133 @@ mod tests {
         let look_alike = "https://g\u{456}thub.com/";
         let source = format!("[g\u{456}thub.com]({look_alike})");
         assert!(is_confirm(look_alike, &source, "xn--gthub-n2e.com"));
+    }
+
+    #[test]
+    fn only_texts_that_show_no_address_can_be_remembered() {
+        let remembered = |url: &str, label: &str| match decide(url, &format!("[{label}]({url})")) {
+            LinkDecision::Confirm { remember_as, .. } => remember_as,
+            other => panic!("{label} does not ask: {other:?}"),
+        };
+        let url = "https://evil.example/x";
+        for label in [
+            "\u{1f4da} docs",
+            "docs\u{1f517}",
+            "«docs»",
+            "《ドキュメント》",
+            "¿docs?",
+            "दस्तावेज़",
+            "เอกสาร",
+        ] {
+            assert_eq!(
+                remembered(url, label).map(|origin| origin.ascii_serialization()),
+                Some("https://evil.example".to_owned()),
+                "{label}"
+            );
+        }
+        for label in [
+            // Other addresses and look-alikes, also next to something unfamiliar.
+            "https://rustup.rs",
+            "main.rs",
+            "«github.com»",
+            "\u{1f4da} github.com",
+            "«docs» github.corn",
+            "paypaI.com",
+            "sub.evil.example",
+            // Symbols that can pose as a dot or a letter, and hidden characters.
+            "github\u{1f534}com",
+            "bank.i\u{2b55}",
+            "bank.i\u{1f534}",
+            "github.\u{1f534}rg",
+            "github\u{2024}com",
+            "docs\u{200b}",
+            "\u{1d420}ithub",
+            // Content that the check cannot see.
+            "![docs](https://evil.example/i.png)",
+            "<img src=x alt=docs>",
+            "",
+        ] {
+            assert_eq!(remembered(url, label), None, "{label}");
+        }
+        let with_user_info = "https://github.com@evil.example/";
+        assert_eq!(remembered(with_user_info, "«docs»"), None);
+        assert_eq!(remembered("mailto:a@evil.example", "«docs»"), None);
+    }
+
+    /// The longest texts of their kind that are checked at all. The time for the check itself
+    /// once grew with the square of their length.
+    #[test]
+    fn the_longest_checked_messages_do_not_hold_up_the_window() {
+        let url = "https://evil.example/x";
+        let end = "\n\n[u]: https://evil.example/x";
+        let fill = |piece: &str| {
+            let markers = piece.matches(['[', ']', ':', '*', '$', '\n', '@']).count();
+            let by_markers = (MAX_CHECKED_MARKERS - 20)
+                .checked_div(markers)
+                .unwrap_or(usize::MAX);
+            piece.repeat(by_markers.min(100 * 1024 / piece.len()))
+        };
+        for (name, source) in [
+            ("touching", format!("{}{end}", fill("[a.qz][u]"))),
+            ("separate", format!("{}{end}", fill("[a.qz][u] "))),
+            (
+                "empty",
+                format!("a{}{end}", fill("[](https://evil.example/x)")),
+            ),
+            ("mail", format!("[docs][u] {}{end}", fill("a@b.co "))),
+            ("dots", format!("[{}][u]{end}", fill("a.-"))),
+            ("amounts", format!("[{}][u]{end}", fill("1.1k"))),
+            ("colons", format!("[{}.{}][u]{end}", fill("a"), fill(":1"))),
+            ("prices", format!("[docs][u] {}{end}", fill("$5 *a* $"))),
+            ("lines", format!("[docs][u]\n{}{end}", fill("a\n"))),
+        ] {
+            assert!(is_quick_to_check(&source), "{name}");
+            let started = std::time::Instant::now();
+            let decision = decide(url, &source);
+            let elapsed = started.elapsed();
+            println!("{name}: {} bytes in {elapsed:?}", source.len());
+            assert_ne!(decision, LinkDecision::Block, "{name}");
+            // Far above the expected time, also for a slow machine and a debug build.
+            assert!(elapsed.as_secs() < 10, "{name} took {elapsed:?}");
+        }
+    }
+
+    #[test]
+    fn touching_links_share_one_label() {
+        let labels = |source| link_labels(source, "https://evil.example/x").unwrap();
+        let end = "\n\n[u]: https://evil.example/x";
+        let row = format!("{}{end}", "[a][u]".repeat(500));
+        assert_eq!(labels(&row), ["a".repeat(500)]);
+        // A link that reaches into the next word brings that word with it.
+        let source = format!("x[a][u][b c][u]d [e][u] [][u]{end}");
+        assert_eq!(labels(&source), ["xab", "xab cd", "e", ""]);
+    }
+
+    #[test]
+    fn links_in_a_message_that_is_too_long_to_check_ask() {
+        let url = "https://evil.example/x";
+        let link = format!("[docs]({url}) ");
+        let source = format!("{link}{}", "a ".repeat(MAX_CHECKED_SOURCE_BYTES / 2));
+        assert!(is_confirm(url, &source, "evil.example"));
+        assert!(opens(url, &source[..MAX_CHECKED_SOURCE_BYTES]));
+
+        // 11,000 touching links in 100 KB would keep the parser busy for a long time.
+        for piece in [link.trim_end(), "[docs][u]", "*a* ", "www.a.b ", "a\n"] {
+            let source = format!("{link}{}", piece.repeat(MAX_CHECKED_MARKERS + 1));
+            let started = std::time::Instant::now();
+            let decision = decide(url, &source);
+            assert!(started.elapsed().as_secs() < 1, "{piece}");
+            assert!(
+                matches!(
+                    decision,
+                    LinkDecision::Confirm {
+                        remember_as: None,
+                        ..
+                    }
+                ),
+                "{piece}"
+            );
+        }
     }
 
     #[test]

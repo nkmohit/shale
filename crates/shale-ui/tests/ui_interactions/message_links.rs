@@ -104,33 +104,90 @@ fn disguised_link_text_asks_before_anything_opens(cx: &mut TestAppContext) {
     }
 }
 
-#[gpui_kit::test]
-fn an_approved_host_is_not_asked_about_again(cx: &mut TestAppContext) {
-    let first = "[DOCS on https://github.com](https://evil.example/login) here";
-    click_leading_link(cx, first);
-    cx.simulate_prompt_answer("Cancel");
-    cx.run_until_parked();
-
-    // Only "Open Link" counts as approval.
-    click_leading_link(cx, first);
+/// Clicks a link that shows no address but holds a symbol that Shale does not know, and agrees.
+fn approve_evil_example(cx: &mut TestAppContext) {
+    click_leading_link(cx, "[DOCS «page»](https://evil.example/login) here");
+    let (_, detail) = cx.pending_prompt().expect("the first link asks");
+    assert!(
+        detail.contains("ask less about links to https://evil.example until"),
+        "{detail}"
+    );
     cx.simulate_prompt_answer("Open Link");
     cx.run_until_parked();
-
-    click_leading_link(cx, "[DOCS.rs](https://evil.example/other) here");
-    assert!(!cx.has_pending_prompt());
     assert_eq!(
         cx.opened_url().as_deref(),
-        Some("https://evil.example/other")
+        Some("https://evil.example/login")
     );
+}
 
-    // Another host, and user info that poses as a host, still ask.
+#[gpui_kit::test]
+fn an_approval_covers_similar_links_to_the_same_origin(cx: &mut TestAppContext) {
+    // Only "Open Link" counts as approval.
+    click_leading_link(cx, "[DOCS «page»](https://evil.example/login) here");
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    assert_eq!(cx.opened_url(), None);
+
+    approve_evil_example(cx);
     for url in [
-        "https://www.evil.example/",
-        "https://github.com@evil.example/",
+        "https://evil.example/other",
+        // 443 is the port of `https` anyway.
+        "https://evil.example:443/more",
     ] {
-        click_leading_link(cx, &format!("[DOCS.rs]({url}) here"));
-        assert!(cx.has_pending_prompt(), "{url}");
+        click_leading_link(cx, &format!("[DOCS «2»]({url}) here"));
+        assert!(!cx.has_pending_prompt(), "{url}");
+        assert_eq!(cx.opened_url(), Some(url.replace(":443", "")));
+    }
+}
+
+#[gpui_kit::test]
+fn an_approval_does_not_cover_another_origin_or_a_misleading_text(cx: &mut TestAppContext) {
+    approve_evil_example(cx);
+    for link in [
+        // Another scheme, port or host.
+        "[DOCS «page»](http://evil.example/login)",
+        "[DOCS «page»](https://evil.example:8443/login)",
+        "[DOCS «page»](https://www.evil.example/login)",
+        "[DOCS «page»](https://github.com@evil.example/login)",
+        // The approved origin, but the text shows another address or a look-alike.
+        "[DOCS https://rustup.rs](https://evil.example/rustup-init.exe)",
+        "[DOCS.rs](https://evil.example/login)",
+        "[DOCS «github.com»](https://evil.example/login)",
+        "[DOCS github.corn](https://evil.example/login)",
+        "[DOCS git\u{200e}hub](https://evil.example/login)",
+        "[DOCS <img src=x alt=github.com>](https://evil.example/login)",
+    ] {
+        click_leading_link(cx, &format!("{link} here"));
+        let (title, _) = cx.pending_prompt().unwrap_or_else(|| panic!("{link} asks"));
+        assert!(title.contains("evil.example"), "{title}");
         cx.simulate_prompt_answer("Cancel");
         cx.run_until_parked();
     }
+
+    // Agreeing to a misleading text is not remembered at all.
+    let misleading = "[DOCS https://rustup.rs](https://evil.example/tool) here";
+    click_leading_link(cx, misleading);
+    cx.simulate_prompt_answer("Open Link");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://evil.example/tool")
+    );
+    click_leading_link(cx, misleading);
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+
+    // A dangerous scheme is refused as before.
+    for url in ["file://evil.example/login", "smb://evil.example/login"] {
+        click_leading_link(cx, &format!("[DOCS «page»]({url}) here"));
+        let (title, _) = cx.pending_prompt().expect("a refusal is shown");
+        assert_eq!(title, "Link blocked");
+        cx.simulate_prompt_answer("OK");
+        cx.run_until_parked();
+    }
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://evil.example/tool")
+    );
 }
