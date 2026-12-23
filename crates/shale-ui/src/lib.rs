@@ -12,6 +12,7 @@ mod distinct_names;
 pub mod menus;
 pub mod motion;
 pub mod state;
+pub mod status;
 pub mod theme;
 pub mod views;
 
@@ -43,6 +44,7 @@ pub use state::{
     next_create_conversation_request_id, sanitized_export_filename, short_preset_label,
     strip_markdown_plain, word_count,
 };
+pub use status::{AnnouncementQueue, MAX_NOTIFICATION_LOG_ENTRIES, NotificationLogEntry};
 pub use theme::{
     SYSTEM_UI_FONT_FAMILY, ShaleFocusRingConfig, ShaleFocusRingExt, ShalePalette, TintedRowColors,
     apply_shale_dark, apply_shale_light, apply_shale_theme, apply_shale_theme_with_scale,

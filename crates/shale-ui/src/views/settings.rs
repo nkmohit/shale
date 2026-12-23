@@ -19,9 +19,9 @@ use gpui_kit::{
 use shale_core::usage_by_day::{CostKnowledge, UsageTotals};
 use shale_core::{
     AppCommand, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat, ExternalAppKind,
-    GlobalHotkeyState, McpServerStatus, McpTransport, NotificationLevel, PromptCategory,
-    PromptImportMode, ProviderKind, ReasoningEffort, SecretKey, ShaleThemeTokens, ThemeAppearance,
-    UpdateCheckStatus, builtin_presets, discover_template_variables,
+    GlobalHotkeyState, McpServerStatus, McpTransport, NotificationDuration, NotificationLevel,
+    PromptCategory, PromptImportMode, ProviderKind, ReasoningEffort, SecretKey, ShaleThemeTokens,
+    ThemeAppearance, UpdateCheckStatus, builtin_presets, discover_template_variables,
 };
 
 use crate::actions::ShortcutSection;
@@ -4979,6 +4979,62 @@ impl ShaleRootView {
                                     .child(wait_btn(10, "general-response-wait-10", cx))
                                     .child(wait_btn(30, "general-response-wait-30", cx))
                             }),
+                    )
+                    .child(
+                        h_flex()
+                            .p(px(14.))
+                            .border_t_1()
+                            .border_color(p.border_subtle)
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.foreground)
+                                            .child("Notification duration"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(p.muted_foreground)
+                                            .child(
+                                                "How long messages stay on screen. Past ones are under Recent Notifications in the Command Palette.",
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap(px(4.))
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .children(NotificationDuration::ALL.map(|target| {
+                                        let id = match target {
+                                            NotificationDuration::Standard => {
+                                                "general-notification-duration-standard"
+                                            }
+                                            NotificationDuration::Extended => {
+                                                "general-notification-duration-extended"
+                                            }
+                                            NotificationDuration::UntilDismissed => {
+                                                "general-notification-duration-until-dismissed"
+                                            }
+                                        };
+                                        let active = self.state.notification_duration == target;
+                                        let btn = Button::new(id).xsmall().label(target.label());
+                                        let btn = if active { btn.primary() } else { btn.outline() };
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.state.notification_duration = target;
+                                            this.persist_preferences();
+                                            cx.notify();
+                                        }))
+                                    })),
+                            ),
                     ),
             )
             .child({

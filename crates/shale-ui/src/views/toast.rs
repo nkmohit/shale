@@ -1,12 +1,15 @@
 //! Floating toast notification stack (bounded to max 3 visible pills, auto-dismissing with
 //! hover pause, coalesced count badges, and non-blocking placement above Arena/Chat controls).
 
+use std::time::Instant;
+
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Window, div, prelude::*, px,
+    Context, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, Styled as _, Window, div, prelude::*, px,
 };
 use shale_core::NotificationLevel;
 
@@ -33,7 +36,83 @@ pub(crate) const fn toast_stack_bottom_offset(mode: AppMode, quick_ask_open: boo
     }
 }
 
+/// Accent color and icon for a notification level.
+pub(crate) fn notification_level_style(
+    level: NotificationLevel,
+    p: ShalePalette,
+) -> (Hsla, IconName) {
+    match level {
+        NotificationLevel::Success => (p.success, IconName::CircleCheck),
+        NotificationLevel::Warning => (p.warning, IconName::TriangleAlert),
+        NotificationLevel::Error => (p.danger, IconName::CircleAlert),
+        NotificationLevel::Info => (p.primary, IconName::Info),
+    }
+}
+
 impl ShaleRootView {
+    /// Visually hidden live regions that speak status changes without moving focus. They stay
+    /// mounted with stable ids, because a region that appears with text is announced again.
+    pub(crate) fn render_live_regions(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> [LiveRegion; 2] {
+        if self
+            .state
+            .speak_announcements(window.is_a11y_active(), Instant::now())
+        {
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+        }
+        [
+            LiveRegion::new(
+                "shale-status-announcer",
+                self.state.polite_announcements.region_text().to_owned(),
+            ),
+            LiveRegion::new(
+                "shale-error-announcer",
+                self.state.assertive_announcements.region_text().to_owned(),
+            )
+            .assertive(),
+        ]
+        .map(|region| region.absolute().size_0().overflow_hidden())
+    }
+
+    /// Returns `true` while a toast's dismiss button has keyboard focus.
+    pub(crate) fn toast_has_focus(&self, window: &Window) -> bool {
+        self.toast_focus_handles
+            .iter()
+            .any(|(_, handle)| handle.is_focused(window))
+    }
+
+    /// Matches the dismiss button focus handles to the current toasts. When a focused toast is
+    /// gone, focus moves to the newest remaining toast, or to the workspace if there is none, so
+    /// it is never left on an element that no longer exists.
+    pub(crate) fn sync_toast_focus_handles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut lost_focus = false;
+        let toasts = &self.state.notifications;
+        self.toast_focus_handles.retain(|(id, handle)| {
+            let keep = toasts.iter().any(|t| t.id == *id);
+            lost_focus |= !keep && handle.is_focused(window);
+            keep
+        });
+        for toast in toasts {
+            if !self
+                .toast_focus_handles
+                .iter()
+                .any(|(id, _)| *id == toast.id)
+            {
+                self.toast_focus_handles.push((toast.id, cx.focus_handle()));
+            }
+        }
+        if lost_focus {
+            self.toast_focus_handles
+                .last()
+                .map_or(&self.focus_handle, |(_, handle)| handle)
+                .clone()
+                .focus(window, cx);
+        }
+    }
+
     pub(crate) fn render_toast_stack(
         &self,
         _window: &mut Window,
@@ -61,12 +140,12 @@ impl ShaleRootView {
         for (idx, toast) in visible.iter().enumerate() {
             let toast_id = toast.id;
             let count = toast.count;
-            let (accent, icon) = match toast.level {
-                NotificationLevel::Success => (p.success, IconName::CircleCheck),
-                NotificationLevel::Warning => (p.warning, IconName::TriangleAlert),
-                NotificationLevel::Error => (p.danger, IconName::CircleAlert),
-                NotificationLevel::Info => (p.primary, IconName::Info),
-            };
+            let (accent, icon) = notification_level_style(toast.level, p);
+            let focus_handle = self
+                .toast_focus_handles
+                .iter()
+                .find(|(id, _)| *id == toast_id)
+                .map(|(_, handle)| handle.clone());
             let title = toast.title.clone();
             let message = toast.message.clone();
             let a11y_label = if count > 1 {
@@ -192,6 +271,7 @@ impl ShaleRootView {
                                 .min_w(MIN_POINTER_TARGET)
                                 .min_h(MIN_POINTER_TARGET)
                                 .icon(IconName::Close)
+                                .when_some(focus_handle, |this, handle| this.track_focus(&handle))
                                 .accessibility_label(format!("Dismiss notification {idx}"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(command) = this.state.dismiss_notification(toast_id)
