@@ -898,11 +898,18 @@ const BRANCH_MAP_VISIBLE_ROWS: usize = 14;
 /// Vertical space between two branch map rows.
 const BRANCH_MAP_ROW_GAP: f32 = 2.0;
 
+/// Space between a branch map row's content and its right edge.
+const BRANCH_MAP_ROW_PADDING: Pixels = px(4.);
+
 impl ShaleRootView {
     /// Centers the branch map on the active leaf when the leaf changed since the last frame.
     ///
     /// Runs only on a change, so it never fights a user who scrolled away to look at an
     /// older fork. A leaf that is already visible does not move the list.
+    ///
+    /// A new leaf can arrive before the tree that contains it: the engine sends
+    /// `ConversationUpdated` and then `ConversationLoaded`. Such a leaf has no row yet, so it is
+    /// not recorded as handled, and the frame that has its row scrolls to it.
     fn sync_branch_map_scroll(&self) {
         let leaf = self
             .state
@@ -911,11 +918,16 @@ impl ShaleRootView {
             .and_then(|tree| tree.conversation().active_leaf);
         // Row height follows density, so a density change also invalidates the old offset.
         let anchor = leaf.map(|leaf| (leaf, self.state.compact_density));
-        if self.branch_map_scroll_anchor.replace(anchor) != anchor
-            && let Some(row_ix) = self.state.branch_map_active_leaf_row()
-        {
+        if self.branch_map_scroll_anchor.get() == anchor {
+            return;
+        }
+        let leaf_row = self.state.branch_map_active_leaf_row();
+        if let Some(row_ix) = leaf_row {
             self.branch_map_scroll
                 .scroll_to_item(row_ix, ScrollStrategy::Center);
+        }
+        if leaf_row.is_some() || anchor.is_none() {
+            self.branch_map_scroll_anchor.set(anchor);
         }
     }
 
@@ -936,6 +948,13 @@ impl ShaleRootView {
         };
         let row_pitch = row_h + px(BRANCH_MAP_ROW_GAP);
         let overflows = row_count > BRANCH_MAP_VISIBLE_ROWS;
+        // The scrollbar lies over the right edge of the rows and takes every press on its track,
+        // so the clickable branch tags must end before it.
+        let row_pr = if overflows {
+            Scrollbar::width() + BRANCH_MAP_ROW_PADDING
+        } else {
+            BRANCH_MAP_ROW_PADDING
+        };
         let list = uniform_list(
             "branch-map-rows",
             row_count,
@@ -944,7 +963,14 @@ impl ShaleRootView {
                 range
                     .filter_map(|row_ix| {
                         let row = rows.get(row_ix)?;
-                        this.render_branch_map_row(row_ix, row, row_h, p, mono.clone(), cx)
+                        this.render_branch_map_row(
+                            row_ix,
+                            row,
+                            (row_h, row_pr),
+                            p,
+                            mono.clone(),
+                            cx,
+                        )
                     })
                     .collect::<Vec<_>>()
             }),
@@ -979,7 +1005,7 @@ impl ShaleRootView {
         &self,
         row_ix: usize,
         row: &BranchMapRow,
-        row_h: Pixels,
+        (row_h, row_pr): (Pixels, Pixels),
         p: ShalePalette,
         mono: SharedString,
         cx: &mut Context<Self>,
@@ -1008,7 +1034,7 @@ impl ShaleRootView {
             .cursor_pointer()
             .h(row_h)
             .pl(px(indent))
-            .pr(px(4.))
+            .pr(row_pr)
             .rounded(px(5.))
             .hover(|s| s.bg(p.sidebar_hover))
             .flex()
@@ -1080,6 +1106,8 @@ impl ShaleRootView {
             .when_some(branch_tag, |this, tag| {
                 this.child(
                     div()
+                        .id(("branch-map-tag", row_ix))
+                        .test_support()
                         .text_size(px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .font_family(mono)

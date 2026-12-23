@@ -2,14 +2,16 @@
 
 use std::time::Duration;
 
+use gpui_kit::component::Theme;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, ScrollDelta, TestAppContext, Window, point, px};
+use gpui_kit::{AppContext as _, ScrollDelta, TestAppContext, Window, point, px, size};
 use shale_core::{
-    AppCommand, Conversation, ConversationTree, DEFAULT_MODEL_ID, Message, MessageId,
+    AppCommand, Conversation, ConversationTree, CoreEvent, DEFAULT_MODEL_ID, Message, MessageId,
     MessageStatus, ProviderKind,
 };
 
-use super::helpers::mount_window;
+use super::helpers::{mount_window, mount_window_with_size};
 
 /// A chat of `turns` user/assistant turns whose user message in turn `edited_turn` was edited
 /// afterwards. Returns the tree with the edited branch active, the original message and the edit.
@@ -213,6 +215,110 @@ fn branch_map_renders_bounded_rows_and_scrolls_independently(cx: &mut TestAppCon
         });
         window.render_frame(cx);
         assert_eq!(rendered_rows(window, total).first(), Some(&0));
+    })
+    .expect("window update");
+}
+
+#[gpui_kit::test]
+fn branch_map_tag_click_switches_branch_beside_the_scrollbar(cx: &mut TestAppContext) {
+    let (tree, original, _) = chat_with_edited_turn(30, 10);
+    let total = tree.len();
+    let mut state = state_with(tree);
+    // The smallest window hides the Inspector unless the user opened it there.
+    state.inspector_user_pinned_open = true;
+    let original_row = row_of(&state, original);
+    let (handle, view, commands) = mount_window_with_size(cx, state, size(px(900.), px(600.)));
+    // Platforms show scrollbars at different moments. A permanent one is the strictest case.
+    cx.update(|cx| Theme::set_scrollbar_mode(ScrollbarMode::Always, cx));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.scroll(
+            "shale-inspector",
+            ScrollDelta::Pixels(point(px(0.), px(-5_000.))),
+            cx,
+        );
+    })
+    .expect("window update");
+    // Let the Inspector gesture expire so that the next wheel event belongs to the map.
+    cx.executor().advance_clock(Duration::from_secs(1));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        // Rows are 24 px apart. Leave the older fork a few rows below the top of the map.
+        let first_row = rendered_rows(window, total)[0];
+        let rows_up = (first_row + 6 - original_row) as f32;
+        window.scroll(
+            "branch-map",
+            ScrollDelta::Pixels(point(px(0.), px(rows_up * 24.))),
+            cx,
+        );
+
+        let map = window.find("branch-map").bounds();
+        let tag = window.find(("branch-map-tag", original_row)).bounds();
+        assert!(
+            tag.right() <= map.right() - Scrollbar::width(),
+            "tag {tag:?} must end before the scrollbar track of {map:?}"
+        );
+
+        window.click(("branch-map-tag", original_row), cx);
+        let path = view.read(cx).state().active_tree.as_ref().expect("tree");
+        assert!(
+            path.current_active_path()
+                .iter()
+                .any(|message| message.id == original),
+            "clicking the tag switches to its branch"
+        );
+    })
+    .expect("window update");
+    assert!(
+        commands
+            .lock()
+            .expect("commands")
+            .iter()
+            .any(|command| matches!(
+                command,
+                AppCommand::SelectBranchNode { message_id, .. } if *message_id == original
+            ))
+    );
+}
+
+#[gpui_kit::test]
+fn branch_map_follows_a_leaf_that_arrives_before_its_tree(cx: &mut TestAppContext) {
+    // The map rests at its top, on the first message.
+    let (mut tree, original, edited) = chat_with_edited_turn(100, 0);
+    tree.conversation_mut().active_leaf = Some(original);
+    // The engine's tree after another Edit & Branch: its new leaf is the last row.
+    let mut updated = tree.clone();
+    let new_leaf = updated
+        .edit_and_branch(edited, "edited again".into(), Vec::new())
+        .expect("edit question");
+    let total = updated.len();
+    let (handle, view, _) = mount_window(cx, state_with(tree));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(rendered_rows(window, total).first(), Some(&0));
+
+        // A frame is drawn between the two events of the engine.
+        view.update(cx, |view, cx| {
+            let conversation = updated.conversation().clone();
+            view.apply_core_event(CoreEvent::ConversationUpdated { conversation }, window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().branch_map_active_leaf_row(), None);
+
+        view.update(cx, |view, cx| {
+            let tree = Box::new(updated);
+            view.apply_core_event(CoreEvent::ConversationLoaded { tree }, window, cx);
+        });
+        window.render_frame(cx);
+        let leaf_row = row_of(view.read(cx).state(), new_leaf);
+        assert_eq!(leaf_row, total - 1);
+        assert!(
+            rendered_rows(window, total).contains(&leaf_row),
+            "the map scrolls to the new leaf once its tree is loaded"
+        );
     })
     .expect("window update");
 }
