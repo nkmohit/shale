@@ -302,7 +302,8 @@ pub struct ToolCallRecord {
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
     /// Provider-specific opaque replay metadata (e.g., Anthropic `thinking_blocks`,
-    /// Gemini `thoughtSignature`) persisted so multi-turn replay preserves it.
+    /// Gemini `thoughtSignature`, OpenAI-compatible `reasoning_content` /
+    /// `reasoning_details`) persisted so multi-turn replay preserves it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_state: Option<Value>,
     /// Zero-based tool-loop round index within the assistant turn that emitted

@@ -85,7 +85,8 @@ pub enum StreamPart {
     /// empty buffer cut off by the output limit is a [`Value::String`] holding
     /// the raw text so the engine can return a tool-error result instead of
     /// executing. `provider_state` carries opaque
-    /// replay metadata (Anthropic thinking blocks, Gemini `thoughtSignature`).
+    /// replay metadata (Anthropic thinking blocks, Gemini `thoughtSignature`,
+    /// OpenAI-compatible `reasoning_content` / `reasoning_details`).
     ToolCall {
         provider_call_id: String,
         name: String,
@@ -113,7 +114,8 @@ pub struct ChatRequest {
     pub tool_names: ToolNameMap,
     /// Opaque replay metadata keyed by `provider_call_id`, as previously
     /// returned in [`StreamPart::ToolCall::provider_state`]. Used to replay
-    /// Anthropic thinking blocks and Gemini thought signatures within a tool loop.
+    /// Anthropic thinking blocks, Gemini thought signatures, and OpenAI-compatible
+    /// reasoning fields within a tool loop.
     pub replay_state: HashMap<String, Value>,
     /// Optional discovered per-model output token ceiling from model discovery
     /// (`ModelInfo.max_output_tokens`). Providers that must send an explicit

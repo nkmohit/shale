@@ -27,7 +27,7 @@ use crate::catalog::{
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, assistant_has_payload,
     assistant_replay_rounds, attachment_text, call_id, inline_image, next_synthetic_call_id,
-    object_schema, parse_tool_arguments, system_text, tool_result,
+    object_schema, parse_tool_arguments, system_text, tool_replay_state, tool_result,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -239,7 +239,7 @@ impl OpenAiProvider {
             body.insert("stream_options".into(), json!({ "include_usage": true }));
         }
 
-        let messages = serialize_messages(req)?;
+        let messages = serialize_messages(req, self.kind, opts.include_reasoning_replay)?;
         body.insert("messages".into(), Value::Array(messages));
 
         let is_reasoning_family =
@@ -305,6 +305,8 @@ struct OpenAiRequestOptions {
     include_reasoning_effort: bool,
     include_temperature: bool,
     include_top_p: bool,
+    /// Whether tool-call rounds carry the reasoning fields captured from the model.
+    include_reasoning_replay: bool,
 }
 
 impl Default for OpenAiRequestOptions {
@@ -314,11 +316,36 @@ impl Default for OpenAiRequestOptions {
             include_reasoning_effort: true,
             include_temperature: true,
             include_top_p: true,
+            include_reasoning_replay: true,
         }
     }
 }
 
-fn serialize_messages(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
+/// Assistant-message fields that OpenAI-compatible servers use for reasoning.
+///
+/// The names are shared by the wire format and by `provider_state`, so each
+/// field is sent back under exactly the name the server streamed it with.
+const REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_details"];
+
+/// Returns `true` when `error_message` (lowercase) names a reasoning field that
+/// `body` replays on one of its messages.
+fn rejects_replayed_reasoning(error_message: &str, body: &Value) -> bool {
+    let sent = |field: &str| {
+        body.get("messages")
+            .and_then(Value::as_array)
+            .is_some_and(|messages| messages.iter().any(|m| m.get(field).is_some()))
+    };
+    // Compare whole identifiers so `reasoning` does not match `reasoning_effort`.
+    error_message
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|word| REASONING_FIELDS.contains(&word) && sent(word))
+}
+
+fn serialize_messages(
+    req: &ChatRequest,
+    provider: ProviderKind,
+    include_reasoning_replay: bool,
+) -> Result<Vec<Value>, ProviderError> {
     let mut out = Vec::new();
     if let Some(sys) = system_text(&req.params, &req.messages) {
         out.push(json!({ "role": "system", "content": sys }));
@@ -369,11 +396,25 @@ fn serialize_messages(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
                         } else {
                             Value::String(round.text.to_owned())
                         };
-                        out.push(json!({
+                        let mut assistant = json!({
                             "role": "assistant",
                             "content": content_val,
                             "tool_calls": calls,
-                        }));
+                        });
+                        // Reasoning belongs to the round, so it is stored on only
+                        // one of the round's calls (see `drain_into`).
+                        if include_reasoning_replay
+                            && let Some(state) = round.tool_calls.iter().find_map(|tc| {
+                                tool_replay_state(&req.replay_state, msg, tc, provider, &req.model)
+                            })
+                        {
+                            for field in REASONING_FIELDS {
+                                if let Some(value) = state.get(field) {
+                                    assistant[field] = value.clone();
+                                }
+                            }
+                        }
+                        out.push(assistant);
                         for tc in round.tool_calls {
                             let (result_text, _is_err) = tool_result(tc);
                             out.push(json!({
@@ -534,6 +575,15 @@ impl LlmProvider for OpenAiProvider {
                             changed = true;
                         }
                     }
+                    // Some strict servers reject message fields they do not know.
+                    // Losing reasoning continuity is better than failing the turn.
+                    if !changed
+                        && opts.include_reasoning_replay
+                        && rejects_replayed_reasoning(&lower, &body)
+                    {
+                        opts.include_reasoning_replay = false;
+                        changed = true;
+                    }
                     if changed {
                         tracing::debug!(
                             provider = self.label(),
@@ -542,6 +592,7 @@ impl LlmProvider for OpenAiProvider {
                             include_reasoning_effort = opts.include_reasoning_effort,
                             include_temperature = opts.include_temperature,
                             include_top_p = opts.include_top_p,
+                            include_reasoning_replay = opts.include_reasoning_replay,
                             "retrying OpenAI-compatible request without unsupported parameters"
                         );
                         continue;
@@ -609,6 +660,10 @@ struct ChunkDelta {
     reasoning_content: Option<String>,
     #[serde(default)]
     reasoning: Option<String>,
+    /// Structured reasoning blocks (OpenRouter). Kept as raw JSON because the
+    /// blocks must be sent back as received, including unknown keys.
+    #[serde(default)]
+    reasoning_details: Option<Value>,
     #[serde(default)]
     tool_calls: Option<Vec<WireToolCallDelta>>,
 }
@@ -663,6 +718,103 @@ struct PromptTokensDetails {
 struct CompletionTokensDetails {
     #[serde(default)]
     reasoning_tokens: Option<u64>,
+}
+
+/// Collects the reasoning fields of one streamed response so that a tool-call
+/// round can send them back to the server.
+#[derive(Default)]
+struct ReasoningCapture {
+    /// `None` until the server sends the field. An empty string is kept because
+    /// servers that require `reasoning_content` require it even when empty.
+    reasoning_content: Option<String>,
+    reasoning: String,
+    reasoning_details: Vec<Value>,
+}
+
+impl ReasoningCapture {
+    fn push_details(&mut self, details: Value) {
+        let Value::Array(details) = details else {
+            return;
+        };
+        for detail in details {
+            let merged = self
+                .reasoning_details
+                .last_mut()
+                .is_some_and(|last| merge_reasoning_detail(last, &detail));
+            if !merged {
+                self.reasoning_details.push(detail);
+            }
+        }
+    }
+
+    /// Takes the captured fields as `provider_state`, or `None` if there are none.
+    fn take_state(&mut self) -> Option<Value> {
+        let captured = std::mem::take(self);
+        let mut state = Map::new();
+        if let Some(text) = captured.reasoning_content
+            && (!text.is_empty() || captured.reasoning.is_empty())
+        {
+            state.insert("reasoning_content".into(), Value::String(text));
+        }
+        if !captured.reasoning.is_empty() {
+            state.insert("reasoning".into(), Value::String(captured.reasoning));
+        }
+        if !captured.reasoning_details.is_empty() {
+            state.insert(
+                "reasoning_details".into(),
+                Value::Array(captured.reasoning_details),
+            );
+        }
+        (!state.is_empty()).then_some(Value::Object(state))
+    }
+}
+
+/// Appends a streamed `reasoning_details` fragment to `last` when both belong to
+/// the same block, and returns whether it did.
+///
+/// Text and summary blocks arrive as many fragments, with the signature in the
+/// final one. The signature covers the whole block, so the fragments are joined
+/// again before replay. Encrypted and unknown blocks are never joined.
+fn merge_reasoning_detail(last: &mut Value, fragment: &Value) -> bool {
+    let (Some(last), Some(fragment)) = (last.as_object_mut(), fragment.as_object()) else {
+        return false;
+    };
+    let kind = fragment.get("type").and_then(Value::as_str);
+    let text_key = match kind {
+        Some("reasoning.text") => "text",
+        Some("reasoning.summary") => "summary",
+        _ => return false,
+    };
+    if last.get("type").and_then(Value::as_str) != kind {
+        return false;
+    }
+    let is_other_block = ["index", "id"].iter().any(|key| {
+        matches!(
+            (last.get(*key), fragment.get(*key)),
+            (Some(a), Some(b)) if !a.is_null() && !b.is_null() && a != b
+        )
+    });
+    // A signature closes its block, even if the server omits `index` and `id`.
+    let is_signed = last
+        .get("signature")
+        .and_then(Value::as_str)
+        .is_some_and(|signature| !signature.is_empty());
+    if is_other_block || is_signed {
+        return false;
+    }
+    for (key, value) in fragment {
+        if value.is_null() {
+            continue;
+        }
+        if key == text_key
+            && let (Some(Value::String(text)), Value::String(more)) = (last.get_mut(key), value)
+        {
+            text.push_str(more);
+        } else {
+            last.insert(key.clone(), value.clone());
+        }
+    }
+    true
 }
 
 struct PendingToolCall {
@@ -764,7 +916,14 @@ impl ToolCallAccumulator {
         Ok(())
     }
 
-    fn drain_into(&mut self, out: &mut VecDeque<StreamPart>, truncated: bool) -> bool {
+    /// Emits every accumulated call. `round_state` is replay metadata for the
+    /// whole round, so only the first call carries it.
+    fn drain_into(
+        &mut self,
+        out: &mut VecDeque<StreamPart>,
+        truncated: bool,
+        mut round_state: Option<Value>,
+    ) -> bool {
         let mut emitted = false;
         for call in self.calls.drain(..) {
             if call.name.is_empty() && call.args.is_empty() {
@@ -780,7 +939,7 @@ impl ToolCallAccumulator {
                 provider_call_id,
                 name: call.name,
                 arguments,
-                provider_state: None,
+                provider_state: round_state.take(),
             });
             emitted = true;
         }
@@ -817,6 +976,7 @@ struct OpenAiSseDecoder {
     secret: Option<SecretKey>,
     think: Option<ThinkTagSplitter>,
     tool_calls: ToolCallAccumulator,
+    reasoning: ReasoningCapture,
     last_usage: Option<TokenUsage>,
     finish_reason: Option<FinishReason>,
     finished: bool,
@@ -829,6 +989,7 @@ impl OpenAiSseDecoder {
             secret,
             think: enable_inline_think.then(ThinkTagSplitter::new),
             tool_calls: ToolCallAccumulator::default(),
+            reasoning: ReasoningCapture::default(),
             last_usage: None,
             finish_reason: None,
             finished: false,
@@ -863,7 +1024,9 @@ impl OpenAiSseDecoder {
         self.finish_inline_think(out);
 
         let truncated = matches!(self.finish_reason, Some(FinishReason::Length));
-        let had_tools = self.tool_calls.drain_into(out, truncated);
+        let had_tools = self
+            .tool_calls
+            .drain_into(out, truncated, self.reasoning.take_state());
         if let Some(usage) = self.last_usage.take() {
             out.push_back(StreamPart::Usage(usage));
         }
@@ -956,10 +1119,24 @@ impl SseDecoder for OpenAiSseDecoder {
 
         if let Some(choice) = chunk.choices.into_iter().next() {
             if let Some(delta) = choice.delta {
-                let explicit_reasoning = delta
-                    .reasoning_content
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| delta.reasoning.filter(|s| !s.is_empty()));
+                if let Some(details) = delta.reasoning_details {
+                    self.reasoning.push_details(details);
+                }
+                if let Some(text) = &delta.reasoning_content {
+                    self.reasoning
+                        .reasoning_content
+                        .get_or_insert_default()
+                        .push_str(text);
+                }
+                let explicit_reasoning =
+                    delta
+                        .reasoning_content
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            let text = delta.reasoning.filter(|s| !s.is_empty())?;
+                            self.reasoning.reasoning.push_str(&text);
+                            Some(text)
+                        });
                 if let Some(r) = explicit_reasoning {
                     self.finish_inline_think(out);
                     out.push_back(StreamPart::Reasoning(r));

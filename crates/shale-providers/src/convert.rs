@@ -454,7 +454,8 @@ pub(crate) fn assistant_replay_rounds(msg: &Message) -> Vec<AssistantReplayRound
 
 /// Returns `true` when `msg` was produced by the same `provider` and `model`
 /// as the active request, so persisted provider-specific replay metadata
-/// (Anthropic `thinking_blocks`, Gemini `thoughtSignature`) is compatible with
+/// (Anthropic `thinking_blocks`, Gemini `thoughtSignature`, OpenAI-compatible
+/// `reasoning_content` / `reasoning_details`) is compatible with
 /// the target endpoint.
 pub(crate) fn message_matches_provider_model(
     msg: &Message,
@@ -469,7 +470,8 @@ pub(crate) fn message_matches_provider_model(
 }
 
 /// Looks up provider-specific replay metadata (Anthropic `thinking_blocks`,
-/// Gemini `thoughtSignature`) for `tc`, preferring metadata persisted directly
+/// Gemini `thoughtSignature`, OpenAI-compatible `reasoning_content` /
+/// `reasoning_details`) for `tc`, preferring metadata persisted directly
 /// on the [`ToolCallRecord`] and falling back to `replay_state`.
 ///
 /// Replay metadata is strictly gated on `msg` matching both `provider` and
