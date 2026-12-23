@@ -495,6 +495,15 @@ fn has_local_runtime_prefix(lower: &str) -> bool {
         || lower == "lm-studio"
 }
 
+/// Returns `true` for ids that cost nothing whatever their base model charges: explicit
+/// local runtime prefixes and OpenRouter's `:free` variants.
+///
+/// Checked before any price row or scheduled change, because `matches_model_prefix`
+/// accepts `:` as a delimiter and would bill a `:free` variant at its base model's rates.
+fn is_zero_cost_id(lower: &str) -> bool {
+    has_local_runtime_prefix(lower) || lower.ends_with(":free")
+}
+
 /// [`default_model_pricing`] with the rates that were in effect at `at`.
 #[must_use]
 pub fn default_model_pricing_at(model_id: &str, at: DateTime<Utc>) -> Option<ModelPricing> {
@@ -503,18 +512,11 @@ pub fn default_model_pricing_at(model_id: &str, at: DateTime<Utc>) -> Option<Mod
         return None;
     }
 
-    // Explicit local runtime prefixes are always zero-cost regardless of model tag.
-    if has_local_runtime_prefix(&lower) {
+    if is_zero_cost_id(&lower) {
         return Some(ModelPricing::free());
     }
     if let Some(changed) = scheduled_model_pricing_at(&lower, at) {
         return Some(changed);
-    }
-
-    // Checked before the table because `matches_model_prefix` accepts `:` as a delimiter,
-    // which would otherwise bill the variant at its base model's paid rates.
-    if lower.ends_with(":free") {
-        return Some(ModelPricing::free());
     }
 
     let normalized = lower.rsplit('/').next().unwrap_or(&lower);
@@ -575,6 +577,10 @@ pub fn default_model_pricing_at(model_id: &str, at: DateTime<Utc>) -> Option<Mod
         ("gpt-5.4-mini", ModelPricing::with_cached(0.75, 4.50, 0.075)),
         ("gpt-5.4-nano", ModelPricing::with_cached(0.20, 1.25, 0.02)),
         ("gpt-5.4", ModelPricing::with_cached(2.50, 15.00, 0.25)),
+        (
+            "gpt-5.3-codex",
+            ModelPricing::with_cached(1.75, 14.00, 0.175),
+        ),
         ("gpt-5.2-pro", ModelPricing::new(21.00, 168.00)),
         ("gpt-5.2", ModelPricing::with_cached(1.75, 14.00, 0.175)),
         ("gpt-5.1", ModelPricing::with_cached(1.25, 10.00, 0.125)),
@@ -943,7 +949,7 @@ const SCHEDULED_PRICE_CHANGES: &[ScheduledPriceChange] = &[
 #[must_use]
 pub fn scheduled_model_pricing_at(model_id: &str, at: DateTime<Utc>) -> Option<ModelPricing> {
     let lower = model_id.trim().to_ascii_lowercase();
-    if has_local_runtime_prefix(&lower) {
+    if is_zero_cost_id(&lower) {
         return None;
     }
     let normalized = lower.rsplit('/').next().unwrap_or(&lower);
@@ -1590,6 +1596,8 @@ mod catalog_tests {
             ("gpt-5.4-pro", uncached(30.00, 180.00)),
             ("gpt-5.4-mini", cached(0.75, 4.50, 0.075)),
             ("gpt-5.4-nano", cached(0.20, 1.25, 0.02)),
+            ("gpt-5.3-codex", cached(1.75, 14.00, 0.175)),
+            ("openai/gpt-5.3-codex", cached(1.75, 14.00, 0.175)),
             ("claude-opus-5-6", write(4.00, 20.00, 0.20, 5.00)),
             ("claude-opus-5.6", write(4.00, 20.00, 0.20, 5.00)),
             ("claude-opus-5-5", write(4.00, 20.00, 0.20, 5.00)),
@@ -1680,6 +1688,26 @@ mod catalog_tests {
                 let cost = estimate_cost_for_model_at(ProviderKind::Google, id, &usage, at)
                     .expect("priced");
                 assert!((cost - expected).abs() < 1e-9, "{id} at {at}: {cost}");
+            }
+        }
+
+        // OpenRouter `:free` variants must not pick up the scheduled paid rates.
+        for id in [
+            "google/gemini-3.6-flash:free",
+            "google/gemini-3.8-flash:free",
+        ] {
+            for at in [last_promotional_second, change] {
+                assert_eq!(
+                    default_model_pricing_at(id, at),
+                    Some(ModelPricing::free()),
+                    "{id} at {at}"
+                );
+                assert_eq!(scheduled_model_pricing_at(id, at), None, "{id} at {at}");
+                assert_eq!(
+                    estimate_cost_for_model_at(ProviderKind::OpenRouter, id, &usage, at),
+                    Some(0.0),
+                    "{id} at {at}"
+                );
             }
         }
 
