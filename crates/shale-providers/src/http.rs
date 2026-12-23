@@ -1563,6 +1563,10 @@ pub(crate) trait SseDecoder: Send + 'static {
 
     /// Called once at EOF if the decoder never returned `Flow::Done`.
     fn on_eof(&mut self, out: &mut VecDeque<StreamPart>) -> Result<(), ProviderError>;
+
+    /// Called once when the stream fails before the decoder finished, so that
+    /// content it was still holding back is delivered ahead of the error.
+    fn on_abort(&mut self, _out: &mut VecDeque<StreamPart>) {}
 }
 
 struct DriveState<D> {
@@ -1585,6 +1589,13 @@ enum Step {
 }
 
 impl<D: SseDecoder> DriveState<D> {
+    /// Ends the stream with `err` after releasing content held by the decoder.
+    fn abort(&mut self, err: ProviderError) {
+        self.decoder.on_abort(&mut self.queue);
+        self.pending_err = Some(err);
+        self.done = true;
+    }
+
     fn handle_events(&mut self) {
         let events = std::mem::take(&mut self.events);
         for ev in events {
@@ -1595,8 +1606,7 @@ impl<D: SseDecoder> DriveState<D> {
                     return;
                 }
                 Err(e) => {
-                    self.pending_err = Some(e);
-                    self.done = true;
+                    self.abort(e);
                     return;
                 }
             }
@@ -1614,8 +1624,7 @@ impl<D: SseDecoder> DriveState<D> {
             }
             Ok(None) => {}
             Err(e) => {
-                self.pending_err = Some(e);
-                self.done = true;
+                self.abort(e);
                 return;
             }
         }
@@ -1678,12 +1687,12 @@ pub(crate) fn drive_sse<D: SseDecoder>(
                     st.done = true;
                 }
                 Step::IdleTimeout => {
-                    st.pending_err = Some(ProviderError::Network(format!(
+                    let err = ProviderError::Network(format!(
                         "{}: no data received for {}s",
                         st.label,
                         st.idle.as_secs()
-                    )));
-                    st.done = true;
+                    ));
+                    st.abort(err);
                 }
                 Step::Chunk(Some(Ok(bytes))) => {
                     let mut events = std::mem::take(&mut st.events);
@@ -1692,16 +1701,10 @@ pub(crate) fn drive_sse<D: SseDecoder>(
                             st.events = events;
                             st.handle_events();
                         }
-                        Err(e) => {
-                            st.pending_err = Some(e);
-                            st.done = true;
-                        }
+                        Err(e) => st.abort(e),
                     }
                 }
-                Step::Chunk(Some(Err(e))) => {
-                    st.pending_err = Some(e);
-                    st.done = true;
-                }
+                Step::Chunk(Some(Err(e))) => st.abort(e),
                 Step::Chunk(None) => st.handle_eof(),
             }
         }
