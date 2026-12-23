@@ -87,3 +87,19 @@ fn a_link_that_names_another_host_opens_only_after_confirmation(cx: &mut TestApp
         Some("https://evil.example/login")
     );
 }
+
+#[gpui_kit::test]
+fn disguised_link_text_asks_before_anything_opens(cx: &mut TestAppContext) {
+    for markdown in [
+        "[DOCS https://git\u{200e}hub.com/login](https://evil.example/login) here",
+        "[DOCS](https://evil.example/login)[.github](https://evil.example/b)[.com](https://evil.example/c)",
+        "[DOCS.rs](https://evil.example/login) here",
+    ] {
+        click_leading_link(cx, markdown);
+        let (title, _) = cx.pending_prompt().expect("the real host is shown");
+        assert!(title.contains("evil.example"), "{title}");
+        assert_eq!(cx.opened_url(), None, "{markdown}");
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+    }
+}

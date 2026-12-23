@@ -124,17 +124,18 @@ const PASSIVE_EXTENSIONS: &[&str] = &[
 
 /// Extensions of common source and web formats that some systems do run or render on a
 /// double-click (`.js` and `.py` on Windows, for example). Saving such code is ordinary use, so
-/// they are kept, except behind a document extension: see [`DISGUISE_EXTENSIONS`].
+/// they are kept, except in a name such as `Invoice.pdf.js`: see [`SOURCE_NAME_PARTS`].
 const ACTIVE_SOURCE_EXTENSIONS: &[&str] = &[
     "bash", "cjs", "fish", "htm", "html", "js", "lua", "mjs", "php", "pl", "py", "rb", "sh", "svg",
     "zsh",
 ];
 
-/// Extensions that make `Invoice.pdf.js` look like a document where the system hides the last
-/// extension, as Windows does by default.
-const DISGUISE_EXTENSIONS: &[&str] = &[
-    "7z", "avi", "bmp", "csv", "doc", "docx", "gif", "jpeg", "jpg", "mov", "mp3", "mp4", "odt",
-    "pdf", "png", "ppt", "pptx", "rar", "rtf", "txt", "webp", "xls", "xlsx", "zip",
+/// What may stand between the name and an active extension, besides numbers: `app.test.js`.
+/// Anything else could pose as the real extension where the system hides the last one, as
+/// Windows does by default, and a list of extensions to refuse would never be complete.
+const SOURCE_NAME_PARTS: &[&str] = &[
+    "bundle", "client", "config", "dev", "e2e", "esm", "global", "min", "mock", "module", "prod",
+    "server", "setup", "spec", "stories", "test", "umd", "worker",
 ];
 
 /// Default number of unchanged context lines around each collapsed diff hunk.
@@ -190,10 +191,13 @@ impl ArtifactRevision {
         ) || self.is_markdown()
     }
 
-    /// Returns a safe, path-traversal-free default filename for saving this revision.
+    /// Returns a path-traversal-free default filename for saving this revision.
+    ///
+    /// It keeps the extension that the model chose. The engine applies
+    /// [`sanitize_artifact_filename`] before it writes, and tells the user what that changed.
     #[must_use]
     pub fn suggested_filename(&self) -> String {
-        sanitize_artifact_filename(
+        clean_artifact_filename(
             self.filename.as_deref().unwrap_or(&self.title),
             self.language.as_deref(),
             self.kind,
@@ -507,11 +511,19 @@ pub fn format_line_quote(
 
 /// Derives a safe, path-traversal-free filename for saving an artifact to disk.
 ///
-/// The model chooses `raw`, so the result never has an extension that a desktop system runs
-/// or resolves on a double-click, and never names a Windows device. Applying this function to
-/// its own result changes nothing.
+/// The model chooses `raw`, so extensions that are not known to be text or source code get
+/// `.txt` appended. Script and web extensions such as `.js`, which some systems do run, are kept
+/// only where no other extension comes before them. The result never names a Windows device.
+/// Applying this function to its own result changes nothing.
 #[must_use]
 pub fn sanitize_artifact_filename(raw: &str, language: Option<&str>, kind: ArtifactKind) -> String {
+    rename_windows_device(&neutralize_extension(&clean_artifact_filename(
+        raw, language, kind,
+    )))
+}
+
+/// Reduces `raw` to a file name without a path, with a default extension if it has none.
+fn clean_artifact_filename(raw: &str, language: Option<&str>, kind: ArtifactKind) -> String {
     // Take only the basename after any '/' or '\' separator.
     let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
 
@@ -526,7 +538,7 @@ pub fn sanitize_artifact_filename(raw: &str, language: Option<&str>, kind: Artif
 
     let trimmed = clean.trim_matches(|c| c == '.' || c == '-');
     if !trimmed.is_empty() && trimmed.contains('.') {
-        return rename_windows_device(&neutralize_extension(trimmed));
+        return trimmed.to_owned();
     }
 
     let stem = if trimmed.is_empty() {
@@ -535,17 +547,21 @@ pub fn sanitize_artifact_filename(raw: &str, language: Option<&str>, kind: Artif
         trimmed
     };
     let ext = default_extension(language, kind);
-    rename_windows_device(&format!("{stem}.{ext}"))
+    format!("{stem}.{ext}")
 }
 
 /// Appends `.txt` to `name` unless its last extension is safe to keep.
 fn neutralize_extension(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
-    let mut parts = lower.rsplit('.');
-    let extension = parts.next().unwrap_or_default();
-    let is_disguised = parts.any(|part| DISGUISE_EXTENSIONS.contains(&part));
+    let mut parts = lower.split('.').skip(1).collect::<Vec<_>>();
+    let extension = parts.pop().unwrap_or_default();
+    let is_source_name = || {
+        parts.iter().all(|part| {
+            SOURCE_NAME_PARTS.contains(part) || part.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    };
     if PASSIVE_EXTENSIONS.contains(&extension)
-        || (ACTIVE_SOURCE_EXTENSIONS.contains(&extension) && !is_disguised)
+        || (ACTIVE_SOURCE_EXTENSIONS.contains(&extension) && is_source_name())
     {
         name.to_owned()
     } else {
@@ -965,7 +981,7 @@ mod tests {
     }
 
     #[test]
-    fn saved_names_never_get_an_extension_that_the_system_runs() {
+    fn saved_names_keep_only_known_text_and_source_extensions() {
         for (raw, expected) in [
             ("Invoice.pdf.bat", "Invoice.pdf.bat.txt"),
             ("Q3 report.pdf.HTA", "Q3-report.pdf.HTA.txt"),
@@ -984,6 +1000,14 @@ mod tests {
             // Source files keep their extension unless they pose as a document.
             ("Invoice.pdf.js", "Invoice.pdf.js.txt"),
             ("photo.JPG.html", "photo.JPG.html.txt"),
+            ("Statement.xlsm.js", "Statement.xlsm.js.txt"),
+            ("photo.heic.js", "photo.heic.js.txt"),
+            ("notes.md.js", "notes.md.js.txt"),
+            ("Invoice.pdf .js", "Invoice.pdf-.js.txt"),
+            ("Invoice.pdf\u{200b}.js", "Invoice.pdf.js.txt"),
+            ("Invoice.pdf.test.js", "Invoice.pdf.test.js.txt"),
+            ("jquery-3.7.1.min.js", "jquery-3.7.1.min.js"),
+            ("vite.config.mjs", "vite.config.mjs"),
             ("app.js", "app.js"),
             ("app.test.js", "app.test.js"),
             ("scripts/deploy.sh", "deploy.sh"),

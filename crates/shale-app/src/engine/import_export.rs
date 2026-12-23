@@ -454,6 +454,19 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
     }
 }
 
+/// Explains a `.txt` that Shale added to an extension it does not trust. Empty if it did not.
+fn added_txt_note(requested: &str, saved: &str) -> &'static str {
+    let is_added = saved
+        .strip_suffix(".txt")
+        .is_some_and(|original| original.contains('.'))
+        && !requested.to_ascii_lowercase().ends_with(".txt");
+    if is_added {
+        ". Added .txt so that it cannot run by accident. Rename the file to use it."
+    } else {
+        ""
+    }
+}
+
 pub(super) fn dispatch_export_artifact(
     state: &Arc<EngineState>,
     filename: String,
@@ -463,6 +476,7 @@ pub(super) fn dispatch_export_artifact(
     let export_dir_override = state.config.export_dir_override.clone();
     let safe_name =
         shale_core::sanitize_artifact_filename(&filename, None, shale_core::ArtifactKind::Code);
+    let note = added_txt_note(&filename, &safe_name);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     std::hash::Hash::hash(&safe_name, &mut hasher);
     let task_key =
@@ -480,7 +494,7 @@ pub(super) fn dispatch_export_artifact(
                 s.notify(
                     NotificationLevel::Success,
                     "Artifact Saved",
-                    format!("Saved artifact to {}", path.display()),
+                    format!("Saved artifact to {}{note}", path.display()),
                 );
             }
             Ok(Err(err)) => {
