@@ -30,7 +30,9 @@ use crate::theme::{
     core_rgba_to_hsla, format_number, format_usd, kbd_chip, platform_shortcut, provider_dot,
     provider_dot_color, tabular_mono_features,
 };
-use crate::views::{McpExternalImportSource, McpFormTransport, ShaleRootView, keyed_focus_handle};
+use crate::views::{
+    McpExternalImportSource, McpFormTransport, ShaleRootView, approval_args, keyed_focus_handle,
+};
 
 impl ShaleRootView {
     pub(crate) fn render_settings(
@@ -812,6 +814,126 @@ impl ShaleRootView {
             .child(rows)
     }
 
+    /// Lists one MCP server's tools with an "Ask / Always allow" choice each.
+    fn render_mcp_tool_permissions(
+        &self,
+        server_ix: usize,
+        server_id: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = ShalePalette::from_app(cx);
+        let mono = cx.theme().mono_font_family.clone();
+        let tools = self.state.mcp_tool_permissions(server_id);
+        let has_grants = tools.iter().any(|tool| tool.always_allowed);
+        let revoke_all_id = server_id.to_owned();
+
+        let mut rows = v_flex()
+            .id(("settings-mcp-tool-list", server_ix))
+            .w_full()
+            .max_h(px(280.))
+            .overflow_y_scroll()
+            .gap(px(4.));
+        if tools.is_empty() {
+            rows = rows.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(p.muted_foreground)
+                    .child("No tools to show. Tools appear here while the server is connected."),
+            );
+        }
+        for (tool_ix, tool) in tools.into_iter().enumerate() {
+            let label = approval_args::visible_label(&tool.name);
+            let choice = |id: &str, text: &'static str, allowed: bool, cx: &mut Context<Self>| {
+                let is_current = tool.always_allowed == allowed;
+                let server_id = server_id.to_owned();
+                let tool_name = tool.name.clone();
+                Button::new(SharedString::from(format!("{id}-{server_ix}-{tool_ix}")))
+                    .xsmall()
+                    .outline()
+                    .label(text)
+                    .selected(is_current)
+                    .toggled(is_current)
+                    .accessibility_label(format!("{text}: {label}"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !is_current {
+                            this.set_tool_always_allow(&server_id, &tool_name, allowed, cx);
+                        }
+                    }))
+            };
+            let ask = choice("settings-mcp-tool-ask", "Ask", false, cx);
+            // The engine can only grant a tool that the server offers right now.
+            let allow = choice("settings-mcp-tool-allow", "Always allow", true, cx)
+                .disabled(!tool.is_live && !tool.always_allowed);
+            rows = rows.child(
+                h_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .font_family(mono.clone())
+                            .text_color(p.foreground)
+                            .child(label.clone()),
+                    )
+                    .when(!tool.is_live, |row| {
+                        row.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(p.tertiary)
+                                .whitespace_nowrap()
+                                .child("not available now"),
+                        )
+                    })
+                    .child(h_flex().gap(px(4.)).flex_shrink_0().child(ask).child(allow)),
+            );
+        }
+
+        v_flex()
+            .id(("settings-mcp-tool-permissions", server_ix))
+            .test_support()
+            .w_full()
+            .px(px(14.))
+            .py(px(10.))
+            .gap(px(8.))
+            .border_t_1()
+            .border_color(p.border_subtle)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .text_color(p.muted_foreground)
+                            .child("Tools set to Always allow run without asking you first."),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "settings-mcp-revoke-all-{server_ix}"
+                        )))
+                        .ghost()
+                        .danger()
+                        .xsmall()
+                        .label("Revoke all grants")
+                        .disabled(!has_grants)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.revoke_server_always_allow(&revoke_all_id, cx);
+                        })),
+                    ),
+            )
+            .child(rows)
+    }
+
     fn render_settings_mcp(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
         let mono = cx.theme().mono_font_family.clone();
@@ -948,6 +1070,8 @@ impl ShaleRootView {
                 let enabled = cfg.enabled;
                 let timeout_badge = cfg.tool_timeout_secs.map(|s| format!("{s}s"));
                 let row_is_editing = editing_id.as_deref() == Some(cfg.id.as_str());
+                let permissions_open = self.state.expanded_mcp_permissions.contains(&cfg.id);
+                let server_id_permissions = cfg.id.clone();
 
                 list = list.child(
                     h_flex()
@@ -1043,6 +1167,31 @@ impl ShaleRootView {
                                         .child(tool_count),
                                 )
                                 .child(
+                                    Button::new(SharedString::from(format!(
+                                        "settings-mcp-permissions-{idx}"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(if permissions_open {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .label("Permissions")
+                                    .accessibility_label(format!(
+                                        "Tool permissions for {}",
+                                        cfg.name
+                                    ))
+                                    .aria_expanded(permissions_open)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let expanded = &mut this.state.expanded_mcp_permissions;
+                                        if !expanded.remove(&server_id_permissions) {
+                                            expanded.insert(server_id_permissions.clone());
+                                        }
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
                                     Switch::new(("settings-mcp-switch", idx))
                                         .small()
                                         .checked(enabled)
@@ -1089,6 +1238,9 @@ impl ShaleRootView {
                                 ),
                         ),
                 );
+                if permissions_open {
+                    list = list.child(self.render_mcp_tool_permissions(idx, &cfg.id, cx));
+                }
             }
 
             list.into_any_element()

@@ -603,6 +603,9 @@ pub enum AppCommand {
         tool_name: String,
         allowed: bool,
     },
+    /// Revokes every `Always allow` grant of one MCP server, keeping the server
+    /// and its stored secrets.
+    RevokeServerAlwaysAllow { server_id: String },
     /// Fetches the latest available models from a provider.
     RefreshModels {
         provider_id: Option<ProviderId>,

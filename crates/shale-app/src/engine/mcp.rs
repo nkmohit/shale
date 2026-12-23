@@ -266,6 +266,7 @@ pub(super) async fn execute_round_tool_calls(
                     .is_some_and(|r| r.approval == ToolApprovalState::Approved);
                 if auto_approved {
                     record.approval = ToolApprovalState::Approved;
+                    record.auto_approved = true;
                 }
                 let idx = assistant_msg.tool_calls.len();
                 assistant_msg.tool_calls.push(record.clone());
@@ -557,7 +558,15 @@ pub(super) async fn handle_set_tool_always_allow(
         return;
     }
 
-    if let Err(err) = state.mcp.set_always_allow(&server_id, &tool_name, allowed) {
+    if !allowed {
+        // Repeated after the withdrawal at dispatch, because a preferences save
+        // or a grant queued earlier on the lane may have restored the tool.
+        state.withdraw_always_allow(|server, tool| server == server_id && tool == tool_name);
+        persist_always_allow(state, move |tools| tools.retain(|key| *key != canonical)).await;
+        return;
+    }
+
+    if let Err(err) = state.mcp.set_always_allow(&server_id, &tool_name, true) {
         state.notify(
             NotificationLevel::Warning,
             "Always-Allow Update Failed",
@@ -565,36 +574,57 @@ pub(super) async fn handle_set_tool_always_allow(
         );
         return;
     }
+    if let Ok(mut saved) = state.saved_always_allow.lock()
+        && !saved.contains(&canonical)
+    {
+        saved.push(canonical.clone());
+    }
+    persist_always_allow(state, move |tools| {
+        if !tools.contains(&canonical) {
+            tools.push(canonical);
+        }
+    })
+    .await;
+}
 
+pub(super) async fn handle_revoke_server_always_allow(state: &Arc<EngineState>, server_id: String) {
+    // Repeated for the same reason as in `handle_set_tool_always_allow`.
+    state.withdraw_always_allow(|server, _| server == server_id);
+    persist_always_allow(state, move |tools| {
+        tools.retain(|key| parse_scoped_tool_key(key).is_some_and(|(sid, _)| sid != server_id));
+    })
+    .await;
+}
+
+/// Applies `update` to the persisted `Always allow` list and tells the UI.
+async fn persist_always_allow(
+    state: &Arc<EngineState>,
+    update: impl FnOnce(&mut Vec<String>) + Send + 'static,
+) {
     let store = Arc::clone(&state.store);
-    let key_clone = canonical.clone();
     match tokio::task::spawn_blocking(move || {
         let mut prefs = store
             .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)?
             .unwrap_or_default();
+        update(&mut prefs.always_allow_tools);
         prefs.sanitize();
-        if allowed {
-            if !prefs.always_allow_tools.contains(&key_clone) {
-                prefs.always_allow_tools.push(key_clone);
-            }
-        } else {
-            prefs.always_allow_tools.retain(|k| k != &key_clone);
-        }
         store.set_setting_json(PREFERENCES_SETTING_KEY, &prefs)?;
         Ok::<_, shale_store::StoreError>(prefs)
     })
     .await
     {
-        Ok(Ok(prefs)) => {
-            if let Ok(mut saved) = state.saved_always_allow.lock() {
-                saved.clone_from(&prefs.always_allow_tools);
+        Ok(Ok(mut prefs)) => {
+            // Another revocation may be queued behind this write, so its tool is
+            // still on disk. Listing it would make the UI approve its calls again.
+            if let Ok(saved) = state.saved_always_allow.lock() {
+                prefs.always_allow_tools.retain(|key| saved.contains(key));
             }
             state.emit(CoreEvent::PreferencesLoaded { preferences: prefs });
         }
         Ok(Err(err)) => {
             state.report_persistence_error("Failed to persist always-allow preference", err);
         }
-        Err(err) => tracing::error!(error = %err, "set_tool_always_allow panicked"),
+        Err(err) => tracing::error!(error = %err, "persist_always_allow panicked"),
     }
 }
 
@@ -691,15 +721,45 @@ impl EngineState {
     /// Re-applies persisted server-scoped `Always allow` keys onto connected MCP
     /// servers, binding each grant to the live tool's `input_schema`.
     pub(super) fn sync_saved_always_allow_to_mcp(&self) {
-        let desired: Vec<String> = self
-            .saved_always_allow
-            .lock()
-            .map(|list| list.clone())
-            .unwrap_or_default();
-        for key in &desired {
+        // Held for the whole loop so that a concurrent `withdraw_always_allow`
+        // cannot run in the middle and have its grant restored from a stale copy.
+        let Ok(saved) = self.saved_always_allow.lock() else {
+            return;
+        };
+        for key in saved.iter() {
             if let Some((server_id, tool_name)) = parse_scoped_tool_key(key) {
                 let _ = self.mcp.set_always_allow(server_id, tool_name, true);
             }
         }
+    }
+
+    /// Drops the `Always allow` grants selected by `is_revoked(server_id,
+    /// tool_name)` from every in-memory copy, without waiting for the disk.
+    ///
+    /// The approval gate decides the next call. The saved list would restore the
+    /// grant on the next reconnect, and the cached preferences would write it
+    /// back on the next budget change.
+    pub(super) fn withdraw_always_allow(&self, is_revoked: impl Fn(&str, &str) -> bool) {
+        let is_kept = |key: &String| {
+            !parse_scoped_tool_key(key).is_some_and(|(server, tool)| is_revoked(server, tool))
+        };
+        {
+            let mut saved = self
+                .saved_always_allow
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            saved.retain(is_kept);
+            for grant in self.mcp.always_allowed_tools() {
+                if is_revoked(&grant.server_id, &grant.tool_name) {
+                    self.mcp
+                        .revoke_always_allow(&grant.server_id, &grant.tool_name);
+                }
+            }
+        }
+        self.preferences
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .always_allow_tools
+            .retain(is_kept);
     }
 }

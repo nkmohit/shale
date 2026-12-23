@@ -31,6 +31,7 @@ use gpui_kit::{
     ListAlignment, ListOffset, ListState, ParentElement as _, Pixels, Render, ScrollHandle,
     Styled as _, Subscription, Task, Window, div, point, prelude::*, px,
 };
+use shale_core::mcp::{parse_scoped_tool_key, scoped_tool_key};
 use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
     ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, Folder, FolderId, MAX_ARENA_COLUMNS,
@@ -2806,6 +2807,42 @@ impl ShaleRootView {
             self.cancel_edit_mcp_server(window, cx);
         }
         self.emit_command(AppCommand::DeleteMcpServer {
+            server_id: server_id.to_owned(),
+        });
+        cx.notify();
+    }
+
+    /// Grants or revokes `Always allow` for one MCP tool.
+    ///
+    /// A revocation applies to the UI at once. A grant is shown only when the
+    /// engine confirms it with [`CoreEvent::PreferencesLoaded`], because the
+    /// engine refuses tools that the server no longer offers.
+    pub(crate) fn set_tool_always_allow(
+        &mut self,
+        server_id: &str,
+        tool_name: &str,
+        allowed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !allowed {
+            self.state
+                .always_allow_tools
+                .remove(&scoped_tool_key(server_id, tool_name));
+        }
+        self.emit_command(AppCommand::SetToolAlwaysAllow {
+            server_id: server_id.to_owned(),
+            tool_name: tool_name.to_owned(),
+            allowed,
+        });
+        cx.notify();
+    }
+
+    /// Revokes every `Always allow` grant of one MCP server.
+    pub(crate) fn revoke_server_always_allow(&mut self, server_id: &str, cx: &mut Context<Self>) {
+        self.state.always_allow_tools.retain(|key| {
+            parse_scoped_tool_key(key).is_some_and(|(granted_id, _)| granted_id != server_id)
+        });
+        self.emit_command(AppCommand::RevokeServerAlwaysAllow {
             server_id: server_id.to_owned(),
         });
         cx.notify();

@@ -624,3 +624,127 @@ fn settings_keybindings_global_hotkey_recorder_and_portal_diagnostics(cx: &mut T
     })
     .unwrap();
 }
+
+fn preferences_with_grants(keys: &[&str]) -> CoreEvent {
+    CoreEvent::PreferencesLoaded {
+        preferences: shale_core::AppPreferences {
+            always_allow_tools: keys.iter().map(|key| (*key).to_owned()).collect(),
+            ..Default::default()
+        },
+    }
+}
+
+#[gpui_kit::test]
+fn revoking_a_grant_in_settings_makes_the_next_call_pending(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Mcp;
+    // `write_file` is granted but not offered by the server right now.
+    state.always_allow_tools = [
+        "filesystem::read_file",
+        "filesystem::write_file",
+        "github::get_pull_request",
+    ]
+    .map(str::to_owned)
+    .into();
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("settings-mcp-revoke-all-0").is_none());
+        window.click("settings-mcp-permissions-0", cx);
+        window.render_frame(cx);
+
+        // Sorted by name: list_directory, read_file, write_file.
+        window.click("settings-mcp-tool-ask-0-1", cx);
+        assert!(matches!(
+            commands.lock().unwrap().last(),
+            Some(AppCommand::SetToolAlwaysAllow { server_id, tool_name, allowed: false })
+                if server_id == "filesystem" && tool_name == "read_file"
+        ));
+
+        let (conversation_id, message_id) = {
+            let state = view.read(cx).state();
+            (
+                state.active_tree.as_ref().unwrap().conversation().id,
+                state.active_messages().last().unwrap().id,
+            )
+        };
+        let tool_call = ToolCallRecord::pending("filesystem", "read_file", json!({"path": "a"}));
+        let call_id = tool_call.id;
+        view.update(cx, |root, cx| {
+            root.apply_core_event(
+                CoreEvent::ToolApprovalRequested {
+                    conversation_id,
+                    message_id,
+                    tool_call,
+                },
+                window,
+                cx,
+            );
+        });
+        let messages = view.read(cx).state().active_messages();
+        let shown = messages
+            .iter()
+            .flat_map(|msg| &msg.tool_calls)
+            .find(|call| call.id == call_id)
+            .expect("requested call is shown");
+        assert_eq!(shown.approval, ToolApprovalState::Pending);
+        assert!(
+            !commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|command| matches!(command, AppCommand::ApproveToolCall { .. }))
+        );
+
+        // A new grant shows once the engine confirms it.
+        window.render_frame(cx);
+        window.click("settings-mcp-tool-allow-0-0", cx);
+        assert!(matches!(
+            commands.lock().unwrap().last(),
+            Some(AppCommand::SetToolAlwaysAllow { tool_name, allowed: true, .. })
+                if tool_name == "list_directory"
+        ));
+        let list_directory = "filesystem::list_directory";
+        assert!(
+            !view
+                .read(cx)
+                .state()
+                .always_allow_tools
+                .contains(list_directory)
+        );
+        view.update(cx, |root, cx| {
+            root.apply_core_event(
+                preferences_with_grants(&[
+                    list_directory,
+                    "filesystem::write_file",
+                    "github::get_pull_request",
+                ]),
+                window,
+                cx,
+            );
+        });
+        assert!(
+            view.read(cx)
+                .state()
+                .always_allow_tools
+                .contains(list_directory)
+        );
+
+        window.render_frame(cx);
+        window.click("settings-mcp-revoke-all-0", cx);
+        assert!(matches!(
+            commands.lock().unwrap().last(),
+            Some(AppCommand::RevokeServerAlwaysAllow { server_id }) if server_id == "filesystem"
+        ));
+        let state = view.read(cx).state();
+        assert_eq!(
+            state.always_allow_tools,
+            ["github::get_pull_request".to_owned()].into()
+        );
+        // The tool that is not offered has nothing left to manage.
+        assert_eq!(state.mcp_tool_permissions("filesystem").len(), 2);
+    })
+    .unwrap();
+}

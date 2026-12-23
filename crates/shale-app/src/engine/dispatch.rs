@@ -25,7 +25,8 @@ use super::knowledge::{
 };
 use super::mcp::{
     dispatch_approve_tool_call, dispatch_deny_tool_call, handle_delete_mcp_server,
-    handle_save_mcp_server, handle_set_mcp_server_enabled, handle_set_tool_always_allow,
+    handle_revoke_server_always_allow, handle_save_mcp_server, handle_set_mcp_server_enabled,
+    handle_set_tool_always_allow,
 };
 use super::models::{handle_discover_local_runtimes, handle_refresh_models};
 use super::providers::{
@@ -339,9 +340,23 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             tool_name,
             allowed,
         } => {
+            if !allowed {
+                // Take effect now: earlier work on the lane may be slow, and a
+                // tool call must not be auto-approved while it finishes.
+                state.withdraw_always_allow(|server, tool| {
+                    server == server_id.as_str() && tool == tool_name.as_str()
+                });
+            }
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Preferences, async move {
                 handle_set_tool_always_allow(&s, server_id, tool_name, allowed).await;
+            });
+        }
+        AppCommand::RevokeServerAlwaysAllow { server_id } => {
+            state.withdraw_always_allow(|server, _| server == server_id.as_str());
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Preferences, async move {
+                handle_revoke_server_always_allow(&s, server_id).await;
             });
         }
         AppCommand::RefreshModels {

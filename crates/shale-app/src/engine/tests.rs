@@ -1,5 +1,6 @@
 use super::conversations::{handle_create_conversation, handle_fork_conversation};
 use super::import_export::resolve_export_path;
+use super::mcp::handle_set_tool_always_allow;
 use super::providers::{ProviderCacheKey, resolve_preset_for_config, select_provider_config};
 use super::settings::{
     handle_delete_prompt_template, handle_record_prompt_template_use, handle_save_prompt_template,
@@ -500,4 +501,43 @@ async fn prompt_template_handlers_persist_and_emit_events() {
         }
         other => panic!("expected PromptTemplatesUpdated, got {other:?}"),
     }
+}
+
+/// Two revocations sent back to back: the first write still finds the second
+/// tool on disk, but must not report it, or the UI would approve its calls.
+#[tokio::test]
+async fn overlapping_always_allow_revocations_never_report_a_revoked_tool() {
+    let (state, mut rx) = test_engine_state();
+    let preferences = AppPreferences {
+        always_allow_tools: vec!["a::run".into(), "b::run".into()],
+        ..AppPreferences::default()
+    };
+    state
+        .store
+        .set_setting_json(PREFERENCES_SETTING_KEY, &preferences)
+        .expect("save preferences");
+    state.set_cached_preferences(&preferences);
+    *state.saved_always_allow.lock().unwrap() = preferences.always_allow_tools;
+
+    // Dispatch withdraws both in memory before either write runs.
+    state.withdraw_always_allow(|server, tool| server == "a" && tool == "run");
+    state.withdraw_always_allow(|server, tool| server == "b" && tool == "run");
+    assert!(state.saved_always_allow.lock().unwrap().is_empty());
+    assert!(state.current_preferences().always_allow_tools.is_empty());
+
+    for server_id in ["a", "b"] {
+        handle_set_tool_always_allow(&state, server_id.into(), "run".into(), false).await;
+        match rx.try_recv().expect("PreferencesLoaded event") {
+            CoreEvent::PreferencesLoaded { preferences } => {
+                assert!(preferences.always_allow_tools.is_empty());
+            }
+            other => panic!("expected PreferencesLoaded, got {other:?}"),
+        }
+    }
+    let on_disk: AppPreferences = state
+        .store
+        .get_setting_json(PREFERENCES_SETTING_KEY)
+        .expect("read preferences")
+        .expect("preferences exist");
+    assert!(on_disk.always_allow_tools.is_empty());
 }

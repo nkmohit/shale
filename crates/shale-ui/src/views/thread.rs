@@ -1462,6 +1462,12 @@ fn render_tool_call_card(
     let mono = cx.theme().mono_font_family.clone();
     let tc_id = tc.id;
     let is_pending = tc.approval == ToolApprovalState::Pending;
+    // A denied call never ran, so its auto-approval is not worth reporting.
+    let ran_auto_approved = tc.auto_approved
+        && matches!(
+            tc.approval,
+            ToolApprovalState::Approved | ToolApprovalState::Cancelled { .. }
+        );
 
     let state_tag = match &tc.approval {
         ToolApprovalState::Pending => {
@@ -1565,6 +1571,10 @@ fn render_tool_call_card(
     let server_id_allow = tc.server_id.clone();
     let tool_name_allow = tc.tool_name.clone();
     let scoped_key_allow = tc.scoped_tool_key();
+    let view_stop_auto_approve = view.clone();
+    let server_id_stop = tc.server_id.clone();
+    let tool_name_stop = tc.tool_name.clone();
+    let stop_auto_approve_label = format!("Stop auto-approving {server_label}/{tool_label}");
 
     v_flex()
         .id(("mcp-card", row_ix * 16 + tc_idx))
@@ -1627,7 +1637,54 @@ fn render_tool_call_card(
                                 .child(tool_label)
                         }),
                 )
-                .child(state_tag),
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .items_center()
+                        .flex_shrink_0()
+                        .when(ran_auto_approved, |this| {
+                            this.child(
+                                div()
+                                    .id(("mcp-auto-approved", row_ix * 16 + tc_idx))
+                                    .test_support()
+                                    .aria_label("Auto-approved by an Always allow grant")
+                                    .child(
+                                        Tag::custom(p.elevated, p.muted_foreground, p.border)
+                                            .outline()
+                                            .small()
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .whitespace_nowrap()
+                                                    .child("auto-approved"),
+                                            ),
+                                    ),
+                            )
+                        })
+                        // Hidden once the grant is gone: the chip describes this
+                        // past call, the button acts on the current grant.
+                        .when(ran_auto_approved && always_allow, |this| {
+                            this.child(
+                                Button::new(("mcp-stop-auto-approve", row_ix * 16 + tc_idx))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Stop auto-approving")
+                                    .accessibility_label(stop_auto_approve_label)
+                                    .on_click(move |_, _, cx| {
+                                        view_stop_auto_approve.update(cx, |this, cx| {
+                                            this.set_tool_always_allow(
+                                                &server_id_stop,
+                                                &tool_name_stop,
+                                                false,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                        })
+                        .child(state_tag),
+                ),
         )
         .child({
             let args_id: gpui_kit::ElementId = if is_primary_pending {

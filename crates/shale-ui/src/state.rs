@@ -746,6 +746,15 @@ pub struct CoreEventEffect {
     pub open_quick_ask: bool,
 }
 
+/// One tool of an MCP server as listed in Settings, with its approval setting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpToolPermission {
+    pub name: String,
+    pub always_allowed: bool,
+    /// Whether the server offers the tool right now.
+    pub is_live: bool,
+}
+
 impl CoreEventEffect {
     /// Records an active-timeline row index that needs height remeasurement.
     ///
@@ -1642,6 +1651,8 @@ pub struct ShaleUiState {
     pub mcp_enabled_in_composer: bool,
     pub mcp_previously_enabled_servers: HashSet<String>,
     pub always_allow_tools: HashSet<String>,
+    /// MCP servers whose tool permissions are unfolded in Settings.
+    pub expanded_mcp_permissions: HashSet<String>,
     pub expanded_reasoning: HashSet<MessageId>,
     pub expanded_tool_outputs: HashSet<ToolCallId>,
     /// Tool calls whose argument preview the user expanded past the safety cut.
@@ -1799,6 +1810,7 @@ impl Default for ShaleUiState {
             mcp_enabled_in_composer: true,
             mcp_previously_enabled_servers: HashSet::new(),
             always_allow_tools: HashSet::new(),
+            expanded_mcp_permissions: HashSet::new(),
             expanded_reasoning: HashSet::new(),
             expanded_tool_outputs: HashSet::new(),
             expanded_tool_args: HashSet::new(),
@@ -4111,6 +4123,38 @@ impl ShaleUiState {
             .get(&self.cost_period)
             .cloned()
             .unwrap_or_else(|| self.cost_summary.clone())
+    }
+
+    /// Lists the tools of one MCP server with their approval setting, by name.
+    ///
+    /// Includes tools that hold a grant but are not offered right now (the
+    /// server is off or disconnected), so that every saved grant can be revoked.
+    #[must_use]
+    pub fn mcp_tool_permissions(&self, server_id: &str) -> Vec<McpToolPermission> {
+        let mut tools: Vec<McpToolPermission> = self
+            .mcp_tools
+            .iter()
+            .filter(|tool| tool.server_id == server_id)
+            .map(|tool| McpToolPermission {
+                name: tool.name.clone(),
+                always_allowed: self.always_allow_tools.contains(&tool.scoped_key()),
+                is_live: true,
+            })
+            .collect();
+        for key in &self.always_allow_tools {
+            if let Some((granted_id, tool_name)) = parse_scoped_tool_key(key)
+                && granted_id == server_id
+                && !tools.iter().any(|tool| tool.name == tool_name)
+            {
+                tools.push(McpToolPermission {
+                    name: tool_name.to_owned(),
+                    always_allowed: true,
+                    is_live: false,
+                });
+            }
+        }
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
+        tools
     }
 
     /// Returns the rolling 30-day ("This month") spend summary for the sidebar
