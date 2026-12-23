@@ -392,6 +392,64 @@ CREATE TABLE prompt_templates (
 CREATE INDEX idx_prompt_templates_usage ON prompt_templates(use_count DESC, slug ASC);
 "#;
 
+/// Schema version 9: bookkeeping for opt-in multi-device sync. Every table stays
+/// empty until the user turns sync on, and none of them holds key material.
+///
+/// * `sync_profile`: the single row describing this device's setup.
+/// * `sync_devices`: how far each other device's log has been applied.
+/// * `sync_records`: last synced version of every record.
+/// * `sync_outbox`: sealed segments not uploaded yet.
+/// * `sync_conflicts`: losing values of concurrent edits, kept for recovery.
+const V9_SYNC: &str = r#"
+CREATE TABLE sync_profile (
+    id             INTEGER PRIMARY KEY NOT NULL CHECK (id = 1),
+    folder         TEXT NOT NULL,
+    vault_id       TEXT NOT NULL,
+    device_id      TEXT NOT NULL,
+    next_seq       INTEGER NOT NULL,
+    last_hlc       INTEGER NOT NULL,
+    joining        INTEGER NOT NULL,
+    last_synced_at INTEGER
+);
+
+CREATE TABLE sync_devices (
+    device_id   TEXT PRIMARY KEY NOT NULL,
+    applied_seq INTEGER NOT NULL,
+    applied_hlc INTEGER NOT NULL
+);
+
+CREATE TABLE sync_records (
+    kind            TEXT NOT NULL,
+    id              TEXT NOT NULL,
+    conversation_id TEXT,
+    hash            TEXT NOT NULL,
+    hlc             INTEGER NOT NULL,
+    device_id       TEXT NOT NULL,
+    deleted         INTEGER NOT NULL,
+    PRIMARY KEY (kind, id)
+) WITHOUT ROWID;
+CREATE INDEX idx_sync_records_conversation
+    ON sync_records(conversation_id)
+    WHERE conversation_id IS NOT NULL;
+
+CREATE TABLE sync_outbox (
+    seq       INTEGER PRIMARY KEY NOT NULL,
+    first_hlc INTEGER NOT NULL,
+    changes   INTEGER NOT NULL,
+    sealed    BLOB NOT NULL
+);
+
+CREATE TABLE sync_conflicts (
+    kind         TEXT NOT NULL,
+    record_id    TEXT NOT NULL,
+    device_id    TEXT NOT NULL,
+    hlc          INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    recorded_at  INTEGER NOT NULL,
+    PRIMARY KEY (kind, record_id, device_id, hlc)
+);
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -433,6 +491,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 8,
         name: "prompt_templates",
         sql: V8_PROMPT_TEMPLATES,
+    },
+    Migration {
+        version: 9,
+        name: "sync",
+        sql: V9_SYNC,
     },
 ];
 

@@ -22,6 +22,7 @@ pub mod pdf;
 pub mod repo;
 pub mod search;
 pub mod secrets;
+pub mod sync;
 
 pub use db::{Store, write_private_file, write_private_file_atomic};
 pub use error::{StoreError, StoreResult};
@@ -48,6 +49,8 @@ pub use knowledge::{
 };
 pub use search::{SNIPPET_CLOSE, SNIPPET_OPEN};
 pub use secrets::{MemorySecretStore, default_secret_store};
+
+pub use sync::{MIN_PASSPHRASE_CHARS, SyncConflict, SyncError, SyncReport, SyncSetup};
 
 #[cfg(feature = "system-keyring")]
 pub use secrets::KeyringSecretStore;

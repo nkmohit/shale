@@ -23,7 +23,7 @@ use shale_core::{
     MentionCategory, MentionTrigger, Message, MessageId, MessageStatus, ModelCostBreakdown,
     ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary, PromptTemplate,
     ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit,
-    ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenUsage, ToolCallId,
+    ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, SyncStatus, TokenUsage, ToolCallId,
     ToolCallRecord, UpdateCheckStatus, builtin_model_catalog, builtin_presets,
     calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
     estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
@@ -744,6 +744,8 @@ pub struct CoreEventEffect {
     pub auto_approve_tool_call: Option<(ConversationId, MessageId, ToolCallId)>,
     pub flush_pending_send: Option<ConversationId>,
     pub open_quick_ask: bool,
+    /// Conversation whose tree changed in storage and must be loaded again.
+    pub reload_conversation: Option<ConversationId>,
 }
 
 impl CoreEventEffect {
@@ -1633,6 +1635,8 @@ pub struct ShaleUiState {
     pub discovered_runtimes: Vec<DiscoveredRuntimeSummary>,
     pub local_discovery_in_progress: bool,
     pub last_import_summary: Option<ImportSummary>,
+    /// Multi-device sync setup and progress; the default means sync is off.
+    pub sync_status: SyncStatus,
     pub last_external_config_import: Option<(String, usize, usize)>,
     pub presets: Vec<AssistantPreset>,
     pub active_preset_id: Option<PresetId>,
@@ -1790,6 +1794,7 @@ impl Default for ShaleUiState {
             discovered_runtimes: Vec::new(),
             local_discovery_in_progress: false,
             last_import_summary: None,
+            sync_status: SyncStatus::default(),
             last_external_config_import: None,
             presets,
             active_preset_id,
@@ -3280,6 +3285,20 @@ impl ShaleUiState {
             }
             CoreEvent::ImportCompleted { summary } => {
                 self.last_import_summary = Some(summary);
+            }
+            CoreEvent::SyncStatusChanged { status } => {
+                self.sync_status = status;
+            }
+            CoreEvent::ConversationsSynced { conversation_ids } => {
+                // Reloading would discard an inline edit the user is typing, so
+                // that window keeps its tree until the chat is opened again.
+                effect.reload_conversation = self
+                    .active_tree
+                    .as_ref()
+                    .map(|tree| tree.conversation().id)
+                    .filter(|id| {
+                        self.editing_message_id.is_none() && conversation_ids.contains(id)
+                    });
             }
             CoreEvent::CostSummaryUpdated {
                 period,

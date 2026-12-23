@@ -7381,6 +7381,7 @@ dependencies = [
  "flate2",
  "keyring",
  "proptest",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

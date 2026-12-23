@@ -460,6 +460,20 @@ impl ArenaTarget {
     }
 }
 
+/// State of opt-in multi-device sync, as shown in Settings. The default is off.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncStatus {
+    /// Folder the encrypted change log is kept in, or `None` while sync is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_path: Option<String>,
+    pub in_progress: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_at: Option<DateTime<Utc>>,
+    /// Problem found by the most recent run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
 /// Commands emitted by the UI thread and handled asynchronously off-thread.
 #[derive(Debug, Clone)]
 pub enum AppCommand {
@@ -725,6 +739,16 @@ pub enum AppCommand {
         warning_pct: Option<f64>,
         confirm_over_budget: Option<bool>,
     },
+    /// Turns on encrypted sync through a user-owned folder, or repeats the
+    /// passphrase when the key is missing from the OS keychain.
+    EnableSync {
+        folder_path: String,
+        passphrase: SecretKey,
+    },
+    /// Turns sync off and removes the key. Local data and the folder are kept.
+    DisableSync,
+    /// Runs one sync now. Ignored while sync is off.
+    SyncNow,
 }
 
 /// Events emitted by the background engine and consumed by the UI thread.
@@ -952,6 +976,14 @@ pub enum CoreEvent {
     BranchCompactionFailed {
         conversation_id: ConversationId,
         reason: String,
+    },
+    /// Multi-device sync was turned on or off, started, or finished.
+    SyncStatusChanged { status: SyncStatus },
+    /// Sync merged changes from other devices into these conversations.
+    ///
+    /// A window showing one of them should select it again to load the merge.
+    ConversationsSynced {
+        conversation_ids: Vec<ConversationId>,
     },
     /// User-facing status toast notification.
     Notification {

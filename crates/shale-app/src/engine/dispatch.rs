@@ -43,6 +43,7 @@ use super::settings::{
     handle_save_preferences, handle_save_preset, handle_save_prompt_template, handle_select_preset,
 };
 use super::streaming::dispatch_stop_generation;
+use super::sync::{dispatch_sync_now, handle_disable_sync, handle_enable_sync};
 use super::titles::handle_regenerate_title;
 use super::turns::{
     EditAndBranchParams, RegenerateParams, SendMessageParams, handle_edit_and_branch,
@@ -663,5 +664,21 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 .await;
             });
         }
+        AppCommand::EnableSync {
+            folder_path,
+            passphrase,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Sync, async move {
+                handle_enable_sync(&s, folder_path, passphrase).await;
+            });
+        }
+        AppCommand::DisableSync => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Sync, async move {
+                handle_disable_sync(&s).await;
+            });
+        }
+        AppCommand::SyncNow => dispatch_sync_now(state, true),
     }
 }

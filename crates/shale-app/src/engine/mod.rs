@@ -22,6 +22,7 @@ mod quick_ask;
 mod scheduler;
 mod settings;
 mod streaming;
+mod sync;
 mod titles;
 mod tree_cache;
 mod turns;
@@ -75,6 +76,9 @@ pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 10;
 /// Default interval for background process RSS sampling.
 pub const DEFAULT_RSS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
+/// Default interval between automatic runs while multi-device sync is on.
+pub const DEFAULT_SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
 /// Bounded timeout when draining a superseded or cancelled stream before mutating SQLite.
 const STREAM_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -91,7 +95,7 @@ const ACTIVE_PRESET_SETTING_KEY: &str = "ui.active_preset_id";
 const IMPORTED_THEMES_SETTING_KEY: &str = "ui.imported_themes_json";
 
 /// Key in `app_settings` storing versioned user workspace preferences.
-const PREFERENCES_SETTING_KEY: &str = "ui.preferences.v1";
+const PREFERENCES_SETTING_KEY: &str = shale_store::sync::PREFERENCES_SETTING_KEY;
 
 /// Maximum number of knowledge passages retrieved per RAG-enabled turn.
 const DEFAULT_KNOWLEDGE_TOP_K: usize = 6;
@@ -140,6 +144,8 @@ pub struct EngineConfig {
     /// When `None`, derived from the active model's context window (falling back
     /// to [`ToolOutputBudget::default`]).
     pub tool_output_budget: Option<ToolOutputBudget>,
+    /// Interval between automatic sync runs. Only used while sync is on.
+    pub sync_interval: Duration,
 }
 
 impl Default for EngineConfig {
@@ -155,6 +161,7 @@ impl Default for EngineConfig {
             export_dir_override: None,
             quick_ask_mode: false,
             tool_output_budget: None,
+            sync_interval: DEFAULT_SYNC_INTERVAL,
         }
     }
 }
@@ -400,6 +407,7 @@ struct EngineState {
     cost_cache: Mutex<Option<CostSummaryCache>>,
     hotkey_daemon: Arc<Mutex<crate::hotkey::HotkeyDaemon>>,
     rss_bytes: Arc<AtomicU64>,
+    sync: sync::SyncRuntime,
 }
 
 /// Background application engine wiring `shale-store`, `shale-providers`, and `shale-mcp`.
@@ -484,6 +492,7 @@ impl ShaleEngine {
             cost_cache: Mutex::new(None),
             hotkey_daemon: Arc::new(Mutex::new(hotkey_daemon)),
             rss_bytes: Arc::clone(&rss_bytes),
+            sync: sync::SyncRuntime::default(),
         });
 
         // Background RSS sampler task (runs off UI thread).

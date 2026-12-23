@@ -856,3 +856,88 @@ fn issue_150_honest_local_detection_session_only_badges_and_pluralization(cx: &m
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn sync_card_is_off_by_default_and_drives_the_sync_commands(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Data;
+    let open_chat = state.active_tree.as_ref().unwrap().conversation().id;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        // The card is the last one on the page.
+        window.scroll(
+            "settings-knowledge-card",
+            gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-2_000.))),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(window.try_find("settings-sync-card").is_some());
+        assert!(window.try_find("settings-sync-now-btn").is_none());
+
+        // Nothing is sent without a folder and a passphrase.
+        window.click("settings-sync-enable-btn", cx);
+        assert!(commands.lock().unwrap().is_empty());
+
+        let folder = view.read(cx).sync_folder_input().clone();
+        folder.update(cx, |s, cx| s.set_value("/tmp/shared", window, cx));
+        let passphrase = view.read(cx).sync_passphrase_input().clone();
+        passphrase.update(cx, |s, cx| s.set_value("correct horse", window, cx));
+        window.render_frame(cx);
+        window.click("settings-sync-enable-btn", cx);
+        assert!(passphrase.read(cx).value().is_empty());
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::SyncStatusChanged {
+                    status: shale_core::SyncStatus {
+                        folder_path: Some("/tmp/shared".into()),
+                        problem: Some("the sync key is missing".into()),
+                        ..Default::default()
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        window.scroll(
+            "settings-sync-card",
+            gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-2_000.))),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(window.try_find("settings-sync-problem").is_some());
+        window.click("settings-sync-now-btn", cx);
+        window.click("settings-sync-disable-btn", cx);
+
+        // Only the chat on screen is loaded again after a merge.
+        for ids in [vec![shale_core::ConversationId::new()], vec![open_chat]] {
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::ConversationsSynced {
+                        conversation_ids: ids,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        }
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(matches!(
+        cmds.as_slice(),
+        [
+            AppCommand::EnableSync { folder_path, passphrase },
+            AppCommand::SyncNow,
+            AppCommand::DisableSync,
+            AppCommand::SelectConversation { conversation_id },
+        ] if folder_path == "/tmp/shared"
+            && passphrase.expose() == "correct horse"
+            && *conversation_id == open_chat
+    ));
+}

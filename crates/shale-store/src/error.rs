@@ -42,6 +42,10 @@ pub enum StoreError {
     #[error("import error: {0}")]
     Import(String),
 
+    /// Multi-device sync could not run or could not read a remote file.
+    #[error("sync: {0}")]
+    Sync(#[from] crate::sync::SyncError),
+
     /// The internal connection lock was poisoned by a panicking thread.
     #[error("database connection lock poisoned")]
     LockPoisoned,

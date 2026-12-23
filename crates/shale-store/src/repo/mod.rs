@@ -25,9 +25,11 @@ pub use conversations::DeletedUsageEntry;
 pub use mcp::{mcp_env_account, mcp_header_account, mcp_url_query_account};
 
 pub(crate) use conversations::{conversation_exists_tx, insert_conversation_tx};
-pub(crate) use messages::insert_message_tx;
+pub(crate) use messages::{
+    for_each_message, for_each_message_in, insert_message_tx, message_by_id, update_message_tx,
+};
 pub(crate) use presets::upsert_preset_tx;
-pub(crate) use prompts::upsert_prompt_template_tx;
+pub(crate) use prompts::{prompt_template_by_id, upsert_prompt_template_tx};
 pub(crate) use providers::upsert_provider_config_tx;
 pub(crate) use settings::{get_setting_tx, set_setting_tx};
 
@@ -63,7 +65,7 @@ pub(crate) fn enum_from_string<T: DeserializeOwned>(
         .map_err(|e| StoreError::corrupt(ctx, e))
 }
 
-pub(super) fn parse_id<T: FromStr<Err = uuid::Error>>(
+pub(crate) fn parse_id<T: FromStr<Err = uuid::Error>>(
     ctx: &'static str,
     s: &str,
 ) -> StoreResult<T> {
@@ -78,7 +80,7 @@ pub(super) fn parse_opt_id<T: FromStr<Err = uuid::Error>>(
     s.map(|s| parse_id::<T>(ctx, &s)).transpose()
 }
 
-pub(super) fn parse_json<T: DeserializeOwned>(ctx: &'static str, s: &str) -> StoreResult<T> {
+pub(crate) fn parse_json<T: DeserializeOwned>(ctx: &'static str, s: &str) -> StoreResult<T> {
     serde_json::from_str(s).map_err(|e| StoreError::corrupt(ctx, e))
 }
 
@@ -99,12 +101,12 @@ pub(super) fn opt_to_json<T: Serialize>(v: &Option<T>) -> StoreResult<Option<Str
 // Shared transaction helpers
 // ---------------------------------------------------------------------------
 
-pub(super) fn next_sort(conn: &Connection, table: &'static str) -> StoreResult<i64> {
+pub(crate) fn next_sort(conn: &Connection, table: &'static str) -> StoreResult<i64> {
     let sql = format!("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM {table}");
     Ok(conn.query_row(&sql, [], |r| r.get(0))?)
 }
 
-pub(super) fn bump_updated_at(
+pub(crate) fn bump_updated_at(
     conn: &Connection,
     id: ConversationId,
     at: DateTime<Utc>,
@@ -128,7 +130,7 @@ pub(super) fn expect_one(
 
 /// Ensures `parent_id` is not `message_id` itself, exists in `messages`, and
 /// belongs to `conversation_id`.
-pub(super) fn validate_parent_in_conversation(
+pub(crate) fn validate_parent_in_conversation(
     conn: &Connection,
     conversation_id: ConversationId,
     message_id: MessageId,

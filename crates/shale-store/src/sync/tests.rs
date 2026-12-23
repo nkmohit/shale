@@ -1,0 +1,836 @@
+//! Multi-device scenarios. Every "device" is a separate store with its own
+//! in-memory keychain, and all of them share one folder.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use shale_core::{
+    AppPreferences, Attachment, AttachmentId, AttachmentKind, Conversation, Folder,
+    McpServerConfig, McpTransport, Message, MessageId, MessageStatus, PromptTemplate, ProviderKind,
+    SendMode, builtin_presets,
+};
+use tempfile::TempDir;
+
+use super::*;
+use crate::MemorySecretStore;
+
+const PASSPHRASE: &str = "correct horse battery";
+
+struct Rig {
+    root: TempDir,
+}
+
+impl Rig {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("shared")).unwrap();
+        Self { root }
+    }
+
+    fn shared(&self) -> PathBuf {
+        self.root.path().join("shared")
+    }
+
+    fn plain_device(&self, name: &str) -> Store {
+        let path = self.root.path().join(name).join("shale.db");
+        Store::open(path, Arc::new(MemorySecretStore::new())).unwrap()
+    }
+
+    fn device(&self, name: &str) -> Store {
+        let store = self.plain_device(name);
+        self.enable(&store);
+        store
+    }
+
+    fn enable(&self, store: &Store) {
+        store
+            .enable_sync(&self.shared(), &SecretKey::new(PASSPHRASE))
+            .unwrap();
+    }
+
+    fn segment_files(&self, store: &Store) -> Vec<PathBuf> {
+        let dir = self
+            .shared()
+            .join("shale-sync/devices")
+            .join(profile(store).device_id);
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+            .map(|entries| entries.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default();
+        files.sort();
+        files
+    }
+
+    /// Decrypts everything on the target.
+    fn decrypted_log(&self, store: &Store) -> String {
+        let target = FolderTarget::open(&self.shared()).unwrap();
+        let bytes = target.read_manifest().unwrap().unwrap();
+        let key = store.secrets().get(SYNC_KEY_ACCOUNT).unwrap().unwrap();
+        let vault = VaultManifest::parse(&bytes, MANIFEST_NAME)
+            .unwrap()
+            .unlock(&key)
+            .unwrap();
+        let mut log = String::new();
+        for (device, segments) in target.list_segments().unwrap() {
+            for seq in segments {
+                let bytes = target.read_segment(&device, seq).unwrap().unwrap();
+                let plain = vault.unseal(&segment_name(&device, seq), &bytes).unwrap();
+                log.push_str(&String::from_utf8(plain).unwrap());
+            }
+        }
+        log
+    }
+}
+
+fn profile(store: &Store) -> SyncProfile {
+    store.with_read_conn(load_profile).unwrap().unwrap()
+}
+
+fn sync(store: &Store) -> SyncReport {
+    let report = store.run_sync(&|| false).unwrap();
+    assert_eq!(report.issues, Vec::<String>::new());
+    report
+}
+
+/// Syncs until a full round changes nothing, and asserts that this is quick.
+fn settle(stores: &[&Store]) {
+    for _ in 0..6 {
+        let mut quiet = true;
+        for store in stores {
+            let report = sync(store);
+            quiet &= report.changes_sent == 0 && report.changes_received == 0;
+            assert_eq!(report.waiting_devices, 0);
+        }
+        if quiet {
+            return;
+        }
+    }
+    panic!("devices keep sending changes to each other");
+}
+
+/// Everything that is meant to be equal on all devices.
+fn snapshot(store: &Store) -> BTreeMap<String, String> {
+    store
+        .with_read_conn(|conn| {
+            let mut out = BTreeMap::new();
+            for key in [
+                ("folders", records::RecordKind::Folder),
+                ("presets", records::RecordKind::Preset),
+                ("prompt_templates", records::RecordKind::PromptTemplate),
+                ("conversations", records::RecordKind::ConversationTitle),
+                ("conversations", records::RecordKind::ConversationPinned),
+                ("conversations", records::RecordKind::ConversationFolder),
+                ("conversations", records::RecordKind::ConversationPreset),
+                ("messages", records::RecordKind::Message),
+            ] {
+                let mut stmt = conn.prepare(&format!("SELECT id FROM {}", key.0))?;
+                let ids: Vec<String> = stmt
+                    .query_map([], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+                for id in ids {
+                    let local = records::read_local(conn, &records::RecordKey::new(key.1, &id))?;
+                    out.insert(
+                        format!("{}/{id}", key.1.as_str()),
+                        local.map(|l| l.payload.to_string()).unwrap_or_default(),
+                    );
+                }
+            }
+            Ok(out)
+        })
+        .unwrap()
+}
+
+fn assert_converged(stores: &[&Store]) {
+    settle(stores);
+    let first = snapshot(stores[0]);
+    for store in &stores[1..] {
+        assert_eq!(first, snapshot(store));
+        assert_eq!(
+            store.count_messages().unwrap(),
+            stores[0].count_messages().unwrap()
+        );
+    }
+}
+
+fn chat(store: &Store, title: &str) -> (Conversation, Message) {
+    let conversation = Conversation::new(title);
+    store.create_conversation(&conversation).unwrap();
+    let prompt = Message::user(conversation.id, None, format!("{title} prompt"));
+    store.insert_message(&prompt).unwrap();
+    store
+        .set_active_leaf(conversation.id, Some(prompt.id))
+        .unwrap();
+    (conversation, prompt)
+}
+
+fn reply(store: &Store, parent: &Message, text: &str) -> Message {
+    let message = Message::assistant(
+        parent.conversation_id,
+        Some(parent.id),
+        ProviderKind::OpenAi,
+        "gpt-4.1",
+        text,
+        MessageStatus::Complete,
+    );
+    store.insert_message(&message).unwrap();
+    message
+}
+
+#[test]
+fn sync_is_off_until_enabled_and_writes_nothing() {
+    let rig = Rig::new();
+    let store = rig.plain_device("a");
+    chat(&store, "Local only");
+    assert_eq!(store.sync_setup().unwrap(), None);
+    assert!(matches!(
+        store.run_sync(&|| false),
+        Err(StoreError::Sync(SyncError::NotConfigured))
+    ));
+    assert_eq!(std::fs::read_dir(rig.shared()).unwrap().count(), 0);
+    let rows: i64 = store
+        .with_read_conn(|c| {
+            Ok(c.query_row(
+                "SELECT (SELECT COUNT(*) FROM sync_records) + (SELECT COUNT(*) FROM sync_outbox)",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[test]
+fn everything_reaches_a_second_device_and_search_works_there() {
+    let rig = Rig::new();
+    let a = rig.device("a");
+    let folder = Folder::new("Research", 3);
+    a.create_folder(&folder).unwrap();
+    let (conversation, prompt) = chat(&a, "Quantum");
+    a.move_conversation_to_folder(conversation.id, Some(folder.id))
+        .unwrap();
+    a.set_conversation_pinned(conversation.id, true).unwrap();
+    let mut answer = reply(&a, &prompt, "zebrafish answer");
+    answer.latency = Some(shale_core::ResponseLatency::from_metrics(123, 1777, 333));
+    a.update_message(&answer).unwrap();
+    let mut preset = builtin_presets()[0].clone();
+    preset.id = shale_core::PresetId::new();
+    preset.name = "Mine".into();
+    preset.default_params.temperature = Some(0.7);
+    a.upsert_preset(&preset).unwrap();
+    a.upsert_prompt_template(&PromptTemplate::new("/mine", "Mine", "Body"))
+        .unwrap();
+    a.set_setting_json(
+        PREFERENCES_SETTING_KEY,
+        &AppPreferences {
+            send_mode: SendMode::ModEnterSends,
+            monthly_budget_usd: 99.5,
+            keep_in_tray: true,
+            ..AppPreferences::default()
+        },
+    )
+    .unwrap();
+    sync(&a);
+
+    let b = rig.device("b");
+    let report = sync(&b);
+    assert_eq!(report.conversations_changed, vec![conversation.id]);
+    assert!(report.preferences_changed);
+    assert_eq!(report.conflicts, Vec::<String>::new());
+    let tree = b.load_tree(conversation.id).unwrap();
+    assert_eq!(tree.len(), 2);
+    assert_eq!(tree.conversation().title, "Quantum");
+    assert!(tree.conversation().pinned);
+    assert_eq!(tree.conversation().folder_id, Some(folder.id));
+    assert_eq!(tree.conversation().active_leaf, Some(answer.id));
+    assert_eq!(b.search_messages("zebrafish", 5).unwrap().0.len(), 1);
+    assert_eq!(b.get_preset(preset.id).unwrap(), preset);
+    assert_eq!(b.get_prompt_template("/mine").unwrap().body, "Body");
+    let preferences: AppPreferences = b
+        .get_setting_json(PREFERENCES_SETTING_KEY)
+        .unwrap()
+        .unwrap();
+    assert_eq!(preferences.send_mode, SendMode::ModEnterSends);
+    assert!((preferences.monthly_budget_usd - 99.5).abs() < f64::EPSILON);
+    assert!(!preferences.keep_in_tray, "device-specific settings stay");
+    assert_converged(&[&a, &b]);
+}
+
+#[test]
+fn concurrent_branches_merge_without_conflict() {
+    let rig = Rig::new();
+    let (a, b) = (rig.device("a"), rig.device("b"));
+    let (conversation, prompt) = chat(&a, "Branches");
+    settle(&[&a, &b]);
+
+    let from_a = reply(&a, &prompt, "answer from a");
+    let from_b = reply(&b, &prompt, "answer from b");
+    // Each user keeps looking at the branch they were on.
+    a.set_active_leaf(conversation.id, Some(from_a.id)).unwrap();
+    b.set_active_leaf(conversation.id, Some(from_b.id)).unwrap();
+    for store in [&a, &b, &a] {
+        assert_eq!(sync(store).conflicts, Vec::<String>::new());
+    }
+    assert_converged(&[&a, &b]);
+    for (store, leaf) in [(&a, from_a.id), (&b, from_b.id)] {
+        let tree = store.load_tree(conversation.id).unwrap();
+        assert_eq!(tree.len(), 3);
+        assert_eq!(tree.sibling_slice(from_a.id).1, 2);
+        assert_eq!(tree.conversation().active_leaf, Some(leaf));
+    }
+}
+
+#[test]
+fn different_fields_merge_and_the_same_field_keeps_the_loser() {
+    let rig = Rig::new();
+    let (a, b) = (rig.device("a"), rig.device("b"));
+    let (one, _) = chat(&a, "One");
+    let (two, _) = chat(&a, "Two");
+    settle(&[&a, &b]);
+
+    a.rename_conversation(one.id, "Renamed on A").unwrap();
+    b.set_conversation_pinned(one.id, true).unwrap();
+    a.rename_conversation(two.id, "Title A").unwrap();
+    b.rename_conversation(two.id, "Title B").unwrap();
+    assert_converged(&[&a, &b]);
+
+    let merged = b.get_conversation(one.id).unwrap();
+    assert_eq!(merged.title, "Renamed on A");
+    assert!(merged.pinned);
+    // B captured its rename later, so it wins everywhere.
+    assert_eq!(a.get_conversation(two.id).unwrap().title, "Title B");
+    for store in [&a, &b] {
+        let conflicts = store.list_sync_conflicts().unwrap();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].record_id, two.id.to_string());
+        assert_eq!(conflicts[0].payload_json, "\"Title A\"");
+    }
+
+    // Deleting the chat also removes its recorded conflict values.
+    a.delete_conversation(two.id).unwrap();
+    assert_converged(&[&a, &b]);
+    for store in [&a, &b] {
+        assert_eq!(store.list_sync_conflicts().unwrap(), []);
+    }
+}
+
+#[test]
+fn concurrent_content_edits_keep_both_versions_on_both_devices() {
+    let rig = Rig::new();
+    let (a, b) = (rig.device("a"), rig.device("b"));
+    let (conversation, prompt) = chat(&a, "Edits");
+    a.upsert_prompt_template(&PromptTemplate::new("/both", "Both", "base"))
+        .unwrap();
+    let mut preset = builtin_presets()[0].clone();
+    settle(&[&a, &b]);
+
+    for (store, text) in [(&a, "from a"), (&b, "from b")] {
+        store.update_message_content(prompt.id, text, None).unwrap();
+        let mut template = store.get_prompt_template("/both").unwrap();
+        template.body = text.into();
+        store.upsert_prompt_template(&template).unwrap();
+        preset.system_prompt = text.into();
+        store.upsert_preset(&preset).unwrap();
+    }
+    assert_converged(&[&a, &b]);
+
+    for store in [&a, &b] {
+        let tree = store.load_tree(conversation.id).unwrap();
+        let mut texts: Vec<String> = tree.all_messages().map(|m| m.content.clone()).collect();
+        texts.sort();
+        assert_eq!(texts, ["from a", "from b"]);
+        let mut bodies: Vec<String> = store
+            .list_prompt_templates()
+            .unwrap()
+            .into_iter()
+            .map(|t| t.body)
+            .filter(|body| body.starts_with("from"))
+            .collect();
+        bodies.sort();
+        assert_eq!(bodies, ["from a", "from b"]);
+        let copies = store
+            .list_presets()
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.system_prompt.starts_with("from"))
+            .count();
+        assert_eq!(copies, 2);
+    }
+}
+
+#[test]
+fn deletions_propagate_but_never_remove_unseen_work() {
+    let rig = Rig::new();
+    let (a, b, c) = (rig.device("a"), rig.device("b"), rig.device("c"));
+    let folder = Folder::new("Doomed", 0);
+    a.create_folder(&folder).unwrap();
+    let (gone, _) = chat(&a, "Gone");
+    a.move_conversation_to_folder(gone.id, Some(folder.id))
+        .unwrap();
+    let (kept, prompt) = chat(&a, "Kept");
+    a.move_conversation_to_folder(kept.id, Some(folder.id))
+        .unwrap();
+    settle(&[&a, &b, &c]);
+
+    a.delete_conversation(gone.id).unwrap();
+    a.delete_conversation(kept.id).unwrap();
+    a.delete_folder(folder.id).unwrap();
+    let unseen = reply(&b, &prompt, "written while offline");
+    sync(&a);
+    // C applies the deletion before B's reply exists anywhere.
+    assert_eq!(sync(&c).conversations_deleted.len(), 2);
+    let report = sync(&b);
+    assert_eq!(report.conversations_deleted, vec![gone.id]);
+    assert_eq!(report.conflicts.len(), 1);
+    assert_eq!(b.get_message(unseen.id).unwrap(), unseen);
+
+    assert_converged(&[&a, &b, &c]);
+    for store in [&a, &b, &c] {
+        assert!(!store.conversation_exists(gone.id).unwrap());
+        let tree = store.load_tree(kept.id).unwrap();
+        assert_eq!(tree.conversation().title, "Kept");
+        assert_eq!(tree.conversation().folder_id, None);
+        assert_eq!(tree.len(), 2);
+        assert!(store.list_folders().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn a_reply_that_is_still_streaming_protects_its_conversation() {
+    let rig = Rig::new();
+    let (a, b) = (rig.device("a"), rig.device("b"));
+    let (conversation, prompt) = chat(&a, "Live");
+    settle(&[&a, &b]);
+    a.delete_conversation(conversation.id).unwrap();
+    sync(&a);
+
+    let mut streaming = Message::assistant(
+        conversation.id,
+        Some(prompt.id),
+        ProviderKind::OpenAi,
+        "gpt-4.1",
+        "partial",
+        MessageStatus::Streaming,
+    );
+    b.insert_message(&streaming).unwrap();
+    sync(&b);
+    assert!(b.conversation_exists(conversation.id).unwrap());
+    assert!(!rig.decrypted_log(&b).contains("partial"));
+
+    streaming.status = MessageStatus::Complete;
+    streaming.content = "finished".into();
+    b.update_message(&streaming).unwrap();
+    assert_converged(&[&a, &b]);
+    assert_eq!(a.get_message(streaming.id).unwrap().content, "finished");
+}
+
+#[test]
+fn edits_made_between_capture_and_apply_are_not_overwritten() {
+    let rig = Rig::new();
+    let (a, b) = (rig.device("a"), rig.device("b"));
+    let (conversation, _) = chat(&a, "Race");
+    settle(&[&a, &b]);
+    a.rename_conversation(conversation.id, "Remote").unwrap();
+    sync(&a);
+
+    // `cancelled` is polled between steps, so it can play the user who renames
+    // the chat after B has captured its changes and before it merges.
+    let renamed = std::cell::Cell::new(false);
+    let report = b
+        .run_sync(&|| {
+            if !renamed.replace(true) {
+                b.rename_conversation(conversation.id, "Local").unwrap();
+            }
+            false
+        })
+        .unwrap();
+    assert_eq!(report.conflicts.len(), 1);
+    assert_converged(&[&a, &b]);
+    assert_eq!(a.get_conversation(conversation.id).unwrap().title, "Local");
+    assert_eq!(
+        a.list_sync_conflicts().unwrap()[0].payload_json,
+        "\"Remote\""
+    );
+}
+
+#[test]
+fn a_joining_device_does_not_override_or_resurrect() {
+    let rig = Rig::new();
+    let a = rig.device("a");
+    let mut customised = builtin_presets()[0].clone();
+    customised.system_prompt = "customised".into();
+    a.upsert_preset(&customised).unwrap();
+    let removed = builtin_presets()[1].id;
+    sync(&a);
+    a.delete_preset(removed).unwrap();
+    sync(&a);
+
+    let b = rig.plain_device("b");
+    let (own, _) = chat(&b, "Already on B");
+    rig.enable(&b);
+    assert_converged(&[&a, &b]);
+    for store in [&a, &b] {
+        assert_eq!(store.get_preset(customised.id).unwrap(), customised);
+        assert!(store.get_preset(removed).is_err());
+        assert!(store.conversation_exists(own.id).unwrap());
+        assert_eq!(
+            store.list_presets().unwrap().len(),
+            builtin_presets().len() - 1
+        );
+    }
+}
+
+#[test]
+fn the_same_command_created_twice_is_renamed_identically() {
+    let rig = Rig::new();
+    let (a, b) = (rig.device("a"), rig.device("b"));
+    for (store, id) in [(&a, "custom:1"), (&b, "custom:2")] {
+        let mut template = PromptTemplate::new("/same", id, id);
+        template.id = id.into();
+        store.upsert_prompt_template(&template).unwrap();
+    }
+    assert_converged(&[&a, &b]);
+    assert_eq!(a.get_prompt_template("/same").unwrap().id, "custom:1");
+    assert_eq!(
+        a.list_prompt_templates()
+            .unwrap()
+            .iter()
+            .filter(|t| t.id.starts_with("custom:"))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn damaged_and_partial_files_change_nothing_and_recover() {
+    let rig = Rig::new();
+    let (a, b) = (rig.device("a"), rig.device("b"));
+    settle(&[&a, &b]);
+    let (first, _) = chat(&a, "First");
+    sync(&a);
+    let (second, _) = chat(&a, "Second");
+    sync(&a);
+    let (mine, _) = chat(&b, "Mine");
+
+    let files = rig.segment_files(&a);
+    let damaged = &files[files.len() - 2];
+    let good = std::fs::read(damaged).unwrap();
+    let last = std::fs::read(&files[files.len() - 1]).unwrap();
+    let mut flipped = good.clone();
+    *flipped.last_mut().unwrap() ^= 0xff;
+    // Truncated, empty, corrupted, unrelated, and a valid file from elsewhere.
+    for bad in [
+        &good[..good.len() / 2],
+        b"",
+        &flipped,
+        b"not a segment",
+        &last,
+    ] {
+        std::fs::write(damaged, bad).unwrap();
+        let report = b.run_sync(&|| false).unwrap();
+        assert_eq!(report.issues.len(), 1, "{:?}", report.issues);
+        assert!(!b.conversation_exists(first.id).unwrap());
+        // Later files are not applied out of order.
+        assert!(!b.conversation_exists(second.id).unwrap());
+    }
+    // B's own changes still went out.
+    assert!(b.with_read_conn(pending_segments).unwrap().is_empty());
+    assert!(!rig.segment_files(&b).is_empty());
+
+    // The file is missing altogether, as while a cloud folder downloads.
+    std::fs::remove_file(damaged).unwrap();
+    let report = b.run_sync(&|| false).unwrap();
+    assert_eq!((report.issues.len(), report.waiting_devices), (0, 1));
+
+    // Stray files of sync tools are ignored.
+    std::fs::write(damaged.with_extension("shalesync.tmp"), b"junk").unwrap();
+    std::fs::write(damaged, &good).unwrap();
+    assert_converged(&[&a, &b]);
+    for id in [first.id, second.id, mine.id] {
+        assert!(b.conversation_exists(id).unwrap());
+    }
+}
+
+#[test]
+fn effects_wait_for_their_causes() {
+    let rig = Rig::new();
+    let (a, b, c) = (rig.device("a"), rig.device("b"), rig.device("c"));
+    settle(&[&a, &b, &c]);
+    let (conversation, prompt) = chat(&a, "Order");
+    sync(&a);
+    sync(&b);
+    reply(&b, &prompt, "reply from b");
+    sync(&b);
+
+    // The cloud folder delivers B's reply to C before A's prompt.
+    let cause = rig.segment_files(&a).pop().unwrap();
+    let bytes = std::fs::read(&cause).unwrap();
+    std::fs::remove_file(&cause).unwrap();
+    let report = sync(&c);
+    assert_eq!(report.waiting_devices, 1);
+    assert!(!c.conversation_exists(conversation.id).unwrap());
+
+    std::fs::write(&cause, bytes).unwrap();
+    assert_converged(&[&a, &b, &c]);
+    assert_eq!(c.load_tree(conversation.id).unwrap().len(), 2);
+}
+
+#[test]
+fn no_secret_reaches_the_folder_or_the_database() {
+    let rig = Rig::new();
+    let a = rig.device("a");
+    a.secrets()
+        .set("openai", &SecretKey::new("sk-provider-secret"))
+        .unwrap();
+    a.upsert_mcp_server(&McpServerConfig {
+        id: "srv".into(),
+        name: "Server".into(),
+        enabled: true,
+        tool_timeout_secs: None,
+        transport: McpTransport::Stdio {
+            command: "mcp-command".into(),
+            args: vec![],
+            env: BTreeMap::from([("TOKEN".to_owned(), "mcp-env-secret".to_owned())]),
+        },
+    })
+    .unwrap();
+    a.set_setting_json(
+        PREFERENCES_SETTING_KEY,
+        &AppPreferences {
+            always_allow_tools: vec!["srv::dangerous_tool".into()],
+            send_mode: SendMode::ModEnterSends,
+            ..AppPreferences::default()
+        },
+    )
+    .unwrap();
+    let (conversation, _) = chat(&a, "Visible title");
+    let mut with_file = Message::user(conversation.id, None, "see file");
+    with_file.attachments.push(Attachment {
+        id: AttachmentId::new(),
+        name: "notes.txt".into(),
+        mime_type: "text/plain".into(),
+        kind: AttachmentKind::File,
+        size_bytes: 2,
+        path: Some("/private/location/notes.txt".into()),
+        data_base64: Some("aGk=".into()),
+    });
+    a.insert_message(&with_file).unwrap();
+    sync(&a);
+
+    let log = rig.decrypted_log(&a);
+    assert!(log.contains("Visible title") && log.contains("aGk="));
+    let sync_key = a.secrets().get(SYNC_KEY_ACCOUNT).unwrap().unwrap();
+    for secret in [
+        "sk-provider-secret",
+        "mcp-env-secret",
+        "mcp-command",
+        "dangerous_tool",
+        "/private/location",
+        "api.openai.com",
+        PASSPHRASE,
+        sync_key.expose(),
+    ] {
+        assert!(!log.contains(secret), "{secret} was synced");
+    }
+
+    // On disk nothing is readable at all, and the key stays in the keychain.
+    let contains =
+        |bytes: &[u8], text: &str| bytes.windows(text.len()).any(|w| w == text.as_bytes());
+    let mut files = rig.segment_files(&a);
+    files.push(rig.shared().join("shale-sync/vault.json"));
+    for file in files {
+        let bytes = std::fs::read(file).unwrap();
+        for text in ["Visible title", PASSPHRASE, sync_key.expose()] {
+            assert!(!contains(&bytes, text));
+        }
+    }
+    for file in std::fs::read_dir(rig.root.path().join("a")).unwrap() {
+        let bytes = std::fs::read(file.unwrap().path()).unwrap();
+        assert!(!contains(&bytes, sync_key.expose()));
+        assert!(!contains(&bytes, PASSPHRASE));
+    }
+
+    // The author keeps the attachment path, also after remote edits.
+    let b = rig.device("b");
+    sync(&b);
+    assert_eq!(
+        b.get_message(with_file.id).unwrap().attachments[0].path,
+        None
+    );
+    b.update_message_content(with_file.id, "edited", None)
+        .unwrap();
+    settle(&[&a, &b]);
+    let local = a.get_message(with_file.id).unwrap();
+    assert_eq!(local.content, "edited");
+    assert_eq!(local.attachments, with_file.attachments);
+}
+
+#[test]
+fn passphrase_and_folder_problems_are_reported_without_side_effects() {
+    let rig = Rig::new();
+    let a = rig.device("a");
+    sync(&a);
+    let b = rig.plain_device("b");
+    assert!(matches!(
+        b.enable_sync(&rig.shared(), &SecretKey::new("short")),
+        Err(StoreError::Sync(SyncError::WeakPassphrase(_)))
+    ));
+    assert!(matches!(
+        b.enable_sync(&rig.shared(), &SecretKey::new("wrong horse battery")),
+        Err(StoreError::Sync(SyncError::WrongPassphrase))
+    ));
+    for path in ["relative/path".into(), rig.root.path().join("missing")] {
+        assert!(matches!(
+            b.enable_sync(&path, &SecretKey::new(PASSPHRASE)),
+            Err(StoreError::Sync(SyncError::TargetUnavailable(_)))
+        ));
+    }
+    assert_eq!(b.sync_setup().unwrap(), None);
+
+    // An emptied folder is not mistaken for "everything was deleted".
+    let (conversation, _) = chat(&a, "Safe");
+    std::fs::rename(
+        rig.shared().join("shale-sync"),
+        rig.root.path().join("elsewhere"),
+    )
+    .unwrap();
+    assert!(a.run_sync(&|| false).is_err());
+    assert!(!rig.shared().join("shale-sync").exists());
+    assert!(a.conversation_exists(conversation.id).unwrap());
+    std::fs::rename(
+        rig.root.path().join("elsewhere"),
+        rig.shared().join("shale-sync"),
+    )
+    .unwrap();
+
+    // A lost keychain entry is repaired by entering the passphrase again.
+    a.secrets().delete(SYNC_KEY_ACCOUNT).unwrap();
+    assert!(matches!(
+        a.run_sync(&|| false),
+        Err(StoreError::Sync(SyncError::MissingKey))
+    ));
+    let before = profile(&a).device_id;
+    rig.enable(&a);
+    sync(&a);
+    assert_eq!(profile(&a).device_id, before);
+
+    a.disable_sync().unwrap();
+    assert_eq!(a.sync_setup().unwrap(), None);
+    assert!(a.secrets().get(SYNC_KEY_ACCOUNT).unwrap().is_none());
+    assert!(a.conversation_exists(conversation.id).unwrap());
+}
+
+/// A database restored from a backup, or copied to another machine, must not
+/// reuse segment numbers that already hold something else.
+#[test]
+fn a_restored_backup_gets_a_new_identity_and_loses_nothing() {
+    for offline_first in [false, true] {
+        let rig = Rig::new();
+        let (a, b) = (rig.device("a"), rig.device("b"));
+        chat(&a, "Base");
+        settle(&[&a, &b]);
+
+        let backup = rig.root.path().join("restored/shale.db");
+        std::fs::create_dir(backup.parent().unwrap()).unwrap();
+        a.with_conn(|c| {
+            c.execute("VACUUM INTO ?1", params![backup.to_str().unwrap()])?;
+            Ok(())
+        })
+        .unwrap();
+        let (after_backup, _) = chat(&a, "After backup");
+        sync(&a);
+
+        let restored = Store::open(&backup, Arc::clone(a.secrets())).unwrap();
+        let old_id = profile(&restored).device_id;
+        let (on_restored, _) = chat(&restored, "On restored");
+        if offline_first {
+            // Changes were captured before the target could be checked.
+            let manifest = std::fs::read(rig.shared().join("shale-sync/vault.json")).unwrap();
+            let key = a.secrets().get(SYNC_KEY_ACCOUNT).unwrap().unwrap();
+            let vault = VaultManifest::parse(&manifest, MANIFEST_NAME)
+                .unwrap()
+                .unlock(&key)
+                .unwrap();
+            capture_changes(&restored, &vault, &|| false).unwrap();
+        }
+        sync(&restored);
+        assert_ne!(profile(&restored).device_id, old_id);
+        assert_converged(&[&restored, &b]);
+        for store in [&restored, &b] {
+            assert!(store.conversation_exists(after_backup.id).unwrap());
+            assert!(store.conversation_exists(on_restored.id).unwrap());
+        }
+    }
+}
+
+#[test]
+fn an_interrupted_upload_is_resumed() {
+    let rig = Rig::new();
+    let a = rig.device("a");
+    let (conversation, _) = chat(&a, "Resume");
+    // Stop after the capture: the change is in the outbox, not on the target.
+    let polls = std::cell::Cell::new(0);
+    a.run_sync(&|| {
+        polls.set(polls.get() + 1);
+        polls.get() > 1
+    })
+    .unwrap();
+    assert!(rig.segment_files(&a).is_empty());
+    assert!(!a.with_read_conn(pending_segments).unwrap().is_empty());
+    // A half-written file of our own is replaced, not treated as foreign.
+    let id = profile(&a).device_id;
+    let partial = rig.shared().join("shale-sync").join(segment_name(&id, 1));
+    std::fs::create_dir_all(partial.parent().unwrap()).unwrap();
+    std::fs::write(&partial, b"SHALESV1half").unwrap();
+    sync(&a);
+    assert_eq!(profile(&a).device_id, id);
+    let b = rig.device("b");
+    sync(&b);
+    assert!(b.conversation_exists(conversation.id).unwrap());
+}
+
+#[test]
+fn large_trees_span_segments_with_parents_first() {
+    let rig = Rig::new();
+    let a = rig.device("a");
+    let (conversation, prompt) = chat(&a, "Large");
+    // Children are inserted before their parents on purpose.
+    let ids: Vec<MessageId> = (0..2_500).map(|_| MessageId::new()).collect();
+    let messages: Vec<Message> = (0..ids.len())
+        .rev()
+        .map(|i| {
+            let parent = if i == 0 { prompt.id } else { ids[i - 1] };
+            let mut m = Message::user(conversation.id, Some(parent), format!("m{i}"));
+            m.id = ids[i];
+            m
+        })
+        .collect();
+    a.insert_messages(&messages).unwrap();
+    sync(&a);
+    assert!(rig.segment_files(&a).len() >= 3);
+    let b = rig.device("b");
+    assert_converged(&[&a, &b]);
+    assert_eq!(b.load_tree(conversation.id).unwrap().len(), 2_501);
+}
+
+#[test]
+fn a_failed_upload_still_reports_what_was_merged() {
+    let rig = Rig::new();
+    let (a, b) = (rig.device("a"), rig.device("b"));
+    settle(&[&a, &b]);
+    let (remote, _) = chat(&a, "Remote");
+    sync(&a);
+    let (own, _) = chat(&b, "Own");
+
+    let own_dir = rig.segment_files(&b)[0].parent().unwrap().to_owned();
+    // A file in place of the directory makes every upload fail.
+    let aside = rig.root.path().join("aside");
+    std::fs::rename(&own_dir, &aside).unwrap();
+    std::fs::write(&own_dir, b"").unwrap();
+    let report = b.run_sync(&|| false).unwrap();
+    std::fs::remove_file(&own_dir).unwrap();
+    std::fs::rename(&aside, &own_dir).unwrap();
+    assert_eq!(report.conversations_changed, vec![remote.id]);
+    assert_eq!(report.issues.len(), 1);
+
+    assert_converged(&[&a, &b]);
+    assert!(a.conversation_exists(own.id).unwrap());
+}

@@ -37,9 +37,9 @@ use shale_core::{
     MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpTransport,
     MentionCategory, Message, MessageId, ModelParams, NotificationLevel, PresetId,
     PromptBuiltinContext, PromptCategory, PromptImportMode, PromptTemplate, PromptVariable,
-    ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ShaleThemeTokens, ThemeAppearance,
-    ToolApprovalState, ToolCallId, builtin_presets, decode_base64_utf8, encode_base64,
-    parse_mention_trigger, strip_mention_trigger,
+    ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, SecretKey, ShaleThemeTokens,
+    ThemeAppearance, ToolApprovalState, ToolCallId, builtin_presets, decode_base64_utf8,
+    encode_base64, parse_mention_trigger, strip_mention_trigger,
 };
 
 use crate::actions::{
@@ -165,6 +165,8 @@ pub struct ShaleRootView {
     pub(crate) knowledge_embed_endpoint_input: Entity<InputState>,
     pub(crate) knowledge_embed_model_input: Entity<InputState>,
     pub(crate) import_path_input: Entity<InputState>,
+    pub(crate) sync_folder_input: Entity<InputState>,
+    pub(crate) sync_passphrase_input: Entity<InputState>,
     pub(crate) external_config_path_input: Entity<InputState>,
     pub(crate) export_path_input: Entity<InputState>,
     pub(crate) monthly_budget_input: Entity<InputState>,
@@ -413,6 +415,13 @@ impl ShaleRootView {
             InputState::new(window, cx).placeholder(
                 "/path/to/export.json (ChatGPT, Claude, Cherry, Open WebUI, MD, JSONL)",
             )
+        });
+        let sync_folder_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/Dropbox/Shale"));
+        let sync_passphrase_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Passphrase (12+ characters)")
+                .masked(true)
         });
         let external_config_path_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -967,6 +976,8 @@ impl ShaleRootView {
             knowledge_embed_endpoint_input,
             knowledge_embed_model_input,
             import_path_input,
+            sync_folder_input,
+            sync_passphrase_input,
             external_config_path_input,
             export_path_input,
             monthly_budget_input,
@@ -1049,6 +1060,9 @@ impl ShaleRootView {
             self.bump_arena_entrance_generation();
         }
         let effect = self.state.apply_core_event(event);
+        if let Some(conversation_id) = effect.reload_conversation {
+            self.emit_command(AppCommand::SelectConversation { conversation_id });
+        }
         if let Some(ref edit_id) = self.editing_mcp_server_id
             && !self.state.mcp_servers.iter().any(|(c, _)| c.id == *edit_id)
         {
@@ -2041,6 +2055,34 @@ impl ShaleRootView {
         self.external_config_path_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.emit_command(AppCommand::ImportExternalConfig { source_path });
+        cx.notify();
+    }
+
+    /// Emits [`AppCommand::EnableSync`] and clears the passphrase field.
+    ///
+    /// While sync is on, the folder is fixed and only the passphrase is asked
+    /// for, which restores a key that is missing from the OS keychain.
+    pub(crate) fn submit_enable_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let folder_path = match &self.state.sync_status.folder_path {
+            Some(current) => current.clone(),
+            None => self.sync_folder_input.read(cx).value().trim().to_owned(),
+        };
+        let passphrase = SecretKey::new(self.sync_passphrase_input.read(cx).value().to_string());
+        if folder_path.is_empty() || passphrase.is_empty() {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "Folder and passphrase required",
+                "Enter the full path of a folder that all your devices share, and a passphrase.",
+            );
+            cx.notify();
+            return;
+        }
+        self.sync_passphrase_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.emit_command(AppCommand::EnableSync {
+            folder_path,
+            passphrase,
+        });
         cx.notify();
     }
 
@@ -4829,6 +4871,18 @@ impl ShaleRootView {
     #[must_use]
     pub fn import_path_input(&self) -> &Entity<InputState> {
         &self.import_path_input
+    }
+
+    /// Returns the sync folder path [`InputState`] entity.
+    #[must_use]
+    pub fn sync_folder_input(&self) -> &Entity<InputState> {
+        &self.sync_folder_input
+    }
+
+    /// Returns the masked sync passphrase [`InputState`] entity.
+    #[must_use]
+    pub fn sync_passphrase_input(&self) -> &Entity<InputState> {
+        &self.sync_passphrase_input
     }
 
     /// Returns the External IDE/App Config path [`InputState`] entity.

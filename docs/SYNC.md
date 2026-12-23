@@ -1,0 +1,59 @@
+# Multi-Device Sync
+
+Shale can keep several of your devices in step through a folder that you own. It is **off by default**, there is no Shale-hosted service, and everything is encrypted on your device before it is written.
+
+## Setup
+
+1. Pick a folder that all your devices share, for example inside Dropbox, iCloud Drive, or a Syncthing share.
+2. On the first device, open **Settings → Data → Multi-Device Sync**, enter the full path and a passphrase of at least 12 characters, and click **Turn on sync**.
+3. Wait until the folder has reached the other devices, then do the same there with the **same passphrase**.
+
+Shale then syncs at startup, every 5 minutes, and whenever you click **Sync now**. Results and problems appear as notifications and in the same card.
+
+A forgotten passphrase cannot be recovered. Your local data is not affected: turn sync off, empty the folder, and set it up again.
+
+## What is synced
+
+| Synced | Stays on the device |
+| --- | --- |
+| Conversations with every branch, attachments, tool calls, token usage | API keys, MCP servers and their environment and header values |
+| Conversation title, pin, folder, preset | Provider configurations and base URLs |
+| Folders, assistant presets, prompt templates | "Always allow" tool permissions |
+| Send mode, reduced motion, focus rings, budget settings, auto-title mode | Theme, fonts, layout, shortcut, tray, and active model |
+| | Knowledge folders and indexes, Arena sessions, local attachment paths, prompt use counts |
+
+The left column is an allowlist in code (`RecordKind` and `SYNCED_PREFERENCES` in `crates/shale-store/src/sync/records.rs`). Text that you paste into a chat is part of the chat, so a secret inside a message is synced, encrypted, with that message.
+
+## How edits merge
+
+- **Branches never conflict.** Messages are immutable siblings, so replies written on two devices become two branches. Your visible branch moves forward only if it was continued on another device.
+- **Different fields merge.** A rename on one device and a pin on another both apply.
+- **The same field edited on two devices:** the later change is used on every device. The other value is kept in the `sync_conflicts` table until the chat is deleted. For messages, presets, and prompt templates it is also kept as a visible copy.
+- **Deletions never remove work the deleting device had not seen.** If a chat was deleted on one device while another added a reply, the whole chat stays and returns to the device that deleted it.
+- **Joining does not override.** Where a joining device disagrees with the existing data, the existing data is used and your version is kept as described above.
+
+"Later" is the time at which a device recorded the change, which is its next sync after the edit.
+
+## On-disk format
+
+```text
+<folder>/shale-sync/
+├── vault.json                              # vault id, KDF salt, passphrase check (plaintext)
+└── devices/<device id>/<number>.shalesync  # append-only, encrypted change files
+```
+
+- Each device writes only below its own random id, so file-syncing tools never see two writers for one file. Files are numbered from 1, written atomically, and never changed afterwards.
+- The key is derived with PBKDF2-HMAC-SHA256 (600,000 iterations, random salt). Only the derived key is stored, in the OS keychain under `sync:key`. The passphrase is not stored.
+- Files are compressed and sealed with AES-256-GCM. The vault id, device id, and file number are authenticated, so a file cannot be altered, swapped, or renamed unnoticed.
+- Every file lists what its author had already read from other devices. A reader waits until it has read the same, so a reply is never applied before the message it answers.
+- A damaged, partial, or missing file changes nothing. That device's later files wait, other devices continue, and the read is retried on the next run.
+
+**What the folder's host can still see:** the number of devices, the number, size, and time of change files, and the vault id. It can also withhold files, which looks like a device that has not synced yet.
+
+## Limits
+
+- Only folders are supported. A WebDAV share works if the operating system mounts it as a folder; Shale has no WebDAV client of its own.
+- The change log is never compacted, so the folder grows with your history. To start over, turn sync off on every device, delete `shale-sync`, and turn it on again.
+- If one change file is permanently damaged, the only way past it is to start over in the same way. No local data is lost.
+- Turning sync off and on again in the same folder writes a full copy of this device's data under a new device id.
+- Without an OS keychain (Linux without a Secret Service), the passphrase is needed again after every start.

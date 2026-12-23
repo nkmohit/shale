@@ -1,0 +1,480 @@
+//! Opt-in, end-to-end encrypted sync between a user's own devices.
+//!
+//! Every device appends small encrypted segments to its own directory on a
+//! target the user owns and reads the segments of the others. There is no
+//! server and no shared mutable file. See `docs/SYNC.md` for the design.
+//!
+//! Sync is off until [`Store::enable_sync`] is called. Everything here blocks
+//! on disk and SQLite, so callers must use a background worker.
+
+mod apply;
+mod capture;
+mod error;
+mod records;
+mod state;
+mod target;
+mod vault;
+
+#[cfg(test)]
+mod tests;
+
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use rusqlite::params;
+use shale_core::{ConversationId, SecretKey};
+
+pub use error::SyncError;
+pub use vault::MIN_PASSPHRASE_CHARS;
+
+use self::apply::{ApplyOutcome, Changes, apply_segment};
+use self::capture::capture_changes;
+use self::state::{
+    Segment, SyncProfile, clear_state, device_cursor, fork_identity, load_profile,
+    pending_segments, save_profile,
+};
+use self::target::{FolderTarget, SegmentListing, SyncTarget, segment_name};
+use self::vault::{Vault, VaultManifest};
+use crate::db::Store;
+use crate::error::{StoreError, StoreResult};
+use crate::repo::{from_micros, parse_id};
+
+/// `app_settings` key holding the serialized [`shale_core::AppPreferences`].
+pub const PREFERENCES_SETTING_KEY: &str = "ui.preferences.v1";
+
+/// Keychain account of the derived sync key.
+pub const SYNC_KEY_ACCOUNT: &str = "sync:key";
+
+/// Format version of a segment. Bump it for anything an older build would
+/// misread; older builds then stop at that segment and ask for an update.
+const SEGMENT_VERSION: u32 = 1;
+
+const MANIFEST_NAME: &str = "vault.json";
+
+/// How often one segment may be retried because the user edited a record in it
+/// between capture and apply. The next run continues where this one stopped.
+const MAX_CAPTURE_RETRIES: usize = 3;
+
+/// Current sync setup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncSetup {
+    pub folder: PathBuf,
+    pub last_synced_at: Option<DateTime<Utc>>,
+}
+
+/// Outcome of one [`Store::run_sync`] call.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    /// Local changes written to the target.
+    pub changes_sent: usize,
+    /// Remote changes merged into the local database.
+    pub changes_received: usize,
+    /// Conversations that were added or modified by other devices.
+    pub conversations_changed: Vec<ConversationId>,
+    pub conversations_deleted: Vec<ConversationId>,
+    pub presets_changed: bool,
+    pub prompt_templates_changed: bool,
+    pub preferences_changed: bool,
+    /// Sentences describing edits that collided. Nothing was discarded.
+    pub conflicts: Vec<String>,
+    /// Problems that kept some changes from being read or sent. They are
+    /// retried by the next run.
+    pub issues: Vec<String>,
+    /// Devices whose newest changes build on files that have not arrived yet.
+    pub waiting_devices: usize,
+}
+
+/// The losing side of a concurrent edit, kept for recovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncConflict {
+    pub kind: String,
+    pub record_id: String,
+    pub payload_json: String,
+}
+
+/// True for failures confined to one remote file. They stop that device's log
+/// but must not stop the others.
+fn is_file_problem(err: &StoreError) -> bool {
+    matches!(
+        err,
+        StoreError::Sync(SyncError::CorruptFile { .. } | SyncError::Unsupported(_))
+            | StoreError::Corrupt { .. }
+            | StoreError::Core(_)
+            | StoreError::Io(_)
+    )
+}
+
+fn open_segment(vault: &Vault, device_id: &str, seq: i64, bytes: &[u8]) -> StoreResult<Segment> {
+    #[derive(serde::Deserialize)]
+    struct Header {
+        version: u32,
+    }
+    let name = segment_name(device_id, seq);
+    let plaintext = vault
+        .unseal(&name, bytes)
+        .map_err(|reason| SyncError::CorruptFile {
+            file: name.clone(),
+            reason: reason.to_owned(),
+        })?;
+    // The content is authentic, so failing to parse it means a newer writer.
+    match serde_json::from_slice::<Header>(&plaintext) {
+        Ok(header) if header.version == SEGMENT_VERSION => {}
+        _ => return Err(SyncError::Unsupported(name).into()),
+    }
+    let segment: Segment =
+        serde_json::from_slice(&plaintext).map_err(|_| SyncError::Unsupported(name.clone()))?;
+    if segment.device_id != device_id || segment.seq != seq {
+        return Err(SyncError::CorruptFile {
+            file: name,
+            reason: "file does not match its name".to_owned(),
+        }
+        .into());
+    }
+    Ok(segment)
+}
+
+impl Store {
+    /// Current sync setup, or `None` while sync is off.
+    pub fn sync_setup(&self) -> StoreResult<Option<SyncSetup>> {
+        self.with_read_conn(|conn| {
+            load_profile(conn)?
+                .map(|p| {
+                    Ok(SyncSetup {
+                        folder: PathBuf::from(p.folder),
+                        last_synced_at: p
+                            .last_synced_at
+                            .map(|at| from_micros("last sync", at))
+                            .transpose()?,
+                    })
+                })
+                .transpose()
+        })
+    }
+
+    /// Turns sync on for `folder`, or repeats the passphrase if sync is already
+    /// on and the key was lost from the keychain.
+    ///
+    /// The first device creates the vault in the folder; later ones join it
+    /// with the same passphrase. Only the derived key is stored, and only in
+    /// the [`shale_core::SecretStore`].
+    pub fn enable_sync(&self, folder: &Path, passphrase: &SecretKey) -> StoreResult<()> {
+        if passphrase.expose().chars().count() < MIN_PASSPHRASE_CHARS {
+            return Err(SyncError::WeakPassphrase(MIN_PASSPHRASE_CHARS).into());
+        }
+        let target = FolderTarget::open(folder)?;
+        let (manifest, key, joining) = match target.read_manifest()? {
+            Some(bytes) => {
+                let manifest = VaultManifest::parse(&bytes, MANIFEST_NAME)?;
+                let key = manifest.derive(passphrase)?;
+                (manifest, key, true)
+            }
+            None if !target.list_segments()?.is_empty() => {
+                return Err(SyncError::TargetUnavailable(format!(
+                    "{MANIFEST_NAME} has not arrived yet; wait for the folder to finish downloading"
+                ))
+                .into());
+            }
+            None => {
+                let (manifest, key) = VaultManifest::create(passphrase)?;
+                target.write_manifest(&serde_json::to_vec_pretty(&manifest)?)?;
+                (manifest, key, false)
+            }
+        };
+        self.secrets().set(SYNC_KEY_ACCOUNT, &key)?;
+
+        let folder = folder
+            .to_str()
+            .ok_or_else(|| SyncError::TargetUnavailable("the path is not valid Unicode".into()))?
+            .to_owned();
+        self.with_tx(|tx| {
+            if let Some(mut existing) = load_profile(tx)?
+                && existing.vault_id == manifest.vault_id
+            {
+                existing.folder = folder;
+                return save_profile(tx, &existing);
+            }
+            clear_state(tx)?;
+            save_profile(
+                tx,
+                &SyncProfile {
+                    folder,
+                    vault_id: manifest.vault_id,
+                    device_id: uuid::Uuid::new_v4().to_string(),
+                    next_seq: 1,
+                    last_hlc: 0,
+                    joining,
+                    last_synced_at: None,
+                },
+            )
+        })
+    }
+
+    /// Turns sync off and removes the key. Local data and the files in the
+    /// folder stay as they are.
+    pub fn disable_sync(&self) -> StoreResult<()> {
+        self.with_tx(|tx| clear_state(tx))?;
+        self.secrets().delete(SYNC_KEY_ACCOUNT)?;
+        Ok(())
+    }
+
+    /// Lists the losing side of every concurrent edit seen so far.
+    pub fn list_sync_conflicts(&self) -> StoreResult<Vec<SyncConflict>> {
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT kind, record_id, payload_json FROM sync_conflicts
+                 ORDER BY recorded_at, kind, record_id",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(SyncConflict {
+                    kind: r.get(0)?,
+                    record_id: r.get(1)?,
+                    payload_json: r.get(2)?,
+                })
+            })?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+    }
+
+    /// Exchanges changes with the sync folder once.
+    ///
+    /// Every step commits on its own and is safe to interrupt at any point.
+    /// `cancelled` is polled between steps.
+    pub fn run_sync(&self, cancelled: &dyn Fn() -> bool) -> StoreResult<SyncReport> {
+        let profile = self
+            .with_read_conn(load_profile)?
+            .ok_or(SyncError::NotConfigured)?;
+        let key = self
+            .secrets()
+            .get(SYNC_KEY_ACCOUNT)?
+            .ok_or(SyncError::MissingKey)?;
+        let target = FolderTarget::open(Path::new(&profile.folder))?;
+        let manifest = target.read_manifest()?.ok_or_else(|| {
+            SyncError::TargetUnavailable(format!("{MANIFEST_NAME} is missing from the folder"))
+        })?;
+        let manifest = VaultManifest::parse(&manifest, MANIFEST_NAME)?;
+        if manifest.vault_id != profile.vault_id {
+            return Err(SyncError::VaultMismatch.into());
+        }
+        let vault = manifest.unlock(&key)?;
+
+        let mut report = SyncReport::default();
+        let mut changes = Changes::default();
+        let listing = target.list_segments()?;
+        // Must happen before anything is captured under the current identity.
+        let continued_elsewhere = listing
+            .get(&profile.device_id)
+            .and_then(|segments| segments.last())
+            .is_some_and(|last| *last >= profile.next_seq);
+        if continued_elsewhere {
+            self.fork_sync_identity()?;
+        }
+
+        capture_changes(self, &vault, cancelled)?;
+        // From here on remote changes may already be committed, so failures are
+        // reported next to them. Returning an error would leave the caller
+        // unaware that its view of the database is out of date.
+        let mut failure = None;
+        if !cancelled() {
+            failure = self
+                .pull_segments(
+                    &target,
+                    &vault,
+                    &listing,
+                    cancelled,
+                    &mut changes,
+                    &mut report,
+                )
+                .err();
+        }
+        // Send what was captured even if reading from others failed.
+        if !cancelled()
+            && let Err(err) = self.send_changes(&target, &vault, cancelled, &mut report)
+        {
+            failure = failure.or(Some(err));
+        }
+        match failure {
+            Some(err) => report.issues.push(err.to_string()),
+            None if cancelled() => {}
+            None => self.with_tx(|tx| {
+                if let Some(mut profile) = load_profile(tx)? {
+                    profile.last_synced_at = Some(Utc::now().timestamp_micros());
+                    save_profile(tx, &profile)?;
+                }
+                Ok(())
+            })?,
+        }
+
+        let to_ids = |ids: std::collections::BTreeSet<String>| {
+            ids.iter()
+                .map(|id| parse_id::<ConversationId>("conversation id", id))
+                .collect::<StoreResult<Vec<_>>>()
+        };
+        report.changes_received = changes.received;
+        report.conversations_changed = to_ids(changes.conversations)?;
+        report.conversations_deleted = to_ids(changes.deleted_conversations)?;
+        report.presets_changed = changes.presets;
+        report.prompt_templates_changed = changes.prompt_templates;
+        report.preferences_changed = changes.preferences;
+        report.conflicts = changes.conflicts;
+        Ok(report)
+    }
+
+    /// Captures what the merge changed and uploads the outbox.
+    fn send_changes(
+        &self,
+        target: &dyn SyncTarget,
+        vault: &Vault,
+        cancelled: &dyn Fn() -> bool,
+        report: &mut SyncReport,
+    ) -> StoreResult<()> {
+        capture_changes(self, vault, cancelled)?;
+        if !self.push_segments(target, vault, cancelled, report)? {
+            self.fork_sync_identity()?;
+            capture_changes(self, vault, cancelled)?;
+            self.push_segments(target, vault, cancelled, report)?;
+        }
+        Ok(())
+    }
+
+    fn fork_sync_identity(&self) -> StoreResult<()> {
+        tracing::warn!("sync log was continued by another copy of this database; using a new id");
+        self.with_tx(|tx| {
+            let mut profile = load_profile(tx)?.ok_or(SyncError::NotConfigured)?;
+            fork_identity(tx, &mut profile)
+        })
+    }
+
+    /// Applies remote segments until nothing more can be applied. Devices can
+    /// wait for each other, so the loop repeats as long as one makes progress.
+    fn pull_segments(
+        &self,
+        target: &dyn SyncTarget,
+        vault: &Vault,
+        listing: &SegmentListing,
+        cancelled: &dyn Fn() -> bool,
+        changes: &mut Changes,
+        report: &mut SyncReport,
+    ) -> StoreResult<()> {
+        let own_id = self
+            .with_read_conn(load_profile)?
+            .ok_or(SyncError::NotConfigured)?
+            .device_id;
+        let mut devices: Vec<&String> = listing.keys().filter(|id| **id != own_id).collect();
+        loop {
+            let mut progress = false;
+            let mut waiting = Vec::new();
+            for device in devices {
+                match self.pull_device(target, vault, device, cancelled, changes) {
+                    Ok((applied, done)) => {
+                        progress |= applied;
+                        if !done {
+                            waiting.push(device);
+                        }
+                    }
+                    Err(err) if is_file_problem(&err) => report.issues.push(err.to_string()),
+                    Err(err) => return Err(err),
+                }
+                if cancelled() {
+                    return Ok(());
+                }
+            }
+            devices = waiting;
+            if !progress || devices.is_empty() {
+                break;
+            }
+        }
+        report.waiting_devices = devices.len();
+        for (device, segments) in listing {
+            let (applied, _) = self.with_read_conn(|conn| device_cursor(conn, device))?;
+            // A gap followed by later files: the missing one is still on its way.
+            if *device != own_id
+                && segments.last().is_some_and(|last| *last > applied)
+                && !segments.contains(&(applied + 1))
+            {
+                report.waiting_devices += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies consecutive segments of one device. Returns whether any was
+    /// applied and whether the device needs no further attempt.
+    fn pull_device(
+        &self,
+        target: &dyn SyncTarget,
+        vault: &Vault,
+        device: &str,
+        cancelled: &dyn Fn() -> bool,
+        changes: &mut Changes,
+    ) -> StoreResult<(bool, bool)> {
+        let mut progress = false;
+        let mut retries = 0;
+        while !cancelled() {
+            let (applied, _) = self.with_read_conn(|conn| device_cursor(conn, device))?;
+            let Some(bytes) = target.read_segment(device, applied + 1)? else {
+                return Ok((progress, true));
+            };
+            let segment = open_segment(vault, device, applied + 1, &bytes)?;
+            loop {
+                let mut segment_changes = Changes::default();
+                match self.with_tx(|tx| apply_segment(tx, &segment, &mut segment_changes))? {
+                    ApplyOutcome::Applied => {
+                        changes.merge(segment_changes);
+                        progress = true;
+                        break;
+                    }
+                    ApplyOutcome::WaitingForPeers => return Ok((progress, false)),
+                    ApplyOutcome::LocalEditsPending if retries < MAX_CAPTURE_RETRIES => {
+                        retries += 1;
+                        capture_changes(self, vault, cancelled)?;
+                    }
+                    ApplyOutcome::LocalEditsPending => return Ok((progress, true)),
+                }
+            }
+        }
+        Ok((progress, true))
+    }
+
+    /// Uploads the outbox in order. Returns `false` if another copy of this
+    /// database already used one of our segment numbers for something else.
+    fn push_segments(
+        &self,
+        target: &dyn SyncTarget,
+        vault: &Vault,
+        cancelled: &dyn Fn() -> bool,
+        report: &mut SyncReport,
+    ) -> StoreResult<bool> {
+        let profile = self
+            .with_read_conn(load_profile)?
+            .ok_or(SyncError::NotConfigured)?;
+        for seq in self.with_read_conn(pending_segments)? {
+            if cancelled() {
+                break;
+            }
+            let (sealed, count): (Vec<u8>, u32) = self.with_read_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT sealed, changes FROM sync_outbox WHERE seq = ?1",
+                    params![seq],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })?;
+            let existing = target.read_segment(&profile.device_id, seq)?;
+            if existing.as_ref() != Some(&sealed) {
+                // A file we can open but did not write is someone else's
+                // history. One we cannot open is our own interrupted upload.
+                if let Some(existing) = existing
+                    && open_segment(vault, &profile.device_id, seq, &existing).is_ok()
+                {
+                    return Ok(false);
+                }
+                target.write_segment(&profile.device_id, seq, &sealed)?;
+            }
+            self.with_conn(|conn| {
+                conn.execute("DELETE FROM sync_outbox WHERE seq = ?1", params![seq])?;
+                Ok(())
+            })?;
+            report.changes_sent += count as usize;
+        }
+        Ok(true)
+    }
+}

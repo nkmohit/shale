@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::conversations::handle_select_conversation;
 use super::dispatch::dispatch_command;
+use super::sync::run_sync_timer;
 use super::*;
 
 pub(super) async fn run_engine_loop(
@@ -399,6 +400,18 @@ pub(super) fn spawn_bootstrap(
         });
     }
 
+    // Automatic sync starts after crash recovery, so interrupted replies are
+    // final before they are captured. It does nothing while sync is off.
+    if !state.config.quick_ask_mode {
+        let sync_state = Arc::clone(state);
+        let mut ready_rx = convs_ready_rx.clone();
+        tasks.push(tokio::spawn(async move {
+            if wait_for_bootstrap_signal(&mut ready_rx, &sync_state.shutdown).await {
+                run_sync_timer(&sync_state).await;
+            }
+        }));
+    }
+
     // 5. Emit persisted cost analytics in a tracked background task.
     {
         let cost_state = Arc::clone(state);
@@ -527,6 +540,8 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
         if s.shutdown.is_cancelled() {
             return;
         }
+
+        s.emit_sync_status(false).await;
 
         // Emit current model catalogs (built-in / provider-kind and custom per-provider).
         let kind_models: Vec<(ProviderKind, Vec<ModelInfo>)> = s

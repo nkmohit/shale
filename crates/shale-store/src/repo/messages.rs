@@ -170,6 +170,81 @@ pub(crate) fn insert_message_tx(conn: &Connection, m: &Message) -> StoreResult<(
     Ok(())
 }
 
+/// Transaction-scoped form of [`Store::update_message`].
+pub(crate) fn update_message_tx(conn: &Connection, m: &Message) -> StoreResult<()> {
+    let (in_tok, out_tok, reason_tok, cache_tok, cache_create_tok) =
+        usage_columns(m.usage.as_ref());
+    let n = conn
+        .prepare_cached(
+            "UPDATE messages SET content = ?2, reasoning = ?3, model_id = ?4, provider_id = ?5,
+                 attachments_json = ?6, tool_calls_json = ?7, usage_json = ?8,
+                 latency_json = ?9, status_json = ?10, status = ?11,
+                 usage_input_tokens = ?12, usage_output_tokens = ?13,
+                 usage_reasoning_tokens = ?14, usage_cached_tokens = ?15,
+                 usage_cache_creation_tokens = ?16
+             WHERE id = ?1",
+        )?
+        .execute(params![
+            m.id.to_string(),
+            m.content,
+            m.reasoning,
+            m.model_id,
+            m.provider_id.as_ref().map(enum_to_string).transpose()?,
+            serde_json::to_string(&m.attachments)?,
+            serde_json::to_string(&m.tool_calls)?,
+            opt_to_json(&m.usage)?,
+            opt_to_json(&m.latency)?,
+            serde_json::to_string(&m.status)?,
+            message_status_kind(&m.status),
+            in_tok,
+            out_tok,
+            reason_tok,
+            cache_tok,
+            cache_create_tok,
+        ])?;
+    expect_one(n, "message", m.id)
+}
+
+/// Loads one message, or `None` if it does not exist.
+pub(crate) fn message_by_id(conn: &Connection, id: &str) -> StoreResult<Option<Message>> {
+    let sql = format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = ?1");
+    conn.prepare_cached(&sql)?
+        .query_row(params![id], MessageRow::read)
+        .optional()?
+        .map(MessageRow::into_message)
+        .transpose()
+}
+
+/// Streams every message without holding more than one in memory.
+pub(crate) fn for_each_message(
+    conn: &Connection,
+    mut visit: impl FnMut(Message) -> StoreResult<()>,
+) -> StoreResult<()> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {MESSAGE_COLUMNS} FROM messages ORDER BY seq"
+    ))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        visit(MessageRow::read(row)?.into_message()?)?;
+    }
+    Ok(())
+}
+
+/// Like [`for_each_message`], for a single conversation.
+pub(crate) fn for_each_message_in(
+    conn: &Connection,
+    conversation_id: &str,
+    mut visit: impl FnMut(Message) -> StoreResult<()>,
+) -> StoreResult<()> {
+    let sql = format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE conversation_id = ?1");
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut rows = stmt.query(params![conversation_id])?;
+    while let Some(row) = rows.next()? {
+        visit(MessageRow::read(row)?.into_message()?)?;
+    }
+    Ok(())
+}
+
 /// Messages.
 impl Store {
     /// Inserts one message and bumps the conversation's `updated_at`.
@@ -226,39 +301,7 @@ impl Store {
     /// attachments, tool calls, usage, latency, status) of an existing message.
     /// Identity, parent, role, conversation, and `created_at` never change.
     pub fn update_message(&self, m: &Message) -> StoreResult<()> {
-        self.with_conn(|conn| {
-            let (in_tok, out_tok, reason_tok, cache_tok, cache_create_tok) =
-                usage_columns(m.usage.as_ref());
-            let n = conn
-                .prepare_cached(
-                    "UPDATE messages SET content = ?2, reasoning = ?3, model_id = ?4, provider_id = ?5,
-                         attachments_json = ?6, tool_calls_json = ?7, usage_json = ?8,
-                         latency_json = ?9, status_json = ?10, status = ?11,
-                         usage_input_tokens = ?12, usage_output_tokens = ?13,
-                         usage_reasoning_tokens = ?14, usage_cached_tokens = ?15,
-                         usage_cache_creation_tokens = ?16
-                     WHERE id = ?1",
-                )?
-                .execute(params![
-                    m.id.to_string(),
-                    m.content,
-                    m.reasoning,
-                    m.model_id,
-                    m.provider_id.as_ref().map(enum_to_string).transpose()?,
-                    serde_json::to_string(&m.attachments)?,
-                    serde_json::to_string(&m.tool_calls)?,
-                    opt_to_json(&m.usage)?,
-                    opt_to_json(&m.latency)?,
-                    serde_json::to_string(&m.status)?,
-                    message_status_kind(&m.status),
-                    in_tok,
-                    out_tok,
-                    reason_tok,
-                    cache_tok,
-                    cache_create_tok,
-                ])?;
-            expect_one(n, "message", m.id)
-        })
+        self.with_conn(|conn| update_message_tx(conn, m))
     }
 
     /// Replaces a message's text (and reasoning), re-syncing the FTS index when

@@ -7,7 +7,7 @@ This file provides Claude Code guidance for working in the **Shale** (`nkmohit/s
 ## Workspace & Crate Boundaries
 
 - `crates/shale-core` — Pure domain models, `ConversationTree`, pricing, themes, and `AppCommand`/`CoreEvent` protocol. **Zero** UI, HTTP, SQLite, or filesystem dependencies.
-- `crates/shale-store` — SQLite (WAL + FTS5) persistence, OS keychain `SecretStore`, export/import, and local knowledge indexing.
+- `crates/shale-store` — SQLite (WAL + FTS5) persistence, OS keychain `SecretStore`, export/import, encrypted folder sync, and local knowledge indexing.
 - `crates/shale-providers` — Streaming LLM HTTP/SSE clients (OpenAI, Anthropic, Google Gemini, OpenRouter, Ollama, LM Studio, OpenAI-compatible).
 - `crates/shale-mcp` — Model Context Protocol (MCP) client over `stdio` and Streamable HTTP transports.
 - `crates/shale-ui` — GPUI views, virtualized chat timeline, arena, inspector, and command palette. **Zero** network, SQLite, or disk I/O; all side effects cross via `shale_core::events::AppCommand` and `shale_core::events::CoreEvent`.

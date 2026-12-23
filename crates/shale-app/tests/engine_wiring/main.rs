@@ -36,6 +36,7 @@ use tokio::sync::mpsc;
 mod mcp_security;
 mod preferences_and_import_export;
 mod providers_and_rag;
+mod sync;
 
 async fn recv_until<F, T>(
     rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
