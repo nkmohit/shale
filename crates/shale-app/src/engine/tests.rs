@@ -3,7 +3,7 @@ use super::conversations::{
     handle_switch_branch,
 };
 use super::costs::handle_update_monthly_budget;
-use super::import_export::resolve_export_path;
+use super::import_export::{resolve_export_path, write_generated_file};
 use super::mcp::{handle_delete_mcp_server, handle_set_tool_always_allow};
 use super::providers::{ProviderCacheKey, resolve_preset_for_config, select_provider_config};
 use super::settings::{
@@ -50,6 +50,25 @@ fn resolve_preset_matches_by_keychain_slug_url_and_display_name() {
 }
 
 #[test]
+fn generated_name_rejected_by_the_file_system_falls_back_to_ascii_491() {
+    let dir = tempfile::tempdir().unwrap();
+    // Too long for every file system, which stands in for any rejected name.
+    let rejected = dir.path().join(format!("{}-notes.md", "語".repeat(300)));
+    for expected in ["notes.md", "notes (2).md"] {
+        let written = write_generated_file(&rejected, "conversation", b"text").unwrap();
+        assert_eq!(written, dir.path().join(expected));
+    }
+    let rejected = dir.path().join(format!("{}.py", "語".repeat(300)));
+    let written = write_generated_file(&rejected, "artifact", b"text").unwrap();
+    assert_eq!(written, dir.path().join("artifact.py"));
+
+    // A problem with the target itself is still reported.
+    let folder = dir.path().join("folder.md");
+    std::fs::create_dir(&folder).unwrap();
+    assert!(write_generated_file(&folder, "conversation", b"text").is_err());
+}
+
+#[test]
 fn resolve_export_path_roots_relative_paths_and_blocks_traversal() {
     let base = std::env::temp_dir().join("shale-exports-test");
 
@@ -69,7 +88,7 @@ fn resolve_export_path_roots_relative_paths_and_blocks_traversal() {
         Some(&base),
     )
     .expect("empty path synthesizes sanitized filename");
-    assert_eq!(synthesized, base.join("rust-async-pint-unpin.json"));
+    assert_eq!(synthesized, base.join("rust-async-pint-&-unpin!.json"));
 
     let abs_target = std::env::temp_dir().join("shale-export-abs.md");
     let abs = resolve_export_path(
@@ -162,7 +181,7 @@ fn select_provider_config_default_kind_is_deterministic() {
     }
 }
 
-fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>) {
+pub(super) fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>) {
     let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
     let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).expect("in-memory store"));
     let (event_tx, event_rx) = mpsc::unbounded_channel();
@@ -587,6 +606,41 @@ async fn switch_branch_on_cache_miss_waits_for_stream_checkpoint_and_caches_pers
         emitted.get(live.id).expect("live").content,
         "saved buffered"
     );
+}
+
+#[test]
+fn embedding_endpoint_shares_the_key_of_the_provider_it_resolves_to() {
+    use super::knowledge::embedding_endpoint_matches_provider as matches;
+
+    // Either side may omit `/v1`, include `/embeddings`, or differ in case.
+    assert!(matches(
+        "https://api.openai.com",
+        "https://api.openai.com/v1"
+    ));
+    assert!(matches("http://127.0.0.1:1234/v1", "http://127.0.0.1:1234"));
+    assert!(matches(
+        "https://API.openai.com/v1/embeddings/",
+        "https://api.openai.com/v1"
+    ));
+    assert!(matches(
+        "https://gw.example.com/embeddings",
+        "https://gw.example.com"
+    ));
+
+    // A key must never reach a different host, port, or path.
+    assert!(!matches(
+        "https://api.openai.com.evil.example/v1",
+        "https://api.openai.com/v1"
+    ));
+    assert!(!matches(
+        "http://127.0.0.1:11434",
+        "http://127.0.0.1:1234/v1"
+    ));
+    assert!(!matches(
+        "https://gw.example.com/team-a/v1",
+        "https://gw.example.com/team-b/v1"
+    ));
+    assert!(!matches("https://api.openai.com/v1", ""));
 }
 
 #[test]

@@ -473,6 +473,16 @@ fn presets_providers_arena_and_settings_crud() {
     store.save_arena_session(&session).unwrap();
     let loaded = store.load_arena_session(session.id).unwrap();
     assert_eq!(loaded, session);
+    // Picking a winner changes nothing but the winner.
+    store.set_arena_winner(session.id, 0).unwrap();
+    session.pick_winner(0).unwrap();
+    assert_eq!(store.load_arena_session(session.id).unwrap(), session);
+    assert!(store.set_arena_winner(session.id, 2).is_err());
+    assert!(matches!(
+        store.set_arena_winner(shale_core::ArenaSessionId::new(), 0),
+        Err(StoreError::NotFound { .. })
+    ));
+    assert_eq!(store.load_arena_session(session.id).unwrap(), session);
     assert_eq!(store.list_arena_sessions(10).unwrap().len(), 1);
     assert!(store.delete_arena_session(session.id).unwrap());
     assert!(store.list_arena_sessions(10).unwrap().is_empty());

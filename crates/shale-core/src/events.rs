@@ -143,7 +143,8 @@ pub struct KnowledgeEmbeddingConfig {
     /// Whether to use an external/local `/v1/embeddings` endpoint for semantic retrieval.
     pub enabled: bool,
     /// Base URL of an Ollama or OpenAI-compatible server (e.g.
-    /// `http://127.0.0.1:11434/v1` or `https://api.openai.com/v1`).
+    /// `http://127.0.0.1:11434/v1` or `https://api.openai.com/v1`). `/v1` is
+    /// added when only the server root is given.
     pub endpoint_url: String,
     /// Embedding model identifier (e.g. `nomic-embed-text`, `text-embedding-3-small`).
     pub model: String,
@@ -674,8 +675,16 @@ pub enum AppCommand {
         conversation_id: ConversationId,
         format: ExportFormat,
         destination_path: String,
+        /// Replaces an existing file at `destination_path`. Set this only after the user
+        /// confirmed replacing that exact file, for example in a native save dialog.
+        ///
+        /// Otherwise, and always when the path is not absolute, an existing file is kept
+        /// and the export gets a numbered name such as `name (2).md`.
+        overwrite_existing: bool,
     },
     /// Exports an artifact revision's raw content to a file on disk off the UI thread.
+    ///
+    /// Never replaces an existing file: a taken name gets a number instead.
     ExportArtifact { filename: String, content: String },
     /// Imports a ChatGPT `conversations.json` archive into the local SQLite database.
     ImportChatGpt { source_path: String },
@@ -693,6 +702,9 @@ pub enum AppCommand {
     ToggleKnowledgeFolder { folder_id: String, enabled: bool },
     /// Incrementally re-indexes an existing knowledge folder.
     ReindexKnowledgeFolder { folder_id: String },
+    /// Sends one test request to a semantic embeddings endpoint and reports the
+    /// vector dimensions or the error via [`CoreEvent::Notification`].
+    TestKnowledgeEmbeddings { config: KnowledgeEmbeddingConfig },
     /// Ingests local files (text, code, Markdown, PDF, images) or indexes dropped
     /// folders off-thread, emitting [`CoreEvent::ContextAttachmentReady`].
     AttachFiles { paths: Vec<String> },

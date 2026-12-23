@@ -148,9 +148,15 @@ fn artifact_pane_open_auto_collapse_diff_modes_quote_and_esc_close(cx: &mut Test
         );
 
         // 4. Save… emits AppCommand::ExportArtifact without performing disk I/O in shale-ui.
-        window.click("artifact-pane-save", cx);
+        // A double click must save once, because a second save would leave a numbered copy.
+        window.double_click("artifact-pane-save", cx);
         window.render_frame(cx);
         let cmds = captured.lock().expect("lock captured commands");
+        let saves = cmds
+            .iter()
+            .filter(|c| matches!(c, AppCommand::ExportArtifact { .. }))
+            .count();
+        assert_eq!(saves, 1, "{cmds:?}");
         assert!(
             cmds.iter().any(|c| matches!(
                 c,
