@@ -51,7 +51,19 @@ pub(super) async fn handle_select_conversation(
             );
         }
         Ok(Err(shale_store::StoreError::NotFound { .. }))
-            if state.is_conversation_deleted(conversation_id) => {}
+            if state.is_conversation_deleted(conversation_id) =>
+        {
+            // The window asked after the delete, or missed the delete event. Report the
+            // delete again: it ends the wait and closes the chat where it is still open.
+            state.emit(CoreEvent::ConversationDeleted { conversation_id });
+            if state.is_current_selection(selection) {
+                state.notify(
+                    NotificationLevel::Warning,
+                    "Chat Deleted",
+                    "This chat was deleted, so it cannot be opened.",
+                );
+            }
+        }
         Ok(Err(err)) => {
             if state.is_current_selection(selection) {
                 state.emit(CoreEvent::ConversationLoadFailed {

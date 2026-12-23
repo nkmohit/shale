@@ -1807,6 +1807,9 @@ pub struct ShaleUiState {
     pub preferences_hydrated: bool,
     /// Conversation this window selected and is still waiting to load.
     pub pending_conversation_id: Option<ConversationId>,
+    /// Open conversation that missed engine events and was not reloaded, because the lag
+    /// resync asked for [`Self::pending_conversation_id`] instead.
+    pub unrefreshed_conversation_id: Option<ConversationId>,
     pub awaiting_new_conversation: bool,
     pub auto_title_conversations: bool,
     pub auto_title_mode: AutoTitleMode,
@@ -1979,6 +1982,7 @@ impl Default for ShaleUiState {
             conversations_loaded: false,
             preferences_hydrated: false,
             pending_conversation_id: None,
+            unrefreshed_conversation_id: None,
             awaiting_new_conversation: false,
             auto_title_conversations: true,
             auto_title_mode: AutoTitleMode::ActiveModel,
@@ -2618,6 +2622,32 @@ impl ShaleUiState {
             .or_else(|| self.active_conversation_id())
     }
 
+    /// Starts a resync after this window missed engine events and returns the conversation
+    /// to reload. If that is not the open one, the open one is remembered for
+    /// [`Self::take_deferred_resync`].
+    pub fn begin_lag_resync(&mut self) -> Option<ConversationId> {
+        let target = self.resync_conversation_id();
+        self.unrefreshed_conversation_id = self
+            .active_conversation_id()
+            .filter(|open_id| Some(*open_id) != target);
+        target
+    }
+
+    /// Returns the open conversation that a lag resync skipped, once this window no longer
+    /// waits for another one. Loading it any earlier would supersede the awaited selection
+    /// or send a queued first message to the wrong conversation.
+    pub fn take_deferred_resync(&mut self) -> Option<ConversationId> {
+        if self.pending_conversation_id.is_some()
+            || self.awaiting_new_conversation
+            || self.pending_send.is_some()
+        {
+            return None;
+        }
+        self.unrefreshed_conversation_id
+            .take()
+            .filter(|id| self.active_conversation_id() == Some(*id))
+    }
+
     /// Returns the active conversation title, or `"New chat"` when empty.
     #[must_use]
     pub fn active_conversation_title(&self) -> &str {
@@ -2929,6 +2959,7 @@ impl ShaleUiState {
                 if self.pending_conversation_id == Some(loaded_id) {
                     self.pending_conversation_id = None;
                 }
+                self.unrefreshed_conversation_id = None;
                 self.accept_initial_conversation = false;
                 self.awaiting_new_conversation = false;
                 self.active_tree = Some(*tree);
@@ -9532,6 +9563,52 @@ mod tests {
         });
         assert_eq!(state.pending_conversation_id, None);
         assert_eq!(state.resync_conversation_id(), Some(active_id));
+    }
+
+    #[test]
+    fn open_conversation_skipped_by_a_resync_is_reloaded_once_the_wait_ends() {
+        let active = Conversation::new("Active");
+        let active_id = active.id;
+        let pending = Conversation::new("Pending");
+        let pending_id = pending.id;
+        let lagged = || {
+            let mut state = ShaleUiState {
+                multi_window_scoped: true,
+                active_tree: Some(ConversationTree::new(active.clone())),
+                pending_conversation_id: Some(pending_id),
+                ..ShaleUiState::default()
+            };
+            assert_eq!(state.begin_lag_resync(), Some(pending_id));
+            assert_eq!(state.take_deferred_resync(), None, "still waiting");
+            state
+        };
+        let load_failed = || CoreEvent::ConversationLoadFailed {
+            window_id: None,
+            conversation_id: pending_id,
+        };
+
+        let mut state = lagged();
+        state.apply_core_event(load_failed());
+        assert_eq!(state.take_deferred_resync(), Some(active_id));
+        assert_eq!(state.take_deferred_resync(), None, "reloaded only once");
+
+        let mut state = lagged();
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(ConversationTree::new(pending)),
+        });
+        assert_eq!(state.take_deferred_resync(), None, "another chat is open");
+
+        // Loading the open chat now would end the wait for the new one.
+        let mut state = lagged();
+        state.awaiting_new_conversation = true;
+        state.apply_core_event(load_failed());
+        assert_eq!(state.take_deferred_resync(), None);
+
+        // The usual resync reloads the open chat itself, so nothing is left to do.
+        let mut state = lagged();
+        state.pending_conversation_id = None;
+        assert_eq!(state.begin_lag_resync(), Some(active_id));
+        assert_eq!(state.take_deferred_resync(), None);
     }
 
     #[test]

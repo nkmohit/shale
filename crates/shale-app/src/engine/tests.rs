@@ -1,6 +1,6 @@
 use super::conversations::{
-    handle_create_conversation, handle_fork_conversation, handle_select_conversation,
-    handle_switch_branch,
+    handle_create_conversation, handle_delete_conversation, handle_fork_conversation,
+    handle_select_conversation, handle_switch_branch,
 };
 use super::import_export::resolve_export_path;
 use super::providers::{ProviderCacheKey, resolve_preset_for_config, select_provider_config};
@@ -922,8 +922,6 @@ async fn assert_next_send_keeps_reply(
     assert_reply_complete(stored.get(reply_id), context);
 }
 
-/// Issue #481: a stream finishing around `SelectConversation`'s SQLite read must not leave
-/// the `Streaming` snapshot in the cache.
 #[tokio::test]
 async fn failed_selection_and_promotion_name_the_conversation_and_window() {
     fn failed_loads(
@@ -974,6 +972,76 @@ async fn failed_selection_and_promotion_name_the_conversation_and_window() {
     assert_eq!(failed_loads(&mut event_rx), [(window_id, existing.id)]);
 }
 
+/// Selecting a deleted chat, for example from an old search result, must end the window's
+/// wait and leave its open chat in place, so the next lag resync reloads that chat.
+#[tokio::test]
+async fn selecting_a_deleted_chat_ends_the_wait_in_a_secondary_window() {
+    #[derive(Debug, Clone, Copy)]
+    enum Delete {
+        BeforeSelect,
+        DuringLoad,
+    }
+
+    for delete in [Delete::BeforeSelect, Delete::DuringLoad] {
+        let (state, mut event_rx) = test_engine_state();
+        let open_chat = Conversation::new("Open");
+        let open_id = open_chat.id;
+        let deleted_chat = Conversation::new("Deleted");
+        let deleted_id = deleted_chat.id;
+        for chat in [&open_chat, &deleted_chat] {
+            state.store.create_conversation(chat).expect("create chat");
+        }
+        match delete {
+            Delete::BeforeSelect => handle_delete_conversation(&state, deleted_id).await,
+            Delete::DuringLoad => {
+                let hook_state = Arc::clone(&state);
+                *state.after_tree_load_hook.lock().expect("lock hook") =
+                    Some(Box::new(move || {
+                        // The first step of a delete, which may still fail afterwards.
+                        let mut streams = hook_state.streams.lock().expect("lock streams");
+                        streams.deleted_conversations.insert(deleted_id);
+                    }));
+            }
+        }
+        // The window already handled the delete event, before the click.
+        while event_rx.try_recv().is_ok() {}
+
+        let mut window = shale_ui::ShaleUiState::default();
+        window.multi_window_scoped = true;
+        window.active_tree = Some(ConversationTree::new(open_chat));
+        window.pending_conversation_id = Some(deleted_id);
+        let window_id = Some(window.window_id);
+
+        // The window loses events while it waits, so it asks for the awaited chat again.
+        assert_eq!(window.begin_lag_resync(), Some(deleted_id), "{delete:?}");
+        let selection = state.begin_selection(window_id);
+        handle_select_conversation(&state, deleted_id, selection).await;
+        let mut notices = 0;
+        while let Ok(event) = event_rx.try_recv() {
+            notices += usize::from(matches!(event, CoreEvent::Notification { .. }));
+            window.apply_core_event(event);
+        }
+        assert_eq!(notices, 1, "{delete:?}: the user is told once");
+        assert_eq!(window.pending_conversation_id, None, "{delete:?}");
+        assert_eq!(window.active_conversation_id(), Some(open_id), "{delete:?}");
+        assert_eq!(window.take_deferred_resync(), Some(open_id), "{delete:?}");
+
+        // A later lag reloads the open chat too.
+        assert_eq!(window.begin_lag_resync(), Some(open_id), "{delete:?}");
+        let selection = state.begin_selection(window_id);
+        handle_select_conversation(&state, open_id, selection).await;
+        assert!(
+            std::iter::from_fn(|| event_rx.try_recv().ok()).any(|event| matches!(
+                event,
+                CoreEvent::ConversationLoaded { tree } if tree.conversation().id == open_id
+            )),
+            "{delete:?}: the open chat is loaded again"
+        );
+    }
+}
+
+/// Issue #481: a stream finishing around `SelectConversation`'s SQLite read must not leave
+/// the `Streaming` snapshot in the cache.
 #[tokio::test]
 async fn select_cache_miss_racing_stream_finish_keeps_completed_reply() {
     #[derive(Debug, Clone, Copy)]

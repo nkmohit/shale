@@ -297,10 +297,20 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
                                         adjust_event_for_secret_status(ev, secret_status.as_ref());
                                     v.apply_core_event(ev, window, cx);
                                 }
-                            });
+                                // After another lag, the resync below chooses again.
+                                if lagged_skipped == 0 {
+                                    v.state_mut().take_deferred_resync()
+                                } else {
+                                    None
+                                }
+                            })
                         });
-                        if updated.is_err() {
-                            break;
+                        match updated {
+                            Ok(Some(conversation_id)) => {
+                                (resync_cmd)(AppCommand::SelectConversation { conversation_id });
+                            }
+                            Ok(None) => {}
+                            Err(_) => break,
                         }
                     }
 
@@ -311,7 +321,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
                         );
                         (resync_cmd)(AppCommand::SyncWindowState);
                         let resync_conv = win_handle.update(cx, |_, _, cx| {
-                            win_view.read(cx).state().resync_conversation_id()
+                            win_view.update(cx, |v, _| v.state_mut().begin_lag_resync())
                         });
                         match resync_conv {
                             Ok(Some(conv_id)) => {
@@ -657,6 +667,8 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
 #[cfg(test)]
 mod tests {
     use gpui::TestAppContext;
+    use shale_core::{Conversation, ConversationTree, SecretStore};
+    use shale_store::secrets::MemorySecretStore;
 
     use super::*;
 
@@ -709,6 +721,100 @@ mod tests {
         let primary = failed(None);
         assert!(should_deliver_event_to_window(&primary, window, true));
         assert!(!should_deliver_event_to_window(&primary, window, false));
+    }
+
+    /// Issue #482: a window that lags while it waits for a chat that cannot be opened must
+    /// reload the chat on screen, both at once and after every later lag.
+    #[gpui::test]
+    fn lagging_secondary_window_recovers_from_selecting_a_deleted_chat(cx: &mut TestAppContext) {
+        let (events, _) = broadcast::channel(2);
+        let (new_window_tx, new_window_rx) = mpsc::unbounded_channel();
+        let (command_tx, mut command_rx) = mpsc::unbounded_channel();
+        let ui_stop = CancellationToken::new();
+        let _stop_on_exit = ui_stop.clone().drop_guard();
+        let secrets = DeferredSecretStore::from_probe_fn(Duration::from_secs(5), || {
+            Ok(Arc::new(MemorySecretStore::new()) as Arc<dyn SecretStore>)
+        });
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            spawn_secondary_window_loop(
+                cx,
+                SecondaryWindowBridgeConfig {
+                    event_broadcaster: events.clone(),
+                    new_window_rx,
+                    on_window_command: Arc::new(move |_, command| {
+                        let _ = command_tx.send(command);
+                    }),
+                    on_new_window: Arc::new(|_| {}),
+                    rss_atomic: Arc::new(AtomicU64::new(0)),
+                    deferred_secrets: secrets,
+                    hotkey_router: HotkeyWindowRouter::default(),
+                    ui_stop,
+                },
+            );
+        });
+        let mut selected = || {
+            std::iter::from_fn(|| command_rx.try_recv().ok())
+                .filter_map(|command| match command {
+                    AppCommand::SelectConversation { conversation_id } => Some(conversation_id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let lose_events = |cx: &mut TestAppContext| {
+            for _ in 0..8 {
+                let _ = events.send(CoreEvent::Notification {
+                    level: NotificationLevel::Info,
+                    title: "Info".into(),
+                    message: "Filler".into(),
+                });
+            }
+            cx.run_until_parked();
+        };
+
+        let open_chat = Conversation::new("Open");
+        let open_id = open_chat.id;
+        new_window_tx.send(Some(open_id)).expect("window loop runs");
+        cx.run_until_parked();
+        let _ = events.send(CoreEvent::ConversationLoaded {
+            tree: Box::new(ConversationTree::new(open_chat)),
+        });
+        cx.run_until_parked();
+        assert_eq!(selected(), [open_id]);
+
+        let deleted_id = ConversationId::new();
+        let window = cx.windows()[0].downcast::<gpui_kit::base::Root>();
+        let view = window
+            .expect("root view")
+            .read_with(cx, |root, _| {
+                root.view().clone().downcast::<ShaleRootView>()
+            })
+            .expect("window is open")
+            .expect("Shale view");
+        cx.update(|cx| {
+            view.update(cx, |view, _| {
+                view.state_mut().pending_conversation_id = Some(deleted_id);
+            });
+        });
+
+        lose_events(cx);
+        assert_eq!(selected(), [deleted_id], "the user's click comes first");
+
+        // The engine's answer to a selection of a deleted chat.
+        let _ = events.send(CoreEvent::ConversationDeleted {
+            conversation_id: deleted_id,
+        });
+        cx.run_until_parked();
+        assert_eq!(selected(), [open_id], "the skipped chat is reloaded");
+
+        lose_events(cx);
+        assert_eq!(selected(), [open_id], "later lags reload the open chat");
+        cx.update(|cx| {
+            assert_eq!(
+                view.read(cx).state().active_conversation_id(),
+                Some(open_id)
+            );
+        });
     }
 
     #[gpui::test]
