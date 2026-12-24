@@ -149,11 +149,25 @@ fn imported_future_timestamps_are_clamped_to_the_import_time() {
         .import_auto(json.as_bytes(), ImportOptions::default())
         .unwrap();
 
-    let imported = store.load_tree(source.conversation().id).unwrap();
+    let imported = store
+        .load_tree(source.conversation().id.to_foreign())
+        .unwrap();
     let now = Utc::now();
     assert!(imported.conversation().updated_at <= now);
     assert!(imported.all_messages().all(|m| m.created_at <= now));
-    assert_eq!(imported.subtree_map(), source.subtree_map());
+    let messages_of = |tree: &ConversationTree| -> Vec<_> {
+        let nodes = tree.subtree_map();
+        nodes
+            .into_iter()
+            .map(|node| {
+                (
+                    node.message_id.to_foreign(),
+                    node.parent_id.map(|id| id.to_foreign()),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(messages_of(&imported), messages_of(&source));
 }
 
 #[test]
@@ -176,10 +190,10 @@ fn future_timestamps_merged_into_an_existing_chat_are_clamped() {
     let report = import(&source);
     assert_eq!(report.messages_merged, 1);
 
-    let merged = store.load_tree(chat.id).unwrap();
+    let merged = store.load_tree(chat.id.to_foreign()).unwrap();
     let now = Utc::now();
     assert!(merged.conversation().updated_at <= now);
-    assert!(merged.get(added_id).unwrap().created_at <= now);
+    assert!(merged.get(added_id.to_foreign()).unwrap().created_at <= now);
     assert!(merged.all_messages().all(|m| m.created_at <= now));
 }
 

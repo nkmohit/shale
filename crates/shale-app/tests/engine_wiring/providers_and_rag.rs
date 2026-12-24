@@ -366,14 +366,19 @@ async fn retrieved_passages_stay_outside_the_anthropic_prompt_cache() {
     let with_passages = &chats[0];
     assert_eq!(with_passages["system"][0]["text"], "You are concise.");
     assert!(with_passages["system"][0]["cache_control"].is_object());
-    let passages = &with_passages["system"][1];
-    assert!(
-        passages["text"]
-            .as_str()
-            .unwrap()
-            .contains("<retrieved_document")
-    );
-    assert!(passages["cache_control"].is_null());
+    // Passages are outside text, so they go into the user's message and never into
+    // the system prompt.
+    assert_eq!(with_passages["system"].as_array().unwrap().len(), 1);
+    let question = with_passages["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert_eq!(question["role"], "user");
+    let text = question["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("<untrusted_text source=\"knowledge\">"));
+    assert!(text.contains("<retrieved_document"));
+    assert!(text.ends_with("</untrusted_text>\n\nHow large are ZirconiumWarpEngine ring frames?"));
     assert!(
         !with_passages["messages"]
             .to_string()
@@ -612,7 +617,19 @@ async fn local_knowledge_rag_indexes_injects_cited_context_and_respects_toggles(
         last_body.contains("You are concise.")
             && last_body.contains("<retrieved_document")
             && last_body.contains("42-byte ring frames"),
-        "expected hardened retrieved_document citations in system prompt, got: {last_body}"
+        "expected framed retrieved_document citations in the request, got: {last_body}"
+    );
+
+    // The reply can quote the passages, so it says where they came from.
+    let reply_origins = |id| {
+        let tree = store.load_tree(id).unwrap();
+        let reply = tree.current_active_path().last().copied().unwrap();
+        assert_eq!(reply.role, shale_core::Role::Assistant);
+        reply.outside_origins.clone()
+    };
+    assert_eq!(
+        reply_origins(conv_id),
+        Some(vec![shale_core::TextOrigin::Knowledge])
     );
 
     // 3. Toggle folder OFF -> next RAG query retrieves zero passages.
@@ -666,6 +683,7 @@ async fn local_knowledge_rag_indexes_injects_cited_context_and_respects_toggles(
     assert!(!saw_citations_when_disabled);
     let disabled_body = captured.lock().unwrap().last().unwrap().body.clone();
     assert!(!disabled_body.contains("<retrieved_document"));
+    assert_eq!(reply_origins(conv_off), None);
 
     // 4. Reindex and remove folder.
     std::fs::write(

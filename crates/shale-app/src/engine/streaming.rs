@@ -127,6 +127,11 @@ impl StreamRegistry {
             msg.usage = term.message.usage;
             msg.latency = term.message.latency;
             msg.status = term.message.status.clone();
+            // After a panic the finished copy can lack a record that is already saved.
+            if term.message.outside_origins.is_some() {
+                msg.outside_origins
+                    .clone_from(&term.message.outside_origins);
+            }
         }
         self.overlay_unsaved(conversation_id, tree);
     }
@@ -801,6 +806,11 @@ impl EngineState {
             msg.usage = term.message.usage;
             msg.latency = term.message.latency;
             msg.status = term.message.status.clone();
+            // After a panic the finished copy can lack a record that is already saved.
+            if term.message.outside_origins.is_some() {
+                msg.outside_origins
+                    .clone_from(&term.message.outside_origins);
+            }
         }
         reg.overlay_unsaved(conversation_id, &mut tree);
 

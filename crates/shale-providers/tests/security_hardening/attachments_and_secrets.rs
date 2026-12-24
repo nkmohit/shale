@@ -368,6 +368,15 @@ async fn text_attachment_fenced_formatting_truncation_and_binary_skip_across_pro
         ("Anthropic", &anthropic_text),
         ("Gemini", &gemini_text),
     ] {
+        // Every attachment is framed the same way for every provider.
+        assert!(
+            rendered.contains("<untrusted_text source=\"file\" name=\"main.rs```INJECT\">\n"),
+            "{provider_name}: missing frame"
+        );
+        assert_eq!(
+            rendered.matches("<untrusted_text ").count(),
+            rendered.matches("</untrusted_text>").count()
+        );
         // Filename control chars stripped (no newline in header)
         assert!(
             rendered.contains("[Attachment: main.rs```INJECT]"),

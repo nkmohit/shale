@@ -13,6 +13,7 @@ use reqwest::dns::Resolve;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use shale_core::outside_text::clean_outside_text;
 use shale_core::provider::{
     ModelInfo, ProviderConfig, ProviderKind, ReasoningEffort, SecretKey, TokenUsage,
     default_model_pricing,
@@ -26,10 +27,10 @@ use crate::catalog::{
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, SYNTHETIC_CALL_PREFIX, ToolImageRules,
     ToolImages, ToolResult, args_object, assistant_has_payload, assistant_replay_rounds,
-    attachment_text, bare_model, call_id, has_origin, image_limits, inline_image, is_bidi_control,
-    may_be_tool_image_rejection, next_synthetic_call_id, reasoning_origin, sanitize_body_text,
-    system_text, tool_image_label, tool_message_as_user, tool_message_is_empty, tool_replay_state,
-    xml_escape_text,
+    attachment_text, bare_model, call_id, frame_tool_text, has_origin, image_limits, inline_image,
+    is_bidi_control, may_be_tool_image_rejection, next_synthetic_call_id, plain_tool_result,
+    reasoning_origin, sanitize_body_text, system_text, tool_image_label, tool_message_as_user,
+    tool_message_is_empty, tool_replay_state, xml_escape_text,
 };
 use crate::error::{ProviderError, redact, truncate_message};
 use crate::http::{
@@ -444,17 +445,24 @@ fn serialize_contents(
                         let mut block = String::from(FALLBACK_TOOL_RESULT_PREAMBLE);
                         let mut image_parts = Vec::new();
                         for tc in round.tool_calls {
-                            let result = tool_images.result(tc);
+                            let images = tool_images.result(tc);
                             let wire_name = req.tool_names.wire_name(&tc.server_id, &tc.tool_name);
-                            image_parts.extend(labeled_image_parts(&wire_name, &result));
+                            image_parts.extend(labeled_image_parts(&wire_name, &images));
+                            // Framed once, around the whole block.
+                            let (res, is_error) = plain_tool_result(tc);
                             let cid = call_id(tc);
-                            block.push('\n');
-                            block.push_str(&format_fallback_tool_result(
+                            let result = format_fallback_tool_result(
                                 &tc.tool_name,
                                 &cid,
-                                &result.text,
-                                result.is_error,
-                            ));
+                                &clean_outside_text(&res),
+                                is_error,
+                            );
+                            block.push('\n');
+                            block.push_str(&frame_tool_text(tc, &result));
+                            if let Some(note) = tool_images.unsent_images_note(tc) {
+                                block.push('\n');
+                                block.push_str(&note);
+                            }
                         }
                         let mut parts = vec![json!({ "text": block })];
                         parts.extend(image_parts);

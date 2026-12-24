@@ -3129,7 +3129,11 @@ mod tests {
         let messages = serialized(tool_row_fixtures::native_call_then_tool_row());
         assert_eq!(roles(&messages), ["user", "assistant", "tool", "user"]);
         assert_eq!(messages[2]["tool_call_id"], "call_native");
-        assert_eq!(messages[2]["content"], "native output");
+        assert!(
+            messages[2]["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("\nnative output\n</untrusted_text>"))
+        );
         let text = messages[3]["content"]
             .as_str()
             .expect("plain string content");

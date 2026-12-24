@@ -97,6 +97,7 @@ async fn openai_split_multibyte_utf8_empty_choices_usage_and_parallel_tools() {
                 ..
             } => calls.push((provider_call_id, name, arguments)),
             StreamPart::Usage(u) => usage = Some(u),
+            StreamPart::WebResults => panic!("unexpected web results"),
             StreamPart::WebCitation(page) => panic!("unexpected citation: {page:?}"),
             StreamPart::ReplayState { state, .. } => panic!("unexpected replay state: {state}"),
             StreamPart::Finish(f) => finish = Some(f),

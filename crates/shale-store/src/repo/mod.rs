@@ -32,9 +32,12 @@ pub use mcp::{
 
 pub(crate) use conversations::{
     advance_conversation_tx, conversation_exists_tx, extend_active_branch_tx,
-    insert_branch_choices_tx, insert_conversation_tx, keep_branch_choices_before_insert_tx,
+    imported_conversation_exists_tx, insert_branch_choices_tx, insert_conversation_tx,
+    keep_branch_choices_before_insert_tx,
 };
-pub(crate) use messages::{insert_message_tx, insert_message_without_spend_tx};
+pub(crate) use messages::{
+    imported_message_exists_tx, insert_message_tx, insert_message_without_spend_tx,
+};
 pub(crate) use presets::upsert_preset_tx;
 pub(crate) use prompts::upsert_prompt_template_tx;
 pub(crate) use providers::upsert_provider_config_tx;

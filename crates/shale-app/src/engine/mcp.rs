@@ -10,7 +10,7 @@ use shale_core::mcp_credentials::arg_credentials;
 use shale_core::{
     AppPreferences, BUILTIN_WEB_SERVER_ID, ConversationId, CoreEvent,
     MAX_TOOL_IMAGE_BYTES_PER_MESSAGE, McpServerConfig, Message, MessageId, NotificationLevel,
-    TokenMeasurement, ToolApprovalState, ToolCallId, ToolCallOutput, ToolCallRecord,
+    TextOrigin, TokenMeasurement, ToolApprovalState, ToolCallId, ToolCallOutput, ToolCallRecord,
     estimate_tool_schema_tokens, trim_tool_images,
 };
 use shale_mcp::{ApprovalError, BrowserLauncher, DEFAULT_CALL_TIMEOUT};
@@ -230,7 +230,9 @@ pub(super) struct ToolRoundContext<'a> {
     pub(super) message_id: MessageId,
     pub(super) round_span: (u32, usize, usize),
     pub(super) chat_req: &'a ChatRequest,
-    pub(super) tool_scope: &'a ToolScope,
+    /// Origins of the outside text that the model had read when it made the calls,
+    /// see [`TextOrigin::suspends_grants`].
+    pub(super) outside_origins: &'a [TextOrigin],
     /// Built-in web tools for this turn, when the web search toggle is on.
     pub(super) web: Option<&'a WebTurn>,
     pub(super) cancel: &'a CancellationToken,
@@ -421,19 +423,22 @@ pub(super) async fn execute_round_tool_calls(
         record.destination = builtin_web.and_then(|web| web.destination(&record.tool_name));
 
         settle_saved_always_allow_for_tool(state, &record.server_id, &record.tool_name).await;
-        match state
-            .mcp
-            .request_approval_for_conversation(conversation_id, record.clone())
-        {
+        match state.mcp.request_approval_beside_outside_text(
+            conversation_id,
+            record.clone(),
+            ctx.outside_origins,
+        ) {
             Ok(tc_id) => {
-                let auto_approved = state
-                    .mcp
-                    .gate()
-                    .get(tc_id)
+                let registered = state.mcp.gate().get(tc_id);
+                let auto_approved = registered
+                    .as_ref()
                     .is_some_and(|r| r.approval == ToolApprovalState::Approved);
                 if auto_approved {
                     record.approval = ToolApprovalState::Approved;
                     record.auto_approved = true;
+                }
+                if let Some(registered) = registered {
+                    record.grant_suspended_by = registered.grant_suspended_by;
                 }
                 let idx = assistant_msg.tool_calls.len();
                 assistant_msg.tool_calls.push(record.clone());

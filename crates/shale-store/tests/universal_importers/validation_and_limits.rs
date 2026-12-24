@@ -351,7 +351,7 @@ fn importing_shale_json_never_adds_usage_or_cost() {
         .import_auto(exported.as_bytes(), ImportOptions::default())
         .unwrap();
     assert_eq!(first.conversations_imported, 1);
-    let imported = dest_store.load_tree(conv_id).unwrap();
+    let imported = dest_store.load_tree(conv_id.to_foreign()).unwrap();
     let reply = imported.all_messages().find(|m| m.usage.is_some()).unwrap();
     assert_eq!(reply.usage.unwrap().input_tokens, 1_000_000);
     assert!(reply.latency.is_some());

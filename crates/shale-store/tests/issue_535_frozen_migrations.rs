@@ -145,8 +145,8 @@ const SHIPPED: &[ShippedMigration] = &[
     },
     ShippedMigration {
         version: 18,
-        name: "fts_purge_queue",
-        hash: 0xfe2d_3706_4834_6d6d,
+        name: "message_outside_origins",
+        hash: 0xb5f8_d15c_f626_175c,
         schema: include_str!("fixtures/schema_v18.sql"),
     },
 ];

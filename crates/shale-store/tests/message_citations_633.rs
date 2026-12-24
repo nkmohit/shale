@@ -211,7 +211,8 @@ fn exports_name_the_sources_without_private_paths() {
 fn importing_an_export_keeps_its_sources_and_cleans_a_forged_one() {
     let dir = tempdir().unwrap();
     let (tree, reply) = cited_tree(vec![citation(1, "guide/setup.md")]);
-    let id = tree.conversation().id;
+    // Imports mark every identifier as foreign.
+    let (id, stored_reply) = (tree.conversation().id.to_foreign(), reply.to_foreign());
     let json = export_conversation_json(&tree).unwrap();
 
     let file = dir.path().join("chat.json");
@@ -219,7 +220,12 @@ fn importing_an_export_keeps_its_sources_and_cleans_a_forged_one() {
     let store = mem_store();
     import_auto_file(&store, &file, ImportOptions::default()).unwrap();
     assert_eq!(
-        store.load_tree(id).unwrap().get(reply).unwrap().citations,
+        store
+            .load_tree(id)
+            .unwrap()
+            .get(stored_reply)
+            .unwrap()
+            .citations,
         [citation(1, "guide/setup.md")]
     );
 
@@ -230,7 +236,7 @@ fn importing_an_export_keeps_its_sources_and_cleans_a_forged_one() {
     import_auto_file(&store, &file, ImportOptions::default()).unwrap();
     let imported = store.load_tree(id).unwrap();
     assert_eq!(
-        imported.get(reply).unwrap().citations[0].relative_path,
+        imported.get(stored_reply).unwrap().citations[0].relative_path,
         "passwd"
     );
 }
@@ -261,8 +267,10 @@ fn exports_keep_sources_with_high_numbers_and_web_pages() {
         fs::write(&file, json).unwrap();
         let store = mem_store();
         import_auto_file(&store, &file, ImportOptions::default()).unwrap();
-        let tree = store.load_tree(tree.conversation().id).unwrap();
-        tree.get(reply).unwrap().citations.clone()
+        let tree = store
+            .load_tree(tree.conversation().id.to_foreign())
+            .unwrap();
+        tree.get(reply.to_foreign()).unwrap().citations.clone()
     };
     page.url = Some("https://example.com".into());
     assert_eq!(import(&json), [citation(32, "guide/setup.md"), page]);

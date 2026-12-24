@@ -120,6 +120,8 @@ pub enum CoalescedEvent {
         arguments: Value,
         provider_state: Option<Value>,
     },
+    /// Text from the web reached the model, see [`StreamPart::WebResults`].
+    WebResults,
     /// A web page cited by the provider's own server-side search.
     WebCitation(WebSearchResult),
     /// Turn-scoped replay metadata, see [`StreamPart::ReplayState`].
@@ -277,6 +279,10 @@ impl CoalesceState {
                     arguments,
                     provider_state,
                 }));
+            }
+            Some(Ok(StreamPart::WebResults)) => {
+                self.flush_pending();
+                self.ready.push_back(Ok(CoalescedEvent::WebResults));
             }
             Some(Ok(StreamPart::WebCitation(citation))) => {
                 self.flush_pending();

@@ -7,7 +7,7 @@ use shale_core::{
     ArenaColumn, ArenaContext, ArenaSession, ArenaSessionId, ArenaTarget, ConversationId,
     CoreEvent, GenerationMeter, ImageTokenRule, MAX_ARENA_COLUMNS, Message, MessageId,
     MessageStatus, ModelPricing, NotificationLevel, ProviderConfig, RequestLimits, ResponseLatency,
-    TokenUsage, estimate_cost_for_model,
+    TokenUsage, clean_imported_messages, estimate_cost_for_model,
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
@@ -21,7 +21,7 @@ use super::image_metadata::clean_history_images;
 use super::images::{
     OmittedImage, SmallerImage, fit_history_images, fit_request, omit_oldest_images, sent_images,
 };
-use super::knowledge::inject_knowledge_context;
+use super::knowledge::{KnowledgeContext, retrieve_knowledge_context};
 use super::local_runtime::local_prompt_tokens;
 use super::streaming::next_stream_event;
 use super::turns::{resolve_partial_usage, status_for_finish};
@@ -467,7 +467,7 @@ pub(super) async fn run_arena_column(
         session_id,
         column_index,
         history,
-        mut target,
+        target,
         knowledge,
     } = request;
     let mut guard = ArenaColumnGuard::new(Arc::clone(&state), session_id, column_index);
@@ -542,6 +542,7 @@ pub(super) async fn run_arena_column(
     )
     .await;
 
+    let mut passages = KnowledgeContext::default();
     if let Some((conversation_id, message_id)) = knowledge {
         // Collects the sources of the answer under the ID that it gets in the conversation.
         let mut answer = Message::assistant(
@@ -554,16 +555,16 @@ pub(super) async fn run_arena_column(
         );
         answer.id = message_id;
         // Returns early only when cancelled, which the check below handles.
-        inject_knowledge_context(
+        passages = retrieve_knowledge_context(
             &state,
             &resolved_cfg,
             &mut answer,
             &history,
-            &mut target.params,
             &cancel,
             &AtomicBool::new(false),
         )
-        .await;
+        .await
+        .unwrap_or_default();
         if !answer.citations.is_empty()
             && let Ok(mut arenas) = state.active_arenas.lock()
             && let Some(column) = arenas
@@ -619,6 +620,8 @@ pub(super) async fn run_arena_column(
     // The Arena sends no images from tools, so they must take nothing from the budget.
     remove_tool_images(&mut messages);
     apply_tool_output_budget(&mut messages, tool_output_budget);
+    clean_imported_messages(&mut messages);
+    passages.add_to_request(&mut messages);
     let input_estimate = estimate_input_tokens(
         &messages,
         target.params.system_prompt.as_deref(),
@@ -747,6 +750,7 @@ pub(super) async fn run_arena_column(
             }
             Ok(
                 CoalescedEvent::ToolCall { .. }
+                | CoalescedEvent::WebResults
                 | CoalescedEvent::WebCitation(_)
                 | CoalescedEvent::ReplayState { .. },
             ) => {}
@@ -900,8 +904,8 @@ async fn prepare_arena_images(
     })
 }
 
-/// Estimates what a request bills as input: every message sent plus the system prompt, which
-/// already holds any local knowledge.
+/// Estimates what a request bills as input: every message sent, which already hold any local
+/// knowledge, plus the system prompt.
 fn estimate_input_tokens(
     messages: &[Message],
     system_prompt: Option<&str>,

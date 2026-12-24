@@ -150,8 +150,8 @@ fn check_parts(kind: ProviderKind, parts: &[StreamPart]) {
                     );
                 }
             }
-            StreamPart::WebCitation(_) => {
-                assert_eq!(kind, ProviderKind::Anthropic, "unexpected citation");
+            StreamPart::WebResults | StreamPart::WebCitation(_) => {
+                assert_eq!(kind, ProviderKind::Anthropic, "unexpected web result");
             }
             StreamPart::ReplayState {
                 provider_call_id: key,

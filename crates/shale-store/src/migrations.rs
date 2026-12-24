@@ -624,44 +624,10 @@ const V17_ARENA_CONTEXT: &str = r#"
 ALTER TABLE arena_sessions ADD COLUMN context_json TEXT;
 "#;
 
-/// Schema version 18: remember which FTS5 indexes still hold deleted words.
-///
-/// Deleting an FTS5 row only appends a tombstone. The words and positions of
-/// the deleted text stay readable in older index segments until those are
-/// merged. The triggers record that durably, in the same transaction as the
-/// delete, and [`crate::maintenance::StorageMaintenance`] merges the segments
-/// in the background. FTS5's own `secure-delete` option is not used because it
-/// makes each deleted message take several milliseconds on a large index.
-///
-/// Both indexes start out queued, to clear what earlier versions left behind.
-const V18_FTS_PURGE_QUEUE: &str = r#"
-CREATE TABLE fts_purge_queue (
-    fts_table TEXT PRIMARY KEY NOT NULL
-) WITHOUT ROWID;
-INSERT INTO fts_purge_queue(fts_table) VALUES ('messages_fts'), ('knowledge_chunks_fts');
-
-CREATE TRIGGER messages_fts_purge_after_delete AFTER DELETE ON messages BEGIN
-    INSERT OR IGNORE INTO fts_purge_queue(fts_table) VALUES ('messages_fts');
-END;
-
-CREATE TRIGGER messages_fts_purge_after_update AFTER UPDATE OF content, status_json ON messages
-WHEN COALESCE(json_extract(old.status_json, '$.status'), '') NOT IN ('pending', 'streaming')
- AND (
-    new.content != old.content
-    OR COALESCE(json_extract(new.status_json, '$.status'), '') IN ('pending', 'streaming')
- )
-BEGIN
-    INSERT OR IGNORE INTO fts_purge_queue(fts_table) VALUES ('messages_fts');
-END;
-
-CREATE TRIGGER knowledge_fts_purge_after_delete AFTER DELETE ON knowledge_chunks BEGIN
-    INSERT OR IGNORE INTO fts_purge_queue(fts_table) VALUES ('knowledge_chunks_fts');
-END;
-
-CREATE TRIGGER knowledge_fts_purge_after_update
-AFTER UPDATE OF content, relative_path ON knowledge_chunks BEGIN
-    INSERT OR IGNORE INTO fts_purge_queue(fts_table) VALUES ('knowledge_chunks_fts');
-END;
+/// Schema version 18: where the text came from that a reply or summary was written from, as a JSON
+/// list. `NULL` for messages saved before this was recorded.
+const V18_MESSAGE_OUTSIDE_ORIGINS: &str = r#"
+ALTER TABLE messages ADD COLUMN outside_origins_json TEXT;
 "#;
 
 /// All migrations in ascending version order.
@@ -753,8 +719,8 @@ pub const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 18,
-        name: "fts_purge_queue",
-        sql: V18_FTS_PURGE_QUEUE,
+        name: "message_outside_origins",
+        sql: V18_MESSAGE_OUTSIDE_ORIGINS,
     },
 ];
 

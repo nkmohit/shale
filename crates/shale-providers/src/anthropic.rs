@@ -87,6 +87,26 @@ fn replays_web_search(req: &ChatRequest) -> bool {
         .any(is_web_search_block)
 }
 
+/// Whether `block` brings text into the model's context that Anthropic fetched.
+///
+/// This covers the results of every server tool, not only of web search. A search can
+/// also fail or find nothing. No text from outside reached the model then.
+fn holds_fetched_text(block: &Value) -> bool {
+    let type_of = |value: &Value, suffix: &str| {
+        value
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|name| name.ends_with(suffix))
+    };
+    type_of(block, "_tool_result")
+        && match block.get("content") {
+            Some(Value::Array(results)) => !results.is_empty(),
+            Some(Value::String(text)) => !text.is_empty(),
+            Some(result @ Value::Object(_)) => !type_of(result, "_error"),
+            _ => false,
+        }
+}
+
 /// Client for the Anthropic Messages API.
 pub struct AnthropicProvider {
     /// See [`LlmProvider::reasoning_origin`].
@@ -323,7 +343,9 @@ impl AnthropicProvider {
         let caching = opts.allow_prompt_caching && req.prompt_reuse != PromptReuse::OneOff;
         if let Some(sys) = system_text(&req.params, &req.messages) {
             let system = if caching {
-                Value::Array(system_blocks(&sys, req.prompt_reuse))
+                let mut block = json!({ "type": "text", "text": sys });
+                mark_cache_breakpoint(&mut block);
+                Value::Array(vec![block])
             } else {
                 Value::String(sys)
             };
@@ -334,7 +356,7 @@ impl AnthropicProvider {
             serialize_messages(req, opts, &self.reasoning_origin, &self.chat_base.current())?;
         let cache_messages = match req.prompt_reuse {
             PromptReuse::Conversation => true,
-            PromptReuse::Turn { cache_messages, .. } => cache_messages,
+            PromptReuse::Turn { cache_messages } => cache_messages,
             PromptReuse::OneOff => false,
         };
         if caching
@@ -420,32 +442,6 @@ fn mark_cache_breakpoint(block: &mut Value) {
     if let Some(fields) = block.as_object_mut() {
         fields.insert("cache_control".into(), json!({ "type": "ephemeral" }));
     }
-}
-
-/// Splits the system prompt `text` into blocks and marks the part that later turns
-/// repeat. Text chosen for this turn only goes into a second, unmarked block, so it
-/// does not invalidate the user's own system prompt.
-fn system_blocks(text: &str, reuse: PromptReuse) -> Vec<Value> {
-    let stable_bytes = match reuse {
-        PromptReuse::Conversation => text.len(),
-        PromptReuse::Turn {
-            stable_system_bytes,
-            ..
-        } => stable_system_bytes,
-        PromptReuse::OneOff => 0,
-    };
-    // An index that does not fit `text` marks nothing instead of panicking.
-    let (stable, turn_only) = text.split_at_checked(stable_bytes).unwrap_or(("", text));
-    let mut blocks = Vec::with_capacity(2);
-    if !stable.trim().is_empty() {
-        let mut block = json!({ "type": "text", "text": stable });
-        mark_cache_breakpoint(&mut block);
-        blocks.push(block);
-    }
-    if !turn_only.trim().is_empty() {
-        blocks.push(json!({ "type": "text", "text": turn_only }));
-    }
-    blocks
 }
 
 /// Last content block of the newest user message. User messages hold only text,
@@ -887,6 +883,10 @@ impl LlmProvider for AnthropicProvider {
 
     fn reasoning_origin(&self) -> Option<String> {
         Some(self.reasoning_origin.clone())
+    }
+
+    fn reports_native_web_results(&self) -> bool {
+        true
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
@@ -1493,6 +1493,9 @@ impl SseDecoder for AnthropicSseDecoder {
                     .and_then(|o| o.get("type"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                if val.get("content_block").is_some_and(holds_fetched_text) {
+                    out.push_back(StreamPart::WebResults);
+                }
                 let block = match cb_type {
                     "text" => {
                         let initial = cb
@@ -1831,6 +1834,27 @@ mod tests {
     use shale_core::{ConversationId, ModelParams, ProviderConfig};
 
     #[test]
+    fn only_server_tool_results_with_content_count_as_fetched_text() {
+        let search = |content: Value| json!({"type": "web_search_tool_result", "content": content});
+        for fetched in [
+            search(json!([{"type": "web_search_result"}])),
+            json!({"type": "web_fetch_tool_result", "content": {"type": "web_fetch_result"}}),
+        ] {
+            assert!(holds_fetched_text(&fetched), "{fetched}");
+        }
+        for without in [
+            json!({"type": "text", "text": "web_search_tool_result"}),
+            json!({"type": "tool_use"}),
+            json!({"type": "server_tool_use"}),
+            search(json!([])),
+            search(json!({"type": "web_search_tool_result_error"})),
+            json!({"type": "web_search_tool_result"}),
+        ] {
+            assert!(!holds_fetched_text(&without), "{without}");
+        }
+    }
+
+    #[test]
     fn versionless_base_urls_resolve_to_v1() {
         for base in [
             "https://api.anthropic.com",
@@ -1922,7 +1946,11 @@ mod tests {
         let types: Vec<_> = blocks.iter().filter_map(|b| b["type"].as_str()).collect();
         assert_eq!(types, ["tool_result", "text", "text"]);
         assert_eq!(blocks[0]["tool_use_id"], "call_native");
-        assert_eq!(blocks[0]["content"], "native output");
+        assert!(
+            blocks[0]["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("\nnative output\n</untrusted_text>"))
+        );
         assert!(
             blocks[1]["text"]
                 .as_str()

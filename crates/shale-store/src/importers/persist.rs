@@ -12,8 +12,8 @@ use crate::export::redact_private_details;
 use crate::import_chatgpt::extend_active_path_to_leaf;
 use crate::repo::{
     advance_conversation_tx, conversation_exists_tx, extend_active_branch_tx,
-    insert_branch_choices_tx, insert_conversation_tx, insert_message_without_spend_tx,
-    keep_branch_choices_before_insert_tx,
+    imported_conversation_exists_tx, imported_message_exists_tx, insert_branch_choices_tx,
+    insert_conversation_tx, insert_message_without_spend_tx, keep_branch_choices_before_insert_tx,
 };
 
 use super::common::{derive_uuid, format_namespace};
@@ -85,30 +85,32 @@ pub(super) fn persist_tree_tx(
     tree.clamp_future_timestamps(Utc::now());
     extend_active_path_to_leaf(&mut tree)?;
     let orig_conv_id = tree.conversation().id;
-    let exists = conversation_exists_tx(tx, orig_conv_id)?;
-    let needs_remap = if exists {
-        if skip_existing {
-            if format == ImportSourceFormat::ShaleJson {
-                return merge_new_messages_tx(tx, &tree, &cancelled, report, notes);
-            }
-            report.skipped += 1;
-            notes.already_stored += 1;
-            return Ok(());
+    let exists = imported_conversation_exists_tx(tx, orig_conv_id)?;
+    if exists && skip_existing {
+        if format == ImportSourceFormat::ShaleJson {
+            return merge_new_messages_tx(tx, &tree, &cancelled, report, notes);
         }
-        true
-    } else {
-        let mut msg_collision = false;
-        for msg in tree.all_messages() {
-            if message_exists_tx(tx, msg.id)? {
-                msg_collision = true;
-                break;
-            }
+        report.skipped += 1;
+        notes.already_stored += 1;
+        return Ok(());
+    }
+    let mut message_ids = HashSet::with_capacity(tree.len());
+    let mut has_own_ids = !orig_conv_id.is_foreign();
+    let mut collides = false;
+    for msg in tree.all_messages() {
+        has_own_ids |= !msg.id.is_foreign();
+        if !message_ids.insert(msg.id.to_foreign()) || imported_message_exists_tx(tx, msg.id)? {
+            collides = true;
+            break;
         }
-        msg_collision
-    };
+    }
 
-    if needs_remap {
-        tree = remap_tree_ids(tree, exists, format)?;
+    if exists {
+        tree = remap_tree_ids(tree, NewIds::Copy, format)?;
+    } else if collides {
+        tree = remap_tree_ids(tree, NewIds::Messages, format)?;
+    } else if has_own_ids {
+        tree = remap_tree_ids(tree, NewIds::MarkForeign, format)?;
     }
 
     // Ensure foreign-key integrity if an imported Shale conversation references a folder
@@ -171,19 +173,13 @@ fn cancel_in_progress_messages(tree: &mut ConversationTree) -> HashSet<MessageId
     in_progress
 }
 
-fn message_exists_tx(tx: &rusqlite::Transaction<'_>, id: MessageId) -> StoreResult<bool> {
-    let hit: Option<i64> = tx
-        .prepare_cached("SELECT 1 FROM messages WHERE id = ?1")?
-        .query_row([id.to_string()], |r| r.get(0))
-        .optional()?;
-    Ok(hit.is_some())
-}
-
 /// Adds the messages of a Shale export that its already stored conversation lacks.
 ///
-/// Message IDs are stable, so an ID that exists locally is the same message and its
-/// row is left untouched. `tree` is a valid tree, so the parent of every new message
-/// is either stored already or inserted here as well.
+/// Message IDs are stable, so a message that is stored under one of its two known forms
+/// is the same message, and its row is left untouched. The others get a foreign ID, also
+/// in a conversation of the user, because that marks their text as imported. `tree` is a
+/// valid tree, so the parent of every new message is either stored already or inserted
+/// here as well.
 fn merge_new_messages_tx(
     tx: &rusqlite::Transaction<'_>,
     tree: &ConversationTree,
@@ -191,8 +187,27 @@ fn merge_new_messages_tx(
     report: &mut ImportReport,
     notes: &mut PersistNotes,
 ) -> StoreResult<()> {
-    let conv = tree.conversation();
-    let mut stored: HashSet<MessageId> = HashSet::new();
+    let mut conv = tree.conversation().clone();
+    for id in conv.id.known_forms() {
+        if conversation_exists_tx(tx, id)? {
+            conv.id = id;
+            break;
+        }
+    }
+    let by_foreign_id: HashMap<MessageId, &Message> = tree
+        .all_messages()
+        .map(|message| (message.id.to_foreign(), message))
+        .collect();
+    if by_foreign_id.len() < tree.len() {
+        report.skipped += 1;
+        report.push_warning(format!(
+            "skipped chat {}: two of its messages have the same id",
+            quoted_title(&conv.title)
+        ));
+        return Ok(());
+    }
+    // From the ID in the file to the one that is stored, or will be.
+    let mut stored: HashMap<MessageId, MessageId> = HashMap::new();
     let mut has_stored_messages = false;
     let mut differing = 0;
     let mut statement =
@@ -203,12 +218,12 @@ fn merge_new_messages_tx(
         let Ok(id) = row.get::<_, String>(0)?.parse::<MessageId>() else {
             continue;
         };
-        if let Some(message) = tree.get(id) {
+        if let Some(message) = by_foreign_id.get(&id.to_foreign()) {
             // Borrowed from the row, so a long conversation is not copied.
             if row.get_ref(1)?.as_bytes().ok() != Some(message.content.as_bytes()) {
                 differing += 1;
             }
-            stored.insert(id);
+            stored.insert(message.id, id);
         }
     }
 
@@ -224,9 +239,10 @@ fn merge_new_messages_tx(
         ));
         return Ok(());
     }
-    let mut new_messages: Vec<&Message> = tree
+    let mut new_messages: Vec<Message> = tree
         .all_messages()
-        .filter(|m| !stored.contains(&m.id))
+        .filter(|m| !stored.contains_key(&m.id))
+        .cloned()
         .collect();
     if new_messages.is_empty() {
         report.skipped += 1;
@@ -236,7 +252,7 @@ fn merge_new_messages_tx(
     }
     // Replies must never be attached to another conversation.
     for msg in &new_messages {
-        if message_exists_tx(tx, msg.id)? {
+        if imported_message_exists_tx(tx, msg.id)? {
             report.skipped += 1;
             report.push_warning(format!(
                 "skipped chat {}: its message ids are used by another chat",
@@ -245,38 +261,60 @@ fn merge_new_messages_tx(
             return Ok(());
         }
     }
+    let cancelled_count = new_messages
+        .iter()
+        .filter(|m| cancelled.contains(&m.id))
+        .count() as u64;
+    let stored_id = |id: MessageId| stored.get(&id).copied().unwrap_or(id.to_foreign());
+    for msg in &mut new_messages {
+        msg.id = stored_id(msg.id);
+        msg.parent_id = msg.parent_id.map(stored_id);
+        msg.conversation_id = conv.id;
+    }
+    conv.active_leaf = conv.active_leaf.map(stored_id);
 
     new_messages.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    let new_messages: Vec<&Message> = new_messages.iter().collect();
     keep_branch_choices_before_insert_tx(tx, new_messages.iter().copied())?;
     for msg in &new_messages {
         // As for a new conversation: an import never adds spend, and older exports hold
         // local paths and secret URLs.
         insert_message_without_spend_tx(tx, &redact_private_details(msg))?;
     }
-    advance_conversation_tx(tx, conv)?;
+    advance_conversation_tx(tx, &conv)?;
     extend_active_branch_tx(tx, conv.id, &new_messages)?;
 
     report.messages_merged += new_messages.len() as u64;
     notes.differing += differing;
-    notes.cancelled += new_messages
-        .iter()
-        .filter(|m| cancelled.contains(&m.id))
-        .count() as u64;
+    notes.cancelled += cancelled_count;
     if !report.merged_conversations.contains(&conv.id) {
         report.merged_conversations.push(conv.id);
     }
     Ok(())
 }
 
+/// Which identifiers an imported tree gets. All of them are foreign, whatever the file
+/// says, because that is what marks a chat as imported.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NewIds {
+    /// New ones for a second copy of a stored conversation.
+    Copy,
+    /// The conversation keeps its own, but its messages collide with stored ones.
+    Messages,
+    /// The same ones, marked as foreign.
+    MarkForeign,
+}
+
 fn remap_tree_ids(
     tree: ConversationTree,
-    new_conversation_id: bool,
+    new_ids: NewIds,
     format: ImportSourceFormat,
 ) -> StoreResult<ConversationTree> {
     let mut conv = tree.conversation().clone();
-    if new_conversation_id {
-        conv.id = ConversationId::new();
-    }
+    conv.id = match new_ids {
+        NewIds::Copy => ConversationId::new_foreign(),
+        NewIds::Messages | NewIds::MarkForeign => conv.id.to_foreign(),
+    };
     let conv_key = conv.id.to_string();
     let ns = format!("{}-remapped-message", format_namespace(format));
 
@@ -285,10 +323,12 @@ fn remap_tree_ids(
 
     let mut id_map: HashMap<MessageId, MessageId> = HashMap::with_capacity(sorted.len());
     for (idx, msg) in sorted.iter().enumerate() {
-        let new_id = if new_conversation_id {
-            MessageId::new()
-        } else {
-            MessageId::from_uuid(derive_uuid(&ns, &conv_key, &format!("{}:{idx}", msg.id)))
+        let new_id = match new_ids {
+            NewIds::Copy => MessageId::new_foreign(),
+            NewIds::Messages => {
+                MessageId::from_uuid(derive_uuid(&ns, &conv_key, &format!("{}:{idx}", msg.id)))
+            }
+            NewIds::MarkForeign => msg.id.to_foreign(),
         };
         id_map.insert(msg.id, new_id);
     }
@@ -299,10 +339,12 @@ fn remap_tree_ids(
             msg.id = mapped;
         }
         msg.parent_id = msg.parent_id.and_then(|pid| id_map.get(&pid).copied());
-        // Remapped trees duplicate existing conversation/message rows in this store;
-        // clear usage and latency so the copy does not claim them again.
-        msg.usage = None;
-        msg.latency = None;
+        if new_ids != NewIds::MarkForeign {
+            // These trees duplicate existing conversation/message rows in this store;
+            // clear usage and latency so the copy does not claim them again.
+            msg.usage = None;
+            msg.latency = None;
+        }
     }
     conv.active_leaf = conv.active_leaf.and_then(|lid| id_map.get(&lid).copied());
 

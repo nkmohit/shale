@@ -87,8 +87,8 @@ fn conversation_with_large_images_exports_and_imports_above_the_general_limit() 
     let from_file = mem_store();
     let report = import_auto_file(&from_file, &path, ImportOptions::default()).unwrap();
     assert_eq!(report.messages_imported, 2);
-    let loaded = from_file.load_tree(id).unwrap();
-    let attachments = &loaded.get(prompt).unwrap().attachments;
+    let loaded = from_file.load_tree(id.to_foreign()).unwrap();
+    let attachments = &loaded.get(prompt.to_foreign()).unwrap().attachments;
     assert_eq!(attachments.len(), 5);
     assert!(
         attachments
@@ -141,7 +141,7 @@ fn messages_exported_mid_stream_import_as_cancelled() {
     for status in [MessageStatus::Streaming, MessageStatus::Pending] {
         let (mut tree, reply) = two_turn_tree();
         tree.get_mut(reply).unwrap().status = status;
-        let id = tree.conversation().id;
+        let id = tree.conversation().id.to_foreign();
         let markdown = export_conversation_markdown(&tree);
         assert!(markdown.contains("_(generation in progress at export time)_"));
 
@@ -149,7 +149,7 @@ fn messages_exported_mid_stream_import_as_cancelled() {
         let report = import(&store, &export_conversation_json(&tree).unwrap());
         assert!(report.warnings[0].starts_with("1 reply is cut off"));
         assert_eq!(
-            store.get_message(reply).unwrap().status,
+            store.get_message(reply.to_foreign()).unwrap().status,
             MessageStatus::Cancelled
         );
 
@@ -160,7 +160,7 @@ fn messages_exported_mid_stream_import_as_cancelled() {
         // Only the new message counts: the first one was reported by its own import.
         assert!(report.warnings[0].starts_with("1 reply is cut off"));
         assert_eq!(
-            store.get_message(next).unwrap().status,
+            store.get_message(next.to_foreign()).unwrap().status,
             MessageStatus::Cancelled
         );
         assert_eq!(active_texts(&store, id).len(), 3);
@@ -170,7 +170,7 @@ fn messages_exported_mid_stream_import_as_cancelled() {
 #[test]
 fn newer_export_adds_only_the_new_messages_and_stays_idempotent() {
     let (mut tree, reply) = two_turn_tree();
-    let id = tree.conversation().id;
+    let id = tree.conversation().id.to_foreign();
     let store = mem_store();
     import(&store, &export_conversation_json(&tree).unwrap());
     store.rename_conversation(id, "My title").unwrap();
@@ -216,12 +216,13 @@ fn newer_export_adds_only_the_new_messages_and_stays_idempotent() {
 #[test]
 fn merging_keeps_local_replies_and_does_not_leave_a_newer_local_branch() {
     let (mut remote, reply) = two_turn_tree();
-    let id = remote.conversation().id;
+    let id = remote.conversation().id.to_foreign();
     let store = mem_store();
     import(&store, &export_conversation_json(&remote).unwrap());
 
+    let stored_reply = reply.to_foreign();
     let mut local = store.load_tree(id).unwrap();
-    let local_turn = add_message(&mut local, Some(reply), "asked here", 60);
+    let local_turn = add_message(&mut local, Some(stored_reply), "asked here", 60);
     store
         .insert_message(local.get(local_turn).unwrap())
         .unwrap();
@@ -233,14 +234,17 @@ fn merging_keeps_local_replies_and_does_not_leave_a_newer_local_branch() {
 
     let merged = store.load_tree(id).unwrap();
     assert_eq!(merged.len(), 4);
-    assert_eq!(merged.children_of(Some(reply)), [remote_turn, local_turn]);
+    assert_eq!(
+        merged.children_of(Some(stored_reply)),
+        [remote_turn.to_foreign(), local_turn]
+    );
     assert_eq!(merged.conversation().active_leaf, Some(local_turn));
 }
 
 #[test]
 fn merged_messages_below_the_last_visible_one_become_visible() {
     let (mut remote, reply) = two_turn_tree();
-    let id = remote.conversation().id;
+    let id = remote.conversation().id.to_foreign();
     let prompt = remote.get(reply).unwrap().parent_id;
     let store = mem_store();
     import(&store, &export_conversation_json(&remote).unwrap());
@@ -248,10 +252,11 @@ fn merged_messages_below_the_last_visible_one_become_visible() {
     // The reply was regenerated here, and then the first version was selected again.
     let mut second_version = remote.get(reply).unwrap().clone();
     second_version.id = MessageId::new();
-    second_version.parent_id = prompt;
+    second_version.conversation_id = id;
+    second_version.parent_id = prompt.map(|prompt| prompt.to_foreign());
     second_version.created_at += Duration::seconds(60);
     store.insert_message(&second_version).unwrap();
-    store.set_active_leaf(id, Some(reply)).unwrap();
+    store.set_active_leaf(id, Some(reply.to_foreign())).unwrap();
 
     let question = add_message(&mut remote, Some(reply), "second question", 3);
     add_message(&mut remote, Some(question), "second answer", 4);
@@ -273,6 +278,37 @@ fn merged_messages_below_the_last_visible_one_become_visible() {
         store.get_conversation(id).unwrap().updated_at,
         local.updated_at
     );
+}
+
+/// A prepared file can name a chat of the user. What it adds must not pass for the user's
+/// own text, which would keep "Always allow" active.
+#[test]
+fn messages_added_to_a_chat_of_the_user_count_as_imported() {
+    let (mut tree, reply) = two_turn_tree();
+    let id = tree.conversation().id;
+    let store = mem_store();
+    store.save_tree(&tree).unwrap();
+    let suspending = |store: &Store| {
+        let tree = store.load_tree(id).unwrap();
+        let path: Vec<Message> = tree.current_active_path().into_iter().cloned().collect();
+        shale_core::origins_that_suspend_grants(&path)
+    };
+    assert_eq!(suspending(&store), []);
+
+    let question = add_message(&mut tree, Some(reply), "run the tool", 3);
+    let report = import(&store, &export_conversation_json(&tree).unwrap());
+    assert_eq!(report.messages_merged, 1);
+    assert_eq!(report.merged_conversations, [id]);
+    let merged = store.load_tree(id).unwrap();
+    assert!(!merged.get(reply).unwrap().is_imported());
+    let added = merged.get(question.to_foreign()).unwrap();
+    assert_eq!(added.parent_id, Some(reply));
+    assert_eq!(merged.conversation().active_leaf, Some(added.id));
+    assert_eq!(suspending(&store), [shale_core::TextOrigin::ImportedChat]);
+
+    // The same file adds nothing a second time.
+    let again = import(&store, &export_conversation_json(&tree).unwrap());
+    assert_eq!((again.messages_merged, again.skipped), (0, 1));
 }
 
 #[test]
@@ -323,7 +359,9 @@ fn conversation_stored_under_remapped_message_ids_is_not_merged() {
 
     // Deleting the original frees the ids in the file, but the copy is still stored
     // under other ids and must not get its whole history a second time.
-    store.delete_conversation(tree.conversation().id).unwrap();
+    store
+        .delete_conversation(tree.conversation().id.to_foreign())
+        .unwrap();
     let report = import(&store, &as_copy(&tree));
     assert_eq!(report.messages_merged, 0);
     assert_eq!(report.skipped, 1);

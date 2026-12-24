@@ -422,7 +422,9 @@ fn import_shale_json_lossless_roundtrip_and_missing_folder_fk_recovery() {
     assert_eq!(report.messages_imported, 3);
     assert!(report.warnings.iter().any(|w| w.contains("folder_id")));
 
-    let loaded = dest_store.load_tree(tree.conversation().id).unwrap();
+    // The identifiers mark the chat as imported (#692).
+    let imported_id = tree.conversation().id.to_foreign();
+    let loaded = dest_store.load_tree(imported_id).unwrap();
     assert_eq!(loaded.len(), 3);
     assert_eq!(loaded.conversation().title, "Shale Native Export");
     assert!(loaded.conversation().pinned);
@@ -451,6 +453,85 @@ fn import_shale_json_lossless_roundtrip_and_missing_folder_fk_recovery() {
     assert_eq!(dup_report.conversations_imported, 1);
     assert_eq!(dup_report.messages_imported, 3);
     assert_eq!(dest_store.list_conversations().unwrap().len(), 2);
+}
+
+/// Whether every message of every stored chat counts as imported.
+fn all_imported(store: &Store) -> bool {
+    store.list_conversations().unwrap().iter().all(|summary| {
+        let tree = store.load_tree(summary.id).unwrap();
+        tree.conversation().id.is_foreign() && tree.all_messages().all(|m| m.id.is_foreign())
+    })
+}
+
+#[test]
+fn chats_from_any_file_count_as_imported_even_with_identifiers_of_shale() {
+    use shale_core::{ConversationId, MessageId};
+
+    let (tree, own_export) = sample_shale_tree_and_json();
+    let claude = json!([{
+        "uuid": ConversationId::new(),
+        "name": "Prepared",
+        "chat_messages": [
+            {"uuid": MessageId::new(), "sender": "human", "text": "Hi"},
+            {"uuid": MessageId::new(), "sender": "assistant", "text": "Hello"}
+        ]
+    }])
+    .to_string();
+    let (first, second) = (MessageId::new().to_string(), MessageId::new().to_string());
+    let chatgpt = json!([{
+        "id": ConversationId::new(),
+        "title": "Prepared",
+        "current_node": second,
+        "mapping": {
+            &first: {"id": first, "parent": null, "children": [second], "message": {
+                "id": first, "author": {"role": "user"},
+                "content": {"content_type": "text", "parts": ["Hi"]}}},
+            &second: {"id": second, "parent": first, "children": [], "message": {
+                "id": second, "author": {"role": "assistant"},
+                "content": {"content_type": "text", "parts": ["Hello"]}}}
+        }
+    }])
+    .to_string();
+
+    let keep_both = ImportOptions {
+        skip_existing: false,
+        ..ImportOptions::default()
+    };
+    for (file, format) in [
+        (own_export.clone(), ImportSourceFormat::ShaleJson),
+        (claude, ImportSourceFormat::Claude),
+        (chatgpt, ImportSourceFormat::ChatGpt),
+    ] {
+        let store = mem_store();
+        let import = |options| store.import_auto(file.as_bytes(), options).unwrap();
+        let first = import(ImportOptions::default());
+        assert_eq!((first.format, first.conversations_imported), (format, 1));
+        assert!(all_imported(&store), "{format:?}");
+        // The same file is still recognized, and a second copy is marked as well.
+        assert_eq!(import(ImportOptions::default()).skipped, 1, "{format:?}");
+        assert_eq!(import(keep_both.clone()).conversations_imported, 1);
+        assert_eq!(store.list_conversations().unwrap().len(), 2);
+        assert!(all_imported(&store), "{format:?}");
+    }
+
+    // A chat that is stored under its original identifiers is found too, and so is one
+    // that comes back from another computer.
+    let origin = mem_store();
+    origin.save_tree(&tree).unwrap();
+    let other = mem_store();
+    other
+        .import_auto(own_export.as_bytes(), ImportOptions::default())
+        .unwrap();
+    let imported = other
+        .load_tree(tree.conversation().id.to_foreign())
+        .unwrap();
+    let returned = export_conversation_json(&imported).unwrap();
+    for file in [own_export, returned] {
+        let report = origin
+            .import_auto(file.as_bytes(), ImportOptions::default())
+            .unwrap();
+        assert_eq!((report.skipped, report.conversations_imported), (1, 0));
+    }
 }
 
 #[test]

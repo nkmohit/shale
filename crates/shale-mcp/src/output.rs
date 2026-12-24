@@ -54,12 +54,12 @@ const MAX_SHORTENED_OUTPUTS: usize = 32;
 /// Smallest size worth shortening an output to, since the notice takes about 100 bytes.
 const MIN_SHORTENED_OUTPUT_BYTES: usize = 256;
 
-/// Bytes that providers add around each imported tool row: the line that marks it as
-/// untrusted, and its `<tool_result>` tags.
+/// Bytes that providers add around each imported tool row: the frame and the line that mark
+/// it as untrusted, and its `<tool_result>` tags.
 ///
 /// Counted per row, because a chat with many small rows would otherwise send far more
 /// framing than text.
-const IMPORTED_OUTPUT_FRAME_BYTES: usize = 192;
+const IMPORTED_OUTPUT_FRAME_BYTES: usize = 384;
 
 /// Marker appended to truncated output.
 pub const TRUNCATION_MARKER: &str = "[truncated]";
