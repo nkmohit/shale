@@ -195,7 +195,6 @@ pub struct RunningWorkGuard {
 
 impl RunningWorkGuard {
     /// Passes `parts` on and notes when each one arrives. Keep-alive messages are not parts.
-    #[must_use]
     pub fn note_data_from(&self, parts: PartStream) -> PartStream {
         let work = self.work.clone();
         let id = self.id;
