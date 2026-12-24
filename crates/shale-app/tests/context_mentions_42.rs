@@ -246,6 +246,16 @@ async fn dropped_folders_that_cannot_be_added_explain_why_and_change_nothing() {
     let dir = tempdir().expect("tempdir");
     let secrets: Arc<dyn shale_core::SecretStore> = Arc::new(MemorySecretStore::new());
     let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).expect("store"));
+    let registered = dir.path().join("registered");
+    std::fs::create_dir_all(&registered).expect("mkdir registered");
+    std::fs::write(registered.join("notes.md"), "# Notes\n").expect("write notes");
+    let folder = store
+        .add_knowledge_folder("", &registered)
+        .expect("register folder");
+    // Otherwise the engine indexes the folder by itself when it starts.
+    store
+        .set_first_index_resume_tried(&folder.id, true)
+        .expect("mark folder");
     let (engine, mut rx) = ShaleEngine::spawn_on(
         &tokio::runtime::Handle::current(),
         Arc::clone(&store),
@@ -256,12 +266,6 @@ async fn dropped_folders_that_cannot_be_added_explain_why_and_change_nothing() {
 
     let empty = dir.path().join("empty");
     std::fs::create_dir_all(&empty).expect("mkdir empty");
-    let registered = dir.path().join("registered");
-    std::fs::create_dir_all(&registered).expect("mkdir registered");
-    std::fs::write(registered.join("notes.md"), "# Notes\n").expect("write notes");
-    store
-        .add_knowledge_folder("", &registered)
-        .expect("register folder");
     let filesystem_root = dir.path().ancestors().last().expect("filesystem root");
 
     let mut cases = vec![
@@ -307,7 +311,27 @@ async fn dropped_folders_that_cannot_be_added_explain_why_and_change_nothing() {
 
     let folders = store.list_knowledge_folders().expect("list folders");
     assert_eq!(folders.len(), 1);
-    assert_eq!(folders[0].doc_count, 0, "a drop must not reindex either");
+
+    // Folders are indexed one after another, so a run that a drop had queued would be
+    // finished before the run of this folder.
+    let added = dir.path().join("added");
+    std::fs::create_dir_all(&added).expect("mkdir added");
+    std::fs::write(added.join("more.md"), "# More\n").expect("write more");
+    engine
+        .send(AppCommand::AddKnowledgeFolder {
+            path: added.to_string_lossy().into_owned(),
+        })
+        .expect("send add folder");
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::KnowledgeFolderIndexed { folder_id, .. } => {
+            assert_ne!(folder_id, folder.id, "a drop must not reindex either");
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    let registered = store.get_knowledge_folder(&folder.id).expect("folder");
+    assert_eq!(registered.doc_count, 0, "a drop must not reindex either");
 }
 
 #[tokio::test]
