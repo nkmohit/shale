@@ -817,8 +817,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     effective_provider_id,
                     provider_kind,
                     &model_id,
-                ))
-                .with_image_output(image_output);
+                ));
 
             left_out_images.extend(fit_request(&mut chat_req, request_limits));
             if !suppress_events.load(Ordering::SeqCst) {
