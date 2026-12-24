@@ -22,6 +22,7 @@ pub mod demo;
 pub mod diagnostics;
 pub mod engine;
 pub mod hotkey;
+pub mod os_proxy;
 pub mod rss;
 pub mod startup;
 pub mod windows_console;

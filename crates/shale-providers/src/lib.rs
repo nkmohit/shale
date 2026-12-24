@@ -20,7 +20,6 @@ mod http;
 pub mod local_detect;
 pub mod openai;
 pub mod presets;
-mod proxy_dns;
 mod release_signature;
 pub mod sse;
 pub mod tool_names;
@@ -59,9 +58,7 @@ pub use gemini::{
     GeminiProvider, MAX_SCHEMA_DEPTH, format_fallback_tool_result, sanitize_openapi_schema,
 };
 pub use html_text::strip_html_to_text;
-pub use http::{
-    DnsPolicy, HttpClientPool, ValidatingDnsResolver, is_blocked_ip, is_loopback_ip, is_private_ip,
-};
+pub use http::{HttpClientPool, ProxySettings, honors_proxy_settings};
 pub use local_detect::{
     LM_STUDIO_PROBE_BASE, LOCAL_PROBE_TIMEOUT, LocalDetectionReport, LocalServerProbe,
     OLLAMA_PROBE_BASE, detect_local_servers, detect_local_servers_at,
@@ -76,6 +73,9 @@ pub use presets::{
     validate_loopback_probe_url,
 };
 pub use release_signature::release_trusted_comment;
+pub use shale_net::{
+    DnsPolicy, ValidatingDnsResolver, is_blocked_ip, is_loopback_ip, is_private_ip,
+};
 pub use sse::{
     MAX_EVENT_BYTES, MAX_LINE_BYTES, SseEvent, SseParser, ThinkSegment, ThinkTagSplitter,
 };
@@ -117,7 +117,7 @@ pub fn build_provider(
 }
 
 /// Builds a concrete [`LlmProvider`] for any [`ProviderKind`], reusing hardened
-/// HTTP clients from `pool` keyed by `(bypass_proxy, DnsPolicy, proxy_env_fingerprint)`.
+/// HTTP clients from `pool` keyed by `(bypass_proxy, DnsPolicy, proxy fingerprint)`.
 ///
 /// # Errors
 /// Returns [`ProviderError::InvalidConfig`] if the configured `base_url` is

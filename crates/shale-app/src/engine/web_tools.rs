@@ -152,12 +152,20 @@ impl WebTurn {
             None
         } else {
             let api_key = load_backend_key(state, config.backend).await;
-            match WebSearchClient::new(
-                &config,
-                api_key,
-                &state.http_client_pool,
-                state.config.web_search_endpoint_override.as_deref(),
-            ) {
+            let pool = Arc::clone(&state.http_client_pool);
+            let endpoint = state.config.web_search_endpoint_override.clone();
+            // Building a client reads the OS proxy settings and certificate
+            // store, which block.
+            let built = tokio::task::spawn_blocking(move || {
+                WebSearchClient::new(&config, api_key, &pool, endpoint.as_deref())
+            })
+            .await
+            .unwrap_or_else(|err| {
+                Err(shale_providers::ProviderError::InvalidConfig(format!(
+                    "client setup failed: {err}"
+                )))
+            });
+            match built {
                 Ok(client) => Some(client),
                 Err(err) => {
                     // The user turned search on, so a silent downgrade to

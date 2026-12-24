@@ -7,26 +7,30 @@
 //! request, are implemented in `http_stream`.
 
 use std::fmt;
-use std::io;
-use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::dns::Resolve;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, redirect};
 use serde_json::Value;
 use shale_core::mcp::strip_redacted_query;
+use shale_net::{
+    DnsProxyGuard, PreflightError, ProxyCheck, SystemDnsResolver, SystemProxySnapshot,
+    apply_os_proxy, apply_trust_roots, authority_has_at, has_control_chars, is_blocked_host,
+    is_loopback_host, is_private_network_host, proxy_host,
+};
 use tokio::sync::{oneshot, watch};
 
 use crate::error::{McpError, McpResult};
 use crate::http_stream::ServerStreamSlot;
 use crate::jsonrpc::{self, Incoming, RequestId};
 use crate::oauth::{AuthRefusal, BearerChallenge, NetworkReach, OAuthSession, TokenSet};
-use crate::proxy_dns::{DnsProxyGuard, PreflightError, ProxyCheck, SystemProxySnapshot};
 use crate::transport::{MAX_MESSAGE_BYTES, Transport, TransportEventSender};
+
+pub use shale_net::{DnsPolicy, ValidatingDnsResolver, is_blocked_ip};
 
 const SESSION_HEADER: &str = "mcp-session-id";
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
@@ -54,116 +58,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn has_control_chars(s: &str) -> bool {
-    s.bytes().any(|b| b < 0x20 || b == 0x7f)
-}
-
-fn authority_has_at(raw: &str) -> bool {
-    let Some((_, rest)) = raw.split_once("://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    authority.contains('@')
-}
-
-pub(crate) fn is_loopback_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
-    }
-}
-
-pub(crate) fn is_loopback_host(url: &Url) -> bool {
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let unbracketed = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
-        return is_loopback_ip(ip);
-    }
-    let norm = host.trim_end_matches('.').to_ascii_lowercase();
-    norm == "localhost" || norm.ends_with(".localhost")
-}
-
-/// Returns `true` if `ip` belongs to a blocked metadata, link-local,
-/// unspecified, shared/CGNAT, multicast, reserved, or IPv6 transition range.
-#[must_use]
-pub fn is_blocked_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            // 0.0.0.0/8 ("this network"), 169.254.0.0/16 (link-local / IMDS),
-            // 100.64.0.0/10 (RFC 6598 CGNAT / Alibaba Cloud IMDS),
-            // 224.0.0.0/4 (multicast), 240.0.0.0/4 (reserved + broadcast).
-            octets[0] == 0
-                || v4.is_link_local()
-                || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || octets[0] >= 240
-        }
-        IpAddr::V6(v6) => {
-            // Explicitly allow IPv6 loopback (`::1`) before inspecting
-            // `to_ipv4()`, which maps `::1` to `0.0.0.1`.
-            if v6.is_loopback() {
-                return false;
-            }
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_blocked_ip(IpAddr::V4(v4));
-            }
-            // Deprecated IPv4-compatible IPv6 (`::a.b.c.d`, including `::`).
-            if v6.to_ipv4().is_some() {
-                return true;
-            }
-            let segs = v6.segments();
-            // Unspecified (`::`), link-local (`fe80::/10`), multicast (`ff00::/8`),
-            // AWS EC2 IPv6 IMDS/DNS (`fd00:ec2::/32`),
-            // NAT64 (`64:ff9b::/96` and `64:ff9b:1::/48`),
-            // 6to4 (`2002::/16`), Teredo (`2001:0000::/32`).
-            v6.is_unspecified()
-                || (segs[0] & 0xffc0) == 0xfe80
-                || v6.is_multicast()
-                || (segs[0] == 0xfd00 && segs[1] == 0x0ec2)
-                || (segs[0] == 0x0064
-                    && segs[1] == 0xff9b
-                    && segs[2] == 0
-                    && segs[3] == 0
-                    && segs[4] == 0
-                    && segs[5] == 0)
-                || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001)
-                || segs[0] == 0x2002
-                || (segs[0] == 0x2001 && segs[1] == 0x0000)
-        }
-    }
-}
-
-fn is_blocked_host(url: &Url) -> bool {
-    let Some(host) = url.host_str() else {
-        return true;
-    };
-    let unbracketed = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
-        return is_blocked_ip(ip);
-    }
-    let norm = host.trim_end_matches('.').to_ascii_lowercase();
-    matches!(
-        norm.as_str(),
-        "metadata.google.internal"
-            | "metadata.goog"
-            | "metadata.aws.internal"
-            | "instance-data"
-            | "169.254.169.254"
-    )
 }
 
 fn is_reserved_header(name: &HeaderName) -> bool {
@@ -227,116 +121,50 @@ pub(crate) fn validate_endpoint_url(raw_url: &str) -> McpResult<Url> {
     Ok(url)
 }
 
-/// Builds a redirect-free HTTP client whose DNS answers are validated both at
-/// connect time and, when a proxy would resolve the name, before the request.
+/// Builds a redirect-free HTTP client for requests to `url` only, and the guard
+/// that checks where they go. `policy` applies to the address that is dialed
+/// and, when a proxy resolves the name, to a lookup before the request
+/// ([`DnsProxyGuard::preflight`]). Only the proxy's own name is exempt.
+///
+/// This reads the OS proxy settings and, the first time, the OS certificate
+/// store. Both can block, so call it from a blocking thread.
 pub(crate) fn build_guarded_client(
     url: &Url,
+    policy: DnsPolicy,
     resolver: Arc<dyn Resolve>,
     explicit_proxy: Option<&str>,
     hermetic_direct: bool,
 ) -> McpResult<(Client, DnsProxyGuard)> {
-    let loopback_only = url.scheme() == "http";
-    let validating = Arc::new(ValidatingDnsResolver::with_resolver(
-        resolver,
-        loopback_only,
-    ));
     let mut builder = Client::builder()
         .redirect(redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
-        .dns_resolver(Arc::clone(&validating))
         .user_agent(concat!("shale-mcp/", env!("CARGO_PKG_VERSION")));
+    // Plain `http://` never does a TLS handshake: redirects are off.
+    if url.scheme() == "https" {
+        builder = apply_trust_roots(builder);
+    }
     let check = if let Some(raw_proxy) = explicit_proxy {
         let proxy = reqwest::Proxy::all(raw_proxy)
             .map_err(|_| McpError::InvalidConfig("proxy URL is not valid".to_owned()))?;
         builder = builder.proxy(proxy);
-        ProxyCheck::Always
-    } else if is_loopback_host(url) || hermetic_direct {
+        ProxyCheck::Always {
+            proxy_host: proxy_host(raw_proxy),
+        }
+    } else if is_loopback_host(url) || is_private_network_host(url) || hermetic_direct {
+        // As for providers, servers on the user's own network are dialed
+        // directly. A proxy usually cannot reach them.
         builder = builder.no_proxy();
         ProxyCheck::Never
     } else {
-        ProxyCheck::System(SystemProxySnapshot::from_env())
+        let snapshot = SystemProxySnapshot::from_env();
+        builder = apply_os_proxy(builder, &snapshot);
+        ProxyCheck::System(snapshot)
     };
-    Ok((builder.build()?, DnsProxyGuard::new(validating, check)))
-}
-
-/// Default system DNS resolver backed by `tokio::net::lookup_host`.
-pub(crate) struct SystemDnsResolver;
-
-impl Resolve for SystemDnsResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        let host = name.as_str().to_owned();
-        Box::pin(async move {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await
-                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
-                .collect();
-            Ok(Box::new(addrs.into_iter()) as Addrs)
-        })
-    }
-}
-
-/// Connect-time DNS resolver that validates every resolved IP address before
-/// handing the pinned `SocketAddr`s to `reqwest`, preventing DNS-based SSRF
-/// and DNS rebinding.
-pub struct ValidatingDnsResolver {
-    inner: Arc<dyn Resolve>,
-    loopback_only: bool,
-}
-
-impl ValidatingDnsResolver {
-    /// Creates a validating resolver backed by the OS DNS resolver.
-    #[must_use]
-    pub fn new(loopback_only: bool) -> Self {
-        Self {
-            inner: Arc::new(SystemDnsResolver),
-            loopback_only,
-        }
-    }
-
-    /// Wraps a custom [`Resolve`] implementation (useful for testing).
-    #[must_use]
-    pub fn with_resolver(inner: Arc<dyn Resolve>, loopback_only: bool) -> Self {
-        Self {
-            inner,
-            loopback_only,
-        }
-    }
-}
-
-impl Resolve for ValidatingDnsResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        let inner = Arc::clone(&self.inner);
-        let loopback_only = self.loopback_only;
-        Box::pin(async move {
-            let resolved = inner.resolve(name).await?;
-            let addrs: Vec<SocketAddr> = resolved.collect();
-            if addrs.is_empty() {
-                return Err(Box::new(io::Error::new(
-                    io::ErrorKind::AddrNotAvailable,
-                    "DNS resolution returned no addresses",
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-            for addr in &addrs {
-                let ip = addr.ip();
-                if is_blocked_ip(ip) {
-                    return Err(Box::new(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!("resolved IP `{ip}` is blocked by SSRF policy"),
-                    ))
-                        as Box<dyn std::error::Error + Send + Sync>);
-                }
-                if loopback_only && !is_loopback_ip(ip) {
-                    return Err(Box::new(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!("plaintext http:// endpoint resolved to non-loopback IP `{ip}`"),
-                    ))
-                        as Box<dyn std::error::Error + Send + Sync>);
-                }
-            }
-            Ok(Box::new(addrs.into_iter()) as Addrs)
-        })
-    }
+    // When a proxy is used, only its own hostname may also resolve to an
+    // address that `policy` refuses.
+    let guard = DnsProxyGuard::new(resolver, policy, check);
+    let client = builder.dns_resolver(guard.resolver_for(url)).build()?;
+    Ok((client, guard))
 }
 
 /// Incremental parser for `text/event-stream` bodies.
@@ -566,6 +394,9 @@ impl fmt::Debug for HttpTransport {
 
 impl HttpTransport {
     /// Validates the endpoint and headers and builds the HTTP client.
+    ///
+    /// This reads the OS proxy settings and, the first time, the OS certificate
+    /// store. Both can block, so call it from a blocking thread.
     pub fn new(
         raw_url: &str,
         headers: &std::collections::BTreeMap<String, String>,
@@ -647,8 +478,17 @@ impl HttpTransport {
             value.set_sensitive(true);
             base_headers.insert(name, value);
         }
+        // Plain `http://` is limited to loopback hosts, so it always gets the
+        // loopback-only policy. Any other host may resolve to a LAN or public
+        // address but not to loopback, which would let a remote name rebind to a
+        // service on this machine.
+        let policy = if is_loopback_host(&url) {
+            DnsPolicy::LoopbackOnly
+        } else {
+            DnsPolicy::PrivateOrPublic
+        };
         let (client, guard) =
-            build_guarded_client(&url, resolver, explicit_proxy, hermetic_direct)?;
+            build_guarded_client(&url, policy, resolver, explicit_proxy, hermetic_direct)?;
         Ok(Self {
             client,
             guard,
@@ -1404,5 +1244,29 @@ mod tests {
         let ok = BTreeMap::from([("Authorization".to_owned(), "Bearer t".to_owned())]);
         let transport = HttpTransport::new("https://example.com/mcp", &ok, tx).unwrap();
         assert!(transport.base_headers["authorization"].is_sensitive());
+    }
+
+    #[test]
+    fn servers_on_the_users_own_network_are_dialed_without_a_proxy() {
+        // Stands in for the OS settings. If a proxy variable is set where this
+        // runs, it applies instead, and the same rule holds.
+        shale_net::install_os_proxy_reader(|| {
+            shale_net::OsProxySettings::new(None, Some("127.0.0.1:9"), [""; 0], false)
+        });
+        let none = std::collections::BTreeMap::new();
+        for (url, proxied) in [
+            ("https://192.168.1.20/mcp", false),
+            ("https://[fd12::1]/mcp", false),
+            ("https://nas.local/mcp", false),
+            ("https://box.lan/mcp", false),
+            ("https://intranet/mcp", false),
+            ("https://localhost/mcp", false),
+            ("http://127.0.0.1:3000/mcp", false),
+            ("https://mcp.example.com/mcp", true),
+        ] {
+            let (events, _events_rx) = crate::transport::transport_event_channel(1);
+            let transport = HttpTransport::new(url, &none, events).expect(url);
+            assert_eq!(transport.guard.is_proxied(&transport.url), proxied, "{url}");
+        }
     }
 }

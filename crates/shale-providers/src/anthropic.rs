@@ -27,11 +27,11 @@ use crate::convert::{
     message_matches_provider_model, next_synthetic_call_id, object_schema, parse_tool_arguments,
     system_text, tool_replay_state, tool_result,
 };
-use crate::error::{ProviderError, redact};
+use crate::error::{ProviderError, redact, truncate_message};
 use crate::http::{
     DEFAULT_IDLE_TIMEOUT, FallbackUrl, HardenedClient, HttpClientPool, ReqCtx, SseDecoder,
-    build_provider_clients, byte_stream, drive_sse, join_url, sensitive_header, validate_base_url,
-    with_api_version,
+    StreamRequest, build_provider_clients, drive_sse, join_url, sensitive_header,
+    validate_base_url, with_api_version,
 };
 use crate::sse::SseEvent;
 use crate::traits::{
@@ -921,7 +921,8 @@ impl LlmProvider for AnthropicProvider {
         };
 
         let mut opts = RequestOptions::default();
-        let resp = loop {
+        let mut attempts = 0;
+        let (resp, body) = loop {
             let built = self.build_request_body(&req, opts)?;
             let sent_thinking = built.body.get("thinking").is_some();
             let sent_display = built
@@ -944,11 +945,12 @@ impl LlmProvider for AnthropicProvider {
                     },
                     &ctx,
                     &cancel,
+                    &mut attempts,
                     Some(req.response_header_timeout),
                 )
                 .await
             {
-                Ok(r) => break r,
+                Ok(r) => break (r, built.body),
                 Err(ProviderError::Http {
                     status: 400,
                     ref message,
@@ -1058,18 +1060,25 @@ impl LlmProvider for AnthropicProvider {
             }
         };
 
-        let bytes = byte_stream(resp, self.label(), self.api_key.clone());
-        let decoder = AnthropicSseDecoder::new(
-            self.api_key.clone(),
-            req.native_web_search,
-            replays_web_search(&req),
-        );
+        let request = StreamRequest {
+            client: self.stream_client.clone(),
+            // The form of the base URL that answered, since redirects are off.
+            url: resp.url().to_string(),
+            headers,
+            body,
+            label: self.label(),
+            secret: self.api_key.clone(),
+            attempts,
+            header_timeout: req.response_header_timeout,
+        };
+        let secret = self.api_key.clone();
+        let (record_content, saw_web_search) = (req.native_web_search, replays_web_search(&req));
         Ok(drive_sse(
-            bytes,
-            decoder,
+            resp,
+            request,
+            move || AnthropicSseDecoder::new(secret.clone(), record_content, saw_web_search),
             cancel,
             self.idle_timeout,
-            self.label(),
         ))
     }
 
@@ -1193,6 +1202,7 @@ struct AnthropicSseDecoder {
     saw_usage: bool,
     stop_reason: Option<FinishReason>,
     saw_message_stop: bool,
+    saw_output: bool,
 }
 
 impl AnthropicSseDecoder {
@@ -1214,6 +1224,7 @@ impl AnthropicSseDecoder {
             saw_usage: false,
             stop_reason: None,
             saw_message_stop: false,
+            saw_output: false,
         }
     }
 
@@ -1369,6 +1380,12 @@ impl SseDecoder for AnthropicSseDecoder {
             .and_then(Value::as_str)
             .or(event.event.as_deref())
             .unwrap_or("");
+
+        // `message_start` reports a placeholder `output_tokens` before anything is
+        // generated, so output begins with the first content block.
+        if event_type.starts_with("content_block") || event_type == "message_delta" {
+            self.saw_output = true;
+        }
 
         match event_type {
             "ping" => {}
@@ -1670,7 +1687,7 @@ impl SseDecoder for AnthropicSseDecoder {
                     .and_then(|o| o.get("message"))
                     .and_then(Value::as_str)
                     .unwrap_or("Anthropic stream error");
-                let clean = redact(err_msg, self.secret.as_ref());
+                let clean = truncate_message(&redact(err_msg, self.secret.as_ref()));
                 return Err(match err_type {
                     "authentication_error" | "permission_error" => ProviderError::Auth {
                         message: format!("Anthropic: {clean}"),
@@ -1715,6 +1732,10 @@ impl SseDecoder for AnthropicSseDecoder {
                 "Anthropic: stream ended before message_stop".into(),
             ))
         }
+    }
+
+    fn saw_output(&self) -> bool {
+        self.saw_output
     }
 }
 
