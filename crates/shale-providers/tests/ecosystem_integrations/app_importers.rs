@@ -1179,14 +1179,16 @@ fn launch_reference_warnings_name_the_reference_but_not_its_default_value() {
 
     let shell = server("shell");
     assert!(!shell.enabled);
-    assert_eq!(shell.warnings.len(), 1, "{:?}", shell.warnings);
+    // The default value of `KEY` is a credential in an argument, which has its own warning.
+    assert_eq!(shell.warnings.len(), 2, "{:?}", shell.warnings);
+    assert!(shell.warnings[1].contains("argument contains a credential"));
     assert!(
         shell.warnings[0].contains("`${PORT…}`, `${KEY…}`, `${HOME}`, which"),
         "{}",
         shell.warnings[0]
     );
     assert!(shell.warnings[0].contains(SHELL_HINT));
-    assert!(!shell.warnings[0].contains("s3cret"));
+    assert!(shell.warnings.iter().all(|w| !w.contains("s3cret")));
 
     // Nothing expands `command`, even when `env` defines the name.
     let command = server("command");

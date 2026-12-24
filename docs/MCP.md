@@ -8,7 +8,7 @@ Shale includes a native Rust MCP client (`shale-mcp`) supporting both **stdio** 
 
 ## Configuring MCP Servers
 
-Manage servers from **Settings → MCP Servers** or toggle enabled servers per session from the right **Inspector** (`⌘I` / `Ctrl+I`). You can also import existing MCP server configurations directly in **Settings → MCP Servers** via one-click buttons for **Claude Desktop**, **Cursor**, **VS Code**, and **Zed**, or by entering a custom JSON path (**Import file** / **Settings → Data → Import External IDE / App Config**). Servers can also be bound to an [Assistant Preset](KEYBINDINGS.md#assistant-presets) via `AssistantPreset.enabled_mcp_servers`.
+Manage servers from **Settings → MCP Servers** or toggle enabled servers per session from the right **Inspector** (`⌘I` / `Ctrl+I`). You can also import existing MCP server configurations directly in **Settings → MCP Servers** via one-click buttons for **Claude Desktop**, **Cursor**, **VS Code**, and **Zed**, or by entering the path of a JSON file or a Continue YAML file (**Import file** / **Settings → Data → Import External IDE / App Config**). Servers can also be bound to an [Assistant Preset](KEYBINDINGS.md#assistant-presets) via `AssistantPreset.enabled_mcp_servers`.
 
 An import reads each entry on its own and ends with a notification that lists what needs your attention:
 
@@ -18,8 +18,10 @@ An import reads each entry on its own and ends with a notification that lists wh
 | `"type": "sse"` (legacy HTTP+SSE transport) | Imported disabled with a warning, because Shale supports only Streamable HTTP |
 | Env var or header containing `${input:…}`, `${env:…}`, or any other `${…}` | Left unset with a warning that names it; enter the real value in Shale |
 | `args` containing `${NAME}`, where the entry's own `env` defines `NAME` | Kept as is and imported enabled: the server expands it from its environment, as `mcp-remote` does for `--header "Authorization: Bearer ${AUTH_TOKEN}"` |
-| `args` containing any other `${…}`, such as `${workspaceFolder}` or `${PORT:-80}`, or `command` containing any `${…}` | Imported disabled with a warning that names it. If a shell in this command expands it, you can enable the server as it is. Otherwise correct paths before enabling, and put secrets in env vars: `args` are stored in plain text |
+| `args` containing any other `${…}`, such as `${workspaceFolder}` or `${PORT:-80}`, or `command` containing any `${…}` | Imported disabled with a warning that names it. If a shell in this command expands it, you can enable the server as it is. Otherwise correct paths before enabling, and put secrets in env vars: other processes can read `args` |
 | `url` containing `${…}` | Skipped with a warning |
+| Any MCP server from a Continue file | Imported turned off. These files can be part of a cloned repository, so check what a server runs before you enable it |
+| Continue MCP server with a `${{ … }}` template in `command` or `args` | Skipped with a warning, because only Continue can resolve it |
 | Env var set to `null` | Left unset with a warning |
 | `envFile` or `cwd` | Ignored with a warning |
 | Zed or Continue provider API key containing `${…}` | Not saved, with a warning; a key already stored in Shale is kept |
@@ -156,12 +158,13 @@ Withholding the desktop session variables would not prevent either. The session 
 Values in `McpTransport::Stdio.env` and `McpTransport::Http.headers` often hold sensitive tokens (such as GitHub PATs or bearer auth headers). Some servers also take credentials in their arguments or URL:
 
 - **OS Keychain isolation**: Before writing `McpServerConfig` to SQLite, `shale-store` strips every env value, header value, and URL query string and stores it in `SecretStore` under `mcp:<server_id>:env:<KEY>`, `mcp:<server_id>:header:<KEY>`, or `mcp:<server_id>:url:query`. Only the key names remain in SQLite metadata.
-- **Arguments and URL paths**: Shale recognizes connection strings with a user or password (`postgresql://user:pass@host/db`, `host=db password=...`), flags and variables named like a credential (`--api-key VALUE`, `--token=VALUE`, `-e GITHUB_TOKEN=VALUE`, `--header "Authorization: ..."`), common vendor token formats, and token-like URL path segments (`/s/<secret>/mcp`). The full argument goes to `mcp:<server_id>:arg:<N>` and the full URL to `mcp:<server_id>:url:path`. SQLite and the settings screen show a placeholder such as `postgresql://[REDACTED:2]@host/db`.
+- **Arguments and URL paths**: Shale recognizes connection strings with a user or password (`postgresql://user:pass@host/db`, `host=db password=...`), flags, variables and JSON fields named like a credential (`--api-key VALUE`, `--token=VALUE`, `-e GITHUB_TOKEN=VALUE`, `--header "Authorization: ..."`), common vendor token formats, and token-like URL path segments (`/s/<secret>/mcp`). Package sources such as `git+https://github.com/org/repo@v1.2.0`, and references such as `Bearer ${TOKEN}`, are not credentials. The full argument goes to `mcp:<server_id>:arg:<id>` and the full URL to `mcp:<server_id>:url:path:<id>`. The random `<id>` is kept in SQLite in place of the credential, so a server never gets a credential that was saved for another argument or host. The settings screen shows a placeholder such as `postgresql://[REDACTED:2]@host/db`.
 - **Editing**: Leave a placeholder as it is to keep the stored credential. If you change its flag or the text around it, for example the host, enter the full value again.
+- **Sessions without the keychain**: Values entered in such a session are lost when Shale exits. A credential in an argument or URL path then has to be entered again. The same goes for headers and URL queries if the server got a new host; otherwise an env var, header or query has its earlier value again. Saved credentials that the session could not read stay in the keychain, but if you replace or delete one there, its old entry can remain unused in the keychain.
 - **Existing servers**: Credentials that earlier versions saved in arguments or URL paths move to the keychain at startup. If the keychain is unavailable, they stay in the database, Shale shows a warning, and the next start tries again.
 - **Log redaction**: `McpTransport`'s `Debug` implementation masks all of the values above. Configured credentials are also removed from server stderr, error messages, non-JSON stdout previews, and `notifications/message` log entries, which are limited to 1 KiB.
 
-**Limits.** Recognition of credentials in arguments and URL paths is a heuristic, so a secret in an unusual form (for example a bare positional password) is stored and shown as entered. The keychain also cannot hide the arguments of a running process: other processes on the computer can read them, for example with `ps`. Shale warns when a server uses such an argument. Prefer `env` or `headers` whenever the server supports them.
+**Limits.** Recognition of credentials in arguments and URL paths is a heuristic, so a secret in an unusual form (for example a bare positional password, or one inside a YAML or TOML argument) is stored and shown as entered. The keychain also cannot hide the arguments of a running process: other processes on the computer can read them, for example with `ps`. Shale warns when a server uses such an argument. Prefer `env` or `headers` whenever the server supports them.
 
 ---
 

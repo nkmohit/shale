@@ -859,6 +859,10 @@ impl SecretStore for DeferredSecretStore {
         self.apply_change(account, None)
     }
 
+    fn is_persistent(&self) -> bool {
+        self.wait_status().is_persistent()
+    }
+
     fn persist_session_change(&self, account: &str) -> CoreResult<()> {
         let _ = self.wait_status();
         if !lock_ignoring_poison(&self.inner.session_changes).contains_key(account) {
@@ -953,10 +957,6 @@ impl SecretTransaction for SessionTransaction<'_> {
                 None => changes.remove(account),
             };
         }
-    }
-
-    fn is_persistent(&self) -> bool {
-        self.wait_status().is_persistent()
     }
 }
 

@@ -401,6 +401,25 @@ pub(super) async fn handle_import_default_external_config(
     handle_import_external_config(state, path.to_string_lossy().into_owned()).await;
 }
 
+/// Adds every warning on its own line. The log goes to stdout, which most users never see, so
+/// the list is only cut short for a hostile file, whose text would freeze the window.
+fn append_import_warnings(message: &mut String, warnings: &[String]) {
+    const MAX_LINES: usize = 100;
+    const MAX_LINE_CHARS: usize = 1_000;
+
+    for warning in warnings.iter().take(MAX_LINES) {
+        message.push('\n');
+        message.extend(warning.chars().take(MAX_LINE_CHARS));
+        if warning.chars().nth(MAX_LINE_CHARS).is_some() {
+            message.push('\u{2026}');
+        }
+    }
+    if warnings.len() > MAX_LINES {
+        let hidden = warnings.len() - MAX_LINES;
+        message.push_str(&format!("\nand {hidden} more, listed in the log"));
+    }
+}
+
 /// What an external config import has written, and what the user needs to know about it.
 #[derive(Default)]
 struct StoredExternalConfig {
@@ -663,6 +682,7 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
                 warnings,
             } = stored;
             let mcp_servers_imported = added_servers.len();
+            let servers_turned_off = added_servers.iter().filter(|srv| !srv.enabled).count();
             for srv in added_servers {
                 // Drop grants left over from an earlier server with this id, so
                 // the imported one always starts without "Always allow" tools.
@@ -690,6 +710,16 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
                 if mcp_servers_imported == 1 { "" } else { "s" },
                 if providers_imported == 1 { "" } else { "s" },
             );
+            if servers_turned_off > 0 {
+                message.push_str(&format!(
+                    " {servers_turned_off} added MCP server{} turned off; check what a server runs before you enable it in Settings.",
+                    if servers_turned_off == 1 {
+                        " is"
+                    } else {
+                        "s are"
+                    },
+                ));
+            }
             if unchanged_servers > 0 {
                 message.push_str(&format!(
                     " {unchanged_servers} MCP server{} already configured and left unchanged.",
@@ -710,11 +740,7 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
                     " Existing servers were not replaced; added {renames}. Imported servers do not reuse stored secrets or tool approvals."
                 ));
             }
-            // Listed in full: the log goes to stdout, which most users never see.
-            for warning in &warnings {
-                message.push('\n');
-                message.push_str(warning);
-            }
+            append_import_warnings(&mut message, &warnings);
             let level = if warnings.is_empty() && renamed_servers.is_empty() {
                 NotificationLevel::Success
             } else {

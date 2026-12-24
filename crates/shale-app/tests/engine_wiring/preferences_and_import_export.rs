@@ -413,6 +413,47 @@ async fn universal_import_auto_local_discovery_and_external_config_secret_isolat
         "imported provider API key must be stored in SecretStore"
     );
 
+    // 4. ImportExternalConfig (Continue config.yaml): settings that hold an
+    // unresolved secret reference stay unset, and the user is told which ones.
+    let continue_path = dir.path().join("config.yaml");
+    std::fs::write(
+        &continue_path,
+        "mcpServers:\n  - name: continue-search\n    command: npx\n    env:\n      BRAVE_API_KEY: ${{ secrets.BRAVE_API_KEY }}\n",
+    )
+    .unwrap();
+    handle
+        .send(AppCommand::ImportExternalConfig {
+            source_path: continue_path.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let warning = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::Notification {
+            level: NotificationLevel::Warning,
+            message,
+            ..
+        } => Some(message),
+        CoreEvent::Notification {
+            level: NotificationLevel::Error,
+            message,
+            ..
+        } => panic!("Continue import failed: {message}"),
+        _ => None,
+    })
+    .await;
+    assert!(warning.contains("continue-search") && warning.contains("BRAVE_API_KEY"));
+    assert!(warning.contains("1 added MCP server is turned off"));
+    assert!(!store.get_mcp_server("continue-search").unwrap().enabled);
+    assert!(
+        secrets
+            .get(&shale_store::repo::mcp_env_account(
+                "continue-search",
+                "BRAVE_API_KEY"
+            ))
+            .unwrap()
+            .is_none(),
+        "an unresolved reference must never reach SecretStore"
+    );
+
     handle.shutdown();
     local_task.abort();
 
@@ -1117,6 +1158,184 @@ async fn imported_server_keys_stay_with_their_server_and_are_never_replaced() {
         }
     }
     assert_eq!(store.list_provider_configs().unwrap(), providers_before);
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn continue_yaml_import_keeps_keys_with_their_address_and_out_of_the_database_456() {
+    const GATEWAY: &str = "https://gateway.example.com/v1";
+    let config = format!(
+        r#"
+models:
+  - {{name: Templated, provider: openai, model: m, apiKey: canary-templated, apiBase: "${{{{ secrets.GATEWAY_URL }}}}"}}
+  - {{name: Gateway, provider: openai, model: m, apiKey: canary-gateway, apiBase: "{GATEWAY}"}}
+  - {{name: Public, provider: openai, model: m, apiKey: canary-public}}
+  - {{name: Claude, provider: anthropic, model: m, apiKey: canary-anthropic}}
+  - {{name: "${{{{ inputs.TITLE }}}}", provider: mistral, model: m, apiKey: "${{{{ secrets.MISTRAL }}}}"}}
+mcpServers:
+  - name: remote
+    url: https://mcp.example.com/mcp
+    apiKey: canary-bearer
+    requestOptions:
+      headers: {{X-Team: canary-header, X-Token: "${{{{ secrets.TOKEN }}}}"}}
+  - name: local
+    command: no-such-command
+    env: {{REGION: canary-env, API_TOKEN: "${{{{ secrets.TOKEN }}}}"}}
+  - name: arguments
+    command: no-such-command
+    args: ["--token", "${{{{ secrets.TOKEN }}}}"]
+"#
+    );
+    let dir = tempdir().unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open(dir.path().join("shale.db"), secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets.clone(),
+        base_test_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    let key_in = |account: &str| {
+        let key = secrets.get(account).unwrap();
+        key.map(|key| key.expose().to_owned())
+    };
+    let openai_account = ProviderKind::OpenAi.default_keychain_account();
+    let anthropic_account = ProviderKind::Anthropic.default_keychain_account();
+    secrets
+        .set(openai_account, &SecretKey::new(STORED_KEY))
+        .unwrap();
+
+    let path = dir.path().join("config.yaml");
+    let mut after_first_import = None;
+    for _ in 0..2 {
+        let (level, message) = import_external_config(&handle, &mut rx, &path, &config).await;
+        assert_eq!(level, NotificationLevel::Warning, "{message}");
+        assert!(!message.contains("canary-"), "{message}");
+        assert!(!message.contains("${"), "{message}");
+        assert!(message.contains("`models[0]`: the base URL"), "{message}");
+        assert!(message.contains("kept the API key stored"), "{message}");
+
+        // The stored key stays, and the gateway key is only in the gateway's own slot.
+        assert_eq!(key_in(openai_account).as_deref(), Some(STORED_KEY));
+        assert_eq!(
+            key_in(anthropic_account).as_deref(),
+            Some("canary-anthropic")
+        );
+        let providers = store.list_provider_configs().unwrap();
+        let gateways: Vec<_> = providers.iter().filter(|p| p.base_url == GATEWAY).collect();
+        assert_eq!(gateways.len(), 1);
+        let gateway_account = &gateways[0].keychain_account;
+        assert_eq!(key_in(gateway_account).as_deref(), Some("canary-gateway"));
+        for provider in &providers {
+            assert_ne!(
+                key_in(&provider.keychain_account).as_deref(),
+                Some("canary-templated")
+            );
+            assert_eq!(
+                provider.keychain_account == *gateway_account,
+                provider.base_url == GATEWAY
+            );
+        }
+
+        // Importing the file again changes nothing.
+        let servers = store.list_mcp_servers().unwrap();
+        assert_eq!(servers.len(), 2, "{servers:?}");
+        let state = (providers, servers);
+        assert_eq!(
+            *after_first_import.get_or_insert_with(|| state.clone()),
+            state
+        );
+    }
+
+    handle.shutdown();
+    drop(store);
+    std::fs::remove_file(&path).unwrap();
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        let path = entry.unwrap().path();
+        if !path.is_file() {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        for needle in ["canary-", "${", STORED_KEY] {
+            assert!(
+                !bytes.windows(needle.len()).any(|w| w == needle.as_bytes()),
+                "`{needle}` found in {}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn imported_continue_server_never_starts_until_the_user_enables_it_456() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    // `enabled` is no Continue setting, and the file must not be able to decide this.
+    let config =
+        format!("mcpServers:\n  - {{name: local, url: \"http://{address}/mcp\", enabled: true}}\n");
+    let dir = tempdir().unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let connects_within = async |millis: u64| {
+        tokio::time::timeout(Duration::from_millis(millis), listener.accept())
+            .await
+            .is_ok()
+    };
+
+    // Neither the import nor the next two launches contact the server.
+    for launch in 0..3 {
+        let (handle, mut rx) = ShaleEngine::spawn_on(
+            &tokio::runtime::Handle::current(),
+            store.clone(),
+            secrets.clone(),
+            base_test_config(),
+        );
+        wait_bootstrap(&mut rx).await;
+        if launch == 0 {
+            let path = dir.path().join("config.yaml");
+            let (level, message) = import_external_config(&handle, &mut rx, &path, &config).await;
+            assert_eq!(level, NotificationLevel::Success, "{message}");
+            assert!(message.contains("turned off"), "{message}");
+        }
+        assert!(!connects_within(500).await, "launch {launch}");
+        if launch == 2 {
+            // The same check does see a connection once the user enables the server.
+            handle
+                .send(AppCommand::SetMcpServerEnabled {
+                    server_id: "local".into(),
+                    enabled: true,
+                })
+                .unwrap();
+            assert!(connects_within(10_000).await);
+        }
+        handle.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn hostile_import_cannot_flood_the_notification_456() {
+    let dir = tempdir().unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        base_test_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    let mut servers = vec![
+        serde_json::json!({ "name": "good", "command": "no-such-command" }),
+        serde_json::json!({ "name": "bad", "type": "t".repeat(50_000) }),
+    ];
+    servers.extend(vec![serde_json::json!({ "name": "bad" }); 400]);
+    let config = serde_json::json!({ "mcpServers": servers }).to_string();
+    let path = dir.path().join("config.yaml");
+    let (_, message) = import_external_config(&handle, &mut rx, &path, &config).await;
+    assert!(message.contains("and 301 more"), "{message}");
+    assert_eq!(message.lines().count(), 102);
+    assert!(message.len() < 20_000, "{}", message.len());
     handle.shutdown();
 }
 

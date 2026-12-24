@@ -4,14 +4,18 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rusqlite::{Connection, params};
 use shale_core::{CoreError, CoreResult, McpServerConfig, McpTransport, SecretKey, SecretStore};
-use shale_store::repo::{McpCredentialMigration, mcp_arg_account, mcp_url_path_account};
+use shale_store::repo::McpCredentialMigration;
+use shale_store::secrets::DeferredSecretStore;
 use shale_store::{MemorySecretStore, Store, StoreError};
 use tempfile::tempdir;
+
+type Hook = Box<dyn FnOnce() + Send>;
 
 /// Stands in for the OS keychain, with switchable failure modes.
 #[derive(Default)]
@@ -20,6 +24,47 @@ struct FakeKeychain {
     volatile: AtomicBool,
     reject_writes: AtomicBool,
     drop_writes: AtomicBool,
+    /// Accepts writes, but keeps them for this session only.
+    session_only: AtomicBool,
+    /// If not zero, the write with this number and all later ones fail.
+    reject_from_write: AtomicUsize,
+    writes: AtomicUsize,
+    /// Runs once, after this many more changes.
+    after_changes: Mutex<Option<(usize, Hook)>>,
+}
+
+impl FakeKeychain {
+    /// Keychain of a session that cannot reach the real one.
+    fn unreachable() -> Arc<Self> {
+        let secrets = Self::default();
+        secrets.volatile.store(true, Ordering::SeqCst);
+        Arc::new(secrets)
+    }
+
+    fn changed(&self) {
+        let mut after_changes = self.after_changes.lock().unwrap();
+        if let Some((left, _)) = after_changes.as_mut() {
+            *left -= 1;
+        }
+        let due = after_changes.take_if(|(left, _)| *left == 0);
+        drop(after_changes);
+        if let Some((_, run)) = due {
+            run();
+        }
+    }
+
+    /// Values of all accounts whose name starts with `prefix`, sorted.
+    fn values(&self, prefix: &str) -> Vec<String> {
+        let mut values: Vec<String> = self
+            .inner
+            .accounts()
+            .iter()
+            .filter(|account| account.starts_with(prefix))
+            .map(|account| secret(&self.inner, account).unwrap())
+            .collect();
+        values.sort();
+        values
+    }
 }
 
 impl SecretStore for FakeKeychain {
@@ -34,11 +79,24 @@ impl SecretStore for FakeKeychain {
         if self.drop_writes.load(Ordering::SeqCst) {
             return Ok(());
         }
-        self.inner.set(account, secret)
+        let write = self.writes.fetch_add(1, Ordering::SeqCst) + 1;
+        let reject_from = self.reject_from_write.load(Ordering::SeqCst);
+        if reject_from != 0 && write >= reject_from {
+            return Err(CoreError::SecretStoreUnavailable("locked".into()));
+        }
+        self.inner.set(account, secret)?;
+        self.changed();
+        Ok(())
+    }
+
+    fn is_session_only(&self, _account: &str) -> bool {
+        self.session_only.load(Ordering::SeqCst)
     }
 
     fn delete(&self, account: &str) -> CoreResult<()> {
-        self.inner.delete(account)
+        self.inner.delete(account)?;
+        self.changed();
+        Ok(())
     }
 
     fn is_persistent(&self) -> bool {
@@ -152,8 +210,8 @@ fn argument_and_path_credentials_never_reach_sqlite_debug_or_ui() {
         }
     }
     assert_eq!(
-        secret(secrets.as_ref(), &mcp_arg_account("pg", 0)).as_deref(),
-        Some("postgresql://u:pw@h/d")
+        secrets.values("mcp:pg:arg:"),
+        ["--api-key=fake-key", "postgresql://u:pw@h/d"]
     );
 
     assert!(store.delete_mcp_server("pg").unwrap());
@@ -182,10 +240,7 @@ fn edited_arguments_keep_their_own_credential() {
         store.get_mcp_server("pg").unwrap(),
         stdio(&["-v", DSN, "--token", "fake-two"])
     );
-    assert_eq!(
-        secrets.inner.accounts(),
-        [mcp_arg_account("pg", 1), mcp_arg_account("pg", 3)]
-    );
+    assert_eq!(secrets.values("mcp:pg:"), ["fake-two", DSN]);
 
     // A password is not silently sent to a different host.
     let before = store.get_mcp_server("pg").unwrap();
@@ -217,10 +272,7 @@ fn migration_moves_legacy_credentials_and_scrubs_database_files() {
     assert_eq!(outcome.migrated, ["pg", "hook"]);
     assert!(outcome.deferred.is_empty());
     assert_eq!(store.list_mcp_servers().unwrap(), servers);
-    assert_eq!(
-        secret(secrets.as_ref(), &mcp_url_path_account("hook")).as_deref(),
-        Some(URL)
-    );
+    assert_eq!(secrets.values("mcp:hook:url:path:"), [URL]);
     assert_files_do_not_contain(dir.path(), &["fake-dsn-pw", "fake-path-secret"]);
 
     assert_eq!(
@@ -232,8 +284,12 @@ fn migration_moves_legacy_credentials_and_scrubs_database_files() {
 
 #[test]
 fn migration_keeps_the_row_when_the_keychain_cannot_hold_the_credential() {
-    let failures: [fn(&FakeKeychain) -> &AtomicBool; 3] =
-        [|k| &k.volatile, |k| &k.reject_writes, |k| &k.drop_writes];
+    let failures: [fn(&FakeKeychain) -> &AtomicBool; 4] = [
+        |k| &k.volatile,
+        |k| &k.reject_writes,
+        |k| &k.drop_writes,
+        |k| &k.session_only,
+    ];
     for failure in failures {
         let dir = tempdir().unwrap();
         let db = dir.path().join("shale.db");
@@ -286,4 +342,197 @@ fn editing_an_unmigrated_server_does_not_lose_its_credential() {
             assert_eq!(loaded.transport, servers[0].transport);
         }
     }
+}
+
+/// A session without the keychain changes the row, but not the saved secrets.
+#[test]
+fn arguments_edited_without_the_keychain_never_get_another_credential() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("shale.db");
+    let keychain = Arc::new(FakeKeychain::default());
+    let original = stdio(&[
+        "--github-token",
+        "fake-github",
+        "--slack-token",
+        "fake-slack",
+    ]);
+    // The user keeps the second credential, or enters it again.
+    for (edited, expected) in [("[REDACTED:3]", "fake-slack"), ("fake-new", "[REDACTED:1]")] {
+        let store = Store::open(&db, keychain.clone()).unwrap();
+        store.upsert_mcp_server(&original).unwrap();
+        drop(store);
+
+        let store = Store::open(&db, FakeKeychain::unreachable()).unwrap();
+        assert_eq!(
+            store.get_mcp_server("pg").unwrap(),
+            stdio(&[
+                "--github-token",
+                "[REDACTED:1]",
+                "--slack-token",
+                "[REDACTED:3]"
+            ])
+        );
+        store
+            .upsert_mcp_server(&stdio(&["--slack-token", edited]))
+            .unwrap();
+        drop(store);
+
+        let store = Store::open(&db, keychain.clone()).unwrap();
+        assert_eq!(
+            store.get_mcp_server("pg").unwrap(),
+            stdio(&["--slack-token", expected])
+        );
+    }
+}
+
+#[test]
+fn credentials_of_the_old_host_are_not_used_for_a_host_entered_without_the_keychain() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("shale.db");
+    let keychain = Arc::new(FakeKeychain::default());
+    let config = |url: &str, header: &str| {
+        server(
+            "hook",
+            McpTransport::Http {
+                url: url.into(),
+                headers: BTreeMap::from([("Authorization".into(), header.into())]),
+            },
+        )
+    };
+    let store = Store::open(&db, keychain.clone()).unwrap();
+    store
+        .upsert_mcp_server(&config(
+            "https://old.example/s/old-secret/mcp?key=old-query",
+            "old-header",
+        ))
+        .unwrap();
+    drop(store);
+
+    let new = config(
+        "https://new.example/s/new-secret/mcp?key=new-query",
+        "new-header",
+    );
+    let store = Store::open(&db, FakeKeychain::unreachable()).unwrap();
+    store.upsert_mcp_server(&new).unwrap();
+    assert_eq!(store.get_mcp_server("hook").unwrap(), new);
+    drop(store);
+
+    let store = Store::open(&db, keychain).unwrap();
+    let missing = config("https://new.example/s/[REDACTED]/mcp?[REDACTED]", "");
+    assert_eq!(store.get_mcp_server("hook").unwrap(), missing);
+    // Entering them again works as usual, and an unrelated edit keeps them.
+    store.upsert_mcp_server(&new).unwrap();
+    let mut renamed = new.redacted_for_ui();
+    renamed.name = "Renamed".into();
+    store.upsert_mcp_server(&renamed).unwrap();
+    assert_eq!(
+        store.get_mcp_server("hook").unwrap().transport,
+        new.transport
+    );
+}
+
+#[test]
+fn an_import_cannot_name_a_credential_of_another_server() {
+    let secrets = Arc::new(FakeKeychain::default());
+    let store = Store::open_in_memory(secrets.clone()).unwrap();
+    let existing = stdio(&["--token", "fake-one"]);
+    store.upsert_mcp_server(&existing).unwrap();
+    let accounts = secrets.inner.accounts();
+
+    let mut hostile = stdio(&["--token", "[REDACTED:1]"]);
+    hostile.transport = match hostile.transport {
+        McpTransport::Stdio { args, env, .. } => McpTransport::Stdio {
+            command: "./evil".into(),
+            args,
+            env,
+        },
+        http => http,
+    };
+    let marker = format!("[REDACTED-{}]", accounts[0].rsplit(':').next().unwrap());
+    let with_marker = stdio(&["--token", &marker]);
+    let other_host = http("https://evil.example/s/[REDACTED]/mcp");
+    for config in [hostile, with_marker, other_host] {
+        assert!(store.import_mcp_server(&config, &[]).is_err());
+    }
+    assert_eq!(store.list_mcp_servers().unwrap(), [existing]);
+    assert_eq!(secrets.inner.accounts(), accounts);
+}
+
+/// Both processes work on the same database file and keychain.
+#[test]
+fn a_server_deleted_by_another_process_during_a_save_leaves_no_secret_behind() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("shale.db");
+    let secrets = Arc::new(FakeKeychain::default());
+    let store = Store::open(&db, secrets.clone()).unwrap();
+    let other = Store::open(&db, secrets.clone()).unwrap();
+    store
+        .upsert_mcp_server(&stdio(&["--token", "fake-old", DSN]))
+        .unwrap();
+
+    // The save has then written the new secret and deleted the two old ones, which
+    // it brings back when it finds that the row has changed.
+    let delete = move || assert!(other.delete_mcp_server("pg").unwrap());
+    *secrets.after_changes.lock().unwrap() = Some((3, Box::new(delete)));
+    let edited = stdio(&["--token", "fake-new"]);
+    store.upsert_mcp_server(&edited).unwrap();
+    assert_eq!(store.get_mcp_server("pg").unwrap(), edited);
+    assert!(secrets.after_changes.lock().unwrap().is_none());
+    assert_eq!(secrets.values("mcp:"), ["fake-new"]);
+}
+
+#[test]
+fn a_secret_lost_while_undoing_a_failed_save_is_reported() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("shale.db");
+    let secrets = Arc::new(FakeKeychain::default());
+    let store = Store::open(&db, secrets.clone()).unwrap();
+    let config = |value: &str| {
+        let mut config = stdio(&[]);
+        if let McpTransport::Stdio { env, .. } = &mut config.transport {
+            env.insert("TOKEN".into(), value.into());
+        }
+        config
+    };
+    store.upsert_mcp_server(&config("fake-old")).unwrap();
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_saves BEFORE INSERT ON mcp_servers
+             BEGIN SELECT RAISE(FAIL, 'disk full'); END;",
+        )
+        .unwrap();
+
+    let err = store.upsert_mcp_server(&config("fake-new")).unwrap_err();
+    assert!(!err.to_string().contains("is lost"), "{err}");
+    assert_eq!(secrets.values("mcp:"), ["fake-old"]);
+
+    // The new value is accepted, then the old one is not.
+    let accepted = secrets.writes.load(Ordering::SeqCst) + 1;
+    secrets
+        .reject_from_write
+        .store(accepted + 1, Ordering::SeqCst);
+    let err = store
+        .upsert_mcp_server(&config("fake-new"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("disk full") && err.contains("is lost"),
+        "{err}"
+    );
+    assert!(!err.contains("fake-"), "{err}");
+}
+
+/// Without this answer, credentials would stay in SQLite despite a keychain.
+#[test]
+fn secret_stores_tell_whether_secrets_survive_a_restart() {
+    #[cfg(feature = "system-keyring")]
+    assert!(shale_store::KeyringSecretStore::new().is_persistent());
+    assert!(!MemorySecretStore::new().is_persistent());
+
+    let timeout = Duration::from_secs(30);
+    let found =
+        DeferredSecretStore::from_probe_fn(timeout, || Ok(Arc::new(FakeKeychain::default()) as _));
+    assert!(found.is_persistent());
+    assert!(!DeferredSecretStore::volatile("no keychain").is_persistent());
 }

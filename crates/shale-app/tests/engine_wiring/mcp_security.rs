@@ -631,24 +631,21 @@ async fn legacy_and_imported_argument_credentials_are_moved_out_of_sqlite() {
         let json = serde_json::to_string(&ev).unwrap();
         assert!(!json.contains("fake-"), "credential in CoreEvent: {json}");
         match ev {
-            CoreEvent::Notification { title, .. } if title == "MCP Credential in Arguments" => {
-                warned = true;
-                None
+            CoreEvent::Notification { title, message, .. } if title.contains("Import") => {
+                warned = message.contains("argument contains a credential");
+                Some(())
             }
-            CoreEvent::ExternalConfigImported { .. } => Some(()),
             _ => None,
         }
     })
     .await;
     assert!(warned, "importing an argument credential must warn");
-    assert_eq!(
-        secrets
-            .get(&shale_store::repo::mcp_arg_account("postgres", 0))
-            .unwrap()
-            .unwrap()
-            .expose(),
-        dsn
-    );
+    let accounts = secrets.accounts();
+    let account = accounts
+        .iter()
+        .find(|account| account.starts_with("mcp:postgres:arg:"))
+        .expect("argument account");
+    assert_eq!(secrets.get(account).unwrap().unwrap().expose(), dsn);
     let stored: String = rusqlite::Connection::open(&db_path)
         .unwrap()
         .query_row(

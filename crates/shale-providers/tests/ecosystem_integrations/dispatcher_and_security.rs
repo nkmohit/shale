@@ -98,7 +98,7 @@ fn default_external_config_paths_cover_macos_linux_and_windows_without_disk_io()
         TargetPlatform::Windows,
     ] {
         let candidates = external_config_paths_for_platform(platform, fake_home);
-        assert_eq!(candidates.len(), 5);
+        assert_eq!(candidates.len(), 6);
         for app in [
             ExternalAppKind::ClaudeDesktop,
             ExternalAppKind::Cursor,
@@ -114,6 +114,13 @@ fn default_external_config_paths_cover_macos_linux_and_windows_without_disk_io()
             assert!(entry.path.starts_with(fake_home));
             assert!(!entry.description.is_empty());
         }
+        // Continue ignores `config.json` when `config.yaml` exists.
+        let continue_files: Vec<_> = candidates
+            .iter()
+            .filter(|c| c.app == ExternalAppKind::Continue)
+            .filter_map(|c| c.path.file_name().and_then(|name| name.to_str()))
+            .collect();
+        assert_eq!(continue_files, ["config.yaml", "config.json"]);
     }
 
     let mac = external_config_paths_for_platform(TargetPlatform::MacOs, fake_home);
@@ -140,7 +147,7 @@ fn default_external_config_paths_cover_macos_linux_and_windows_without_disk_io()
 
     // Live platform helper also succeeds without touching disk.
     let current = default_external_config_paths();
-    assert_eq!(current.len(), 5);
+    assert_eq!(current.len(), 6);
 }
 
 /// Resolves `app`'s path from `vars`, with `/` separators so results match on every host.
