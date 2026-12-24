@@ -1868,6 +1868,18 @@ impl ShaleRootView {
             );
         }
 
+        let typed = self.arena_composer_input().read(cx).value();
+        if let Some(pending) = self.state.active_arena_leave(&typed) {
+            arena_composer_card = arena_composer_card.child(super::composer::confirm_banner(
+                "arena-leaves-device",
+                "Send anyway",
+                self.state.arena_leave_question(pending),
+                Self::confirm_arena_leaves_device,
+                p,
+                cx,
+            ));
+        }
+
         if self.state.pending_arena_over_budget_confirm {
             let retried_model = self.state.pending_arena_retry_column.and_then(|index| {
                 let targets = self.state.resolved_arena_targets();

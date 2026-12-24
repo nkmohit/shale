@@ -394,6 +394,7 @@ async fn continued_replies_and_arena_columns_get_the_folder_instructions() {
                 ModelParams::default(),
             )],
             use_knowledge: false,
+            may_leave_device: Vec::new(),
         })
         .unwrap();
     let column_params = fx

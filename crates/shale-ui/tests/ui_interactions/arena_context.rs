@@ -128,7 +128,7 @@ fn arena_from_here_runs_on_the_branch_and_continue_returns_to_it(cx: &mut TestAp
                 prompt,
                 targets,
                 use_knowledge: false,
-                ..
+                may_leave_device: _,
             },
         ] = sent.as_slice()
         else {
@@ -324,6 +324,150 @@ fn column_stop_and_retry_buttons_act_on_one_column(cx: &mut TestAppContext) {
                 sent.as_slice(),
                 [AppCommand::RetryArenaColumn {
                     column_index: 1,
+                    ..
+                }]
+            ),
+            "{sent:?}"
+        );
+    })
+    .unwrap();
+}
+
+/// The engine holds back a chat that ran locally. The window names the hosted columns, and one
+/// button sends exactly the request that was held.
+#[gpui_kit::test]
+fn arena_question_names_the_hosted_columns_and_sends_only_what_it_asked(cx: &mut TestAppContext) {
+    let mut state = chat_state();
+    let conversation_id = state.active_tree.as_ref().unwrap().conversation().id;
+    let leaf = state
+        .active_tree
+        .as_ref()
+        .and_then(|tree| tree.conversation().active_leaf)
+        .unwrap();
+    assert!(state.set_arena_branch_point(leaf));
+    let (handle, view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| v.set_mode(AppMode::Arena, window, cx));
+        window.render_frame(cx);
+        let input = view.read(cx).arena_composer_input().clone();
+        let hold = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+            view.update(cx, |v, cx| {
+                for event in [
+                    CoreEvent::PromptReturned {
+                        source: shale_core::ReturnedPromptSource::Arena,
+                        content: "How large?".into(),
+                        attachments: Vec::new(),
+                    },
+                    CoreEvent::ArenaLeavesDevice {
+                        request: shale_core::ArenaRequest::Run {
+                            conversation_id,
+                            prompt: "How large?".into(),
+                        },
+                        columns: vec![1],
+                    },
+                ] {
+                    v.apply_core_event(event, window, cx);
+                }
+            });
+            window.render_frame(cx);
+        };
+        // The request of another window is not this one's to confirm.
+        hold(window, cx);
+        assert!(window.try_find("arena-leaves-device-banner").is_none());
+
+        input.update(cx, |s, cx| s.set_value("How large?", window, cx));
+        window.render_frame(cx);
+        window.click("arena-run-btn", cx);
+        let first = take_commands(&commands);
+        assert!(matches!(first.last(),
+            Some(AppCommand::RunArenaFromConversation { may_leave_device, .. })
+                if may_leave_device.is_empty()
+        ));
+        hold(window, cx);
+        assert_eq!(input.read(cx).value().as_ref(), "How large?");
+        let question = window.find("arena-leaves-device-question");
+        let label = question.label().expect("label");
+        assert!(label.contains("nothing was sent"), "{label}");
+        assert!(label.contains("column 2 (gpt-4o, OpenAI)"), "{label}");
+        assert!(!label.contains("column 1"), "{label}");
+
+        // A changed prompt is another request.
+        input.update(cx, |s, cx| s.set_value("How small?", window, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("arena-leaves-device-banner").is_none());
+        input.update(cx, |s, cx| s.set_value("How large?", window, cx));
+        window.render_frame(cx);
+        assert!(take_commands(&commands).is_empty());
+
+        window.click("arena-leaves-device-confirm", cx);
+        window.render_frame(cx);
+        let sent = take_commands(&commands);
+        assert!(
+            matches!(sent.as_slice(),
+                [AppCommand::RunArenaFromConversation { prompt, may_leave_device, .. }]
+                    if prompt == "How large?" && *may_leave_device == [1]
+            ),
+            "{sent:?}"
+        );
+        assert_eq!(input.read(cx).value().as_ref(), "");
+        assert!(window.try_find("arena-leaves-device-banner").is_none());
+
+        // Cancel leaves the prompt and sends nothing.
+        hold(window, cx);
+        window.click("arena-leaves-device-cancel", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("arena-leaves-device-banner").is_none());
+        assert_eq!(input.read(cx).value().as_ref(), "How large?");
+        assert!(take_commands(&commands).is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn arena_question_for_a_retry_sends_that_column(cx: &mut TestAppContext) {
+    let mut state = chat_state();
+    let columns = state
+        .arena_slots
+        .iter()
+        .map(|t| {
+            shale_core::ArenaColumn::new(t.provider_kind, t.model_id.clone(), t.params.clone())
+        })
+        .collect();
+    let mut session = shale_core::ArenaSession::new("How large?", columns).unwrap();
+    for column in &mut session.columns {
+        column.status = MessageStatus::Cancelled;
+    }
+    let session_id = session.id;
+    state.mode = AppMode::Arena;
+    state.arena_session = Some(session);
+    let (handle, view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        take_commands(&commands);
+        window.click("arena-retry-col-1", cx);
+        assert!(matches!(
+            take_commands(&commands).as_slice(),
+            [AppCommand::RetryArenaColumn {
+                may_leave_device: false,
+                ..
+            }]
+        ));
+        view.update(cx, |v, cx| {
+            let event = CoreEvent::ArenaLeavesDevice {
+                request: shale_core::ArenaRequest::Retry { session_id },
+                columns: vec![1],
+            };
+            v.apply_core_event(event, window, cx);
+        });
+        window.render_frame(cx);
+        window.click("arena-leaves-device-confirm", cx);
+        let sent = take_commands(&commands);
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [AppCommand::RetryArenaColumn {
+                    column_index: 1,
+                    may_leave_device: true,
                     ..
                 }]
             ),

@@ -242,12 +242,9 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             targets,
         } => {
             let s = Arc::clone(state);
-            state.enqueue_lane(
-                LaneKey::Arena,
-                with_notice_scope(NoticeScope::Window(window_id), async move {
-                    handle_run_arena(&s, window_id, prompt, targets, None).await;
-                }),
-            );
+            state.enqueue_lane(LaneKey::Arena, async move {
+                handle_run_arena(&s, prompt, targets, None, &[]).await;
+            });
         }
         AppCommand::RunArenaFromConversation {
             window_id,
@@ -256,6 +253,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             prompt,
             targets,
             use_knowledge,
+            may_leave_device,
         } => {
             let context = ArenaContext {
                 conversation_id,
@@ -264,12 +262,9 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
                 use_knowledge,
             };
             let s = Arc::clone(state);
-            state.enqueue_lane(
-                LaneKey::Arena,
-                with_notice_scope(NoticeScope::Window(window_id), async move {
-                    handle_run_arena(&s, window_id, prompt, targets, Some(context)).await;
-                }),
-            );
+            state.enqueue_lane(LaneKey::Arena, async move {
+                handle_run_arena(&s, prompt, targets, Some(context), &may_leave_device).await;
+            });
         }
         AppCommand::StopArenaColumn {
             session_id,
@@ -282,15 +277,13 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             session_id,
             column_index,
             target,
+            may_leave_device,
         } => {
             let s = Arc::clone(state);
-            state.enqueue_lane(
-                LaneKey::Arena,
-                with_notice_scope(NoticeScope::Window(window_id), async move {
-                    handle_retry_arena_column(&s, window_id, session_id, column_index, target)
-                        .await;
-                }),
-            );
+            state.enqueue_lane(LaneKey::Arena, async move {
+                handle_retry_arena_column(&s, session_id, column_index, target, may_leave_device)
+                    .await;
+            });
         }
         AppCommand::PickArenaWinner {
             session_id,

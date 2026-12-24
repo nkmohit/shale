@@ -621,17 +621,34 @@ impl EngineState {
         provider_kind: ProviderKind,
         local_only: bool,
     ) -> Result<(Option<ProviderId>, EndpointClass), String> {
+        let (id, endpoint, leaves_device) = self
+            .choose_provider_and_ask(conversation_id, provider_id, provider_kind, local_only)
+            .await?;
+        if leaves_device {
+            return Err(ProviderChoiceError::WouldLeaveDevice(provider_kind).to_string());
+        }
+        Ok((id, endpoint))
+    }
+
+    /// [`Self::choose_chat_provider`] for a caller that asks the user itself. The last value says
+    /// whether the chat ran locally and may go to this hosted card only after a question.
+    pub(super) async fn choose_provider_and_ask(
+        &self,
+        conversation_id: ConversationId,
+        provider_id: Option<ProviderId>,
+        provider_kind: ProviderKind,
+        local_only: bool,
+    ) -> Result<(Option<ProviderId>, EndpointClass, bool), String> {
         let (key, card) = self
             .choose_card(provider_id, provider_kind, local_only)
             .await?;
         let endpoint = card.endpoint_class();
-        if endpoint == EndpointClass::Hosted
-            && let Some(bound) = self.bound_model(conversation_id).await?
-            && !bound.may_continue_on(&card)
-        {
-            return Err(ProviderChoiceError::WouldLeaveDevice(provider_kind).to_string());
-        }
-        Ok((key.provider_id(), endpoint))
+        let leaves_device = endpoint == EndpointClass::Hosted
+            && self
+                .bound_model(conversation_id)
+                .await?
+                .is_some_and(|bound| !bound.may_continue_on(&card));
+        Ok((key.provider_id(), endpoint, leaves_device))
     }
 
     /// Returns the model that a stored chat continues with, if any is known.

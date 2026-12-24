@@ -21,29 +21,30 @@ use shale_core::shortcut::{GlobalShortcut, Platform, parse_shortcut};
 use shale_core::usage_by_day::{UsageByDay, UsageChart, UsageTotals};
 use shale_core::vision::{ModelVisionSupport, vision_support_by_name};
 use shale_core::{
-    AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget,
-    ArtifactHistory, ArtifactRevision, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
-    AttachmentRefusal, AutoTitleMode, BranchMapRow, BudgetStatus, ContextWindowBudget,
-    Conversation, ConversationId, ConversationSummary, ConversationTree, CoreEvent, CostPeriod,
-    CostSummary, DEFAULT_DIFF_CONTEXT_LINES, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID,
-    DEFAULT_OPENAI_MODEL_ID, DiscoveredRuntimeSummary, EndpointClass, ExportFormat, Folder,
-    FolderId, GlobalHotkeyState, GlobalHotkeyStatus, HtmlExportOptions, HtmlExportReport,
-    ImageSize, ImageTokenRule, ImageUsage, ImportSummary, IndexedFileEntry, InstalledLocalModel,
-    KnowledgeFileStatus, KnowledgeIndexReport, KnowledgeIndexState, KnowledgePreviewHit,
-    MAX_ARENA_COLUMNS, McpCatalog, McpPromptSpec, McpRequestId, McpResourceSpec,
-    McpResourceTemplateSpec, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
-    MentionCategory, MentionTrigger, Message, MessageId, MessageStatus, ModelCostBreakdown,
-    ModelInfo, ModelParams, NotificationLevel, PresetId, PresetInstance, PromptLibrary,
-    PromptSource, PromptTemplate, ProviderChoiceError, ProviderConfig, ProviderId, ProviderKind,
-    ProviderPrice, ReasoningEffort, ReplyPricing, RequestLimits, ResponseLatency,
-    ReturnedPromptSource, Role, SearchHit, SearchIndexStatus, ShaleThemeTokens, SpendGuardrail,
-    SpendScope, SpendStatus, StoredData, TokenEstimator, TokenMeasurement, TokenUsage, ToolCallId,
-    ToolCallRecord, ToolRefusal, UpdateCheckStatus, WindowId, builtin_model_catalog,
-    builtin_presets, estimate_cost_for_model, estimate_message_tokens,
-    estimate_message_tokens_without_images, estimate_tokens, estimate_tool_schema_tokens,
-    estimate_turn_cost_usd, extract_tree_artifacts, fold_for_match, inline_image_data,
-    is_builtin_theme_name, is_image_generation_model, move_text_to_reasoning, next_image_price_usd,
-    normalize_lowercase_char, request_limits, reserved_output_tokens, server_address,
+    AppCommand, AppPreferences, ArenaColumn, ArenaRequest, ArenaSession, ArenaSessionId,
+    ArenaTarget, ArtifactHistory, ArtifactRevision, AssistantPreset, Attachment, AttachmentId,
+    AttachmentKind, AttachmentRefusal, AutoTitleMode, BranchMapRow, BudgetStatus,
+    ContextWindowBudget, Conversation, ConversationId, ConversationSummary, ConversationTree,
+    CoreEvent, CostPeriod, CostSummary, DEFAULT_DIFF_CONTEXT_LINES,
+    DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID, DEFAULT_OPENAI_MODEL_ID,
+    DiscoveredRuntimeSummary, EndpointClass, ExportFormat, Folder, FolderId, GlobalHotkeyState,
+    GlobalHotkeyStatus, HtmlExportOptions, HtmlExportReport, ImageSize, ImageTokenRule, ImageUsage,
+    ImportSummary, IndexedFileEntry, InstalledLocalModel, KnowledgeFileStatus,
+    KnowledgeIndexReport, KnowledgeIndexState, KnowledgePreviewHit, MAX_ARENA_COLUMNS, McpCatalog,
+    McpPromptSpec, McpRequestId, McpResourceSpec, McpResourceTemplateSpec, McpServerConfig,
+    McpServerStatus, McpToolSpec, McpTransport, MentionCategory, MentionTrigger, Message,
+    MessageId, MessageStatus, ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel,
+    PresetId, PresetInstance, PromptLibrary, PromptSource, PromptTemplate, ProviderChoiceError,
+    ProviderConfig, ProviderId, ProviderKind, ProviderPrice, ReasoningEffort, ReplyPricing,
+    RequestLimits, ResponseLatency, ReturnedPromptSource, Role, SearchHit, SearchIndexStatus,
+    ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, StoredData, TokenEstimator,
+    TokenMeasurement, TokenUsage, ToolCallId, ToolCallRecord, ToolRefusal, UpdateCheckStatus,
+    WindowId, builtin_model_catalog, builtin_presets, estimate_cost_for_model,
+    estimate_message_tokens, estimate_message_tokens_without_images, estimate_tokens,
+    estimate_tool_schema_tokens, estimate_turn_cost_usd, extract_tree_artifacts, fold_for_match,
+    inline_image_data, is_builtin_theme_name, is_image_generation_model, move_text_to_reasoning,
+    next_image_price_usd, normalize_lowercase_char, request_limits, reserved_output_tokens,
+    server_address,
 };
 
 use crate::actions::global_shortcut_rules;
@@ -871,6 +872,17 @@ pub struct ArenaBranchPoint {
     /// Parameters of this conversation, for columns without their own. The user can open another
     /// conversation before the run.
     pub params: ModelParams,
+}
+
+/// Arena request that waits for the user, because its chat ran locally and `columns` are hosted.
+///
+/// "Send anyway" sends `command` as it was, so the answer covers exactly what was asked.
+#[derive(Debug, Clone)]
+pub struct PendingArenaLeave {
+    pub(crate) command: AppCommand,
+    pub(crate) columns: Vec<usize>,
+    /// The columns on screen when the question came. Another set needs a new question.
+    slots: Vec<ArenaTarget>,
 }
 
 /// Top-level workspace mode shown in the title bar segmented switcher.
@@ -2818,6 +2830,9 @@ pub struct ShaleUiState {
     pub submitted_chat_prompt: Option<SubmittedPrompt>,
     /// Prompt this window sent to Arena that the engine has not accepted yet.
     pub submitted_arena_prompt: Option<String>,
+    /// Last Arena request of this window, until the engine accepts it or asks about it.
+    pub(crate) submitted_arena_command: Option<AppCommand>,
+    pub(crate) pending_arena_leave: Option<PendingArenaLeave>,
     pub configured_keys: Vec<ProviderKind>,
     pub configured_provider_ids: Vec<ProviderId>,
     /// Providers whose key is held in memory only.
@@ -3160,6 +3175,8 @@ impl Default for ShaleUiState {
             providers_loaded: false,
             submitted_chat_prompt: None,
             submitted_arena_prompt: None,
+            submitted_arena_command: None,
+            pending_arena_leave: None,
             configured_keys: Vec::new(),
             unreadable_key_provider_ids: Vec::new(),
             configured_provider_ids: Vec::new(),
@@ -6099,10 +6116,46 @@ impl ShaleUiState {
                     effect.remeasure_row = Some(ix);
                 }
             }
+            CoreEvent::ArenaLeavesDevice { request, columns } => {
+                // The event goes to every window. Only the one that made the request asks.
+                let is_own = |command: &mut AppCommand| match (&request, command) {
+                    (
+                        ArenaRequest::Run {
+                            conversation_id,
+                            prompt,
+                        },
+                        AppCommand::RunArenaFromConversation {
+                            conversation_id: sent_from,
+                            prompt: sent,
+                            ..
+                        },
+                    ) => conversation_id == sent_from && prompt == sent,
+                    (
+                        ArenaRequest::Retry { session_id },
+                        AppCommand::RetryArenaColumn {
+                            session_id: sent_for,
+                            column_index,
+                            ..
+                        },
+                    ) => session_id == sent_for && columns == [*column_index],
+                    _ => false,
+                };
+                if let Some(command) = self.submitted_arena_command.take_if(is_own) {
+                    self.pending_arena_leave = Some(PendingArenaLeave {
+                        command,
+                        columns,
+                        slots: self.arena_slots.clone(),
+                    });
+                }
+            }
             CoreEvent::ArenaStarted { session } => {
                 // Accepted, so the same text from another window is not this one's any more.
                 self.submitted_arena_prompt
                     .take_if(|sent| *sent == session.prompt);
+                self.submitted_arena_command.take_if(|sent| {
+                    matches!(sent, AppCommand::RunArenaFromConversation { prompt, .. }
+                        if *prompt == session.prompt)
+                });
                 if self.arena_slots.len() != session.columns.len()
                     || self
                         .arena_slots
@@ -6281,16 +6334,10 @@ impl ShaleUiState {
                 column_index,
                 column,
             } => {
-                // The Stop button in the list of every window depends on this.
-                if let Some(row) = self
-                    .arena_history
-                    .sessions
-                    .iter_mut()
-                    .flatten()
-                    .find(|row| row.id == session_id)
-                {
-                    row.is_running = true;
-                }
+                self.submitted_arena_command.take_if(|sent| {
+                    matches!(sent, AppCommand::RetryArenaColumn { session_id: id, column_index: index, .. }
+                        if (*id, *index) == (session_id, column_index))
+                });
                 if let Some(session) = &mut self.arena_session
                     && session.id == session_id
                     && let Some(slot) = session.columns.get_mut(column_index)
@@ -9125,6 +9172,7 @@ impl ShaleUiState {
         self.pending_over_budget_confirm = false;
         self.pending_arena_over_budget_confirm = false;
         self.pending_arena_retry_column = None;
+        self.pending_arena_leave = None;
         self.pending_paid_command = None;
         self.quick_ask.pending_over_budget_confirm = None;
     }
@@ -10146,6 +10194,74 @@ impl ShaleUiState {
             self.invalidate_arena_text_cache();
         }
         true
+    }
+
+    /// The question whether a chat that ran locally may go to hosted Arena columns, if it still
+    /// fits what is on screen. `prompt` is the text in the Arena composer.
+    pub(crate) fn active_arena_leave(&self, prompt: &str) -> Option<&PendingArenaLeave> {
+        self.pending_arena_leave
+            .as_ref()
+            .filter(|pending| match &pending.command {
+                AppCommand::RunArenaFromConversation {
+                    conversation_id,
+                    leaf_id,
+                    prompt: sent,
+                    ..
+                } => {
+                    prompt.trim() == sent
+                        && pending.slots == self.arena_slots
+                        && self.arena_branch_point.as_ref().is_some_and(|point| {
+                            (point.conversation_id, point.leaf_id) == (*conversation_id, *leaf_id)
+                        })
+                }
+                AppCommand::RetryArenaColumn {
+                    session_id,
+                    column_index,
+                    ..
+                } => self.arena_session.as_ref().is_some_and(|session| {
+                    session.id == *session_id
+                        && session
+                            .columns
+                            .get(*column_index)
+                            .is_some_and(|col| !col.status.is_in_progress())
+                }),
+                _ => false,
+            })
+    }
+
+    /// Text of the question in [`Self::active_arena_leave`]. It names every hosted column.
+    pub(crate) fn arena_leave_question(&self, pending: &PendingArenaLeave) -> String {
+        let targets: Vec<(usize, &ArenaTarget)> = match &pending.command {
+            AppCommand::RunArenaFromConversation { targets, .. } => {
+                targets.iter().enumerate().collect()
+            }
+            AppCommand::RetryArenaColumn {
+                column_index,
+                target,
+                ..
+            } => vec![(*column_index, target)],
+            _ => Vec::new(),
+        };
+        let hosted: Vec<String> = targets
+            .into_iter()
+            .filter(|(index, _)| pending.columns.contains(index))
+            .map(|(index, target)| {
+                let card = self
+                    .providers
+                    .iter()
+                    .find(|card| Some(card.id) == target.provider_id);
+                let provider = card.map_or_else(
+                    || target.provider_kind.display_name(),
+                    |card| card.display_name.as_str(),
+                );
+                format!("column {} ({}, {provider})", index + 1, target.model_id)
+            })
+            .collect();
+        format!(
+            "This chat ran on this computer or your local network, so nothing was sent. \
+             Sending it gives the whole chat to a hosted provider: {}. Send anyway?",
+            hosted.join(", ")
+        )
     }
 
     /// Parameters of the conversation that the next Arena runs continue. While it is open, a

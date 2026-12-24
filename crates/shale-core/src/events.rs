@@ -1537,6 +1537,9 @@ pub enum AppCommand {
         session_id: ArenaSessionId,
         column_index: usize,
         target: ArenaTarget,
+        /// The user agreed that a chat that ran locally goes to the hosted `target`, see
+        /// [`CoreEvent::ArenaLeavesDevice`].
+        may_leave_device: bool,
     },
     /// Runs up to 4 models side-by-side on the same prompt.
     ///
@@ -1557,6 +1560,9 @@ pub enum AppCommand {
         prompt: String,
         targets: Vec<ArenaTarget>,
         use_knowledge: bool,
+        /// Hosted columns for which the user agreed that a chat that ran locally goes there, see
+        /// [`CoreEvent::ArenaLeavesDevice`].
+        may_leave_device: Vec<usize>,
     },
     /// Records the user's preferred column in an arena session.
     ///
@@ -2191,6 +2197,18 @@ pub enum TokenMeasurement {
     },
 }
 
+/// Arena request that [`CoreEvent::ArenaLeavesDevice`] asks about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ArenaRequest {
+    /// [`AppCommand::RunArenaFromConversation`] with this prompt.
+    Run {
+        conversation_id: ConversationId,
+        prompt: String,
+    },
+    /// [`AppCommand::RetryArenaColumn`].
+    Retry { session_id: ArenaSessionId },
+}
+
 /// Where a prompt in [`CoreEvent::PromptReturned`] was submitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReturnedPromptSource {
@@ -2392,6 +2410,12 @@ pub enum CoreEvent {
         source: ReturnedPromptSource,
         content: String,
         attachments: Vec<Attachment>,
+    },
+    /// An Arena request was not sent, because its chat ran on this computer or the local network
+    /// and `columns` are hosted. The window that made it asks the user.
+    ArenaLeavesDevice {
+        request: ArenaRequest,
+        columns: Vec<usize>,
     },
     /// A new multi-model arena session has started.
     ArenaStarted { session: Box<ArenaSession> },
