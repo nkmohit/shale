@@ -202,6 +202,11 @@ pub(super) async fn handle_delete_conversation(
     {
         Ok(Ok(_deleted)) => {
             state.invalidate_cached_tree(conversation_id);
+            // Deletions that waited for a compaction were dropped with the chat, so nothing
+            // else would answer them.
+            if let Ok(mut pending) = state.pending_message_deletions.lock() {
+                pending.retain(|&(id, _)| id != conversation_id);
+            }
             state.emit(CoreEvent::ConversationDeleted { conversation_id });
         }
         Ok(Err(err)) => {

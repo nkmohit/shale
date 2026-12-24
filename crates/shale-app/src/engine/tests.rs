@@ -1128,6 +1128,28 @@ async fn a_message_deletion_is_announced_until_it_is_answered() {
 }
 
 #[tokio::test]
+async fn a_message_deletion_dropped_with_its_chat_is_no_longer_pending() {
+    let (state, mut event_rx) = test_engine_state();
+    let (conv_id, _, [_, second]) = seed_two_answers(&state);
+    // A compaction parks the deletion, and deleting the chat drops what is parked.
+    state.announce_message_deletion(conv_id, second);
+    let other = (ConversationId::new(), MessageId::new());
+    state.announce_message_deletion(other.0, other.1);
+
+    super::conversations::handle_delete_conversation(&state, conv_id).await;
+    while event_rx.try_recv().is_ok() {}
+    state.resend_pending_message_deletions();
+    assert_eq!(
+        event_rx.try_recv().expect("the other chat still waits"),
+        CoreEvent::MessageDeletePending {
+            conversation_id: other.0,
+            message_id: other.1,
+        }
+    );
+    assert!(event_rx.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn a_late_model_written_title_never_replaces_a_title_typed_before_a_restart() {
     let (state, _event_rx) = test_engine_state();
     let (conv_id, _, answer, _) = seed_secret_prompt(&state, "New Chat");
