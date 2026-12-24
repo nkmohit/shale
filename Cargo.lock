@@ -1727,6 +1727,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dirs"
+version = "7.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d57d423b3c82e89b9a24ca3091fee61f456a26edbd28d26c65906f4bc1dcd8f"
+dependencies = [
+ "dirs-sys 0.5.0",
+]
+
+[[package]]
 name = "dirs-sys"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7610,7 +7619,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "cpal",
- "dirs 6.0.0",
+ "dirs 7.0.0",
  "embed-resource",
  "flate2",
  "futures",
@@ -7772,7 +7781,7 @@ name = "shale-store"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "dirs 6.0.0",
+ "dirs 7.0.0",
  "flate2",
  "fs4",
  "futures",
@@ -7827,7 +7836,7 @@ version = "3.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32824fab5e16e6c4d86dc1ba84489390419a39f97699852b66480bb87d297ed8"
 dependencies = [
- "dirs 6.0.0",
+ "dirs 5.0.1",
 ]
 
 [[package]]
