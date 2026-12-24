@@ -77,8 +77,9 @@ const PROMPT_VAR_BAR_GAP: f32 = 6.0;
 /// How the parts of the composer share the height they have.
 ///
 /// The toolbar never shrinks. The chips give way first, down to one line, then the text field, then
-/// the template fields. The banners scroll only when they do not fit into the whole column. The text field can only change its height in whole
-/// rows, so the number of rows that fit is worked out from the heights of the last frame.
+/// the template fields. The banners scroll only when they do not fit into the whole column. The
+/// text field can only change its height in whole rows, so the number of rows that fit is worked
+/// out from the heights of the last frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ComposerFit {
     field_rows: usize,
@@ -1509,14 +1510,16 @@ impl ShaleRootView {
                     .border_color(p.warning.opacity(0.35))
                     .items_center()
                     .justify_between()
+                    // In a narrow column the buttons go below the text.
+                    .flex_wrap()
                     .gap(px(8.))
                     .child(
                         div()
-                            .min_w_0()
+                            .flex_1()
+                            .min_w(ui.px(BANNER_TEXT_MIN_WIDTH))
                             .text_size(ui.px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.warning)
-                            .truncate()
                             .child(format!(
                                 "{} does not accept images.",
                                 self.state.model_short_name(&composer_model)
@@ -1524,9 +1527,12 @@ impl ShaleRootView {
                     )
                     .child(
                         h_flex()
+                            .ml_auto()
                             .gap(px(6.))
                             .items_center()
-                            .flex_shrink_0()
+                            .max_w_full()
+                            .flex_wrap()
+                            .justify_end()
                             .child(
                                 Button::new("composer-images-switch-model")
                                     .outline()

@@ -558,7 +558,7 @@ fn render_message_row(
                     h_flex()
                         .id(SharedString::from(format!("msg-telemetry-{ix}")))
                         .test_support()
-                        .aria_label(telemetry_text.clone())
+                        .aria_label(telemetry_text)
                         .text_size(ui.px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .font_family(mono.clone())

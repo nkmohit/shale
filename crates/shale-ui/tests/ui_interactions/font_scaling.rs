@@ -884,10 +884,11 @@ enum LongDraftCase {
     Streaming,
     ManyTemplateFields,
     ManyTemplateFieldsOverBudget,
+    ImagesNotSupported,
 }
 
 impl LongDraftCase {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Plain,
         Self::FolderProposal,
         Self::OverBudget,
@@ -895,6 +896,7 @@ impl LongDraftCase {
         Self::Streaming,
         Self::ManyTemplateFields,
         Self::ManyTemplateFieldsOverBudget,
+        Self::ImagesNotSupported,
     ];
 
     fn edits(self) -> bool {
@@ -940,6 +942,13 @@ impl LongDraftCase {
         if self.has_fields() {
             ids.extend(["prompt-var-insert-btn", "prompt-var-cancel-btn"]);
         }
+        if self == Self::ImagesNotSupported {
+            ids.extend([
+                "composer-images-switch-model",
+                "composer-images-drop",
+                "composer-images-cancel",
+            ]);
+        }
         ids
     }
 }
@@ -962,6 +971,21 @@ fn controls_out_of_view(window: &gpui_kit::Window, ids: &[&'static str]) -> Vec<
             (!inside).then(|| format!("{id} {bounds:?} is not inside {composer:?}"))
         })
         .collect()
+}
+
+/// A hosted model that is known by its name not to accept images.
+const TEXT_ONLY_MODEL: &str = "gpt-3.5-turbo";
+
+fn attached_image() -> shale_core::Attachment {
+    shale_core::Attachment {
+        id: shale_core::AttachmentId::new(),
+        name: "screenshot-of-the-composer.png".into(),
+        mime_type: "image/png".into(),
+        kind: shale_core::AttachmentKind::Image,
+        size_bytes: 8,
+        path: None,
+        data_base64: Some("iVBORw0KGgo=".into()),
+    }
 }
 
 fn dropped_folder() -> shale_core::KnowledgeFolderProposal {
@@ -1027,6 +1051,16 @@ fn check_long_drafts(cx: &mut TestAppContext, cases: &[LongDraftCase]) {
                 } else {
                     Vec::new()
                 };
+                if case == LongDraftCase::ImagesNotSupported {
+                    state.composer_attachments.push(attached_image());
+                    state.select_model(ProviderKind::OpenAi, TEXT_ONLY_MODEL);
+                    state.pending_text_only_images_confirm = true;
+                } else {
+                    state
+                        .composer_attachments
+                        .retain(|attachment| !attachment.has_image_data());
+                    state.select_model(ProviderKind::Anthropic, "claude-sonnet-5-5");
+                }
                 cx.notify();
             });
             let controls = case.controls();
@@ -1148,27 +1182,34 @@ fn tab_scrolls_the_focused_template_field_into_view(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn send_stays_in_view_when_every_banner_is_shown_at_once(cx: &mut TestAppContext) {
     let mut state = crowded_chat_state();
-    state.editing_message_id = state
-        .active_tree
-        .as_ref()
-        .and_then(|tree| tree.conversation().active_leaf);
-    state.pending_over_budget_confirm = true;
-    state.pending_folder_proposals = vec![dropped_folder()];
-    state.failed_sends = (0..4)
+    let chat = state.active_tree.clone();
+    // The first of these returns to the composer below, which must be empty for that. It was
+    // written for another model, and that model does not accept its image.
+    let mut attachments = std::mem::take(&mut state.composer_attachments);
+    attachments.push(attached_image());
+    state.failed_sends = (0..5)
         .map(|request_id| shale_ui::PendingSend {
             request_id,
             content: "A first message that could not be sent".into(),
-            attachments: Vec::new(),
+            attachments: std::mem::take(&mut attachments),
             provider_id: None,
-            provider: ProviderKind::Anthropic,
-            model_id: "claude-sonnet-5-5".into(),
+            provider: ProviderKind::OpenAi,
+            model_id: TEXT_ONLY_MODEL.into(),
             params: shale_core::ModelParams::default(),
             use_knowledge: false,
         })
         .collect();
     let (handle, view, _captured) = mount_window_with_size(cx, state, size(px(900.), px(600.)));
     cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("failed-send-restore-0", cx);
         view.update(cx, |v, cx| {
+            let state = v.state_mut();
+            state.editing_message_id = chat.as_ref().and_then(|c| c.conversation().active_leaf);
+            state.active_tree = chat;
+            state.pending_over_budget_confirm = true;
+            state.pending_text_only_images_confirm = true;
+            state.pending_folder_proposals = vec![dropped_folder()];
             v.set_prose_size_px(20.0, cx);
             v.toggle_inspector(window, cx);
             v.composer_input().clone().update(cx, |input, cx| {
@@ -1179,6 +1220,16 @@ fn send_stays_in_view_when_every_banner_is_shown_at_once(cx: &mut TestAppContext
             view.update(cx, |v, cx| v.set_ui_font_scale(zoom, cx));
             window.render_frame(cx);
             window.render_frame(cx);
+            for banner in [
+                "cancel-edit-branch",
+                "composer-over-budget-confirm",
+                "composer-folder-proposal",
+                "composer-text-only-images-banner",
+                "failed-send-1",
+                "composer-draft-model",
+            ] {
+                assert!(window.try_find(banner).is_some(), "{banner} is not shown");
+            }
             let out_of_view = controls_out_of_view(window, &["composer-send-btn"]);
             assert!(out_of_view.is_empty(), "{zoom}: {out_of_view:?}");
         }

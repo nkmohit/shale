@@ -117,11 +117,14 @@ pub(super) fn scroll_settings_until_visible(
     let elem_id = id.into();
     for _ in 0..16 {
         let snap = window.find(elem_id.clone());
-        if snap.visible() {
+        let pane = window.find("settings-content-pane").bounds();
+        // `visible` is also true for a single visible line of pixels, but a click goes to the
+        // center, which could still be outside the pane.
+        let center = snap.bounds().center();
+        if snap.visible() && center.y > pane.top() && center.y < pane.bottom() {
             return;
         }
-        let pane = window.find("settings-content-pane").bounds();
-        let dy = if snap.bounds().bottom() > pane.bottom() {
+        let dy = if center.y >= pane.bottom() {
             px(-180.)
         } else {
             px(180.)
