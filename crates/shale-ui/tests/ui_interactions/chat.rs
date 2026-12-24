@@ -629,6 +629,52 @@ fn unclosed_math_card_wraps_long_text_at_900x600(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn mermaid_subgraphs_and_composite_states_render_titled_containers(cx: &mut TestAppContext) {
+    let mut state = shale_ui::demo_math_mermaid_state();
+    let conv_id = state.active_tree.as_ref().unwrap().conversation().id;
+    let parent_id = state.active_messages().last().map(|m| m.id);
+    let grouped = shale_core::Message::assistant(
+        conv_id,
+        parent_id,
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "Flow:\n\n```mermaid\nflowchart LR\n subgraph api [API Layer]\n A-->B\n end\n subgraph db [DB]\n C\n end\n api --> db\n```\n\nState:\n\n```mermaid\nstateDiagram-v2\n state Running {\n [*] --> Sub\n }\n state split <<fork>>\n Running --> split\n```",
+        MessageStatus::Complete,
+    );
+    if let Some(tree) = &mut state.active_tree {
+        let _ = tree.insert_message(grouped);
+    }
+
+    let (handle, view, _) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        let scroller = view.read(cx).scroller().clone();
+        scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        window.render_frame(cx);
+
+        let label_of = |window: &mut gpui_kit::Window, id: &'static str| {
+            window.find(id).label().map(|label| label.to_string())
+        };
+        assert_eq!(
+            label_of(window, "mermaid-card-r2-b1").as_deref(),
+            Some("Mermaid flowchart · LR (3 nodes · 2 edges · 2 groups)")
+        );
+        assert_eq!(
+            label_of(window, "mermaid-group-r2-b1-0").as_deref(),
+            Some("API Layer")
+        );
+        assert_eq!(
+            label_of(window, "mermaid-group-r2-b1-1").as_deref(),
+            Some("DB")
+        );
+        assert_eq!(
+            label_of(window, "mermaid-group-r2-b3-0").as_deref(),
+            Some("Running")
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn stopped_message_renders_badge_partial_usage_continue_action_and_never_zero_tps(
     cx: &mut TestAppContext,
 ) {
@@ -1123,6 +1169,58 @@ fn streaming_caret_appears_during_active_streaming_and_clears_on_complete(cx: &m
 }
 
 #[gpui_kit::test]
+fn composer_followup_during_compaction_defers_parent_resolution_to_engine(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    let conv = shale_core::Conversation::new("Compacting Thread");
+    let conv_id = conv.id;
+    let u1 = shale_core::Message::user(conv_id, None, "Long earlier prompt");
+    let a1 = shale_core::Message::assistant(
+        conv_id,
+        Some(u1.id),
+        shale_core::ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "Long earlier reply",
+        shale_core::MessageStatus::Complete,
+    );
+    let tree = shale_core::ConversationTree::from_messages(conv, vec![u1, a1.clone()])
+        .expect("build conversation tree");
+    state.active_tree = Some(tree);
+    state.rebuild_active_path_cache();
+    state.begin_compaction(conv_id);
+
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| {
+            s.set_value("Follow-up sent while compacting", window, cx);
+        });
+        window.render_frame(cx);
+        commands.lock().unwrap().clear();
+
+        window.click("composer-send-btn", cx);
+        let emitted: Vec<AppCommand> = commands.lock().unwrap().drain(..).collect();
+        assert_eq!(emitted.len(), 1);
+        assert!(
+            matches!(
+                &emitted[0],
+                AppCommand::SendMessage {
+                    conversation_id,
+                    parent_id: None,
+                    content,
+                    ..
+                } if *conversation_id == conv_id && content == "Follow-up sent while compacting"
+            ),
+            "ordinary composer follow-ups must defer parent_id (None) to the engine instead of snapshotting pre-compaction leaf {:?}, got {:?}",
+            a1.id,
+            emitted[0]
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn active_citation_eviction_remeasures_both_evicted_and_incoming_scroller_rows(
     cx: &mut TestAppContext,
 ) {
@@ -1453,6 +1551,53 @@ fn message_header_timestamps_render_in_local_timezone_and_preserve_utc(cx: &mut 
         assert!(window.try_find("msg-timestamp-0").is_none());
         assert!(window.try_find("msg-timestamp-1").is_none());
         assert!(window.try_find("msg-timestamp-2").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn long_message_error_wraps_inside_its_banner(cx: &mut TestAppContext) {
+    let conv = Conversation::new("Slow server");
+    let conv_id = conv.id;
+    let mut tree = ConversationTree::new(conv);
+    let user = tree
+        .insert_message(Message::user(conv_id, None, "ping"))
+        .unwrap();
+    let error = "network error: OpenAI-compatible: no response headers within 300s. If the \
+                 server needs longer, raise \"Wait for a model server to respond\" in \
+                 Settings \u{2192} General.";
+    tree.insert_message(Message::assistant(
+        conv_id,
+        Some(user),
+        ProviderKind::OpenAiCompatible,
+        "local-model",
+        "",
+        MessageStatus::Error(error.into()),
+    ))
+    .unwrap();
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(tree);
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings(cx);
+    });
+    let handle = cx.open_window(size(px(1024.), px(700.)), |window, cx| {
+        let view = cx.new(|cx| ShaleRootView::with_state(state, Arc::new(|_| {}), window, cx));
+        Root::new(view, window, cx)
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let banner = window.find(("message-error", 1usize)).bounds();
+        let text = window.find(("message-error-text", 1usize)).bounds();
+        assert!(
+            text.right() <= banner.right(),
+            "error text runs past its banner (text={text:?}, banner={banner:?})"
+        );
+        assert!(
+            text.size.height > px(12.5 * 2.),
+            "a long error should take more than one line: {text:?}"
+        );
     })
     .unwrap();
 }

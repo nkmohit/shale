@@ -656,7 +656,7 @@ impl ShaleRootView {
                     .py(px(12.))
                     .gap(px(6.))
                     .rounded(px(8.))
-                    .bg(p.warning.opacity(0.12))
+                    .bg(p.warning_tint(0.12))
                     .border_1()
                     .border_color(p.warning.opacity(0.45))
                     .items_center()
@@ -673,7 +673,7 @@ impl ShaleRootView {
                                 div()
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.warning)
+                                    .text_color(p.warning_on_tint)
                                     .child("No matching command to run."),
                             ),
                     )
@@ -999,12 +999,12 @@ impl ShaleRootView {
             for (idx, opt) in filtered.iter().enumerate() {
                 let group_key = (opt.provider_id, opt.provider, opt.provider_label.clone());
                 if last_group.as_ref() != Some(&group_key) {
-                    let badge_color = if opt.is_configured {
-                        p.success
+                    let (badge_color, badge_text) = if opt.is_configured {
+                        (p.success, p.success)
                     } else if opt.provider.is_local() {
-                        p.tertiary
+                        (p.tertiary, p.tertiary)
                     } else {
-                        p.warning
+                        (p.warning, p.warning_on_tint)
                     };
                     list = list.child(
                         h_flex()
@@ -1043,7 +1043,7 @@ impl ShaleRootView {
                                     .text_size(px(10.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .font_family(mono.clone())
-                                    .text_color(badge_color)
+                                    .text_color(badge_text)
                                     .whitespace_nowrap()
                                     .child(opt.status_label),
                             ),
@@ -1411,9 +1411,14 @@ impl ShaleRootView {
             .child("Has Code");
 
         let mut results = v_flex().w_full().p(px(8.)).gap(px(6.));
-        if hits.is_empty() {
+        let incomplete_notice = self.state.search_incomplete_notice();
+        if hits.is_empty() && incomplete_notice.is_some() {
+            // The notice stands in for "No matching messages found.", which may be untrue.
+        } else if hits.is_empty() {
             results = results.child(
                 div()
+                    .id("search-no-matches")
+                    .test_support()
                     .py(px(32.))
                     .w_full()
                     .text_center()
@@ -1623,6 +1628,17 @@ impl ShaleRootView {
                             ))
                             .child(code_pill),
                     )
+                    .children(incomplete_notice.map(|notice| {
+                        div()
+                            .id("search-incomplete-notice")
+                            .test_support()
+                            .aria_label(notice.clone())
+                            .px(px(14.))
+                            .py(px(8.))
+                            .text_size(px(12.))
+                            .text_color(p.muted_foreground)
+                            .child(notice)
+                    }))
                     .child(
                         div().max_h(px(400.)).w_full().overflow_hidden().child(
                             v_flex()

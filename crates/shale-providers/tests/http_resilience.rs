@@ -289,7 +289,7 @@ async fn retries_honor_retry_after_ms_http_date_and_clamp_huge_retry_after() {
     let huge_hits = Arc::new(AtomicUsize::new(0));
     let huge_hits_srv = Arc::clone(&huge_hits);
 
-    // 3. Past RFC 9110 HTTP-date Retry-After retries immediately and succeeds.
+    // 3. Past RFC 9110 HTTP-date Retry-After retries after the default backoff and succeeds.
     let date_hits = Arc::new(AtomicUsize::new(0));
     let date_hits_srv = Arc::clone(&date_hits);
 

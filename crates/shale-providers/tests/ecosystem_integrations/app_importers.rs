@@ -1,5 +1,11 @@
 use super::*;
 
+use shale_core::ids::ConversationId;
+use shale_core::provider::ModelParams;
+use shale_core::tree::Message;
+use shale_providers::ChatRequest;
+use tokio_util::sync::CancellationToken;
+
 // ===========================================================================
 // 3. External App Config Importers (Claude Desktop, Cursor, VS Code, Zed, Continue)
 // ===========================================================================
@@ -458,6 +464,62 @@ fn zed_settings_import_rejects_malformed_context_servers_and_unsafe_provider_url
             ),
             "expected Zed rejection for `{raw}`"
         );
+    }
+}
+
+/// Zed documents `api_url` without a version segment. An imported provider must
+/// still send chat to the versioned path, which a model list alone cannot show
+/// because it falls back to the built-in catalog on any error.
+#[tokio::test]
+async fn zed_versionless_api_urls_import_into_providers_that_can_chat() {
+    const ANTHROPIC_SSE: &str = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    const GEMINI_SSE: &str = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}],\"role\":\"model\"},\"finishReason\":\"STOP\"}]}\n\n";
+
+    let sse = |body: &'static str| async move {
+        Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(Body::from(body))
+            .expect("sse response")
+    };
+    let app = Router::new()
+        .route("/v1/messages", post(move || sse(ANTHROPIC_SSE)))
+        .route(
+            "/v1beta/models/gemini-2.5-pro:streamGenerateContent",
+            post(move || sse(GEMINI_SSE)),
+        );
+    let base = spawn_mock(app).await;
+
+    let settings = json!({
+        "language_models": {
+            "anthropic": { "api_url": base },
+            "google": { "api_url": base }
+        }
+    });
+    let imported = import_zed_settings_json(&settings.to_string()).expect("valid zed settings");
+    assert_eq!(imported.provider_models.len(), 2);
+
+    for entry in &imported.provider_models {
+        let model = match entry.provider_kind {
+            ProviderKind::Anthropic => "claude-sonnet-4-5",
+            ProviderKind::Google => "gemini-2.5-pro",
+            other => panic!("unexpected provider kind {other:?}"),
+        };
+        let config = entry.to_provider_config().expect("provider config");
+        let provider =
+            build_provider(&config, Some(SecretKey::new("test-key"))).expect("build provider");
+        let prompt = Message::user(ConversationId::new(), None, "hi");
+        let request = ChatRequest::new(model, vec![prompt], ModelParams::default());
+        if let Err(err) = provider
+            .stream_chat(request, CancellationToken::new())
+            .await
+        {
+            panic!("{:?} chat failed: {err}", entry.provider_kind);
+        }
     }
 }
 

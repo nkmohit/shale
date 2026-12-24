@@ -24,15 +24,16 @@ use crate::convert::{
     next_synthetic_call_id, object_schema, parse_tool_arguments, system_text, tool_replay_state,
     tool_result,
 };
-use crate::error::{ProviderError, redact};
+use crate::error::{ProviderError, redact, truncate_message};
 use crate::http::{
-    BaseUrl, DEFAULT_IDLE_TIMEOUT, HardenedClient, HttpClientPool, ReqCtx, SseDecoder,
-    build_provider_clients, byte_stream, drive_sse, get_json, join_url, send_request,
-    sensitive_header, validate_base_url,
+    DEFAULT_IDLE_TIMEOUT, FallbackUrl, HardenedClient, HttpClientPool, ReqCtx, SseDecoder,
+    StreamRequest, build_provider_clients, drive_sse, join_url, sensitive_header,
+    validate_base_url, with_api_version,
 };
 use crate::sse::SseEvent;
 use crate::traits::{
-    ChatRequest, FinishReason, LlmProvider, PartStream, StreamPart, finish_reason_for_turn,
+    ChatRequest, FinishReason, LlmProvider, PartStream, PromptReuse, StreamPart,
+    finish_reason_for_turn,
 };
 
 /// Anthropic API version header value.
@@ -43,7 +44,8 @@ const MAX_ACTIVE_BLOCKS: usize = 256;
 
 /// Client for the Anthropic Messages API.
 pub struct AnthropicProvider {
-    base_url: BaseUrl,
+    chat_base: FallbackUrl,
+    models_base: FallbackUrl,
     api_key: Option<SecretKey>,
     stream_client: HardenedClient,
     meta_client: HardenedClient,
@@ -54,7 +56,7 @@ pub struct AnthropicProvider {
 impl fmt::Debug for AnthropicProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AnthropicProvider")
-            .field("base_url", &self.base_url.url)
+            .field("base_url", &self.chat_base.current())
             .field("has_api_key", &self.api_key.is_some())
             .field("idle_timeout", &self.idle_timeout)
             .finish()
@@ -115,6 +117,10 @@ impl AnthropicProvider {
         }
         let api_key = api_key.filter(|k| !k.is_empty());
         let base_url = validate_base_url(config.kind, &config.base_url, api_key.is_some())?;
+        // `ANTHROPIC_BASE_URL`, Zed's `api_url`, and most gateways document the
+        // base without `/v1`, but some gateways serve `{base}/messages` directly.
+        let chat_base = FallbackUrl::new(with_api_version(&base_url.url, "v1"), &base_url.url);
+        let models_base = chat_base.for_other_endpoint();
         let bypass_proxy = base_url.bypass_proxy();
         let dns_policy = base_url.dns_policy(config.kind);
         let (stream_client, meta_client) = match (pool, resolver) {
@@ -122,7 +128,8 @@ impl AnthropicProvider {
             (_, resolver) => build_provider_clients(bypass_proxy, None, dns_policy, resolver)?,
         };
         Ok(Self {
-            base_url,
+            chat_base,
+            models_base,
             api_key,
             stream_client,
             meta_client,
@@ -265,11 +272,28 @@ impl AnthropicProvider {
         body.insert("max_tokens".into(), json!(max_tokens));
         body.insert("stream".into(), Value::Bool(true));
 
+        let caching = opts.allow_prompt_caching && req.prompt_reuse != PromptReuse::OneOff;
         if let Some(sys) = system_text(&req.params, &req.messages) {
-            body.insert("system".into(), Value::String(sys));
+            let system = if caching {
+                Value::Array(system_blocks(&sys, req.prompt_reuse))
+            } else {
+                Value::String(sys)
+            };
+            body.insert("system".into(), system);
         }
 
-        let serialized = serialize_messages(req, opts)?;
+        let mut serialized = serialize_messages(req, opts)?;
+        let cache_messages = match req.prompt_reuse {
+            PromptReuse::Conversation => true,
+            PromptReuse::Turn { cache_messages, .. } => cache_messages,
+            PromptReuse::OneOff => false,
+        };
+        if caching
+            && cache_messages
+            && let Some(block) = last_user_content_block(&mut serialized.messages)
+        {
+            mark_cache_breakpoint(block);
+        }
         body.insert("messages".into(), Value::Array(serialized.messages));
 
         let thinking_active = thinking_payload.is_some();
@@ -296,7 +320,7 @@ impl AnthropicProvider {
         }
 
         if !req.tools.is_empty() {
-            let tools: Vec<Value> = req
+            let mut tools: Vec<Value> = req
                 .wire_tools()
                 .map(|(wire_name, spec)| {
                     json!({
@@ -306,6 +330,9 @@ impl AnthropicProvider {
                     })
                 })
                 .collect();
+            if caching && let Some(last_tool) = tools.last_mut() {
+                mark_cache_breakpoint(last_tool);
+            }
             body.insert("tools".into(), Value::Array(tools));
         }
 
@@ -315,6 +342,64 @@ impl AnthropicProvider {
             sent_any_thinking: serialized.sent_any_thinking,
         })
     }
+}
+
+/// Marks `block` as a prompt cache breakpoint with the default 5-minute lifetime.
+///
+/// Anthropic caches the prefix `tools` -> `system` -> `messages` up to each marked
+/// block and accepts at most 4 markers per request. Shale uses three: the last
+/// tool, the system prompt and the last user block. The first two keep their
+/// prefixes reusable when only the later parts change. The last one moves forward
+/// with the conversation, and Anthropic looks back up to 20 blocks from it for the
+/// entry written by the previous request. Prompts below the model's minimum
+/// cacheable length are processed uncached without an error, so no length check is
+/// needed here.
+///
+/// Cache writes cost more than plain input, so callers mark only prefixes that a
+/// later request can repeat (see [`PromptReuse`]).
+fn mark_cache_breakpoint(block: &mut Value) {
+    if let Some(fields) = block.as_object_mut() {
+        fields.insert("cache_control".into(), json!({ "type": "ephemeral" }));
+    }
+}
+
+/// Splits the system prompt `text` into blocks and marks the part that later turns
+/// repeat. Text chosen for this turn only goes into a second, unmarked block, so it
+/// does not invalidate the user's own system prompt.
+fn system_blocks(text: &str, reuse: PromptReuse) -> Vec<Value> {
+    let stable_bytes = match reuse {
+        PromptReuse::Conversation => text.len(),
+        PromptReuse::Turn {
+            stable_system_bytes,
+            ..
+        } => stable_system_bytes,
+        PromptReuse::OneOff => 0,
+    };
+    // An index that does not fit `text` marks nothing instead of panicking.
+    let (stable, turn_only) = text.split_at_checked(stable_bytes).unwrap_or(("", text));
+    let mut blocks = Vec::with_capacity(2);
+    if !stable.trim().is_empty() {
+        let mut block = json!({ "type": "text", "text": stable });
+        mark_cache_breakpoint(&mut block);
+        blocks.push(block);
+    }
+    if !turn_only.trim().is_empty() {
+        blocks.push(json!({ "type": "text", "text": turn_only }));
+    }
+    blocks
+}
+
+/// Last content block of the newest user message. User messages hold only text,
+/// image and `tool_result` blocks, all of which accept `cache_control` (`thinking`
+/// blocks, which do not, occur only in assistant messages).
+fn last_user_content_block(messages: &mut [Value]) -> Option<&mut Value> {
+    messages
+        .iter_mut()
+        .rev()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))?
+        .get_mut("content")?
+        .as_array_mut()?
+        .last_mut()
 }
 
 const fn anthropic_effort_str(effort: shale_core::provider::ReasoningEffort) -> &'static str {
@@ -346,6 +431,7 @@ struct RequestOptions {
     allow_output_config: bool,
     allow_prior_turn_thinking: bool,
     allow_thinking_blocks: bool,
+    allow_prompt_caching: bool,
     max_tokens_override: Option<u32>,
 }
 
@@ -359,6 +445,7 @@ impl Default for RequestOptions {
             allow_output_config: true,
             allow_prior_turn_thinking: true,
             allow_thinking_blocks: true,
+            allow_prompt_caching: true,
             max_tokens_override: None,
         }
     }
@@ -658,15 +745,23 @@ impl LlmProvider for AnthropicProvider {
         let mut after_id: Option<String> = None;
 
         for _ in 0..MAX_MODEL_PAGES {
-            let url = match &after_id {
+            let path = match &after_id {
                 Some(cursor) => format!(
-                    "{}?limit=1000&after_id={}",
-                    join_url(&self.base_url.url, "models"),
+                    "models?limit=1000&after_id={}",
                     url::form_urlencoded::byte_serialize(cursor.as_bytes()).collect::<String>()
                 ),
-                None => format!("{}?limit=1000", join_url(&self.base_url.url, "models")),
+                None => "models?limit=1000".to_owned(),
             };
-            let json = match get_json(|| self.meta_client.get(&url).headers(headers.clone()), &ctx)
+            let json = match self
+                .models_base
+                .get_json(
+                    |base| {
+                        self.meta_client
+                            .get(join_url(base, &path))
+                            .headers(headers.clone())
+                    },
+                    &ctx,
+                )
                 .await
             {
                 Ok(v) => v,
@@ -725,7 +820,6 @@ impl LlmProvider for AnthropicProvider {
         req: ChatRequest,
         cancel: CancellationToken,
     ) -> Result<PartStream, ProviderError> {
-        let url = join_url(&self.base_url.url, "messages");
         let headers = self.build_headers(true)?;
         let ctx = ReqCtx {
             label: self.label(),
@@ -733,7 +827,8 @@ impl LlmProvider for AnthropicProvider {
         };
 
         let mut opts = RequestOptions::default();
-        let resp = loop {
+        let mut attempts = 0;
+        let (resp, body) = loop {
             let built = self.build_request_body(&req, opts)?;
             let sent_thinking = built.body.get("thinking").is_some();
             let sent_display = built
@@ -745,20 +840,23 @@ impl LlmProvider for AnthropicProvider {
             let sent_temp = built.body.get("temperature").is_some();
             let sent_top_p = built.body.get("top_p").is_some();
 
-            match send_request(
-                || {
-                    self.stream_client
-                        .post(&url)
-                        .headers(headers.clone())
-                        .json(&built.body)
-                },
-                &ctx,
-                &cancel,
-                Some(req.response_header_timeout),
-            )
-            .await
+            match self
+                .chat_base
+                .send_request(
+                    |base| {
+                        self.stream_client
+                            .post(join_url(base, "messages"))
+                            .headers(headers.clone())
+                            .json(&built.body)
+                    },
+                    &ctx,
+                    &cancel,
+                    &mut attempts,
+                    Some(req.response_header_timeout),
+                )
+                .await
             {
-                Ok(r) => break r,
+                Ok(r) => break (r, built.body),
                 Err(ProviderError::Http {
                     status: 400,
                     ref message,
@@ -771,10 +869,19 @@ impl LlmProvider for AnthropicProvider {
                     let mut changed = false;
                     let is_block_replay_err = is_thinking_block_replay_error(&lower);
 
+                    // Anthropic-compatible servers may not know `cache_control`; caching is only
+                    // an optimization, so retry without it before giving up anything else.
+                    //
                     // If Anthropic rejects replayed thinking blocks (e.g. prefix/signature
                     // mismatch after system prompt or MCP tool changes between turns), strip
                     // prior-turn thinking blocks first while preserving active-turn thinking.
-                    if sent_display && opts.allow_thinking_display && lower.contains("display") {
+                    if opts.allow_prompt_caching && lower.contains("cache_control") {
+                        opts.allow_prompt_caching = false;
+                        changed = true;
+                    } else if sent_display
+                        && opts.allow_thinking_display
+                        && lower.contains("display")
+                    {
                         opts.allow_thinking_display = false;
                         changed = true;
                     } else if sent_output_config
@@ -859,25 +966,45 @@ impl LlmProvider for AnthropicProvider {
             }
         };
 
-        let bytes = byte_stream(resp, self.label(), self.api_key.clone());
-        let decoder = AnthropicSseDecoder::new(self.api_key.clone());
+        let request = StreamRequest {
+            client: self.stream_client.clone(),
+            // The form of the base URL that answered, since redirects are off.
+            url: resp.url().to_string(),
+            headers,
+            body,
+            label: self.label(),
+            secret: self.api_key.clone(),
+            attempts,
+            header_timeout: req.response_header_timeout,
+        };
+        let secret = self.api_key.clone();
         Ok(drive_sse(
-            bytes,
-            decoder,
+            resp,
+            request,
+            move || AnthropicSseDecoder::new(secret.clone()),
             cancel,
             self.idle_timeout,
-            self.label(),
         ))
     }
 
     async fn health_check(&self) -> Result<bool, ProviderError> {
         let headers = self.build_headers(false)?;
-        let url = format!("{}?limit=1", join_url(&self.base_url.url, "models"));
         let ctx = ReqCtx {
             label: self.label(),
             secret: self.api_key.as_ref(),
         };
-        match get_json(|| self.meta_client.get(&url).headers(headers.clone()), &ctx).await {
+        let result = self
+            .models_base
+            .get_json(
+                |base| {
+                    self.meta_client
+                        .get(join_url(base, "models?limit=1"))
+                        .headers(headers.clone())
+                },
+                &ctx,
+            )
+            .await;
+        match result {
             Ok(_) => Ok(true),
             Err(ProviderError::Network(_)) => Ok(false),
             Err(e) => Err(e),
@@ -963,6 +1090,7 @@ struct AnthropicSseDecoder {
     saw_usage: bool,
     stop_reason: Option<FinishReason>,
     saw_message_stop: bool,
+    saw_output: bool,
 }
 
 impl AnthropicSseDecoder {
@@ -981,6 +1109,7 @@ impl AnthropicSseDecoder {
             saw_usage: false,
             stop_reason: None,
             saw_message_stop: false,
+            saw_output: false,
         }
     }
 
@@ -1104,6 +1233,12 @@ impl SseDecoder for AnthropicSseDecoder {
             .and_then(Value::as_str)
             .or(event.event.as_deref())
             .unwrap_or("");
+
+        // `message_start` reports a placeholder `output_tokens` before anything is
+        // generated, so output begins with the first content block.
+        if event_type.starts_with("content_block") || event_type == "message_delta" {
+            self.saw_output = true;
+        }
 
         match event_type {
             "ping" => {}
@@ -1338,7 +1473,7 @@ impl SseDecoder for AnthropicSseDecoder {
                     .and_then(|o| o.get("message"))
                     .and_then(Value::as_str)
                     .unwrap_or("Anthropic stream error");
-                let clean = redact(err_msg, self.secret.as_ref());
+                let clean = truncate_message(&redact(err_msg, self.secret.as_ref()));
                 return Err(match err_type {
                     "authentication_error" | "permission_error" => ProviderError::Auth {
                         message: format!("Anthropic: {clean}"),
@@ -1384,12 +1519,34 @@ impl SseDecoder for AnthropicSseDecoder {
             ))
         }
     }
+
+    fn saw_output(&self) -> bool {
+        self.saw_output
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use shale_core::{ConversationId, ModelParams, ProviderConfig};
+
+    #[test]
+    fn versionless_base_urls_resolve_to_v1() {
+        for base in [
+            "https://api.anthropic.com",
+            "https://api.anthropic.com/",
+            "https://api.anthropic.com/v1",
+        ] {
+            let mut cfg = ProviderConfig::for_kind(ProviderKind::Anthropic);
+            cfg.base_url = base.into();
+            let provider = AnthropicProvider::new(&cfg, None).expect("build anthropic provider");
+            assert_eq!(
+                provider.chat_base.current(),
+                "https://api.anthropic.com/v1",
+                "base {base}"
+            );
+        }
+    }
 
     #[test]
     fn compacted_system_summary_is_preserved_in_anthropic_request() {
@@ -1411,7 +1568,9 @@ mod tests {
         let built = provider
             .build_request_body(&req, RequestOptions::default())
             .expect("build request body");
-        let system = built.body["system"].as_str().expect("system string");
+        let system = built.body["system"][0]["text"]
+            .as_str()
+            .expect("system text block");
         assert!(
             system.contains("You are a concise Rust architect."),
             "base system prompt missing: {system}"
