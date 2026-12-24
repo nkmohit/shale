@@ -60,9 +60,9 @@ Shale connects directly from your machine to cloud APIs and local inference runt
 - **Configuration**: Open **Settings → Providers → OpenRouter** and add your key, or set `OPENROUTER_API_KEY`.
 - **Model & Pricing Sync**: Fetches the full catalog from `GET https://openrouter.ai/api/v1/models` off the UI thread, converting OpenRouter's per-token USD strings into Shale's per-million `ModelPricing`.
 - **Cost tracking**: Costs are estimated from the token counts the API reports. Each reply (chat, Quick Ask, Arena) is priced at the rate that the synced list has for its model when the request is made. That rate is stored with the reply and never changes later. The message, the inspector, **Usage & Cost** and the monthly budget all use it.
-  - A model without a price in the synced list, such as `openrouter/auto` or an ID with a routing suffix like `:nitro`, is shown as "cost unknown". `:free` models cost `$0`.
+  - A model without a price in the synced list, such as `openrouter/auto` or an ID with a routing suffix like `:nitro`, is shown as "cost unknown". So is a model that also bills each request, such as `google/lyria-4`. `:free` models cost `$0`.
   - The list is not kept over a restart. Until you press **Models** on the provider card again, replies are priced from the built-in table (`default_model_pricing`), and the cost of a model missing there is unknown. The same applies to replies from older versions.
-  - Only token prices count. Fees per request, per image or per web search are not included. Shale does not request or read OpenRouter's `usage.cost`, so the amount OpenRouter bills can differ from the estimate.
+  - Only the listed base price per token counts. Fees per image or per web search, prices that depend on the time of day, and a second price step for long prompts are not included. Shale does not request or read OpenRouter's `usage.cost`, so the amount OpenRouter bills can differ from the estimate.
 - **Keep-Alives & Attribution**: Gracefully ignores `: OPENROUTER PROCESSING` SSE comments and sends `HTTP-Referer: https://github.com/nkmohit/shale` and `X-Title: Shale`.
 
 ---

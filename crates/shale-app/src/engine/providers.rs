@@ -150,13 +150,23 @@ pub(super) async fn handle_save_provider_config(
             config.id = matched.id;
         }
         store.upsert_provider_config(&config)?;
+        let has_moved = existing
+            .iter()
+            .any(|c| c.id == config.id && c.effective_base_url() != config.effective_base_url());
         // The form keeps an existing key without showing it. If the keychain
         // rejected that key earlier, it must be written now or reported.
-        Ok::<_, shale_store::StoreError>(secrets.persist_session_change(&config.keychain_account))
+        let kept_key = secrets.persist_session_change(&config.keychain_account);
+        Ok::<_, shale_store::StoreError>((kept_key, has_moved.then_some(config.id)))
     })
     .await
     {
-        Ok(Ok(kept_key)) => {
+        Ok(Ok((kept_key, moved_id))) => {
+            // The list belongs to the old address, and replies would store its prices.
+            if let Some(id) = moved_id
+                && let Ok(mut by_id) = state.model_catalog_by_provider.lock()
+            {
+                by_id.remove(&id);
+            }
             state.invalidate_provider_cache();
             state.emit_providers_updated().await;
             match kept_key {

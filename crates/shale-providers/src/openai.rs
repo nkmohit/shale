@@ -1163,6 +1163,9 @@ fn parse_openrouter_models(json: &Value) -> Vec<ModelInfo> {
 }
 
 /// Converts OpenRouter per-token USD pricing strings into per-million-token [`ModelPricing`].
+///
+/// Returns `None` for a model that also bills each request, because its token rates alone,
+/// which can be zero, would show a cost that is too low.
 fn parse_openrouter_pricing(pricing: Option<&Value>) -> Option<ModelPricing> {
     let obj = pricing?.as_object()?;
     let parse_per_million = |field: &str| -> Option<f64> {
@@ -1177,6 +1180,9 @@ fn parse_openrouter_pricing(pricing: Option<&Value>) -> Option<ModelPricing> {
         }
         Some(per_token * 1_000_000.0)
     };
+    if parse_per_million("request").is_some_and(|fee| fee > 0.0) {
+        return None;
+    }
     let input = parse_per_million("prompt")?;
     let output = parse_per_million("completion")?;
     let cached = parse_per_million("input_cache_read");
@@ -1412,6 +1418,20 @@ mod tests {
                 "OpenRouter must allow inline <think> for {model}"
             );
         }
+    }
+
+    #[test]
+    fn openrouter_models_that_bill_each_request_have_no_known_price() {
+        let price = |request: Value| {
+            let pricing =
+                serde_json::json!({ "prompt": "0", "completion": "0", "request": request });
+            parse_openrouter_pricing(Some(&pricing))
+        };
+        // As `google/lyria-4` is listed: no price per token, $0.10 per request.
+        assert_eq!(price("0.1".into()), None);
+        assert_eq!(price(0.04.into()), None);
+        assert_eq!(price("0".into()), Some(ModelPricing::free()));
+        assert_eq!(price(Value::Null), Some(ModelPricing::free()));
     }
 
     #[test]
