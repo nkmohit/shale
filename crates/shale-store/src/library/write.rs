@@ -10,7 +10,7 @@ use shale_core::ConversationId;
 use shale_core::library::LibraryCounts;
 
 use crate::error::{StoreError, StoreResult};
-use crate::export::redact_private_details;
+use crate::export::{PortableConversation, redact_private_details};
 use crate::importers::quoted_title;
 use crate::repo::{
     is_damaged_row, is_local_chat_tx, load_conversation_without_params, readable_start,
@@ -18,7 +18,7 @@ use crate::repo::{
 };
 
 use super::format::{
-    ChatSize, Header, LIBRARY_FORMAT, LIBRARY_VERSION, LibraryChat, LibraryProvider, LibraryServer,
+    ChatSize, Header, LIBRARY_FORMAT, LIBRARY_VERSION, LibraryProvider, LibraryServer,
     LibrarySettings, Record, SetupSize, check_line,
 };
 use super::portable::{
@@ -165,14 +165,10 @@ fn write_chat(conn: &Connection, writer: &mut LibraryWriter<'_>, id: &str) -> St
     let id: ConversationId = id
         .parse()
         .map_err(|err| StoreError::corrupt("conversation id", err))?;
-    // The binding can name a server in the user's network, and the parameters hold the system
-    // prompt.
-    let mut conversation = load_conversation_without_params(conn, id)?;
-    conversation.model_binding = None;
-    writer.write(&Record::Chat(LibraryChat {
-        conversation,
-        local_only: is_local_chat_tx(conn, id)?,
-    }))?;
+    writer.write(&Record::Chat(PortableConversation::new(
+        load_conversation_without_params(conn, id)?,
+        is_local_chat_tx(conn, id)?,
+    )))?;
     let mut size = ChatSize::default();
     visit_messages(conn, id, |message| {
         let message = redact_private_details(&message).into_owned();

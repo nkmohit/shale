@@ -311,6 +311,81 @@ fn messages_added_to_a_chat_of_the_user_count_as_imported() {
     assert_eq!((again.messages_merged, again.skipped), (0, 1));
 }
 
+fn params_of(store: &Store, id: ConversationId) -> Option<shale_core::ModelParams> {
+    store.get_conversation(id).unwrap().model_params
+}
+
+/// Otherwise a private chat goes to the hosted default model after an import.
+#[test]
+fn a_chat_that_must_stay_local_stays_local_after_an_import() {
+    let only_local = shale_core::ModelParams {
+        local_only: true,
+        ..shale_core::ModelParams::default()
+    };
+    let (mut tree, reply) = two_turn_tree();
+    let id = tree.conversation().id.to_foreign();
+    tree.conversation_mut().model_params = Some(shale_core::ModelParams {
+        temperature: Some(0.25),
+        system_prompt: Some("private prompt".into()),
+        local_only: true,
+        ..shale_core::ModelParams::default()
+    });
+    let json = export_conversation_json(&tree).unwrap();
+    assert!(!json.contains("private prompt") && !json.contains("0.25"));
+    let store = mem_store();
+    import(&store, &json);
+    assert_eq!(params_of(&store, id), Some(only_local.clone()));
+
+    // A fork of the imported chat and another export keep it as well.
+    let imported = store.load_tree(id).unwrap();
+    let fork = imported.fork_from(reply.to_foreign(), "Fork").unwrap();
+    assert_eq!(fork.conversation().model_params, Some(only_local.clone()));
+    let other = mem_store();
+    import(&other, &export_conversation_json(&imported).unwrap());
+    assert_eq!(params_of(&other, id), Some(only_local));
+
+    // A file of an older version does not have the field.
+    let mut older: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let removed = older["conversation"]
+        .as_object_mut()
+        .unwrap()
+        .remove("local_only");
+    assert_eq!(removed, Some(true.into()));
+    let store = mem_store();
+    import(&store, &older.to_string());
+    assert_eq!(params_of(&store, id), None);
+}
+
+#[test]
+fn an_import_adds_the_local_mark_with_new_messages_and_never_removes_it() {
+    let params = |local_only| shale_core::ModelParams {
+        local_only,
+        temperature: Some(0.25),
+        ..shale_core::ModelParams::default()
+    };
+    let (mut tree, reply) = two_turn_tree();
+    let id = tree.conversation().id;
+    tree.conversation_mut().model_params = Some(params(false));
+    let store = mem_store();
+    store.save_tree(&tree).unwrap();
+    let import_as = |tree: &mut ConversationTree, local_only| {
+        tree.conversation_mut().model_params = Some(params(local_only));
+        let report = import(&store, &export_conversation_json(tree).unwrap());
+        let mut warnings = report.warnings.iter();
+        warnings.any(|warning| warning.contains("may only be sent to this computer"))
+    };
+
+    // Nothing new comes in, so the choice made here stays.
+    assert!(!import_as(&mut tree, true));
+    assert_eq!(params_of(&store, id), Some(params(false)));
+    let question = add_message(&mut tree, Some(reply), "private", 3);
+    assert!(import_as(&mut tree, true));
+    assert_eq!(params_of(&store, id), Some(params(true)));
+    add_message(&mut tree, Some(question), "more", 4);
+    assert!(!import_as(&mut tree, false));
+    assert_eq!(params_of(&store, id), Some(params(true)));
+}
+
 #[test]
 fn refused_entry_of_an_array_is_named() {
     let (good, _) = two_turn_tree();
