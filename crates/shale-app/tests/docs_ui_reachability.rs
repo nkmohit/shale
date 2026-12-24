@@ -21,6 +21,33 @@ fn read_text(path: &Path) -> String {
         .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()))
 }
 
+/// Returns the source of the view `name`: `<name>.rs`, all Rust files below the folder `<name>/`, or both.
+fn read_view_sources(root: &Path, name: &str) -> String {
+    let views = root.join("crates/shale-ui/src/views");
+    let mut files = Vec::new();
+    let single_file = views.join(name).with_extension("rs");
+    if single_file.is_file() {
+        files.push(single_file);
+    }
+    let mut folders = vec![views.join(name)];
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.expect("readable directory entry").path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                files.push(path);
+            }
+        }
+    }
+    assert!(!files.is_empty(), "no source files for the view `{name}`");
+    files.sort();
+    files.iter().map(|file| read_text(file)).collect()
+}
+
 #[test]
 fn documented_importers_and_knowledge_have_ui_and_engine_wiring() {
     let root = workspace_root();
@@ -70,10 +97,10 @@ fn documented_importers_and_knowledge_have_ui_and_engine_wiring() {
     }
 
     // Verify the corresponding UI entry points exist in shale-ui.
-    let settings_rs = read_text(&root.join("crates/shale-ui/src/views/settings.rs"));
-    let inspector_rs = read_text(&root.join("crates/shale-ui/src/views/inspector.rs"));
-    let composer_rs = read_text(&root.join("crates/shale-ui/src/views/composer.rs"));
-    let empty_state_rs = read_text(&root.join("crates/shale-ui/src/views/empty_state.rs"));
+    let settings_rs = read_view_sources(&root, "settings");
+    let inspector_rs = read_view_sources(&root, "inspector");
+    let composer_rs = read_view_sources(&root, "composer");
+    let empty_state_rs = read_view_sources(&root, "empty_state");
 
     for id in [
         "settings-knowledge-card",
@@ -89,21 +116,21 @@ fn documented_importers_and_knowledge_have_ui_and_engine_wiring() {
     ] {
         assert!(
             settings_rs.contains(id),
-            "expected UI control `{id}` in crates/shale-ui/src/views/settings.rs"
+            "expected UI control `{id}` in the sources of the settings view"
         );
     }
 
     assert!(
         inspector_rs.contains("inspector-knowledge-reindex-"),
-        "expected Inspector knowledge controls in crates/shale-ui/src/views/inspector.rs"
+        "expected Inspector knowledge controls in the sources of the inspector view"
     );
     assert!(
         composer_rs.contains("composer-knowledge-toggle"),
-        "expected Composer RAG toggle in crates/shale-ui/src/views/composer.rs"
+        "expected Composer RAG toggle in the sources of the composer view"
     );
     assert!(
         empty_state_rs.contains("empty-card-import"),
-        "expected Empty State import quick card in crates/shale-ui/src/views/empty_state.rs"
+        "expected Empty State import quick card in the sources of the empty_state view"
     );
 
     // Verify shale-app engine handles all corresponding AppCommand variants.
