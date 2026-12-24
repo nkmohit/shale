@@ -6,7 +6,7 @@ use rusqlite::OptionalExtension;
 use shale_core::{ConversationId, ConversationTree, Message, MessageId};
 
 use crate::error::StoreResult;
-use crate::export::redact_attachment_sources;
+use crate::export::redact_private_details;
 use crate::repo::{
     conversation_exists_tx, insert_conversation_tx, insert_message_without_spend_tx,
 };
@@ -79,7 +79,7 @@ pub(super) fn persist_tree_tx(
         // The file may come from another person or computer, or hold spend that
         // this ledger kept when the chat was deleted, so it never adds spend.
         // Exports written by older versions contain local paths and secret URLs.
-        insert_message_without_spend_tx(tx, &redact_attachment_sources(msg))?;
+        insert_message_without_spend_tx(tx, &redact_private_details(msg))?;
     }
 
     report.conversations_imported += 1;

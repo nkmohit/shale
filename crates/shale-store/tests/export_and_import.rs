@@ -4,7 +4,7 @@ use chrono::{Duration, TimeZone, Utc};
 use serde_json::json;
 use shale_core::{
     Attachment, AttachmentId, AttachmentKind, Conversation, ConversationTree, Message,
-    MessageStatus, ProviderKind, Role, TokenUsage,
+    MessageStatus, ProviderKind, Role, TokenUsage, ToolCallRecord,
 };
 use shale_store::export::parse_conversation_json;
 use shale_store::import_chatgpt::import_chatgpt_export_with_progress;
@@ -165,6 +165,23 @@ fn exports_leave_out_local_attachment_paths_and_url_secrets() {
     let parsed = parse_conversation_json(&json).unwrap();
     assert_eq!(parsed.get(expected.id), Some(&expected));
     assert_eq!(export_conversation_json(&parsed).unwrap(), json);
+}
+
+#[test]
+fn json_export_leaves_out_the_search_service_of_a_tool_call() {
+    let conv = Conversation::new("Web search");
+    let mut message = Message::user(conv.id, None, "Search");
+    let mut call = ToolCallRecord::pending("shale_web", "web_search", json!({"query": "news"}));
+    call.destination = Some("SearXNG (search.home.example)".into());
+    message.tool_calls.push(call);
+    let id = message.id;
+    let tree = ConversationTree::from_messages(conv, vec![message]).unwrap();
+
+    let json = export_conversation_json(&tree).unwrap();
+    assert!(!json.contains("search.home.example"), "{json}");
+    let parsed = parse_conversation_json(&json).unwrap();
+    let call = &parsed.get(id).unwrap().tool_calls[0];
+    assert_eq!(call.arguments, json!({"query": "news"}));
 }
 
 #[test]

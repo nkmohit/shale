@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use shale_app::{EngineConfig, ShaleEngine};
 use shale_core::{
-    AppCommand, CoreError, CoreEvent, CoreResult, McpServerConfig, McpTransport, NotificationLevel,
-    ProviderConfig, ProviderKind, SecretKey, SecretStore,
+    AppCommand, CoreError, CoreEvent, CoreResult, McpServerConfig, McpServerStatus, McpTransport,
+    NotificationLevel, ProviderConfig, ProviderKind, SecretKey, SecretStore, WebSearchBackend,
+    late_keychain_note,
 };
 use shale_store::secrets::DeferredSecretStore;
 use shale_store::{MemorySecretStore, Store, StoreError};
@@ -96,6 +97,12 @@ async fn late_keychain_probe_reloads_provider_and_mcp_credentials() {
         keychain
             .set(&provider.keychain_account, &SecretKey::new("sk-saved"))
             .unwrap();
+        keychain
+            .set(
+                WebSearchBackend::Brave.keychain_account().unwrap(),
+                &SecretKey::new("brave-saved"),
+            )
+            .unwrap();
     }
 
     // In this session the probe answers only after its timeout.
@@ -150,6 +157,14 @@ async fn late_keychain_probe_reloads_provider_and_mcp_credentials() {
     })
     .await;
     recv_until(&mut events, |event| is_configured(event) == Some(true)).await;
+    recv_until(&mut events, |event| {
+        matches!(
+            event,
+            CoreEvent::WebSearchKeysUpdated { configured }
+                if configured.contains(&WebSearchBackend::Brave)
+        )
+    })
+    .await;
     tokio::time::timeout(TEST_DEADLINE, async {
         loop {
             let request = mcp_requests.recv().await.expect("endpoint is running");
@@ -342,6 +357,302 @@ async fn saving_again_reports_success_only_once_the_keychain_has_the_secret() {
             );
         }
     }
+
+    handle.shutdown_and_wait().await;
+}
+
+fn mcp_server(url: &str, headers: &[(&str, &str)]) -> McpServerConfig {
+    McpServerConfig {
+        id: "docs".to_owned(),
+        name: "Docs".to_owned(),
+        transport: McpTransport::Http {
+            url: url.to_owned(),
+            headers: headers
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect(),
+        },
+        enabled: false,
+        tool_timeout_secs: None,
+    }
+}
+
+/// Issue #367: the save notice says "session only" exactly when a secret of the
+/// server is held in memory, wherever in the form that secret was entered.
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_save_notice_says_when_a_secret_is_held_for_this_session_only() {
+    let secrets = DeferredSecretStore::volatile("no keychain") as Arc<dyn SecretStore>;
+    let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).unwrap());
+    let (handle, mut events) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        EngineConfig {
+            auto_detect_local: false,
+            ..EngineConfig::default()
+        },
+    );
+
+    let plain = "http://127.0.0.1:9/mcp";
+    let saved = "MCP Server Saved";
+    let session_only = "MCP Server Saved (Session Only)";
+    for (case, config, expected) in [
+        ("no secret", mcp_server(plain, &[]), saved),
+        (
+            "blank value that this session never held",
+            mcp_server(plain, &[("X-Token", "")]),
+            saved,
+        ),
+        (
+            "typed header",
+            mcp_server(plain, &[("X-Token", "typed-token")]),
+            session_only,
+        ),
+        (
+            "blank value that keeps the typed header",
+            mcp_server(plain, &[("X-Token", "")]),
+            session_only,
+        ),
+        ("header removed", mcp_server(plain, &[]), saved),
+        (
+            "secret in the URL",
+            mcp_server("http://127.0.0.1:9/mcp?api_key=typed-query", &[]),
+            session_only,
+        ),
+    ] {
+        handle.send(AppCommand::SaveMcpServer { config }).unwrap();
+        let (level, title, message) =
+            next_notification(&mut events, &[saved, session_only, "MCP Save Failed"]).await;
+        assert_eq!(title, expected, "{case}");
+        assert_eq!(message.contains("lost on restart"), title == session_only);
+        assert_eq!(level == NotificationLevel::Warning, title == session_only);
+        assert!(!message.contains("typed-"), "{message}");
+    }
+
+    handle.shutdown_and_wait().await;
+}
+
+/// After a rejected save the settings list must show what is stored. Otherwise the
+/// next edit offers to keep a secret that was never saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn rejected_mcp_save_restores_the_stored_servers_and_asks_for_the_secret_again() {
+    let keychain = Arc::new(RejectingKeychain::default());
+    let secrets = Arc::clone(&keychain) as Arc<dyn SecretStore>;
+    let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).unwrap());
+    let (handle, mut events) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        EngineConfig {
+            auto_detect_local: false,
+            ..EngineConfig::default()
+        },
+    );
+
+    // The stored server has no header yet.
+    handle
+        .send(AppCommand::SaveMcpServer {
+            config: mcp_server("http://127.0.0.1:9/mcp", &[]),
+        })
+        .unwrap();
+    next_notification(&mut events, &["MCP Server Saved"]).await;
+
+    keychain.rejecting.store(true, Ordering::SeqCst);
+    handle
+        .send(AppCommand::SaveMcpServer {
+            config: mcp_server("http://127.0.0.1:9/mcp", &[("X-Token", "typed-token")]),
+        })
+        .unwrap();
+    let mut listed_servers = None;
+    let failure = recv_until(&mut events, |event| {
+        if let CoreEvent::McpServersUpdated { servers, .. } = event {
+            listed_servers = Some(servers.clone());
+        }
+        matches!(event, CoreEvent::Notification { title, .. } if title == "MCP Save Failed")
+    })
+    .await;
+    assert_eq!(
+        listed_servers,
+        Some(vec![(
+            mcp_server("http://127.0.0.1:9/mcp", &[]),
+            McpServerStatus::Disconnected
+        )])
+    );
+    let CoreEvent::Notification { message, .. } = failure else {
+        unreachable!("recv_until matched a notification");
+    };
+    assert!(message.contains("including any secret values"), "{message}");
+    assert!(!message.contains("typed-token"), "{message}");
+
+    handle.shutdown_and_wait().await;
+}
+
+/// Issue #367: a notice that calls a key "session only" must also say that the key
+/// replaces the stored one if the keychain answers late, because it does.
+#[tokio::test(flavor = "multi_thread")]
+async fn session_only_notices_announce_that_a_late_keychain_gets_the_changes() {
+    let account = "provider:late-replace-367";
+    let mcp_account = "mcp:docs:header:X-Token";
+    let keychain = Arc::new(MemorySecretStore::new());
+    for account in [account, mcp_account] {
+        keychain.set(account, &SecretKey::new("old")).unwrap();
+    }
+    let (answer, probe) = std_mpsc::channel::<()>();
+    let probed_keychain = Arc::clone(&keychain);
+    let deferred = DeferredSecretStore::from_probe_fn(Duration::from_millis(20), move || {
+        probe.recv().expect("test answers the probe");
+        Ok(probed_keychain as Arc<dyn SecretStore>)
+    });
+    let startup_warning = deferred.wait_status().warning_message().unwrap();
+    assert!(
+        startup_warning.contains("will replace what is stored there"),
+        "{startup_warning}"
+    );
+
+    let secrets = Arc::clone(&deferred) as Arc<dyn SecretStore>;
+    let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).unwrap());
+    let (handle, mut events) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        EngineConfig {
+            auto_detect_local: false,
+            ..EngineConfig::default()
+        },
+    );
+    handle.follow_secret_store(&deferred);
+
+    let save_key = |key: &str| AppCommand::SaveApiKey {
+        provider_id: None,
+        provider: ProviderKind::OpenAi,
+        account: account.to_owned(),
+        api_key: SecretKey::new(key),
+    };
+    let key_titles = [
+        "API Key Saved",
+        "API Key Saved (Session Only)",
+        "Keychain Error",
+    ];
+    handle.send(save_key("typed")).unwrap();
+    let key_notice = next_notification(&mut events, &key_titles).await;
+    handle
+        .send(AppCommand::SaveMcpServer {
+            config: mcp_server("http://127.0.0.1:9/mcp", &[("X-Token", "typed")]),
+        })
+        .unwrap();
+    let mcp_notice = next_notification(
+        &mut events,
+        &["MCP Server Saved", "MCP Server Saved (Session Only)"],
+    )
+    .await;
+    for (level, title, message) in [key_notice, mcp_notice] {
+        assert_eq!(level, NotificationLevel::Warning);
+        assert!(title.ends_with("(Session Only)"), "{title}");
+        assert!(message.contains("lost on restart"), "{message}");
+        assert!(message.contains(late_keychain_note!()), "{message}");
+        assert!(!message.contains("typed"), "{message}");
+    }
+    assert_eq!(keychain.get(account).unwrap().unwrap().expose(), "old");
+
+    answer.send(()).unwrap();
+    next_notification(&mut events, &["OS Keychain Connected"]).await;
+    for account in [account, mcp_account] {
+        assert_eq!(keychain.get(account).unwrap().unwrap().expose(), "typed");
+    }
+
+    // From now on a save is persistent, and the notice says so.
+    handle.send(save_key("typed again")).unwrap();
+    let (level, title, _) = next_notification(&mut events, &key_titles).await;
+    assert_eq!(
+        (level, title.as_str()),
+        (NotificationLevel::Success, "API Key Saved")
+    );
+    assert_eq!(
+        keychain.get(account).unwrap().unwrap().expose(),
+        "typed again"
+    );
+
+    handle.shutdown_and_wait().await;
+}
+
+/// Settings changes its lists before the keychain has answered, so a refusal must
+/// bring back what is really stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_keychain_changes_send_the_stored_state_again() {
+    let keychain = Arc::new(RejectingKeychain::default());
+    let secrets = Arc::clone(&keychain) as Arc<dyn SecretStore>;
+    let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).unwrap());
+    let mut provider = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    provider.display_name = "Refused Provider".to_owned();
+    provider.base_url = "http://127.0.0.1:9/v1".to_owned();
+    provider.keychain_account = "provider:refused-367".to_owned();
+    store.upsert_provider_config(&provider).unwrap();
+    let (handle, mut events) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        EngineConfig {
+            auto_detect_local: false,
+            ..EngineConfig::default()
+        },
+    );
+    let config = mcp_server("http://127.0.0.1:9/mcp", &[("X-Token", "saved-token")]);
+    handle
+        .send(AppCommand::SaveMcpServer {
+            config: config.clone(),
+        })
+        .unwrap();
+    next_notification(&mut events, &["MCP Server Saved"]).await;
+
+    // A refused removal keeps the server listed.
+    keychain.rejecting.store(true, Ordering::SeqCst);
+    handle
+        .send(AppCommand::DeleteMcpServer {
+            server_id: config.id.clone(),
+        })
+        .unwrap();
+    let mut listed = None;
+    recv_until(&mut events, |event| {
+        if let CoreEvent::McpServersUpdated { servers, .. } = event {
+            listed = Some(
+                servers
+                    .iter()
+                    .map(|(c, _)| c.id.clone())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        matches!(event, CoreEvent::Notification { title, .. } if title == "MCP Delete Failed")
+    })
+    .await;
+    assert_eq!(listed, Some(vec![config.id]));
+
+    // A refused key does not leave the provider shown as configured.
+    handle
+        .send(AppCommand::SaveApiKey {
+            provider_id: Some(provider.id),
+            provider: provider.kind,
+            account: provider.keychain_account.clone(),
+            api_key: SecretKey::new("sk-refused"),
+        })
+        .unwrap();
+    let mut configured = None;
+    let failure = recv_until(&mut events, |event| {
+        if let CoreEvent::ProvidersUpdated {
+            configured_provider_ids,
+            ..
+        } = event
+        {
+            configured = Some(configured_provider_ids.contains(&provider.id));
+        }
+        matches!(event, CoreEvent::Notification { title, .. } if title == "Keychain Error")
+    })
+    .await;
+    assert_eq!(configured, Some(false));
+    let CoreEvent::Notification { message, .. } = failure else {
+        unreachable!("recv_until matched a notification");
+    };
+    assert!(message.contains("Enter the key again"), "{message}");
+    assert!(!message.contains("sk-refused"), "{message}");
 
     handle.shutdown_and_wait().await;
 }

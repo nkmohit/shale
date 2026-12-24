@@ -11,15 +11,15 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, ClickEvent, Context, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, Styled as _, Window, div, prelude::*, px, relative,
+    AnyElement, ClickEvent, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, SharedString, Styled as _, Window, div, prelude::*, px, relative,
 };
 use shale_core::usage_by_day::{CostKnowledge, UsageTotals};
 use shale_core::{
-    AppCommand, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat, GlobalHotkeyState,
-    McpServerStatus, McpTransport, NotificationLevel, PromptCategory, PromptImportMode,
-    ProviderKind, ReasoningEffort, SecretKey, ShaleThemeTokens, ThemeAppearance, UpdateCheckStatus,
-    builtin_presets, discover_template_variables,
+    AppCommand, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat, ExternalAppKind,
+    GlobalHotkeyState, McpServerStatus, McpTransport, NotificationLevel, PromptCategory,
+    PromptImportMode, ProviderKind, ReasoningEffort, SecretKey, ShaleThemeTokens, ThemeAppearance,
+    UpdateCheckStatus, builtin_presets, discover_template_variables,
 };
 
 use crate::state::{
@@ -31,10 +31,7 @@ use crate::theme::{
     core_rgba_to_hsla, format_cost, format_number, format_usd, kbd_chip, platform_shortcut,
     provider_dot, provider_dot_color, tabular_mono_features,
 };
-use crate::views::{
-    McpExternalImportSource, McpFormTransport, REASONING_LEVEL_HINT, ShaleRootView,
-    keyed_focus_handle,
-};
+use crate::views::{McpFormTransport, REASONING_LEVEL_HINT, ShaleRootView, keyed_focus_handle};
 
 impl ShaleRootView {
     pub(crate) fn render_settings(
@@ -493,12 +490,20 @@ impl ShaleRootView {
                 let key_input = self.provider_key_inputs.get(&provider_id).cloned();
                 let url_input = self.provider_url_inputs.get(&provider_id).cloned();
                 let cfg_clone = cfg.clone();
-                let id_slug = if kind == ProviderKind::OpenAiCompatible {
+                // An import can add a second provider of a built-in kind. Its ids must differ from
+                // those of the first one, because GPUI keeps the pressed state of a button per id
+                // and a shared one swallows the clicks on the later card.
+                let is_additional_card = kind == ProviderKind::OpenAiCompatible
+                    || providers[..card_idx].iter().any(|other| other.kind == kind);
+                let id_slug = if is_additional_card {
                     format!("{}-{card_idx}", cfg.display_name)
                 } else {
                     kind.display_name().to_owned()
                 };
-                let can_delete_provider = kind == ProviderKind::OpenAiCompatible;
+                let uses_default_key_slot = ShaleUiState::uses_default_key_slot(cfg);
+                // Shown whenever it is not the known address of the provider, so that the user
+                // can see where a key typed into this card will be sent.
+                let shows_base_url = kind.is_local() || cfg.base_url != kind.default_base_url();
 
                 let card = v_flex()
                     .id(SharedString::from(format!("provider-card-{id_slug}")))
@@ -556,11 +561,7 @@ impl ShaleRootView {
                             ),
                     )
                     .when(kind.requires_api_key(), |this| {
-                        let key_storage_label = if self.state.secret_store_volatile {
-                            "Session only (volatile memory)"
-                        } else {
-                            "Stored in OS Keychain"
-                        };
+                        let key_storage_label = self.state.provider_key_storage_label();
                         this.child(
                             v_flex()
                                 .gap(px(5.))
@@ -605,7 +606,7 @@ impl ShaleRootView {
                         )
                     })
                     .when(
-                        kind.is_local() || kind == ProviderKind::OpenAiCompatible,
+                        shows_base_url || kind == ProviderKind::OpenAiCompatible,
                         |this| {
                             this.child(
                                 v_flex()
@@ -689,16 +690,8 @@ impl ShaleRootView {
                                                 cfg.display_name
                                             ))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.state
-                                                    .configured_provider_ids
-                                                    .retain(|id| *id != provider_id);
-                                                if kind != ProviderKind::OpenAiCompatible {
-                                                    this.state
-                                                        .configured_keys
-                                                        .retain(|k| *k != kind);
-                                                }
-                                                this.state.sync_quick_ask_model();
-                                                this.state.sync_default_arena_slots();
+                                                // The keychain can refuse, so the card shows
+                                                // the key until the engine reports the result.
                                                 this.emit_command(AppCommand::DeleteApiKey {
                                                     provider_id: Some(provider_id),
                                                     provider: kind,
@@ -708,7 +701,7 @@ impl ShaleRootView {
                                             })),
                                         )
                                     })
-                                    .when(can_delete_provider, |el| {
+                                    .when(is_additional_card, |el| {
                                         let slug = id_slug.clone();
                                         el.child(
                                             Button::new(SharedString::from(format!(
@@ -765,7 +758,9 @@ impl ShaleRootView {
                                                         .configured_provider_ids
                                                         .push(provider_id);
                                                 }
-                                                if !this.state.configured_keys.contains(&kind) {
+                                                if uses_default_key_slot
+                                                    && !this.state.configured_keys.contains(&kind)
+                                                {
                                                     this.state.configured_keys.push(kind);
                                                 }
                                             }
@@ -802,14 +797,29 @@ impl ShaleRootView {
             rows = rows.child(row);
         }
 
+        let providers_subtitle = self.state.providers_settings_subtitle();
         v_flex()
             .w_full()
             .gap(px(16.))
-            .child(settings_page_heading(
-                "Providers",
-                "API keys live exclusively in your OS keychain and are never stored in the database.",
-                p,
-            ))
+            .child(
+                v_flex()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.foreground)
+                            .child("Providers"),
+                    )
+                    .child(secret_storage_text(
+                        "settings-providers-subtitle",
+                        providers_subtitle,
+                        px(12.5),
+                        p.muted_foreground,
+                        self.state.secret_store_volatile,
+                        p,
+                    )),
+            )
             .child(discovery_card)
             .child(
                 v_flex()
@@ -954,7 +964,7 @@ impl ShaleRootView {
                 let tool_count = match status {
                     McpServerStatus::Connected { tool_count } => format!("{tool_count} tools"),
                     McpServerStatus::Connecting => "connecting".into(),
-                    McpServerStatus::Error(err) => err.clone(),
+                    McpServerStatus::Error(_) => "error".into(),
                     McpServerStatus::Disconnected => "disconnected".into(),
                 };
                 let server_id = cfg.id.clone();
@@ -1104,6 +1114,23 @@ impl ShaleRootView {
                                 ),
                         ),
                 );
+                // On its own line, because the reason and the advice are too
+                // long to share a row with the controls.
+                if let McpServerStatus::Error(reason) = status {
+                    list = list.child(
+                        div()
+                            .id(("settings-mcp-error", idx))
+                            .test_support()
+                            .w_full()
+                            .pl(px(31.)) // Lines up with the server's name.
+                            .pr(px(14.))
+                            .pb(px(10.))
+                            .when(row_is_editing, |this| this.bg(p.elevated))
+                            .text_size(px(11.5))
+                            .text_color(p.muted_foreground)
+                            .child(reason.clone()),
+                    );
+                }
             }
 
             list.into_any_element()
@@ -1123,11 +1150,7 @@ impl ShaleRootView {
             McpFormTransport::Stdio => "Add variable",
             McpFormTransport::Http => "Add header",
         };
-        let secrets_help = if is_editing {
-            "Values are masked and never written to SQLite. Leave a value blank to keep its existing secret; remove a row to delete it."
-        } else {
-            "Values are masked and stored in the OS keychain (or session memory if keychain is unavailable); never written to SQLite."
-        };
+        let secrets_help = self.state.mcp_secrets_help(self.mcp_secrets_form());
 
         let mut secret_rows_col = v_flex()
             .id("settings-mcp-secrets-list")
@@ -1345,12 +1368,14 @@ impl ShaleRootView {
                             ),
                     )
                     .child(secret_rows_col)
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(p.tertiary)
-                            .child(secrets_help),
-                    ),
+                    .child(secret_storage_text(
+                        "settings-mcp-secrets-help",
+                        secrets_help,
+                        px(11.),
+                        p.tertiary,
+                        self.state.secret_store_volatile,
+                        p,
+                    )),
             )
             .child(
                 h_flex()
@@ -1391,6 +1416,7 @@ impl ShaleRootView {
 
         // 3. Direct Import from Claude Desktop / Cursor / VS Code / Zed
         let last_ext = self.state.last_external_config_import.clone();
+        let mcp_import_desc = self.state.mcp_import_description();
         let import_card = v_flex()
             .id("settings-mcp-import-card")
             .test_support()
@@ -1412,12 +1438,14 @@ impl ShaleRootView {
                             .text_color(p.foreground)
                             .child("Import from Claude Desktop, Cursor, VS Code, or Zed"),
                     )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(p.muted_foreground)
-                            .child("Import existing MCP server definitions in one click. Extracted API keys and env secrets are isolated in the OS keychain."),
-                    ),
+                    .child(secret_storage_text(
+                        "settings-mcp-import-desc",
+                        mcp_import_desc,
+                        px(12.),
+                        p.muted_foreground,
+                        self.state.secret_store_volatile,
+                        p,
+                    )),
             )
             .child(
                 h_flex()
@@ -1431,8 +1459,8 @@ impl ShaleRootView {
                             .icon(IconName::FolderOpen)
                             .label("Claude Desktop")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.import_mcp_from_external_source(
-                                    McpExternalImportSource::ClaudeDesktop,
+                                this.import_mcp_from_external_app(
+                                    ExternalAppKind::ClaudeDesktop,
                                     cx,
                                 );
                             })),
@@ -1444,10 +1472,7 @@ impl ShaleRootView {
                             .icon(IconName::FolderOpen)
                             .label("Cursor")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.import_mcp_from_external_source(
-                                    McpExternalImportSource::Cursor,
-                                    cx,
-                                );
+                                this.import_mcp_from_external_app(ExternalAppKind::Cursor, cx);
                             })),
                     )
                     .child(
@@ -1457,10 +1482,7 @@ impl ShaleRootView {
                             .icon(IconName::FolderOpen)
                             .label("VS Code")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.import_mcp_from_external_source(
-                                    McpExternalImportSource::VsCode,
-                                    cx,
-                                );
+                                this.import_mcp_from_external_app(ExternalAppKind::VsCode, cx);
                             })),
                     )
                     .child(
@@ -1470,10 +1492,7 @@ impl ShaleRootView {
                             .icon(IconName::FolderOpen)
                             .label("Zed")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.import_mcp_from_external_source(
-                                    McpExternalImportSource::Zed,
-                                    cx,
-                                );
+                                this.import_mcp_from_external_app(ExternalAppKind::Zed, cx);
                             })),
                     ),
             )
@@ -1536,6 +1555,7 @@ impl ShaleRootView {
                 "Connect local stdio or remote HTTP tool servers. Every tool call asks your permission before running.",
                 p,
             ))
+            .child(self.render_web_search_settings_card(cx))
             .child(servers_section)
             .child(add_card)
             .child(import_card)
@@ -4922,13 +4942,13 @@ impl ShaleRootView {
                                             .test_support()
                                             .aria_label(
                                                 update_status.clone().unwrap_or_else(|| {
-                                                    "100% local".into()
+                                                    "No update check run".into()
                                                 }),
                                             )
                                             .text_size(px(12.))
                                             .text_color(status_color)
                                             .child(update_status.unwrap_or_else(|| {
-                                                "100% local · Zero background telemetry or automatic update pings."
+                                                "No background telemetry or automatic update checks."
                                                     .into()
                                             })),
                                     ),
@@ -5456,12 +5476,14 @@ impl ShaleRootView {
                     .text_color(p.foreground)
                     .child("Import External IDE / App Config"),
             )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(p.muted_foreground)
-                    .child("Import MCP servers and provider definitions from existing AI tools."),
-            )
+            .child(secret_storage_text(
+                "settings-external-config-desc",
+                self.state.data_external_config_description(),
+                px(12.),
+                p.muted_foreground,
+                self.state.secret_store_volatile,
+                p,
+            ))
             .child(format_pills(&[
                 "Claude Desktop",
                 "Cursor",
@@ -5642,7 +5664,7 @@ impl ShaleRootView {
             .gap(px(16.))
             .child(settings_page_heading(
                 "Data & Portability",
-                "100% local · Zero telemetry. Index local docs, migrate from 8 chat formats & 5 IDE configs, and export safely.",
+                "Stored on this computer · Zero telemetry. Index local docs, migrate from 8 chat formats & 5 IDE configs, and export safely.",
                 p,
             ))
             .child(knowledge_card)
@@ -5661,6 +5683,44 @@ fn theme_tile_id(name: &str) -> &'static str {
         "Rosé Pine Dawn" => "theme-tile-rose-pine-dawn",
         _ => "theme-tile-custom",
     }
+}
+
+/// Sentence about where secrets are kept, with a warning icon while they are
+/// kept for this session only. The text keeps its normal color, because the
+/// warning color is too faint for small text in light themes.
+fn secret_storage_text(
+    id: &'static str,
+    text: &'static str,
+    size: Pixels,
+    color: Hsla,
+    session_only: bool,
+    p: ShalePalette,
+) -> impl IntoElement {
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .gap(px(6.))
+        .items_start()
+        .when(session_only, |this| {
+            this.child(
+                Icon::new(IconName::TriangleAlert)
+                    .xsmall()
+                    .mt(px(2.))
+                    .flex_shrink_0()
+                    .text_color(p.warning),
+            )
+        })
+        .child(
+            div()
+                .id(id)
+                .test_support()
+                .aria_label(text)
+                .flex_1()
+                .min_w_0()
+                .text_size(size)
+                .text_color(color)
+                .child(text),
+        )
 }
 
 fn settings_page_heading(
