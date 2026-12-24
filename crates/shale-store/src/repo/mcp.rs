@@ -6,8 +6,8 @@ use std::sync::PoisonError;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use shale_core::mcp::{MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, REDACTED_PLACEHOLDER};
 use shale_core::mcp_credentials::{
-    arg_placeholder, credentials_kept_for_other_server, first_unresolved_arg, mask_args,
-    mask_url_path, placeholder_arg_index, url_origin, url_path_is_masked,
+    arg_placeholder, credentials_kept_for_other_server, first_unresolved_arg, is_same_origin,
+    mask_args, mask_url_path, placeholder_arg_index, url_path_is_masked,
 };
 use shale_core::{
     CoreError, McpServerConfig, McpTransport, SecretKey, SecretStore, SecretTransaction,
@@ -112,7 +112,7 @@ fn fits_marker(text: &str, value: &str) -> bool {
 }
 
 /// Account of a header or query with the row text `stored`. It has an id only if
-/// it was entered for a new host while the keychain was out of reach.
+/// it was entered when the server got a new host.
 fn scoped_account(plain: String, stored: &str) -> String {
     match marker_id(stored) {
         Some(id) => format!("{plain}:{id}"),
@@ -346,19 +346,21 @@ fn strip_transport(
         McpTransport::Http { url, headers } => {
             let (safe_url, query_secret) = validate_and_strip_mcp_http_url(url)?;
             let (base, _) = split_query(&safe_url);
+            // The entry with the plain name can hold the value for the old host: if
+            // the keychain is out of reach now, or if another process that saves
+            // the server at the same moment puts it back. So a value entered for a
+            // new host gets an entry of its own.
+            let is_new_host = match previous {
+                Some(McpTransport::Http { url, .. }) => !is_same_origin(split_query(url).0, base),
+                Some(McpTransport::Stdio { .. }) => true,
+                None => false,
+            };
             let previous = match previous {
                 Some(McpTransport::Http { url, headers }) => Some((split_query(url), headers)),
                 _ => None,
             };
-            // The keychain may still hold the value for the old host under this
-            // name. If it is out of reach, that entry cannot be replaced, so a
-            // new value gets a name of its own.
-            let is_new_host = previous
-                .as_ref()
-                .is_some_and(|((stored, _), _)| url_origin(stored) != url_origin(base));
-            let needs_own_account = is_new_host && !persistent;
             let row_text = |value: &str, stored: Option<&str>| {
-                if needs_own_account && !value.is_empty() {
+                if is_new_host && !value.is_empty() {
                     return new_marker().0;
                 }
                 stored

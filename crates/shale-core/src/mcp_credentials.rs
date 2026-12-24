@@ -14,6 +14,8 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+use url::Url;
+
 use crate::mcp::{McpTransport, REDACTED_PLACEHOLDER, strip_redacted_query};
 
 const ARG_PLACEHOLDER_PREFIX: &str = "[REDACTED:";
@@ -164,41 +166,40 @@ pub fn url_path_is_masked(url: &str) -> bool {
     url[url_path_range(url)].contains(REDACTED_PLACEHOLDER)
 }
 
-/// Scheme, host and port of `url` in a form that can be compared. A default port
-/// is the same as none.
+/// Whether two endpoint URLs have the same scheme, host and port.
+///
+/// They are read by the parser that the HTTP transport uses, so that this cannot
+/// differ from where the request goes. A URL that it rejects is only the same as
+/// the identical text.
 #[must_use]
-pub fn url_origin(url: &str) -> String {
-    let url = url.trim();
-    let authority_start = url.find("://").map_or(0, |pos| pos + 3);
-    let end = url[authority_start..]
-        .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '\\' | '"' | '\''))
-        .map_or(url.len(), |len| authority_start + len);
-    let origin = url[..end].to_ascii_lowercase();
-    let is_scheme = |schemes: [&str; 2]| schemes.contains(&&origin[..authority_start]);
-    let default_port = if is_scheme(["https://", "wss://"]) {
-        ":443"
-    } else if is_scheme(["http://", "ws://"]) {
-        ":80"
-    } else {
-        return origin;
-    };
-    match origin.strip_suffix(default_port) {
-        Some(without_port) => without_port.to_owned(),
-        None => origin,
-    }
+pub fn is_same_origin(left: &str, right: &str) -> bool {
+    let (left, right) = (left.trim(), right.trim());
+    left == right
+        || matches!(
+            (Url::parse(left), Url::parse(right)),
+            (Ok(left), Ok(right)) if left.origin() == right.origin()
+        )
 }
 
-/// Whether `next` reaches another recipient than `previous`: another scheme,
-/// host or port, or for a local server another command, package or address.
+/// Returns `url` without its query and fragment if the query is the marker of a
+/// saved one, which saving the URL would keep.
+#[must_use]
+pub fn without_saved_query(url: &str) -> Option<&str> {
+    let url = url.trim();
+    strip_redacted_query(url.split('#').next().unwrap_or(url))
+}
+
+/// Whether `next` may reach another recipient than `previous`: another scheme,
+/// host or port, or for a local server another command or argument.
 ///
-/// Everything in the arguments that may name one of these counts, because only
-/// the server knows what its arguments mean. This asks too often rather than too
-/// rarely. Credentials, flags and package versions do not count.
+/// Only the server knows what its arguments mean, so each of them counts unless
+/// it surely names no address, see `launch_targets`. This asks too often rather
+/// than too rarely.
 #[must_use]
 pub fn is_other_server(previous: &McpTransport, next: &McpTransport) -> bool {
     match (previous, next) {
         (McpTransport::Http { url: old, .. }, McpTransport::Http { url: new, .. }) => {
-            url_origin(old) != url_origin(new)
+            !is_same_origin(old, new)
         }
         (
             McpTransport::Stdio {
@@ -235,7 +236,7 @@ pub fn credentials_kept_for_other_server(
             if url_path_is_masked(url) {
                 kept.push("the credential in the path of the URL".to_owned());
             }
-            if strip_redacted_query(url.split('#').next().unwrap_or(url)).is_some() {
+            if without_saved_query(url).is_some() {
                 kept.push("the query of the URL".to_owned());
             }
             kept
@@ -264,127 +265,104 @@ fn blank_saved_names(
         .collect()
 }
 
-/// The parts of a command line that may name the program, package or address.
+/// Options and variables whose value is a plain word that names no address.
+const WORD_OPTIONS: &[&str] = &["log-level", "loglevel", "log-format"];
+/// Switches without a value that only change output or skip a question.
+const PLAIN_SWITCHES: &[&str] = &["-y", "--yes", "-v", "--verbose", "-q", "--quiet"];
+
+/// The arguments that may say what runs or where it connects, in masked form.
+///
+/// That is every argument except [`PLAIN_SWITCHES`], options with a value that
+/// [names no address](names_no_address), credentials that fill a whole argument,
+/// and the version of the package that a package runner starts.
+/// `docs/MCP.md` lists the same exceptions.
 fn launch_targets(command: &str, args: &[String]) -> Vec<String> {
     let program = command.rsplit(['/', '\\']).next().unwrap_or(command);
     let program = program.split('.').next().unwrap_or(program);
-    // Here the first plain argument names what runs, so later paths are data.
-    // Elsewhere a path can be the script itself.
-    let runs_packages = ["npx", "uvx", "bunx", "pnpx", "docker", "podman"]
+    let mut runs_package = ["npx", "uvx", "bunx", "pnpx"]
         .iter()
         .any(|name| program.eq_ignore_ascii_case(name));
-    let mut has_plain = false;
-    let mut targets = Vec::new();
-    for arg in mask_args(args) {
+    let masked: Vec<String> = mask_args(args)
+        .into_iter()
         // Moving an argument renumbers its placeholder and changes nothing else.
-        let arg = match placeholder_arg_index(&arg) {
+        .map(|arg| match placeholder_arg_index(&arg) {
             Some(index) => arg.replace(&arg_placeholder(index), REDACTED_PLACEHOLDER),
             None => arg,
-        };
-        let is_flag = arg.starts_with('-');
-        if arg.contains("://") {
-            if arg.contains(char::is_whitespace) {
-                targets.push(arg);
-            } else {
-                push_addresses(&arg, &mut targets);
-            }
-        } else if let Some((name, value)) = arg.split_once('=')
-            && is_name(name)
-        {
-            let is_connection_string = !is_flag && value.contains([' ', ';']);
-            if is_connection_string || is_target_name(name) {
-                targets.push(arg);
-            }
-        } else if !is_flag && !arg.contains(REDACTED_PLACEHOLDER) {
-            if !(runs_packages && has_plain && is_local_path(&arg)) {
-                targets.push(without_version(&arg).to_owned());
-            }
-            has_plain = true;
+        })
+        .collect();
+    let mut targets = Vec::new();
+    let mut rest = masked.iter().map(String::as_str).peekable();
+    while let Some(arg) = rest.next() {
+        if arg == REDACTED_PLACEHOLDER || PLAIN_SWITCHES.contains(&arg) {
+            continue;
         }
+        let is_flag = arg.starts_with('-');
+        if let Some((name, value)) = arg.split_once('=') {
+            if names_no_address(name, value) {
+                continue;
+            }
+        } else if is_flag && rest.next_if(|value| names_no_address(arg, value)).is_some() {
+            continue;
+        }
+        // The first plain argument of a package runner is the package.
+        let is_package = !is_flag && std::mem::take(&mut runs_package);
+        targets.push(
+            if is_package {
+                without_version(arg)
+            } else {
+                arg
+            }
+            .to_owned(),
+        );
     }
     targets
 }
 
-/// Adds where each URL in `arg` points. A package is named by its path as well.
-fn push_addresses(arg: &str, targets: &mut Vec<String>) {
-    let mut cursor = 0;
-    while let Some(found) = arg[cursor..].find("://") {
-        let start = cursor + found + 3;
-        let end = arg[start..]
-            .find("://")
-            .map_or(arg.len(), |len| start + len);
-        let rest = &arg[start..end];
-        let scheme = scheme_before(&arg[..start - 3]);
-        let authority_len = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
-        let host_start = rest[..authority_len].rfind('@').map_or(0, |pos| pos + 1);
-        let is_package = scheme.starts_with("git+") || is_package_url(rest);
-        let len = if is_package {
-            rest.find(['?', '#']).unwrap_or(rest.len())
-        } else {
-            authority_len
-        };
-        let address = format!("{scheme}://{}", &rest[host_start..len]);
-        targets.push(if is_package {
-            address
-        } else {
-            url_origin(&address)
-        });
-        cursor = end;
+/// `true` if `value`, given for the option or variable `name`, surely is no
+/// address.
+fn names_no_address(name: &str, value: &str) -> bool {
+    if !is_name(name) {
+        return false;
     }
-}
-
-/// `true` for an option or variable whose value says what runs or where it
-/// connects.
-fn is_target_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    [
-        "host",
-        "hostname",
-        "server",
-        "url",
-        "uri",
-        "endpoint",
-        "address",
-        "addr",
-        "port",
-        "proxy",
-        "registry",
-        "index",
-        "from",
-        "with",
-        "package",
-        "image",
-        "module",
-        "directory",
-        "project",
-        "prefix",
-    ]
-    .iter()
-    .any(|suffix| lower.ends_with(suffix))
-}
-
-fn is_local_path(arg: &str) -> bool {
-    arg.starts_with(['/', '~', '.', '\\']) || arg.get(1..3) == Some(":\\")
+    let name = name
+        .trim_start_matches('-')
+        .to_ascii_lowercase()
+        .replace('_', "-");
+    if value == REDACTED_PLACEHOLDER {
+        return is_secret_name(&name);
+    }
+    // A port is part of an address, and `-p` often stands for one. A longer
+    // number can be an IPv4 address (`2130706433` is `127.0.0.1`).
+    let is_number = (1..=7).contains(&value.len())
+        && value.bytes().all(|b| b.is_ascii_digit())
+        && name.len() > 1
+        && !name.ends_with("port");
+    is_number
+        || matches!(value, "true" | "false")
+        || (WORD_OPTIONS.contains(&name.as_str())
+            && value.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 /// `package@1.2.3` and `package==1.2.3` without the version, which does not
-/// change whose package it is. `user@host` stays as it is.
-fn without_version(arg: &str) -> &str {
-    if let Some((name, _)) = arg.split_once("==") {
-        return name;
-    }
-    match arg.rsplit_once('@') {
+/// change whose package it is.
+fn without_version(package: &str) -> &str {
+    let is_version = |text: &str| {
+        text.split('.')
+            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let split = package
+        .split_once("==")
+        .or_else(|| package.rsplit_once('@'));
+    match split {
         Some((name, version))
             if !name.is_empty()
-                && (version == "latest"
-                    || (version.split('.').count() == 3
-                        && version
-                            .split('.')
-                            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))) =>
+                // In a URL, the text after `@` can be the host.
+                && !name.contains("://")
+                && (version == "latest" || is_version(version)) =>
         {
             name
         }
-        _ => arg,
+        _ => package,
     }
 }
 
@@ -1139,6 +1117,7 @@ mod tests {
         let old = http("https://h.example/s/[REDACTED]/mcp?[REDACTED]");
         for same in [
             "https://H.example:443/s/[REDACTED]/mcp?[REDACTED]",
+            " https://h.example/s/[REDACTED]/mcp?[REDACTED] ",
             "https://h.example/other",
         ] {
             let kept = credentials_kept_for_other_server(&old, &http(same));
@@ -1148,6 +1127,10 @@ mod tests {
             "https://other.example/s/[REDACTED]/mcp?[REDACTED]#x",
             "http://h.example/s/[REDACTED]/mcp?[REDACTED]",
             "https://h.example:8443/s/[REDACTED]/mcp?[REDACTED]",
+            "https://other.example/s/[REDACTED]/mcp?[REDACTED] ",
+            // The parser takes a quote as part of the host, and `\` as `/`.
+            "https://h.example'.other.example/s/[REDACTED]/mcp?[REDACTED]",
+            "https://other.example\\.h.example/s/[REDACTED]/mcp?[REDACTED]",
         ] {
             let kept = credentials_kept_for_other_server(&old, &http(other));
             assert_eq!(kept.len(), 3, "{other}: {kept:?}");
@@ -1210,22 +1193,65 @@ mod tests {
                 &["srv", "host=b password=fake-two"],
             ),
             (&["srv", "pg://u:p/w@a/x"], &["srv", "pg://u:p/w@b/x"]),
+            (
+                &["srv", "--domain=old.example"],
+                &["srv", "--domain=new.example"],
+            ),
+            (&["srv", "--tenant=a"], &["srv", "--tenant=b"]),
+            (
+                &["node", "--import=/a.js", "/x.js"],
+                &["node", "--import=/b.js", "/x.js"],
+            ),
+            (
+                &["srv", "Data Source=old;Password=fake-one"],
+                &["srv", "Data Source=new;Password=fake-two"],
+            ),
+            (
+                &["srv", r#"{"host": "a", "token": "fake-one"}"#],
+                &["srv", r#"{"host": "b", "token": "fake-two"}"#],
+            ),
+            (&["srv", "-hold.example"], &["srv", "-hnew.example"]),
+            (&["npx", "tsx", "/a.js"], &["npx", "tsx", "/b.js"]),
+            (
+                &["srv", "--proxy=https://p/?to=a"],
+                &["srv", "--proxy=https://p/?to=b"],
+            ),
+            // Not a version, a log level or a mere number.
+            (&["ssh", "me@10.0.1"], &["ssh", "me@10.0.2"]),
+            (&["npx", "pkg", "me@10.0.1"], &["npx", "pkg", "me@10.0.2"]),
+            (
+                &["srv", "--log-level=info"],
+                &["srv", "--log-level=new.example"],
+            ),
+            (&["srv", "--port=1"], &["srv", "--port=2"]),
+            (&["srv", "-p", "1"], &["srv", "-p", "2"]),
+            (&["srv", "db", "1"], &["srv", "db", "2"]),
+            (&["srv", "--host=2130706433"], &["srv", "--host=2130706434"]),
         ] {
             assert_eq!(kept(old, new), ["API_KEY"], "{new:?}");
         }
         for (old, new) in [
             (
                 &["npx", "pkg@1.2.3", "/a"][..],
-                &["npx", "-y", "pkg@1.3.0", "/b"][..],
+                &["npx", "-y", "pkg@1.3.0", "/a"][..],
             ),
             (&["uvx", "pkg==1.0"], &["uvx", "pkg==2.0"]),
             (
                 &["srv", "pg://[REDACTED:0]@db/x"],
-                &["srv", "-v", "pg://u:fake@db/y"],
+                &["srv", "-v", "pg://u:fake@db/x"],
             ),
             (
                 &["srv", "--token", "fake-one"],
                 &["srv", "--token", "fake-two"],
+            ),
+            (
+                &["srv", "--log-level", "info", "--timeout=5", "--tls=true"],
+                &["srv", "--timeout", "60", "--log-level=debug", "--tls=false"],
+            ),
+            // Removing or moving a credential leaves the rest of the line alone.
+            (
+                &["srv", "--token", "fake", "--api-key=fake", "x"],
+                &["srv", "x", "--token", "fake"],
             ),
         ] {
             assert!(kept(old, new).is_empty(), "{new:?}");

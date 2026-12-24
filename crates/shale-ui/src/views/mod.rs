@@ -33,10 +33,9 @@ use gpui_kit::{
     ListAlignment, ListOffset, ListState, ParentElement as _, Pixels, Render, ScrollHandle,
     Styled as _, Subscription, Task, WeakFocusHandle, Window, div, point, prelude::*, px,
 };
-use shale_core::mcp::strip_redacted_query;
 use shale_core::mcp_credentials::{
     credentials_kept_for_other_server, first_unresolved_arg, is_other_server,
-    renumber_arg_placeholders, url_path_is_masked,
+    renumber_arg_placeholders, url_path_is_masked, without_saved_query,
 };
 use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
@@ -3191,9 +3190,12 @@ impl ShaleRootView {
             kept.extend(renamed_secrets.iter().cloned());
         }
         if !kept.is_empty() {
+            let mut query_note = "";
             if let McpTransport::Http { url, .. } = &transport
-                && let Some(base) = strip_redacted_query(url.split('#').next().unwrap_or(url))
+                && let Some(base) = without_saved_query(url)
             {
+                // Without it, saving the old address again deletes the saved query.
+                query_note = " The hidden query was removed from the URL field, so enter it again too if you go back to the old address.";
                 let base = base.to_owned();
                 self.new_mcp_cmd_input
                     .update(cx, |input, cx| input.set_value(base, window, cx));
@@ -3203,7 +3205,7 @@ impl ShaleRootView {
                 NotificationLevel::Warning,
                 "Enter the credentials again",
                 format!(
-                    "Nothing was saved. Credentials saved for one server are not used for another, because that would hand them to a different recipient. Enter these again if the new server needs them, or remove them: {}. Cancel to keep the server as it was.",
+                    "Nothing was saved. Credentials saved for one server are not used for another, because that would hand them to a different recipient. Enter these again if the new server needs them, or remove them: {}.{query_note} Cancel to keep the server as it was.",
                     kept.join(", ")
                 ),
             );

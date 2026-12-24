@@ -436,7 +436,7 @@ fn credentials_of_the_old_host_are_not_used_for_a_host_entered_without_the_keych
 #[test]
 fn saved_credentials_are_refused_for_another_server() {
     let secrets = Arc::new(FakeKeychain::default());
-    let store = Store::open_in_memory(secrets).unwrap();
+    let store = Store::open_in_memory(secrets.clone()).unwrap();
     let remote = |url: &str, header: &str| {
         server(
             "hook",
@@ -462,6 +462,7 @@ fn saved_credentials_are_refused_for_another_server() {
 
     for kept in [
         remote("https://new.example/mcp?[REDACTED]", "new-header"),
+        remote("https://new.example/mcp?[REDACTED] ", "new-header"),
         remote("https://new.example/mcp?key=new", ""),
         remote("http://old.example/mcp", ""),
         remote("https://old.example:8443/mcp", ""),
@@ -479,8 +480,16 @@ fn saved_credentials_are_refused_for_another_server() {
         local("one", "fake-key")
     );
 
-    let entered = remote("https://new.example/mcp", "new-header");
+    let entered = remote("https://new.example/mcp?key=new", "new-header");
     store.upsert_mcp_server(&entered).unwrap();
+    assert_eq!(store.get_mcp_server("hook").unwrap(), entered);
+
+    // Another process that saves the old host at the same moment can write its
+    // values back. The entries of the new host have other names.
+    for account in ["mcp:hook:header:Authorization", "mcp:hook:url:query"] {
+        assert_eq!(secret(secrets.as_ref(), account), None);
+        secrets.set(account, &SecretKey::new("old")).unwrap();
+    }
     assert_eq!(store.get_mcp_server("hook").unwrap(), entered);
 }
 

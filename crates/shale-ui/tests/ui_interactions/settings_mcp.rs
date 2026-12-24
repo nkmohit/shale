@@ -1603,7 +1603,7 @@ fn settings_mcp_never_sends_saved_credentials_to_another_server(cx: &mut TestApp
             s.set_value("https://new.example/mcp?[REDACTED]", window, cx);
         });
         // The header stays blank, so a second attempt is refused as well.
-        for _ in 0..2 {
+        for query_was_removed in [true, false] {
             window.render_frame(cx);
             window.click("settings-add-mcp-btn", cx);
             window.render_frame(cx);
@@ -1612,6 +1612,10 @@ fn settings_mcp_never_sends_saved_credentials_to_another_server(cx: &mut TestApp
             assert_eq!(toast.title, "Enter the credentials again");
             assert!(toast.message.contains("Authorization"), "{}", toast.message);
             assert_eq!(target.read(cx).value(), "https://new.example/mcp");
+            assert_eq!(
+                toast.message.contains("query was removed"),
+                query_was_removed
+            );
         }
         let value = view.read(cx).mcp_secret_value_input(0).unwrap().clone();
         value.update(cx, |s, cx| s.set_value("synthetic", window, cx));
