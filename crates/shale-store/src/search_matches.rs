@@ -31,6 +31,10 @@ const MAX_PIECES: usize = 8;
 /// Number of words of a term that are compared to find a likely place. This bounds the
 /// cost for a long phrase in a text that repeats its words.
 const MAX_COMPARED_WORDS: usize = 16;
+/// Number of letters that may be skipped between two words of a term. Real text has a few
+/// vowel signs there. Without a limit, a crafted run of joined letters would be read to its
+/// end again from each of its letters.
+const MAX_SKIPPED_LETTERS: usize = 16;
 /// Upper limit for the overlap of pieces, which otherwise grows with the query.
 const MAX_OVERLAP_BYTES: usize = 16 * 1024;
 
@@ -251,6 +255,7 @@ fn find_word_start(content: &str, from: usize, is_wanted: impl Fn(usize) -> bool
 fn looks_like_term(content: &str, position: usize, words: &[String]) -> bool {
     let mut rest = &content[position..];
     for (index, word) in words.iter().enumerate() {
+        let mut skipped_letters = 0;
         loop {
             if let Some(after) = strip_word_start(rest, word) {
                 rest = after;
@@ -261,6 +266,11 @@ fn looks_like_term(content: &str, position: usize, words: &[String]) -> bool {
                 return false;
             };
             if index == 0 || !can_separate_words(content, content.len() - rest.len(), c) {
+                return false;
+            }
+            // Spaces and punctuation need no limit, because no word begins with one.
+            skipped_letters += usize::from(c.is_alphanumeric());
+            if skipped_letters > MAX_SKIPPED_LETTERS {
                 return false;
             }
             rest = &rest[c.len_utf8()..];
@@ -373,17 +383,24 @@ fn is_grapheme_boundary(content: &str, position: usize) -> bool {
 fn widen_to_graphemes(content: &str, ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
     let mut widened: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
     for range in ranges {
-        let mut start = range.start;
-        while !is_grapheme_boundary(content, start) {
-            start = content.floor_char_boundary(start - 1);
+        // One run of joined letters can hold many matches, so it is only walked once.
+        let covered_to = widened.last().map_or(0, |previous| previous.end);
+        if range.end <= covered_to {
+            continue;
         }
         let mut end = range.end;
         while !is_grapheme_boundary(content, end) {
             end = content.ceil_char_boundary(end + 1);
         }
         match widened.last_mut() {
-            Some(previous) if start < previous.end => previous.end = previous.end.max(end),
-            _ => widened.push(start..end),
+            Some(previous) if range.start < covered_to => previous.end = end,
+            _ => {
+                let mut start = range.start;
+                while !is_grapheme_boundary(content, start) {
+                    start = content.floor_char_boundary(start - 1);
+                }
+                widened.push(start..end);
+            }
         }
     }
     widened
@@ -538,6 +555,27 @@ mod tests {
         assert_eq!(asked_at("naïve été"), [0, 7]);
         assert_eq!(asked_at("2×été"), [0, 1, 3]);
         assert_eq!(asked_at("用Rust"), [0, 3]);
+    }
+
+    /// Each of these would take minutes if the run were read again for each of its letters.
+    #[test]
+    fn a_long_run_of_joined_letters_is_not_read_again_for_each_letter() {
+        let run = "क्".repeat(50_000);
+        assert_eq!(matched(&format!("{run} a क्या"), "क्या"), ["क्या"]);
+
+        let words = ["ၵ".to_owned(), "မ".to_owned()];
+        let run = "ၵ".repeat(50_000);
+        let content = format!("{run} a ၵမ");
+        assert_eq!(
+            find_likely_match(&content, 0, &[words.to_vec()]),
+            Some(content.len() - "ၵမ".len())
+        );
+
+        // All matches of the first piece are in one run, which is shown as a whole.
+        let run = "क्".repeat(50_000);
+        let finder = MatchFinder::new(&quoted_terms("क")).unwrap();
+        let ranges = finder.find(&run).unwrap();
+        assert_eq!(ranges, vec![0..run.len()]);
     }
 
     #[test]
