@@ -385,7 +385,8 @@ WHERE usage_json IS NOT NULL;
 
 /// Adds lost ledger rows again from their messages, and drops links of Arena sessions to
 /// lost rows. Without this, the number of a lost row is given out again, and saving the old
-/// message or session then changes the entry of another request.
+/// message or session then changes the entry of another request. The number 0 stays: it
+/// marks an imported attempt, which is not counted here.
 const REPAIR_USAGE_LEDGER: &str = "
 INSERT OR IGNORE INTO usage_ledger (id, source, provider_id, model_id, occurred_at, input_tokens,
     output_tokens, reasoning_tokens, cached_tokens, cache_creation_tokens, generated_images, pricing_json, request_count)
@@ -404,7 +405,7 @@ WHERE typeof(usage_ledger_id) = 'integer' AND usage_ledger_id BETWEEN 1 AND 2814
 UPDATE arena_sessions SET usage_ledger_ids_json =
     CASE WHEN json_valid(usage_ledger_ids_json) THEN (
         SELECT json_group_object(key, value) FROM json_each(usage_ledger_ids_json)
-        WHERE value IN (SELECT id FROM usage_ledger)
+        WHERE value = 0 OR value IN (SELECT id FROM usage_ledger)
     ) ELSE '{}' END;
 ";
 
