@@ -514,7 +514,7 @@ fn a_code_block_with_many_stars_is_still_formatted() {
 
 #[test]
 fn the_page_says_when_text_is_not_formatted() {
-    let note = "too long or too complex to format";
+    let note = "Some text could not be formatted";
     let page = |text: &str| export(&tree_with("T", vec![user(text)]), &EVERYTHING).html;
     assert!(!page("**short**").contains(note));
     assert!(page(&"> ".repeat(200)).contains(note));

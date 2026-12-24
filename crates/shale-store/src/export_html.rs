@@ -659,8 +659,7 @@ impl<'a> Page<'a> {
         }
         if self.has_unformatted_text {
             html.push_str(
-                "<p>Some text is too long or too complex to format, so it is shown as plain \
-                 text.</p>\n",
+                "<p>Some text could not be formatted, so it is shown as plain text.</p>\n",
             );
         }
         if self.options.redact {
