@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{ConversationId, MessageId};
 use crate::provider::{ProviderKind, TokenUsage};
+use crate::reply_pricing::ReplyPricing;
 use crate::tree::Role;
 use crate::usage_by_day::UsageTotals;
 
@@ -109,9 +110,11 @@ pub struct UsageRecord {
     pub usage: TokenUsage,
     /// Pictures that the request made. Some models are sold per picture.
     pub generated_images: u64,
-    /// Cost from provider-reported pricing. `None` prices the tokens from the
-    /// built-in table whenever a summary is computed.
+    /// Cost from provider-reported pricing. `None` prices the tokens with `pricing`, or without
+    /// that from the built-in table, whenever a summary is computed.
     pub cost_usd: Option<f64>,
+    /// Price of the server, see [`crate::Message::pricing`].
+    pub pricing: Option<ReplyPricing>,
 }
 
 /// Aggregated token usage and USD spend for one provider/model pair.

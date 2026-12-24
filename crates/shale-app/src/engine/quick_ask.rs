@@ -3,8 +3,8 @@ use std::time::Instant;
 
 use shale_core::{
     Conversation, ConversationId, CoreEvent, Message, MessageStatus, ModelParams,
-    NotificationLevel, ProviderId, ProviderKind, ResponseLatency, TokenUsage, UsageRecord,
-    UsageSource, WindowId,
+    NotificationLevel, PresetId, ProviderId, ProviderKind, ReplyPricing, ResponseLatency,
+    TokenUsage, UsageRecord, UsageSource, WindowId,
 };
 use shale_providers::{
     ChatRequest, CoalesceConfig, CoalescedEvent, PromptReuse, ProviderError, coalesce_stream,
@@ -82,6 +82,7 @@ pub(super) fn dispatch_run_quick_ask(state: &Arc<EngineState>, req: QuickAskStre
             request_id: req.request_id,
             usage: None,
             latency: None,
+            pricing: None,
             status: MessageStatus::Complete,
         });
         return;
@@ -125,6 +126,7 @@ pub(super) async fn run_quick_ask_stream(
             request_id: req.request_id,
             usage: None,
             latency: None,
+            pricing: None,
             status: MessageStatus::Cancelled,
         });
         return;
@@ -142,6 +144,7 @@ pub(super) async fn run_quick_ask_stream(
                     request_id: req.request_id,
                     usage: None,
                     latency: None,
+                    pricing: None,
                     status: MessageStatus::Cancelled,
                 });
             } else {
@@ -161,6 +164,7 @@ pub(super) async fn run_quick_ask_stream(
             request_id: req.request_id,
             usage: None,
             latency: None,
+            pricing: None,
             status: MessageStatus::Cancelled,
         });
         return;
@@ -210,6 +214,7 @@ pub(super) async fn run_quick_ask_stream(
                 request_id: req.request_id,
                 usage: None,
                 latency: None,
+                pricing: None,
                 status: MessageStatus::Cancelled,
             });
             return;
@@ -221,6 +226,7 @@ pub(super) async fn run_quick_ask_stream(
                     request_id: req.request_id,
                     usage: None,
                     latency: None,
+                    pricing: None,
                     status: MessageStatus::Cancelled,
                 });
             } else {
@@ -234,11 +240,12 @@ pub(super) async fn run_quick_ask_stream(
         }
     };
 
-    state.notify_ignored_params(&*client, &req.model_id, &req.params);
+    let pricing = state.reply_pricing(&resolved_cfg, &req.model_id);
+    state.notify_ignored_params(&*client, &req.model_id, &resolved_params);
 
     let coalesce_cfg = CoalesceConfig::new(req.provider, &req.model_id)
         .with_window(state.config.coalesce_window)
-        .with_pricing(state.cached_pricing(Some(resolved_cfg.id), req.provider, &req.model_id))
+        .with_pricing(state.cached_pricing(&resolved_cfg, req.provider, &req.model_id))
         .with_started_at(started);
     let mut stream = coalesce_stream(running.note_data_from(part_stream), coalesce_cfg);
 
@@ -312,6 +319,7 @@ pub(super) async fn run_quick_ask_stream(
             request_id: req.request_id,
             usage: final_usage,
             latency: final_latency,
+            pricing,
             status: if cancelled {
                 MessageStatus::Cancelled
             } else {
@@ -321,7 +329,7 @@ pub(super) async fn run_quick_ask_stream(
     }
 
     if let Some(usage) = final_usage {
-        let cost_usd = state.discovered_cost(resolved_cfg.id, req.provider, &req.model_id, &usage);
+        let cost_usd = state.discovered_cost(&resolved_cfg, req.provider, &req.model_id, &usage);
         state
             .record_ledger_usage(UsageRecord {
                 source: UsageSource::QuickAsk,
@@ -331,6 +339,7 @@ pub(super) async fn run_quick_ask_stream(
                 usage,
                 generated_images: 0,
                 cost_usd,
+                pricing,
             })
             .await;
     }
@@ -350,7 +359,7 @@ pub(super) struct PromoteQuickAskRequest {
     pub(super) params: ModelParams,
     pub(super) usage: Option<TokenUsage>,
     pub(super) latency: Option<ResponseLatency>,
-    pub(super) tool_scope: PendingToolScope,
+    pub(super) pricing: Option<ReplyPricing>,
 }
 
 pub(super) async fn handle_promote_quick_ask(
@@ -369,7 +378,7 @@ pub(super) async fn handle_promote_quick_ask(
         params,
         usage,
         latency,
-        tool_scope,
+        pricing,
     } = req;
     let store = Arc::clone(&state.store);
     // A stopped or failed reply can be empty and still be final, so a known status is
@@ -393,6 +402,7 @@ pub(super) async fn handle_promote_quick_ask(
                 Message::assistant(conv_id, Some(u_id), provider, model_clone, response, status);
             assistant_msg.usage = usage;
             assistant_msg.latency = latency;
+            assistant_msg.pricing = pricing;
             tree.insert_new_message(assistant_msg)?;
             None
         } else {

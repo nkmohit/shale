@@ -131,6 +131,7 @@ impl StreamRegistry {
             msg.attachments.clone_from(&term.message.attachments);
             msg.usage = term.message.usage;
             msg.latency = term.message.latency;
+            msg.pricing = term.message.pricing;
             msg.status = term.message.status.clone();
             // After a panic the finished copy can lack a record that is already saved.
             if term.message.outside_origins.is_some() {
@@ -868,6 +869,7 @@ impl EngineState {
             msg.attachments.clone_from(&term.message.attachments);
             msg.usage = term.message.usage;
             msg.latency = term.message.latency;
+            msg.pricing = term.message.pricing;
             msg.status = term.message.status.clone();
             // After a panic the finished copy can lack a record that is already saved.
             if term.message.outside_origins.is_some() {

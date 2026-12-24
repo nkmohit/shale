@@ -22,6 +22,7 @@ use crate::ids::{AttachmentId, ConversationId, FolderId, MessageId, PresetId};
 use crate::mcp::ToolCallRecord;
 use crate::outside_text::{EXTERNAL_PROMPT_LABEL, TextOrigin};
 use crate::provider::{ProviderKind, ResponseLatency, TokenUsage};
+use crate::reply_pricing::ReplyPricing;
 
 /// Non-cryptographic per-map randomly-seeded hasher for 16-byte UUID keys (`MessageId`).
 ///
@@ -462,6 +463,10 @@ pub struct Message {
     pub usage: Option<TokenUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency: Option<ResponseLatency>,
+    /// Price decided when the request was sent. `None` means that the usual price of the
+    /// model applies, as for hosted providers and for replies of older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<ReplyPricing>,
     pub created_at: DateTime<Utc>,
     pub status: MessageStatus,
     /// Origins of text from outside that this message was written from and that
@@ -543,6 +548,7 @@ impl Message {
             citations: Vec::new(),
             usage: None,
             latency: None,
+            pricing: None,
             created_at: Utc::now(),
             status: MessageStatus::Complete,
             outside_origins: None,
@@ -574,6 +580,7 @@ impl Message {
             citations: Vec::new(),
             usage: None,
             latency: None,
+            pricing: None,
             created_at: Utc::now(),
             status,
             outside_origins: None,
@@ -602,6 +609,7 @@ impl Message {
             citations: Vec::new(),
             usage: None,
             latency: None,
+            pricing: None,
             created_at: Utc::now(),
             status: MessageStatus::Complete,
             outside_origins: None,
@@ -630,6 +638,7 @@ impl Message {
             citations: Vec::new(),
             usage: None,
             latency: None,
+            pricing: None,
             created_at: Utc::now(),
             status: MessageStatus::Complete,
             outside_origins: None,
@@ -643,8 +652,9 @@ impl Message {
     }
 
     /// Estimates the USD cost for this message using its own recorded
-    /// `provider_id`, `model_id`, and `usage`, which sums every request of a
-    /// tool-calling turn, at the rates in effect when it was created.
+    /// `provider_id`, `model_id`, `usage` and `pricing`. The usage sums every request of a
+    /// tool-calling turn. Without a recorded price, the rates in effect when it was created
+    /// apply.
     ///
     /// `created_at` can lie in the future: after a clock jump,
     /// [`ConversationTree::insert_new_message`] stamps messages later than the latest one
@@ -658,6 +668,9 @@ impl Message {
         let usage = self.usage.as_ref()?;
         let provider = self.provider_id?;
         let model_id = self.model_id.as_deref()?;
+        if let Some(pricing) = self.pricing {
+            return pricing.cost_usd(usage);
+        }
         let images = self.generated_image_count();
         let priced_at = self.created_at.min(Utc::now());
         if images > 0 {
@@ -1279,6 +1292,7 @@ impl ConversationTree {
             citations: Vec::new(),
             usage: None,
             latency: None,
+            pricing: None,
             created_at: Utc::now(),
             status: MessageStatus::Complete,
             outside_origins: target.outside_origins.clone(),
@@ -1734,6 +1748,16 @@ impl ConversationTree {
             cursor = msg.parent_id;
         }
         (usage, cost_usd)
+    }
+
+    /// Counts the replies on the active branch whose cost is unknown and therefore missing
+    /// from [`Self::active_path_usage_and_cost`].
+    #[must_use]
+    pub fn active_path_unknown_costs(&self) -> usize {
+        self.current_active_path()
+            .iter()
+            .filter(|msg| msg.usage.is_some() && msg.estimated_cost_usd().is_none())
+            .count()
     }
 
     /// Aggregates token usage across the currently active branch.

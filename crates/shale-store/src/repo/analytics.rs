@@ -7,8 +7,8 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Row, params, params_from_iter};
 use shale_core::usage_by_day::{DailyUsageRow, UsageTotals, utc_offsets_between};
 use shale_core::{
-    CostPeriod, CostSummary, ModelCostBreakdown, ModelPricing, ProviderKind, TokenUsage,
-    estimate_cost_with_images_at, pricing_change_instants, pricing_for_model_at,
+    CostPeriod, CostSummary, ModelCostBreakdown, ModelPricing, ProviderKind, ReplyPricing,
+    TokenUsage, estimate_cost_with_images_at, pricing_change_instants, pricing_for_model_at,
 };
 
 use crate::db::Store;
@@ -22,7 +22,8 @@ impl Store {
     /// from the usage ledger, which covers chats, Arena, Quick Ask, titles, and
     /// compaction, including those whose conversation has since been deleted.
     ///
-    /// Entries with a recorded `cost_usd` use it; the rest are priced one by one with
+    /// Entries with a recorded `cost_usd` use it, and those with a stored
+    /// [`shale_core::ReplyPricing`] that; the rest are priced one by one with
     /// [`shale_core::pricing_for_model_at`] at the rates in effect when they occurred, or at
     /// today's rates if they are dated in the future (see
     /// [`shale_core::Message::estimated_cost_usd`]). Models without known pricing contribute
@@ -275,13 +276,13 @@ fn for_each_cost_group(
     let mut stmt = conn.prepare_cached(if earliest.is_some() {
         "SELECT provider_id, model_id, occurred_at, input_tokens, output_tokens,
                 reasoning_tokens, cached_tokens, cache_creation_tokens, cost_usd,
-                request_count, generated_images
+                request_count, generated_images, pricing_json
          FROM usage_ledger
          WHERE occurred_at >= ?1"
     } else {
         "SELECT provider_id, model_id, occurred_at, input_tokens, output_tokens,
                 reasoning_tokens, cached_tokens, cache_creation_tokens, cost_usd,
-                request_count, generated_images
+                request_count, generated_images, pricing_json
          FROM usage_ledger"
     })?;
     // Finding the rates of a model searches the whole price table, so it is done only once.
@@ -339,7 +340,11 @@ fn for_each_cost_group(
             .checked_sub(1)
             .and_then(|index| DateTime::from_timestamp_micros(boundaries[index]))
             .unwrap_or(DateTime::<Utc>::MIN_UTC);
+        let pricing = stored_pricing(row.get(11)?);
         let cost = row.get::<_, Option<f64>>(8)?.or_else(|| {
+            if let Some(pricing) = pricing {
+                return pricing.cost_usd(&entry_usage);
+            }
             if images > 0 {
                 let model_id = &models[model].1;
                 return estimate_cost_with_images_at(
@@ -425,6 +430,12 @@ fn date_of_unix_day(day: i64) -> NaiveDate {
     Duration::try_days(day)
         .and_then(|days| NaiveDate::default().checked_add_signed(days))
         .unwrap_or(limit)
+}
+
+/// Reads the price stored with a message. One that cannot be read counts as unknown, because
+/// the price of the model name would be a guess.
+pub(super) fn stored_pricing(json: Option<String>) -> Option<ReplyPricing> {
+    json.map(|json| serde_json::from_str(&json).unwrap_or(ReplyPricing::Unknown))
 }
 
 fn record_cost_group(

@@ -162,7 +162,9 @@ impl TurnProgress {
         let (usage, provider_kind, model_id) =
             (usage?, message.provider_id?, message.model_id.clone()?);
         let generated_images = message.generated_image_count();
-        let cost_usd = if generated_images > 0 {
+        let cost_usd = if let Some(pricing) = message.pricing {
+            pricing.cost_usd(&usage)
+        } else if generated_images > 0 {
             estimate_cost_with_images_at(
                 provider_kind,
                 &model_id,
@@ -182,6 +184,7 @@ impl TurnProgress {
             usage,
             generated_images,
             cost_usd,
+            pricing: message.pricing,
         })
     }
 }

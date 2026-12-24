@@ -182,6 +182,7 @@ fn waiting_for_the_first_token_hardly_redraws_the_root_view(cx: &mut TestAppCont
                 message_id: reply_id,
                 usage: None,
                 latency: None,
+                pricing: None,
                 status: MessageStatus::Complete,
             };
             view.apply_core_event(finished, window, cx);

@@ -12,10 +12,9 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, ClickEvent, ClipboardItem, Context, FocusHandle, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ListAlignment, ListState,
-    ParentElement as _, Pixels, SharedString, Styled as _, Window, div, list, prelude::*, px,
-    relative,
+    AnyElement, ClickEvent, Context, Entity, FontWeight, Hsla, InteractiveElement as _,
+    IntoElement, ListAlignment, ListState, ParentElement as _, Pixels, SharedString, Styled as _,
+    Window, div, list, prelude::*, px, relative,
 };
 use shale_core::mcp::scoped_tool_key;
 use shale_core::usage_by_day::{CostKnowledge, UsageTotals};
@@ -23,8 +22,8 @@ use shale_core::{
     AppCommand, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat, ExternalAppKind,
     GlobalHotkeyState, KeepLoaded, McpServerStatus, McpTransport, ModelHost, NotificationLevel,
     OllamaSettings, PresetInstance, PromptCategory, PromptImportMode, ProviderConfig, ProviderId,
-    ProviderKind, ReasoningEffort, SecretKey, ShaleThemeTokens, ThemeAppearance, UpdateCheckStatus,
-    builtin_presets, discover_template_variables,
+    ProviderKind, ProviderPrice, ReasoningEffort, ReplyPricing, SecretKey, ShaleThemeTokens,
+    ThemeAppearance, UpdateCheckStatus, builtin_presets, discover_template_variables,
 };
 
 use crate::actions::ShortcutSection;
@@ -44,12 +43,19 @@ use crate::views::{McpFormTransport, REASONING_LEVEL_HINT, ShaleRootView, keyed_
 /// Import warnings shown at full height. Longer lists scroll inside the import card.
 const MAX_UNSCROLLED_IMPORT_WARNINGS: usize = 5;
 
-/// GPUI cannot tell whether the system blocks notifications, so the setting says where to look.
-const SYSTEM_NOTIFICATIONS_HELP: &str = if cfg!(target_os = "macos") {
-    "macOS asks for permission at the first one. If none appear, allow notifications for Shale in System Settings."
-} else {
-    "If none appear, check that your system settings allow notifications for Shale."
-};
+/// Says how replies of a provider card are priced. A single paid model on it can differ.
+fn provider_cost_text(card: &ProviderConfig, prices: &[ProviderPrice]) -> &'static str {
+    match card.reply_pricing("", prices) {
+        Some(_) if prices.iter().any(|price| price.applies_to(card)) => {
+            "Your price. It applies to new replies of every model on this server."
+        }
+        Some(ReplyPricing::Rates(_)) => "Free: runs on your own hardware.",
+        Some(ReplyPricing::Unknown) => {
+            "Cost unknown: this server may forward to a paid service. Set a price, or 0 if it is free."
+        }
+        None => "Priced by model name. Set a price to replace that.",
+    }
+}
 
 impl ShaleRootView {
     fn select_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
@@ -540,6 +546,11 @@ impl ShaleRootView {
                 let keychain_account_del = cfg.keychain_account.clone();
                 let key_input = self.provider_key_inputs.get(&provider_id).cloned();
                 let url_input = self.provider_url_inputs.get(&provider_id).cloned();
+                let price_inputs = cfg
+                    .accepts_user_price()
+                    .then(|| self.provider_price_inputs.get(&provider_id).cloned())
+                    .flatten();
+                let cost_text = provider_cost_text(cfg, &self.state.provider_prices);
                 let cfg_clone = cfg.clone();
                 // An import can add a second provider of a built-in kind. Its ids must differ from
                 // those of the first one, because GPUI keeps the pressed state of a button per id
@@ -685,6 +696,46 @@ impl ShaleRootView {
                             )
                         },
                     )
+                    .when_some(price_inputs, |this, [input, output]| {
+                        let price_input = |state: &Entity<InputState>, side: &str| {
+                            div().flex_1().min_w_0().child(
+                                Input::new(state)
+                                    .id(SharedString::from(format!(
+                                        "provider-price-{side}-{id_slug}"
+                                    )))
+                                    .small()
+                                    .aria_label(format!(
+                                        "{} {side} price in USD per million tokens",
+                                        cfg.display_name
+                                    )),
+                            )
+                        };
+                        this.child(
+                            v_flex()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(p.muted_foreground)
+                                        .child("Price per 1M tokens (USD): input, output"),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap(px(6.))
+                                        .child(price_input(&input, "input"))
+                                        .child(price_input(&output, "output")),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("provider-cost-{id_slug}")))
+                                        .test_support()
+                                        .aria_label(cost_text)
+                                        .text_size(px(11.))
+                                        .text_color(p.tertiary)
+                                        .child(cost_text),
+                                ),
+                        )
+                    })
                     // The hosted service decides both by itself.
                     .when(
                         ModelHost::of(kind, &cfg.base_url, "") == ModelHost::Ollama,
@@ -840,6 +891,11 @@ impl ShaleRootView {
                                             {
                                                 slot.base_url = new_url;
                                             }
+                                            this.save_provider_price(
+                                                &cfg_for_save,
+                                                &updated.base_url,
+                                                cx,
+                                            );
                                             this.emit_command(AppCommand::SaveProviderConfig {
                                                 config: updated,
                                             });
@@ -3065,6 +3121,22 @@ impl ShaleRootView {
                                             .child(
                                                 "Drives the sidebar spend meter and 80%/100% threshold alerts.",
                                             ),
+                                    )
+                                    .when_some(
+                                        shale_core::unknown_cost_note(
+                                            self.state.monthly_unknown_costs(),
+                                        ),
+                                        |this, note| {
+                                            this.child(
+                                                div()
+                                                    .id("cost-budget-unknown-note")
+                                                    .test_support()
+                                                    .aria_label(note.clone())
+                                                    .text_size(px(11.5))
+                                                    .text_color(p.warning)
+                                                    .child(note),
+                                            )
+                                        },
                                     ),
                             )
                             .child(

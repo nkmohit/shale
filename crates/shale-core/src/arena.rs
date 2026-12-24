@@ -8,6 +8,7 @@ use crate::events::KnowledgeCitation;
 use crate::ids::{ArenaSessionId, ConversationId, MessageId, ProviderId};
 use crate::outside_text::TextOrigin;
 use crate::provider::{ModelParams, ProviderKind, ResponseLatency, TokenUsage};
+use crate::reply_pricing::ReplyPricing;
 use crate::tree::{Attachment, Message, MessageStatus, count_images};
 
 /// Maximum number of concurrent model columns in an arena comparison.
@@ -42,6 +43,9 @@ pub struct ArenaAttemptUsage {
     pub generated_images: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    /// Price of the server the attempt ran on, see [`crate::Message::pricing`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<ReplyPricing>,
     /// When the attempt started, or `None` if it started with the session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<DateTime<Utc>>,
@@ -81,6 +85,9 @@ pub struct ArenaColumn {
     /// Sources of the answer, as in [`Message::citations`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub citations: Vec<KnowledgeCitation>,
+    /// Price of the server the column ran on, see [`crate::Message::pricing`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<ReplyPricing>,
 }
 
 impl ArenaColumn {
@@ -107,6 +114,7 @@ impl ArenaColumn {
             prior_attempts: Vec::new(),
             started_at: None,
             citations: Vec::new(),
+            pricing: None,
         }
     }
 
@@ -203,6 +211,7 @@ impl ArenaSession {
                 usage,
                 generated_images: col.generated_image_count(),
                 cost_usd: col.cost_usd,
+                pricing: col.pricing,
                 started_at: col.started_at,
             });
         }

@@ -409,6 +409,50 @@ async fn knowledge_folder_list_is_read_when_it_is_its_turn_to_be_sent() {
 }
 
 #[test]
+fn cached_pricing_forgets_the_free_price_when_the_card_moves_to_another_server() {
+    let (state, _event_rx) = test_engine_state();
+    let compat = ProviderKind::OpenAiCompatible;
+    let model_id = "DeepSeek-R1-Distill-Qwen-7B";
+    let mut card = shale_core::ProviderConfig::for_kind(compat);
+    card.base_url = "http://127.0.0.1:8080/v1".into();
+    card.keychain_account = "provider:llamacpp".into();
+
+    // Free before any model refresh, when no catalog lists the model.
+    let free = Some(shale_core::ModelPricing::free());
+    assert_eq!(state.cached_pricing(&card, compat, model_id), free);
+
+    // A refresh and a scan list the model as free.
+    let mut listed = shale_core::builtin_model_catalog().remove(0);
+    listed.id = model_id.into();
+    listed.provider_kind = compat;
+    listed.pricing = free;
+    let models = vec![listed];
+    state
+        .model_catalog_by_provider
+        .lock()
+        .expect("lock catalog")
+        .insert(card.id, models.clone());
+    state
+        .model_catalog
+        .lock()
+        .expect("lock catalog")
+        .insert(compat, models);
+
+    for base_url in [
+        "http://127.0.0.1:4000/v1",
+        "https://openrouter.ai/api/v1",
+        "https://llm.example.com/v1",
+    ] {
+        card.base_url = base_url.into();
+        assert_eq!(
+            state.cached_pricing(&card, compat, model_id),
+            None,
+            "{base_url}"
+        );
+    }
+}
+
+#[test]
 fn finalize_stream_and_emit_updates_cache_before_clearing_active_and_emitting() {
     let (state, mut event_rx) = test_engine_state();
     let conv = Conversation::new("Stream Race Test");
@@ -463,6 +507,7 @@ fn finalize_stream_and_emit_updates_cache_before_clearing_active_and_emitting() 
                 status: MessageStatus::Complete,
                 usage: None,
                 latency: None,
+                pricing: None,
             },
         )
     });
@@ -552,6 +597,7 @@ fn finalize_stream_and_emit_updates_cache_before_clearing_active_and_emitting() 
             status: MessageStatus::Complete,
             usage: None,
             latency: None,
+            pricing: None,
         },
     );
     assert!(!sup_emitted);
@@ -713,6 +759,7 @@ fn registry_snapshot_reports_live_entries_and_caps_retained_ones() {
                 status: MessageStatus::Complete,
                 usage: None,
                 latency: None,
+                pricing: None,
             },
         ));
     }
@@ -1950,6 +1997,7 @@ async fn a_finished_run_does_not_unregister_the_run_that_continues_its_reply() {
             message_id: reply.id,
             usage: None,
             latency: None,
+            pricing: None,
             status: reply.status.clone(),
         },
     );
@@ -3305,6 +3353,7 @@ impl StreamingReply {
                 message_id: finished.id,
                 usage: None,
                 latency: None,
+                pricing: None,
                 status: MessageStatus::Complete,
             },
         ));
@@ -4692,6 +4741,7 @@ async fn live_totals_price_and_place_requests_by_their_own_date() {
         },
         generated_images: 0,
         cost_usd: None,
+        pricing: None,
     };
     for occurred_at in [change - chrono::Duration::microseconds(1), change] {
         state.record_ledger_usage(record(occurred_at)).await;

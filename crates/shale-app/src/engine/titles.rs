@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use shale_core::{
     AutoTitleMode, ConversationId, ConversationTree, CoreEvent, FALLBACK_CONVERSATION_TITLE,
-    Message, MessageId, ModelParams, NoticeScope, NotificationLevel, ProviderId, ProviderKind,
+    Message, MessageId, ModelParams, NotificationLevel, ProviderConfig, ProviderId, ProviderKind,
     ReasoningEffort, Role, TokenUsage, UsageRecord, UsageSource, truncate_conversation_title,
 };
 use shale_store::repo::TitleOrigin;
@@ -254,7 +254,7 @@ pub(super) async fn collect_provider_completion(
     } = req;
 
     // Both live outside the future so a timeout or a stop does not lose usage already reported.
-    let mut resolved_provider_id: Option<ProviderId> = None;
+    let mut resolved_card: Option<ProviderConfig> = None;
     let mut reported: Vec<TokenUsage> = Vec::new();
     let fut = async {
         let (cfg, client) = tokio::time::timeout(
@@ -267,7 +267,7 @@ pub(super) async fn collect_provider_completion(
         if state.is_image_output_model(Some(cfg.id), provider, &model_id) {
             return Err("the selected model only makes images".to_owned());
         }
-        resolved_provider_id = Some(cfg.id);
+        resolved_card = Some(cfg.clone());
         // The same context size as the chat, or the server would load the model again.
         let local_runtime = state.local_runtime(&cfg, &client, &model_id).await;
         let is_reasoning_model = state
@@ -303,7 +303,7 @@ pub(super) async fn collect_provider_completion(
         _ = cancel.cancelled() => Err("the request was cancelled".to_owned()),
         result = fut => result,
     };
-    let usage = resolved_provider_id.map_or_else(Vec::new, |provider_id| {
+    let usage = resolved_card.map_or_else(Vec::new, |cfg| {
         reported
             .into_iter()
             .map(|usage| UsageRecord {
@@ -312,7 +312,8 @@ pub(super) async fn collect_provider_completion(
                 occurred_at: chrono::Utc::now(),
                 usage,
                 generated_images: 0,
-                cost_usd: state.discovered_cost(provider_id, provider, &model_id, &usage),
+                cost_usd: state.discovered_cost(&cfg, provider, &model_id, &usage),
+                pricing: state.reply_pricing(&cfg, &model_id),
                 model_id: model_id.clone(),
             })
             .collect()

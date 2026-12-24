@@ -35,6 +35,7 @@ pub mod preset;
 pub mod prompts;
 pub mod provider;
 pub mod provider_choice;
+pub mod reply_pricing;
 pub mod request_limits;
 pub mod text;
 pub mod text_encoding;
@@ -179,6 +180,9 @@ pub use provider::{
 pub use provider_choice::{
     EndpointClass, ProviderChoiceError, endpoint_class, only_card_of_kind, resolve_provider_card,
 };
+pub use reply_pricing::{
+    LOCAL_RUNTIME_ACCOUNTS, ProviderPrice, ReplyPricing, reply_cost_usd, unknown_cost_note,
+};
 pub use request_limits::{
     AttachmentRefusal, ImageUsage, MAX_STORED_IMAGE_BYTES, RequestLimits, is_first_party_anthropic,
     request_limits,
@@ -273,7 +277,7 @@ mod tests {
             params: ModelParams::default(),
             usage: None,
             latency: None,
-            preset_id: ActivePreset::None,
+            pricing: None,
         };
         assert!(matches!(
             cmd,
@@ -297,7 +301,7 @@ mod tests {
             params: ModelParams::default(),
             usage: None,
             latency: None,
-            preset_id: ActivePreset::None,
+            pricing: None,
         };
         assert!(matches!(
             unallocated,

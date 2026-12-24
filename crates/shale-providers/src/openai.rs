@@ -16,6 +16,7 @@ use reqwest::dns::Resolve;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use shale_core::ReplyPricing;
 use shale_core::local_runtime::{LoadedModel, ServedContext};
 use shale_core::provider::{
     LongContextPricing, ModelInfo, ModelParams, ModelPricing, ProviderConfig, ProviderKind,
@@ -81,6 +82,8 @@ pub struct OpenAiProvider {
     kind: ProviderKind,
     /// See [`LlmProvider::reasoning_origin`].
     reasoning_origin: String,
+    /// Decides what listed models cost ([`ProviderConfig::reply_pricing`]).
+    card: ProviderConfig,
     base_url: BaseUrl,
     api_key: Option<SecretKey>,
     stream_client: HardenedClient,
@@ -206,6 +209,7 @@ impl OpenAiProvider {
         Ok(Self {
             kind: config.kind,
             reasoning_origin: reasoning_origin(config, &base_url),
+            card: config.clone(),
             base_url,
             api_key,
             stream_client,
@@ -482,7 +486,7 @@ impl OpenAiProvider {
             }
             ProviderKind::LmStudio => parse_lm_studio_models(&json),
             ProviderKind::Ollama => parse_ollama_v1_models(&json),
-            _ => parse_compat_models(self.kind, &json),
+            _ => parse_compat_models(&self.card, &json),
         };
         Ok(models)
     }
@@ -2321,7 +2325,10 @@ fn positive_u32_field(item: &Value, keys: &[&str]) -> Option<u32> {
     })
 }
 
-fn parse_compat_models(kind: ProviderKind, json: &Value) -> Vec<ModelInfo> {
+/// Parses the OpenAI-compatible model listing of `card`. Models of a local runtime are free
+/// even when their ids match a hosted model in the price table (`DeepSeek-R1-Distill-Qwen-7B`).
+fn parse_compat_models(card: &ProviderConfig, json: &Value) -> Vec<ModelInfo> {
+    let kind = card.kind;
     let items = if let Some(arr) = json.as_array() {
         arr
     } else if let Some(arr) = json.get("data").and_then(Value::as_array) {
@@ -2400,10 +2407,10 @@ fn parse_compat_models(kind: ProviderKind, json: &Value) -> Vec<ModelInfo> {
                 supports_tools,
                 supports_reasoning: m.reasoning,
                 supports_image_output: false,
-                pricing: if kind.is_local() {
-                    Some(ModelPricing::free())
-                } else {
-                    default_model_pricing(id)
+                pricing: match card.reply_pricing(id, &[]) {
+                    Some(ReplyPricing::Rates(rates)) => Some(rates),
+                    Some(ReplyPricing::Unknown) => None,
+                    None => default_model_pricing(id),
                 },
             })
         })
@@ -3247,7 +3254,10 @@ mod tests {
             ]
         });
         for models in [
-            parse_compat_models(ProviderKind::OpenAiCompatible, &listing),
+            parse_compat_models(
+                &ProviderConfig::for_kind(ProviderKind::OpenAiCompatible),
+                &listing,
+            ),
             parse_openrouter_models(&listing),
         ] {
             assert_eq!(models.len(), 2);
@@ -3258,5 +3268,42 @@ mod tests {
             );
             assert_ne!(models[1].pricing, Some(ModelPricing::free()));
         }
+    }
+
+    #[test]
+    fn compat_listing_prices_models_on_a_local_server_at_zero() {
+        // Both ids match a hosted model in the built-in price table.
+        let listing = serde_json::json!({
+            "data": [
+                { "id": "DeepSeek-R1-Distill-Qwen-7B" },
+                { "id": "mistral-small-3.2-24b" },
+            ]
+        });
+        let prices = |base_url: &str, account: &str| -> Vec<Option<ModelPricing>> {
+            let mut config = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+            config.base_url = base_url.to_owned();
+            config.keychain_account = account.to_owned();
+            parse_compat_models(&config, &listing)
+                .into_iter()
+                .map(|model| model.pricing)
+                .collect()
+        };
+
+        assert_eq!(
+            prices("http://127.0.0.1:8080/v1", "provider:llamacpp"),
+            vec![Some(ModelPricing::free()); 2]
+        );
+        // Not known to be a local runtime, so it may forward to a paid API.
+        assert_eq!(
+            prices("http://127.0.0.1:8080/v1", "provider:litellm"),
+            vec![None; 2]
+        );
+        assert_eq!(
+            prices("https://llm.example.com/v1", "provider:llamacpp"),
+            vec![
+                default_model_pricing("DeepSeek-R1-Distill-Qwen-7B"),
+                default_model_pricing("mistral-small-3.2-24b"),
+            ]
+        );
     }
 }

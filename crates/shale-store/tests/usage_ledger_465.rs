@@ -98,6 +98,7 @@ fn ledger_keeps_no_text_or_identifiers_after_deletion() {
             "cost_usd",
             "request_count",
             "generated_images",
+            "pricing_json",
         ]
     );
     let texts: Vec<(String, String, String)> = stmt
@@ -220,6 +221,7 @@ fn reimporting_a_promoted_quick_ask_does_not_count_it_again() {
             usage: USAGE,
             generated_images: 0,
             cost_usd: None,
+            pricing: None,
         })
         .unwrap();
     let tree = chat_tree();
@@ -256,6 +258,7 @@ fn absurd_token_counts_saturate_instead_of_breaking_totals() {
                 usage,
                 generated_images: 0,
                 cost_usd: None,
+                pricing: None,
             })
             .unwrap();
     }
@@ -277,6 +280,7 @@ fn promoted_quick_ask_shows_usage_without_counting_it_twice() {
             usage: USAGE,
             generated_images: 0,
             cost_usd: None,
+            pricing: None,
         })
         .unwrap();
     assert_spend(&store, 1, 2.5);
@@ -403,6 +407,7 @@ fn spend_across_a_price_change_is_the_same_after_deleting_the_chat() {
                 usage: USAGE,
                 generated_images: 0,
                 cost_usd: Some(cost_usd),
+                pricing: None,
             })
             .unwrap();
     }

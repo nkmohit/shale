@@ -24,7 +24,7 @@ use super::{
 };
 
 pub(super) const MESSAGE_COLUMNS: &str = "id, conversation_id, parent_id, role, content, reasoning, model_id, \
-     provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json, created_at, reasoning_origin, citations_json, outside_origins_json";
+     provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json, created_at, reasoning_origin, citations_json, outside_origins_json, pricing_json";
 
 /// Collects message `?1` and all of its descendants. `UNION` (not `UNION ALL`) terminates
 /// even if a corrupt database contains a parent cycle.
@@ -52,6 +52,7 @@ pub(super) struct MessageRow {
     reasoning_origin: Option<String>,
     citations_json: String,
     outside_origins_json: Option<String>,
+    pricing_json: Option<String>,
 }
 
 impl MessageRow {
@@ -74,6 +75,7 @@ impl MessageRow {
             reasoning_origin: r.get(14)?,
             citations_json: r.get(15)?,
             outside_origins_json: r.get(16)?,
+            pricing_json: r.get(17)?,
         })
     }
 
@@ -134,6 +136,7 @@ impl MessageRow {
             citations,
             usage: parse_opt_json("message usage", self.usage_json)?,
             latency: parse_opt_json("message latency", self.latency_json)?,
+            pricing: parse_opt_json("message pricing", self.pricing_json)?,
             created_at: from_micros("message created_at", self.created_at)?,
             status,
             outside_origins: parse_opt_json("message outside origins", self.outside_origins_json)?,
@@ -203,8 +206,8 @@ fn insert_message_row(conn: &Connection, m: &Message) -> StoreResult<()> {
              provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json,
              created_at, status, usage_input_tokens, usage_output_tokens, usage_reasoning_tokens,
              usage_cached_tokens, usage_cache_creation_tokens, reasoning_origin,
-             citations_json, outside_origins_json, generated_images)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+             citations_json, outside_origins_json, generated_images, pricing_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
     )?
     .execute(params![
         m.id.to_string(),
@@ -231,6 +234,7 @@ fn insert_message_row(conn: &Connection, m: &Message) -> StoreResult<()> {
         serde_json::to_string(&m.citations)?,
         opt_to_json(&m.outside_origins)?,
         image_count(m.generated_image_count()),
+        opt_to_json(&m.pricing)?,
     ])?;
     Ok(())
 }
@@ -249,7 +253,7 @@ fn write_message_tx(conn: &Connection, m: &Message) -> StoreResult<()> {
                          usage_cache_creation_tokens = ?16, reasoning_origin = ?17,
                          citations_json = ?18,
                          outside_origins_json = COALESCE(?19, outside_origins_json),
-                         generated_images = ?20
+                         generated_images = ?20, pricing_json = ?21
                      WHERE id = ?1",
         )?
         .execute(params![
@@ -273,6 +277,7 @@ fn write_message_tx(conn: &Connection, m: &Message) -> StoreResult<()> {
             serde_json::to_string(&m.citations)?,
             opt_to_json(&m.outside_origins)?,
             image_count(m.generated_image_count()),
+            opt_to_json(&m.pricing)?,
         ])?;
     expect_one(n, "message", m.id)?;
     Ok(())
