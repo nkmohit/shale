@@ -429,9 +429,7 @@ pub(crate) fn read_local(conn: &Connection, key: &RecordKey) -> StoreResult<Opti
             other => other,
         },
         RecordKind::ConversationLocalOnly => match conversation_field("params_json")? {
-            Some(Value::String(raw)) => serde_json::from_str::<ModelParams>(&raw)
-                .ok()
-                .map(|params| json!(params.local_only)),
+            Some(Value::String(raw)) => Some(json!(keeps_chat_local(&raw))),
             other => other.map(|_| json!(false)),
         },
         RecordKind::Message => {
@@ -445,6 +443,18 @@ pub(crate) fn read_local(conn: &Connection, key: &RecordKey) -> StoreResult<Opti
     payload
         .map(|payload| LocalRecord::new(payload, conversation_id))
         .transpose()
+}
+
+/// Whether the stored parameters of a chat keep it on the computer or the local network.
+/// Parameters that this version cannot use can still say so. If they do not even show that,
+/// the chat stays local on the other devices, which can read it.
+fn keeps_chat_local(params: &str) -> bool {
+    match serde_json::from_str(params) {
+        Ok(Value::Object(params)) => params
+            .get("local_only")
+            .is_some_and(|mark| mark.as_bool().unwrap_or(true)),
+        _ => true,
+    }
 }
 
 /// Deletes the local row behind a deletable record.
@@ -600,15 +610,16 @@ pub(crate) fn write_local(
 
 /// Takes over whether a chat must stay local. Its other parameters are not synced.
 fn write_local_only(conn: &Connection, key: &RecordKey, local_only: bool) -> StoreResult<()> {
-    let Some(current) = read_local(conn, key)? else {
-        // Parameters that cannot be read stay as they are.
-        return Ok(());
-    };
-    if current.payload.as_bool() == Some(local_only) {
+    if read_local(conn, key)?.is_none_or(|here| here.payload.as_bool() == Some(local_only)) {
         return Ok(());
     }
     let id = repo::parse_id::<ConversationId>("conversation id", &key.id)?;
-    let conversation = repo::load_conversation(conn, id)?;
+    let conversation = match repo::load_conversation(conn, id) {
+        Ok(conversation) => conversation,
+        // Parameters that cannot be read stay as they are.
+        Err(error) if repo::is_damaged_row(&error) => return Ok(()),
+        Err(error) => return Err(error),
+    };
     let mut params = match (conversation.model_params, conversation.preset_id) {
         (Some(params), _) => params,
         // The same as the chat would start with here.

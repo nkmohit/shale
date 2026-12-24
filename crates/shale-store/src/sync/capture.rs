@@ -333,8 +333,14 @@ fn write_segments(
             let file_id = new_blob_id()?;
             let mut ops = Vec::new();
             let mut bytes = 0;
-            while bytes < SEGMENT_TARGET_BYTES && ops.len() < SEGMENT_MAX_OPS {
-                let Some(key) = keys.next() else { break };
+            while let Some(key) = keys.next_if(|next| {
+                let is_full = bytes >= SEGMENT_TARGET_BYTES || ops.len() >= SEGMENT_MAX_OPS;
+                // A chat goes into one file with its fields. If that is lost, no device has the
+                // chat without knowing that it must stay local or which preset limits it.
+                !is_full
+                    || (CONVERSATION_FIELDS.contains(&next.kind)
+                        && ops.last().is_some_and(|op: &ChangeOp| op.id == next.id))
+            }) {
                 if let Some(op) = capture_record(tx, key, &mut profile, &file_id, only_backup)? {
                     bytes += serde_json::to_vec(&op)?.len();
                     ops.push(op);
