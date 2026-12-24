@@ -3,7 +3,7 @@
 //! MCP credentials that looked missing until then.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::Duration;
 
@@ -160,7 +160,7 @@ async fn late_keychain_probe_reloads_provider_and_mcp_credentials() {
     recv_until(&mut events, |event| {
         matches!(
             event,
-            CoreEvent::WebSearchKeysUpdated { configured }
+            CoreEvent::WebSearchKeysUpdated { configured, .. }
                 if configured.contains(&WebSearchBackend::Brave)
         )
     })
@@ -653,6 +653,346 @@ async fn refused_keychain_changes_send_the_stored_state_again() {
     };
     assert!(message.contains("Enter the key again"), "{message}");
     assert!(!message.contains("sk-refused"), "{message}");
+
+    handle.shutdown_and_wait().await;
+}
+
+/// Keychain without a default keyring, whose user declines to create one.
+#[derive(Default)]
+struct DeclinedKeychain(MemorySecretStore);
+
+impl SecretStore for DeclinedKeychain {
+    fn get(&self, account: &str) -> CoreResult<Option<SecretKey>> {
+        self.0.get(account)
+    }
+
+    fn set(&self, _account: &str, _secret: &SecretKey) -> CoreResult<()> {
+        Err(CoreError::SecretStorageDeclined("prompt dismissed".into()))
+    }
+
+    fn delete(&self, account: &str) -> CoreResult<()> {
+        self.0.delete(account)
+    }
+}
+
+/// A secret that is only in memory must never be announced as simply "saved".
+#[tokio::test(flavor = "multi_thread")]
+async fn secrets_kept_for_the_session_are_announced_as_such() {
+    let secrets = DeferredSecretStore::from_probe_fn(TEST_DEADLINE, || {
+        Ok(Arc::new(DeclinedKeychain::default()) as Arc<dyn SecretStore>)
+    }) as Arc<dyn SecretStore>;
+    let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).unwrap());
+    let mut provider = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    provider.display_name = "Declined Provider".to_owned();
+    provider.base_url = "http://127.0.0.1:9/v1".to_owned();
+    provider.keychain_account = "provider:declined".to_owned();
+    store.upsert_provider_config(&provider).unwrap();
+
+    let (handle, mut events) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        Arc::clone(&secrets),
+        EngineConfig {
+            auto_detect_local: false,
+            ..EngineConfig::default()
+        },
+    );
+    let commands = [
+        (
+            AppCommand::SaveApiKey {
+                provider_id: Some(provider.id),
+                provider: provider.kind,
+                account: provider.keychain_account.clone(),
+                api_key: SecretKey::new("sk-typed"),
+            },
+            ["API Key Saved", "API Key Saved (Session Only)"],
+        ),
+        (
+            AppCommand::SaveProviderConfig {
+                config: provider.clone(),
+            },
+            ["Provider Saved", "Provider Saved (Session Only)"],
+        ),
+        (
+            AppCommand::SaveMcpServer {
+                config: McpServerConfig {
+                    id: "docs".to_owned(),
+                    name: "Docs".to_owned(),
+                    transport: McpTransport::Http {
+                        url: "http://127.0.0.1:9/mcp".to_owned(),
+                        headers: BTreeMap::from([(
+                            "X-Docs-Token".to_owned(),
+                            "typed-token".to_owned(),
+                        )]),
+                    },
+                    enabled: false,
+                    tool_timeout_secs: None,
+                },
+            },
+            ["MCP Server Saved", "MCP Server Saved (Session Only)"],
+        ),
+    ];
+    for (command, titles) in commands {
+        handle.send(command).unwrap();
+        let (level, title, message) = next_notification(&mut events, &titles).await;
+        assert_eq!(
+            (level, title.as_str()),
+            (NotificationLevel::Warning, titles[1])
+        );
+        assert!(message.contains("lost on restart"), "{message}");
+        assert!(!message.contains("typed"), "{message}");
+        // The keychain is in use, so it is not called unavailable.
+        assert!(message.contains("no default keyring"), "{message}");
+        assert!(!message.contains("unavailable"), "{message}");
+    }
+
+    // A search key is announced and listed in the same way.
+    let backend = shale_core::WebSearchBackend::Brave;
+    handle
+        .send(AppCommand::SaveWebSearchKey {
+            backend,
+            api_key: SecretKey::new("brave-typed"),
+        })
+        .unwrap();
+    recv_until(&mut events, |event| {
+        matches!(
+            event,
+            CoreEvent::WebSearchKeysUpdated { configured, session_only }
+                if configured.contains(&backend) && session_only.contains(&backend)
+        )
+    })
+    .await;
+    let titles = ["API Key Saved", "API Key Saved (Session Only)"];
+    let (_, title, message) = next_notification(&mut events, &titles).await;
+    assert_eq!(title, titles[1]);
+    assert!(message.contains("no default keyring"), "{message}");
+    assert_eq!(
+        secrets
+            .get(&provider.keychain_account)
+            .unwrap()
+            .as_ref()
+            .map(SecretKey::expose),
+        Some("sk-typed")
+    );
+
+    handle.shutdown_and_wait().await;
+}
+
+/// Keychain without a default keyring. The prompt to create one stays open until
+/// `answered` is set, and is declined while `accepting` is not.
+struct PromptingKeychain {
+    inner: MemorySecretStore,
+    answered: AtomicBool,
+    accepting: AtomicBool,
+    prompts: AtomicUsize,
+}
+
+impl SecretStore for PromptingKeychain {
+    fn get(&self, account: &str) -> CoreResult<Option<SecretKey>> {
+        self.inner.get(account)
+    }
+
+    fn set(&self, account: &str, secret: &SecretKey) -> CoreResult<()> {
+        self.prompts.fetch_add(1, Ordering::SeqCst);
+        while !self.answered.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if !self.accepting.load(Ordering::SeqCst) {
+            return Err(CoreError::SecretStorageDeclined("prompt dismissed".into()));
+        }
+        self.inner.set(account, secret)
+    }
+
+    fn delete(&self, account: &str) -> CoreResult<()> {
+        self.inner.delete(account)
+    }
+
+    fn stores_new_secrets_without_prompt(&self) -> bool {
+        self.accepting.load(Ordering::SeqCst)
+    }
+}
+
+/// **Save** with a typed key sends the key and the settings as two commands. They
+/// must not both ask to create a keyring, and Settings must learn where the key is.
+#[tokio::test(flavor = "multi_thread")]
+async fn typing_a_declined_key_again_asks_once_and_settings_learn_where_it_is() {
+    let keychain = Arc::new(PromptingKeychain {
+        inner: MemorySecretStore::new(),
+        answered: AtomicBool::new(true),
+        accepting: AtomicBool::new(false),
+        prompts: AtomicUsize::new(0),
+    });
+    let probed = Arc::clone(&keychain);
+    let secrets =
+        DeferredSecretStore::from_probe_fn(
+            TEST_DEADLINE,
+            move || Ok(probed as Arc<dyn SecretStore>),
+        ) as Arc<dyn SecretStore>;
+    let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).unwrap());
+    let mut provider = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    provider.display_name = "Declined Provider".to_owned();
+    provider.base_url = "http://127.0.0.1:9/v1".to_owned();
+    provider.keychain_account = "provider:declined-again".to_owned();
+    store.upsert_provider_config(&provider).unwrap();
+    secrets
+        .set(&provider.keychain_account, &SecretKey::new("sk-first"))
+        .unwrap();
+    assert_eq!(keychain.prompts.load(Ordering::SeqCst), 1);
+
+    let (handle, mut events) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        Arc::clone(&secrets),
+        EngineConfig {
+            auto_detect_local: false,
+            ..EngineConfig::default()
+        },
+    );
+    let lists_key_as_session_only = |event: &CoreEvent, expected: bool| {
+        matches!(
+            event,
+            CoreEvent::ProvidersUpdated {
+                configured_provider_ids,
+                session_only_provider_ids,
+                ..
+            } if configured_provider_ids.contains(&provider.id)
+                && session_only_provider_ids.contains(&provider.id) == expected
+        )
+    };
+
+    keychain.answered.store(false, Ordering::SeqCst);
+    handle
+        .send(AppCommand::SaveApiKey {
+            provider_id: Some(provider.id),
+            provider: provider.kind,
+            account: provider.keychain_account.clone(),
+            api_key: SecretKey::new("sk-second"),
+        })
+        .unwrap();
+    handle
+        .send(AppCommand::SaveProviderConfig {
+            config: provider.clone(),
+        })
+        .unwrap();
+    // The settings are saved while the prompt for the key is still open.
+    recv_until(&mut events, |event| lists_key_as_session_only(event, true)).await;
+    let (level, _, _) = next_notification(&mut events, &["Provider Saved"]).await;
+    assert_eq!(level, NotificationLevel::Success);
+    keychain.answered.store(true, Ordering::SeqCst);
+    next_notification(&mut events, &["API Key Saved (Session Only)"]).await;
+    assert_eq!(keychain.prompts.load(Ordering::SeqCst), 2);
+
+    // Agreeing to a keyring for an MCP secret also saves the provider key.
+    keychain.accepting.store(true, Ordering::SeqCst);
+    handle
+        .send(AppCommand::SaveMcpServer {
+            config: McpServerConfig {
+                id: "docs".to_owned(),
+                name: "Docs".to_owned(),
+                transport: McpTransport::Http {
+                    url: "http://127.0.0.1:9/mcp".to_owned(),
+                    headers: BTreeMap::from([(
+                        "X-Docs-Token".to_owned(),
+                        "typed-token".to_owned(),
+                    )]),
+                },
+                enabled: false,
+                tool_timeout_secs: None,
+            },
+        })
+        .unwrap();
+    recv_until(&mut events, |event| lists_key_as_session_only(event, false)).await;
+    assert_eq!(
+        keychain
+            .get(&provider.keychain_account)
+            .unwrap()
+            .as_ref()
+            .map(SecretKey::expose),
+        Some("sk-second")
+    );
+
+    handle.shutdown_and_wait().await;
+}
+
+/// Deleting an MCP server can also save a declined provider key, so Settings must
+/// learn that the key is in the keychain now.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_an_mcp_server_updates_where_a_declined_provider_key_is() {
+    let keychain = Arc::new(PromptingKeychain {
+        inner: MemorySecretStore::new(),
+        answered: AtomicBool::new(true),
+        accepting: AtomicBool::new(false),
+        prompts: AtomicUsize::new(0),
+    });
+    let probed = Arc::clone(&keychain);
+    let secrets =
+        DeferredSecretStore::from_probe_fn(
+            TEST_DEADLINE,
+            move || Ok(probed as Arc<dyn SecretStore>),
+        ) as Arc<dyn SecretStore>;
+    let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).unwrap());
+    let mut provider = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    provider.base_url = "http://127.0.0.1:9/v1".to_owned();
+    provider.keychain_account = "provider:declined-delete".to_owned();
+    store.upsert_provider_config(&provider).unwrap();
+    store
+        .upsert_mcp_server(&McpServerConfig {
+            id: "docs".to_owned(),
+            name: "Docs".to_owned(),
+            transport: McpTransport::Http {
+                url: "http://127.0.0.1:9/mcp".to_owned(),
+                headers: BTreeMap::from([("X-Docs-Token".to_owned(), "typed-token".to_owned())]),
+            },
+            enabled: false,
+            tool_timeout_secs: None,
+        })
+        .unwrap();
+
+    let (handle, mut events) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        Arc::clone(&secrets),
+        EngineConfig {
+            auto_detect_local: false,
+            ..EngineConfig::default()
+        },
+    );
+    let lists_key_as_session_only = |event: &CoreEvent, expected: bool| {
+        matches!(
+            event,
+            CoreEvent::ProvidersUpdated {
+                configured_provider_ids,
+                session_only_provider_ids,
+                ..
+            } if configured_provider_ids.contains(&provider.id)
+                && session_only_provider_ids.contains(&provider.id) == expected
+        )
+    };
+    handle
+        .send(AppCommand::SaveApiKey {
+            provider_id: Some(provider.id),
+            provider: provider.kind,
+            account: provider.keychain_account.clone(),
+            api_key: SecretKey::new("sk-typed"),
+        })
+        .unwrap();
+    recv_until(&mut events, |event| lists_key_as_session_only(event, true)).await;
+
+    keychain.accepting.store(true, Ordering::SeqCst);
+    handle
+        .send(AppCommand::DeleteMcpServer {
+            server_id: "docs".to_owned(),
+        })
+        .unwrap();
+    recv_until(&mut events, |event| lists_key_as_session_only(event, false)).await;
+    assert_eq!(
+        keychain
+            .get(&provider.keychain_account)
+            .unwrap()
+            .as_ref()
+            .map(SecretKey::expose),
+        Some("sk-typed")
+    );
 
     handle.shutdown_and_wait().await;
 }

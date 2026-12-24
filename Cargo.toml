@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/shale-core",
+    "crates/shale-net",
     "crates/shale-store",
     "crates/shale-providers",
     "crates/shale-mcp",
@@ -29,7 +30,9 @@ redundant_clone = "warn"
 
 [workspace.dependencies]
 # Internal workspace crates
+shale-app = { path = "crates/shale-app" }
 shale-core = { path = "crates/shale-core" }
+shale-net = { path = "crates/shale-net" }
 shale-store = { path = "crates/shale-store" }
 shale-providers = { path = "crates/shale-providers" }
 shale-mcp = { path = "crates/shale-mcp" }
@@ -45,7 +48,9 @@ futures = "0.3"
 async-trait = "0.1"
 
 # HTTP, SSE streaming & mock server
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "http2", "charset"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "http2"] }
+# URI types only. `shale-net` parses proxy settings with the parser reqwest uses.
+http = "1"
 bytes = "1"
 url = "2"
 encoding_rs = "0.8"
@@ -55,8 +60,9 @@ axum = "0.8"
 
 # Persistence & OS secret storage
 rusqlite = { version = "0.44", features = ["bundled", "functions", "modern_sqlite"] }
-keyring = { version = "3", features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
-dirs = "7"
+keyring = { version = "3", features = ["apple-native", "windows-native"] }
+oo7 = { version = "0.7.3", default-features = false, features = ["async-std", "native_crypto"] }
+dirs = "6"
 
 # Core data, serialization, errors & observability
 serde = { version = "1", features = ["derive"] }
@@ -69,6 +75,7 @@ chrono = { version = "0.4", features = ["serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 base64 = "0.23"
+sha2 = "0.11"
 unicode-segmentation = "1"
 # NFC only. `idna` already links this crate, so the Unicode tables are not duplicated.
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
@@ -91,6 +98,24 @@ debug = 0
 lto = "fat"
 strip = "symbols"
 codegen-units = 1
-opt-level = 3
+opt-level = "s"
 # Engine tasks recover from panics, so release builds must unwind like debug ones.
 panic = "unwind"
+
+# Keep hot domain, storage, SQLite, and streaming crates at opt-level = 3 so
+# ConversationTree, FTS5 search, RAG retrieval, and SSE coalescing preserve
+# full throughput while UI/graphics/TLS/platform crates optimize for size.
+[profile.release.package.shale-core]
+opt-level = 3
+
+[profile.release.package.shale-store]
+opt-level = 3
+
+[profile.release.package.shale-providers]
+opt-level = 3
+
+[profile.release.package.rusqlite]
+opt-level = 3
+
+[profile.release.package.libsqlite3-sys]
+opt-level = 3

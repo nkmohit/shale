@@ -9,6 +9,7 @@ use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::mcp::upsert_tool_call_record;
+use super::scheduler::BackgroundTaskKey;
 use super::stream_recovery::recover_panicked_stream;
 use super::tree_cache::reconcile_orphaned_streaming_messages;
 use super::*;
@@ -171,6 +172,17 @@ pub(super) fn dispatch_stop_generation(
     state.enqueue_conversation_task(conversation_id, async move {
         reconcile_orphaned_streaming_messages(&s, conversation_id, message_id).await;
     });
+
+    // With no reply to stop, Stop applies to the background work of this conversation. This comes
+    // after the reconcile step, which would otherwise cancel a turn released by the compaction.
+    state.stop_compaction(conversation_id);
+    if state.cancel_background_task(BackgroundTaskKey::RegenerateTitle(conversation_id)) {
+        state.notify(
+            NotificationLevel::Info,
+            "Title Regeneration Stopped",
+            "Generating a new title was stopped.",
+        );
+    }
 }
 
 impl EngineState {
@@ -179,6 +191,12 @@ impl EngineState {
             .lock()
             .ok()
             .map_or(0, |reg| reg.next_terminal_seq)
+    }
+
+    pub(super) fn has_active_stream(&self, conversation_id: ConversationId) -> bool {
+        self.streams
+            .lock()
+            .is_ok_and(|reg| reg.active.contains_key(&conversation_id))
     }
 
     /// Final state of a recently finished stream message, if it is still retained.

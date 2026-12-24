@@ -104,6 +104,7 @@ fn second_card_of_a_built_in_kind_saves_its_own_key_and_can_be_removed(cx: &mut 
             window.click(id("save"), cx);
             assert!(view.read(cx).state().is_provider_configured(&imported));
             window.click(id("delete-config"), cx);
+            window.click("delete-confirm-accept", cx);
         })
         .unwrap();
 
@@ -149,6 +150,7 @@ fn provider_url_sync_preset_sliders_ollama_detection_and_theme_bootstrap(cx: &mu
                     providers: custom_providers,
                     configured_keys: vec![],
                     configured_provider_ids: vec![],
+                    session_only_provider_ids: Vec::new(),
                 },
                 window,
                 cx,
@@ -170,7 +172,7 @@ fn provider_url_sync_preset_sliders_ollama_detection_and_theme_bootstrap(cx: &mu
             provider_kind: ProviderKind::Ollama,
             context_window: 131_072,
             max_output_tokens: 8_192,
-            supports_vision: false,
+            supports_vision: Some(false),
             supports_tools: true,
             supports_reasoning: false,
             pricing: None,
@@ -550,6 +552,7 @@ fn multi_instance_provider_presets_local_discovery_and_provider_crud(cx: &mut Te
             gpui_kit::SharedString::from(format!("provider-delete-key-Groq-{groq_idx}")),
             cx,
         );
+        window.click("delete-confirm-accept", cx);
         // Delete DeepSeek provider config -> emits DeleteProviderConfig
         let ds_idx = view
             .read(cx)
@@ -562,6 +565,7 @@ fn multi_instance_provider_presets_local_discovery_and_provider_crud(cx: &mut Te
             gpui_kit::SharedString::from(format!("provider-delete-config-DeepSeek-{ds_idx}")),
             cx,
         );
+        window.click("delete-confirm-accept", cx);
 
         // Trigger Local Runtime Auto-Discovery and receive discovered runtimes
         window.click("discover-local-runtimes-btn", cx);
@@ -648,6 +652,7 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
         window.click("settings-knowledge-add-btn", cx);
         window.click("settings-knowledge-reindex-0", cx);
         window.click("settings-knowledge-remove-0", cx);
+        window.click("delete-confirm-accept", cx);
 
         // 2. Universal Auto-Import (8 formats)
         let import_input = view.read(cx).import_path_input().clone();
@@ -1518,7 +1523,7 @@ fn issue_150_honest_local_detection_session_only_badges_and_pluralization(cx: &m
             provider_kind: ProviderKind::Ollama,
             context_window: 131_072,
             max_output_tokens: 8_192,
-            supports_vision: false,
+            supports_vision: Some(false),
             supports_tools: true,
             supports_reasoning: false,
             pricing: None,
@@ -1608,18 +1613,25 @@ fn issue_150_honest_local_detection_session_only_badges_and_pluralization(cx: &m
                 provider_kind: ProviderKind::OpenAiCompatible,
                 context_window: 128_000,
                 max_output_tokens: 4_096,
-                supports_vision: false,
+                supports_vision: Some(false),
                 supports_tools: true,
                 supports_reasoning: false,
                 pricing: None,
             })
             .collect();
+        let session_only_event = CoreEvent::ProvidersUpdated {
+            providers: providers.clone(),
+            configured_keys: vec![ProviderKind::OpenAiCompatible],
+            configured_provider_ids: vec![custom_id],
+            session_only_provider_ids: vec![custom_id],
+        };
         view.update(cx, |v, cx| {
             v.apply_core_event(
                 CoreEvent::ProvidersUpdated {
                     providers,
                     configured_keys: vec![ProviderKind::OpenAiCompatible],
                     configured_provider_ids: vec![custom_id],
+                    session_only_provider_ids: Vec::new(),
                 },
                 window,
                 cx,
@@ -1653,8 +1665,8 @@ fn issue_150_honest_local_detection_session_only_badges_and_pluralization(cx: &m
             Some("Session only · 4 models")
         );
         assert_eq!(
-            window.find(storage_id).label(),
-            Some("Session only (volatile memory)")
+            window.find(storage_id.clone()).label(),
+            Some("Session only")
         );
 
         // Switching to 1 model confirms exact singular "Session only · 1 model".
@@ -1669,7 +1681,7 @@ fn issue_150_honest_local_detection_session_only_badges_and_pluralization(cx: &m
                         provider_kind: ProviderKind::OpenAiCompatible,
                         context_window: 128_000,
                         max_output_tokens: 4_096,
-                        supports_vision: false,
+                        supports_vision: Some(false),
                         supports_tools: true,
                         supports_reasoning: false,
                         pricing: None,
@@ -1681,8 +1693,32 @@ fn issue_150_honest_local_detection_session_only_badges_and_pluralization(cx: &m
         });
         window.render_frame(cx);
         assert_eq!(
+            window.find(status_id.clone()).label(),
+            Some("Session only · 1 model")
+        );
+
+        // A key that stayed in memory beside a working keychain says so too, and only
+        // that key: OpenAI shares the store but not the label.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::SecretStoreStatusChanged {
+                    volatile: false,
+                    reason: None,
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(session_only_event, window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
             window.find(status_id).label(),
             Some("Session only · 1 model")
+        );
+        assert_eq!(window.find(storage_id).label(), Some("Session only"));
+        assert_eq!(
+            window.find("provider-storage-OpenAI").label(),
+            Some("Stored in OS Keychain")
         );
     })
     .unwrap();
@@ -1767,7 +1803,7 @@ fn settings_provider_and_empty_state_hints_reflect_secret_store_backend(cx: &mut
         assert!(volatile_subtitle.contains("cleared on restart"));
         assert_eq!(
             window.find("provider-storage-OpenAI").label(),
-            Some("Session only (volatile memory)")
+            Some("Session only")
         );
         assert_eq!(
             window.find("provider-key-OpenAI").placeholder(),
@@ -1793,7 +1829,7 @@ fn settings_provider_and_empty_state_hints_reflect_secret_store_backend(cx: &mut
         let groq_key_id = gpui_kit::SharedString::from(format!("provider-key-Groq-{groq_idx}"));
         assert_eq!(
             window.find(groq_storage_id).label(),
-            Some("Session only (volatile memory)")
+            Some("Session only")
         );
         assert_eq!(
             window.find(groq_key_id).placeholder(),
@@ -1922,7 +1958,7 @@ fn settings_initial_volatile_secret_store_shows_session_only_hints_from_first_fr
         assert!(subtitle.contains("this session only"));
         assert_eq!(
             window.find("provider-storage-Anthropic").label(),
-            Some("Session only (volatile memory)")
+            Some("Session only")
         );
         assert_eq!(
             window.find("provider-key-Anthropic").placeholder(),
@@ -2245,6 +2281,7 @@ fn clearing_a_key_shows_it_until_the_engine_confirms_the_removal(cx: &mut TestAp
         assert_ne!(before, "Not configured");
 
         window.click("provider-delete-key-OpenAI", cx);
+        window.click("delete-confirm-accept", cx);
         window.render_frame(cx);
         assert!(
             commands
@@ -2266,6 +2303,7 @@ fn clearing_a_key_shows_it_until_the_engine_confirms_the_removal(cx: &mut TestAp
                     providers,
                     configured_keys: Vec::new(),
                     configured_provider_ids: Vec::new(),
+                    session_only_provider_ids: Vec::new(),
                 },
                 window,
                 cx,

@@ -6,14 +6,16 @@ use shale_core::{ArenaSession, ArenaSessionId, CoreError};
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 
+use super::usage_ledger::sync_arena_usage_tx;
 use super::{from_micros, parse_id, parse_json, readable_start, to_micros};
 
 /// Arena sessions.
 impl Store {
-    /// Inserts or replaces an arena session.
+    /// Inserts or replaces an arena session and records finished columns in the
+    /// usage ledger.
     pub fn save_arena_session(&self, session: &ArenaSession) -> StoreResult<()> {
-        self.with_conn(|conn| {
-            conn.execute(
+        self.with_tx(|tx| {
+            tx.execute(
                 "INSERT INTO arena_sessions (id, prompt, columns_json, winner, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(id) DO UPDATE SET
@@ -27,7 +29,7 @@ impl Store {
                     to_micros(session.created_at),
                 ],
             )?;
-            Ok(())
+            sync_arena_usage_tx(tx, session)
         })
     }
 
@@ -90,7 +92,8 @@ impl Store {
         })
     }
 
-    /// Deletes an arena session. Returns `false` if absent.
+    /// Deletes an arena session, keeping its spend in the usage ledger.
+    /// Returns `false` if absent.
     pub fn delete_arena_session(&self, id: ArenaSessionId) -> StoreResult<bool> {
         self.with_conn(|conn| {
             Ok(conn.execute(

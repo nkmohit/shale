@@ -26,7 +26,10 @@ pub mod relocate;
 pub mod repo;
 pub mod search;
 pub mod secrets;
-#[cfg(feature = "system-keyring")]
+#[cfg(all(
+    feature = "system-keyring",
+    not(any(target_os = "linux", target_os = "freebsd"))
+))]
 mod split_secrets;
 
 pub use db::{
@@ -50,11 +53,12 @@ pub use integrity::{
     run_throttled_integrity_check, run_throttled_integrity_check_weak,
 };
 pub use knowledge::{
-    CitedContext, CitedPassage, EMBEDDING_DIM, IndexStats, KnowledgeEmbedder, KnowledgeFolder,
-    KnowledgeRetrievalMode, KnowledgeSearchResult, LineChunk, MAX_INDEXABLE_FILE_BYTES,
-    chunk_document, cosine_similarity_f32_le, cosine_similarity_quantized, embed_text,
-    encode_semantic_vector, extract_pdf_text, format_cited_context, normalize_f32_vector,
-    quantize_embedding,
+    BroadRoot, CitedContext, CitedPassage, EMBEDDING_DIM, EmbedError, ExternalText, IndexStats,
+    KnowledgeEmbedder, KnowledgeFolder, KnowledgeFolderPreview, KnowledgeRetrievalMode,
+    KnowledgeSearchResult, LineChunk, MAX_INDEXABLE_FILE_BYTES, broad_root, chunk_document,
+    cosine_similarity_f32_le, cosine_similarity_quantized, embed_text, encode_semantic_vector,
+    extract_pdf_text, format_cited_context, format_external_prompt, format_external_resource,
+    normalize_f32_vector, preview_knowledge_folder, quantize_embedding,
 };
 pub use library::{
     LIBRARY_FORMAT, LIBRARY_VERSION, LibraryExportOutcome, LibraryImportOutcome,

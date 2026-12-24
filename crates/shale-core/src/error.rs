@@ -65,6 +65,11 @@ pub enum CoreError {
     #[error("secret store unavailable: {0}")]
     SecretStoreUnavailable(String),
 
+    /// There is no place to save a new secret, and the user declined to create
+    /// one. Nothing was stored or changed.
+    #[error("secret not saved: {0}")]
+    SecretStorageDeclined(String),
+
     /// The secret exceeds a length limit of the storage backend.
     #[error("secret cannot be stored: {0}")]
     SecretTooLong(String),

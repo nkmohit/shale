@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use chrono::Utc;
 use rusqlite::OptionalExtension;
 use shale_core::{ConversationId, ConversationTree, Message, MessageId, MessageStatus};
 
@@ -9,7 +10,7 @@ use crate::error::StoreResult;
 use crate::export::redact_private_details;
 use crate::repo::{
     advance_conversation_tx, conversation_exists_tx, extend_active_branch_tx,
-    insert_conversation_tx, insert_message_tx,
+    insert_conversation_tx, insert_message_without_spend_tx,
 };
 
 use super::common::{derive_uuid, format_namespace};
@@ -79,6 +80,7 @@ pub(crate) fn persist_tree_tx(
     let needs_remap = if exists {
         if skip_existing {
             if format == ImportSourceFormat::ShaleJson {
+                tree.clamp_future_timestamps(Utc::now());
                 return merge_new_messages_tx(tx, &tree, &cancelled, report, notes);
             }
             report.skipped += 1;
@@ -100,6 +102,7 @@ pub(crate) fn persist_tree_tx(
     if needs_remap {
         tree = remap_tree_ids(tree, exists, format)?;
     }
+    tree.clamp_future_timestamps(Utc::now());
 
     // Ensure foreign-key integrity if an imported Shale conversation references a folder
     // that does not exist in the destination database.
@@ -154,7 +157,9 @@ fn cancel_in_progress_messages(tree: &mut ConversationTree) -> HashSet<MessageId
 
 /// Saves `messages`, which are sorted by time, or leaves that to the caller.
 ///
-/// Exports written by older versions contain local paths and secret URLs.
+/// The file may come from another person or computer, or hold spend that the ledger kept
+/// when the chat was deleted, so it never adds spend. Exports written by older versions
+/// contain local paths and secret URLs.
 fn write_messages(
     tx: &rusqlite::Transaction<'_>,
     messages: &[&Message],
@@ -162,7 +167,7 @@ fn write_messages(
 ) -> StoreResult<()> {
     let Some(unwritten) = &mut notes.unwritten else {
         for msg in messages {
-            insert_message_tx(tx, &redact_private_details(msg))?;
+            insert_message_without_spend_tx(tx, &redact_private_details(msg))?;
         }
         return Ok(());
     };
@@ -313,7 +318,7 @@ fn remap_tree_ids(
         }
         msg.parent_id = msg.parent_id.and_then(|pid| id_map.get(&pid).copied());
         // Remapped trees duplicate existing conversation/message rows in this store;
-        // clear usage and latency so cost analytics do not double-count spend.
+        // clear usage and latency so the copy does not claim them again.
         msg.usage = None;
         msg.latency = None;
     }

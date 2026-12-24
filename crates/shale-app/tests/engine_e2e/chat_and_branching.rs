@@ -29,10 +29,11 @@ async fn send_message_streams_coalesced_deltas_and_persists_to_sqlite() {
             title: None,
             folder_id: None,
             preset_id: None,
+            request_id: None,
         })
         .unwrap();
     let conv_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        CoreEvent::ConversationCreated { tree, .. } => Some(tree.conversation().id),
         _ => None,
     })
     .await;
@@ -132,10 +133,11 @@ async fn edit_and_branch_and_switch_branch_persist_and_navigate() {
             title: Some("Branching Test".into()),
             folder_id: None,
             preset_id: None,
+            request_id: None,
         })
         .unwrap();
     let conv_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        CoreEvent::ConversationCreated { tree, .. } => Some(tree.conversation().id),
         _ => None,
     })
     .await;
@@ -326,10 +328,11 @@ async fn save_api_key_uses_secret_store_only_and_never_touches_sqlite_file() {
             title: Some("Secret Test".into()),
             folder_id: None,
             preset_id: None,
+            request_id: None,
         })
         .unwrap();
     let conv_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        CoreEvent::ConversationCreated { tree, .. } => Some(tree.conversation().id),
         _ => None,
     })
     .await;
@@ -717,10 +720,11 @@ async fn failed_generation_persists_error_status_across_reload() {
             title: Some("Missing key".into()),
             folder_id: None,
             preset_id: None,
+            request_id: None,
         })
         .unwrap();
     let conv_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        CoreEvent::ConversationCreated { tree, .. } => Some(tree.conversation().id),
         _ => None,
     })
     .await;

@@ -1,12 +1,12 @@
-//! Token usage and cost summary analytics across messages and arena runs.
+//! Token usage and cost summary analytics over the usage ledger.
 
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use rusqlite::{Row, params};
+use rusqlite::params;
 use shale_core::{
-    ArenaColumn, CostPeriod, CostSummary, ModelCostBreakdown, ProviderKind, TokenUsage,
-    estimate_cost_for_model_at, pricing_change_instants,
+    CostPeriod, CostSummary, ModelCostBreakdown, ModelPricing, ProviderKind, TokenUsage,
+    pricing_change_instants, pricing_for_model_at,
 };
 
 use crate::db::Store;
@@ -17,13 +17,14 @@ use super::{enum_from_string, to_micros};
 /// Analytics.
 impl Store {
     /// Aggregates request counts, token usage, and USD cost per provider/model
-    /// from the usage recorded on stored messages and arena session columns.
+    /// from the usage ledger, which covers chats, Arena, Quick Ask, titles, and
+    /// compaction, including those whose conversation has since been deleted.
     ///
-    /// Messages are priced with [`shale_core::estimate_cost_for_model_at`] at the rates in
-    /// effect when they were created. Arena columns use their recorded `cost_usd` when
-    /// finite and non-negative, falling back to the rates at session creation. Models without
-    /// known pricing contribute tokens and increment `unpriced_requests` instead
-    /// of silently counting as `$0.00`.
+    /// Entries with a recorded `cost_usd` use it; the rest are priced one by one with
+    /// [`shale_core::pricing_for_model_at`] at the rates in effect when they occurred, or at
+    /// today's rates if they are dated in the future (see
+    /// [`shale_core::Message::estimated_cost_usd`]). Models without known pricing contribute
+    /// tokens and increment `unpriced_requests` instead of silently counting as `$0.00`.
     pub fn compute_cost_summary(&self) -> StoreResult<CostSummary> {
         self.compute_cost_summary_since(None)
     }
@@ -35,141 +36,74 @@ impl Store {
         period: CostPeriod,
         now: DateTime<Utc>,
     ) -> StoreResult<CostSummary> {
-        self.compute_cost_summary_since(period.since(now))
+        self.compute_cost_summary_as_of(period.since(now), now)
     }
 
     /// Aggregates request counts, token usage, and USD cost per provider/model
-    /// from stored messages and arena sessions created at or after `since` (or
-    /// all time when `since` is `None`).
+    /// from ledger entries at or after `since` (or all time when `since` is
+    /// `None`).
     pub fn compute_cost_summary_since(
         &self,
         since: Option<DateTime<Utc>>,
     ) -> StoreResult<CostSummary> {
-        let price_changes = pricing_change_instants();
-        let price_period = price_period_sql(&price_changes);
-        self.with_read_snapshot(|conn| {
+        self.compute_cost_summary_as_of(since, Utc::now())
+    }
+
+    fn compute_cost_summary_as_of(
+        &self,
+        since: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> StoreResult<CostSummary> {
+        // Without the changes still to come, usage dated in the future gets today's rates.
+        let mut price_changes = pricing_change_instants();
+        price_changes.retain(|&change| change <= now);
+        self.with_read_conn(|conn| {
             let mut acc: HashMap<(ProviderKind, String), (u64, u64, TokenUsage, f64)> =
                 HashMap::new();
-            let accumulate_message_group =
-                |acc: &mut HashMap<(ProviderKind, String), (u64, u64, TokenUsage, f64)>,
-                 row: &Row<'_>|
-                 -> rusqlite::Result<()> {
-                    let provider: String = row.get(0)?;
-                    let model: String = row.get(1)?;
-                    let count = u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0);
-                    if count == 0 {
-                        return Ok(());
-                    }
-                    let Ok(kind) = enum_from_string::<ProviderKind>("message provider", &provider)
-                    else {
-                        return Ok(());
-                    };
-                    let usage = TokenUsage {
-                        input_tokens: token_total(row, 3)?,
-                        output_tokens: token_total(row, 4)?,
-                        reasoning_tokens: token_total(row, 5)?,
-                        cached_tokens: token_total(row, 6)?,
-                        cache_creation_tokens: token_total(row, 7)?,
-                    };
-                    // Any instant in the group's price period selects the same rates.
-                    let period = usize::try_from(row.get::<_, i64>(8)?).unwrap_or(0);
-                    let priced_at = period
-                        .checked_sub(1)
-                        .and_then(|index| price_changes.get(index).copied())
-                        .unwrap_or(DateTime::<Utc>::MIN_UTC);
-                    let cost = estimate_cost_for_model_at(kind, &model, &usage, priced_at);
-                    record_cost_group(acc, kind, model, count, usage, cost);
-                    Ok(())
+            // Price lookups scan a table, so each provider/model pair is resolved once per
+            // price period. The period is the number of `price_changes` already in effect.
+            let mut prices: HashMap<(ProviderKind, String, usize), Option<ModelPricing>> =
+                HashMap::new();
+            // Prompt-length tiers are decided per request, so rows without a recorded cost
+            // must be priced one by one: summing tokens in SQL first would lose which rates
+            // apply.
+            let mut stmt = conn.prepare_cached(
+                "SELECT provider_id, model_id, input_tokens, output_tokens, reasoning_tokens,
+                        cached_tokens, cache_creation_tokens, request_count, occurred_at,
+                        cost_usd
+                 FROM usage_ledger
+                 WHERE occurred_at >= ?1",
+            )?;
+            let mut rows = stmt.query(params![since.map_or(i64::MIN, to_micros)])?;
+            while let Some(row) = rows.next()? {
+                let provider: String = row.get(0)?;
+                let model: String = row.get(1)?;
+                let Ok(kind) = enum_from_string::<ProviderKind>("ledger provider", &provider)
+                else {
+                    continue;
                 };
-            let accumulate_arena_row =
-                |acc: &mut HashMap<(ProviderKind, String), (u64, u64, TokenUsage, f64)>,
-                 row: &Row<'_>|
-                 -> rusqlite::Result<()> {
-                    let columns_json: String = row.get(0)?;
-                    let Ok(columns) = serde_json::from_str::<Vec<ArenaColumn>>(&columns_json)
-                    else {
-                        return Ok(());
-                    };
-                    let created_at = DateTime::from_timestamp_micros(row.get(1)?)
-                        .unwrap_or(DateTime::<Utc>::MIN_UTC);
-                    for col in columns {
-                        let Some(usage) = col.usage else {
-                            continue;
-                        };
-                        if col.model_id.is_empty() {
-                            continue;
-                        }
-                        let cost = col
-                            .cost_usd
-                            .filter(|usd| usd.is_finite() && *usd >= 0.0)
-                            .or_else(|| {
-                                estimate_cost_for_model_at(
-                                    col.provider_kind,
-                                    &col.model_id,
-                                    &usage,
-                                    created_at,
-                                )
-                            });
-                        record_cost_group(acc, col.provider_kind, col.model_id, 1, usage, cost);
-                    }
-                    Ok(())
+                let count = |index: usize| -> rusqlite::Result<u64> {
+                    Ok(u64::try_from(row.get::<_, i64>(index)?).unwrap_or(0))
                 };
-
-            if let Some(cutoff) = since {
-                let cutoff_micros = to_micros(cutoff);
-                let mut msg_stmt = conn.prepare_cached(&format!(
-                    "SELECT provider_id, model_id, COUNT(*),
-                            TOTAL(usage_input_tokens),
-                            TOTAL(usage_output_tokens),
-                            TOTAL(usage_reasoning_tokens),
-                            TOTAL(usage_cached_tokens),
-                            TOTAL(usage_cache_creation_tokens),
-                            {price_period} AS price_period
-                     FROM messages
-                     WHERE usage_input_tokens IS NOT NULL
-                       AND provider_id IS NOT NULL
-                       AND model_id IS NOT NULL
-                       AND created_at >= ?1
-                     GROUP BY provider_id, model_id, price_period",
-                ))?;
-                let mut msg_rows = msg_stmt.query(params![cutoff_micros])?;
-                while let Some(row) = msg_rows.next()? {
-                    accumulate_message_group(&mut acc, row)?;
-                }
-
-                let mut arena_stmt = conn.prepare_cached(
-                    "SELECT columns_json, created_at FROM arena_sessions WHERE created_at >= ?1",
-                )?;
-                let mut arena_rows = arena_stmt.query(params![cutoff_micros])?;
-                while let Some(row) = arena_rows.next()? {
-                    accumulate_arena_row(&mut acc, row)?;
-                }
-            } else {
-                let mut msg_stmt = conn.prepare_cached(&format!(
-                    "SELECT provider_id, model_id, COUNT(*),
-                            TOTAL(usage_input_tokens),
-                            TOTAL(usage_output_tokens),
-                            TOTAL(usage_reasoning_tokens),
-                            TOTAL(usage_cached_tokens),
-                            TOTAL(usage_cache_creation_tokens),
-                            {price_period} AS price_period
-                     FROM messages
-                     WHERE usage_input_tokens IS NOT NULL
-                       AND provider_id IS NOT NULL
-                       AND model_id IS NOT NULL
-                     GROUP BY provider_id, model_id, price_period",
-                ))?;
-                let mut msg_rows = msg_stmt.query([])?;
-                while let Some(row) = msg_rows.next()? {
-                    accumulate_message_group(&mut acc, row)?;
-                }
-
-                let mut arena_stmt =
-                    conn.prepare_cached("SELECT columns_json, created_at FROM arena_sessions")?;
-                let mut arena_rows = arena_stmt.query([])?;
-                while let Some(row) = arena_rows.next()? {
-                    accumulate_arena_row(&mut acc, row)?;
-                }
+                let usage = TokenUsage {
+                    input_tokens: count(2)?,
+                    output_tokens: count(3)?,
+                    reasoning_tokens: count(4)?,
+                    cached_tokens: count(5)?,
+                    cache_creation_tokens: count(6)?,
+                };
+                let requests = count(7)?;
+                let at = DateTime::from_timestamp_micros(row.get(8)?)
+                    .unwrap_or(DateTime::<Utc>::MIN_UTC)
+                    .min(now);
+                let cost = row.get::<_, Option<f64>>(9)?.or_else(|| {
+                    let period = price_changes.partition_point(|change| *change <= at);
+                    prices
+                        .entry((kind, model.clone(), period))
+                        .or_insert_with(|| pricing_for_model_at(kind, &model, at))
+                        .map(|pricing| pricing.estimate_turn_cost_usd(&usage, requests))
+                });
+                record_cost_group(&mut acc, kind, model, 1, usage, cost);
             }
             let breakdowns = acc
                 .into_iter()
@@ -192,29 +126,6 @@ impl Store {
             Ok(CostSummary::from_breakdowns(breakdowns))
         })
     }
-}
-
-/// Reads a `TOTAL(...)` token column.
-///
-/// SQLite's `SUM` over integers fails with "integer overflow", so a few absurd
-/// counts (for example from an edited import file) would make every summary fail.
-/// `TOTAL` adds as floating point and never fails. It is exact up to 2^53 tokens,
-/// and the cast saturates negative and oversized totals.
-fn token_total(row: &Row<'_>, column: usize) -> rusqlite::Result<u64> {
-    Ok(row.get::<_, f64>(column)? as u64)
-}
-
-/// SQL expression numbering the price period of a message: 0 before the first price
-/// change, 1 from the first change on, and so forth. Only integers are interpolated.
-fn price_period_sql(price_changes: &[DateTime<Utc>]) -> String {
-    if price_changes.is_empty() {
-        return "0".to_owned();
-    }
-    price_changes
-        .iter()
-        .map(|&change| format!("(created_at >= {})", to_micros(change)))
-        .collect::<Vec<_>>()
-        .join(" + ")
 }
 
 fn record_cost_group(

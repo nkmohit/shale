@@ -10,7 +10,7 @@ use shale_core::{ConversationId, Message};
 
 use crate::db::Store;
 use crate::error::StoreResult;
-use crate::repo::insert_message_tx;
+use crate::repo::insert_message_without_spend_tx;
 
 /// Time after which a step ends and others get their turn.
 const STEP_TIME: Duration = Duration::from_millis(25);
@@ -66,7 +66,8 @@ impl<'a> Steps<'a> {
 }
 
 /// Inserts at least one and at most as many messages as fit into a step that began at
-/// `started`. Returns how many.
+/// `started`. Returns how many. An import never adds to the spending here, see
+/// [`crate::importers::persist_tree_tx`].
 pub(super) fn insert_some_messages(
     tx: &Transaction<'_>,
     started: Instant,
@@ -74,7 +75,7 @@ pub(super) fn insert_some_messages(
 ) -> StoreResult<u64> {
     let (mut inserted, mut bytes) = (0, 0);
     for message in messages.by_ref() {
-        insert_message_tx(tx, &message)?;
+        insert_message_without_spend_tx(tx, &message)?;
         inserted += 1;
         bytes += message.content.len();
         bytes += message
@@ -119,7 +120,7 @@ impl ChatPosition {
     pub(super) fn unfinished(created_at: chrono::DateTime<chrono::Utc>) -> Self {
         Self {
             active_leaf: None,
-            updated_at: crate::repo::to_micros(created_at),
+            updated_at: crate::repo::to_micros(created_at.min(chrono::Utc::now())),
         }
     }
 

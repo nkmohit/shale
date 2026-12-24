@@ -369,7 +369,7 @@ fn issue_163_titlebar_does_not_shift_horizontally_when_model_or_perf_chip_change
         display_name: "M1".into(),
         context_window: 128_000,
         max_output_tokens: 4096,
-        supports_vision: false,
+        supports_vision: Some(false),
         supports_tools: true,
         supports_reasoning: false,
         pricing: None,
@@ -380,7 +380,7 @@ fn issue_163_titlebar_does_not_shift_horizontally_when_model_or_perf_chip_change
         display_name: "Shale Ultra Long Benchmark Model Name (Extended Context Preview)".into(),
         context_window: 200_000,
         max_output_tokens: 8192,
-        supports_vision: true,
+        supports_vision: Some(true),
         supports_tools: true,
         supports_reasoning: true,
         pricing: None,
@@ -455,7 +455,7 @@ fn titlebar_mode_tabs_and_composer_chips_stay_stable_across_model_name_lengths(
             max_output_tokens: 16_384,
             pricing: None,
             supports_tools: true,
-            supports_vision: true,
+            supports_vision: Some(true),
             supports_reasoning: true,
         },
         shale_core::ModelInfo {
@@ -466,7 +466,7 @@ fn titlebar_mode_tabs_and_composer_chips_stay_stable_across_model_name_lengths(
             max_output_tokens: 16_384,
             pricing: None,
             supports_tools: true,
-            supports_vision: true,
+            supports_vision: Some(true),
             supports_reasoning: true,
         },
         shale_core::ModelInfo {
@@ -477,7 +477,7 @@ fn titlebar_mode_tabs_and_composer_chips_stay_stable_across_model_name_lengths(
             max_output_tokens: 8_192,
             pricing: None,
             supports_tools: true,
-            supports_vision: false,
+            supports_vision: Some(false),
             supports_reasoning: true,
         },
     ];
@@ -590,7 +590,7 @@ fn titlebar_and_composer_widths_stay_stable_at_compact_viewport(cx: &mut TestApp
             max_output_tokens: 16_384,
             pricing: None,
             supports_tools: true,
-            supports_vision: true,
+            supports_vision: Some(true),
             supports_reasoning: true,
         },
         shale_core::ModelInfo {
@@ -601,7 +601,7 @@ fn titlebar_and_composer_widths_stay_stable_at_compact_viewport(cx: &mut TestApp
             max_output_tokens: 8_192,
             pricing: None,
             supports_tools: true,
-            supports_vision: false,
+            supports_vision: Some(false),
             supports_reasoning: true,
         },
     ];

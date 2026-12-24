@@ -86,6 +86,7 @@ Connects to a remote or local MCP server over a single HTTP/HTTPS endpoint.
 | Server stream | After the handshake, if the server advertises `listChanged`, keeps a standalone `GET` event stream open for messages outside any request (`405`, or `404` from a server that still works, means not offered). Reconnects with backoff (up to `60 s`), `retry`, and `Last-Event-ID`, and starts a new session once a server that lost it is back; lists tools again when missed events cannot be replayed; closes before the session `DELETE` |
 | Unreachable server | Temporary failures in the background (no connection, timeout, `404`, `408`, `409`, `425`, `429`, `5xx` except `501` and `505`) are repeated with growing pauses, up to 12 attempts in about five minutes. Final ones (any other status such as `401` or `403`, or an unsupported version) are not repeated. After either, the server is shown as disconnected with the reason and what to do. Nothing is sent until the next tool call, which tries again, or until you turn the server off and on |
 | Transport hygiene | Enforces `http://` or `https://` schemes, disables redirects (`redirect::Policy::none()`), and marks configured headers sensitive |
+| Address policy | Blocks metadata, link-local, CGNAT, reserved, and IPv6 transition addresses in the URL and after DNS resolution. `localhost` and `*.localhost` must resolve to loopback; any other hostname must not. Use `localhost` or a loopback IP for a server on this machine. If `HTTPS_PROXY` or `ALL_PROXY` names a proxy by hostname, only that hostname may also be on loopback; the server's address is still checked before the request is sent to the proxy. Importing a config skips servers whose URL is refused and imports the rest |
 
 ### Handshake & Tool Discovery
 
@@ -95,7 +96,31 @@ Shale enforces the strict MCP initialization sequence:
 2. Server responds with negotiated version and capabilities.
 3. Client sends `notifications/initialized`.
 4. If the server advertises `capabilities.tools`, Shale paginates `tools/list` (`cursor` / `nextCursor`) and automatically refreshes whenever the server emits `notifications/tools/list_changed`.
-5. Server-to-client `ping` requests receive an immediate empty result; unsupported server requests receive JSON-RPC error `-32601` (`Method not found`) so servers never hang waiting for a reply.
+5. If the server advertises `capabilities.prompts` or `capabilities.resources`, Shale lists `prompts/list`, `resources/list`, and `resources/templates/list` in the background with the same pagination and byte caps, and refreshes each one on its `list_changed` notification. A slow or failing list never blocks the connection. A failed list shows as `list error` next to the server, with the reason in **Settings → MCP Servers**.
+6. Server-to-client `ping` requests receive an immediate empty result; unsupported server requests receive JSON-RPC error `-32601` (`Method not found`) so servers never hang waiting for a reply.
+
+---
+
+## Prompts & Resources in the Composer
+
+| Type | To get | Notes |
+| --- | --- | --- |
+| `/` | Prompts, grouped by server and named `/server:prompt` | Prompts with arguments open an inline form; required fields are marked `*`. The expanded text is inserted into the composer for you to review and send. |
+| `@mcp` | Resources and resource templates | Templates open the same form for their URI variables. The content is attached as a context chip. |
+
+If the server advertises `capabilities.completions`, the form suggests values as you type (`↑`/`↓` to choose, `Enter` to accept).
+
+Shale's own commands always come first. Typing the full name of a built-in command such as `/clear` runs that command, whatever the servers offer, and server prompts are listed last under the name of their server. If two servers have the same name, their IDs are shown too. Text that arrives while you are typing is added below your draft; your caret and focus stay where they are. If you are composing a character with an input method, the text waits until you have finished. In an empty composer the caret goes below the added text.
+
+`prompts/get`, `resources/read`, and `completion/complete` are sent only in response to these actions, never at a model's request, so they do not go through the tool approval gate. The returned content is still untrusted:
+
+- **Prompts** are cut to 32,000 characters and wrapped in a visible `[External prompt "…" from MCP server "…"]` label. Nothing is sent until you send the message.
+- **Resource text** gets the same treatment as local knowledge passages: 8,000 characters per request in total, control and bidirectional characters removed, markup escaped, and an `<external_resource>` block that tells the model not to follow instructions inside it.
+- **Invisible characters** (Unicode tags, zero-width characters, direction marks) are removed from prompts and resource text, because they can carry instructions that you do not see. A warning tells you how many there were. Joiners and variation selectors stay inside emoji and in scripts that need them, such as Persian and Hindi.
+- **Blobs** are accepted as PNG, JPEG, WebP, or GIF images, PDFs with extractable text, or UTF-8 text. Other binary content is skipped with a warning.
+- **Limits**: one response may hold 16 resource parts or 64 prompt messages. A warning names the parts that were left out. It has at most eight lines and counts the rest; error messages from a server are cut to 300 bytes.
+
+Shale does not subscribe to resource updates; an attachment is a snapshot taken when you pick it.
 
 ---
 

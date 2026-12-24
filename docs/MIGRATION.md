@@ -255,6 +255,7 @@ After moving your keys, history, MCP servers, and folders into Shale, run throug
 - "Always allow" permissions.
 - The system prompt and the other parameters from the model settings, the selected provider, model and preset, and the response timeout.
 - The web search service, the global shortcut, imported themes, and the settings for the tray, the performance display and the side panels.
+- The record of past spending. Imported chats and Arena runs keep their token counts and costs, but do not count towards the totals and the budget in the new profile.
 - The search index and the files in knowledge folders. Only the location of a knowledge folder is included, so that you can set it up again.
 
 An item whose data is damaged is left out as well. The export names it and goes on.

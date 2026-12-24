@@ -299,7 +299,7 @@ fn round_trip_into_a_new_profile_keeps_everything_and_leaks_nothing() {
     assert_ne!(files.id, "files");
     let presets = target.store.list_presets().unwrap();
     let mine = presets.iter().find(|p| p.name == "My preset").unwrap();
-    assert_eq!(mine.enabled_mcp_servers, [files.id.clone()]);
+    assert_eq!(mine.enabled_mcp_servers, std::slice::from_ref(&files.id));
     let providers = target.store.list_provider_configs().unwrap();
     let provider = providers
         .iter()
@@ -307,6 +307,13 @@ fn round_trip_into_a_new_profile_keeps_everything_and_leaks_nothing() {
         .unwrap();
     assert!(!provider.enabled);
     assert_eq!(provider.keychain_account, "endpoint:unused");
+
+    // Nothing was spent here, although the Arena run has a cost.
+    let conn = Connection::open(target.dir.path().join("shale.db")).unwrap();
+    let spending: i64 = conn
+        .query_row("SELECT COUNT(*) FROM usage_ledger", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(spending, 0);
 
     // Knowledge folders and settings wait for an answer.
     assert_eq!(outcome.report.knowledge_folders.len(), 1);
@@ -539,7 +546,7 @@ fn files_that_cannot_be_trusted_are_refused_and_change_nothing() {
     write_lines(&file, &wrong_place);
     refused("place in the file");
 
-    let mut miscounted = good.clone();
+    let mut miscounted = good;
     miscounted.last_mut().unwrap()["data"]["chats"] = json!(7);
     write_lines(&file, &miscounted);
     refused("number of items");
@@ -649,14 +656,18 @@ fn an_import_that_fails_half_way_says_so_and_can_be_completed() {
 fn long_chat(count: usize) -> ConversationTree {
     let mut tree = chat("Long", None);
     let text = "several words of text ".repeat(100);
+    // In the past, because an import moves times in the future to now.
+    let yesterday = tree.conversation().created_at - chrono::Duration::days(1);
     for index in 1..count {
         let conversation = tree.conversation().id;
-        let mut message = Message::user(conversation, tree.conversation().active_leaf, &text);
-        message.created_at += chrono::Duration::seconds(if index % 2 == 0 { 60 } else { -60 });
+        let message = Message::user(conversation, tree.conversation().active_leaf, &text);
         let id = tree.insert_message(message).unwrap();
+        let skew = chrono::Duration::seconds(if index % 2 == 0 { 60 } else { -60 });
+        tree.get_mut(id).unwrap().created_at = yesterday + skew;
         tree.conversation_mut().active_leaf = Some(id);
     }
-    tree.conversation_mut().updated_at += chrono::Duration::hours(1);
+    tree.conversation_mut().created_at = yesterday;
+    tree.conversation_mut().updated_at = yesterday + chrono::Duration::hours(1);
     tree
 }
 

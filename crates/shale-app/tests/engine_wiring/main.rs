@@ -34,6 +34,7 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
 mod global_hotkey;
+mod imported_themes;
 mod library;
 mod mcp_grant_schema_binding;
 mod mcp_security;

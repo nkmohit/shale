@@ -1567,7 +1567,10 @@ fn convert(
         active_leaf: active_leaf.map(&message_id),
     };
 
-    ConversationTree::from_messages(conversation, messages).map_err(|e| e.to_string())
+    let mut tree =
+        ConversationTree::from_messages(conversation, messages).map_err(|e| e.to_string())?;
+    tree.clamp_future_timestamps(Utc::now());
+    Ok(tree)
 }
 
 /// Maps an optional kept-parent key to its [`MessageId`].

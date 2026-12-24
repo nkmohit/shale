@@ -1,3 +1,5 @@
+use shale_core::{ProviderConfig, ProviderId};
+
 use super::helpers::*;
 use super::*;
 
@@ -490,7 +492,7 @@ fn composer_dropped_png_path_attaches_image_chip_and_submits_with_attachment(
         assert!(
             emitted.iter().any(|cmd| matches!(
                 cmd,
-                AppCommand::AttachFiles { paths } if paths == &vec!["/tmp/mock-screenshot.png".to_string()]
+                AppCommand::AttachFiles { paths, .. } if paths == &vec!["/tmp/mock-screenshot.png".to_string()]
             )),
             "dropping a file path must emit AppCommand::AttachFiles, got: {:?}",
             *emitted
@@ -510,6 +512,7 @@ fn composer_dropped_png_path_attaches_image_chip_and_submits_with_attachment(
         view.update(cx, |v, cx| {
             v.apply_core_event(
                 CoreEvent::ContextAttachmentReady {
+                    window_id: v.state().window_id,
                     attachment: png_att,
                     source_url: None,
                 },
@@ -547,6 +550,147 @@ fn composer_dropped_png_path_attaches_image_chip_and_submits_with_attachment(
             *sent
         );
         assert!(view.read(cx).state().composer_attachments.is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn dropped_folder_is_added_only_after_the_user_confirms_it(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.knowledge_embeddings = shale_core::KnowledgeEmbeddingConfig {
+        enabled: true,
+        endpoint_url: "https://user:hunter2@embed.example.com/v1".into(),
+        model: "embed-model".into(),
+    };
+    let window_id = state.window_id;
+    let (handle, view, commands) = mount_window(cx, state);
+    let proposal = |name: &str, file_count| CoreEvent::KnowledgeFolderProposed {
+        window_id,
+        proposal: shale_core::KnowledgeFolderProposal {
+            path: format!("/tmp/{name}"),
+            name: name.into(),
+            file_count,
+            file_limit_reached: false,
+        },
+    };
+    let added = || -> Vec<String> {
+        commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|cmd| match cmd {
+                AppCommand::AddKnowledgeFolder { path } => Some(path.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.handle_dropped_paths(vec!["/tmp/Declined".into(), "/tmp/Accepted".into()], cx);
+            v.apply_core_event(proposal("Declined", 1), window, cx);
+            v.apply_core_event(proposal("Accepted", 1234), window, cx);
+            // A second drop of the same folder must not queue a second prompt.
+            v.apply_core_event(proposal("Accepted", 1234), window, cx);
+        });
+        window.render_frame(cx);
+        assert!(added().is_empty(), "nothing may be added before an answer");
+
+        // Declining the first folder shows the second one and adds nothing.
+        let label = window
+            .find("composer-folder-proposal")
+            .label()
+            .expect("prompt label")
+            .to_owned();
+        assert!(label.contains("\"Declined\"") && label.contains("1 file will be indexed"));
+        window.click("composer-folder-proposal-cancel", cx);
+        window.render_frame(cx);
+        assert!(added().is_empty());
+
+        let label = window
+            .find("composer-folder-proposal")
+            .label()
+            .expect("prompt label")
+            .to_owned();
+        assert!(label.contains("\"Accepted\"") && label.contains("1,234 files"));
+        assert!(label.contains("sent to embed.example.com for embeddings"));
+        assert!(!label.contains("hunter2"));
+
+        window.click("composer-folder-proposal-confirm", cx);
+        window.render_frame(cx);
+        assert_eq!(added(), ["/tmp/Accepted"]);
+        assert!(window.try_find("composer-folder-proposal").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn escape_declines_only_the_folder_prompt_on_screen(cx: &mut TestAppContext) {
+    let state = demo_showcase_state();
+    let window_id = state.window_id;
+    let (handle, view, commands) = mount_window(cx, state);
+    let proposal = |name: &str| CoreEvent::KnowledgeFolderProposed {
+        window_id,
+        proposal: shale_core::KnowledgeFolderProposal {
+            path: format!("/tmp/{name}"),
+            name: name.into(),
+            file_count: 2,
+            file_limit_reached: false,
+        },
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let waiting = |cx: &gpui_kit::App| -> Vec<String> {
+            let proposals = &view.read(cx).state().pending_folder_proposals;
+            proposals.iter().map(|p| p.name.clone()).collect()
+        };
+
+        // Both proposals arrive while the command palette is open.
+        view.update(cx, |v, cx| {
+            v.open_command_palette(window, cx);
+            v.apply_core_event(proposal("First"), window, cx);
+            v.apply_core_event(proposal("Second"), window, cx);
+        });
+        window.render_frame(cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().command_palette_open);
+        assert_eq!(
+            waiting(cx),
+            ["First", "Second"],
+            "Escape closed the palette"
+        );
+
+        // Settings hides the composer, so Escape there answers nothing.
+        view.update(cx, |v, cx| v.set_mode(AppMode::Settings, window, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("composer-folder-proposal").is_none());
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert_eq!(waiting(cx), ["First", "Second"], "no prompt was visible");
+
+        view.update(cx, |v, cx| v.set_mode(AppMode::Chat, window, cx));
+        window.render_frame(cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            waiting(cx),
+            ["Second"],
+            "only the visible prompt is declined"
+        );
+        assert!(window.try_find("composer-folder-proposal").is_some());
+
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("composer-folder-proposal").is_none());
+        assert!(
+            !commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|cmd| matches!(cmd, AppCommand::AddKnowledgeFolder { .. })),
+            "declined folders must not be added"
+        );
     })
     .unwrap();
 }
@@ -674,6 +818,13 @@ fn composer_clipboard_image_paste_rejects_unsupported_formats_and_accepts_png(
         };
         let consumed = view.update(cx, |v, cx| v.handle_composer_paste(&bmp_clip, window, cx));
         assert!(consumed);
+    })
+    .unwrap();
+
+    // Conversion to PNG runs in the background, so the malformed bitmap is rejected later.
+    cx.run_until_parked();
+
+    cx.update_window(handle.into(), |_, window, cx| {
         assert!(
             view.read(cx).state().composer_attachments.is_empty(),
             "unsupported BMP clipboard image must not be attached as image/png"
@@ -706,6 +857,125 @@ fn composer_clipboard_image_paste_rejects_unsupported_formats_and_accepts_png(
     .unwrap();
 }
 
+/// Encodes a small image as `format`, as an app would put it on the clipboard.
+fn clipboard_image(
+    format: gpui_kit::ImageFormat,
+    encoding: image::ImageFormat,
+) -> gpui_kit::ClipboardEntry {
+    let mut bytes = Vec::new();
+    image::RgbImage::from_pixel(3, 2, image::Rgb([200, 100, 50]))
+        .write_to(&mut std::io::Cursor::new(&mut bytes), encoding)
+        .expect("encode test image");
+    gpui_kit::ClipboardEntry::Image(gpui_kit::Image {
+        format,
+        bytes,
+        id: 1,
+    })
+}
+
+/// #550: gpui on Windows reports an Excel or Word copy as text plus a BMP of the same content.
+#[gpui_kit::test]
+fn composer_paste_inserts_text_when_clipboard_also_holds_a_bitmap(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.composer_attachments.clear();
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        // The test platform keeps this clipboard in memory.
+        cx.write_to_clipboard(gpui_kit::ClipboardItem {
+            entries: vec![
+                gpui_kit::ClipboardEntry::from("Region\tTotal".to_owned()),
+                clipboard_image(gpui_kit::ImageFormat::Bmp, image::ImageFormat::Bmp),
+            ],
+        });
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(gpui_kit::component::input::Paste), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle.into(), |_, _, cx| {
+        let view = view.read(cx);
+        assert_eq!(
+            view.composer_input().read(cx).value().as_ref(),
+            "Region\tTotal"
+        );
+        assert!(view.state().composer_attachments.is_empty());
+        assert!(view.state().notifications.is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn composer_converts_bmp_and_tiff_pastes_to_png_before_sending(cx: &mut TestAppContext) {
+    for (format, encoding) in [
+        (gpui_kit::ImageFormat::Bmp, image::ImageFormat::Bmp),
+        (gpui_kit::ImageFormat::Tiff, image::ImageFormat::Tiff),
+    ] {
+        let mut state = demo_showcase_state();
+        state.composer_attachments.clear();
+        // An idle conversation shows Send; the demo one is streaming and shows Stop.
+        state.active_tree = Some(ConversationTree::new(Conversation::new("Paste test")));
+        let (handle, view, commands) = mount_window(cx, state);
+        let sent = || {
+            commands
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|command| match command {
+                    AppCommand::SendMessage { attachments, .. } => Some(attachments.len()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let item = gpui_kit::ClipboardItem {
+                entries: vec![clipboard_image(format, encoding)],
+            };
+            assert!(view.update(cx, |v, cx| v.handle_composer_paste(&item, window, cx)));
+            assert!(
+                view.read(cx).state().composer_attachments.is_empty(),
+                "conversion must not run on the UI thread"
+            );
+
+            // Sending now would leave the image behind for the next message.
+            let composer = view.read(cx).composer_input().clone();
+            composer.update(cx, |s, cx| s.set_value("What is this?", window, cx));
+            window.render_frame(cx);
+            window.click("composer-send-btn", cx);
+        })
+        .unwrap();
+        assert!(sent().is_empty(), "send must wait for the conversion");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            let attachments = &view.read(cx).state().composer_attachments;
+            assert_eq!(attachments.len(), 1, "{format:?}");
+            assert_eq!(attachments[0].mime_type, "image/png");
+            assert_eq!(attachments[0].name, "pasted-image-3x2.png");
+            assert!(
+                attachments[0]
+                    .data_base64
+                    .as_deref()
+                    .is_some_and(|data| data.starts_with("iVBORw0KGgo")),
+                "attachment data must carry the PNG signature"
+            );
+            window.render_frame(cx);
+            window.click("composer-send-btn", cx);
+        })
+        .unwrap();
+        assert_eq!(sent(), vec![1]);
+    }
+}
+
 #[gpui_kit::test]
 fn composer_context_gauge_reacts_to_model_switch_and_surfaces_compact_branch_chip(
     cx: &mut TestAppContext,
@@ -719,7 +989,7 @@ fn composer_context_gauge_reacts_to_model_switch_and_surfaces_compact_branch_chi
         display_name: "Tiny 8K Local".into(),
         context_window: 8_000,
         max_output_tokens: 2_048,
-        supports_vision: false,
+        supports_vision: Some(false),
         supports_tools: false,
         supports_reasoning: false,
         pricing: Some(shale_core::ModelPricing::free()),
@@ -728,6 +998,10 @@ fn composer_context_gauge_reacts_to_model_switch_and_surfaces_compact_branch_chi
     if let Some(tree) = state.active_tree.as_mut() {
         let conv_id = tree.conversation().id;
         let leaf = tree.conversation().active_leaf;
+        // The showcase reply is still streaming, and a branch cannot be compacted during a reply.
+        if let Some(reply) = leaf.and_then(|id| tree.get_mut(id)) {
+            reply.status = shale_core::MessageStatus::Complete;
+        }
         let big_msg = shale_core::Message::user(
             conv_id,
             leaf,
@@ -800,6 +1074,69 @@ fn composer_context_gauge_reacts_to_model_switch_and_surfaces_compact_branch_chi
             .any(|cmd| matches!(cmd, AppCommand::CompactBranch { .. })),
         "clicking Compact branch chip must emit AppCommand::CompactBranch"
     );
+}
+
+/// Regression test for #484: compacting is unavailable while a reply is streaming.
+#[gpui_kit::test]
+fn compact_branch_is_not_requested_while_a_reply_is_streaming(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    let conv = shale_core::Conversation::new("Streaming Thread");
+    let conv_id = conv.id;
+    let user = shale_core::Message::user(conv_id, None, "Prompt");
+    let reply = shale_core::Message::assistant(
+        conv_id,
+        Some(user.id),
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "Partial",
+        shale_core::MessageStatus::Streaming,
+    );
+    let reply_id = reply.id;
+    state.active_tree = Some(
+        shale_core::ConversationTree::from_messages(conv, vec![user, reply]).expect("build tree"),
+    );
+    state.rebuild_active_path_cache();
+
+    let (handle, view, commands) = mount_window(cx, state);
+    let compact_requests = || {
+        commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|cmd| matches!(cmd, AppCommand::CompactBranch { .. }))
+            .count()
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let root_focus = view.read(cx).focus_handle(cx);
+        root_focus.focus(window, cx);
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(shale_ui::actions::CompactActiveBranch), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(compact_requests(), 0);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert!(!view.read(cx).state().compaction_in_progress);
+        view.update(cx, |v, cx| {
+            v.state
+                .active_tree
+                .as_mut()
+                .expect("active tree")
+                .get_mut(reply_id)
+                .expect("reply")
+                .status = shale_core::MessageStatus::Complete;
+            v.state.rebuild_active_path_cache();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(shale_ui::actions::CompactActiveBranch), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(compact_requests(), 1);
 }
 
 fn edit_test_attachment(name: &str) -> shale_core::Attachment {
@@ -917,6 +1254,189 @@ fn edit_and_branch_carries_attachments_and_restores_draft_on_cancel_and_submit(
     assert_eq!(sent.2[0].name, "screenshot.png");
 }
 
+/// Pastes a bitmap into the composer. Its conversion runs only once the test parks the executor.
+fn paste_bitmap(
+    view: &Entity<ShaleRootView>,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) {
+    let item = gpui_kit::ClipboardItem {
+        entries: vec![clipboard_image(
+            gpui_kit::ImageFormat::Bmp,
+            image::ImageFormat::Bmp,
+        )],
+    };
+    assert!(view.update(cx, |v, cx| v.handle_composer_paste(&item, window, cx)));
+}
+
+fn toast_titles(view: &Entity<ShaleRootView>, cx: &gpui_kit::App) -> Vec<String> {
+    let notifications = &view.read(cx).state().notifications;
+    notifications.iter().map(|n| n.title.clone()).collect()
+}
+
+const PASTED_BITMAP: &str = "pasted-image-3x2.png";
+
+/// #550, #769: Edit & Branch sets the draft aside while its image is still being converted.
+///
+/// The callers are separate tests because mounting twice in one test binds every key twice, and
+/// Enter would then submit twice.
+fn check_image_pasted_before_an_edit(cx: &mut TestAppContext, send_edit: bool) {
+    let (tree, _) = tree_with_image_prompt("describe this");
+    let (handle, view, commands) = mount_window(cx, state_with_draft_attachment(tree));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        paste_bitmap(&view, window, cx);
+        window.press(&mod_shortcut("e"), cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().editing_message_id.is_some());
+        if send_edit {
+            // The edit has no image of its own to wait for.
+            window.press("enter", cx);
+        }
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        if !send_edit {
+            assert_eq!(composer_snapshot(&view, cx).1, ["screenshot.png"]);
+            window.render_frame(cx);
+            window.press("escape", cx);
+        }
+        assert_eq!(view.read(cx).state().editing_message_id, None);
+        assert_eq!(
+            composer_snapshot(&view, cx).1,
+            ["draft.png", PASTED_BITMAP],
+            "send_edit: {send_edit}"
+        );
+        assert_eq!(toast_titles(&view, cx), Vec::<String>::new());
+    })
+    .unwrap();
+
+    let sent: Vec<usize> = commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|command| match command {
+            AppCommand::EditAndBranch { attachments, .. } => Some(attachments.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, if send_edit { vec![1] } else { vec![] });
+}
+
+#[gpui_kit::test]
+fn image_pasted_before_an_edit_is_in_the_draft_after_cancelling(cx: &mut TestAppContext) {
+    check_image_pasted_before_an_edit(cx, false);
+}
+
+#[gpui_kit::test]
+fn image_pasted_before_an_edit_is_in_the_draft_after_sending(cx: &mut TestAppContext) {
+    check_image_pasted_before_an_edit(cx, true);
+}
+
+#[gpui_kit::test]
+fn image_pasted_during_an_edit_stays_with_the_edit(cx: &mut TestAppContext) {
+    let (tree, _) = tree_with_image_prompt("describe this");
+    let (handle, view, _) = mount_window(cx, state_with_draft_attachment(tree));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press(&mod_shortcut("e"), cx);
+        window.render_frame(cx);
+        paste_bitmap(&view, window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_eq!(
+            composer_snapshot(&view, cx).1,
+            ["screenshot.png", PASTED_BITMAP]
+        );
+        // A second image is still converting when the edit is cancelled.
+        paste_bitmap(&view, window, cx);
+        window.render_frame(cx);
+        window.press("escape", cx);
+        assert_eq!(view.read(cx).state().editing_message_id, None);
+        assert!(toast_titles(&view, cx).is_empty());
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_eq!(composer_snapshot(&view, cx).1, ["draft.png"]);
+        assert_eq!(toast_titles(&view, cx), ["Pasted Image Not Attached"]);
+        // After the edit, pasting reaches the restored draft again.
+        paste_bitmap(&view, window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle.into(), |_, _, cx| {
+        assert_eq!(composer_snapshot(&view, cx).1, ["draft.png", PASTED_BITMAP]);
+    })
+    .unwrap();
+}
+
+/// The draft follows the user to another chat, while an edit ends with the chat it belongs to.
+#[gpui_kit::test]
+fn pasted_image_follows_its_draft_when_the_chat_changes(cx: &mut TestAppContext) {
+    for paste_into_edit in [false, true] {
+        let (tree, _) = tree_with_image_prompt("describe this");
+        let (other_tree, _) = tree_with_image_prompt("other chat");
+        let (handle, view, _) = mount_window(cx, state_with_draft_attachment(tree));
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            if paste_into_edit {
+                window.press(&mod_shortcut("e"), cx);
+                window.render_frame(cx);
+            }
+            paste_bitmap(&view, window, cx);
+            view.update(cx, |v, cx| {
+                let tree = Box::new(other_tree);
+                v.apply_core_event(CoreEvent::ConversationLoaded { tree }, window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, _, cx| {
+            let attached = composer_snapshot(&view, cx).1;
+            if paste_into_edit {
+                assert_eq!(attached, ["draft.png"]);
+                assert_eq!(toast_titles(&view, cx), ["Pasted Image Not Attached"]);
+            } else {
+                assert_eq!(attached, ["draft.png", PASTED_BITMAP]);
+                assert!(toast_titles(&view, cx).is_empty());
+            }
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn closing_the_window_drops_a_running_image_conversion(cx: &mut TestAppContext) {
+    let (tree, _) = tree_with_image_prompt("describe this");
+    let (handle, view, _) = mount_window(cx, state_with_draft_attachment(tree));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        paste_bitmap(&view, window, cx);
+        window.remove_window();
+    })
+    .unwrap();
+    let weak_view = view.downgrade();
+    drop(view);
+    cx.run_until_parked();
+
+    assert!(
+        weak_view.upgrade().is_none(),
+        "the conversion must not keep the closed window's view alive"
+    );
+}
+
 #[gpui_kit::test]
 fn conversation_changes_never_leave_edit_text_in_the_composer(cx: &mut TestAppContext) {
     let (tree, msg_id) = tree_with_image_prompt("describe this");
@@ -989,6 +1509,7 @@ fn deleting_the_edited_chat_from_the_sidebar_restores_the_draft(cx: &mut TestApp
         window.click("sidebar-thread-menu-0", cx);
         window.render_frame(cx);
         window.click("thread-action-delete", cx);
+        window.click("delete-confirm-accept", cx);
         window.render_frame(cx);
 
         assert!(view.read(cx).state().active_tree.is_none());
@@ -1002,6 +1523,264 @@ fn deleting_the_edited_chat_from_the_sidebar_restores_the_draft(cx: &mut TestApp
         );
     })
     .unwrap();
+}
+
+/// Chat state with one staged PNG and `model-under-test` selected on Ollama, whose catalog
+/// entry reports `supports_vision`. `sees-images` is a vision model to switch to.
+fn state_with_staged_image(supports_vision: Option<bool>) -> shale_ui::ShaleUiState {
+    let model = |id: &str, supports_vision| shale_core::ModelInfo {
+        id: id.into(),
+        provider_kind: ProviderKind::Ollama,
+        display_name: id.into(),
+        context_window: 128_000,
+        max_output_tokens: 4_096,
+        supports_vision,
+        supports_tools: false,
+        supports_reasoning: false,
+        pricing: Some(shale_core::ModelPricing::free()),
+    };
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(shale_core::ConversationTree::new(
+        shale_core::Conversation::new("Images"),
+    ));
+    state.models = vec![
+        model("model-under-test", supports_vision),
+        model("sees-images", Some(true)),
+    ];
+    state.models_by_provider_id.clear();
+    state.select_model(ProviderKind::Ollama, "model-under-test");
+    // Only the selected provider's own list says whether its models accept images.
+    let provider_id = state.active_provider_id.expect("default Ollama provider");
+    state
+        .models_by_provider_id
+        .insert(provider_id, state.models.clone());
+    state.composer_attachments = vec![shale_core::Attachment {
+        id: shale_core::AttachmentId::new(),
+        name: "shot.png".into(),
+        mime_type: "image/png".into(),
+        kind: shale_core::AttachmentKind::Image,
+        size_bytes: 8,
+        path: None,
+        data_base64: Some("iVBORw0KGgo=".into()),
+    }];
+    state
+}
+
+fn sent_attachment_counts(commands: &std::sync::Mutex<Vec<AppCommand>>) -> Vec<usize> {
+    commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|cmd| match cmd {
+            AppCommand::SendMessage { attachments, .. } => Some(attachments.len()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[gpui_kit::test]
+fn text_only_model_holds_send_with_images_until_they_are_dropped(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, state_with_staged_image(Some(false)));
+    cx.update_window(handle.into(), |_, window, cx| {
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| s.set_value("What is this?", window, cx));
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("composer-att-0").label(),
+            Some("shot.png (not supported by this model)")
+        );
+        assert!(
+            window
+                .try_find("composer-text-only-images-banner")
+                .is_none()
+        );
+
+        window.click("composer-send-btn", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("composer-text-only-images-banner")
+                .is_some()
+        );
+        assert!(sent_attachment_counts(&commands).is_empty());
+        assert_eq!(composer.read(cx).value().as_ref(), "What is this?");
+        assert_eq!(view.read(cx).state().composer_attachments.len(), 1);
+
+        window.click("composer-images-drop", cx);
+        window.render_frame(cx);
+        assert_eq!(sent_attachment_counts(&commands), [0]);
+        assert!(view.read(cx).state().composer_attachments.is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn held_image_send_goes_through_after_switching_to_a_vision_model(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, state_with_staged_image(Some(false)));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("composer-send-btn", cx);
+        window.render_frame(cx);
+        window.click("composer-images-switch-model", cx);
+        window.render_frame(cx);
+
+        // Only the vision model carries the badge in the picker.
+        let options = view.read(cx).state().model_picker_options();
+        assert_eq!(options.len(), 2);
+        for (idx, option) in options.iter().enumerate() {
+            assert_eq!(
+                window
+                    .try_find(format!("model-picker-vision-{idx}"))
+                    .is_some(),
+                option.model_id == "sees-images"
+            );
+        }
+        let vision_idx = options
+            .iter()
+            .position(|o| o.model_id == "sees-images")
+            .unwrap();
+        window.click(format!("model-picker-option-{vision_idx}"), cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("composer-text-only-images-banner")
+                .is_none()
+        );
+        assert_eq!(window.find("composer-att-0").label(), Some("shot.png"));
+
+        window.click("composer-send-btn", cx);
+        assert_eq!(sent_attachment_counts(&commands), [1]);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn unknown_vision_support_never_blocks_images(cx: &mut TestAppContext) {
+    let (handle, _view, commands) = mount_window(cx, state_with_staged_image(None));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("composer-att-0").label(), Some("shot.png"));
+        window.click("composer-send-btn", cx);
+        assert_eq!(sent_attachment_counts(&commands), [1]);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn removing_the_last_image_ends_the_held_send(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, state_with_staged_image(Some(false)));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("composer-send-btn", cx);
+        window.render_frame(cx);
+        let image = view.read(cx).state().composer_attachments[0].clone();
+        window.click("remove-att-0", cx);
+        assert!(!view.read(cx).state().pending_text_only_images_confirm);
+
+        // Another image only shows the chip warning until the next send.
+        view.update(cx, |view, cx| {
+            view.state_mut().composer_attachments.push(image);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("composer-text-only-images-banner")
+                .is_none()
+        );
+        assert!(sent_attachment_counts(&commands).is_empty());
+    })
+    .unwrap();
+}
+
+/// State after a restart: two OpenAI-compatible providers and no loaded model list.
+fn state_with_two_providers(model_id: &str) -> (shale_ui::ShaleUiState, [ProviderId; 2]) {
+    let mut state = state_with_staged_image(None);
+    let providers = [(); 2].map(|()| ProviderConfig::for_kind(ProviderKind::OpenAiCompatible));
+    let ids = [providers[0].id, providers[1].id];
+    state.models.clear();
+    state.providers = providers.to_vec();
+    state.select_model_with_provider(Some(ids[0]), ProviderKind::OpenAiCompatible, model_id);
+    (state, ids)
+}
+
+#[gpui_kit::test]
+fn known_text_only_model_holds_images_before_any_list_is_loaded(cx: &mut TestAppContext) {
+    let (state, _) = state_with_two_providers("deepseek-chat");
+    let (handle, _view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("composer-send-btn", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("composer-text-only-images-banner")
+                .is_some()
+        );
+        assert!(sent_attachment_counts(&commands).is_empty());
+    })
+    .unwrap();
+}
+
+#[test]
+fn image_support_comes_only_from_the_selected_provider() {
+    let (mut state, [selected, other]) = state_with_two_providers("team-model");
+    let list = |supports_vision| {
+        vec![shale_core::ModelInfo {
+            id: "team-model".into(),
+            provider_kind: ProviderKind::OpenAiCompatible,
+            display_name: "team-model".into(),
+            context_window: 128_000,
+            max_output_tokens: 4_096,
+            supports_vision,
+            supports_tools: false,
+            supports_reasoning: false,
+            pricing: None,
+        }]
+    };
+    let saved = |provider_id| CoreEvent::ModelVisionSupportLoaded {
+        support: [(provider_id, [("team-model".to_owned(), false)].into())].into(),
+    };
+
+    // Neither a list nor a saved answer of the other provider counts.
+    let _ = state.apply_core_event(CoreEvent::ModelsUpdated {
+        provider_id: Some(other),
+        provider: ProviderKind::OpenAiCompatible,
+        models: list(Some(false)),
+    });
+    let _ = state.apply_core_event(saved(other));
+    assert_eq!(state.active_model_vision_support(), None);
+    assert!(!state.staged_images_unsupported());
+
+    let _ = state.apply_core_event(saved(selected));
+    assert!(state.staged_images_unsupported());
+
+    // A new list replaces the saved answers, even if it no longer says anything about images.
+    let _ = state.apply_core_event(CoreEvent::ModelsUpdated {
+        provider_id: Some(selected),
+        provider: ProviderKind::OpenAiCompatible,
+        models: list(None),
+    });
+    assert_eq!(state.active_model_vision_support(), None);
+    let _ = state.apply_core_event(saved(selected));
+
+    // A list loaded in this session is newer than the saved answer.
+    let _ = state.apply_core_event(CoreEvent::ModelsUpdated {
+        provider_id: Some(selected),
+        provider: ProviderKind::OpenAiCompatible,
+        models: list(Some(true)),
+    });
+    assert!(!state.staged_images_unsupported());
+
+    // Imported images carry no data and are never sent, so they hold nothing back.
+    let _ = state.apply_core_event(CoreEvent::ModelsUpdated {
+        provider_id: Some(selected),
+        provider: ProviderKind::OpenAiCompatible,
+        models: list(Some(false)),
+    });
+    assert!(state.staged_images_unsupported());
+    state.composer_attachments[0].data_base64 = None;
+    assert!(!state.staged_images_unsupported());
 }
 
 #[gpui_kit::test]
@@ -1290,4 +2069,107 @@ fn composer_toolbar_controls_do_not_clip_at_900x600_across_scales_and_large_thre
             .any(|cmd| matches!(cmd, AppCommand::CompactBranch { .. })),
         "clicking Compact branch chip at 900x600 @ 140% must emit AppCommand::CompactBranch"
     );
+}
+
+#[gpui_kit::test]
+fn dropped_file_is_attached_only_to_the_window_that_received_it(cx: &mut TestAppContext) {
+    let new_window_state = |title: &str| {
+        let mut state = demo_showcase_state();
+        state.composer_attachments.clear();
+        state.notifications.clear();
+        state.multi_window_scoped = true;
+        state.active_tree = Some(ConversationTree::new(Conversation::new(title)));
+        state
+    };
+    let (handle_a, view_a, commands_a) = mount_window(cx, new_window_state("Window A"));
+    let (handle_b, view_b, commands_b) = mount_window(cx, new_window_state("Window B"));
+
+    // Drop a file onto window B and read the window id its command carries.
+    cx.update_window(handle_b.into(), |_, window, cx| {
+        window.render_frame(cx);
+        view_b.update(cx, |v, cx| {
+            v.handle_dropped_paths(vec![std::path::PathBuf::from("notes.md")], cx);
+        });
+    })
+    .unwrap();
+    let origin = commands_b
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|cmd| match cmd {
+            AppCommand::AttachFiles { window_id, .. } => Some(*window_id),
+            _ => None,
+        })
+        .expect("window B must emit AttachFiles");
+
+    // The engine broadcasts every result to both windows.
+    let events = [
+        CoreEvent::ContextAttachmentReady {
+            window_id: origin,
+            attachment: shale_core::Attachment {
+                id: shale_core::AttachmentId::new(),
+                name: "notes.md".into(),
+                mime_type: "text/markdown".into(),
+                kind: shale_core::AttachmentKind::File,
+                size_bytes: 5,
+                path: Some("notes.md".into()),
+                data_base64: Some("bm90ZXM=".into()),
+            },
+            source_url: None,
+        },
+        CoreEvent::ContextAttachmentFailed {
+            window_id: origin,
+            label: "blob.bin".into(),
+            error: "unsupported binary file".into(),
+            source_url: None,
+        },
+    ];
+    for (handle, view) in [(handle_a, &view_a), (handle_b, &view_b)] {
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                for event in events.clone() {
+                    v.apply_core_event(event, window, cx);
+                }
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    cx.update_window(handle_b.into(), |_, window, cx| {
+        assert!(window.try_find("composer-att-0").is_some());
+        let state = view_b.read(cx).state();
+        assert_eq!(state.composer_attachments.len(), 1);
+        assert_eq!(state.notifications.len(), 1);
+        assert_eq!(state.notifications[0].title, "Attachment Skipped");
+        assert_eq!(
+            state.notifications[0].message,
+            "blob.bin: unsupported binary file"
+        );
+    })
+    .unwrap();
+
+    // Window A shows neither the chip nor the toast, and sends without the file.
+    cx.update_window(handle_a.into(), |_, window, cx| {
+        assert!(window.try_find("composer-att-0").is_none());
+        assert!(view_a.read(cx).state().composer_attachments.is_empty());
+        assert!(view_a.read(cx).state().notifications.is_empty());
+
+        let composer = view_a.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| {
+            s.set_value("Unrelated question", window, cx);
+        });
+        window.render_frame(cx);
+        window.click("composer-send-btn", cx);
+        let sent = commands_a.lock().unwrap();
+        let attachments = sent
+            .iter()
+            .find_map(|cmd| match cmd {
+                AppCommand::SendMessage { attachments, .. } => Some(attachments.len()),
+                _ => None,
+            })
+            .expect("window A must emit SendMessage");
+        assert_eq!(attachments, 0);
+    })
+    .unwrap();
 }
