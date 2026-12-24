@@ -168,6 +168,16 @@ fn daily_rows_add_up_to_the_cost_summary_of_every_period() {
         let rows = store
             .daily_usage(period.since(now), central_europe)
             .unwrap();
+        // One pass for two periods gives the same days as one pass for each.
+        let month = CostPeriod::ThisMonth.since(now);
+        let [both, month_rows] = store
+            .daily_usage_of([period.since(now), month], central_europe)
+            .unwrap();
+        assert_eq!(days(&both), days(&rows));
+        assert_eq!(
+            days(&month_rows),
+            days(&store.daily_usage(month, central_europe).unwrap())
+        );
         let actual = CostSummary::from_daily_rows(&rows);
         assert!((actual.total_cost_usd - expected.total_cost_usd).abs() < 1e-9);
         assert_eq!(actual.total_requests, expected.total_requests);
@@ -218,6 +228,45 @@ fn an_empty_ledger_and_damaged_times_are_not_errors() {
 
 const RELEASE_P50_BUDGET_MS: f64 = 50.0;
 
+/// Processor time used by the calling thread, in milliseconds. Unlike the wall time, it hardly
+/// depends on what else the machine is doing.
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    target_pointer_width = "64"
+))]
+fn thread_cpu_ms() -> Option<f64> {
+    #[repr(C)]
+    struct Timespec {
+        seconds: i64,
+        nanoseconds: i64,
+    }
+    unsafe extern "C" {
+        fn clock_gettime(clock: i32, time: *mut Timespec) -> i32;
+    }
+    const CLOCK_THREAD_CPUTIME_ID: i32 = if cfg!(target_os = "macos") { 16 } else { 3 };
+
+    let mut time = Timespec {
+        seconds: 0,
+        nanoseconds: 0,
+    };
+    // SAFETY: `time` is a valid `timespec` of a 64-bit system for the whole call.
+    let status = unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    (status == 0).then(|| time.seconds as f64 * 1000.0 + time.nanoseconds as f64 / 1e6)
+}
+
+#[cfg(not(all(
+    any(target_os = "linux", target_os = "macos"),
+    target_pointer_width = "64"
+)))]
+fn thread_cpu_ms() -> Option<f64> {
+    None
+}
+
+fn median(mut values: Vec<f64>) -> f64 {
+    values.sort_by(f64::total_cmp);
+    values[values.len() / 2]
+}
+
 /// Run on an idle machine with:
 /// `cargo test --release --locked -p shale-store --test usage_by_day_657 -- --ignored --nocapture`
 #[test]
@@ -246,17 +295,26 @@ fn daily_usage_of_100k_entries_stays_within_budget() {
         .unwrap();
 
     let mut times_ms = Vec::new();
+    let mut cpu_times_ms = Vec::new();
     for _ in 0..25 {
+        let cpu_started = thread_cpu_ms();
         let started = Instant::now();
         let rows = store.daily_usage(None, central_europe).unwrap();
         let chart = UsageByDay::from_rows(&rows, None, end.date_naive()).chart();
         times_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        if let (Some(started), Some(ended)) = (cpu_started, thread_cpu_ms()) {
+            cpu_times_ms.push(ended - started);
+        }
         let requests: u64 = chart.buckets.iter().map(|b| b.totals.request_count).sum();
         assert_eq!(requests, 100_000);
     }
-    times_ms.sort_by(f64::total_cmp);
-    let p50 = times_ms[times_ms.len() / 2];
-    let max = times_ms[times_ms.len() - 1];
-    eprintln!("daily usage of 100k entries: p50={p50:.1}ms max={max:.1}ms");
+    let max = times_ms.iter().copied().fold(0.0, f64::max);
+    let p50 = median(times_ms);
+    let cpu = if cpu_times_ms.is_empty() {
+        "not measured".to_owned()
+    } else {
+        format!("p50={:.1}ms", median(cpu_times_ms))
+    };
+    eprintln!("daily usage of 100k entries: wall p50={p50:.1}ms max={max:.1}ms, processor {cpu}");
     assert!(p50 < RELEASE_P50_BUDGET_MS, "p50 {p50:.1}ms");
 }

@@ -1,14 +1,14 @@
 //! Token usage and cost summary analytics over the usage ledger.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use chrono::{DateTime, Duration, FixedOffset, NaiveDate, Utc};
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, Row, params, params_from_iter};
 use shale_core::usage_by_day::{DailyUsageRow, UsageTotals, utc_offsets_between};
 use shale_core::{
-    CostPeriod, CostSummary, ModelCostBreakdown, ProviderKind, TokenUsage,
-    estimate_cost_for_model_at, pricing_change_instants,
+    CostPeriod, CostSummary, ModelCostBreakdown, ModelPricing, ProviderKind, TokenUsage,
+    default_model_pricing_at, pricing_change_instants,
 };
 
 use crate::db::Store;
@@ -52,13 +52,13 @@ impl Store {
                 HashMap::new();
             for_each_cost_group(
                 conn,
-                since,
+                &[since],
                 |_| 0,
                 |group| {
                     record_cost_group(
                         &mut acc,
                         group.provider_kind,
-                        group.model_id,
+                        group.model_id.to_owned(),
                         group.request_count,
                         group.usage,
                         group.cost_usd,
@@ -98,6 +98,16 @@ impl Store {
         since: Option<DateTime<Utc>>,
         offset_at: impl Fn(DateTime<Utc>) -> FixedOffset,
     ) -> StoreResult<Vec<DailyUsageRow>> {
+        let [rows] = self.daily_usage_of([since], offset_at)?;
+        Ok(rows)
+    }
+
+    /// [`Store::daily_usage`] for several start times at once, read in one pass over the ledger.
+    pub fn daily_usage_of<const N: usize>(
+        &self,
+        starts: [Option<DateTime<Utc>>; N],
+        offset_at: impl Fn(DateTime<Utc>) -> FixedOffset,
+    ) -> StoreResult<[Vec<DailyUsageRow>; N]> {
         self.with_read_conn(|conn| {
             // Two subqueries, because SQLite uses the index only for a lone MIN or MAX.
             let (first, last): (Option<i64>, Option<i64>) = conn
@@ -105,11 +115,12 @@ impl Store {
                     "SELECT (SELECT MIN(occurred_at) FROM usage_ledger WHERE occurred_at >= ?1),
                             (SELECT MAX(occurred_at) FROM usage_ledger)",
                 )?
-                .query_row(params![since.map_or(i64::MIN, to_micros)], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })?;
+                .query_row(
+                    params![earliest_micros(&starts).unwrap_or(i64::MIN)],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
             let (Some(first), Some(last)) = (first, last) else {
-                return Ok(Vec::new());
+                return Ok(std::array::from_fn(|_| Vec::new()));
             };
             let instant = |micros: i64| {
                 let limit = if micros < 0 {
@@ -138,98 +149,157 @@ impl Store {
                     .div_euclid(MICROS_PER_DAY)
             };
 
-            let mut days: BTreeMap<(i64, ProviderKind, String), UsageTotals> = BTreeMap::new();
-            for_each_cost_group(conn, since, local_day, |group| {
-                days.entry((group.day, group.provider_kind, group.model_id))
-                    .or_default()
-                    .add(&UsageTotals::of_requests(
-                        group.request_count,
-                        group.usage,
-                        group.cost_usd,
-                    ));
+            let mut results: [Vec<DailyUsageRow>; N] = std::array::from_fn(|_| Vec::new());
+            for_each_cost_group(conn, &starts, local_day, |group| {
+                let date = date_of_unix_day(group.day);
+                let totals =
+                    UsageTotals::of_requests(group.request_count, group.usage, group.cost_usd);
+                for (start, rows) in starts.iter().zip(&mut results) {
+                    if start.is_some_and(|start| group.from_micros < Some(to_micros(start))) {
+                        continue;
+                    }
+                    // Groups of one day, provider, and model follow each other.
+                    match rows.last_mut() {
+                        Some(row)
+                            if row.date == date
+                                && row.provider_kind == group.provider_kind
+                                && row.model_id == group.model_id =>
+                        {
+                            row.totals.add(&totals);
+                        }
+                        _ => rows.push(DailyUsageRow {
+                            date,
+                            provider_kind: group.provider_kind,
+                            model_id: group.model_id.to_owned(),
+                            totals,
+                        }),
+                    }
+                }
             })?;
-            Ok(days
-                .into_iter()
-                .map(|((day, provider_kind, model_id), totals)| DailyUsageRow {
-                    date: date_of_unix_day(day),
-                    provider_kind,
-                    model_id,
-                    totals,
-                })
-                .collect())
+            Ok(results)
         })
     }
 }
 
 const MICROS_PER_DAY: i64 = 86_400_000_000;
 
+/// Earliest of `starts`, or `None` if one of them covers all time.
+fn earliest_micros(starts: &[Option<DateTime<Utc>>]) -> Option<i64> {
+    // `None` sorts before every time.
+    starts.iter().copied().min().flatten().map(to_micros)
+}
+
 /// Ledger entries that share a day, a provider, a model, and one set of rates.
-struct CostGroup {
+struct CostGroup<'a> {
     /// Result of the `day_of` function given to [`for_each_cost_group`].
     day: i64,
+    /// The latest start time or price change at or before all entries of the group.
+    from_micros: Option<i64>,
     provider_kind: ProviderKind,
-    model_id: String,
+    model_id: &'a str,
     request_count: u64,
     usage: TokenUsage,
     /// Recorded or estimated cost, or `None` if the model has no known price.
     cost_usd: Option<f64>,
 }
 
-/// Groups the ledger entries at or after `since` and prices each group. Every figure of spend
-/// comes from here, so totals, days, and the budget cannot use different rules.
+/// Groups the ledger entries at or after the earliest of `starts` and prices each group. Every
+/// figure of spend comes from here, so totals, days, and the budget cannot use different rules.
+/// No group has entries on both sides of one of the `starts`.
 ///
-/// `day_of` numbers the day of an entry from its time in microseconds.
+/// `day_of` numbers the day of an entry from its time in microseconds. Groups are sorted by
+/// day, provider, and model.
 ///
 /// The entries are added up here and not with `GROUP BY`, because SQLite sorts all of them to
-/// group them, which takes most of the time of the query.
+/// group them, which takes most of the time of the query. The loop runs once per entry, so it
+/// avoids allocations and does not hash more than the model name.
 fn for_each_cost_group(
     conn: &Connection,
-    since: Option<DateTime<Utc>>,
+    starts: &[Option<DateTime<Utc>>],
     day_of: impl Fn(i64) -> i64,
-    mut handle_group: impl FnMut(CostGroup),
+    mut handle_group: impl FnMut(CostGroup<'_>),
 ) -> StoreResult<()> {
     /// Entries with and without a recorded cost are kept apart because only the latter are
     /// priced from their token counts, and each price period because its rates differ.
-    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     struct GroupKey {
         day: i64,
         /// Index into `models`.
         model: usize,
-        /// Number of price changes that happened before the entry.
-        price_period: usize,
+        /// Number of `boundaries` at or before the entry.
+        segment: usize,
         has_cost: bool,
     }
 
-    let price_changes = pricing_change_instants();
-    let price_change_micros: Vec<i64> = price_changes.iter().copied().map(to_micros).collect();
+    struct LedgerProvider {
+        name: Vec<u8>,
+        /// `None` if this version does not know the provider. Its entries are left out.
+        kind: Option<ProviderKind>,
+        /// Index into `models` by model name.
+        models: HashMap<Vec<u8>, usize>,
+    }
 
+    // Times that no group may span: price changes and starts.
+    let mut boundaries: Vec<i64> = pricing_change_instants()
+        .into_iter()
+        .chain(starts.iter().copied().flatten())
+        .map(to_micros)
+        .collect();
+    boundaries.sort_unstable();
+    boundaries.dedup();
+
+    let mut providers: Vec<LedgerProvider> = Vec::new();
     let mut models: Vec<(ProviderKind, String)> = Vec::new();
-    let mut model_index: HashMap<String, (ProviderKind, HashMap<String, usize>)> = HashMap::new();
-    let mut groups: HashMap<GroupKey, (u64, TokenUsage, f64)> = HashMap::new();
-    let mut stmt = conn.prepare_cached(
+    let mut groups: Vec<(GroupKey, (u64, TokenUsage, f64))> = Vec::new();
+    let mut group_index: HashMap<GroupKey, usize> = HashMap::new();
+    // Last group of each model, without and with a recorded cost. Neighbouring entries mostly
+    // share a day, so this replaces nearly all lookups in `group_index`.
+    let mut last_groups: Vec<[Option<usize>; 2]> = Vec::new();
+
+    // Without a condition SQLite reads the table from start to end. With one it uses the index
+    // on `occurred_at` and looks up each entry in the table, which is slower per entry.
+    let earliest = earliest_micros(starts);
+    let mut stmt = conn.prepare_cached(if earliest.is_some() {
         "SELECT provider_id, model_id, occurred_at, input_tokens, output_tokens,
                 reasoning_tokens, cached_tokens, cache_creation_tokens, cost_usd
          FROM usage_ledger
-         WHERE occurred_at >= ?1",
-    )?;
-    let mut rows = stmt.query(params![since.map_or(i64::MIN, to_micros)])?;
+         WHERE occurred_at >= ?1"
+    } else {
+        "SELECT provider_id, model_id, occurred_at, input_tokens, output_tokens,
+                reasoning_tokens, cached_tokens, cache_creation_tokens, cost_usd
+         FROM usage_ledger"
+    })?;
+    let mut rows = stmt.query(params_from_iter(earliest))?;
     while let Some(row) = rows.next()? {
-        let provider = row.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?;
-        let model = row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
-        if !model_index.contains_key(provider) {
-            let Ok(kind) = enum_from_string::<ProviderKind>("ledger provider", provider) else {
-                continue;
-            };
-            model_index.insert(provider.to_owned(), (kind, HashMap::new()));
-        }
-        let Some((kind, provider_models)) = model_index.get_mut(provider) else {
+        let provider_name = row.get_ref(0)?.as_bytes().map_err(rusqlite::Error::from)?;
+        // There are only a few providers, so comparing them is faster than hashing.
+        let position = providers.iter().position(|p| p.name == provider_name);
+        let provider = match position {
+            Some(position) => &mut providers[position],
+            None => {
+                let name = row.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?;
+                providers.push(LedgerProvider {
+                    name: provider_name.to_owned(),
+                    kind: enum_from_string("ledger provider", name).ok(),
+                    models: HashMap::new(),
+                });
+                let last = providers.len() - 1;
+                &mut providers[last]
+            }
+        };
+        let Some(kind) = provider.kind else {
             continue;
         };
-        let model = match provider_models.get(model) {
+        let model_name = row.get_ref(1)?.as_bytes().map_err(rusqlite::Error::from)?;
+        let model = match provider.models.get(model_name) {
             Some(&index) => index,
             None => {
-                models.push((*kind, model.to_owned()));
-                provider_models.insert(model.to_owned(), models.len() - 1);
+                let name = row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
+                models.push((kind, name.to_owned()));
+                last_groups.push([None; 2]);
+                provider
+                    .models
+                    .insert(model_name.to_owned(), models.len() - 1);
                 models.len() - 1
             }
         };
@@ -239,10 +309,19 @@ fn for_each_cost_group(
         let key = GroupKey {
             day: day_of(occurred_at),
             model,
-            price_period: price_change_micros.partition_point(|&change| change <= occurred_at),
+            segment: boundaries.partition_point(|&boundary| boundary <= occurred_at),
             has_cost: cost.is_some(),
         };
-        let (requests, usage, cost_sum) = groups.entry(key).or_default();
+        let last_group = &mut last_groups[model][usize::from(key.has_cost)];
+        let index = match *last_group {
+            Some(index) if groups[index].0 == key => index,
+            _ => *group_index.entry(key).or_insert_with(|| {
+                groups.push((key, Default::default()));
+                groups.len() - 1
+            }),
+        };
+        *last_group = Some(index);
+        let (requests, usage, cost_sum) = &mut groups[index].1;
         // Sums saturate, so one absurd row cannot stop cost tracking.
         *requests = requests.saturating_add(1);
         *usage += TokenUsage {
@@ -255,25 +334,43 @@ fn for_each_cost_group(
         *cost_sum += cost.unwrap_or(0.0);
     }
 
-    // A fixed order keeps the rounding of later sums the same from run to run.
-    let mut groups: Vec<_> = groups.into_iter().collect();
-    groups.sort_unstable_by_key(|(key, _)| *key);
+    // Numbers the models by provider and name, so that sorting the groups compares no text. The
+    // fixed order also keeps the rounding of later sums the same from run to run.
+    let mut order: Vec<usize> = (0..models.len()).collect();
+    order.sort_by(|&a, &b| models[a].cmp(&models[b]));
+    let mut ranks = vec![0; models.len()];
+    for (rank, &model) in order.iter().enumerate() {
+        ranks[model] = rank;
+    }
+    groups.sort_unstable_by_key(|(key, _)| (key.day, ranks[key.model], key.segment, key.has_cost));
+
+    // Finding the rates of a model searches the whole price table, so it is done only once.
+    let mut rates: HashMap<(usize, usize), Option<ModelPricing>> = HashMap::new();
     for (key, (request_count, usage, cost_sum)) in groups {
-        let (provider_kind, model_id) = models[key.model].clone();
+        let (provider_kind, model_id) = &models[key.model];
+        let from_micros = key.segment.checked_sub(1).map(|index| boundaries[index]);
+        // Same rules as `estimate_cost_for_model_at`.
         let cost_usd = if key.has_cost {
             Some(cost_sum)
+        } else if provider_kind.is_local() {
+            Some(0.0)
         } else {
-            // Any instant in the group's price period selects the same rates.
-            let priced_at = key
-                .price_period
-                .checked_sub(1)
-                .and_then(|index| price_changes.get(index).copied())
-                .unwrap_or(DateTime::<Utc>::MIN_UTC);
-            estimate_cost_for_model_at(provider_kind, &model_id, &usage, priced_at)
+            rates
+                .entry((key.model, key.segment))
+                .or_insert_with(|| {
+                    // Any instant in the group's segment selects the same rates.
+                    let priced_at = from_micros
+                        .and_then(DateTime::from_timestamp_micros)
+                        .unwrap_or(DateTime::<Utc>::MIN_UTC);
+                    default_model_pricing_at(model_id, priced_at)
+                })
+                .as_ref()
+                .map(|rates| rates.estimate_cost_usd(&usage))
         };
         handle_group(CostGroup {
             day: key.day,
-            provider_kind,
+            from_micros,
+            provider_kind: *provider_kind,
             model_id,
             request_count,
             usage,
