@@ -61,10 +61,7 @@ async fn rapid_search_conversations_never_emits_stale_out_of_order_results() {
     for round in 0..5 {
         for q in &burst {
             handle
-                .send(AppCommand::SearchConversations {
-                    query: (*q).to_owned(),
-                    limit: 50,
-                })
+                .send(ui.begin_global_search((*q).to_owned(), 50))
                 .expect("send search");
         }
 
@@ -228,6 +225,8 @@ async fn blocking_keychain_io_never_stalls_stop_generation_or_search() {
     // SearchConversations must ALSO remain completely responsive while SaveApiKey is blocked!
     handle
         .send(AppCommand::SearchConversations {
+            window_id: shale_core::WindowId::new(),
+            request_seq: 1,
             query: "searchable_while_keychain_blocked".into(),
             limit: 10,
         })

@@ -1,9 +1,14 @@
 use std::fs;
+use std::sync::Mutex;
+use std::time::Duration;
 
 use tempfile::tempdir;
 
-use super::MAX_WALK_DEPTH;
-use super::ingestion::{read_file_safely_within_root, walk_indexable_files_with_limits};
+use super::embeddings::{EmbedRun, compute_semantic_chunk_blobs};
+#[cfg(unix)]
+use super::ingestion::read_file_safely_within_root;
+use super::ingestion::walk_indexable_files_with_limits;
+use super::{EmbedError, KnowledgeEmbedder, LineChunk, MAX_WALK_DEPTH};
 
 #[test]
 fn walk_enforces_file_count_and_depth_limits() -> Result<(), Box<dyn std::error::Error>> {
@@ -73,4 +78,78 @@ fn read_file_safely_rejects_symlinks_and_outside_paths() -> Result<(), Box<dyn s
     assert!(read_file_safely_within_root(&root, &file_link, 32).is_none());
     assert!(read_file_safely_within_root(&root, &dir_link.join("secret.txt"), 32).is_none());
     Ok(())
+}
+
+fn timed_out() -> EmbedError {
+    EmbedError::Unavailable("request timed out".into())
+}
+
+#[test]
+fn slow_failures_trip_the_breaker_even_between_successes() {
+    let request_timeout = Duration::from_secs(30);
+    let mut run = EmbedRun::default();
+    // One chunk that times out in its batch and again on its own.
+    run.record_failure(&timed_out(), 32, request_timeout);
+    run.record_failure(&timed_out(), 1, request_timeout);
+    assert!(!run.endpoint_unavailable());
+    // A refusal proves that the endpoint answers, but the lost time still counts.
+    run.record_failure(
+        &EmbedError::Rejected("HTTP 400".into()),
+        1,
+        Duration::from_millis(20),
+    );
+    assert!(!run.endpoint_unavailable());
+    run.record_failure(&timed_out(), 1, request_timeout);
+    assert!(run.endpoint_unavailable());
+}
+
+#[test]
+fn quick_refusals_never_trip_the_breaker() {
+    let mut run = EmbedRun::default();
+    for _ in 0..10_000 {
+        run.record_failure(
+            &EmbedError::Rejected("HTTP 400".into()),
+            1,
+            Duration::from_millis(300),
+        );
+    }
+    assert!(!run.endpoint_unavailable());
+}
+
+#[test]
+fn full_batches_stop_after_one_of_them_timed_out() {
+    #[derive(Default)]
+    struct RecordingEmbedder(Mutex<Vec<usize>>);
+
+    impl KnowledgeEmbedder for RecordingEmbedder {
+        fn model_id(&self) -> &str {
+            "recording"
+        }
+
+        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+            self.0.lock().expect("requests").push(texts.len());
+            Ok(vec![vec![1.0, 0.5]; texts.len()])
+        }
+    }
+
+    let chunks: Vec<LineChunk> = (1..=3)
+        .map(|line| LineChunk {
+            start_line: line,
+            end_line: line,
+            content: format!("Line {line}"),
+        })
+        .collect();
+    let embedder = RecordingEmbedder::default();
+    let mut run = EmbedRun::default();
+    let embedded = |run: &mut EmbedRun| {
+        compute_semantic_chunk_blobs("a.md", &chunks, Some(&embedder), run, &|| false)
+            .iter()
+            .flatten()
+            .count()
+    };
+
+    assert_eq!(embedded(&mut run), 3);
+    run.record_failure(&timed_out(), 32, Duration::from_secs(30));
+    assert_eq!(embedded(&mut run), 3);
+    assert_eq!(*embedder.0.lock().expect("requests"), [3, 1, 1, 1]);
 }

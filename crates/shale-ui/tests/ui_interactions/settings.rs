@@ -164,6 +164,47 @@ fn provider_url_sync_preset_sliders_ollama_detection_and_theme_bootstrap(cx: &mu
 }
 
 #[gpui_kit::test]
+fn long_citation_paths_and_folder_names_keep_the_line_range_visible(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    for cite in state.message_citations.values_mut().flatten() {
+        cite.path = format!("{}/thread.rs", "deeply-nested-directory/".repeat(8));
+        cite.folder_name = format!("{}/docs", "long-project-name-".repeat(8));
+    }
+    // Narrow, but tall enough to show the whole cited message.
+    let (handle, view, _commands) = mount_window_with_size(cx, state, size(px(900.), px(2000.)));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let scroller = view.read(cx).scroller().clone();
+        scroller.update(cx, |s, cx| {
+            s.scroll_to_offset(
+                gpui_kit::ListOffset {
+                    item_ix: 1,
+                    offset_in_item: px(0.),
+                },
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        window.click("citation-pill-1", cx);
+
+        for container_id in ["citation-pill-1", "sources-drawer-panel"] {
+            let container = window.find(container_id).bounds();
+            let lines = window
+                .within(container_id)
+                .find(("citation-lines", 1_usize))
+                .bounds();
+            assert!(
+                lines.size.width > px(0.)
+                    && lines.left() >= container.left()
+                    && lines.right() <= container.right(),
+                "{container_id}: line range {lines:?} is cut off by {container:?}"
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn knowledge_sources_drawer_provider_presets_update_check_and_copy_plain(cx: &mut TestAppContext) {
     // Plain-text Markdown stripper verification
     let plain = shale_ui::strip_markdown_plain("### Heading\n> **Bold** `code` text");
@@ -186,6 +227,10 @@ fn knowledge_sources_drawer_provider_presets_update_check_and_copy_plain(cx: &mu
 
         // Clicking `[1]` citation pill expands Sources (2) drawer
         assert!(window.try_find("sources-drawer-panel").is_none());
+        assert_eq!(
+            window.find("citation-pill-1").label(),
+            Some("Citation [1] crates/shale-ui/src/views/thread.rs:44-78, shale")
+        );
         window.click("citation-pill-1", cx);
         assert!(window.try_find("sources-drawer-panel").is_some());
 
@@ -266,6 +311,12 @@ fn persisted_preferences_emit_save_and_hydrate_without_feedback_loop(cx: &mut Te
         window.click("settings-nav-General", cx);
         window.click("font-size-16", cx);
         window.click("send-mode-mod-enter", cx);
+        window.click("general-response-wait-10", cx);
+        assert!(matches!(
+            commands.lock().unwrap().last(),
+            Some(AppCommand::SavePreferences { preferences })
+                if preferences.response_header_timeout_secs == 600
+        ));
         window.click("settings-nav-Usage & Cost", cx);
         let budget_input = view.read(cx).monthly_budget_input().clone();
         budget_input.update(cx, |s, cx| s.set_value("75.00", window, cx));
@@ -291,6 +342,7 @@ fn persisted_preferences_emit_save_and_hydrate_without_feedback_loop(cx: &mut Te
             send_mode: shale_core::SendMode::EnterSends,
             compact_density: true,
             monthly_budget_usd: 120.0,
+            response_header_timeout_secs: 1800,
             knowledge_rag_enabled: false,
             ..Default::default()
         };
@@ -308,6 +360,7 @@ fn persisted_preferences_emit_save_and_hydrate_without_feedback_loop(cx: &mut Te
 
         assert_eq!(view.read(cx).state().active_theme_name, "Tokyo Night");
         assert!(view.read(cx).state().compact_density);
+        assert_eq!(view.read(cx).state().response_header_timeout_secs, 1800);
         assert!(!view.read(cx).state().knowledge_rag_enabled);
         assert_eq!(view.read(cx).state().send_mode, shale_core::SendMode::EnterSends);
         assert!((view.read(cx).state().monthly_budget_usd - 120.0).abs() < 1e-6);
@@ -915,4 +968,257 @@ fn knowledge_index_progress_offers_cancel_until_the_index_ends(cx: &mut TestAppC
         )
         .count();
     assert_eq!(cancels, 2);
+}
+
+#[gpui_kit::test]
+fn issue_353_settings_presets_actions_stay_in_bounds_at_900x600(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.sidebar_collapsed = false;
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Presets;
+    let (handle, view, commands) = mount_window_with_size(cx, state, size(px(900.), px(600.)));
+
+    let check_presets_bounds = |window: &gpui_kit::Window,
+                                presets: &[shale_core::AssistantPreset],
+                                editing: bool,
+                                ctx_label: &str| {
+        let settings_view = window.find("shale-settings-view").bounds();
+        let content_pane = window.find("settings-content-pane").bounds();
+        let pane_left: f32 = content_pane.left().into();
+        let pane_right: f32 = content_pane.right().into();
+        let view_right: f32 = settings_view.right().into();
+        assert!(
+            pane_right <= view_right + 0.5,
+            "{ctx_label}: content pane right ({pane_right:.1}) must stay within settings view ({view_right:.1})"
+        );
+
+        // Header actions ("New Preset", "Reset Built-ins")
+        let new_btn = assert_in_horizontal_bounds(
+            window,
+            "settings-new-preset-btn",
+            pane_left,
+            pane_right,
+            ctx_label,
+        );
+        let reset_btn = assert_in_horizontal_bounds(
+            window,
+            "settings-reset-builtin-presets-btn",
+            pane_left,
+            pane_right,
+            ctx_label,
+        );
+        assert!(
+            f32::from(new_btn.right()) <= f32::from(reset_btn.left()) + 0.5
+                || f32::from(new_btn.bottom()) <= f32::from(reset_btn.top()) + 0.5,
+            "{ctx_label}: New Preset and Reset Built-ins must not overlap"
+        );
+
+        // Editor header actions
+        assert_in_horizontal_bounds(
+            window,
+            "settings-save-preset-btn",
+            pane_left,
+            pane_right,
+            ctx_label,
+        );
+        if editing {
+            assert_in_horizontal_bounds(
+                window,
+                "settings-preset-cancel-edit-btn",
+                pane_left,
+                pane_right,
+                ctx_label,
+            );
+        }
+
+        // Persistent field labels & inputs stay in bounds and retain usable widths
+        for label_id in [
+            "settings-preset-name-label",
+            "settings-preset-desc-label",
+            "settings-preset-icon-label",
+            "settings-preset-model-label",
+            "settings-preset-temp-label",
+            "settings-preset-top-p-label",
+            "settings-preset-max-tokens-label",
+            "settings-preset-prompt-label",
+        ] {
+            assert_in_horizontal_bounds(window, label_id, pane_left, pane_right, ctx_label);
+        }
+        let desc_bounds = assert_in_horizontal_bounds(
+            window,
+            "settings-preset-desc-input",
+            pane_left,
+            pane_right,
+            ctx_label,
+        );
+        let model_bounds = assert_in_horizontal_bounds(
+            window,
+            "settings-preset-model-input",
+            pane_left,
+            pane_right,
+            ctx_label,
+        );
+        assert!(
+            f32::from(desc_bounds.size.width) >= 220.0,
+            "{ctx_label}: preset description input must not be crushed to a fragment (got {:.1}px)",
+            f32::from(desc_bounds.size.width)
+        );
+        assert!(
+            f32::from(model_bounds.size.width) >= 220.0,
+            "{ctx_label}: preset model input must not be crushed to a fragment (got {:.1}px)",
+            f32::from(model_bounds.size.width)
+        );
+        for input_id in [
+            "settings-preset-name-input",
+            "settings-preset-icon-input",
+            "settings-preset-temp-input",
+            "settings-preset-top-p-input",
+            "settings-preset-max-tokens-input",
+        ] {
+            let b = assert_in_horizontal_bounds(window, input_id, pane_left, pane_right, ctx_label);
+            assert!(
+                f32::from(b.size.width) >= 95.0,
+                "{ctx_label}: input {input_id} must remain usable (got {:.1}px)",
+                f32::from(b.size.width)
+            );
+        }
+
+        // Hotkey, provider, and reasoning effort pills
+        assert_in_horizontal_bounds(
+            window,
+            "settings-preset-slot-none",
+            pane_left,
+            pane_right,
+            ctx_label,
+        );
+        for slot in 1u8..=9 {
+            assert_in_horizontal_bounds(
+                window,
+                gpui_kit::SharedString::from(format!("settings-preset-slot-{slot}")),
+                pane_left,
+                pane_right,
+                ctx_label,
+            );
+        }
+        assert_in_horizontal_bounds(
+            window,
+            "settings-preset-provider-auto",
+            pane_left,
+            pane_right,
+            ctx_label,
+        );
+        for &prov in ProviderKind::ALL {
+            assert_in_horizontal_bounds(
+                window,
+                gpui_kit::SharedString::from(format!(
+                    "settings-preset-provider-{}",
+                    prov.display_name()
+                )),
+                pane_left,
+                pane_right,
+                ctx_label,
+            );
+        }
+        for effort in ["Off", "Low", "Med", "High"] {
+            assert_in_horizontal_bounds(
+                window,
+                gpui_kit::SharedString::from(format!("settings-preset-effort-{effort}")),
+                pane_left,
+                pane_right,
+                ctx_label,
+            );
+        }
+
+        // Every preset card row action button
+        for (idx, preset) in presets.iter().enumerate() {
+            assert_in_horizontal_bounds(
+                window,
+                (
+                    "settings-select-preset",
+                    preset.id.as_uuid().as_u128() as usize,
+                ),
+                pane_left,
+                pane_right,
+                ctx_label,
+            );
+            assert_in_horizontal_bounds(
+                window,
+                gpui_kit::SharedString::from(format!("settings-edit-preset-{idx}")),
+                pane_left,
+                pane_right,
+                ctx_label,
+            );
+            assert_in_horizontal_bounds(
+                window,
+                gpui_kit::SharedString::from(format!("settings-duplicate-preset-{idx}")),
+                pane_left,
+                pane_right,
+                ctx_label,
+            );
+            assert_in_horizontal_bounds(
+                window,
+                gpui_kit::SharedString::from(format!("settings-delete-preset-{idx}")),
+                pane_left,
+                pane_right,
+                ctx_label,
+            );
+        }
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let presets = view.read(cx).state().presets.clone();
+        assert!(!presets.is_empty());
+
+        // 1. 900x600 at 100% scale with sidebar open
+        check_presets_bounds(window, &presets, false, "900x600 @ 100%");
+        assert!(window.find("settings-new-preset-btn").visible());
+        assert!(window.find("settings-reset-builtin-presets-btn").visible());
+
+        // 2. 900x600 at 140% scale with sidebar open (default + editing states)
+        view.update(cx, |v, cx| v.set_ui_font_scale(1.40, cx));
+        window.render_frame(cx);
+        check_presets_bounds(window, &presets, false, "900x600 @ 140%");
+        assert!(window.find("settings-new-preset-btn").visible());
+        assert!(window.find("settings-reset-builtin-presets-btn").visible());
+
+        // Header actions remain clickable inside the 900x600 @ 140% viewport
+        window.click("settings-new-preset-btn", cx);
+        window.render_frame(cx);
+        window.click("settings-reset-builtin-presets-btn", cx);
+        window.render_frame(cx);
+
+        // Scroll to the preset list and enter Edit mode to verify Edit header actions stay in bounds
+        scroll_settings_until_visible(window, "settings-edit-preset-0", cx);
+        window.click("settings-edit-preset-0", cx);
+        window.render_frame(cx);
+        check_presets_bounds(window, &presets, true, "900x600 @ 140% (editing)");
+    })
+    .unwrap();
+
+    // 3. Wide viewport (1440x900 @ 100%) stays crisp on a single row for header actions and inputs
+    cx.simulate_window_resize(handle.into(), size(px(1440.), px(900.)));
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| v.set_ui_font_scale(1.0, cx));
+        window.render_frame(cx);
+        let presets = view.read(cx).state().presets.clone();
+        check_presets_bounds(window, &presets, false, "1440x900 @ 100%");
+
+        let name_b = window.find("settings-preset-name-input").bounds();
+        let desc_b = window.find("settings-preset-desc-input").bounds();
+        let icon_b = window.find("settings-preset-icon-input").bounds();
+        assert!(
+            (f32::from(name_b.top()) - f32::from(desc_b.top())).abs() < 2.0
+                && (f32::from(desc_b.top()) - f32::from(icon_b.top())).abs() < 2.0,
+            "at 1440x900 preset identity fields should stay on one crisp horizontal row"
+        );
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, AppCommand::SavePreset { .. })),
+        "clicking Reset Built-ins at 900x600 @ 140% must emit SavePreset commands"
+    );
 }

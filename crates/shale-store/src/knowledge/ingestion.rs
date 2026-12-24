@@ -29,6 +29,10 @@ pub(super) struct ExistingDoc {
     pub(super) byte_size: i64,
     pub(super) modified_unix: i64,
     pub(super) has_matching_semantic: bool,
+    /// Stored chunks with / without a vector for the requested semantic model
+    /// (both zero when indexing without an embedder).
+    pub(super) semantic_chunks: usize,
+    pub(super) missing_semantic_chunks: usize,
 }
 
 pub(super) struct PendingDoc {
