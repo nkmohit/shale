@@ -20,8 +20,9 @@ use serde_json::json;
 
 use shale_core::{
     AppCommand, ArenaColumn, ArenaSession, Conversation, ConversationTree, CoreEvent, CostPeriod,
-    CostSummary, Message, MessageStatus, ModelCostBreakdown, ModelParams, NotificationLevel,
-    ProviderKind, ResponseLatency, Role, TokenUsage, ToolApprovalState, ToolCallRecord,
+    CostSummary, McpToolAnnotations, McpToolSpec, Message, MessageStatus, ModelCostBreakdown,
+    ModelParams, NotificationLevel, ProviderKind, ResponseLatency, Role, TokenUsage,
+    ToolApprovalState, ToolCallRecord,
 };
 
 use shale_ui::{
@@ -38,6 +39,7 @@ mod composer;
 mod cost_and_inspector;
 mod helpers;
 mod layout_and_chrome;
+mod menus;
 mod overlays;
 mod quick_ask;
 mod quick_ask_models;
@@ -45,5 +47,7 @@ mod settings;
 mod settings_mcp;
 mod settings_prompts;
 mod sidebar;
+mod startup_error;
+mod theme_docs;
 mod themes_and_accessibility;
 mod toasts;

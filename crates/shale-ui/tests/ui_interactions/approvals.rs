@@ -231,7 +231,7 @@ fn approval_card_review_regressions(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn composer_mcp_toggle_and_always_allow_auto_approval_flow(cx: &mut TestAppContext) {
+fn composer_mcp_toggle_and_window_never_approves_a_requested_call(cx: &mut TestAppContext) {
     let (handle, view, commands) = mount_window(cx, demo_showcase_state());
 
     cx.update_window(handle.into(), |_, window, cx| {
@@ -249,8 +249,8 @@ fn composer_mcp_toggle_and_always_allow_auto_approval_flow(cx: &mut TestAppConte
         assert!(view.read(cx).state().mcp_enabled_in_composer);
         assert!(view.read(cx).state().connected_mcp_tool_count() > 0);
 
-        // Add `filesystem::read_file` to always_allow_tools: filesystem/read_file is auto-approved,
-        // while a DIFFERENT server exposing the same tool name (`untrusted/read_file`) is NOT!
+        // The engine only requests approval for calls that have to ask. A window whose list
+        // still names the tool is out of date and must leave the decision to the user.
         let conv_id = view
             .read(cx)
             .state()
@@ -306,17 +306,17 @@ fn composer_mcp_toggle_and_always_allow_auto_approval_flow(cx: &mut TestAppConte
             cmds.iter()
                 .any(|c| matches!(c, AppCommand::SetMcpServerEnabled { enabled: true, .. }))
         );
-        assert!(cmds.iter().any(|c| matches!(
-            c,
-            AppCommand::ApproveToolCall { tool_call_id, .. } if *tool_call_id == tc_id
-        )));
         assert!(
-            !cmds.iter().any(|c| matches!(
-                c,
-                AppCommand::ApproveToolCall { tool_call_id, .. } if *tool_call_id == cross_tc_id
-            )),
-            "always_allow on filesystem::read_file must NEVER auto-approve untrusted::read_file"
+            !cmds
+                .iter()
+                .any(|c| matches!(c, AppCommand::ApproveToolCall { .. }))
         );
+        let state = view.read(cx).state();
+        let requested = &state.active_messages().last().unwrap().tool_calls;
+        for id in [tc_id, cross_tc_id] {
+            let call = requested.iter().find(|call| call.id == id).unwrap();
+            assert_eq!(call.approval, shale_core::ToolApprovalState::Pending);
+        }
     })
     .unwrap();
 }
@@ -553,6 +553,129 @@ fn approval_shortcuts_do_not_intercept_quick_ask_mode(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn web_search_approval_card_names_the_search_service(cx: &mut TestAppContext) {
+    let mut state = pending_approval_named(
+        shale_core::BUILTIN_WEB_SERVER_ID,
+        shale_core::WEB_SEARCH_TOOL,
+        json!({"query": "headlines"}),
+    );
+    let tree = state.active_tree.take().expect("tree");
+    let mut messages: Vec<_> = tree.all_messages().cloned().collect();
+    messages[0].tool_calls[0].destination = Some("Brave".into());
+    state.active_tree =
+        Some(ConversationTree::from_messages(tree.conversation().clone(), messages).expect("tree"));
+    let (handle, _, _) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(("mcp-destination", 0usize)).label(),
+            Some("Sends this query to Brave.")
+        );
+        window.click("mcp-deny-btn", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find(("mcp-destination", 0usize)).is_none(),
+            "a denied call sends nothing"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn approval_card_shows_server_hints_and_never_approves_on_them(cx: &mut TestAppContext) {
+    let annotated = |hints: McpToolAnnotations| {
+        let mut state = pending_approval_named("github", "delete_issue", json!({"id": 1}));
+        state.mcp_tools = vec![
+            // Same tool name on another server: its hints must not be borrowed.
+            McpToolSpec {
+                server_id: "other".into(),
+                name: "delete_issue".into(),
+                title: Some("Wrong server".into()),
+                ..McpToolSpec::default()
+            },
+            McpToolSpec {
+                server_id: "github".into(),
+                name: "delete_issue".into(),
+                title: Some(format!("Delete{}issue", '\u{202E}')),
+                annotations: Some(hints),
+                ..McpToolSpec::default()
+            },
+        ];
+        state
+    };
+    let cases = [
+        (
+            McpToolAnnotations {
+                destructive_hint: Some(true),
+                read_only_hint: Some(true),
+                open_world_hint: Some(true),
+                ..McpToolAnnotations::default()
+            },
+            "Delete⟨U+202E⟩issue. Destructive. Open-world. Reported by the server, not verified",
+        ),
+        (
+            McpToolAnnotations {
+                read_only_hint: Some(true),
+                ..McpToolAnnotations::default()
+            },
+            "Delete⟨U+202E⟩issue. Read-only. Reported by the server, not verified",
+        ),
+    ];
+    for (hints, expected) in cases {
+        let (handle, view, commands) = mount_window(cx, annotated(hints));
+        cx.update_window(handle.into(), |_, window, cx| {
+            let scroller = view.read(cx).scroller().clone();
+            scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+            window.render_frame(cx);
+            let label = window
+                .find("mcp-tool-hints")
+                .label()
+                .expect("hints are exposed to the accessibility tree")
+                .to_string();
+            assert_eq!(label, expected);
+            // The raw name stays visible next to the server-chosen title.
+            let name = window.find("mcp-tool-name").label().unwrap().to_string();
+            assert_eq!(name, "delete_issue");
+            let state = view.read(cx).state();
+            assert_eq!(
+                state.active_messages().last().unwrap().tool_calls[0].approval,
+                ToolApprovalState::Pending
+            );
+            assert!(
+                !commands
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|c| matches!(c, AppCommand::ApproveToolCall { .. })),
+                "a hint must never approve a call"
+            );
+            // "Always allow" names exactly the definition on the card.
+            let shown = state.mcp_tools[1].approval_binding();
+            window.click(("mcp-always-allow", 0usize), cx);
+            assert!(commands.lock().unwrap().iter().any(|c| matches!(
+                c,
+                AppCommand::SetToolAlwaysAllow { allowed: true, shown_definition, .. }
+                    if shown_definition.as_ref() == Some(&shown)
+            )));
+            // Hints describe a pending decision, not a call that already ran.
+            window.click("mcp-approve-btn", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("mcp-tool-hints").is_none());
+        })
+        .unwrap();
+    }
+
+    // A tool the server did not describe gets no row at all.
+    let (handle, _, _) = mount_window(cx, pending_approval_state(json!({"cmd": "ls"})));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("mcp-approve-btn").is_some());
+        assert!(window.try_find("mcp-tool-hints").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn auto_approved_call_can_stop_auto_approving_from_the_thread(cx: &mut TestAppContext) {
     let mut state = pending_approval_named("filesystem", "read_file", json!({"path": "a"}));
     let message_id = state.active_messages()[0].id;
@@ -578,7 +701,7 @@ fn auto_approved_call_can_stop_auto_approving_from_the_thread(cx: &mut TestAppCo
         window.click(stop, cx);
         assert!(matches!(
             commands.lock().unwrap().last(),
-            Some(AppCommand::SetToolAlwaysAllow { server_id, tool_name, allowed: false })
+            Some(AppCommand::SetToolAlwaysAllow { server_id, tool_name, allowed: false, .. })
                 if server_id == "filesystem" && tool_name == "read_file"
         ));
         assert!(view.read(cx).state().always_allow_tools.is_empty());

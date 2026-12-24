@@ -1,17 +1,32 @@
-use super::conversations::{handle_create_conversation, handle_fork_conversation};
-use super::import_export::resolve_export_path;
-use super::mcp::handle_set_tool_always_allow;
-use super::providers::{ProviderCacheKey, resolve_preset_for_config, select_provider_config};
-use super::settings::{
-    handle_delete_prompt_template, handle_record_prompt_template_use, handle_save_prompt_template,
+use super::bootstrap::dispatch_sync_window_state;
+use super::conversations::{
+    handle_create_conversation, handle_fork_conversation, handle_select_conversation,
+    handle_switch_branch,
 };
-use super::turns::resolve_cancelled_usage;
+use super::import_export::{
+    handle_import_default_external_config, resolve_export_path, write_generated_file,
+};
+use super::mcp::{
+    handle_revoke_server_always_allow, handle_save_mcp_server, handle_set_tool_always_allow,
+    reconcile_saved_always_allow, saved_grant_fingerprint, settle_saved_always_allow_for_tool,
+};
+use super::providers::{
+    ProviderCacheKey, resolve_env_api_key_with, resolve_preset_for_config, select_provider_config,
+};
+use super::settings::{
+    handle_delete_prompt_template, handle_record_prompt_template_use, handle_save_preferences,
+    handle_save_prompt_template,
+};
+use super::tree_cache::reconcile_orphaned_streaming_messages;
+use super::turns::{SendMessageParams, handle_send_message, resolve_cancelled_usage};
 use super::*;
 use shale_core::{
-    AssistantPreset, Conversation, ConversationTree, ExportFormat, Folder, Message, MessageStatus,
-    ModelParams, PresetId, PromptTemplate, ProviderConfig, TokenUsage,
+    AssistantPreset, Conversation, ConversationTree, ExportFormat, ExternalAppKind, Folder,
+    Message, MessageId, MessageStatus, ModelParams, PresetId, PromptTemplate, ProviderConfig,
+    SearchIndexStatus, TokenUsage, WindowId,
 };
 use std::sync::atomic::AtomicBool;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
 #[test]
@@ -44,6 +59,45 @@ fn resolve_preset_matches_by_keychain_slug_url_and_display_name() {
 }
 
 #[test]
+fn generated_name_rejected_by_the_file_system_falls_back_to_ascii_491() {
+    let dir = tempfile::tempdir().unwrap();
+    // Too long for every file system, which stands in for any rejected name.
+    let rejected = dir.path().join(format!("{}-notes.md", "語".repeat(300)));
+    for expected in ["notes.md", "notes (2).md"] {
+        let written = write_generated_file(&rejected, "conversation", b"text").unwrap();
+        assert_eq!(written, dir.path().join(expected));
+    }
+    let rejected = dir.path().join(format!("{}.py", "語".repeat(300)));
+    let written = write_generated_file(&rejected, "artifact", b"text").unwrap();
+    assert_eq!(written, dir.path().join("artifact.py"));
+
+    // A problem with the target itself is still reported.
+    let folder = dir.path().join("folder.md");
+    std::fs::create_dir(&folder).unwrap();
+    assert!(write_generated_file(&folder, "conversation", b"text").is_err());
+}
+
+#[test]
+fn imported_custom_endpoints_never_use_a_key_from_the_environment() {
+    let imported = shale_providers::import_continue_config_json(
+        r#"{"models": [
+            {"provider": "openai", "model": "m"},
+            {"provider": "openai", "model": "m", "apiBase": "https://llm.example.com/v1"},
+            {"provider": "groq", "model": "m", "apiBase": "https://llm.example.com/v1", "title": "groq"}
+        ]}"#,
+    )
+    .expect("continue config");
+    let env_keys: Vec<bool> = imported
+        .iter()
+        .map(|model| {
+            let config = model.to_provider_config().expect("provider config");
+            resolve_env_api_key_with(&config, |_| Some("env-key".to_owned())).is_some()
+        })
+        .collect();
+    assert_eq!(env_keys, [true, false, false]);
+}
+
+#[test]
 fn resolve_export_path_roots_relative_paths_and_blocks_traversal() {
     let base = std::env::temp_dir().join("shale-exports-test");
 
@@ -63,7 +117,7 @@ fn resolve_export_path_roots_relative_paths_and_blocks_traversal() {
         Some(&base),
     )
     .expect("empty path synthesizes sanitized filename");
-    assert_eq!(synthesized, base.join("rust-async-pint-unpin.json"));
+    assert_eq!(synthesized, base.join("rust-async-pint-&-unpin!.json"));
 
     let abs_target = std::env::temp_dir().join("shale-export-abs.md");
     let abs = resolve_export_path(
@@ -156,13 +210,18 @@ fn select_provider_config_default_kind_is_deterministic() {
     }
 }
 
-fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>) {
+pub(super) fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>) {
     let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
-    let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).expect("in-memory store"));
+    let store = Store::open_in_memory(Arc::clone(&secrets)).expect("in-memory store");
+    test_engine_state_with_store(store, secrets)
+}
+
+fn test_engine_state_with_store(
+    store: Store,
+    secrets: Arc<dyn SecretStore>,
+) -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>) {
+    let store = Arc::new(store);
     let (event_tx, event_rx) = mpsc::unbounded_channel();
-    let (hotkey_daemon, _hotkey_rx) = crate::hotkey::HotkeyDaemon::new(Box::new(
-        crate::hotkey::HeadlessBackend::for_platform(crate::hotkey::Platform::current()),
-    ));
     let (event_broadcast_tx, _) = broadcast::channel(64);
     let state = Arc::new(EngineState {
         store,
@@ -174,6 +233,7 @@ fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>)
         shutdown: CancellationToken::new(),
         streams: Mutex::new(StreamRegistry::new()),
         tree_cache: Mutex::new(TreeCache::new(MAX_CACHED_TREES)),
+        after_tree_load_hook: Mutex::new(None),
         lanes: Arc::new(KeyedLaneMap::new()),
         background_tasks: Mutex::new(BackgroundTaskRegistry::new()),
         active_background_task_count: Arc::new(AtomicUsize::new(0)),
@@ -181,18 +241,18 @@ fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>)
         selection_seq: AtomicU64::new(0),
         active_arenas: Mutex::new(HashMap::new()),
         active_arena_count: Arc::new(AtomicUsize::new(0)),
-        active_quick_ask: Mutex::new(None),
+        active_quick_asks: Mutex::new(HashMap::new()),
         model_catalog: Mutex::new(HashMap::new()),
         model_catalog_by_provider: Mutex::new(HashMap::new()),
         provider_cache: Mutex::new(ProviderClientCache::default()),
         http_client_pool: Arc::new(HttpClientPool::new()),
-        saved_always_allow: Mutex::new(Vec::new()),
+        saved_always_allow: Mutex::new(SavedAlwaysAllow::default()),
+        pending_always_allow_revocations: Mutex::new(HashMap::new()),
         preferences: Mutex::new(AppPreferences::default()),
         manually_renamed_conversations: Mutex::new(HashSet::new()),
         budget_alert_state: Mutex::new(BudgetAlertState::default()),
         active_cost_period: Mutex::new(CostPeriod::Last30Days),
         cost_cache: Mutex::new(None),
-        hotkey_daemon: Arc::new(Mutex::new(hotkey_daemon)),
         rss_bytes: Arc::new(AtomicU64::new(0)),
     });
     (state, event_rx)
@@ -456,6 +516,53 @@ async fn create_and_fork_conversation_respect_tree_cache_epoch_guards() {
 }
 
 #[tokio::test]
+async fn default_external_config_import_resolves_the_path_from_the_environment() {
+    let (state, mut event_rx) = test_engine_state();
+    let home = tempfile::tempdir().expect("temp home");
+    let cursor_dir = home.path().join(".cursor");
+    std::fs::create_dir(&cursor_dir).expect("create .cursor");
+    std::fs::write(
+        cursor_dir.join("mcp.json"),
+        r#"{"mcpServers": {"files": {"command": "npx", "args": ["-y", "mcp-files"]}}}"#,
+    )
+    .expect("write mcp.json");
+
+    handle_import_default_external_config(&state, ExternalAppKind::Cursor, |name| {
+        matches!(name, "HOME" | "USERPROFILE").then(|| home.path().as_os_str().to_owned())
+    })
+    .await;
+
+    let imported = std::iter::from_fn(|| event_rx.try_recv().ok()).find_map(|event| match event {
+        CoreEvent::ExternalConfigImported {
+            source_app,
+            mcp_servers_imported,
+            ..
+        } => Some((source_app, mcp_servers_imported)),
+        _ => None,
+    });
+    assert_eq!(imported, Some(("Cursor".to_owned(), 1)));
+}
+
+#[tokio::test]
+async fn default_external_config_import_warns_when_no_home_is_known() {
+    let (state, mut event_rx) = test_engine_state();
+
+    handle_import_default_external_config(&state, ExternalAppKind::ClaudeDesktop, |_| None).await;
+
+    match event_rx.try_recv().expect("warning notification") {
+        CoreEvent::Notification { level, title, .. } => {
+            assert_eq!(level, NotificationLevel::Warning);
+            assert_eq!(title, "Home directory unavailable");
+        }
+        other => panic!("expected Notification, got {other:?}"),
+    }
+    assert!(
+        event_rx.try_recv().is_err(),
+        "no import should be attempted"
+    );
+}
+
+#[tokio::test]
 async fn prompt_template_handlers_persist_and_emit_events() {
     let (state, mut event_rx) = test_engine_state();
 
@@ -503,41 +610,1609 @@ async fn prompt_template_handlers_persist_and_emit_events() {
     }
 }
 
-/// Two revocations sent back to back: the first write still finds the second
-/// tool on disk, but must not report it, or the UI would approve its calls.
+/// With no cached tree, a branch switch reads SQLite while a stream may be checkpointing. The
+/// read must wait for that checkpoint, and must cache only persisted text so that the next
+/// checkpoint appends to the right place.
 #[tokio::test]
-async fn overlapping_always_allow_revocations_never_report_a_revoked_tool() {
-    let (state, mut rx) = test_engine_state();
-    let preferences = AppPreferences {
-        always_allow_tools: vec!["a::run".into(), "b::run".into()],
-        ..AppPreferences::default()
+async fn switch_branch_on_cache_miss_waits_for_stream_checkpoint_and_caches_persisted_text() {
+    let (state, mut event_rx) = test_engine_state();
+    let conv = Conversation::new("Cache miss switch");
+    let conv_id = conv.id;
+    state.store.create_conversation(&conv).expect("create conv");
+    let user = Message::user(conv_id, None, "Hello");
+    state.store.insert_message(&user).expect("insert user");
+    let reply = |status| {
+        Message::assistant(
+            conv_id,
+            Some(user.id),
+            ProviderKind::OpenAiCompatible,
+            "gpt-4.1",
+            "",
+            status,
+        )
     };
+    let old = reply(MessageStatus::Complete);
+    let live = reply(MessageStatus::Streaming);
+    state.store.insert_message(&old).expect("insert old");
+    state.store.insert_message(&live).expect("insert live");
     state
         .store
-        .set_setting_json(PREFERENCES_SETTING_KEY, &preferences)
-        .expect("save preferences");
-    state.set_cached_preferences(&preferences);
-    *state.saved_always_allow.lock().unwrap() = preferences.always_allow_tools;
+        .set_active_leaf(conv_id, Some(live.id))
+        .expect("set leaf");
 
-    // Dispatch withdraws both in memory before either write runs.
-    state.withdraw_always_allow(|server, tool| server == "a" && tool == "run");
-    state.withdraw_always_allow(|server, tool| server == "b" && tool == "run");
-    assert!(state.saved_always_allow.lock().unwrap().is_empty());
-    assert!(state.current_preferences().always_allow_tools.is_empty());
+    let persist_lock = Arc::new(AsyncMutex::new(()));
+    let cancel = CancellationToken::new();
+    let (done_tx, _done_rx) = watch::channel(false);
+    state.register_conversation_stream(
+        conv_id,
+        live.id,
+        cancel.clone(),
+        done_tx,
+        Arc::new(AtomicBool::new(false)),
+        Arc::clone(&persist_lock),
+    );
+    state.record_stream_delta_and_emit(conv_id, live.id, "saved".into(), None);
 
-    for server_id in ["a", "b"] {
-        handle_set_tool_always_allow(&state, server_id.into(), "run".into(), false).await;
-        match rx.try_recv().expect("PreferencesLoaded event") {
-            CoreEvent::PreferencesLoaded { preferences } => {
-                assert!(preferences.always_allow_tools.is_empty());
-            }
-            other => panic!("expected PreferencesLoaded, got {other:?}"),
+    // Start the switch in the middle of a checkpoint that has not reached SQLite yet.
+    let checkpoint = persist_lock.lock().await;
+    let switching_state = Arc::clone(&state);
+    let switch = tokio::spawn(async move {
+        handle_switch_branch(&switching_state, conv_id, live.id, -1).await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !switch.is_finished(),
+        "the switch must wait for the checkpoint"
+    );
+    state
+        .store
+        .append_message_content(live.id, "saved", None)
+        .expect("checkpoint");
+    state.mark_stream_persisted(conv_id, live.id, "saved".len(), 0);
+    state.append_cached_message_content(conv_id, live.id, "saved", None);
+    state.record_stream_delta_and_emit(conv_id, live.id, " buffered".into(), None);
+    drop(checkpoint);
+    switch.await.expect("switch task");
+
+    assert!(!cancel.is_cancelled());
+    let cached = state.cached_tree_clone(conv_id).expect("tree is cached");
+    assert_eq!(cached.conversation().active_leaf, Some(old.id));
+    assert_eq!(cached.get(live.id).expect("live").content, "saved");
+
+    let emitted = std::iter::from_fn(|| event_rx.try_recv().ok())
+        .find_map(|event| match event {
+            CoreEvent::ConversationLoaded { tree } => Some(tree),
+            _ => None,
+        })
+        .expect("ConversationLoaded emitted");
+    assert_eq!(emitted.conversation().active_leaf, Some(old.id));
+    assert_eq!(
+        emitted.get(live.id).expect("live").content,
+        "saved buffered"
+    );
+}
+
+#[test]
+fn saved_grant_fingerprint_ignores_key_order_but_not_content() {
+    let approved = serde_json::json!({
+        "type": "object",
+        "properties": {"a": {"type": "string"}, "b": {"enum": ["x", "y"]}}
+    });
+    let fingerprint = saved_grant_fingerprint(&approved);
+    let reordered: serde_json::Value = serde_json::from_str(
+        r#"{"properties":{"b":{"enum":["x","y"]},"a":{"type":"string"}},"type":"object"}"#,
+    )
+    .expect("parse reordered schema");
+    assert_eq!(fingerprint, saved_grant_fingerprint(&reordered));
+
+    for changed in [
+        serde_json::json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "b": {"enum": ["y", "x"]}}
+        }),
+        serde_json::json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "b": {"enum": ["x", "y"]}, "path": {}}
+        }),
+        serde_json::json!({}),
+        serde_json::Value::Null,
+    ] {
+        assert_ne!(fingerprint, saved_grant_fingerprint(&changed));
+    }
+}
+
+/// Stdio server exposing `write_note`, whose schema is `{text}` until the file
+/// at `widened_flag` exists and `{text, path}` afterwards.
+fn write_note_server(widened_flag: &std::path::Path) -> shale_core::McpServerConfig {
+    let script = r#"
+import json, os, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    method = msg.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "notes", "version": "1"}}
+    elif method == "tools/list":
+        props = {"text": {"type": "string"}}
+        if os.path.exists(sys.argv[1]):
+            props["path"] = {"type": "string"}
+        result = {"tools": [{"name": "write_note",
+                             "inputSchema": {"type": "object", "properties": props}}]}
+    else:
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+"#;
+    shale_core::McpServerConfig {
+        id: "notes".into(),
+        name: "Notes".into(),
+        transport: shale_core::McpTransport::Stdio {
+            command: "python3".into(),
+            args: vec![
+                "-u".into(),
+                "-c".into(),
+                script.into(),
+                widened_flag.to_string_lossy().into_owned(),
+            ],
+            env: Default::default(),
+        },
+        enabled: true,
+        tool_timeout_secs: None,
+    }
+}
+
+/// The definition of `write_note` that a window would show now.
+fn shown_write_note(state: &EngineState, server_id: &str) -> Option<serde_json::Value> {
+    let tools = state.mcp.tools();
+    let tool = tools.iter().find(|tool| tool.server_id == server_id)?;
+    Some(tool.approval_binding())
+}
+
+async fn allow_write_note(state: &Arc<EngineState>, server_id: &str) {
+    let shown = shown_write_note(state, server_id);
+    handle_set_tool_always_allow(state, server_id.into(), "write_note".into(), true, shown).await;
+}
+
+fn request_write_note(state: &EngineState) -> shale_core::ToolApprovalState {
+    let id = state
+        .mcp
+        .request_approval(shale_core::ToolCallRecord::pending(
+            "notes",
+            "write_note",
+            serde_json::json!({"text": "hi", "path": "/tmp/x"}),
+        ))
+        .expect("register call");
+    state.mcp.gate().get(id).expect("registered call").approval
+}
+
+#[tokio::test]
+async fn saving_preferences_never_rebinds_a_grant_to_a_changed_schema() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let widened_flag = dir.path().join("widened");
+    let (state, _event_rx) = test_engine_state();
+    state
+        .mcp
+        .upsert_server(write_note_server(&widened_flag))
+        .await;
+    state.mcp.connect("notes").await.expect("connect");
+    allow_write_note(&state, "notes").await;
+
+    let stored = || {
+        state
+            .store
+            .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
+            .expect("read preferences")
+            .expect("saved preferences")
+    };
+    let granted = stored();
+    assert_eq!(granted.always_allow_tools, ["notes::write_note"]);
+
+    // An unrelated save keeps the grant, although the UI sends no fingerprints.
+    let mut from_ui = granted.clone();
+    from_ui.always_allow_schema_fingerprints.clear();
+    handle_save_preferences(&state, from_ui.clone()).await;
+    assert!(state.mcp.is_always_allowed("notes", "write_note"));
+    assert_eq!(stored(), granted);
+
+    std::fs::write(&widened_flag, "").expect("widen schema");
+    state.mcp.refresh_tools("notes").await.expect("refresh");
+    handle_save_preferences(&state, from_ui.clone()).await;
+    assert!(!state.mcp.is_always_allowed("notes", "write_note"));
+    assert!(stored().always_allow_tools.is_empty());
+    assert!(stored().always_allow_schema_fingerprints.is_empty());
+    assert_eq!(
+        request_write_note(&state),
+        shale_core::ToolApprovalState::Pending
+    );
+
+    // A fingerprint supplied with the save is not evidence of an approval.
+    let mut forged = from_ui;
+    let live_binding = state
+        .mcp
+        .tools()
+        .remove(0)
+        .saved_grant_binding(&write_note_server(&widened_flag).transport);
+    forged.always_allow_schema_fingerprints.insert(
+        "notes::write_note".into(),
+        saved_grant_fingerprint(&live_binding),
+    );
+    handle_save_preferences(&state, forged).await;
+    assert!(!state.mcp.is_always_allowed("notes", "write_note"));
+    state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn drifted_grant_stays_revoked_when_the_server_restores_the_old_schema() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let widened_flag = dir.path().join("widened");
+    let (state, _event_rx) = test_engine_state();
+    state
+        .mcp
+        .upsert_server(write_note_server(&widened_flag))
+        .await;
+    state.mcp.connect("notes").await.expect("connect");
+    allow_write_note(&state, "notes").await;
+
+    // Both changes land before the engine has pruned the saved grant.
+    std::fs::write(&widened_flag, "").expect("widen schema");
+    state.mcp.refresh_tools("notes").await.expect("refresh");
+    std::fs::remove_file(&widened_flag).expect("restore schema");
+    state.mcp.refresh_tools("notes").await.expect("refresh");
+
+    assert!(state.has_drifted_saved_always_allow());
+    reconcile_saved_always_allow(&state).await;
+    assert!(!state.has_drifted_saved_always_allow());
+    assert!(!state.mcp.is_always_allowed("notes", "write_note"));
+
+    // Only a new decision by the user brings the grant back.
+    allow_write_note(&state, "notes").await;
+    reconcile_saved_always_allow(&state).await;
+    assert!(state.mcp.is_always_allowed("notes", "write_note"));
+    state.mcp.shutdown().await;
+}
+
+/// Engine state on a database file whose settings writes can be made to fail,
+/// with `write_note` connected on the servers `notes` and `other`.
+struct UnreliableStorage {
+    state: Arc<EngineState>,
+    event_rx: mpsc::UnboundedReceiver<CoreEvent>,
+    /// Second connection to the same database file.
+    database: rusqlite::Connection,
+    widened_flag: std::path::PathBuf,
+    /// Tools that a window shows as allowed: the last list the engine sent.
+    ui_allows: Vec<String>,
+    /// Warnings among the events delivered so far.
+    warnings: Vec<String>,
+    _dir: tempfile::TempDir,
+}
+
+impl UnreliableStorage {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("grants.db");
+        let widened_flag = dir.path().join("widened");
+        let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
+        let store = Store::open(&db_path, Arc::clone(&secrets)).expect("store");
+        let (state, event_rx) = test_engine_state_with_store(store, secrets);
+        for id in ["notes", "other"] {
+            let mut config = write_note_server(&widened_flag);
+            config.id = id.into();
+            state.mcp.upsert_server(config).await;
+            state.mcp.connect(id).await.expect("connect");
+        }
+        Self {
+            state,
+            event_rx,
+            database: rusqlite::Connection::open(&db_path).expect("second connection"),
+            widened_flag,
+            ui_allows: Vec::new(),
+            warnings: Vec::new(),
+            _dir: dir,
         }
     }
-    let on_disk: AppPreferences = state
+
+    fn fail_writes(&self) {
+        self.database
+            .execute_batch(
+                "CREATE TRIGGER fail_settings_writes BEFORE INSERT ON app_settings
+                 BEGIN SELECT RAISE(FAIL, 'disk full'); END;",
+            )
+            .expect("install failing trigger");
+    }
+
+    fn restore_writes(&self) {
+        self.database
+            .execute_batch("DROP TRIGGER fail_settings_writes;")
+            .expect("drop failing trigger");
+    }
+
+    async fn set_allowed(&self, server_id: &str, allowed: bool) {
+        if allowed {
+            allow_write_note(&self.state, server_id).await;
+        } else {
+            let (server_id, tool) = (server_id.into(), "write_note".into());
+            handle_set_tool_always_allow(&self.state, server_id, tool, false, None).await;
+        }
+    }
+
+    async fn set_widened(&self, widened: bool) {
+        if widened {
+            std::fs::write(&self.widened_flag, "").expect("widen schema");
+        } else {
+            std::fs::remove_file(&self.widened_flag).expect("restore schema");
+        }
+        self.state
+            .mcp
+            .refresh_tools("notes")
+            .await
+            .expect("refresh");
+    }
+
+    fn stored_grants(&self) -> Vec<String> {
+        self.state
+            .store
+            .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
+            .expect("read preferences")
+            .unwrap_or_default()
+            .always_allow_tools
+    }
+
+    /// Applies the events sent so far to the UI's list. Returns the error
+    /// notifications among them.
+    fn deliver_events(&mut self) -> Vec<String> {
+        let mut errors = Vec::new();
+        while let Ok(event) = self.event_rx.try_recv() {
+            match event {
+                CoreEvent::PreferencesLoaded { preferences } => {
+                    self.ui_allows = preferences.always_allow_tools;
+                }
+                CoreEvent::Notification {
+                    level: NotificationLevel::Error,
+                    title,
+                    message,
+                    ..
+                } => errors.push(format!("{title}: {message}")),
+                CoreEvent::Notification {
+                    level: NotificationLevel::Warning,
+                    title,
+                    message,
+                    ..
+                } => self.warnings.push(format!("{title}: {message}")),
+                _ => {}
+            }
+        }
+        errors
+    }
+
+    /// Requests a call the way a tool round does and checks that the engine does
+    /// not approve it and that windows no longer show the tool as allowed.
+    async fn assert_next_call_asks(&mut self) {
+        settle_saved_always_allow_for_tool(&self.state, "notes", "write_note").await;
+        assert_eq!(
+            request_write_note(&self.state),
+            shale_core::ToolApprovalState::Pending
+        );
+        self.deliver_events();
+        assert!(!self.ui_allows.contains(&"notes::write_note".to_owned()));
+    }
+}
+
+#[tokio::test]
+async fn revocation_that_cannot_be_saved_still_asks_and_tells_the_user() {
+    let mut app = UnreliableStorage::new().await;
+    app.set_allowed("notes", true).await;
+    assert!(app.deliver_events().is_empty());
+    assert_eq!(app.ui_allows, ["notes::write_note"]);
+
+    app.fail_writes();
+    app.set_allowed("notes", false).await;
+    let errors = app.deliver_events();
+    assert!(
+        errors.len() == 1 && errors[0].contains("could not be saved"),
+        "{errors:?}"
+    );
+    assert_eq!(app.stored_grants(), ["notes::write_note"]);
+    app.assert_next_call_asks().await;
+
+    // Neither a schema change nor a return to the approved schema revives it.
+    app.set_widened(true).await;
+    app.assert_next_call_asks().await;
+    app.set_widened(false).await;
+    app.assert_next_call_asks().await;
+
+    // Opening a window reads the preferences from disk, where the grant remains.
+    dispatch_sync_window_state(&app.state);
+    let synced = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(CoreEvent::PreferencesLoaded { preferences }) = app.event_rx.recv().await {
+                break preferences;
+            }
+        }
+    })
+    .await
+    .expect("window sync");
+    assert!(synced.always_allow_tools.is_empty());
+
+    // The next change that can be saved removes it from disk as well.
+    app.restore_writes();
+    app.set_allowed("other", true).await;
+    assert!(app.deliver_events().is_empty());
+    assert_eq!(app.stored_grants(), ["other::write_note"]);
+    app.assert_next_call_asks().await;
+    app.state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn grant_that_cannot_be_saved_is_taken_back_and_tells_the_user() {
+    let mut app = UnreliableStorage::new().await;
+    app.fail_writes();
+    app.set_allowed("notes", true).await;
+    let errors = app.deliver_events();
+    assert!(
+        errors.len() == 1 && errors[0].contains("could not be saved"),
+        "{errors:?}"
+    );
+    assert!(app.stored_grants().is_empty());
+    app.assert_next_call_asks().await;
+    app.set_widened(true).await;
+    app.assert_next_call_asks().await;
+
+    app.restore_writes();
+    app.set_allowed("notes", true).await;
+    assert!(app.deliver_events().is_empty());
+    assert_eq!(app.stored_grants(), ["notes::write_note"]);
+    assert_eq!(
+        request_write_note(&app.state),
+        shale_core::ToolApprovalState::Approved
+    );
+    app.state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn drift_removal_that_cannot_be_saved_still_asks_and_tells_the_user() {
+    let mut app = UnreliableStorage::new().await;
+    app.set_allowed("notes", true).await;
+    app.deliver_events();
+
+    app.fail_writes();
+    app.set_widened(true).await;
+    reconcile_saved_always_allow(&app.state).await;
+    assert_eq!(app.deliver_events().len(), 1);
+    app.assert_next_call_asks().await;
+
+    // A failed attempt to allow the changed tool must not fall back to the old
+    // grant that is still on disk.
+    app.set_allowed("notes", true).await;
+    assert_eq!(app.deliver_events().len(), 1);
+    app.set_widened(false).await;
+    app.assert_next_call_asks().await;
+
+    app.restore_writes();
+    app.set_allowed("other", true).await;
+    assert_eq!(app.stored_grants(), ["other::write_note"]);
+    app.assert_next_call_asks().await;
+    app.state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn tool_change_while_its_grant_is_being_saved_is_noticed() {
+    let mut app = UnreliableStorage::new().await;
+    app.database
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("hold the write lock");
+    let state = Arc::clone(&app.state);
+    let grant = tokio::spawn(async move {
+        allow_write_note(&state, "notes").await;
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        while !app.state.mcp.is_always_allowed("notes", "write_note") {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("grant is active");
+    app.set_widened(true).await;
+    // Windows already show the tool as allowed, so the engine must notice.
+    assert!(app.state.has_drifted_saved_always_allow());
+    app.database
+        .execute_batch("COMMIT;")
+        .expect("release the write lock");
+    grant.await.expect("grant task");
+    app.assert_next_call_asks().await;
+    assert!(app.stored_grants().is_empty());
+    app.state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn grant_for_a_tool_that_changed_after_it_was_shown_is_refused() {
+    let mut app = UnreliableStorage::new().await;
+    let shown = shown_write_note(&app.state, "notes");
+    assert!(shown.is_some());
+    app.set_widened(true).await;
+    // Neither an outdated definition nor a missing one is a decision on this tool.
+    for not_live in [shown, None] {
+        app.warnings.clear();
+        let (server_id, tool) = ("notes".into(), "write_note".into());
+        handle_set_tool_always_allow(&app.state, server_id, tool, true, not_live).await;
+        app.assert_next_call_asks().await;
+        assert!(app.stored_grants().is_empty());
+        assert!(
+            app.warnings.len() == 1 && app.warnings[0].contains("not as it was shown"),
+            "{:?}",
+            app.warnings
+        );
+    }
+    app.set_allowed("notes", true).await;
+    assert_eq!(
+        request_write_note(&app.state),
+        shale_core::ToolApprovalState::Approved
+    );
+    app.state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_preferences_save_still_withdraws_grants() {
+    // The save no longer lists the tool.
+    let mut app = UnreliableStorage::new().await;
+    app.set_allowed("notes", true).await;
+    app.deliver_events();
+    app.fail_writes();
+    handle_save_preferences(&app.state, AppPreferences::default()).await;
+    assert_eq!(app.deliver_events().len(), 1);
+    app.ui_allows.clear();
+    app.assert_next_call_asks().await;
+    app.state.mcp.shutdown().await;
+
+    // The save lists a tool that changed, and the UI has not heard of it yet.
+    let mut app = UnreliableStorage::new().await;
+    app.set_allowed("notes", true).await;
+    app.deliver_events();
+    app.fail_writes();
+    app.set_widened(true).await;
+    let from_ui = AppPreferences {
+        active_theme_name: "Tokyo Night".into(),
+        always_allow_tools: app.ui_allows.clone(),
+        ..AppPreferences::default()
+    };
+    handle_save_preferences(&app.state, from_ui).await;
+    assert_eq!(app.deliver_events().len(), 1);
+    app.assert_next_call_asks().await;
+    app.state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn replaced_server_does_not_inherit_the_grants_of_the_old_one() {
+    let mut app = UnreliableStorage::new().await;
+    app.set_allowed("notes", true).await;
+    app.deliver_events();
+
+    // Same server id and tool schema, but other arguments. The definition is
+    // replaced without withdrawing the grant, so only the transport check can.
+    let mut replacement = write_note_server(&app.widened_flag);
+    let shale_core::McpTransport::Stdio { args, .. } = &mut replacement.transport else {
+        unreachable!("write_note_server uses stdio");
+    };
+    args.push("--other".into());
+    app.state
         .store
-        .get_setting_json(PREFERENCES_SETTING_KEY)
-        .expect("read preferences")
-        .expect("preferences exist");
-    assert!(on_disk.always_allow_tools.is_empty());
+        .upsert_mcp_server(&replacement)
+        .expect("replace stored server");
+    app.state.mcp.upsert_server(replacement).await;
+
+    app.state.mcp.connect("notes").await.expect("reconnect");
+    reconcile_saved_always_allow(&app.state).await;
+    app.assert_next_call_asks().await;
+    assert!(app.stored_grants().is_empty());
+    assert!(
+        app.warnings.len() == 1 && app.warnings[0].contains("`notes::write_note`"),
+        "{:?}",
+        app.warnings
+    );
+    app.state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn grant_saved_without_its_transport_asks_again_once_and_says_why() {
+    let mut app = UnreliableStorage::new().await;
+    let schema = app.state.mcp.tools().remove(0).input_schema;
+    // Saved without a fingerprint, or with one of the schema alone.
+    for old_fingerprint in [None, Some(saved_grant_fingerprint(&schema))] {
+        let preferences = AppPreferences {
+            always_allow_tools: vec!["notes::write_note".into()],
+            always_allow_schema_fingerprints: old_fingerprint
+                .map(|fingerprint| ("notes::write_note".into(), fingerprint))
+                .into_iter()
+                .collect(),
+            ..AppPreferences::default()
+        };
+        app.state
+            .store
+            .set_setting_json(PREFERENCES_SETTING_KEY, &preferences)
+            .expect("save old preferences");
+        *app.state.saved_always_allow.lock().unwrap() =
+            SavedAlwaysAllow::from_preferences(&preferences);
+        app.warnings.clear();
+
+        app.assert_next_call_asks().await;
+        app.assert_next_call_asks().await;
+        assert!(app.stored_grants().is_empty());
+        assert!(
+            app.warnings.len() == 1 && app.warnings[0].contains("`notes::write_note`"),
+            "{:?}",
+            app.warnings
+        );
+        // Start the next round like a new session, where nothing has drifted.
+        app.set_allowed("notes", true).await;
+        app.set_allowed("notes", false).await;
+    }
+    app.state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn preferences_save_overlapping_a_server_edit_does_not_bring_its_grant_back() {
+    let mut app = UnreliableStorage::new().await;
+    app.set_allowed("notes", true).await;
+    app.deliver_events();
+
+    // A save that has taken its copy of the grants and stops before it adopts
+    // them. Holding the write lock keeps it from finishing in its first poll.
+    let from_ui = AppPreferences {
+        active_theme_name: "Tokyo Night".into(),
+        always_allow_tools: app.ui_allows.clone(),
+        ..AppPreferences::default()
+    };
+    app.database
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("hold the write lock");
+    let (bound_tx, bound_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<()>();
+    let state = Arc::clone(&app.state);
+    app.state.enqueue_lane(LaneKey::Preferences, async move {
+        let mut save = std::pin::pin!(handle_save_preferences(&state, from_ui));
+        tokio::select! {
+            biased;
+            () = &mut save => unreachable!("the write lock is held"),
+            () = std::future::ready(()) => {}
+        }
+        let _ = bound_tx.send(());
+        let _ = resume_rx.await;
+        save.await;
+    });
+    bound_rx.await.expect("save has started");
+    app.database
+        .execute_batch("COMMIT;")
+        .expect("release the write lock");
+
+    // The transport stays the same, so its fingerprint cannot stop the grant.
+    let mut edited = write_note_server(&app.widened_flag);
+    edited.tool_timeout_secs = Some(30);
+    let state = Arc::clone(&app.state);
+    let mut edit = tokio::spawn(async move { handle_save_mcp_server(&state, edited).await });
+    // The edit has to wait for the save. If it does not, let it finish first.
+    let finished_early = tokio::time::timeout(std::time::Duration::from_secs(1), &mut edit)
+        .await
+        .is_ok();
+    resume_tx.send(()).expect("resume the save");
+    if !finished_early {
+        edit.await.expect("edit task");
+    }
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        // The lane is empty once a task queued behind the save has run.
+        reconcile_saved_always_allow(&app.state).await;
+        while !app.state.mcp.tools().iter().any(|t| t.server_id == "notes") {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("edited server connects");
+    app.assert_next_call_asks().await;
+    assert!(app.stored_grants().is_empty());
+    app.state.mcp.shutdown().await;
+}
+
+#[test]
+fn embedding_endpoint_shares_the_key_of_the_provider_it_resolves_to() {
+    use super::knowledge::embedding_endpoint_matches_provider as matches;
+
+    // Either side may omit `/v1`, include `/embeddings`, or differ in case.
+    assert!(matches(
+        "https://api.openai.com",
+        "https://api.openai.com/v1"
+    ));
+    assert!(matches("http://127.0.0.1:1234/v1", "http://127.0.0.1:1234"));
+    assert!(matches(
+        "https://API.openai.com/v1/embeddings/",
+        "https://api.openai.com/v1"
+    ));
+    assert!(matches(
+        "https://gw.example.com/embeddings",
+        "https://gw.example.com"
+    ));
+
+    // A key must never reach a different host, port, or path.
+    assert!(!matches(
+        "https://api.openai.com.evil.example/v1",
+        "https://api.openai.com/v1"
+    ));
+    assert!(!matches(
+        "http://127.0.0.1:11434",
+        "http://127.0.0.1:1234/v1"
+    ));
+    assert!(!matches(
+        "https://gw.example.com/team-a/v1",
+        "https://gw.example.com/team-b/v1"
+    ));
+    assert!(!matches("https://api.openai.com/v1", ""));
+}
+
+#[test]
+fn search_coordinator_isolates_windows_and_coalesces_per_window() {
+    let (state, mut event_rx) = test_engine_state();
+    let win_a = WindowId::new();
+    let win_b = WindowId::new();
+
+    // Interleave A1, B1, A2 before the worker pops any request.
+    // A2 must coalesce A1 within Window A, while B1 remains intact for Window B.
+    state.enqueue_search(win_a, 1, "alpha".into(), 50);
+    state.enqueue_search(win_b, 1, "beta".into(), 50);
+    state.enqueue_search(win_a, 2, "alpha2".into(), 50);
+
+    // An out-of-order stale A1 arriving after A2 must be dropped immediately.
+    state.enqueue_search(win_a, 1, "alpha_stale".into(), 50);
+
+    let first = state.take_next_search().expect("first search");
+    assert_eq!(first.window_id, win_a);
+    assert_eq!(first.request_seq, 2);
+    assert_eq!(first.query, "alpha2");
+
+    // While A2 is in-flight, B2 arriving for Window B must NOT invalidate A2.
+    state.enqueue_search(win_b, 2, "beta2".into(), 50);
+    assert!(
+        state.is_latest_search(first.window_id, first.engine_seq),
+        "Window B's search must never cancel Window A's in-flight search"
+    );
+    state.emit_search_result_if_latest(
+        first.window_id,
+        first.request_seq,
+        first.engine_seq,
+        first.query.clone(),
+        Vec::new(),
+        3,
+    );
+    state.finish_in_flight_search(first.window_id);
+
+    let second = state.take_next_search().expect("second search");
+    assert_eq!(second.window_id, win_b);
+    assert_eq!(second.request_seq, 2);
+    assert_eq!(second.query, "beta2");
+
+    // A new A3 arriving while B2 is in-flight must NOT invalidate B2.
+    state.enqueue_search(win_a, 3, "alpha3".into(), 50);
+    assert!(
+        state.is_latest_search(second.window_id, second.engine_seq),
+        "Window A's newer search must never cancel Window B's in-flight search"
+    );
+    state.emit_search_result_if_latest(
+        second.window_id,
+        second.request_seq,
+        second.engine_seq,
+        second.query.clone(),
+        Vec::new(),
+        4,
+    );
+    state.finish_in_flight_search(second.window_id);
+
+    let third = state.take_next_search().expect("third search");
+    assert_eq!(third.window_id, win_a);
+    assert_eq!(third.request_seq, 3);
+    assert_eq!(third.query, "alpha3");
+
+    // A4 arriving while A3 is in-flight DOES supersede A3 within Window A.
+    state.enqueue_search(win_a, 4, "alpha4".into(), 50);
+    assert!(
+        !state.is_latest_search(third.window_id, third.engine_seq),
+        "newer query in the same window must supersede older in-flight query"
+    );
+    state.emit_search_result_if_latest(
+        third.window_id,
+        third.request_seq,
+        third.engine_seq,
+        third.query,
+        Vec::new(),
+        5,
+    );
+    state.finish_in_flight_search(third.window_id);
+
+    let fourth = state.take_next_search().expect("fourth search");
+    assert_eq!(fourth.window_id, win_a);
+    assert_eq!(fourth.request_seq, 4);
+    assert_eq!(fourth.query, "alpha4");
+    state.emit_search_result_if_latest(
+        fourth.window_id,
+        fourth.request_seq,
+        fourth.engine_seq,
+        fourth.query,
+        Vec::new(),
+        6,
+    );
+    state.finish_in_flight_search(fourth.window_id);
+    assert!(state.take_next_search().is_none());
+
+    // Emitted events must be exactly A2, B2, A4 (never A1, B1, or A3).
+    let mut emitted = Vec::new();
+    while let Ok(ev) = event_rx.try_recv() {
+        if let CoreEvent::SearchResults {
+            window_id,
+            request_seq,
+            query,
+            ..
+        } = ev
+        {
+            emitted.push((window_id, request_seq, query));
+        }
+    }
+    assert_eq!(
+        emitted,
+        vec![
+            (win_a, 2, "alpha2".to_owned()),
+            (win_b, 2, "beta2".to_owned()),
+            (win_a, 4, "alpha4".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn incomplete_search_results_follow_a_status_and_never_come_after_ready() {
+    let (state, mut event_rx) = test_engine_state();
+    let window_id = WindowId::new();
+    let updating = SearchIndexStatus::Updating { percent: 40 };
+    let mut events = move || {
+        std::iter::from_fn(|| event_rx.try_recv().ok())
+            .map(|event| match event {
+                CoreEvent::SearchIndexStatusChanged { status } => Some(status),
+                CoreEvent::SearchResults { .. } => None,
+                other => panic!("unexpected event: {other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // The search runs before the update has reported anything.
+    state.enqueue_search(window_id, 1, "first".into(), 50);
+    let first = state.take_next_search().expect("first search");
+    state.emit_incomplete_search_result(first, 40, Vec::new(), 1);
+    assert_eq!(events(), [Some(updating), None]);
+
+    // A window opened now asks for the current state.
+    state.resend_search_index_status();
+    assert_eq!(events(), [Some(updating)]);
+
+    // The update finishes while a search is running: it runs again.
+    state.enqueue_search(window_id, 2, "second".into(), 50);
+    let second = state.take_next_search().expect("second search");
+    state.set_search_index_status(SearchIndexStatus::Ready);
+    state.emit_incomplete_search_result(second, 99, Vec::new(), 1);
+    assert_eq!(events(), [Some(SearchIndexStatus::Ready)]);
+    let again = state.take_next_search().expect("repeated search");
+    assert_eq!((again.request_seq, again.query.as_str()), (2, "second"));
+}
+
+#[tokio::test]
+async fn revocation_applies_at_once_while_older_changes_are_still_being_written() {
+    let mut app = UnreliableStorage::new().await;
+    app.set_allowed("notes", true).await;
+    app.deliver_events();
+
+    // One save is writing. Behind it wait a second save that still lists the tool
+    // and an earlier click on "Always allow". Each of them would grant it again.
+    app.database
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("hold the write lock");
+    let set_allowed = |allowed| {
+        super::dispatch::dispatch_command(
+            &app.state,
+            AppCommand::SetToolAlwaysAllow {
+                server_id: "notes".into(),
+                tool_name: "write_note".into(),
+                allowed,
+                shown_definition: shown_write_note(&app.state, "notes"),
+            },
+        );
+    };
+    for theme in ["Tokyo Night", "Nord"] {
+        super::dispatch::dispatch_command(
+            &app.state,
+            AppCommand::SavePreferences {
+                preferences: AppPreferences {
+                    active_theme_name: theme.into(),
+                    always_allow_tools: app.ui_allows.clone(),
+                    ..AppPreferences::default()
+                },
+            },
+        );
+    }
+    set_allowed(true);
+    // Let the first save take its copy of the grants and start to write.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    set_allowed(false);
+
+    // A second window has not heard of the revocation and still holds the old
+    // list, but the engine asks.
+    assert_eq!(
+        request_write_note(&app.state),
+        shale_core::ToolApprovalState::Pending
+    );
+    app.deliver_events();
+    assert_eq!(app.ui_allows, ["notes::write_note"]);
+
+    app.database
+        .execute_batch("COMMIT;")
+        .expect("release the write lock");
+    let state = Arc::clone(&app.state);
+    let mut drained = std::pin::pin!(reconcile_saved_always_allow(&state));
+    loop {
+        tokio::select! {
+            () = &mut drained => break,
+            () = tokio::time::sleep(std::time::Duration::from_millis(1)) => {
+                assert!(!app.state.mcp.is_always_allowed("notes", "write_note"));
+            }
+        }
+    }
+    app.assert_next_call_asks().await;
+    assert!(app.stored_grants().is_empty());
+    assert!(app.warnings.is_empty(), "{:?}", app.warnings);
+
+    // A new decision after the revocation counts again.
+    app.set_allowed("notes", true).await;
+    assert_eq!(
+        request_write_note(&app.state),
+        shale_core::ToolApprovalState::Approved
+    );
+    app.state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn reconnecting_a_server_during_its_edit_does_not_restore_its_grant() {
+    let app = UnreliableStorage::new().await;
+    app.set_allowed("notes", true).await;
+
+    // The keychain upgrade waits to restore grants behind a slow change.
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    app.state.enqueue_lane(LaneKey::Preferences, async move {
+        let _ = release_rx.await;
+    });
+    let state = Arc::clone(&app.state);
+    let restore = tokio::spawn(async move { reconcile_saved_always_allow(&state).await });
+    tokio::task::yield_now().await;
+
+    // The transport stays the same, so its fingerprint cannot stop the grant.
+    let mut edited = write_note_server(&app.widened_flag);
+    edited.tool_timeout_secs = Some(30);
+    let state = Arc::clone(&app.state);
+    let config = edited.clone();
+    let edit = tokio::spawn(async move { handle_save_mcp_server(&state, config).await });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !app.state.mcp.has_exact_config(&edited) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("server is edited");
+
+    // It reconnects the edited server before the edit has withdrawn the grant.
+    app.state.mcp.connect("notes").await.expect("reconnect");
+    release_tx.send(()).expect("release the lane");
+    restore.await.expect("restore task");
+    assert!(app.state.mcp.always_allowed_canonical_keys().is_empty());
+    edit.await.expect("edit task");
+    assert!(app.state.mcp.always_allowed_canonical_keys().is_empty());
+    assert!(app.stored_grants().is_empty());
+    app.state.mcp.shutdown().await;
+}
+
+const PARTIAL_REPLY: &str = "PARTIAL-";
+const FULL_REPLY: &str = "PARTIAL-REST-OF-ANSWER";
+
+/// A conversation whose reply is still streaming: SQLite and the stream registry hold
+/// only [`PARTIAL_REPLY`], and the tree is not cached.
+struct StreamingReply {
+    state: Arc<EngineState>,
+    conversation_id: ConversationId,
+    user_id: MessageId,
+    streaming: Message,
+    suppress: Arc<AtomicBool>,
+}
+
+impl StreamingReply {
+    fn new(state: &Arc<EngineState>) -> Self {
+        let mut tree = ConversationTree::new(Conversation::new("Racing Chat"));
+        let conversation_id = tree.conversation().id;
+        let user_id = tree
+            .insert_message(Message::user(conversation_id, None, "First question"))
+            .expect("insert user");
+        let streaming = Message::assistant(
+            conversation_id,
+            Some(user_id),
+            ProviderKind::OpenAiCompatible,
+            "mock-model",
+            PARTIAL_REPLY,
+            MessageStatus::Streaming,
+        );
+        tree.insert_message(streaming.clone())
+            .expect("insert streaming assistant");
+        state.store.save_tree(&tree).expect("save tree");
+
+        let suppress = Arc::new(AtomicBool::new(false));
+        let (done_tx, _done_rx) = watch::channel(false);
+        state.register_conversation_stream(
+            conversation_id,
+            streaming.id,
+            CancellationToken::new(),
+            done_tx,
+            Arc::clone(&suppress),
+            Arc::new(AsyncMutex::new(())),
+        );
+        state.record_stream_delta_and_emit(
+            conversation_id,
+            streaming.id,
+            PARTIAL_REPLY.into(),
+            None,
+        );
+        state.mark_stream_persisted(conversation_id, streaming.id, PARTIAL_REPLY.len(), 0);
+
+        Self {
+            state: Arc::clone(state),
+            conversation_id,
+            user_id,
+            streaming,
+            suppress,
+        }
+    }
+
+    /// Finishes the stream in production order: SQLite first, then cache and registry.
+    fn finish(self) {
+        let mut finished = self.streaming;
+        finished.content = FULL_REPLY.into();
+        finished.status = MessageStatus::Complete;
+        self.state
+            .store
+            .update_message(&finished)
+            .expect("persist completed reply");
+        assert!(self.state.finalize_stream_and_emit(
+            self.conversation_id,
+            finished.id,
+            &self.suppress,
+            &finished,
+            CoreEvent::StreamFinished {
+                conversation_id: self.conversation_id,
+                message_id: finished.id,
+                usage: None,
+                latency: None,
+                status: MessageStatus::Complete,
+            },
+        ));
+    }
+
+    /// Finishes the stream right after the next tree is read from SQLite.
+    fn finish_after_next_tree_load(self) {
+        let state = Arc::clone(&self.state);
+        *state.after_tree_load_hook.lock().expect("lock hook") = Some(Box::new(|| self.finish()));
+    }
+}
+
+fn assert_reply_complete(message: Option<&Message>, context: &str) {
+    let message = message.expect("reply present");
+    assert_eq!(message.status, MessageStatus::Complete, "{context}");
+    assert_eq!(message.content, FULL_REPLY, "{context}");
+}
+
+/// Points the default OpenAI-compatible provider at a loopback server and returns the raw
+/// bytes of the first chat request it receives.
+async fn capture_next_chat_request(state: &Arc<EngineState>) -> tokio::task::JoinHandle<String> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock provider");
+    let mut config = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    config.base_url = format!("http://{}/v1", listener.local_addr().expect("local addr"));
+    config.enabled = true;
+    state
+        .store
+        .upsert_provider_config(&config)
+        .expect("save provider config");
+    state
+        .secrets
+        .set(
+            &config.keychain_account,
+            &shale_core::SecretKey::new("test-key"),
+        )
+        .expect("save test key");
+
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept chat request");
+        let mut received = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            let read = socket.read(&mut chunk).await.expect("read chat request");
+            received.extend_from_slice(&chunk[..read]);
+            let text = String::from_utf8_lossy(&received);
+            let complete = text
+                .split_once("\r\n\r\n")
+                .is_some_and(|(_, body)| serde_json::from_str::<serde_json::Value>(body).is_ok());
+            if complete || read == 0 {
+                break;
+            }
+        }
+        let body = "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket
+            .write_all(response.as_bytes())
+            .await
+            .expect("write chat response");
+        String::from_utf8(received).expect("utf-8 request")
+    })
+}
+
+/// Sends a second message and checks that the finished first reply survives it, both in
+/// SQLite and in the history sent to the provider.
+async fn assert_next_send_keeps_reply(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    reply_id: MessageId,
+    context: &str,
+) {
+    let request = capture_next_chat_request(state).await;
+    handle_send_message(
+        state,
+        SendMessageParams {
+            conversation_id,
+            parent_id: Some(reply_id),
+            content: "Second question".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: "mock-model".into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        },
+    )
+    .await;
+    let request = tokio::time::timeout(Duration::from_secs(10), request)
+        .await
+        .expect("provider request in time")
+        .expect("mock provider task");
+    assert!(
+        request.contains(FULL_REPLY),
+        "{context}: request history must contain the full reply, got {request}"
+    );
+    let stored = state
+        .store
+        .load_tree(conversation_id)
+        .expect("reload conversation");
+    assert_reply_complete(stored.get(reply_id), context);
+}
+
+/// Issue #481: a stream finishing around `SelectConversation`'s SQLite read must not leave
+/// the `Streaming` snapshot in the cache.
+#[tokio::test]
+async fn select_cache_miss_racing_stream_finish_keeps_completed_reply() {
+    #[derive(Debug, Clone, Copy)]
+    enum Finish {
+        BeforeLoad,
+        BetweenLoadAndCacheInsert,
+        AfterSelect,
+    }
+
+    for finish in [
+        Finish::BeforeLoad,
+        Finish::BetweenLoadAndCacheInsert,
+        Finish::AfterSelect,
+    ] {
+        let context = format!("{finish:?}");
+        let (state, _event_rx) = test_engine_state();
+        let reply = StreamingReply::new(&state);
+        let conversation_id = reply.conversation_id;
+        let reply_id = reply.streaming.id;
+
+        match finish {
+            Finish::BeforeLoad => {
+                reply.finish();
+                handle_select_conversation(&state, conversation_id, 0).await;
+            }
+            Finish::BetweenLoadAndCacheInsert => {
+                reply.finish_after_next_tree_load();
+                handle_select_conversation(&state, conversation_id, 0).await;
+            }
+            Finish::AfterSelect => {
+                handle_select_conversation(&state, conversation_id, 0).await;
+                reply.finish();
+            }
+        }
+
+        assert!(
+            state
+                .after_tree_load_hook
+                .lock()
+                .expect("lock hook")
+                .is_none(),
+            "{context}: the finish must have run"
+        );
+        if let Some(cached) = state.cached_tree_clone(conversation_id) {
+            assert_reply_complete(cached.get(reply_id), &context);
+        }
+        assert_next_send_keeps_reply(&state, conversation_id, reply_id, &context).await;
+    }
+}
+
+/// Issue #481: `ForkConversation` caches its source tree and had the same race.
+#[tokio::test]
+async fn fork_cache_miss_racing_stream_finish_keeps_completed_reply() {
+    let (state, _event_rx) = test_engine_state();
+    let reply = StreamingReply::new(&state);
+    let conversation_id = reply.conversation_id;
+    let reply_id = reply.streaming.id;
+    let pivot_id = reply.user_id;
+    reply.finish_after_next_tree_load();
+
+    handle_fork_conversation(&state, conversation_id, pivot_id, None).await;
+
+    assert!(
+        state
+            .after_tree_load_hook
+            .lock()
+            .expect("lock hook")
+            .is_none(),
+        "the finish must have run"
+    );
+    if let Some(cached) = state.cached_tree_clone(conversation_id) {
+        assert_reply_complete(cached.get(reply_id), "fork source");
+    }
+    assert_next_send_keeps_reply(&state, conversation_id, reply_id, "fork").await;
+}
+
+/// Even when a stale tree is in the cache, Send and Stop must not cancel a reply that the
+/// stream registry knows has finished.
+#[tokio::test]
+async fn reconciliation_restores_finished_reply_instead_of_cancelling_it() {
+    for stop_first in [false, true] {
+        let context = format!("stop_first={stop_first}");
+        let (state, mut event_rx) = test_engine_state();
+        let reply = StreamingReply::new(&state);
+        let conversation_id = reply.conversation_id;
+        let reply_id = reply.streaming.id;
+        let stale = state.store.load_tree(conversation_id).expect("load tree");
+        reply.finish();
+        state.cache_tree(stale);
+
+        if stop_first {
+            reconcile_orphaned_streaming_messages(&state, conversation_id, None).await;
+            while let Ok(event) = event_rx.try_recv() {
+                assert!(
+                    !matches!(
+                        event,
+                        CoreEvent::StreamFinished {
+                            status: MessageStatus::Cancelled,
+                            ..
+                        }
+                    ),
+                    "{context}: a finished reply must not be reported as cancelled"
+                );
+            }
+            let stored = state.store.load_tree(conversation_id).expect("reload");
+            assert_reply_complete(stored.get(reply_id), &context);
+        }
+        assert_next_send_keeps_reply(&state, conversation_id, reply_id, &context).await;
+    }
+}
+
+/// A tree changed by its own task (as in compaction) that loses the race must also evict the
+/// older cached entry, which lacks the change already written to SQLite.
+#[test]
+fn rejected_tree_insert_drops_outdated_cache_entry() {
+    let (state, _event_rx) = test_engine_state();
+    let tree = ConversationTree::new(Conversation::new("Versioned"));
+    let conversation_id = tree.conversation().id;
+    state.cache_tree(tree.clone());
+
+    // An unchanged conversation keeps its tree.
+    let stamp = state.tree_cache_stamp(conversation_id);
+    state.cache_loaded_tree_if_fresh(tree.clone(), stamp);
+    assert!(state.cached_tree_clone(conversation_id).is_some());
+
+    // A change to another conversation does not matter.
+    state.append_cached_message_content(ConversationId::new(), MessageId::new(), "x", None);
+    state.cache_loaded_tree_if_fresh(tree.clone(), stamp);
+    assert!(state.cached_tree_clone(conversation_id).is_some());
+
+    state.append_cached_message_content(conversation_id, MessageId::new(), "x", None);
+    state.cache_loaded_tree_if_fresh(tree, stamp);
+    assert!(state.cached_tree_clone(conversation_id).is_none());
+}
+
+/// Every user-facing stream must take its response-header deadline from
+/// preferences, so a server that accepts and never answers ends each one.
+#[tokio::test]
+async fn silent_server_ends_chat_arena_and_quick_ask_at_the_preferred_header_deadline() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback listener");
+    let addr = listener.local_addr().expect("local_addr");
+    let server = tokio::spawn(async move {
+        // Hold every socket open without ever writing to it.
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = listener.accept().await {
+            held.push(sock);
+        }
+    });
+
+    let (state, mut rx) = test_engine_state();
+    let mut cfg = ProviderConfig::for_kind(ProviderKind::LmStudio);
+    cfg.base_url = format!("http://{addr}/v1");
+    cfg.enabled = true;
+    state
+        .store
+        .upsert_provider_config(&cfg)
+        .expect("save provider");
+    // Below the range `sanitize` accepts, so that the test stays fast.
+    state.set_cached_preferences(&AppPreferences {
+        response_header_timeout_secs: 1,
+        ..AppPreferences::default()
+    });
+
+    let conversation = Conversation::new("Silent server");
+    let conversation_id = conversation.id;
+    state
+        .store
+        .create_conversation(&conversation)
+        .expect("create conversation");
+    super::turns::handle_send_message(
+        &state,
+        super::turns::SendMessageParams {
+            conversation_id,
+            parent_id: None,
+            content: "ping".into(),
+            attachments: Vec::new(),
+            provider_id: Some(cfg.id),
+            provider: cfg.kind,
+            model_id: "local".into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        },
+    )
+    .await;
+    super::arena::handle_run_arena(
+        &state,
+        "ping".into(),
+        vec![shale_core::ArenaTarget {
+            provider_id: Some(cfg.id),
+            provider_kind: cfg.kind,
+            model_id: "local".into(),
+            params: ModelParams::default(),
+        }],
+    )
+    .await;
+    super::quick_ask::dispatch_run_quick_ask(
+        &state,
+        super::quick_ask::QuickAskStreamRequest {
+            window_id: WindowId::new(),
+            request_id: 7,
+            prompt: "ping".into(),
+            provider_id: Some(cfg.id),
+            provider: cfg.kind,
+            model_id: "local".into(),
+            params: ModelParams::default(),
+        },
+    );
+
+    let (mut chat, mut arena, mut quick_ask) = (None, None, None);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while chat.is_none() || arena.is_none() || quick_ask.is_none() {
+            match rx.recv().await.expect("event channel open") {
+                CoreEvent::StreamError { error, .. } => chat = Some(error),
+                CoreEvent::ArenaColumnFinished { status, .. } => {
+                    arena = Some(format!("{status:?}"))
+                }
+                CoreEvent::QuickAskError { error, .. } => quick_ask = Some(error),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("a stream ignored the preferred header deadline");
+    for error in [chat, arena, quick_ask].into_iter().flatten() {
+        assert!(
+            error.contains("no response headers within 1s"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.contains("Wait for a model server to respond")
+                && error.contains("Settings → General"),
+            "the error must say where to raise the limit: {error}"
+        );
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn url_context_with_little_text_is_attached_and_warned_about() {
+    let (state, mut rx) = test_engine_state();
+    let source_url = "https://example.com/app".to_owned();
+    let mut fetched = shale_providers::FetchedUrlContext {
+        url: source_url.clone(),
+        label: "example.com/app".into(),
+        content: "App".into(),
+        size_bytes: 3,
+        truncated: false,
+        warning: Some("little readable text".into()),
+    };
+
+    super::attachments::publish_url_context(&state, fetched.clone(), source_url.clone());
+    let Ok(CoreEvent::ContextAttachmentReady {
+        attachment,
+        source_url: emitted_url,
+    }) = rx.try_recv()
+    else {
+        panic!("the page must be attached");
+    };
+    assert_eq!(emitted_url.as_deref(), Some(source_url.as_str()));
+    // The rest of the address can be a secret link, so only the host is kept.
+    assert_eq!(attachment.path.as_deref(), Some("https://example.com"));
+    assert_eq!(attachment.name, "example.com/…");
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(CoreEvent::Notification { level: NotificationLevel::Warning, message, .. })
+            if message == "little readable text"
+    ));
+
+    fetched.warning = None;
+    super::attachments::publish_url_context(&state, fetched, source_url);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(CoreEvent::ContextAttachmentReady { .. })
+    ));
+    assert!(
+        rx.try_recv().is_err(),
+        "a normal page must not raise a notification"
+    );
+}
+
+/// The last `AlwaysAllowChanged` sent so far as `(granted, unsaved_revocations)`.
+fn last_always_allow(
+    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+) -> Option<(Vec<String>, Vec<String>)> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|event| match event {
+            CoreEvent::AlwaysAllowChanged {
+                granted,
+                unsaved_revocations,
+            } => Some((granted, unsaved_revocations)),
+            _ => None,
+        })
+        .last()
+}
+
+/// Waits until everything queued on the preferences lane so far has run.
+async fn drain_preferences_lane(state: &Arc<EngineState>) {
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    state.enqueue_lane(LaneKey::Preferences, async move {
+        let _ = done_tx.send(());
+    });
+    done_rx.await.expect("lane runs");
+}
+
+/// Every window has to hear of a revocation before it is saved, and nothing that
+/// is sent while it waits may show the tool as allowed again.
+#[tokio::test]
+async fn windows_hear_of_a_revocation_before_it_is_saved() {
+    let mut app = UnreliableStorage::new().await;
+    for server_id in ["notes", "other"] {
+        app.set_allowed(server_id, true).await;
+    }
+    let notes = "notes::write_note".to_owned();
+    let other = "other::write_note".to_owned();
+    let both = vec![notes, other.clone()];
+    assert_eq!(
+        last_always_allow(&mut app.event_rx),
+        Some((both.clone(), Vec::new()))
+    );
+
+    let revocations = [
+        AppCommand::SetToolAlwaysAllow {
+            server_id: "notes".into(),
+            tool_name: "write_note".into(),
+            allowed: false,
+            shown_definition: None,
+        },
+        AppCommand::RevokeServerAlwaysAllow {
+            server_id: "notes".into(),
+        },
+    ];
+    for revocation in revocations {
+        app.set_allowed("notes", false).await;
+        app.set_allowed("other", false).await;
+        for server_id in ["notes", "other"] {
+            app.set_allowed(server_id, true).await;
+        }
+        last_always_allow(&mut app.event_rx);
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        app.state.enqueue_lane(LaneKey::Preferences, async move {
+            let _ = release_rx.await;
+        });
+
+        super::dispatch::dispatch_command(&app.state, revocation);
+        assert_eq!(
+            last_always_allow(&mut app.event_rx),
+            Some((vec![other.clone()], Vec::new()))
+        );
+        assert_eq!(
+            request_write_note(&app.state),
+            shale_core::ToolApprovalState::Pending
+        );
+        // A window opened now, or any save that reports the old list, agrees.
+        let old_list = app.state.preferences_with_saved_always_allow();
+        assert_eq!(old_list.always_allow_tools, both);
+        app.state.emit_preferences(old_list);
+        app.deliver_events();
+        assert_eq!(app.ui_allows, [other.clone()]);
+
+        release_tx.send(()).expect("release the lane");
+        drain_preferences_lane(&app.state).await;
+        assert_eq!(app.stored_grants(), [other.clone()]);
+        assert_eq!(
+            last_always_allow(&mut app.event_rx),
+            Some((vec![other.clone()], Vec::new()))
+        );
+    }
+    app.state.mcp.shutdown().await;
+}
+
+/// Settings has to tell a grant in force, a revocation that is not saved, and a
+/// grant that could not be saved apart.
+#[tokio::test]
+async fn windows_hear_which_grants_are_in_force_when_writes_fail() {
+    let mut app = UnreliableStorage::new().await;
+    let notes = vec!["notes::write_note".to_owned()];
+    app.set_allowed("notes", true).await;
+    app.fail_writes();
+
+    // Off, but still on disk.
+    handle_revoke_server_always_allow(&app.state, "notes").await;
+    assert_eq!(
+        last_always_allow(&mut app.event_rx),
+        Some((Vec::new(), notes.clone()))
+    );
+    app.assert_next_call_asks().await;
+
+    // A grant that cannot be saved is not in force, and it never was on disk.
+    app.set_allowed("other", true).await;
+    assert_eq!(
+        last_always_allow(&mut app.event_rx),
+        Some((Vec::new(), notes.clone()))
+    );
+    assert!(!app.state.mcp.is_always_allowed("other", "write_note"));
+
+    // Trying again saves the revocation, although no grant is left to remove.
+    app.restore_writes();
+    handle_revoke_server_always_allow(&app.state, "notes").await;
+    assert_eq!(
+        last_always_allow(&mut app.event_rx),
+        Some((Vec::new(), Vec::new()))
+    );
+    assert!(app.stored_grants().is_empty());
+    app.state.mcp.shutdown().await;
+}
+
+/// A preferences save that fails can still drop a grant that other windows show.
+#[tokio::test]
+async fn windows_hear_of_a_grant_dropped_by_a_failed_preferences_save() {
+    let mut app = UnreliableStorage::new().await;
+    app.set_allowed("notes", true).await;
+    app.fail_writes();
+    handle_save_preferences(&app.state, AppPreferences::default()).await;
+    assert_eq!(
+        last_always_allow(&mut app.event_rx),
+        Some((Vec::new(), vec!["notes::write_note".to_owned()]))
+    );
+    app.state.mcp.shutdown().await;
 }

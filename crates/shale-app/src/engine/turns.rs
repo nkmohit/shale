@@ -10,6 +10,7 @@ use shale_core::{
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
+use super::image_metadata::clean_message_images;
 use super::titles::derive_conversation_title;
 use super::tree_cache::reconcile_tree_in_progress_messages;
 use super::*;
@@ -53,7 +54,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         conversation_id,
         parent_id,
         content,
-        attachments,
+        mut attachments,
         provider_id,
         provider,
         model_id,
@@ -69,14 +70,18 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         )
         .await;
 
-    let (cached, epoch) = state.take_cached_tree(conversation_id);
+    let (cached, stamp) = state.take_cached_tree(conversation_id);
     let store = Arc::clone(&state.store);
+    let task_state = Arc::clone(state);
     let content_clone = content.clone();
     let model_clone = model_id.clone();
     let auto_title_enabled = state.current_preferences().auto_title_mode != AutoTitleMode::Off
         && !state.is_manually_renamed(conversation_id);
 
     let prep = tokio::task::spawn_blocking(move || {
+        // The title is made from what the user wrote, without notes about images.
+        let mut stored_content = content_clone.clone();
+        let omitted_images = clean_message_images(&mut stored_content, &mut attachments);
         let (mut tree, created_conversation) = match cached {
             Some(tree) => (tree, false),
             None => match store.load_tree(conversation_id) {
@@ -97,7 +102,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             },
         };
         if !created_conversation {
-            reconcile_tree_in_progress_messages(&store, &mut tree)?;
+            reconcile_tree_in_progress_messages(&task_state, &mut tree)?;
         }
         let effective_parent = if created_conversation {
             None
@@ -105,7 +110,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             parent_id.or(tree.conversation().active_leaf)
         };
 
-        let mut user_msg = Message::user(conversation_id, effective_parent, content_clone);
+        let mut user_msg = Message::user(conversation_id, effective_parent, stored_content);
         user_msg.attachments = attachments;
         let user_id = tree.insert_message(user_msg.clone())?;
         store.insert_message(&user_msg)?;
@@ -117,7 +122,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             && (existing_title.is_empty()
                 || existing_title.eq_ignore_ascii_case("new chat")
                 || existing_title.eq_ignore_ascii_case(FALLBACK_CONVERSATION_TITLE))
-            && let Some(derived) = derive_conversation_title(&user_msg.content)
+            && let Some(derived) = derive_conversation_title(&content_clone)
         {
             tree.conversation_mut().title = derived.clone();
             store.rename_conversation(conversation_id, &derived)?;
@@ -145,11 +150,13 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             assistant_msg,
             history,
             conversations_changed,
+            omitted_images,
         ))
     })
     .await;
 
-    let (tree, user_msg, assistant_msg, history, conversations_changed) = match prep {
+    let (tree, user_msg, assistant_msg, history, conversations_changed, omitted_images) = match prep
+    {
         Ok(Ok(tuple)) => tuple,
         Ok(Err(err)) => {
             state.notify(
@@ -167,7 +174,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
 
     state.clear_conversation_deleted(conversation_id);
     let conv = tree.conversation().clone();
-    state.cache_tree_if_fresh(tree, epoch);
+    state.cache_loaded_tree_if_fresh(tree, stamp);
     state.emit(CoreEvent::MessageAdded {
         conversation_id,
         message: Box::new(user_msg),
@@ -177,6 +184,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         message: Box::new(assistant_msg.clone()),
     });
     state.emit(CoreEvent::ConversationUpdated { conversation: conv });
+    state.notify_images_not_sent(&omitted_images);
 
     spawn_assistant_stream(
         Arc::clone(state),
@@ -203,8 +211,8 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
     let EditAndBranchParams {
         conversation_id,
         target_message_id,
-        new_content,
-        attachments,
+        mut new_content,
+        mut attachments,
         provider_id,
         provider,
         model_id,
@@ -220,16 +228,18 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
         )
         .await;
 
-    let (cached, epoch) = state.take_cached_tree(conversation_id);
+    let (cached, stamp) = state.take_cached_tree(conversation_id);
     let store = Arc::clone(&state.store);
+    let task_state = Arc::clone(state);
     let model_clone = model_id.clone();
 
     let prep = tokio::task::spawn_blocking(move || {
+        let omitted_images = clean_message_images(&mut new_content, &mut attachments);
         let mut tree = match cached {
             Some(tree) => tree,
             None => store.load_tree(conversation_id)?,
         };
-        reconcile_tree_in_progress_messages(&store, &mut tree)?;
+        reconcile_tree_in_progress_messages(&task_state, &mut tree)?;
         let branched_id = tree.edit_and_branch(target_message_id, new_content, attachments)?;
         let branched_msg = tree.get(branched_id).cloned().ok_or_else(|| {
             shale_store::StoreError::from(shale_core::CoreError::MessageNotFound(branched_id))
@@ -250,11 +260,11 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
         store.insert_message(&assistant_msg)?;
         store.set_active_leaf(conversation_id, Some(assistant_id))?;
 
-        Ok::<_, shale_store::StoreError>((tree, assistant_msg, history))
+        Ok::<_, shale_store::StoreError>((tree, assistant_msg, history, omitted_images))
     })
     .await;
 
-    let (tree, assistant_msg, history) = match prep {
+    let (tree, assistant_msg, history, omitted_images) = match prep {
         Ok(Ok(tuple)) => tuple,
         Ok(Err(err)) => {
             state.notify(
@@ -270,13 +280,14 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
         }
     };
 
-    state.cache_tree_if_fresh(tree.clone(), epoch);
+    state.cache_loaded_tree_if_fresh(tree.clone(), stamp);
     state.emit(CoreEvent::ConversationUpdated {
         conversation: tree.conversation().clone(),
     });
     state.emit(CoreEvent::ConversationLoaded {
         tree: Box::new(tree),
     });
+    state.notify_images_not_sent(&omitted_images);
 
     spawn_assistant_stream(
         Arc::clone(state),
@@ -312,8 +323,9 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
         )
         .await;
 
-    let (cached, epoch) = state.take_cached_tree(conversation_id);
+    let (cached, stamp) = state.take_cached_tree(conversation_id);
     let store = Arc::clone(&state.store);
+    let task_state = Arc::clone(state);
     let model_clone = model_id.clone();
 
     let prep = tokio::task::spawn_blocking(move || {
@@ -321,7 +333,7 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
             Some(tree) => tree,
             None => store.load_tree(conversation_id)?,
         };
-        reconcile_tree_in_progress_messages(&store, &mut tree)?;
+        reconcile_tree_in_progress_messages(&task_state, &mut tree)?;
         let target = tree.get(assistant_message_id).ok_or_else(|| {
             shale_store::StoreError::from(shale_core::CoreError::MessageNotFound(
                 assistant_message_id,
@@ -366,7 +378,7 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
         }
     };
 
-    state.cache_tree_if_fresh(tree.clone(), epoch);
+    state.cache_loaded_tree_if_fresh(tree.clone(), stamp);
     state.emit(CoreEvent::ConversationUpdated {
         conversation: tree.conversation().clone(),
     });
@@ -399,11 +411,22 @@ pub(super) fn resolve_cancelled_usage(
     provider_usage: Option<TokenUsage>,
     assistant_msg: &Message,
 ) -> Option<TokenUsage> {
-    let est_content = shale_core::estimate_tokens(&assistant_msg.content) as u64;
-    let est_reasoning = assistant_msg
-        .reasoning
-        .as_deref()
-        .map_or(0, |r| shale_core::estimate_tokens(r) as u64);
+    resolve_partial_usage(
+        provider_usage,
+        &assistant_msg.content,
+        assistant_msg.reasoning.as_deref(),
+    )
+}
+
+/// Text-based core of [`resolve_cancelled_usage`], shared with Arena columns,
+/// which are not [`Message`]s.
+pub(super) fn resolve_partial_usage(
+    provider_usage: Option<TokenUsage>,
+    content: &str,
+    reasoning: Option<&str>,
+) -> Option<TokenUsage> {
+    let est_content = shale_core::estimate_tokens(content) as u64;
+    let est_reasoning = reasoning.map_or(0, |r| shale_core::estimate_tokens(r) as u64);
     let est_output = est_content.saturating_add(est_reasoning);
 
     match provider_usage {

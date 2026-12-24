@@ -155,7 +155,7 @@ async fn synthetic_call_ids_are_unique_across_turns_and_preserve_gemini3_thought
             }),
         )
         .route(
-            "/anthropic/messages",
+            "/anthropic/v1/messages",
             post(|| async {
                 sse_response(vec![Bytes::from_static(concat!(
                     "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"name\":\"fs__read\",\"input\":{}}}\n\n",
@@ -179,6 +179,7 @@ async fn synthetic_call_ids_are_unique_across_turns_and_preserve_gemini3_thought
         name: "read".into(),
         description: "Read file".into(),
         input_schema: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        ..McpToolSpec::default()
     };
     let u1 = user_msg(conv_id, "read a.rs and b.rs");
 

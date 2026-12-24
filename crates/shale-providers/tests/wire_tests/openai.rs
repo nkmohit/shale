@@ -57,12 +57,14 @@ async fn openai_split_multibyte_utf8_empty_choices_usage_and_parallel_tools() {
             name: "read_file".into(),
             description: "Read a file".into(),
             input_schema: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+            ..McpToolSpec::default()
         },
         McpToolSpec {
             server_id: "fs".into(),
             name: "list_dir".into(),
             description: "List directory".into(),
             input_schema: json!({"type": "object", "properties": {"dir": {"type": "string"}}}),
+            ..McpToolSpec::default()
         },
     ];
     let req = ChatRequest::new(
@@ -94,8 +96,10 @@ async fn openai_split_multibyte_utf8_empty_choices_usage_and_parallel_tools() {
                 ..
             } => calls.push((provider_call_id, name, arguments)),
             StreamPart::Usage(u) => usage = Some(u),
+            StreamPart::WebCitation(page) => panic!("unexpected citation: {page:?}"),
+            StreamPart::ReplayState { state, .. } => panic!("unexpected replay state: {state}"),
             StreamPart::Finish(f) => finish = Some(f),
-            StreamPart::Reasoning(_) => {}
+            StreamPart::OutputStarted | StreamPart::Reasoning(_) => {}
         }
     }
 

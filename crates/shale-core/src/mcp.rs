@@ -97,6 +97,17 @@ pub fn redact_url(raw: &str) -> String {
     out
 }
 
+/// Returns `url` without its query if that query is only the redaction marker
+/// that [`redact_url`] leaves behind, or `None` for any other URL.
+///
+/// Such a URL says "a query is saved, but its value is not known here". The
+/// marker must survive a round trip through an edit form, so that saving the
+/// form keeps the saved query, but it must never be sent to a server.
+#[must_use]
+pub fn strip_redacted_query(url: &str) -> Option<&str> {
+    url.strip_suffix(REDACTED_PLACEHOLDER)?.strip_suffix('?')
+}
+
 /// Transport configuration for connecting to an MCP server.
 ///
 /// Environment variables, HTTP headers, and URL credentials/query/fragment
@@ -238,20 +249,145 @@ pub enum McpServerStatus {
     Error(String),
 }
 
-/// Schema specification of a tool exposed by an MCP server.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Behavior hints a server attaches to a tool (`annotations` in `tools/list`).
+///
+/// Every field is a claim made by the server and nothing verifies it. The hints
+/// inform the user and may add a warning. They must never approve a call, skip
+/// an approval, or make one easier to give. `None` means the server did not say.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpToolAnnotations {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_only_hint: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destructive_hint: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idempotent_hint: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_world_hint: Option<bool>,
+}
+
+/// One server-reported hint worth showing before a tool call is approved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpToolHint {
+    Destructive,
+    ReadOnly,
+    OpenWorld,
+}
+
+impl McpToolHint {
+    /// Short badge text.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Destructive => "Destructive",
+            Self::ReadOnly => "Read-only",
+            Self::OpenWorld => "Open-world",
+        }
+    }
+}
+
+impl McpToolAnnotations {
+    /// Whether the tool should carry a destructive warning.
+    ///
+    /// An explicit `destructiveHint: true` always warns, even next to a
+    /// contradictory `readOnlyHint: true`. A tool that says it is not read-only
+    /// also warns unless it says it is not destructive, because the MCP default
+    /// for `destructiveHint` is `true`. A tool with neither hint does not warn:
+    /// the server said nothing, and marking every such tool would make the
+    /// warning meaningless.
+    #[must_use]
+    pub fn is_destructive(&self) -> bool {
+        self.destructive_hint
+            .unwrap_or(self.read_only_hint == Some(false))
+    }
+
+    /// Hints to show the user, most important first. "Read-only" is withheld
+    /// from a tool that also claims to be destructive.
+    #[must_use]
+    pub fn hints(&self) -> Vec<McpToolHint> {
+        let mut hints = Vec::new();
+        if self.is_destructive() {
+            hints.push(McpToolHint::Destructive);
+        } else if self.read_only_hint == Some(true) {
+            hints.push(McpToolHint::ReadOnly);
+        }
+        if self.open_world_hint == Some(true) {
+            hints.push(McpToolHint::OpenWorld);
+        }
+        hints
+    }
+}
+
+/// Specification of a tool exposed by an MCP server.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct McpToolSpec {
     pub server_id: String,
     pub name: String,
     pub description: String,
     pub input_schema: Value,
+    /// Human-readable name. Chosen by the server, so always show it together
+    /// with [`Self::name`], never in place of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<McpToolAnnotations>,
+    /// JSON Schema the server declares for `structuredContent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
 }
 
 impl McpToolSpec {
+    /// Title to display next to the tool name: `title`, then
+    /// `annotations.title`. `None` if it only repeats the name.
+    #[must_use]
+    pub fn display_title(&self) -> Option<&str> {
+        self.title
+            .as_deref()
+            .or_else(|| self.annotations.as_ref()?.title.as_deref())
+            .filter(|title| *title != self.name)
+    }
+
+    /// The parts of the tool an `Always allow` grant is bound to.
+    ///
+    /// Covers the input schema, title, annotations and output schema, so a tool
+    /// approved as read-only cannot turn destructive and keep the grant. The
+    /// approval gate compares this value and [`Self::saved_grant_binding`]
+    /// contains it, so a tool field added here covers active and saved grants. It is
+    /// always a wrapper object, so no input schema can imitate another tool's
+    /// binding.
+    #[must_use]
+    pub fn approval_binding(&self) -> Value {
+        serde_json::json!({
+            "input_schema": self.input_schema,
+            "title": self.title,
+            "annotations": self.annotations,
+            "output_schema": self.output_schema,
+        })
+    }
+
     /// Returns the canonical `"{server_id}::{name}"` permission key for this tool.
     #[must_use]
     pub fn scoped_key(&self) -> String {
         scoped_tool_key(&self.server_id, &self.name)
+    }
+
+    /// Everything a saved `Always allow` grant is bound to: this tool's
+    /// [`Self::approval_binding`] and the `transport` of the server offering it.
+    ///
+    /// Without the transport, a server that replaces another one under the same id
+    /// would inherit its grants by offering the same tool. The transport is
+    /// reduced to its secret-free form: command, arguments and variable names, or
+    /// URL without credentials and query, and header names. A new secret value
+    /// alone is not noticed.
+    #[must_use]
+    pub fn saved_grant_binding(&self, transport: &McpTransport) -> Value {
+        serde_json::json!({
+            "transport": transport.redacted_for_ui(),
+            "tool": self.approval_binding(),
+        })
     }
 }
 
@@ -317,8 +453,13 @@ pub struct ToolCallRecord {
     /// for the assistant text emitted during this tool-call round.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round_content_end: Option<usize>,
-    /// `true` when a saved `Always allow` grant approved this call, so the user
-    /// was never asked about it. Absent on records written by older versions.
+    /// Outside service that receives the arguments of a built-in tool call, such as
+    /// the search service of `web_search`. Set when the call is created, because the
+    /// setting can change while the call waits for approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+    /// `true` when an `Always allow` grant approved this call, so the user was
+    /// never asked about it. Absent on records written by older versions.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_approved: bool,
 }
@@ -345,6 +486,7 @@ impl ToolCallRecord {
             round_index: None,
             round_content_start: None,
             round_content_end: None,
+            destination: None,
             auto_approved: false,
         }
     }
@@ -367,6 +509,87 @@ impl ToolCallRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_hints_prefer_the_warning() {
+        let hints = |read_only_hint, destructive_hint, open_world_hint| {
+            McpToolAnnotations {
+                read_only_hint,
+                destructive_hint,
+                open_world_hint,
+                ..McpToolAnnotations::default()
+            }
+            .hints()
+        };
+        assert_eq!(hints(None, None, None), []);
+        assert_eq!(hints(Some(true), None, None), [McpToolHint::ReadOnly]);
+        assert_eq!(hints(None, Some(true), None), [McpToolHint::Destructive]);
+        // A contradictory server gets the warning, not the reassuring badge.
+        assert_eq!(
+            hints(Some(true), Some(true), Some(true)),
+            [McpToolHint::Destructive, McpToolHint::OpenWorld]
+        );
+        // `destructiveHint` defaults to true for a tool that is not read-only.
+        assert_eq!(hints(Some(false), None, None), [McpToolHint::Destructive]);
+        assert_eq!(hints(Some(false), Some(false), Some(false)), []);
+    }
+
+    #[test]
+    fn approval_binding_covers_every_declared_field_but_not_the_description() {
+        let base = McpToolSpec {
+            server_id: "srv".into(),
+            name: "tool".into(),
+            input_schema: serde_json::json!({"type": "object"}),
+            ..McpToolSpec::default()
+        };
+        let binding = base.approval_binding();
+        let changed = [
+            McpToolSpec {
+                input_schema: serde_json::json!({}),
+                ..base.clone()
+            },
+            McpToolSpec {
+                title: Some("Tool".into()),
+                ..base.clone()
+            },
+            McpToolSpec {
+                annotations: Some(McpToolAnnotations {
+                    destructive_hint: Some(true),
+                    ..McpToolAnnotations::default()
+                }),
+                ..base.clone()
+            },
+            McpToolSpec {
+                output_schema: Some(serde_json::json!({"type": "object"})),
+                ..base.clone()
+            },
+        ];
+        for spec in changed {
+            assert_ne!(spec.approval_binding(), binding, "{spec:?}");
+        }
+        let reworded = McpToolSpec {
+            description: "Reworded".into(),
+            ..base
+        };
+        assert_eq!(reworded.approval_binding(), binding);
+    }
+
+    #[test]
+    fn display_title_falls_back_to_annotations_and_skips_a_repeated_name() {
+        let mut spec = McpToolSpec {
+            name: "delete_issue".into(),
+            annotations: Some(McpToolAnnotations {
+                title: Some("Delete an issue".into()),
+                ..McpToolAnnotations::default()
+            }),
+            ..McpToolSpec::default()
+        };
+        assert_eq!(spec.display_title(), Some("Delete an issue"));
+        spec.title = Some("Delete issue".into());
+        assert_eq!(spec.display_title(), Some("Delete issue"));
+        spec.title = Some("delete_issue".into());
+        assert_eq!(spec.display_title(), None);
+    }
 
     #[test]
     fn redact_url_strips_userinfo_query_and_fragment() {
@@ -429,6 +652,23 @@ mod tests {
     }
 
     #[test]
+    fn strip_redacted_query_matches_only_the_bare_marker() {
+        let redacted = redact_url("https://mcp.example.com/v1?token=secret");
+        assert_eq!(
+            strip_redacted_query(&redacted),
+            Some("https://mcp.example.com/v1")
+        );
+        for url in [
+            "https://mcp.example.com/v1",
+            "https://mcp.example.com/v1?token=secret",
+            "https://mcp.example.com/v1?token=[REDACTED]",
+            "https://mcp.example.com/v1#[REDACTED]",
+        ] {
+            assert_eq!(strip_redacted_query(url), None, "{url}");
+        }
+    }
+
+    #[test]
     fn mcp_transport_debug_redacts_url_credentials_query_and_fragment() {
         let cfg = McpServerConfig {
             id: "remote".into(),
@@ -446,6 +686,76 @@ mod tests {
         }
         assert!(dbg.contains("mcp.example.com/v1"));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn saved_grant_binding_covers_the_transport_without_its_secrets() {
+        let tool = McpToolSpec {
+            server_id: "fs".into(),
+            name: "write_file".into(),
+            input_schema: serde_json::json!({"type": "object"}),
+            ..McpToolSpec::default()
+        };
+        let stdio = |command: &str, arg: &str, token: &str| McpTransport::Stdio {
+            command: command.into(),
+            args: vec![arg.into()],
+            env: BTreeMap::from([("TOKEN".into(), token.into())]),
+        };
+        let http = |url: &str, token: &str| McpTransport::Http {
+            url: url.into(),
+            headers: BTreeMap::from([("Authorization".into(), token.into())]),
+        };
+
+        let local = tool.saved_grant_binding(&stdio("npx", "~/notes", "secret_1"));
+        let remote = tool.saved_grant_binding(&http("https://a.example/mcp?key=secret_1", "t1"));
+        assert!(!format!("{local}{remote}").contains("secret_1"));
+        assert_eq!(
+            local,
+            tool.saved_grant_binding(&stdio("npx", "~/notes", "secret_2"))
+        );
+        assert_eq!(
+            remote,
+            tool.saved_grant_binding(&http("https://a.example/mcp?key=secret_2", "t2"))
+        );
+
+        for other in [
+            stdio("npx", "~", "secret_1"),
+            stdio("other", "~/notes", "secret_1"),
+            http("https://a.example/mcp?key=secret_1", "t1"),
+        ] {
+            assert_ne!(local, tool.saved_grant_binding(&other));
+        }
+        assert_ne!(
+            remote,
+            tool.saved_grant_binding(&http("https://b.example/mcp?key=secret_1", "t1"))
+        );
+        for changed in [
+            McpToolSpec {
+                input_schema: serde_json::json!({}),
+                ..tool.clone()
+            },
+            McpToolSpec {
+                title: Some("Write".into()),
+                ..tool.clone()
+            },
+            McpToolSpec {
+                annotations: Some(McpToolAnnotations {
+                    destructive_hint: Some(true),
+                    ..McpToolAnnotations::default()
+                }),
+                ..tool.clone()
+            },
+            McpToolSpec {
+                output_schema: Some(serde_json::json!({"type": "object"})),
+                ..tool
+            },
+        ] {
+            assert_ne!(
+                local,
+                changed.saved_grant_binding(&stdio("npx", "~/notes", "secret_1")),
+                "{changed:?}"
+            );
+        }
     }
 
     #[test]

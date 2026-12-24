@@ -3,7 +3,7 @@
 use super::*;
 
 use shale_app::EngineHandle;
-use shale_core::ToolCallRecord;
+use shale_core::{McpToolSpec, ToolCallRecord};
 
 const TOOL_KEY: &str = "srv_a::echo_tool";
 
@@ -30,12 +30,15 @@ fn saved_grants(store: &Store) -> Vec<String> {
         .always_allow_tools
 }
 
-fn set_always_allow(handle: &EngineHandle, server_id: &str, allowed: bool) {
+/// `tools` is what the window lists: a grant is for the definition shown there.
+fn set_always_allow(handle: &EngineHandle, tools: &[McpToolSpec], server_id: &str, allowed: bool) {
+    let shown = tools.iter().find(|tool| tool.server_id == server_id);
     handle
         .send(AppCommand::SetToolAlwaysAllow {
             server_id: server_id.into(),
             tool_name: "echo_tool".into(),
             allowed,
+            shown_definition: shown.filter(|_| allowed).map(McpToolSpec::approval_binding),
         })
         .unwrap();
 }
@@ -74,7 +77,9 @@ async fn call_tool(handle: &EngineHandle, rx: &mut Events) -> (ToolCallRecord, b
     .await
 }
 
-async fn start_with_servers(server_ids: &[&str]) -> (EngineHandle, Events, Arc<Store>) {
+async fn start_with_servers(
+    server_ids: &[&str],
+) -> (EngineHandle, Events, Arc<Store>, Vec<McpToolSpec>) {
     let secrets = Arc::new(MemorySecretStore::new());
     let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
     let (handle, mut rx) = ShaleEngine::spawn_on(
@@ -91,17 +96,23 @@ async fn start_with_servers(server_ids: &[&str]) -> (EngineHandle, Events, Arc<S
             })
             .unwrap();
     }
-    recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {
-        CoreEvent::McpServersUpdated { tools, .. } if tools.len() == server_ids.len() => Some(()),
+    let tools = recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {
+        CoreEvent::McpServersUpdated { tools, .. }
+            if server_ids
+                .iter()
+                .all(|id| tools.iter().any(|tool| tool.server_id == *id)) =>
+        {
+            Some(tools)
+        }
         _ => None,
     })
     .await;
-    (handle, rx, store)
+    (handle, rx, store, tools)
 }
 
 #[tokio::test]
 async fn revoked_grant_asks_again_and_is_not_restored_by_a_budget_change() {
-    let (handle, mut rx, store) = start_with_servers(&["srv_a"]).await;
+    let (handle, mut rx, store, tools) = start_with_servers(&["srv_a"]).await;
     let (mock_url, mock_task) = spawn_targeted_tool_mock_server("srv_a").await;
     handle
         .send(AppCommand::SaveProviderConfig {
@@ -120,25 +131,14 @@ async fn revoked_grant_asks_again_and_is_not_restored_by_a_budget_change() {
     })
     .await;
 
-    // Save the grant the way the settings window does, so that it is also in
-    // the engine's cached preferences.
-    handle
-        .send(AppCommand::SavePreferences {
-            preferences: AppPreferences {
-                always_allow_tools: vec![TOOL_KEY.into()],
-                ..AppPreferences::default()
-            },
-        })
-        .unwrap();
-    wait_grants(&mut rx, &[TOOL_KEY]).await;
-    set_always_allow(&handle, "srv_a", true);
+    set_always_allow(&handle, &tools, "srv_a", true);
     wait_grants(&mut rx, &[TOOL_KEY]).await;
 
     let (call, asked) = call_tool(&handle, &mut rx).await;
     assert!(!asked, "a granted tool must not ask");
     assert!(call.auto_approved, "the record must say why it did not ask");
 
-    set_always_allow(&handle, "srv_a", false);
+    set_always_allow(&handle, &tools, "srv_a", false);
     wait_grants(&mut rx, &[]).await;
     assert!(saved_grants(&store).is_empty());
 
@@ -167,10 +167,10 @@ async fn revoked_grant_asks_again_and_is_not_restored_by_a_budget_change() {
 
 #[tokio::test]
 async fn revoking_all_grants_of_a_disabled_server_keeps_the_server_and_other_grants() {
-    let (handle, mut rx, store) = start_with_servers(&["srv_a", "srv_b"]).await;
-    set_always_allow(&handle, "srv_a", true);
+    let (handle, mut rx, store, tools) = start_with_servers(&["srv_a", "srv_b"]).await;
+    set_always_allow(&handle, &tools, "srv_a", true);
     wait_grants(&mut rx, &[TOOL_KEY]).await;
-    set_always_allow(&handle, "srv_b", true);
+    set_always_allow(&handle, &tools, "srv_b", true);
     wait_grants(&mut rx, &[TOOL_KEY, "srv_b::echo_tool"]).await;
 
     handle
@@ -180,7 +180,11 @@ async fn revoking_all_grants_of_a_disabled_server_keeps_the_server_and_other_gra
         })
         .unwrap();
     recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::McpServersUpdated { tools, .. } if tools.len() == 1 => Some(()),
+        CoreEvent::McpServersUpdated { tools, .. }
+            if !tools.iter().any(|tool| tool.server_id == "srv_a") =>
+        {
+            Some(())
+        }
         _ => None,
     })
     .await;

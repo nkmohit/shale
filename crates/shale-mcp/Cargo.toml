@@ -22,6 +22,7 @@ doc = false
 async-trait.workspace = true
 chrono.workspace = true
 futures.workspace = true
+regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -34,3 +35,5 @@ uuid.workspace = true
 [dev-dependencies]
 axum.workspace = true
 tempfile.workspace = true
+# Lets tests skip the minutes between background attempts.
+tokio = { workspace = true, features = ["test-util"] }

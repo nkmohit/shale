@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use shale_core::{Attachment, CoreEvent, NotificationLevel};
 
+use super::image_metadata::strip_image_metadata;
 use super::knowledge::handle_add_knowledge_folder;
 use super::*;
 
@@ -71,6 +72,11 @@ pub(super) async fn handle_attach_files(state: &Arc<EngineState>, paths: Vec<Str
     }
 }
 
+/// Reads a local file into an attachment.
+///
+/// The attachment keeps only the file's name. Its `path` stays empty because
+/// attachments are saved to SQLite, and the full path would record the OS
+/// username and folder layout there.
 pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
     use std::io::Read as _;
 
@@ -89,11 +95,6 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-
-    let canonical_str = std::fs::canonicalize(path)
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .into_owned();
 
     // 1. Supported raster images (bounded by provider MAX_IMAGE_BYTES = 20 MiB)
     if let Some(image_mime) = image_mime_for_extension(&ext) {
@@ -120,6 +121,12 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
         if bytes.is_empty() {
             return Err("image file is empty".into());
         }
+        // Phone photos carry GPS position, camera serial and capture time.
+        let stripped = strip_image_metadata(&bytes)?;
+        let (bytes, image_mime) = (
+            stripped.bytes,
+            stripped.reencoded_mime.unwrap_or(image_mime),
+        );
         let size_bytes = bytes.len() as u64;
         let data_base64 = shale_core::encode_base64(&bytes);
         return Ok(Attachment {
@@ -128,7 +135,7 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
             mime_type: image_mime.to_owned(),
             kind: shale_core::AttachmentKind::Image,
             size_bytes,
-            path: Some(canonical_str),
+            path: None,
             data_base64: Some(data_base64),
         });
     }
@@ -173,7 +180,7 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
             mime_type: "text/plain".into(),
             kind: shale_core::AttachmentKind::File,
             size_bytes,
-            path: Some(canonical_str),
+            path: None,
             data_base64: Some(data_base64),
         });
     }
@@ -228,7 +235,7 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
         mime_type: infer_text_mime_for_extension(&ext).to_owned(),
         kind: shale_core::AttachmentKind::File,
         size_bytes,
-        path: Some(canonical_str),
+        path: None,
         data_base64: Some(data_base64),
     })
 }
@@ -262,23 +269,27 @@ pub(super) fn infer_text_mime_for_extension(ext: &str) -> &'static str {
     }
 }
 
+/// Builds the attachment for a fetched `@url` page.
+///
+/// The final URL can be a secret link whose path or query is a credential, so
+/// only its host is kept, both in `path` and in the name.
+fn attachment_from_fetched_url(fetched: shale_providers::FetchedUrlContext) -> Attachment {
+    let mut attachment = Attachment {
+        id: shale_core::AttachmentId::new(),
+        name: fetched.label,
+        mime_type: "text/plain".into(),
+        kind: shale_core::AttachmentKind::TextSnippet,
+        size_bytes: fetched.size_bytes,
+        path: Some(fetched.url),
+        data_base64: Some(shale_core::encode_base64(fetched.content.as_bytes())),
+    };
+    attachment.redact_source();
+    attachment
+}
+
 pub(super) async fn handle_fetch_url_context(state: &Arc<EngineState>, url: String) {
     match shale_providers::fetch_url_context(&url).await {
-        Ok(fetched) => {
-            let attachment = Attachment {
-                id: shale_core::AttachmentId::new(),
-                name: fetched.label,
-                mime_type: "text/plain".into(),
-                kind: shale_core::AttachmentKind::TextSnippet,
-                size_bytes: fetched.size_bytes,
-                path: Some(fetched.url),
-                data_base64: Some(shale_core::encode_base64(fetched.content.as_bytes())),
-            };
-            state.emit(CoreEvent::ContextAttachmentReady {
-                attachment,
-                source_url: Some(url),
-            });
-        }
+        Ok(fetched) => publish_url_context(state, fetched, url),
         Err(err) => {
             state.emit(CoreEvent::ContextAttachmentFailed {
                 label: url.clone(),
@@ -286,6 +297,86 @@ pub(super) async fn handle_fetch_url_context(state: &Arc<EngineState>, url: Stri
                 source_url: Some(url),
             });
             state.notify(NotificationLevel::Warning, "URL Context Error", err);
+        }
+    }
+}
+
+/// Attaches a fetched page and tells the user if its text is probably incomplete.
+pub(super) fn publish_url_context(
+    state: &EngineState,
+    mut fetched: shale_providers::FetchedUrlContext,
+    source_url: String,
+) {
+    let warning = fetched.warning.take();
+    state.emit(CoreEvent::ContextAttachmentReady {
+        attachment: attachment_from_fetched_url(fetched),
+        source_url: Some(source_url),
+    });
+    if let Some(warning) = warning {
+        state.notify(NotificationLevel::Warning, "Little Text on Page", warning);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_attachments_do_not_record_where_the_file_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = b"%PDF-1.4\n1 0 obj\n<< /Length 33 >>\nstream\nBT (Quarterly report) Tj ET\nendstream\nendobj\n%%EOF\n";
+        // A complete picture, because a damaged one is refused.
+        let mut png = Vec::new();
+        image::GrayImage::new(1, 1)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let files: [(&str, &[u8]); 3] = [
+            ("scan.png", &png),
+            ("report.pdf", pdf),
+            ("notes.md", b"# Notes\n"),
+        ];
+        for (name, bytes) in files {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let attachment = ingest_local_file(&path.to_string_lossy()).unwrap();
+            assert_eq!(attachment.name, name);
+            assert_eq!(attachment.path, None, "{name}");
+        }
+    }
+
+    #[test]
+    fn fetched_url_attachment_keeps_only_the_host() {
+        let cases = [
+            (
+                "https://bucket.example.com/report?X-Amz-Signature=s3cr3t#token=fr4g",
+                "bucket.example.com/report",
+                "bucket.example.com",
+            ),
+            // Secret calendar address: the secret and an email are in the path.
+            (
+                "https://calendar.example.com/ical/alice%40example.com/private-s3cr3t/basic.ics",
+                "calendar.example.com/ical/alice%40example…",
+                "calendar.example.com",
+            ),
+            // Short enough for the label to hold the whole link.
+            (
+                "https://files.example.com/s/s3cr3t/a.txt",
+                "files.example.com/s/s3cr3t/a.txt",
+                "files.example.com",
+            ),
+        ];
+        for (url, label, host) in cases {
+            let attachment = attachment_from_fetched_url(shale_providers::FetchedUrlContext {
+                url: url.into(),
+                label: label.into(),
+                content: "Body".into(),
+                size_bytes: 4,
+                truncated: false,
+                warning: None,
+            });
+            // The composer picks the globe icon from the `https://` prefix.
+            assert_eq!(attachment.path, Some(format!("https://{host}")));
+            assert_eq!(attachment.name, format!("{host}/…"));
         }
     }
 }
