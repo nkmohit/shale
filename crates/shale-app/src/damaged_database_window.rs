@@ -11,12 +11,12 @@ use std::time::Duration;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Entity, WindowBounds, WindowOptions, px, size,
 };
-use shale_app::CliConfig;
 use shale_app::cli::DamagedDatabaseError;
 use shale_app::diagnostics::Diagnostics;
 use shale_app::startup::{
     UnreadableHistory, prepare_startup_without_history, report_startup_error,
 };
+use shale_app::{CliConfig, RunningInstance};
 use shale_core::SecretStore;
 use shale_store::PreparedDatabase;
 use shale_store::secrets::DeferredSecretStore;
@@ -32,6 +32,7 @@ struct PendingStart {
     config: CliConfig,
     /// Released when this window closes, after the database is open.
     prepared: Arc<PreparedDatabase>,
+    instance: Arc<RunningInstance>,
     deferred_secrets: Arc<DeferredSecretStore>,
     diagnostics: Diagnostics,
     /// Set once the application runs, so that `run` can wait for its shutdown.
@@ -46,9 +47,14 @@ pub(crate) fn run(
     deferred_secrets: Arc<DeferredSecretStore>,
     diagnostics: &Diagnostics,
 ) -> ExitCode {
-    let UnreadableHistory { damaged, prepared } = history;
+    let UnreadableHistory {
+        damaged,
+        prepared,
+        instance,
+    } = history;
     let message = damaged.to_string();
     if !display_available() {
+        drop((prepared, instance));
         report_startup_error(
             &message,
             &damaged.path,
@@ -62,6 +68,7 @@ pub(crate) fn run(
     let pending = Rc::new(PendingStart {
         config,
         prepared: Arc::new(prepared),
+        instance: Arc::clone(&instance),
         deferred_secrets,
         diagnostics: diagnostics.clone(),
         shutdown: Rc::clone(&shutdown),
@@ -74,6 +81,8 @@ pub(crate) fn run(
     if let Some(shutdown) = started {
         shutdown.shutdown_and_wait();
     }
+    // Release the database only now that the engine and the WAL are settled.
+    drop(instance);
     if ui_result.is_err() {
         return ExitCode::FAILURE;
     }
@@ -141,9 +150,11 @@ fn start_without_history(
     let config = pending.config.clone();
     let prepared = Arc::clone(&pending.prepared);
     let secrets: Arc<dyn SecretStore> = Arc::clone(&pending.deferred_secrets) as _;
-    let resources = cx
-        .background_executor()
-        .spawn(async move { prepare_startup_without_history(&config, &prepared, secrets) });
+    let instance = Arc::clone(&pending.instance);
+    instance.set_starting();
+    let resources = cx.background_executor().spawn(async move {
+        prepare_startup_without_history(&config, &prepared, instance, secrets)
+    });
     cx.spawn(async move |cx| {
         let started = resources.await.and_then(|resources| {
             PreparedApp::new(
@@ -157,6 +168,7 @@ fn start_without_history(
             Err(err) => {
                 let message = format!("{err:#}");
                 pending.diagnostics.record_startup_error(&message);
+                pending.instance.set_asking_user();
                 view.update(cx, |view, cx| view.show_failure(message, cx));
                 return;
             }

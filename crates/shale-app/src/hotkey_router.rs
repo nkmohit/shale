@@ -62,6 +62,42 @@ impl HotkeyWindowRouter {
         }
     }
 
+    /// Shows Quick Ask for a launch that another process handed over, and returns whether
+    /// an open window could do that.
+    ///
+    /// Without `can_raise_windows`, only the focused window is good enough: anywhere else
+    /// the overlay would open out of sight.
+    pub(crate) fn show_quick_ask(&self, can_raise_windows: bool, cx: &mut App) -> bool {
+        let is_focused = cx.active_window().is_some_and(|focused| {
+            let windows = self.windows.borrow();
+            windows
+                .iter()
+                .any(|entry| entry.handle.window_id() == focused.window_id())
+        });
+        (can_raise_windows || is_focused) && self.deliver(CoreEvent::QuickAskTriggered, cx)
+    }
+
+    /// Closes standalone Quick Ask windows other than `keep` that hold no text or answer,
+    /// so that pressing the shortcut again does not collect empty windows.
+    pub(crate) fn close_unused_quick_asks(&self, keep: WindowId, cx: &mut App) {
+        let unused: Vec<AnyWindowHandle> = self
+            .windows
+            .borrow()
+            .iter()
+            .filter(|entry| entry.handle.window_id() != keep)
+            .filter(|entry| {
+                entry
+                    .view
+                    .upgrade()
+                    .is_some_and(|view| view.read(cx).is_unused_quick_ask_window(cx))
+            })
+            .map(|entry| entry.handle)
+            .collect();
+        for handle in unused {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+
     /// Applies `event` to the focused window, else the most recently active live one.
     ///
     /// Closed windows are forgotten along the way. Returns `false` when no window
@@ -135,15 +171,15 @@ mod tests {
     use std::sync::atomic::AtomicU64;
     use std::time::Duration;
 
-    use gpui_kit::{AppContext as _, TestAppContext, WindowOptions};
+    use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext, WindowOptions};
     use shale_app::{
-        HotkeyDaemon, MockHotkeyBackend, MockHotkeyController, Platform, QUICK_ASK_SHORTCUT_ID,
-        ShortcutBinding,
+        ForwardedLaunch, HotkeyDaemon, LaunchKind, LaunchRequest, MockHotkeyBackend,
+        MockHotkeyController, Platform, QUICK_ASK_SHORTCUT_ID, ShortcutBinding,
     };
     use shale_core::{ConversationId, SecretStore};
     use shale_store::secrets::{DeferredSecretStore, MemorySecretStore};
     use shale_ui::{CommandCallback, ShaleUiState};
-    use tokio::sync::broadcast;
+    use tokio::sync::{broadcast, oneshot};
 
     use super::*;
     use crate::window_bridge::{SecondaryWindowBridgeConfig, spawn_secondary_window_loop};
@@ -156,6 +192,7 @@ mod tests {
         router: HotkeyWindowRouter,
         primary: OpenWindow,
         new_window_tx: mpsc::UnboundedSender<Option<ConversationId>>,
+        launch_tx: mpsc::UnboundedSender<ForwardedLaunch>,
         hotkeys: MockHotkeyController,
         ui_stop: CancellationToken,
         _daemon: HotkeyDaemon,
@@ -164,6 +201,10 @@ mod tests {
 
     impl Harness {
         fn new(cx: &mut TestAppContext) -> Self {
+            Self::with_launches(true, cx)
+        }
+
+        fn with_launches(launch_can_raise_windows: bool, cx: &mut TestAppContext) -> Self {
             let (backend, hotkeys) = MockHotkeyBackend::new(Platform::MacOs);
             let (mut daemon, hotkey_rx) = HotkeyDaemon::new(Box::new(backend));
             daemon.start();
@@ -176,6 +217,9 @@ mod tests {
             let on_command: CommandCallback = Arc::new(|_| {});
             let (events, _) = broadcast::channel(16);
             let (new_window_tx, new_window_rx) = mpsc::unbounded_channel();
+            let (launch_tx, launch_rx) = mpsc::unbounded_channel();
+            let (primary_opened_tx, primary_opened_rx) = oneshot::channel();
+            primary_opened_tx.send(()).expect("receiver is alive");
             let secrets = DeferredSecretStore::from_probe_fn(Duration::from_secs(5), || {
                 Ok(Arc::new(MemorySecretStore::new()) as Arc<dyn SecretStore>)
             });
@@ -204,6 +248,9 @@ mod tests {
                     SecondaryWindowBridgeConfig {
                         event_broadcaster: events.clone(),
                         new_window_rx,
+                        launch_rx,
+                        primary_opened_rx,
+                        launch_can_raise_windows,
                         on_command,
                         on_new_window: Arc::new(|_| {}),
                         rss_atomic: Arc::new(AtomicU64::new(0)),
@@ -227,6 +274,7 @@ mod tests {
                 router,
                 primary,
                 new_window_tx,
+                launch_tx,
                 hotkeys,
                 ui_stop,
                 _daemon: daemon,
@@ -240,6 +288,15 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(self.router.windows.borrow().len(), before + 1);
             newest_window(&self.router)
+        }
+
+        /// Hands over a launch as the listener does, with every window in the background
+        /// unless one was activated. Returns whether a window was reported as shown.
+        fn launch(&self, kind: LaunchKind, cx: &mut TestAppContext) -> bool {
+            let (launch, mut shown) = ForwardedLaunch::new(LaunchRequest::new(kind));
+            self.launch_tx.send(launch).expect("window loop is alive");
+            cx.run_until_parked();
+            shown.try_recv().is_ok()
         }
 
         /// Presses the mock shortcut, asserting that the loop still owns the channel.
@@ -268,6 +325,19 @@ mod tests {
         cx.update_window(window.0, |_, window, _| window.activate_window())
             .expect("window is open");
         cx.run_until_parked();
+    }
+
+    /// Puts another application in front.
+    fn deactivate(cx: &mut TestAppContext) {
+        if let Some(active) = cx.update(|cx| cx.active_window()) {
+            VisualTestContext::from_window(active, cx).deactivate_window();
+        }
+        assert!(cx.update(|cx| cx.active_window()).is_none());
+    }
+
+    fn is_standalone(window: &OpenWindow, cx: &mut TestAppContext) -> bool {
+        let view = window.1.upgrade().expect("view is alive");
+        cx.update(|cx| view.read(cx).state().standalone_quick_ask)
     }
 
     fn close(window: &OpenWindow, cx: &mut TestAppContext) {
@@ -325,6 +395,87 @@ mod tests {
         harness.press_quick_ask(cx);
         assert!(quick_ask_open(&second, cx));
         assert!(!quick_ask_open(&third, cx));
+    }
+
+    #[gpui::test]
+    fn forwarded_quick_ask_opens_a_new_window_when_none_can_be_raised(cx: &mut TestAppContext) {
+        let harness = Harness::with_launches(false, cx);
+        deactivate(cx);
+        assert!(harness.launch(LaunchKind::QuickAsk, cx));
+        let first = newest_window(&harness.router);
+        assert!(is_standalone(&first, cx));
+        assert!(!quick_ask_open(&harness.primary, cx));
+        assert_eq!(cx.windows().len(), 2);
+
+        // It has the focus now, so pressing the shortcut again does not add a window.
+        assert!(harness.launch(LaunchKind::QuickAsk, cx));
+        assert_eq!(cx.windows().len(), 2);
+
+        // Left empty in the background, it is replaced.
+        deactivate(cx);
+        assert!(harness.launch(LaunchKind::QuickAsk, cx));
+        assert_eq!(cx.windows().len(), 2);
+        let second = newest_window(&harness.router);
+        assert_ne!(second.0, first.0);
+
+        // With an answer in it, it is kept.
+        let view = second.1.upgrade().expect("view is alive");
+        cx.update(|cx| {
+            view.update(cx, |view, _| {
+                view.state_mut().quick_ask.response = "42".into()
+            });
+        });
+        drop(view);
+        deactivate(cx);
+        assert!(harness.launch(LaunchKind::QuickAsk, cx));
+        assert_eq!(cx.windows().len(), 3);
+        assert!(!quick_ask_open(&harness.primary, cx));
+    }
+
+    #[gpui::test]
+    fn forwarded_quick_ask_uses_the_focused_window(cx: &mut TestAppContext) {
+        let harness = Harness::with_launches(false, cx);
+        activate(&harness.primary, cx);
+        assert!(harness.launch(LaunchKind::QuickAsk, cx));
+        assert!(quick_ask_open(&harness.primary, cx));
+        assert_eq!(cx.windows().len(), 1);
+    }
+
+    #[gpui::test]
+    fn forwarded_quick_ask_raises_the_last_window_where_possible(cx: &mut TestAppContext) {
+        let harness = Harness::with_launches(true, cx);
+        deactivate(cx);
+        assert!(harness.launch(LaunchKind::QuickAsk, cx));
+        assert!(quick_ask_open(&harness.primary, cx));
+        assert_eq!(cx.windows().len(), 1);
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(harness.primary.0));
+    }
+
+    #[gpui::test]
+    fn forwarded_plain_launch_opens_a_focused_workspace_window(cx: &mut TestAppContext) {
+        let harness = Harness::with_launches(false, cx);
+        deactivate(cx);
+        assert!(harness.launch(LaunchKind::OpenWindow, cx));
+        let opened = newest_window(&harness.router);
+        assert_eq!(cx.windows().len(), 2);
+        assert!(!is_standalone(&opened, cx));
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(opened.0));
+    }
+
+    #[gpui::test]
+    fn launch_that_gave_up_opens_nothing(cx: &mut TestAppContext) {
+        let harness = Harness::with_launches(false, cx);
+        deactivate(cx);
+        let (launch, shown) = ForwardedLaunch::new(LaunchRequest::new(LaunchKind::QuickAsk));
+        drop(shown);
+        harness
+            .launch_tx
+            .send(launch)
+            .expect("window loop is alive");
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+        // The loop still serves the next one.
+        assert!(harness.launch(LaunchKind::QuickAsk, cx));
     }
 
     #[gpui::test]

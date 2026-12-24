@@ -4,6 +4,7 @@
 //! was built without the credentials saved in the keychain and must be reloaded.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use shale_core::NotificationLevel;
 use shale_core::mcp::McpServerStatus;
@@ -59,7 +60,7 @@ fn apply_late_probe(state: &Arc<EngineState>, report: &LateProbeReport) {
         provider_state.emit_web_search_keys().await;
     });
 
-    if !state.config.quick_ask_mode {
+    if !state.config.quick_ask_mode || state.workspace_tasks_started.load(Ordering::SeqCst) {
         let mcp_state = Arc::clone(state);
         state.enqueue_lane(LaneKey::Mcp, async move {
             reload_mcp_credentials(&mcp_state).await;

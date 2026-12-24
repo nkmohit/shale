@@ -4,6 +4,7 @@
 *.db-wal
 *.db-shm
 *.db.lock
+*.db.pipe
 *.db.sock
 .DS_Store
 *.profraw

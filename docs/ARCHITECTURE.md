@@ -34,17 +34,20 @@ The `shale` desktop binary includes a zero-dependency command-line parser (`shal
 | Flag | Syntax | Behavior |
 | --- | --- | --- |
 | Custom database | `--db <PATH>` or `--db=<PATH>` | Opens a custom SQLite database file (or `:memory:` for ephemeral sessions). Defaults to `<data_local_dir>/shale/shale.db` on most systems via `default_db_path()` (see [Database Location](#database-location)). |
-| Quick Ask window | `--quick-ask` | Launches directly into the borderless, centered 680 px Quick Ask floating window, or activates Quick Ask in the instance that is already running. |
+| Quick Ask window | `--quick-ask` | Launches directly into the borderless, centered 680 px Quick Ask floating window, or shows Quick Ask in the instance that is already running. |
 | Showcase seeding | `--demo-seed` | Seeds showcase conversations on startup when the database is empty. |
 | Usage help | `-h`, `--help` | Prints CLI usage text and exits cleanly (`CliAction::PrintHelp`). |
 | Version info | `-V`, `--version` | Prints `shale <CARGO_PKG_VERSION>` and exits (`CliAction::PrintVersion`). |
 
 ### One Instance per Database (`shale-app/src/single_instance.rs`)
 
-Each on-disk database has at most one running Shale process. The owner holds an advisory OS lock (`flock` / `LockFileEx`) on `<db>.lock` and listens for later launches on `<db>.sock` (or a socket in the per-user runtime or temporary directory when that path cannot hold one; a named pipe on Windows).
+Each on-disk database has at most one running Shale process. The owner holds an advisory OS lock (`flock` / `LockFileEx`) on `<db>.lock` and listens for later launches on `<db>.sock` (or a socket in the per-user runtime or temporary directory when that path cannot hold one). On Windows it listens on a named pipe with a random name, which it writes to `<db>.pipe`.
 
-- A second launch on the same database sends its request to the owner and exits before it opens SQLite, the keychain, or the global hotkey. `shale --quick-ask` activates Quick Ask; plain `shale` opens another workspace window. Use a different `--db` path for an independent instance.
-- The kernel releases the lock when the owner exits or crashes. A leftover `.lock` or `.sock` file is harmless and never prevents startup.
+- **Order at startup:** choose the database path, take the lock, start listening, and only then open the keychain, repair, recover or migrate the database. The lock is held until the engine has stopped and the WAL is checkpointed, and also while the question about a damaged database is open.
+- **A second launch** on the same database sends one short line (`open-window` or `quick-ask`, optionally with a Wayland activation token) and exits before it opens the log file, SQLite, the keychain, or the global hotkey. The owner accepts nothing else, and only from the same user. Use a different `--db` path for an independent instance.
+- **The second launch exits quietly only after a window was shown.** While the owner is still starting, it tries again. If it gets no window within about 10 seconds, or if the owner waits for an answer about a damaged database, it opens the startup error window, which says what to do.
+- **Which window answers:** plain `shale` always opens another workspace window. `shale --quick-ask` uses the focused Shale window. If none is focused, macOS and Windows bring the last used window to the front. Linux compositors do not let an application do that, so Shale opens a new standalone Quick Ask window there, and closes an older one that is still empty. On Wayland the new window is activated with the token of the second launch (`shale-app/src/wayland_activation.rs`). Without a token, the compositor decides whether the new window gets the keyboard focus.
+- The kernel releases the lock when the owner exits or crashes. A leftover `.lock`, `.sock` or `.pipe` file is harmless and never prevents startup.
 - Recovery of interrupted replies runs only while the engine holds the lock, so it never touches rows of a live instance. If the filesystem does not support locks, Shale starts without the guard and skips that recovery.
 
 ### Diagnostics and Fatal Startup Errors (`shale-app/src/diagnostics/`, `shale-app/src/startup.rs`)

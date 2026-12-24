@@ -254,7 +254,8 @@ fn test_engine_state_with_store(
         active_cost_period: Mutex::new(CostPeriod::Last30Days),
         cost_cache: Mutex::new(None),
         rss_bytes: Arc::new(AtomicU64::new(0)),
-        persisted_mcp_started: AtomicBool::new(false),
+        // Nothing was bootstrapped here, and a window sync must not start it in between.
+        workspace_tasks_started: AtomicBool::new(true),
     });
     (state, event_rx)
 }

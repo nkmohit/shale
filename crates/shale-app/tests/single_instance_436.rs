@@ -4,12 +4,18 @@
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use shale_app::diagnostics::Diagnostics;
+use shale_app::startup::{
+    StartupErrorPresenter, StartupErrorReport, StartupFailed, claim_startup_database,
+    prepare_startup,
+};
 use shale_app::{
-    EngineConfig, EngineHandle, InstanceLock, LaunchClaim, LaunchRequest, ShaleEngine,
-    claim_or_forward, serve_launch_requests,
+    ActivationToken, CliConfig, EngineConfig, EngineHandle, ForwardedLaunch, InstanceLock,
+    LaunchClaim, LaunchKind, LaunchRequest, RunningInstance, ShaleEngine, claim_or_forward,
+    forward_to_running,
 };
 use shale_core::{
     AppCommand, Conversation, CoreEvent, McpServerConfig, McpTransport, Message, MessageStatus,
@@ -31,11 +37,21 @@ fn acquire(db: &Path) -> Option<InstanceLock> {
     InstanceLock::try_acquire(db).expect("try_acquire")
 }
 
-fn claim_primary(db: &Path) -> Arc<InstanceLock> {
-    match claim_or_forward(db, LaunchRequest::OpenWindow, TIMEOUT).expect("claim") {
-        LaunchClaim::Primary(Some(lock)) => lock,
+const OPEN_WINDOW: LaunchRequest = LaunchRequest::new(LaunchKind::OpenWindow);
+const QUICK_ASK: LaunchRequest = LaunchRequest::new(LaunchKind::QuickAsk);
+
+fn claim_primary(db: &Path) -> RunningInstance {
+    match claim_or_forward(db, &OPEN_WINDOW, TIMEOUT).expect("claim") {
+        LaunchClaim::Primary(instance) if instance.lock().is_some() => instance,
         other => panic!("expected to own the database, got {other:?}"),
     }
+}
+
+/// The message for the user after a launch that got no window within `timeout`.
+fn refused_launch(db: &Path, timeout: Duration) -> String {
+    claim_or_forward(db, &QUICK_ASK, timeout)
+        .expect_err("the launch must be refused")
+        .to_string()
 }
 
 fn spawn_engine(
@@ -69,39 +85,37 @@ fn recovery_is_over(event: &CoreEvent) -> bool {
     matches!(event, CoreEvent::ConversationsLoaded { .. })
 }
 
-/// Launch listener running on its own runtime, as in the application.
+/// An owner whose UI shows a window for every launch.
 struct Owner {
-    stop: CancellationToken,
-    runtime: tokio::runtime::Runtime,
-    requests: mpsc::UnboundedReceiver<LaunchRequest>,
+    instance: RunningInstance,
+    ui_stop: CancellationToken,
+    shown: std::sync::mpsc::Receiver<LaunchRequest>,
 }
 
 impl Owner {
-    fn listen(lock: Arc<InstanceLock>) -> Self {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .expect("runtime");
-        let stop = CancellationToken::new();
-        let (tx, requests) = mpsc::unbounded_channel();
-        runtime.spawn(serve_launch_requests(lock, tx, stop.clone()));
+    fn listen(instance: RunningInstance) -> Self {
+        let ui_stop = CancellationToken::new();
+        let (tx, mut launches) = mpsc::unbounded_channel::<ForwardedLaunch>();
+        let (shown_tx, shown) = std::sync::mpsc::channel();
+        // Ends when `instance` drops its sender.
+        std::thread::spawn(move || {
+            while let Some(launch) = launches.blocking_recv() {
+                let _ = shown_tx.send(launch.request().clone());
+                launch.confirm_shown();
+            }
+        });
+        instance.serve(tx, ui_stop.clone());
         Self {
-            stop,
-            runtime,
-            requests,
+            instance,
+            ui_stop,
+            shown,
         }
     }
 
-    fn expect_forwarded(&mut self, db: &Path, request: LaunchRequest) {
+    fn expect_forwarded(&self, db: &Path, request: &LaunchRequest) {
         let claim = claim_or_forward(db, request, TIMEOUT).expect("claim");
         assert!(matches!(claim, LaunchClaim::Forwarded), "got {claim:?}");
-        assert_eq!(self.requests.try_recv(), Ok(request));
-    }
-
-    fn quit(self) {
-        self.stop.cancel();
-        self.runtime.shutdown_timeout(TIMEOUT);
+        assert_eq!(self.shown.try_recv().as_ref(), Ok(request));
     }
 }
 
@@ -182,19 +196,242 @@ async fn workspace_window_starts_mcp_servers_skipped_by_a_quick_ask_engine() {
 fn second_launch_hands_its_request_to_the_owner() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("first-launch").join("shale.db");
-    let mut owner = Owner::listen(claim_primary(&db));
-    owner.expect_forwarded(&db, LaunchRequest::QuickAsk);
-    owner.expect_forwarded(&db, LaunchRequest::OpenWindow);
+    let owner = Owner::listen(claim_primary(&db));
+    owner.expect_forwarded(&db, &QUICK_ASK);
+    owner.expect_forwarded(&db, &OPEN_WINDOW);
+    let with_token = LaunchRequest {
+        kind: LaunchKind::QuickAsk,
+        activation_token: ActivationToken::new("compositor-token_TIME42"),
+    };
+    owner.expect_forwarded(&db, &with_token);
+    assert!(forward_to_running(&db, &QUICK_ASK, TIMEOUT).expect("forward"));
+    assert_eq!(owner.shown.try_recv(), Ok(QUICK_ASK));
 
     // Another database is independent.
-    let other = claim_primary(&dir.path().join("other.db"));
-    drop(other);
+    drop(claim_primary(&dir.path().join("other.db")));
 
     // After a clean exit the next launch becomes the owner.
-    owner.quit();
-    let mut next = Owner::listen(claim_primary(&db));
-    next.expect_forwarded(&db, LaunchRequest::QuickAsk);
-    next.quit();
+    drop(owner);
+    let next = Owner::listen(claim_primary(&db));
+    next.expect_forwarded(&db, &QUICK_ASK);
+}
+
+#[test]
+fn quick_check_for_an_owner_leaves_no_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("missing").join("shale.db");
+    assert!(!forward_to_running(&db, &QUICK_ASK, TIMEOUT).expect("no owner"));
+    assert!(!dir.path().join("missing").exists());
+}
+
+#[test]
+fn launch_during_startup_waits_until_a_window_can_be_shown() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("shale.db");
+    let instance = claim_primary(&db);
+
+    let message = refused_launch(&db, Duration::from_secs(1));
+    assert!(message.contains("still opening or recovering"), "{message}");
+
+    let second_db = db.clone();
+    let second = std::thread::spawn(move || forward_to_running(&second_db, &QUICK_ASK, TIMEOUT));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!second.is_finished(), "nothing has been shown yet");
+    let owner = Owner::listen(instance);
+    assert!(second.join().unwrap().expect("forward"));
+    assert_eq!(owner.shown.try_recv(), Ok(QUICK_ASK));
+}
+
+#[test]
+fn launch_is_sent_to_the_open_question_about_a_damaged_database() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("shale.db");
+    let instance = claim_primary(&db);
+    instance.set_asking_user();
+
+    let started = Instant::now();
+    // The listener may still be starting, which takes one more attempt.
+    let message = refused_launch(&db, TIMEOUT);
+    assert!(message.contains("waiting for your answer"), "{message}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "no need to wait"
+    );
+}
+
+#[test]
+fn hanging_owner_is_reported_and_does_not_open_a_late_window() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("shale.db");
+    let instance = claim_primary(&db);
+    let (tx, mut launches) = mpsc::unbounded_channel();
+    // Nobody reads `launches`, like a UI thread that hangs.
+    instance.serve(tx, CancellationToken::new());
+
+    let started = Instant::now();
+    let message = refused_launch(&db, Duration::from_secs(1));
+    assert!(message.contains("no answer in time"), "{message}");
+    assert!(started.elapsed() < Duration::from_secs(4));
+
+    let launch = launches.try_recv().expect("the request arrived");
+    let deadline = Instant::now() + TIMEOUT;
+    while !launch.is_abandoned() {
+        assert!(Instant::now() < deadline, "the hang-up went unnoticed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn launch_while_the_owner_quits_takes_over() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("shale.db");
+    let owner = Owner::listen(claim_primary(&db));
+    owner.expect_forwarded(&db, &QUICK_ASK);
+    owner.ui_stop.cancel();
+
+    let quitting = std::thread::spawn(move || {
+        // The engine drains and the WAL is checkpointed while the lock is held.
+        std::thread::sleep(Duration::from_millis(300));
+        let Owner {
+            instance, shown, ..
+        } = owner;
+        drop(instance);
+        shown.try_recv()
+    });
+    let next = claim_primary(&db);
+    assert!(
+        quitting.join().unwrap().is_err(),
+        "a closing instance must not accept launches"
+    );
+    drop(next);
+}
+
+#[cfg(unix)]
+#[test]
+fn unknown_or_long_messages_never_reach_the_ui() {
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("shale.db");
+    let owner = Owner::listen(claim_primary(&db));
+    owner.expect_forwarded(&db, &QUICK_ASK);
+
+    let long = format!("quick-ask {}\n", "x".repeat(100_000));
+    for message in ["quit\n", "quick-ask\nquick-ask\u{7}\n\u{0}", &long] {
+        let mut client =
+            std::os::unix::net::UnixStream::connect(dir.path().join("shale.db.sock")).unwrap();
+        client.set_read_timeout(Some(TIMEOUT)).unwrap();
+        // The owner may hang up before all of it is written.
+        let _ = client.write_all(message.as_bytes());
+        if message.starts_with("quick-ask\n") {
+            // Only the first line of a connection counts.
+            let mut reply = [0u8; 6];
+            client.read_exact(&mut reply).unwrap();
+            assert_eq!(&reply, b"shown\n");
+            assert_eq!(owner.shown.try_recv(), Ok(QUICK_ASK));
+        } else {
+            let mut reply = Vec::new();
+            let _ = client.read_to_end(&mut reply);
+            assert!(reply.is_empty(), "{reply:?}");
+        }
+    }
+    assert!(owner.shown.try_recv().is_err());
+    owner.expect_forwarded(&db, &OPEN_WINDOW);
+}
+
+#[derive(Default)]
+struct RecordingPresenter(Mutex<Vec<StartupErrorReport>>);
+
+impl StartupErrorPresenter for RecordingPresenter {
+    fn present(&self, report: &StartupErrorReport) {
+        self.0.lock().unwrap().push(report.clone());
+    }
+}
+
+/// Rescue, backup and migration all happen in `prepare_startup`, which needs the claim.
+#[test]
+fn damaged_database_is_left_alone_while_another_instance_owns_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("shale.db");
+    std::fs::write(&db, b"this is not a database at all").unwrap();
+    let config = CliConfig {
+        db_path: Some(db.clone()),
+        ..CliConfig::default()
+    };
+    let presenter = RecordingPresenter::default();
+    let diagnostics = Diagnostics::default();
+    let claim =
+        |timeout| claim_startup_database(&config, &OPEN_WINDOW, timeout, &diagnostics, &presenter);
+
+    let owner = claim_primary(&db);
+    let refused = claim(Duration::from_secs(1));
+    assert!(matches!(refused, Err(StartupFailed::Presented)));
+    let report = presenter.0.lock().unwrap().pop().expect("one report");
+    assert!(
+        report.message.contains("still opening"),
+        "{}",
+        report.message
+    );
+    let untouched = || {
+        std::fs::read(&db).unwrap() == b"this is not a database at all"
+            && std::fs::read_dir(dir.path()).unwrap().all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("corrupt")
+            })
+    };
+    assert!(untouched());
+    drop(owner);
+
+    // The next start owns the database for as long as it asks the user, and tells
+    // later launches about the question.
+    let claimed = claim(TIMEOUT).expect("claim");
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    let asked = prepare_startup(&config, claimed, secrets, &diagnostics, &presenter);
+    let Err(StartupFailed::HistoryUnreadable(history)) = asked else {
+        panic!("the user must be asked first");
+    };
+    assert!(untouched());
+    assert!(acquire(&db).is_none());
+    assert!(refused_launch(&db, TIMEOUT).contains("waiting for your answer"));
+    drop(history);
+    assert!(acquire(&db).is_some());
+}
+
+#[test]
+fn failed_start_gives_up_the_database_before_it_shows_the_error() {
+    struct LockProbe<'a>(&'a Path, Mutex<Vec<bool>>);
+    impl StartupErrorPresenter for LockProbe<'_> {
+        fn present(&self, _: &StartupErrorReport) {
+            self.1.lock().unwrap().push(acquire(self.0).is_some());
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("shale.db");
+    drop(open_store(&db));
+    rusqlite::Connection::open(&db)
+        .and_then(|conn| {
+            conn.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (9999, 'x', 0)",
+                [],
+            )
+        })
+        .expect("newer schema");
+    let config = CliConfig {
+        db_path: Some(db.clone()),
+        ..CliConfig::default()
+    };
+    let presenter = LockProbe(&db, Mutex::default());
+    let diagnostics = Diagnostics::default();
+    let claimed = claim_startup_database(&config, &OPEN_WINDOW, TIMEOUT, &diagnostics, &presenter)
+        .expect("claim");
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    let result = prepare_startup(&config, claimed, secrets, &diagnostics, &presenter);
+    assert!(matches!(result, Err(StartupFailed::Presented)));
+    assert_eq!(*presenter.1.lock().unwrap(), [true]);
 }
 
 #[test]
@@ -215,21 +452,21 @@ fn live_owner_that_does_not_answer_is_reported() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("shale.db");
     let _lock = acquire(&db).expect("lock");
-    let err = claim_or_forward(&db, LaunchRequest::QuickAsk, Duration::from_millis(100))
-        .expect_err("the owner has no endpoint");
-    assert!(err.to_string().contains("already running"), "{err}");
+    let message = refused_launch(&db, Duration::from_millis(100));
+    assert!(message.contains("already running"), "{message}");
 }
 
 #[test]
 fn database_without_a_usable_lock_still_starts() {
-    let memory = claim_or_forward(Path::new(":memory:"), LaunchRequest::OpenWindow, TIMEOUT);
-    assert!(matches!(memory, Ok(LaunchClaim::Primary(None))));
+    let starts_unguarded = |db: &Path| {
+        let claim = claim_or_forward(db, &OPEN_WINDOW, TIMEOUT);
+        matches!(claim, Ok(LaunchClaim::Primary(instance)) if instance.lock().is_none())
+    };
+    assert!(starts_unguarded(Path::new(":memory:")));
 
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::create_dir(dir.path().join("shale.db.lock")).unwrap();
-    let db = dir.path().join("shale.db");
-    let unlockable = claim_or_forward(&db, LaunchRequest::OpenWindow, TIMEOUT);
-    assert!(matches!(unlockable, Ok(LaunchClaim::Primary(None))));
+    assert!(starts_unguarded(&dir.path().join("shale.db")));
 }
 
 /// Not a test of its own: the crash test runs this binary again with
@@ -240,8 +477,10 @@ fn crash_owner_process() {
         return;
     };
     let db = Path::new(&db);
-    let mut owner = Owner::listen(claim_primary(db));
-    owner.expect_forwarded(db, LaunchRequest::OpenWindow);
+    let owner = Owner::listen(claim_primary(db));
+    owner.expect_forwarded(db, &OPEN_WINDOW);
+    // The kill can arrive just after stdin is closed. A crash cleans up nothing.
+    std::mem::forget(owner);
     println!("\nowner-ready");
     // Lives until it is killed, or until the parent goes away and closes stdin.
     let _ = std::io::stdin().read(&mut [0u8; 1]);
@@ -272,10 +511,9 @@ fn lock_and_socket_left_by_a_crash_do_not_block_startup() {
     assert!(dir.path().join("shale.db.sock").exists());
 
     let started = Instant::now();
-    let mut owner = Owner::listen(claim_primary(&db));
+    let owner = Owner::listen(claim_primary(&db));
     assert!(started.elapsed() < Duration::from_secs(3));
-    owner.expect_forwarded(&db, LaunchRequest::QuickAsk);
-    owner.quit();
+    owner.expect_forwarded(&db, &QUICK_ASK);
 }
 
 /// Runs the real binary, which must exit before it opens SQLite or a window.
@@ -283,12 +521,16 @@ fn lock_and_socket_left_by_a_crash_do_not_block_startup() {
 fn quick_ask_binary_forwards_and_exits() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("shale.db");
-    let mut owner = Owner::listen(claim_primary(&db));
+    let owner = Owner::listen(claim_primary(&db));
+    // A binary that finds no owner opens a real window, so make sure that it will.
+    owner.expect_forwarded(&db, &QUICK_ASK);
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_shale"))
         .arg("--db")
         .arg(&db)
         .arg("--quick-ask")
+        .env("SHALE_LOG_DIR", dir.path().join("logs"))
+        .env("XDG_ACTIVATION_TOKEN", "from-the-compositor")
         .stdout(Stdio::null())
         .spawn()
         .expect("spawn shale");
@@ -305,12 +547,20 @@ fn quick_ask_binary_forwards_and_exits() {
         std::thread::sleep(Duration::from_millis(20));
     };
     assert!(status.success(), "{status}");
-    assert_eq!(owner.requests.try_recv(), Ok(LaunchRequest::QuickAsk));
+    let expected = LaunchRequest {
+        kind: LaunchKind::QuickAsk,
+        activation_token: cfg!(target_os = "linux")
+            .then(|| ActivationToken::new("from-the-compositor").unwrap()),
+    };
+    assert_eq!(owner.shown.try_recv(), Ok(expected));
+    assert!(
+        !dir.path().join("logs").exists(),
+        "the second instance must not write to the log of the first"
+    );
     assert!(
         !db.exists(),
         "the second instance must not open the database"
     );
-    owner.quit();
 }
 
 #[cfg(unix)]
@@ -324,9 +574,8 @@ fn socket_falls_back_when_the_database_path_cannot_hold_one() {
     std::fs::write(dir.path().join("shale.db.sock"), "keep me").unwrap();
 
     for db in [&long, &taken] {
-        let mut owner = Owner::listen(claim_primary(db));
-        owner.expect_forwarded(db, LaunchRequest::QuickAsk);
-        owner.quit();
+        let owner = Owner::listen(claim_primary(db));
+        owner.expect_forwarded(db, &QUICK_ASK);
     }
     let kept = std::fs::read_to_string(dir.path().join("shale.db.sock")).unwrap();
     assert_eq!(kept, "keep me");

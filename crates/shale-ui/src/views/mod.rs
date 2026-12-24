@@ -30,7 +30,7 @@ use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{
-    AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
     ListAlignment, ListOffset, ListState, ParentElement as _, Pixels, Render, ScrollHandle,
     Styled as _, Subscription, Task, WeakFocusHandle, Window, div, point, prelude::*, px,
 };
@@ -1071,6 +1071,17 @@ impl ShaleRootView {
         view.quick_ask_input
             .update(cx, |input, cx| input.focus(window, cx));
         view
+    }
+
+    /// Whether this is a standalone Quick Ask window without any text, answer or error.
+    #[must_use]
+    pub fn is_unused_quick_ask_window(&self, cx: &App) -> bool {
+        let quick_ask = &self.state.quick_ask;
+        self.state.standalone_quick_ask
+            && !quick_ask.is_streaming
+            && quick_ask.response.is_empty()
+            && quick_ask.error.is_none()
+            && self.quick_ask_input.read(cx).value().trim().is_empty()
     }
 
     /// Applies an incoming [`CoreEvent`] from the background engine and synchronizes all widgets.

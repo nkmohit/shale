@@ -338,10 +338,6 @@ pub(super) fn spawn_bootstrap(
         }));
     }
 
-    if !state.config.quick_ask_mode {
-        start_persisted_mcp_servers(state, convs_ready_rx.clone());
-    }
-
     // 5. Emit persisted cost analytics in a tracked background task.
     {
         let cost_state = Arc::clone(state);
@@ -354,16 +350,10 @@ pub(super) fn spawn_bootstrap(
         }));
     }
 
-    // 6. Convert search index rows written before schema version 9. Quick Ask windows are
-    // short-lived and leave this to the next regular launch.
+    // 6. Start what only workspace windows need. Quick Ask windows are short-lived and
+    // leave this to the first workspace window.
     if !state.config.quick_ask_mode {
-        let reindex_state = Arc::clone(state);
-        let mut ready_rx = convs_ready_rx;
-        tasks.push(tokio::spawn(async move {
-            if wait_for_bootstrap_signal(&mut ready_rx, &reindex_state.shutdown).await {
-                reindex_unspaced_text(&reindex_state).await;
-            }
-        }));
+        tasks.extend(start_workspace_tasks(state, convs_ready_rx));
     }
 
     // 7. Detached concurrent local server discovery (Ollama :11434, LM Studio :1234).
@@ -423,12 +413,30 @@ pub(super) fn spawn_bootstrap(
     tasks
 }
 
-/// Loads, registers, and connects the persisted MCP servers on the MCP lane once
-/// `ready_rx` reports `true`. Only the first call has an effect.
-fn start_persisted_mcp_servers(state: &Arc<EngineState>, mut ready_rx: watch::Receiver<bool>) {
-    if state.persisted_mcp_started.swap(true, Ordering::SeqCst) {
-        return;
+/// Starts the work that an engine in Quick Ask mode leaves out, once `ready_rx` reports
+/// `true`: the persisted MCP servers, and converting search index rows written before
+/// schema version 9. Only the first call has an effect.
+fn start_workspace_tasks(
+    state: &Arc<EngineState>,
+    ready_rx: watch::Receiver<bool>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if state.workspace_tasks_started.swap(true, Ordering::SeqCst) {
+        return None;
     }
+    start_persisted_mcp_servers(state, ready_rx.clone());
+
+    let reindex_state = Arc::clone(state);
+    let mut ready_rx = ready_rx;
+    Some(tokio::spawn(async move {
+        if wait_for_bootstrap_signal(&mut ready_rx, &reindex_state.shutdown).await {
+            reindex_unspaced_text(&reindex_state).await;
+        }
+    }))
+}
+
+/// Loads, registers, and connects the persisted MCP servers on the MCP lane once
+/// `ready_rx` reports `true`.
+fn start_persisted_mcp_servers(state: &Arc<EngineState>, mut ready_rx: watch::Receiver<bool>) {
     let mcp_state = Arc::clone(state);
     state.enqueue_lane(LaneKey::Mcp, async move {
         if !wait_for_bootstrap_signal(&mut ready_rx, &mcp_state.shutdown).await {
@@ -558,10 +566,10 @@ async fn reindex_unspaced_text(state: &Arc<EngineState>) {
 }
 
 pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
-    // An engine started for Quick Ask skipped MCP startup. A workspace window can
-    // still join it later, when a plain `shale` launch is forwarded here.
+    // A workspace window can join an engine that was started for Quick Ask, when a plain
+    // `shale` launch is forwarded here. The task checks for shutdown by itself.
     let (_, already_ready) = watch::channel(true);
-    start_persisted_mcp_servers(state, already_ready);
+    let _detached = start_workspace_tasks(state, already_ready);
 
     let s = Arc::clone(state);
     tokio::spawn(async move {

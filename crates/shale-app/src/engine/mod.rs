@@ -469,8 +469,9 @@ struct EngineState {
     active_cost_period: Mutex<CostPeriod>,
     cost_cache: Mutex<Option<CostSummaryCache>>,
     rss_bytes: Arc<AtomicU64>,
-    /// Set once persisted MCP servers have been loaded, so they start only once.
-    persisted_mcp_started: AtomicBool,
+    /// Set once the MCP servers and other work for workspace windows have started. In
+    /// Quick Ask mode that happens only when such a window joins.
+    workspace_tasks_started: AtomicBool,
 }
 
 /// Background application engine wiring `shale-store`, `shale-providers`, and `shale-mcp`.
@@ -569,7 +570,7 @@ impl ShaleEngine {
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
             cost_cache: Mutex::new(None),
             rss_bytes: Arc::clone(&rss_bytes),
-            persisted_mcp_started: AtomicBool::new(false),
+            workspace_tasks_started: AtomicBool::new(false),
         });
 
         // Background RSS sampler task (runs off UI thread).

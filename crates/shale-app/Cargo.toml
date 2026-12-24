@@ -44,7 +44,14 @@ tracing-subscriber.workspace = true
 # Stay on the ashpd line (and runtime feature) that gpui-kit uses, so that no
 # second zbus 5 stack is linked.
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "global_shortcuts"] }
+raw-window-handle = "0.6"
+# The same crates and connection (libwayland) that GPUI uses.
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 x11rb = "0.13.2"
+
+[target.'cfg(windows)'.dependencies]
+uuid.workspace = true
 
 [build-dependencies]
 embed-resource = "3.0"

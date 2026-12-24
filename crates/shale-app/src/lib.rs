@@ -51,6 +51,6 @@ pub use hotkey::{
 pub use rss::{format_rss_mb, sample_process_rss_bytes, sample_process_rss_mb};
 pub use shale_mcp::ToolOutputBudget;
 pub use single_instance::{
-    DEFAULT_CLAIM_TIMEOUT, InstanceLock, LaunchClaim, LaunchRequest, claim_or_forward,
-    serve_launch_requests,
+    ActivationToken, DEFAULT_CLAIM_TIMEOUT, ForwardedLaunch, InstanceLock, LaunchClaim, LaunchKind,
+    LaunchRequest, RunningInstance, claim_or_forward, forward_to_running,
 };
