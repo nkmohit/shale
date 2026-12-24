@@ -730,6 +730,8 @@ pub(super) fn saved_grant_fingerprint(binding: &Value) -> String {
 /// Writes the pending withdrawals, plus `granted` as a key with its
 /// fingerprint, to the saved preferences. Returns the preferences on disk, with
 /// the web search settings that are in effect.
+/// The voice settings the user chose are written too, so an older endpoint does not
+/// come back after a restart.
 ///
 /// Must run on the preferences lane, like every change to the saved grants. A
 /// save that is in progress would otherwise adopt its older list afterwards and
@@ -742,6 +744,12 @@ async fn write_always_allow_change(
     granted: Option<(String, String)>,
 ) -> Result<AppPreferences, String> {
     let withdrawals = state.saved_always_allow().unsaved_withdrawals;
+    // The stored voice settings are older if saving the user's last choice failed. Before the
+    // load there is no choice yet.
+    let voice = state
+        .preferences_loaded
+        .load(Ordering::SeqCst)
+        .then(|| state.chosen_voice_settings());
     let store = Arc::clone(&state.store);
     let mut preferences = tokio::task::spawn_blocking(move || {
         let mut prefs = read_preferences(&store)?
@@ -756,6 +764,9 @@ async fn write_always_allow_change(
                 .always_allow_schema_fingerprints
                 .insert(key, fingerprint);
         }
+        if let Some(voice) = voice {
+            prefs.voice = voice;
+        }
         // Removes duplicate keys, and fingerprints of keys no longer listed.
         prefs.sanitize();
         write_preferences(&store, &prefs)?;
@@ -769,8 +780,7 @@ async fn write_always_allow_change(
         *saved = SavedAlwaysAllow::from_preferences(&preferences);
     }
     // A later change may still be waiting for its save.
-    state.keep_latest_web_search(&mut preferences);
-    state.set_cached_preferences(&preferences);
+    state.cache_saved_preferences(&mut preferences);
     Ok(preferences)
 }
 

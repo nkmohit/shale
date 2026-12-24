@@ -2387,6 +2387,50 @@ async fn grant_that_cannot_be_saved_is_taken_back_and_tells_the_user() {
     app.state.mcp.shutdown().await;
 }
 
+/// Saving a grant must not bring back settings that the user has replaced since.
+#[tokio::test]
+async fn saving_a_grant_keeps_the_latest_web_search_and_voice_settings() {
+    let mut app = UnreliableStorage::new().await;
+    let mut stored = AppPreferences::default();
+    stored.web_search.enabled = true;
+    write_preferences(&app.state.store, &stored).expect("seed preferences");
+    assert!(load_preferences(&app.state).await);
+
+    app.fail_writes();
+    let voice = shale_core::VoiceConfig {
+        speech_endpoint_url: "https://voice.example/v1".into(),
+        ..Default::default()
+    };
+    super::settings::handle_save_voice_settings(&app.state, voice.clone()).await;
+    app.restore_writes();
+    // Web search was turned off, and its save still waits in line.
+    app.state
+        .apply_web_search_preference(&AppPreferences::default());
+    assert!(!AppPreferences::default().web_search.enabled);
+
+    app.set_allowed("notes", true).await;
+    assert_eq!(app.stored_grants(), ["notes::write_note"]);
+    assert!(!app.state.current_preferences().web_search.enabled);
+    let saved = read_preferences(&app.state.store).unwrap().expect("saved");
+    assert_eq!(saved.preferences.voice, voice);
+    app.deliver_events();
+    app.state.mcp.shutdown().await;
+}
+
+/// A grant can be pruned before the preferences are loaded, when no voice choice is known.
+#[tokio::test]
+async fn a_grant_change_before_the_load_keeps_the_stored_voice_settings() {
+    let app = UnreliableStorage::new().await;
+    app.state.preferences_loaded.store(false, Ordering::SeqCst);
+    let mut stored = AppPreferences::default();
+    stored.voice.speech_endpoint_url = "https://voice.example/v1".into();
+    write_preferences(&app.state.store, &stored).expect("seed preferences");
+    app.set_allowed("notes", true).await;
+    let saved = read_preferences(&app.state.store).unwrap().expect("saved");
+    assert_eq!(saved.preferences.voice, stored.voice);
+    app.state.mcp.shutdown().await;
+}
+
 #[tokio::test]
 async fn drift_removal_that_cannot_be_saved_still_asks_and_tells_the_user() {
     let mut app = UnreliableStorage::new().await;
