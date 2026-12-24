@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use shale_core::{
-    Conversation, ConversationId, ConversationTree, CoreEvent, FolderId, Message, MessageId,
-    MessageStatus, PresetId, ToolCallRecord,
+    AttachmentKind, Conversation, ConversationId, ConversationTree, CoreEvent, FolderId, Message,
+    MessageId, MessageStatus, PresetId, ToolCallRecord,
 };
 
 use super::*;
@@ -167,6 +167,30 @@ impl TreeCache {
             && let Some(slot) = entry.tree.get_mut(msg.id)
         {
             *slot = msg.clone();
+        }
+    }
+
+    /// Replaces cached image data with the cleaned images in `history`, so that the next turn
+    /// does not have to rotate and encode them again.
+    ///
+    /// SQLite is not changed, so trees read earlier stay valid and the version is not bumped.
+    /// Images missing from `history` could not be cleaned and are left as they are.
+    fn update_cleaned_images(&mut self, conversation_id: ConversationId, history: &[Message]) {
+        let Some(entry) = self.entries.get_mut(&conversation_id) else {
+            return;
+        };
+        for message in history.iter().filter(|msg| !msg.attachments.is_empty()) {
+            let Some(slot) = entry.tree.get_mut(message.id) else {
+                continue;
+            };
+            for cached in &mut slot.attachments {
+                if cached.kind == AttachmentKind::Image
+                    && let Some(cleaned) = message.attachments.iter().find(|a| a.id == cached.id)
+                    && cached.data_base64 != cleaned.data_base64
+                {
+                    *cached = cleaned.clone();
+                }
+            }
         }
     }
 
@@ -457,6 +481,16 @@ impl EngineState {
     pub(super) fn update_cached_message(&self, conversation_id: ConversationId, message: &Message) {
         if let Ok(mut cache) = self.tree_cache.lock() {
             cache.update_message(conversation_id, message);
+        }
+    }
+
+    pub(super) fn cache_cleaned_images(
+        &self,
+        conversation_id: ConversationId,
+        history: &[Message],
+    ) {
+        if let Ok(mut cache) = self.tree_cache.lock() {
+            cache.update_cleaned_images(conversation_id, history);
         }
     }
 

@@ -54,6 +54,79 @@ fn settings_tab_switching_and_masked_api_key_save_clears_plaintext(cx: &mut Test
 }
 
 #[gpui_kit::test]
+fn second_card_of_a_built_in_kind_saves_its_own_key_and_can_be_removed(cx: &mut TestAppContext) {
+    for kind in [
+        ProviderKind::OpenAi,
+        ProviderKind::Anthropic,
+        ProviderKind::Google,
+        ProviderKind::OpenRouter,
+    ] {
+        let mut state = shale_ui::ShaleUiState::default();
+        let imported = shale_core::ProviderConfig {
+            id: shale_core::ProviderId::new(),
+            kind,
+            display_name: "Gateway".into(),
+            base_url: "https://llm.example.com/v1".into(),
+            enabled: true,
+            keychain_account: "endpoint:imported".into(),
+        };
+        let index = state.providers.len();
+        state.providers.push(imported.clone());
+        // Only the built-in provider of this kind has a key.
+        state.configured_keys = vec![kind];
+        // Tall enough to show every card.
+        let (handle, view, commands) =
+            mount_window_with_size(cx, state, size(px(1440.), px(3000.)));
+        let id =
+            |part: &str| gpui_kit::SharedString::from(format!("provider-{part}-Gateway-{index}"));
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("sidebar-settings", cx);
+            window.click("settings-nav-Providers", cx);
+            assert!(!view.read(cx).state().is_provider_configured(&imported));
+            // The user can see where the key will be sent.
+            assert!(window.try_find(id("url")).is_some());
+            let built_in_url = format!("provider-url-{}", kind.display_name());
+            assert!(
+                window
+                    .try_find(gpui_kit::SharedString::from(built_in_url))
+                    .is_none()
+            );
+
+            let key_input = view
+                .read(cx)
+                .provider_key_input_by_id(imported.id)
+                .expect("key input")
+                .clone();
+            key_input.update(cx, |s, cx| s.set_value("gateway-key", window, cx));
+            window.render_frame(cx);
+            window.click(id("save"), cx);
+            assert!(view.read(cx).state().is_provider_configured(&imported));
+            window.click(id("delete-config"), cx);
+        })
+        .unwrap();
+
+        let commands = commands.lock().unwrap();
+        assert!(
+            commands.iter().any(|command| matches!(
+                command,
+                AppCommand::SaveApiKey { provider_id, account, .. }
+                    if *provider_id == Some(imported.id) && *account == imported.keychain_account
+            )),
+            "{kind:?}"
+        );
+        assert!(
+            commands.iter().any(|command| matches!(
+                command,
+                AppCommand::DeleteProviderConfig { provider_id } if *provider_id == imported.id
+            )),
+            "{kind:?}"
+        );
+    }
+}
+
+#[gpui_kit::test]
 fn provider_url_sync_preset_sliders_ollama_detection_and_theme_bootstrap(cx: &mut TestAppContext) {
     let (handle, view, _) = mount_window(cx, shale_ui::ShaleUiState::default());
 
@@ -1031,6 +1104,250 @@ fn issue_150_honest_local_detection_session_only_badges_and_pluralization(cx: &m
 }
 
 #[gpui_kit::test]
+fn settings_provider_and_empty_state_hints_reflect_secret_store_backend(cx: &mut TestAppContext) {
+    let state = shale_ui::ShaleUiState::default();
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. Default OS-keychain-backed mode: empty chat, Providers, and Data all report OS keychain.
+        assert_eq!(
+            window.find("empty-state-description").label(),
+            Some("Local-first. Any model. Your keys stay in the OS keychain.")
+        );
+
+        window.click("sidebar-settings", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("settings-providers-subtitle").label(),
+            Some(
+                "API keys live exclusively in your OS keychain and are never stored in the database."
+            )
+        );
+        assert_eq!(
+            window.find("provider-storage-OpenAI").label(),
+            Some("Stored in OS Keychain")
+        );
+        assert_eq!(
+            window.find("provider-key-OpenAI").placeholder(),
+            Some("Enter API key (stored in OS keychain)")
+        );
+        assert_eq!(
+            window.find("provider-key-Anthropic").placeholder(),
+            Some("Enter API key (stored in OS keychain)")
+        );
+
+        window.click("settings-nav-Data", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("settings-external-config-desc").label(),
+            Some(
+                "Import MCP servers and provider definitions from existing AI tools. Extracted secrets are stored in the OS keychain."
+            )
+        );
+
+        // 2. Switching to volatile session-only fallback updates every hint and placeholder live.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::SecretStoreStatusChanged {
+                    volatile: true,
+                    reason: Some("no default keychain in isolated home".into()),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        // Data & Portability external config card warns about session-only storage.
+        let volatile_ext_desc = window
+            .find("settings-external-config-desc")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert!(volatile_ext_desc.contains("this session only"));
+        assert!(volatile_ext_desc.contains("cleared on restart"));
+
+        // Providers tab heading, per-card storage label, and existing API key input placeholders
+        // all explain session-only storage BEFORE the user enters any key.
+        window.click("settings-nav-Providers", cx);
+        window.render_frame(cx);
+        let volatile_subtitle = window
+            .find("settings-providers-subtitle")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert!(volatile_subtitle.contains("this session only"));
+        assert!(volatile_subtitle.contains("cleared on restart"));
+        assert_eq!(
+            window.find("provider-storage-OpenAI").label(),
+            Some("Session only (volatile memory)")
+        );
+        assert_eq!(
+            window.find("provider-key-OpenAI").placeholder(),
+            Some("Enter API key (session only — cleared on restart)")
+        );
+        assert_eq!(
+            window.find("provider-key-Anthropic").placeholder(),
+            Some("Enter API key (session only — cleared on restart)")
+        );
+
+        // Installing a new provider preset while volatile also receives session-only placeholder & label.
+        window.click("provider-preset-groq", cx);
+        window.render_frame(cx);
+        let groq_idx = view
+            .read(cx)
+            .state()
+            .providers
+            .iter()
+            .position(|c| c.display_name == "Groq")
+            .expect("Groq preset must be added");
+        let groq_storage_id =
+            gpui_kit::SharedString::from(format!("provider-storage-Groq-{groq_idx}"));
+        let groq_key_id = gpui_kit::SharedString::from(format!("provider-key-Groq-{groq_idx}"));
+        assert_eq!(
+            window.find(groq_storage_id).label(),
+            Some("Session only (volatile memory)")
+        );
+        assert_eq!(
+            window.find(groq_key_id).placeholder(),
+            Some("Enter API key (session only — cleared on restart)")
+        );
+
+        // Saving a synthetic key in volatile mode shows the session-only badge. The engine, not the
+        // form, reports the result.
+        let openai_input = view
+            .read(cx)
+            .provider_key_input(ProviderKind::OpenAi)
+            .expect("OpenAI input")
+            .clone();
+        openai_input.update(cx, |s, cx| {
+            s.set_value("sk-synthetic-test-key", window, cx);
+        });
+        window.render_frame(cx);
+        // Installing the preset above has already added its own notification.
+        let notifications_before_save = view.read(cx).state().notifications.len();
+        window.click("provider-save-OpenAI", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .find("provider-status-OpenAI")
+                .label()
+                .unwrap()
+                .starts_with("Session only · ")
+        );
+        assert_eq!(
+            view.read(cx).state().notifications.len(),
+            notifications_before_save
+        );
+
+        // Returning to empty chat state reflects session-only storage honestly.
+        view.update(cx, |v, cx| {
+            v.set_mode(AppMode::Chat, window, cx);
+        });
+        window.render_frame(cx);
+        let volatile_empty_desc = window
+            .find("empty-state-description")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert!(volatile_empty_desc.contains("this session only"));
+        assert!(volatile_empty_desc.contains("cleared on restart"));
+
+        // 3. Switching back to OS keychain restores persistent wording and placeholders everywhere.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::SecretStoreStatusChanged {
+                    volatile: false,
+                    reason: None,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("empty-state-description").label(),
+            Some("Local-first. Any model. Your keys stay in the OS keychain.")
+        );
+
+        window.click("sidebar-settings", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("settings-providers-subtitle").label(),
+            Some(
+                "API keys live exclusively in your OS keychain and are never stored in the database."
+            )
+        );
+        assert_eq!(
+            window.find("provider-storage-OpenAI").label(),
+            Some("Stored in OS Keychain")
+        );
+        assert_eq!(
+            window.find("provider-key-OpenAI").placeholder(),
+            Some("Enter API key (stored in OS keychain)")
+        );
+        assert_eq!(
+            window
+                .find(gpui_kit::SharedString::from(format!(
+                    "provider-key-Groq-{groq_idx}"
+                )))
+                .placeholder(),
+            Some("Enter API key (stored in OS keychain)")
+        );
+    })
+    .unwrap();
+
+    assert!(commands.lock().unwrap().iter().any(|c| matches!(
+        c,
+        AppCommand::SaveApiKey {
+            provider: ProviderKind::OpenAi,
+            ..
+        }
+    )));
+}
+
+#[gpui_kit::test]
+fn settings_initial_volatile_secret_store_shows_session_only_hints_from_first_frame(
+    cx: &mut TestAppContext,
+) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.secret_store_volatile = true;
+    let (handle, _view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        let empty_desc = window
+            .find("empty-state-description")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert!(empty_desc.contains("this session only"));
+        assert!(empty_desc.contains("cleared on restart"));
+
+        window.click("sidebar-settings", cx);
+        window.render_frame(cx);
+        let subtitle = window
+            .find("settings-providers-subtitle")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert!(subtitle.contains("this session only"));
+        assert_eq!(
+            window.find("provider-storage-Anthropic").label(),
+            Some("Session only (volatile memory)")
+        );
+        assert_eq!(
+            window.find("provider-key-Anthropic").placeholder(),
+            Some("Enter API key (session only — cleared on restart)")
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn test_embeddings_button_sends_the_typed_endpoint_without_saving(cx: &mut TestAppContext) {
     let mut state = demo_showcase_state();
     state.knowledge_embeddings = shale_core::KnowledgeEmbeddingConfig {
@@ -1314,4 +1631,67 @@ fn issue_353_settings_presets_actions_stay_in_bounds_at_900x600(cx: &mut TestApp
             .any(|c| matches!(c, AppCommand::SavePreset { .. })),
         "clicking Reset Built-ins at 900x600 @ 140% must emit SavePreset commands"
     );
+}
+
+/// The keychain can refuse the removal, so the card shows the key until the engine
+/// reports that it is gone.
+#[gpui_kit::test]
+fn clearing_a_key_shows_it_until_the_engine_confirms_the_removal(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Providers;
+    let openai = state
+        .providers
+        .iter()
+        .find(|c| c.kind == ProviderKind::OpenAi)
+        .unwrap()
+        .id;
+    state.configured_keys = vec![ProviderKind::OpenAi];
+    state.configured_provider_ids = vec![openai];
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let before = window
+            .find("provider-status-OpenAI")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert_ne!(before, "Not configured");
+
+        window.click("provider-delete-key-OpenAI", cx);
+        window.render_frame(cx);
+        assert!(
+            commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::DeleteApiKey { .. }))
+        );
+        assert_eq!(
+            window.find("provider-status-OpenAI").label(),
+            Some(before.as_str())
+        );
+        assert!(window.try_find("provider-delete-key-OpenAI").is_some());
+
+        let providers = view.read(cx).state().providers.clone();
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ProvidersUpdated {
+                    providers,
+                    configured_keys: Vec::new(),
+                    configured_provider_ids: Vec::new(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("provider-status-OpenAI").label(),
+            Some("Not configured")
+        );
+        assert!(window.try_find("provider-delete-key-OpenAI").is_none());
+    })
+    .unwrap();
 }

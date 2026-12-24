@@ -122,16 +122,19 @@ struct JsonExportRef<'a> {
     messages: Vec<PortableMessage<'a>>,
 }
 
-/// Returns `message` with the source of every attachment made safe to share.
+/// Returns `message` with the source of every attachment made safe to share and
+/// without the search services of its tool calls.
 ///
 /// Conversations saved by older versions, and the exports they wrote, can still
 /// hold absolute file paths and secret URLs, so neither an export nor an import
-/// can rely on ingestion having removed them.
-pub(crate) fn redact_attachment_sources(message: &Message) -> Cow<'_, Message> {
+/// can rely on ingestion having removed them. A search service can name the host
+/// of the user's own SearXNG instance, and only a waiting call needs it.
+pub(crate) fn redact_private_details(message: &Message) -> Cow<'_, Message> {
     if message
         .attachments
         .iter()
         .all(Attachment::is_source_redacted)
+        && message.tool_calls.iter().all(|c| c.destination.is_none())
     {
         return Cow::Borrowed(message);
     }
@@ -140,16 +143,19 @@ pub(crate) fn redact_attachment_sources(message: &Message) -> Cow<'_, Message> {
     for attachment in &mut message.attachments {
         attachment.redact_source();
     }
+    for call in &mut message.tool_calls {
+        call.destination = None;
+    }
     Cow::Owned(message)
 }
 
-/// Serializes a message through [`redact_attachment_sources`], so that a copy
+/// Serializes a message through [`redact_private_details`], so that a copy
 /// lives only while this one message is written.
 struct PortableMessage<'a>(&'a Message);
 
 impl Serialize for PortableMessage<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        redact_attachment_sources(self.0).serialize(serializer)
+        redact_private_details(self.0).serialize(serializer)
     }
 }
 
