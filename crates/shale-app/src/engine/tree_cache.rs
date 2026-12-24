@@ -473,12 +473,20 @@ impl TreeCache {
 
     fn remove_subtree(&mut self, conversation_id: ConversationId, message_id: MessageId) {
         self.bump_version(conversation_id);
-        if let Some(entry) = self.entries.get_mut(&conversation_id)
-            && entry.tree.remove_subtree(message_id).is_err()
-        {
+        let Some(entry) = self.entries.get_mut(&conversation_id) else {
+            return;
+        };
+        if entry.tree.remove_subtree(message_id).is_err() {
             // The cached tree disagrees with SQLite: reload it on next use.
-            self.entries.remove(&conversation_id);
+            self.remove_entry(conversation_id);
+            return;
         }
+        let estimated_bytes = estimate_tree_bytes(&entry.tree);
+        self.total_bytes = self
+            .total_bytes
+            .saturating_sub(entry.estimated_bytes)
+            .saturating_add(estimated_bytes);
+        entry.estimated_bytes = estimated_bytes;
     }
 
     fn clear_folder(&mut self, folder_id: FolderId) {
