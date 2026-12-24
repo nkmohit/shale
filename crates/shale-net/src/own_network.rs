@@ -18,6 +18,15 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
 /// them public IPv4 addresses.
 #[must_use]
 pub fn is_on_own_network(ip: IpAddr) -> bool {
+    is_on_network_of(ip, source_address_for)
+}
+
+/// [`is_on_own_network`] with the lookup of the own address passed in, so that tests
+/// do not depend on the network of the computer that runs them.
+pub(crate) fn is_on_network_of(
+    ip: IpAddr,
+    source_address_for: impl FnOnce(IpAddr) -> Option<IpAddr>,
+) -> bool {
     let ip = ip.to_canonical();
     source_address_for(ip).is_some_and(|source| shares_network(source, ip))
 }
@@ -27,7 +36,7 @@ pub fn is_on_own_network(ip: IpAddr) -> bool {
 ///
 /// Connecting a UDP socket only selects a route. It sends nothing and does not
 /// wait.
-fn source_address_for(ip: IpAddr) -> Option<IpAddr> {
+pub(crate) fn source_address_for(ip: IpAddr) -> Option<IpAddr> {
     let any_address = match ip {
         IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),

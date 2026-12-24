@@ -26,6 +26,7 @@ The server id `shale_web` is reserved for these tools. An MCP server configured 
 
 Some cases cannot be checked:
 
+- **`198.18.0.0/15` and `192.0.0.0/24`** are special ranges that Shale does not refuse. Some VPN and proxy apps give every website an address in the first one, and all pages would stop working.
 - **With a [proxy](PROVIDERS.md#network-proxies)**, Shale resolves and checks the name first, but the proxy resolves it again and makes the connection. A name that changes its address in between, or that the proxy resolves differently, can lead to a computer that the proxy can reach. If the proxy runs on your computer, that includes local services. Set rules in the proxy itself if this matters to you.
 - **Your router's public IPv4 address** is not known to your computer. A page could redirect to it and reach a port that the router forwards or its own web page, if the router allows that from inside.
 - **Networks that give each device a public IPv4 address**: other devices there look like any public site. The same goes for IPv6 addresses in another `/64` of your network, and for IPv4 addresses inside IPv6 when your network uses its own translation prefix.
@@ -49,7 +50,7 @@ To keep a chat with a local model offline, turn web search off, do not use `@url
 | Tavily | API key |
 | Kagi | API key |
 
-A search is sent once, because most services charge for each one. Shale repeats it only if the service says that it did not run: after the answer `429`, or `503` with a time to come back.
+A search is sent once, because most services charge for each one. Shale repeats it only if the service says that it did not run: after the answer `429`, or `503` with a time to come back. It repeats a search at most three times, and not at all if the service asks for a wait of more than 10 seconds.
 
 API keys are stored in the OS keychain (accounts `web-search:brave`, `web-search:tavily`, and `web-search:kagi`) and sent only in request headers. If the keychain is unavailable, for example on Linux without a Secret Service, a key is kept only in memory for this session and is lost when Shale quits. The settings card says so. They are never written to SQLite or included in events.
 

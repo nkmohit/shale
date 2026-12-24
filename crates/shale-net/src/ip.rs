@@ -2,7 +2,7 @@
 
 use std::net::IpAddr;
 
-use crate::own_network::is_on_own_network;
+use crate::own_network::{is_on_network_of, source_address_for};
 
 /// Connect-time IP validation policy enforced by [`ValidatingDnsResolver`](crate::ValidatingDnsResolver).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -14,7 +14,7 @@ pub enum DnsPolicy {
     /// Used for cloud provider endpoints and remote release update checks.
     PublicOnly,
     /// Like [`Self::PublicOnly`], but also refuses public addresses of this
-    /// computer and its network ([`is_on_own_network`]).
+    /// computer and its network ([`is_on_own_network`](crate::is_on_own_network)).
     ///
     /// Used for web pages, whose address a model or another page can choose. A
     /// provider endpoint is typed in by the user, who may run it on this computer.
@@ -42,12 +42,23 @@ impl DnsPolicy {
     /// Returns `true` if `ip` is permitted by this connect-time DNS policy.
     #[must_use]
     pub fn allows(self, ip: IpAddr) -> bool {
+        self.allows_from(ip, source_address_for)
+    }
+
+    /// [`Self::allows`] with the lookup of the own address passed in for tests.
+    fn allows_from(
+        self,
+        ip: IpAddr,
+        source_address_for: impl FnOnce(IpAddr) -> Option<IpAddr>,
+    ) -> bool {
         if is_blocked_ip(ip) {
             return false;
         }
         match self {
             Self::PublicOnly => !is_loopback_ip(ip) && !is_private_ip(ip),
-            Self::PublicSite => Self::PublicOnly.allows(ip) && !is_on_own_network(ip),
+            Self::PublicSite => {
+                Self::PublicOnly.allows(ip) && !is_on_network_of(ip, source_address_for)
+            }
             Self::LoopbackOnly => is_loopback_ip(ip),
             Self::LocalNetwork => is_loopback_ip(ip) || is_private_ip(ip),
             Self::PrivateOrPublic => !is_loopback_ip(ip),
@@ -178,6 +189,37 @@ mod tests {
         }
         for raw in ["93.184.216.34", "2606:4700:4700::1111"] {
             assert!(DnsPolicy::PublicSite.allows(raw.parse().unwrap()), "{raw}");
+        }
+    }
+
+    /// Only `PublicSite` may refuse an address that every range check calls public.
+    #[test]
+    fn public_site_policy_refuses_public_addresses_of_the_own_network() {
+        let own_addresses =
+            ["93.184.216.34", "2606:4700:4700::1111"].map(|raw| raw.parse().unwrap());
+        for (target, is_own) in [
+            ("93.184.216.34", true),
+            ("::ffff:93.184.216.34", true),
+            ("93.184.216.35", false),
+            ("2606:4700:4700::1111", true),
+            ("2606:4700:4700::2222", true),
+            ("2606:4700:4701::1111", false),
+        ] {
+            let ip: IpAddr = target.parse().unwrap();
+            let own_address = |ip: IpAddr| {
+                own_addresses
+                    .into_iter()
+                    .find(|own: &IpAddr| own.is_ipv4() == ip.is_ipv4())
+            };
+            assert_eq!(
+                DnsPolicy::PublicSite.allows_from(ip, own_address),
+                !is_own,
+                "{target}"
+            );
+            assert!(
+                DnsPolicy::PublicOnly.allows_from(ip, own_address),
+                "{target}"
+            );
         }
     }
 }

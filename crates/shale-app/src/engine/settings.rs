@@ -115,8 +115,7 @@ pub(super) async fn handle_save_preferences(
     match result {
         Ok(()) => {
             // The user may have changed it again while this was being written.
-            state.keep_latest_web_search(&mut preferences);
-            state.set_cached_preferences(&preferences);
+            state.cache_saved_preferences(&mut preferences);
             state.adopt_always_allow_preferences(&preferences);
             state.emit(CoreEvent::PreferencesLoaded { preferences });
             state.reevaluate_monthly_spend_guardrail_from_cache();
@@ -418,10 +417,27 @@ impl EngineState {
         ))
     }
 
+    /// Replaces the cached preferences after `saved` was written, except for the web
+    /// search settings, which take their latest value from the cache.
+    ///
+    /// Both happen under one lock. Otherwise a change between them, such as turning web
+    /// search off, would be undone here and then also in the save that is waiting for it.
+    fn cache_saved_preferences(&self, saved: &mut AppPreferences) {
+        if let Ok(mut guard) = self.preferences.lock() {
+            saved.web_search = guard.web_search.clone();
+            *guard = saved.clone();
+        }
+        self.reset_monthly_alert_floor(saved);
+    }
+
     pub(super) fn set_cached_preferences(&self, prefs: &AppPreferences) {
         if let Ok(mut guard) = self.preferences.lock() {
             *guard = prefs.clone();
         }
+        self.reset_monthly_alert_floor(prefs);
+    }
+
+    fn reset_monthly_alert_floor(&self, prefs: &AppPreferences) {
         // Reset monthly alert floor if the user raised their budget above current spend,
         // so future crossings against the new budget fire cleanly.
         let cached_monthly_spend = self.cost_cache.lock().ok().and_then(|guard| {

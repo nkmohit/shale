@@ -642,6 +642,12 @@ mod tests {
     use super::*;
     use crate::html_text::strip_html_to_text;
 
+    /// The other policies let a page redirect to a public address of this computer.
+    #[test]
+    fn page_fetches_use_the_policy_that_knows_the_own_network() {
+        assert_eq!(PAGE_POLICY, DnsPolicy::PublicSite);
+    }
+
     #[test]
     fn ssrf_guard_rejects_loopback_metadata_file_and_userinfo_urls() {
         let blocked = [
