@@ -402,6 +402,7 @@ pub(super) async fn handle_promote_quick_ask(
     match res {
         Ok(Ok((tree, stream_payload))) => {
             let promoted_id = tree.conversation().id;
+            state.mark_conversation_shown(window_id, promoted_id);
             state.cache_tree(tree.clone());
             state.emit(CoreEvent::ConversationLoaded {
                 tree: Box::new(tree),

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, WeakEntity, WindowBounds, WindowOptions, px, size,
+    AnyWindowHandle, AppContext as _, Entity, WeakEntity, WindowBounds, WindowOptions, px, size,
 };
 use shale_app::cli::{
     DatabaseLocationNotice, RestoreNotice, StartupNotice, adjust_event_for_secret_status,
@@ -296,6 +296,24 @@ pub(crate) fn with_app_id(options: WindowOptions) -> WindowOptions {
     }
 }
 
+/// Trades the strong root view handle for a weak one, plus a token that is cancelled when
+/// the view is released (as soon as its window closes) or when the UI stops.
+///
+/// Per-window tasks end on this token. It takes the strong handle by value because one left
+/// in a long-lived task, even as a shadowed variable, would keep the closed window's whole
+/// UI state in memory and the token pending.
+fn release_view_to_window(
+    view: Entity<ShaleRootView>,
+    ui_stop: &CancellationToken,
+    cx: &gpui::App,
+) -> (WeakEntity<ShaleRootView>, CancellationToken) {
+    let closed = ui_stop.child_token();
+    let on_release = closed.clone();
+    cx.observe_release(&view, move |_, _| on_release.cancel())
+        .detach();
+    (view.downgrade(), closed)
+}
+
 fn primary_window_options(quick_ask: bool, cx: &gpui::App) -> WindowOptions {
     let options = if quick_ask {
         let (min_width, min_height) = STANDALONE_QUICK_ASK_MIN_SIZE;
@@ -360,7 +378,6 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             let win_new_win = Arc::clone(&on_new_window);
             let win_secrets = Arc::clone(&deferred_secrets);
             let win_hotkeys = hotkey_router.clone();
-            let win_stop = ui_stop.clone();
 
             win_state.multi_window_scoped = true;
             win_state.inherit_global_theme = true;
@@ -387,8 +404,10 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
                 tracing::warn!("failed to open secondary Shale workspace window");
                 continue;
             };
+            let (win_view, win_closed) =
+                cx.update(|cx| release_view_to_window(win_view, &ui_stop, cx));
 
-            rss_coordinator.attach_window(sec_rss_slot, win_handle, win_view.downgrade());
+            rss_coordinator.attach_window(sec_rss_slot, win_handle, win_view.clone());
 
             let close_cmd = Arc::clone(&on_command);
             let close_subscription = cx
@@ -410,7 +429,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
                     // never overwrite its event with the older status.
                     let status = win_status_secrets.try_status().unwrap_or(status);
                     let status_event = secret_store_status_event(&status);
-                    probe_view.update(cx, |v, cx| {
+                    let _ = probe_view.update(cx, |v, cx| {
                         v.apply_core_event(status_event, window, cx);
                     });
                 });
@@ -433,7 +452,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
                     let mut lagged_skipped: u64 = 0;
                     let first_event = tokio::select! {
                         biased;
-                        () = win_stop.cancelled() => break,
+                        () = win_closed.cancelled() => break,
                         res = win_rx.recv() => match res {
                             Ok(ev) => Some(ev),
                             Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -484,7 +503,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
                                 }
                             })
                         });
-                        match updated {
+                        match updated.flatten() {
                             Ok(Some(conversation_id)) => {
                                 (resync_cmd)(AppCommand::SelectConversation { conversation_id });
                             }
@@ -507,7 +526,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
                             })
                         });
                         (resync_cmd)(AppCommand::SyncWindowState);
-                        match resync_conv {
+                        match resync_conv.flatten() {
                             Ok(Some(conv_id)) => {
                                 (resync_cmd)(AppCommand::SelectConversation {
                                     conversation_id: conv_id,
@@ -742,9 +761,11 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
                 return;
             }
         };
+        let (view, window_closed) =
+            cx.update(|cx| release_view_to_window(view, &shutdown.ui_stop_token(), cx));
 
         if let Some(slot) = primary_rss_slot {
-            rss_coordinator.attach_window(slot, window_handle, view.downgrade());
+            rss_coordinator.attach_window(slot, window_handle, view.clone());
         }
 
         // Held until this task ends, which is after the window has closed.
@@ -776,7 +797,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
                         "running with volatile in-memory secret store"
                     );
                 }
-                probe_view.update(cx, |v, cx| {
+                let _ = probe_view.update(cx, |v, cx| {
                     v.apply_core_event(status_event, window, cx);
                     if let Some(warning) = warning {
                         v.apply_core_event(
@@ -849,7 +870,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
                     }
                     if let Some(event) = integrity_check_notification(&integrity_db_path, &outcome) {
                         let _ = window_handle.update(cx, |_, window, cx| {
-                            integrity_view.update(cx, |v, cx| {
+                            let _ = integrity_view.update(cx, |v, cx| {
                                 v.apply_core_event(event, window, cx);
                             });
                         });
@@ -914,11 +935,10 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         // Stream CoreEvents from the primary unbounded mpsc channel (created prior
         // to startup bootstrap so no early bootstrap events are missed, and dropped
         // cleanly if this window closes while secondary windows stay open).
-        let bridge_stop = shutdown.ui_stop_token();
         loop {
             let first_event = tokio::select! {
                 biased;
-                () = bridge_stop.cancelled() => break,
+                () = window_closed.cancelled() => break,
                 res = event_rx.recv() => match res {
                     Some(ev) => ev,
                     None => break,
@@ -947,7 +967,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
 
             let secret_status = deferred_secrets.try_status();
             let updated = window_handle.update(cx, |_, window, cx| {
-                view.update(cx, |v, cx| {
+                let _ = view.update(cx, |v, cx| {
                     for ev in batch {
                         let ev = adjust_event_for_secret_status(ev, secret_status.as_ref());
                         v.apply_broadcast_core_event(ev, window, cx);
@@ -966,10 +986,152 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
 mod tests {
     use gpui::TestAppContext;
     use shale_app::rss_sampler::rss_telemetry_channel;
+    use shale_app::{EngineConfig, HotkeyDaemon, MockHotkeyBackend, Platform, ShaleEngine};
     use shale_core::{Conversation, ConversationTree, SecretStore};
     use shale_store::secrets::MemorySecretStore;
 
     use super::*;
+
+    fn memory_secrets() -> Arc<DeferredSecretStore> {
+        DeferredSecretStore::from_probe_fn(Duration::from_secs(5), || {
+            Ok(Arc::new(MemorySecretStore::new()) as Arc<dyn SecretStore>)
+        })
+    }
+
+    /// Closes the newest window and asserts that nothing keeps its view alive afterwards.
+    ///
+    /// The test clock stands still, so a task that only notices the closed window on its
+    /// next one-second tick fails this too.
+    fn close_newest_and_assert_released(router: &HotkeyWindowRouter, cx: &mut TestAppContext) {
+        let (handle, view) = router.newest_window().expect("a registered window");
+        assert!(view.upgrade().is_some(), "the view lives while it is open");
+        cx.update_window(handle, |_, window, _| window.remove_window())
+            .expect("window is open");
+        cx.run_until_parked();
+        assert!(
+            view.upgrade().is_none(),
+            "a closed window must release its root view"
+        );
+    }
+
+    #[gpui::test]
+    fn closed_secondary_window_releases_its_view_and_tasks(cx: &mut TestAppContext) {
+        let router = HotkeyWindowRouter::default();
+        let ui_stop = CancellationToken::new();
+        let (events, initial_rx) = broadcast::channel(16);
+        drop(initial_rx);
+        let (new_window_tx, new_window_rx) = mpsc::unbounded_channel();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            spawn_secondary_window_loop(
+                cx,
+                SecondaryWindowBridgeConfig {
+                    event_broadcaster: events.clone().into(),
+                    new_window_rx,
+                    on_window_command: Arc::new(|_, _| {}),
+                    on_new_window: Arc::new(|_| {}),
+                    rss_atomic: Arc::new(AtomicU64::new(0)),
+                    rss_coordinator: RssWindowCoordinator::new(rss_telemetry_channel(0).0),
+                    deferred_secrets: memory_secrets(),
+                    hotkey_router: router.clone(),
+                    ui_stop: ui_stop.clone(),
+                },
+            );
+        });
+        cx.run_until_parked();
+
+        for _ in 0..2 {
+            new_window_tx.send(None).expect("window loop is alive");
+            cx.run_until_parked();
+            assert_eq!(events.receiver_count(), 1);
+
+            close_newest_and_assert_released(&router, cx);
+            assert_eq!(
+                events.receiver_count(),
+                0,
+                "the engine must stop copying events for a closed window"
+            );
+        }
+        ui_stop.cancel();
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn closed_primary_window_releases_its_view_and_tasks(cx: &mut TestAppContext) {
+        // The shutdown coordinator needs an engine. It is not connected to the window.
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).expect("open store"));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        let engine_config = EngineConfig {
+            auto_detect_local: false,
+            ..EngineConfig::default()
+        };
+        let (engine, _engine_rx) =
+            ShaleEngine::spawn_on(runtime.handle(), Arc::clone(&store), secrets, engine_config);
+        let (backend, _hotkeys) = MockHotkeyBackend::new(Platform::MacOs);
+        let (mut daemon, hotkey_rx) = HotkeyDaemon::new(Box::new(backend));
+        let outcome = daemon.start_with_quick_ask();
+        let shutdown = ShutdownCoordinator::new(
+            engine,
+            DeferredHotkeyDaemon::from_started(daemon, outcome),
+            runtime,
+            Arc::clone(&store),
+        );
+
+        let router = HotkeyWindowRouter::default();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let rss_atomic = Arc::new(AtomicU64::new(0));
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            spawn_primary_window_bridge(
+                cx,
+                PrimaryWindowBridgeConfig {
+                    quick_ask: false,
+                    startup_notices: Vec::new(),
+                    restore_notice: None,
+                    location_notices: Vec::new(),
+                    folder_warning: None,
+                    bench_ready_file: None,
+                    bench_latency: None,
+                    startup_trace: StartupTracer::disabled(),
+                    on_command: Arc::new(|_| {}),
+                    on_new_window: Arc::new(|_| {}),
+                    event_rx,
+                    hotkey_rx,
+                    hotkey_router: router.clone(),
+                    deferred_hotkey_inline: None,
+                    deferred_secrets: memory_secrets(),
+                    rss_atomic: Arc::clone(&rss_atomic),
+                    rss_coordinator: RssWindowCoordinator::new(rss_telemetry_channel(0).0),
+                    integrity_store: Arc::downgrade(&store),
+                    integrity_db_path: PathBuf::from("unused.db"),
+                    shutdown: Arc::clone(&shutdown),
+                },
+            );
+        });
+        cx.run_until_parked();
+
+        close_newest_and_assert_released(&router, cx);
+        assert!(
+            event_tx.is_closed(),
+            "the event task must end with its window"
+        );
+        assert_eq!(
+            Arc::strong_count(&rss_atomic),
+            1,
+            "the memory readout task must end with its window"
+        );
+        assert!(
+            !shutdown.ui_stop_token().is_cancelled(),
+            "closing one window must not stop the others"
+        );
+        shutdown.shutdown_and_wait();
+        cx.run_until_parked();
+    }
 
     #[test]
     fn window_bridge_filters_cross_window_search_events_only() {

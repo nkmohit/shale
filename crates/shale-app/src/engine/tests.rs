@@ -565,7 +565,7 @@ async fn create_and_fork_conversation_respect_tree_cache_epoch_guards() {
     conv.folder_id = Some(folder_id);
     conv.preset_id = Some(preset_id);
     let conv_id = conv.id;
-    handle_create_conversation(&state, conv, None).await;
+    handle_create_conversation(&state, None, conv, None).await;
     let cached = state
         .cached_tree_clone(conv_id)
         .expect("fresh create should populate tree_cache");
@@ -613,7 +613,7 @@ async fn create_and_fork_conversation_respect_tree_cache_epoch_guards() {
     state.store.save_tree(&src_tree).expect("save source tree");
     state.cache_tree(src_tree);
 
-    handle_fork_conversation(&state, src_id, u_id, Some("Forked Chat".into())).await;
+    handle_fork_conversation(&state, None, src_id, u_id, Some("Forked Chat".into())).await;
     let forked_id = state
         .store
         .list_conversations()
@@ -1368,7 +1368,7 @@ async fn deleting_a_source_message_replaces_a_model_written_title_and_blocks_a_l
     assert_eq!(stored_title(&state, conv_id), "Zebra Credential");
 
     // A fork inherits the origin, pointing at its own copy of the source.
-    handle_fork_conversation(&state, conv_id, secret, None).await;
+    handle_fork_conversation(&state, None, conv_id, secret, None).await;
     let forked = state
         .store
         .list_conversations()
@@ -3591,7 +3591,7 @@ async fn fork_cache_miss_racing_stream_finish_keeps_completed_reply() {
     let pivot_id = reply.user_id;
     reply.finish_after_next_tree_load();
 
-    handle_fork_conversation(&state, conversation_id, pivot_id, None).await;
+    handle_fork_conversation(&state, None, conversation_id, pivot_id, None).await;
 
     assert!(
         state
@@ -3777,7 +3777,9 @@ async fn eviction_keeps_the_last_viewed_nested_branch() {
     state.cache_tree(tree);
 
     let evict = || {
-        let (_, _, oversized) = make_sized_tree("Oversized", MAX_CACHED_TREE_BYTES);
+        let (oversized_id, _, oversized) = make_sized_tree("Oversized", MAX_CACHED_TREE_BYTES);
+        // The window moves on to it, so the chat with the branches may be dropped.
+        state.mark_conversation_shown(None, oversized_id);
         state.cache_tree(oversized);
         assert!(state.cached_tree_clone(conversation_id).is_none());
     };
