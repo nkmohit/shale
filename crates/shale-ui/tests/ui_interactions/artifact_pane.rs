@@ -1273,6 +1273,49 @@ fn artifact_pane_long_code_line_scrolls_by_scrollbar_and_keys_and_copies_whole(
     assert_eq!(copied, long_line);
 }
 
+/// A click on a line focuses the source area. Closing the pane or leaving the Code view
+/// removes that area, and the shortcuts must keep working without another click.
+#[gpui_kit::test]
+fn artifact_pane_shortcuts_work_after_the_focused_source_is_gone(cx: &mut TestAppContext) {
+    let (mut vcx, view, _, _) = open_artifact_source(
+        cx,
+        "```rust:src/a.rs\nfn one() {}\n```\n\n```rust:src/a.rs\nfn two() {}\n```".to_owned(),
+        MessageStatus::Complete,
+        "file:src/a.rs",
+    );
+    let press = |vcx: &mut gpui_kit::VisualTestContext, keys: &str| {
+        vcx.simulate_keystrokes(keys);
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let pane = &view.read(cx).state().artifact_pane;
+            (pane.open, pane.view_mode)
+        })
+    };
+    let click_line_1 = |vcx: &mut gpui_kit::VisualTestContext| {
+        let line = element_bounds(vcx, "artifact-line-1");
+        vcx.simulate_click(
+            point(line.left() + px(80.), line.center().y),
+            gpui_kit::Modifiers::default(),
+        );
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            assert!(
+                !view.read(cx).focus_handle(cx).is_focused(window),
+                "the click must focus the source area"
+            );
+        });
+    };
+
+    use shale_ui::ArtifactViewMode::{Code, SplitDiff, UnifiedDiff};
+    click_line_1(&mut vcx);
+    assert_eq!(press(&mut vcx, "secondary-shift-e"), (false, Code));
+    assert_eq!(press(&mut vcx, "secondary-shift-e"), (true, Code));
+
+    click_line_1(&mut vcx);
+    assert_eq!(press(&mut vcx, "secondary-shift-d"), (true, UnifiedDiff));
+    assert_eq!(press(&mut vcx, "secondary-shift-d"), (true, SplitDiff));
+}
+
 #[gpui_kit::test]
 fn artifact_pane_text_and_markdown_source_wraps(cx: &mut TestAppContext) {
     let paragraph = "some plain words ".repeat(40);

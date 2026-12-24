@@ -956,6 +956,15 @@ impl ShaleRootView {
             cx.notify();
         }));
 
+        // When the focused element is no longer drawn, for example the source area of a closed
+        // Artifact Pane, keys go to the window root. That is above this view, so no Shale
+        // shortcut would match until the next click.
+        subscriptions.push(cx.on_focus_lost(window, |this, window, cx| {
+            this.focus_handle.focus(window, cx);
+            // GPUI does not redraw for focus moved by a focus-lost listener.
+            window.defer(cx, |window, _| window.refresh());
+        }));
+
         focus_handle.focus(window, cx);
 
         let sidebar_list_state = ListState::new(0, ListAlignment::Top, px(240.));
