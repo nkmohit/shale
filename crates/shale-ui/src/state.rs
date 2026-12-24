@@ -8,8 +8,9 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, FixedOffset, Local, TimeZone, Utc};
 use serde_json::json;
+use shale_core::late_keychain_note;
 use shale_core::mcp::parse_scoped_tool_key;
 use shale_core::{
     AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget,
@@ -23,11 +24,11 @@ use shale_core::{
     MentionCategory, MentionTrigger, Message, MessageId, MessageStatus, ModelCostBreakdown,
     ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary, PromptTemplate,
     ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit,
-    ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenUsage, ToolCallId,
-    ToolCallRecord, UpdateCheckStatus, builtin_model_catalog, builtin_presets,
-    calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
-    estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
-    extract_tree_artifacts,
+    SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator,
+    TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog,
+    builtin_presets, calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
+    estimate_cost_for_model, estimate_message_tokens, estimate_tokens, estimate_turn_cost_usd,
+    extract_tree_artifacts, fold_for_match, normalize_lowercase_char,
 };
 
 pub use shale_core::SendMode;
@@ -49,6 +50,13 @@ pub const ARTIFACT_PANE_MAX_WIDTH: f32 = 680.0;
 
 /// Default width of the right-hand Artifact / Diff Side Pane in logical pixels.
 pub const ARTIFACT_PANE_DEFAULT_WIDTH: f32 = 460.0;
+
+/// Maximum number of message citation entries retained in memory across conversations.
+///
+/// Eviction prioritizes inactive conversations in least-recently-used order so citations
+/// belonging to the active conversation stay intact unless the active conversation alone
+/// exceeds this cap.
+pub const MAX_CACHED_MESSAGE_CITATIONS: usize = 256;
 
 /// Built-in inline slash command surfaced in the Composer `/` menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,9 +310,37 @@ pub struct KnowledgeFolder {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnowledgeCitation {
     pub index: usize,
+    /// Display name of the knowledge folder that `path` is relative to, or
+    /// `Web` for web citations.
+    pub folder_name: String,
     pub path: String,
-    pub line: usize,
+    /// 1-indexed inclusive line range covered by `excerpt`.
+    pub start_line: usize,
+    pub end_line: usize,
     pub excerpt: String,
+    /// Source page for web citations; `None` for local knowledge passages.
+    pub url: Option<String>,
+}
+
+impl KnowledgeCitation {
+    /// Formats the path and line range as `path:12` or `path:12-48`. A web
+    /// citation is just its page title.
+    #[must_use]
+    pub fn location(&self) -> String {
+        format!("{}{}", self.path, self.line_suffix())
+    }
+
+    /// Formats only the line range, as `:12` or `:12-48`. Empty for web pages.
+    #[must_use]
+    pub fn line_suffix(&self) -> String {
+        if self.url.is_some() {
+            String::new()
+        } else if self.start_line == self.end_line {
+            format!(":{}", self.start_line)
+        } else {
+            format!(":{}-{}", self.start_line, self.end_line)
+        }
+    }
 }
 
 /// Auto-computed semantic winner badges for a single Arena comparison column.
@@ -628,6 +664,8 @@ pub struct QuickAskState {
     pub latency: Option<ResponseLatency>,
     pub usage: Option<TokenUsage>,
     pub response_status: Option<MessageStatus>,
+    /// Request this window is waiting on. Unique only together with
+    /// [`ShaleUiState::window_id`], because every window counts from 1.
     pub active_request_id: Option<u64>,
     pub next_request_id: u64,
     pub error: Option<String>,
@@ -689,6 +727,9 @@ pub const TOAST_ERROR_DURATION_MS: u64 = 15_000;
 /// Fallback timeout for in-progress keyed toasts (e.g. model refresh) if no resolution arrives.
 pub const TOAST_PROGRESS_DURATION_MS: u64 = 15_000;
 
+/// Toast key prefix of startup notices whose dismissal is recorded.
+const ACKNOWLEDGED_NOTICE_KEY_PREFIX: &str = "acknowledged-startup-notice:";
+
 /// Returns the default auto-dismiss duration in milliseconds for a notification level.
 #[must_use]
 pub const fn default_toast_duration_ms(level: NotificationLevel) -> u64 {
@@ -697,6 +738,22 @@ pub const fn default_toast_duration_ms(level: NotificationLevel) -> u64 {
         NotificationLevel::Warning => TOAST_WARNING_DURATION_MS,
         NotificationLevel::Error => TOAST_ERROR_DURATION_MS,
     }
+}
+
+/// Correlation key of the toast that shows how far a chat import is.
+const IMPORT_PROGRESS_TOAST_KEY: &str = "import-progress";
+
+/// Whether the engine sent this notification while an import is running.
+fn is_import_progress_title(title: &str) -> bool {
+    title.starts_with("Importing ") && title.ends_with(" Export")
+}
+
+/// Whether the engine sent this notification at the end of a chat import.
+fn is_import_result_title(title: &str) -> bool {
+    matches!(
+        title.strip_prefix("ChatGPT ").unwrap_or(title),
+        "Import Complete" | "Import Cancelled" | "Import Failed"
+    )
 }
 
 /// Transient toast notification displayed in the floating notification stack.
@@ -716,11 +773,24 @@ pub struct ToastMessage {
     pub paused: bool,
 }
 
+/// Unsent composer contents set aside while Edit & Branch borrows the shared composer.
+#[derive(Debug, Clone, Default)]
+struct ComposerDraft {
+    text: String,
+    attachments: Vec<Attachment>,
+    /// `@url` pages still loading for this draft; see [`ShaleUiState::pending_url_fetches`].
+    pending_url_fetches: Vec<String>,
+}
+
 /// Side effects requested by [`ShaleUiState::apply_core_event`] for the view layer.
 #[derive(Debug, Default)]
 pub struct CoreEventEffect {
     pub reset_scroller: Option<usize>,
     pub remeasure_row: Option<usize>,
+    /// Additional active-timeline row indices to remeasure alongside [`Self::remeasure_row`]
+    /// (for example when bounded citation eviction removes an earlier active row's citations
+    /// while adding citations to an incoming row).
+    pub extra_remeasure_rows: Vec<usize>,
     pub scroll_to_end: bool,
     pub scroll_to_row: Option<usize>,
     pub imported_theme: Option<ShaleThemeTokens>,
@@ -728,11 +798,55 @@ pub struct CoreEventEffect {
     pub sync_send_mode: Option<SendMode>,
     pub sync_monthly_budget: Option<f64>,
     pub sync_knowledge_embeddings: bool,
+    pub sync_web_search: bool,
     pub sync_provider_urls: bool,
+    pub sync_secret_store_placeholders: bool,
     pub sync_model_params: bool,
-    pub auto_approve_tool_call: Option<(ConversationId, MessageId, ToolCallId)>,
     pub flush_pending_send: Option<ConversationId>,
     pub open_quick_ask: bool,
+    /// The open conversation changed in storage and must be loaded again.
+    pub reload_conversation: Option<ConversationId>,
+    /// Send [`ShaleUiState::repeat_global_search`], whose results can now be complete.
+    pub repeat_global_search: bool,
+    /// Text the composer must show because the event ended Edit & Branch mode. The matching
+    /// attachments are already back in [`ShaleUiState::composer_attachments`].
+    pub restore_composer_text: Option<String>,
+}
+
+impl CoreEventEffect {
+    /// Records an active-timeline row index that needs height remeasurement.
+    ///
+    /// The first row populates [`Self::remeasure_row`] to keep single-row hot paths
+    /// allocation-free; any subsequent distinct rows are appended to
+    /// [`Self::extra_remeasure_rows`].
+    pub fn push_remeasure_row(&mut self, row_ix: usize) {
+        match self.remeasure_row {
+            None => self.remeasure_row = Some(row_ix),
+            Some(existing) if existing == row_ix => {}
+            Some(_) => {
+                if !self.extra_remeasure_rows.contains(&row_ix) {
+                    self.extra_remeasure_rows.push(row_ix);
+                }
+            }
+        }
+    }
+
+    /// Returns all distinct row indices requested for height remeasurement.
+    #[must_use]
+    pub fn remeasure_rows(&self) -> Vec<usize> {
+        let mut rows = Vec::with_capacity(
+            usize::from(self.remeasure_row.is_some()) + self.extra_remeasure_rows.len(),
+        );
+        if let Some(row) = self.remeasure_row {
+            rows.push(row);
+        }
+        for &row in &self.extra_remeasure_rows {
+            if !rows.contains(&row) {
+                rows.push(row);
+            }
+        }
+        rows
+    }
 }
 
 /// Which text field of a message an In-Chat Find occurrence belongs to.
@@ -800,10 +914,121 @@ struct ActivePathCache {
     active_usage: TokenUsage,
     active_cost_usd: f64,
     history_tokens: usize,
+    /// Message last known to be generating anywhere in the tree, on or off the active path.
+    /// Readers must re-check its status, which changes in place without a rebuild.
+    generating_message_id: Option<MessageId>,
+    /// Row whose sibling group contains the generating branch, when that branch is not the
+    /// one being viewed.
+    generating_branch_row: Option<usize>,
+    streaming_tokens: Option<StreamingTokenEstimate>,
+    streaming_token_scans: u64,
     rebuild_count: u64,
 }
 
+/// Running token estimate of the message currently receiving stream deltas, so each delta
+/// updates [`ActivePathCache::history_tokens`] in `O(|delta|)` instead of rescanning the message.
+#[derive(Debug, Clone, Copy)]
+struct StreamingTokenEstimate {
+    message_id: MessageId,
+    content: TokenEstimator,
+    reasoning: TokenEstimator,
+}
+
+impl StreamingTokenEstimate {
+    fn scan(msg: &Message) -> Self {
+        Self {
+            message_id: msg.id,
+            content: TokenEstimator::from_text(&msg.content),
+            reasoning: TokenEstimator::from_text(msg.reasoning.as_deref().unwrap_or_default()),
+        }
+    }
+
+    /// Whether this estimate still describes `msg`. The length checks catch text added or
+    /// removed outside the delta path (`active_tree` is public) without rescanning it.
+    fn matches(&self, msg: &Message) -> bool {
+        self.message_id == msg.id
+            && msg.status == MessageStatus::Streaming
+            && self.content.byte_len() == msg.content.len()
+            && self.reasoning.byte_len() == msg.reasoning.as_deref().map_or(0, str::len)
+    }
+
+    fn tokens(&self) -> usize {
+        self.content
+            .tokens()
+            .saturating_add(self.reasoning.tokens())
+    }
+}
+
 impl ActivePathCache {
+    /// Records `message_id` as generating and, if it is off the active path, finds the row
+    /// where its branch leaves the path by walking up its ancestors in `O(depth)` time.
+    fn track_generating_message(&mut self, tree: &ConversationTree, message_id: MessageId) {
+        self.generating_message_id = Some(message_id);
+        self.generating_branch_row = None;
+        if self.row_index_by_id.contains_key(&message_id) {
+            return;
+        }
+        let mut cursor = message_id;
+        for _ in 0..tree.len() {
+            let Some(msg) = tree.get(cursor) else {
+                return;
+            };
+            let sibling_row = match msg.parent_id {
+                // A different root: the branches split at the first row.
+                None => Some(0),
+                Some(parent_id) => self.row_index_by_id.get(&parent_id).map(|row| row + 1),
+            };
+            if let Some(row) = sibling_row {
+                self.generating_branch_row = (row < self.nodes.len()).then_some(row);
+                return;
+            }
+            let Some(parent_id) = msg.parent_id else {
+                return;
+            };
+            cursor = parent_id;
+        }
+    }
+
+    /// Appends a stream delta to `msg`, an active-path message already counted in
+    /// `history_tokens`, and applies the resulting token change.
+    ///
+    /// The first delta scans the existing message once; later ones only scan the delta.
+    fn append_stream_delta(
+        &mut self,
+        msg: &mut Message,
+        text_delta: &str,
+        reasoning_delta: Option<&str>,
+    ) {
+        let mut estimate = match self.streaming_tokens.take() {
+            Some(estimate) if estimate.matches(msg) => estimate,
+            _ => {
+                self.streaming_token_scans = self.streaming_token_scans.saturating_add(1);
+                // Entering `Streaming` can itself change the estimate, because reasoning
+                // only counts while a message is in flight.
+                let before = estimate_message_tokens(msg);
+                msg.status = MessageStatus::Streaming;
+                self.replace_history_tokens(before, estimate_message_tokens(msg));
+                StreamingTokenEstimate::scan(msg)
+            }
+        };
+
+        let before = estimate.tokens();
+        append_delta_text(msg, text_delta, reasoning_delta);
+        estimate.content.push_str(text_delta);
+        estimate
+            .reasoning
+            .push_str(reasoning_delta.unwrap_or_default());
+        self.replace_history_tokens(before, estimate.tokens());
+        self.streaming_tokens = Some(estimate);
+    }
+
+    fn replace_history_tokens(&mut self, before: usize, after: usize) {
+        self.history_tokens = self
+            .history_tokens
+            .saturating_sub(before)
+            .saturating_add(after);
+    }
+
     fn is_fresh_for(&self, tree: Option<&ConversationTree>) -> bool {
         if !self.valid {
             return false;
@@ -828,6 +1053,9 @@ impl ActivePathCache {
         self.active_usage = TokenUsage::default();
         self.active_cost_usd = 0.0;
         self.history_tokens = 0;
+        self.generating_message_id = None;
+        self.generating_branch_row = None;
+        self.streaming_tokens = None;
 
         match tree {
             None => {
@@ -879,12 +1107,33 @@ impl ActivePathCache {
                     });
                     self.row_index_by_id.insert(msg.id, ix);
                 }
+
+                // The engine runs at most one stream per conversation, so the newest
+                // in-progress message is the live one.
+                if let Some(generating) = t
+                    .all_messages()
+                    .filter(|msg| msg.status.is_in_progress())
+                    .max_by_key(|msg| msg.created_at)
+                {
+                    self.track_generating_message(t, generating.id);
+                }
             }
         }
 
         self.valid = true;
         self.rebuild_count = self.rebuild_count.saturating_add(1);
     }
+}
+
+/// Appends streamed text to `msg` and marks it as streaming.
+fn append_delta_text(msg: &mut Message, text_delta: &str, reasoning_delta: Option<&str>) {
+    msg.content.push_str(text_delta);
+    if let Some(reasoning_delta) = reasoning_delta {
+        msg.reasoning
+            .get_or_insert_with(String::new)
+            .push_str(reasoning_delta);
+    }
+    msg.status = MessageStatus::Streaming;
 }
 
 /// Cached immutable `Arc<str>` snapshots for a single Arena column so repeated frames
@@ -961,6 +1210,15 @@ struct MessageTextEntry {
     content_len: usize,
     content_ptr: usize,
     dirty: bool,
+    /// Counts for `content`, computed when first requested and dropped when it changes.
+    counts: Option<MessageTextCounts>,
+}
+
+/// Word and estimated token counts of one message body, shown in its hover badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MessageTextCounts {
+    pub(crate) words: usize,
+    pub(crate) tokens: usize,
 }
 
 /// Bounded per-conversation cache of immutable `Arc<str>` snapshots for thread messages.
@@ -970,6 +1228,7 @@ struct MessageTextCache {
     entries: HashMap<MessageId, MessageTextEntry>,
     order: VecDeque<MessageId>,
     allocations: u64,
+    count_scans: u64,
 }
 
 impl MessageTextCache {
@@ -1011,6 +1270,7 @@ impl MessageTextCache {
             entry.content_len = len;
             entry.content_ptr = ptr;
             entry.dirty = false;
+            entry.counts = None;
             self.allocations = self.allocations.saturating_add(1);
             return Arc::clone(&entry.content);
         }
@@ -1030,11 +1290,35 @@ impl MessageTextCache {
                 content_len: len,
                 content_ptr: ptr,
                 dirty: false,
+                counts: None,
             },
         );
         self.order.push_back(msg_id);
         self.allocations = self.allocations.saturating_add(1);
         shared
+    }
+
+    fn counts(
+        &mut self,
+        conv_id: Option<ConversationId>,
+        msg_id: MessageId,
+        content: &str,
+    ) -> MessageTextCounts {
+        // Refreshes the entry first, which drops counts of outdated text.
+        self.get_or_insert(conv_id, msg_id, content);
+        let cached = self.entries.get(&msg_id).and_then(|entry| entry.counts);
+        if let Some(counts) = cached {
+            return counts;
+        }
+        let counts = MessageTextCounts {
+            words: word_count(content),
+            tokens: estimate_tokens(content),
+        };
+        self.count_scans = self.count_scans.saturating_add(1);
+        if let Some(entry) = self.entries.get_mut(&msg_id) {
+            entry.counts = Some(counts);
+        }
+        counts
     }
 }
 
@@ -1067,6 +1351,15 @@ pub enum SidebarDisplayRow {
     },
 }
 
+/// Why the sidebar has no conversation to list, so the view can explain the gap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarEmptyState {
+    /// The profile has no conversations yet.
+    NoConversations,
+    /// Conversations exist, but the sidebar filter matches none of their titles.
+    NoMatches,
+}
+
 /// Cached grouped/filtered sidebar display rows and visible conversation IDs.
 ///
 /// Keyed by [`ShaleUiState::sidebar_generation`] and cheap structural guards so
@@ -1083,6 +1376,8 @@ struct SidebarCache {
     search_query: String,
     rows: Arc<Vec<SidebarDisplayRow>>,
     visible_conversation_ids: Vec<ConversationId>,
+    /// Conversations that pass the filter, including those inside collapsed folders.
+    matched_conversation_count: usize,
     flat_to_display_row: Vec<usize>,
     rebuild_count: u64,
 }
@@ -1107,11 +1402,13 @@ impl SidebarCache {
         let mut today: Vec<usize> = Vec::new();
         let mut yesterday: Vec<usize> = Vec::new();
         let mut earlier: Vec<usize> = Vec::new();
+        let mut matched_conversation_count = 0usize;
 
         for (conv_idx, conv) in state.conversations.iter().enumerate() {
             if !query.is_empty() && !conv.title.to_lowercase().contains(&query) {
                 continue;
             }
+            matched_conversation_count += 1;
             if conv.pinned {
                 pinned.push(conv_idx);
             } else if let Some(fid) = conv.folder_id {
@@ -1249,6 +1546,7 @@ impl SidebarCache {
         self.search_query = state.sidebar_search_query.clone();
         self.rows = Arc::new(rows);
         self.visible_conversation_ids = visible_ids;
+        self.matched_conversation_count = matched_conversation_count;
         self.flat_to_display_row = flat_to_display;
         self.rebuild_count = self.rebuild_count.saturating_add(1);
     }
@@ -1486,6 +1784,13 @@ impl ArtifactPaneState {
     }
 }
 
+/// Names of one indexed file, folded with [`fold_for_match`] for `@` mention filtering.
+#[derive(Debug, Clone)]
+struct IndexedFileMatchKeys {
+    relative_path: String,
+    folder_name: String,
+}
+
 /// Complete presentation state for [`crate::ShaleRootView`].
 #[derive(Debug, Clone)]
 pub struct ShaleUiState {
@@ -1515,7 +1820,12 @@ pub struct ShaleUiState {
     pub mention_menu_open: bool,
     pub mention_trigger: Option<MentionTrigger>,
     pub mention_selected: usize,
-    pub indexed_files: Vec<IndexedFileEntry>,
+    /// Written only by the [`CoreEvent::IndexedFilesLoaded`] reducer, which keeps
+    /// `indexed_file_match_keys` in step.
+    pub(crate) indexed_files: Vec<IndexedFileEntry>,
+    /// Folded names of `indexed_files`, index for index, computed once per load because
+    /// [`Self::mention_entries`] runs on every composer render.
+    indexed_file_match_keys: Vec<IndexedFileMatchKeys>,
     pub knowledge_preview_hits: Vec<KnowledgePreviewHit>,
     pub pending_url_fetches: Vec<String>,
     pub preview_attachment_id: Option<AttachmentId>,
@@ -1533,6 +1843,17 @@ pub struct ShaleUiState {
     pub search_query: String,
     pub search_hits: Vec<SearchHit>,
     pub search_elapsed_ms: u64,
+    /// Monotonic per-window sequence number of the latest Global Search request issued by this window.
+    pub search_request_seq: u64,
+    /// Highest Global Search request sequence applied to this window's search results.
+    pub last_applied_search_seq: u64,
+    /// Whether the engine's search index covers every message.
+    pub search_index_status: SearchIndexStatus,
+    /// Whether `search_hits` can lack messages because the search index was incomplete.
+    /// Stays set after the index is ready until the repeated search has answered.
+    pub search_results_incomplete: bool,
+    /// The search in flight repeats the shown one, so its answer keeps the selected hit.
+    search_is_repeat: bool,
     pub highlighted_message_id: Option<MessageId>,
     pub pending_scroll_message_id: Option<MessageId>,
     pub is_dark: bool,
@@ -1544,6 +1865,8 @@ pub struct ShaleUiState {
     pub line_height: f32,
     pub compact_density: bool,
     pub send_mode: SendMode,
+    /// Stable per-window scope identifier used to isolate window-local commands and results.
+    pub window_id: WindowId,
     /// When true (multi-window mode), ignores broadcast `ConversationLoaded` events for
     /// conversations this window did not explicitly request.
     pub multi_window_scoped: bool,
@@ -1551,6 +1874,9 @@ pub struct ShaleUiState {
     /// `ConversationLoaded` event to populate `active_tree` once. Blank secondary
     /// windows keep this `false` so they never hijack clicks from another window.
     pub accept_initial_conversation: bool,
+    /// Set by the first `ConversationsLoaded` event. Until then an empty `conversations`
+    /// list means "still loading", not "this profile has no conversations".
+    pub conversations_loaded: bool,
     /// Tracks whether this window has already hydrated persisted preferences at least once,
     /// so subsequent `PreferencesLoaded` broadcasts do not clobber window-local pane collapse state.
     pub preferences_hydrated: bool,
@@ -1559,6 +1885,12 @@ pub struct ShaleUiState {
     pub auto_title_conversations: bool,
     pub auto_title_mode: AutoTitleMode,
     pub show_timestamps: bool,
+    /// Optional explicit timezone offset for message header timestamps.
+    ///
+    /// When `None` (default), message headers format timestamps in the system's
+    /// local timezone (`chrono::Local`). Setting a fixed offset enables deterministic
+    /// timezone rendering in tests and previews.
+    pub timestamp_offset: Option<FixedOffset>,
     pub update_check_status: Option<String>,
     pub update_check_result: Option<UpdateCheckStatus>,
     pub global_quick_ask_shortcut: String,
@@ -1594,6 +1926,8 @@ pub struct ShaleUiState {
     pub mcp_tools: Vec<McpToolSpec>,
     pub mcp_enabled_in_composer: bool,
     pub mcp_previously_enabled_servers: HashSet<String>,
+    /// Tools shown as always allowed. For display only: this copy can be out of
+    /// date, so the engine alone decides whether a call may run without asking.
     pub always_allow_tools: HashSet<String>,
     pub expanded_reasoning: HashSet<MessageId>,
     pub expanded_tool_outputs: HashSet<ToolCallId>,
@@ -1602,12 +1936,22 @@ pub struct ShaleUiState {
     pub expanded_sources: HashSet<MessageId>,
     pub knowledge_rag_enabled: bool,
     pub knowledge_embeddings: shale_core::KnowledgeEmbeddingConfig,
+    pub web_search: shale_core::WebSearchConfig,
+    /// Search backends with a stored API key.
+    pub web_search_keys: Vec<shale_core::WebSearchBackend>,
     pub knowledge_folders: Vec<KnowledgeFolder>,
     pub message_citations: HashMap<MessageId, Vec<KnowledgeCitation>>,
+    /// Owning conversation for each cached citation entry so `ConversationDeleted` can prune
+    /// inactive conversations' citations without loading their message trees.
+    message_citation_conversations: HashMap<MessageId, ConversationId>,
+    /// Insertion/recency order (oldest at front, most recent at back) for bounded citation eviction.
+    message_citation_order: VecDeque<MessageId>,
     pub copied_message_id: Option<MessageId>,
     pub copied_plain_message_id: Option<MessageId>,
     pub editing_message_id: Option<MessageId>,
     pub composer_attachments: Vec<Attachment>,
+    /// Draft replaced by [`Self::begin_message_edit`], restored by [`Self::end_message_edit`].
+    stashed_composer_draft: Option<ComposerDraft>,
     pub arena_session: Option<ArenaSession>,
     pub arena_slots: Vec<ArenaTarget>,
     pub arena_slots_customized: bool,
@@ -1623,6 +1967,8 @@ pub struct ShaleUiState {
     pub cost_period: CostPeriod,
     pub monthly_budget_usd: f64,
     pub budget_warning_pct: f64,
+    /// Seconds a chat request may wait for response headers before it fails.
+    pub response_header_timeout_secs: u32,
     pub confirm_over_budget_send: bool,
     pub context_budget_popover_open: bool,
     pub pending_over_budget_confirm: bool,
@@ -1678,6 +2024,7 @@ impl Default for ShaleUiState {
             mention_trigger: None,
             mention_selected: 0,
             indexed_files: Vec::new(),
+            indexed_file_match_keys: Vec::new(),
             knowledge_preview_hits: Vec::new(),
             pending_url_fetches: Vec::new(),
             preview_attachment_id: None,
@@ -1692,6 +2039,11 @@ impl Default for ShaleUiState {
             search_query: String::new(),
             search_hits: Vec::new(),
             search_elapsed_ms: 0,
+            search_request_seq: 0,
+            last_applied_search_seq: 0,
+            search_index_status: SearchIndexStatus::Ready,
+            search_results_incomplete: false,
+            search_is_repeat: false,
             highlighted_message_id: None,
             pending_scroll_message_id: None,
             is_dark: true,
@@ -1703,14 +2055,17 @@ impl Default for ShaleUiState {
             line_height: 1.55,
             compact_density: false,
             send_mode: SendMode::EnterSends,
+            window_id: WindowId::new(),
             multi_window_scoped: false,
             accept_initial_conversation: false,
+            conversations_loaded: false,
             preferences_hydrated: false,
             pending_conversation_id: None,
             awaiting_new_conversation: false,
             auto_title_conversations: true,
             auto_title_mode: AutoTitleMode::ActiveModel,
             show_timestamps: true,
+            timestamp_offset: None,
             update_check_status: None,
             update_check_result: None,
             global_quick_ask_shortcut: DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
@@ -1753,12 +2108,17 @@ impl Default for ShaleUiState {
             expanded_sources: HashSet::new(),
             knowledge_rag_enabled: true,
             knowledge_embeddings: shale_core::KnowledgeEmbeddingConfig::default(),
+            web_search: shale_core::WebSearchConfig::default(),
+            web_search_keys: Vec::new(),
             knowledge_folders: Vec::new(),
             message_citations: HashMap::new(),
+            message_citation_conversations: HashMap::new(),
+            message_citation_order: VecDeque::new(),
             copied_message_id: None,
             copied_plain_message_id: None,
             editing_message_id: None,
             composer_attachments: Vec::new(),
+            stashed_composer_draft: None,
             arena_session: None,
             arena_slots: Vec::new(),
             arena_slots_customized: false,
@@ -1774,6 +2134,7 @@ impl Default for ShaleUiState {
             cost_period: CostPeriod::Last30Days,
             monthly_budget_usd: 25.0,
             budget_warning_pct: 80.0,
+            response_header_timeout_secs: shale_core::DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
             confirm_over_budget_send: false,
             context_budget_popover_open: false,
             pending_over_budget_confirm: false,
@@ -1819,6 +2180,20 @@ impl ShaleUiState {
         self.message_text_cache
             .borrow_mut()
             .get_or_insert(conv_id, msg_id, content)
+    }
+
+    /// Returns the word and token counts of message `msg_id` on the active conversation,
+    /// scanning `content` only when it changed since the last call.
+    #[must_use]
+    pub(crate) fn message_text_counts(
+        &self,
+        msg_id: MessageId,
+        content: &str,
+    ) -> MessageTextCounts {
+        let conv_id = self.active_tree.as_ref().map(|t| t.conversation().id);
+        self.message_text_cache
+            .borrow_mut()
+            .counts(conv_id, msg_id, content)
     }
 
     /// Number of times a thread message body `Arc<str>` snapshot was allocated (diagnostic/test metric).
@@ -1964,6 +2339,22 @@ impl ShaleUiState {
         Arc::clone(&self.sidebar_cache.borrow().rows)
     }
 
+    /// Returns why the sidebar lists no conversations, or `None` when it has some to show.
+    ///
+    /// Counts matches rather than display rows: folder rows stay visible while filtering, and
+    /// a match inside a collapsed folder is reachable even though it has no row of its own.
+    #[must_use]
+    pub fn sidebar_empty_state(&self) -> Option<SidebarEmptyState> {
+        if self.conversations.is_empty() {
+            return self
+                .conversations_loaded
+                .then_some(SidebarEmptyState::NoConversations);
+        }
+        self.ensure_sidebar_cache();
+        (self.sidebar_cache.borrow().matched_conversation_count == 0)
+            .then_some(SidebarEmptyState::NoMatches)
+    }
+
     /// Maps a flat keyboard-navigation conversation index to its row index in [`Self::sidebar_display_rows`].
     #[must_use]
     pub fn sidebar_display_row_for_flat_index(&self, flat_index: usize) -> Option<usize> {
@@ -2070,6 +2461,13 @@ impl ShaleUiState {
     pub fn active_history_tokens(&self) -> usize {
         self.ensure_active_path_cache();
         self.active_path_cache.borrow().history_tokens
+    }
+
+    /// Number of times a stream delta had to scan a whole message to start its running token
+    /// estimate (diagnostic/test metric). Stays at one per uninterrupted response.
+    #[must_use]
+    pub fn streaming_token_scans(&self) -> u64 {
+        self.active_path_cache.borrow().streaming_token_scans
     }
 
     /// Marks `conversation_id` as actively compacting and updates [`Self::compaction_in_progress`].
@@ -2316,25 +2714,16 @@ impl ShaleUiState {
             .map_or("New chat", |tree| tree.conversation().title.as_str())
     }
 
-    /// Returns `true` if any message on the active path is currently pending or streaming.
+    /// Returns `true` if a reply is pending or streaming on any branch of the active conversation.
     #[must_use]
     pub fn is_streaming(&self) -> bool {
-        let Some(tree) = self.active_tree.as_ref() else {
-            return false;
-        };
-        self.ensure_active_path_cache();
-        let cache = self.active_path_cache.borrow();
-        cache.nodes.iter().rev().any(|node| {
-            tree.get(node.message_id).is_some_and(|msg| {
-                matches!(
-                    msg.status,
-                    MessageStatus::Pending | MessageStatus::Streaming
-                )
-            })
-        })
+        self.streaming_message_id().is_some()
     }
 
     /// Returns the currently streaming message ID, if any.
+    ///
+    /// Prefers a message on the active path, then falls back to a reply still generating on
+    /// another branch so Stop keeps working after the user navigates away from it.
     #[must_use]
     pub fn streaming_message_id(&self) -> Option<MessageId> {
         let tree = self.active_tree.as_ref()?;
@@ -2353,6 +2742,24 @@ impl ShaleUiState {
                 })
             })
             .map(|node| node.message_id)
+            .or_else(|| {
+                cache.generating_message_id.filter(|&message_id| {
+                    tree.get(message_id)
+                        .is_some_and(|msg| msg.status.is_in_progress())
+                })
+            })
+    }
+
+    /// Returns the reply generating on a branch other than the viewed one, with the active-path
+    /// row whose `< 2/3 >` sibling group leads to it.
+    #[must_use]
+    pub fn generating_branch(&self) -> Option<(usize, &Message)> {
+        let tree = self.active_tree.as_ref()?;
+        self.ensure_active_path_cache();
+        let cache = self.active_path_cache.borrow();
+        let row = cache.generating_branch_row?;
+        let msg = tree.get(cache.generating_message_id?)?;
+        msg.status.is_in_progress().then_some((row, msg))
     }
 
     /// Returns `(conversation_id, message_id, tool_call_id)` for the first pending
@@ -2518,6 +2925,70 @@ impl ShaleUiState {
         self.sync_quick_ask_model();
     }
 
+    /// Returns `true` when a Quick Ask event answers the request this window is waiting on.
+    ///
+    /// Quick Ask events reach every window and request ids repeat across windows, so the
+    /// window id must match too.
+    fn owns_quick_ask_request(&self, window_id: WindowId, request_id: u64) -> bool {
+        window_id == self.window_id && self.quick_ask.active_request_id == Some(request_id)
+    }
+
+    /// Enters Edit & Branch mode for `target_id`, staging its attachments and setting the
+    /// unsent draft (`current_text` plus the staged attachments) aside.
+    ///
+    /// Returns the text to load into the composer, or `None` when the active conversation has
+    /// no such message. Switching targets while already editing keeps the original draft
+    /// stashed, because the composer then holds edit text rather than a draft.
+    #[must_use]
+    pub fn begin_message_edit(
+        &mut self,
+        target_id: MessageId,
+        current_text: &str,
+    ) -> Option<String> {
+        let target = self.active_tree.as_ref()?.get(target_id)?;
+        let content = target.content.clone();
+        let target_attachments = target.attachments.clone();
+        let previous_attachments =
+            std::mem::replace(&mut self.composer_attachments, target_attachments);
+        let previous_url_fetches = std::mem::take(&mut self.pending_url_fetches);
+        if self.editing_message_id.replace(target_id).is_none() {
+            self.stashed_composer_draft = Some(ComposerDraft {
+                text: current_text.to_owned(),
+                attachments: previous_attachments,
+                pending_url_fetches: previous_url_fetches,
+            });
+        }
+        self.reset_composer_transients();
+        Some(content)
+    }
+
+    /// Leaves Edit & Branch mode and puts the stashed attachments back in the composer.
+    ///
+    /// Pages still loading for the edit are forgotten, so they cannot land in the draft later.
+    ///
+    /// Returns the stashed text to load into the composer, or `None` when no edit was active.
+    #[must_use]
+    pub fn end_message_edit(&mut self) -> Option<String> {
+        self.editing_message_id.take()?;
+        let draft = self.stashed_composer_draft.take().unwrap_or_default();
+        self.composer_attachments = draft.attachments;
+        self.pending_url_fetches = draft.pending_url_fetches;
+        self.reset_composer_transients();
+        Some(draft.text)
+    }
+
+    /// Closes composer menus, previews, and confirmations that refer to replaced contents.
+    fn reset_composer_transients(&mut self) {
+        self.slash_menu_open = false;
+        self.slash_menu_selected = 0;
+        self.mention_menu_open = false;
+        self.mention_trigger = None;
+        self.mention_selected = 0;
+        self.knowledge_preview_hits.clear();
+        self.preview_attachment_id = None;
+        self.pending_over_budget_confirm = false;
+    }
+
     /// Applies an incoming [`CoreEvent`] from the background engine.
     pub fn apply_core_event(&mut self, event: CoreEvent) -> CoreEventEffect {
         let mut effect = CoreEventEffect::default();
@@ -2530,6 +3001,7 @@ impl ShaleUiState {
                     self.accept_initial_conversation = false;
                 }
                 self.conversations = conversations;
+                self.conversations_loaded = true;
                 self.folders = folders;
                 self.bump_sidebar_generation();
             }
@@ -2558,7 +3030,9 @@ impl ShaleUiState {
                 self.active_tree = Some(*tree);
                 self.invalidate_message_text_cache();
                 self.rebuild_active_path_cache();
+                self.touch_active_conversation_citations();
                 if switched_conversation {
+                    let _ = self.enforce_message_citations_cap();
                     self.artifact_pane.reset_for_conversation_change();
                 } else {
                     self.reconcile_artifact_pane_for_active_branch();
@@ -2567,7 +3041,17 @@ impl ShaleUiState {
                 let target_row = self.pending_scroll_message_id.take().and_then(|target_id| {
                     self.active_row_index(target_id).map(|ix| (target_id, ix))
                 });
-                self.editing_message_id = None;
+                // Reloads of the same conversation (branch switch, finished turn) keep the edit
+                // alive. Otherwise the edit text must leave the composer together with edit
+                // mode, or the next send would post it as a new turn in the loaded chat.
+                let edit_target_exists = self.editing_message_id.is_some_and(|id| {
+                    self.active_tree
+                        .as_ref()
+                        .is_some_and(|tree| tree.get(id).is_some())
+                });
+                if switched_conversation || !edit_target_exists {
+                    effect.restore_composer_text = self.end_message_edit();
+                }
                 if let Some((target_id, row_ix)) = target_row {
                     self.highlighted_message_id = Some(target_id);
                     effect.scroll_to_row = Some(row_ix);
@@ -2633,6 +3117,7 @@ impl ShaleUiState {
                 self.bump_sidebar_generation();
             }
             CoreEvent::ConversationDeleted { conversation_id } => {
+                self.prune_conversation_citations(conversation_id);
                 self.conversations.retain(|c| c.id != conversation_id);
                 self.bump_sidebar_generation();
                 if self.compacting_conversation_id == Some(conversation_id) {
@@ -2644,6 +3129,7 @@ impl ShaleUiState {
                     .is_some_and(|t| t.conversation().id == conversation_id)
                 {
                     self.active_tree = None;
+                    effect.restore_composer_text = self.end_message_edit();
                     self.invalidate_message_text_cache();
                     self.invalidate_active_path_cache();
                     self.artifact_pane.reset_for_conversation_change();
@@ -2687,37 +3173,40 @@ impl ShaleUiState {
                 let sample = (delta_tokens * 22.0).clamp(18.0, 140.0);
                 self.push_token_rate_sample(sample);
 
-                let mut matched_active = false;
-                let mut token_delta: Option<(usize, usize)> = None;
-                if let Some(tree) = &mut self.active_tree
-                    && tree.conversation().id == conversation_id
-                {
-                    if let Some(msg) = tree.get_mut(message_id) {
-                        let before = estimate_message_tokens(msg);
-                        msg.content.push_str(&text_delta);
-                        if let Some(r_delta) = reasoning_delta {
-                            msg.reasoning
-                                .get_or_insert_with(String::new)
-                                .push_str(&r_delta);
+                if self.active_conversation_id() == Some(conversation_id) {
+                    // Resolve the row first: this refreshes a stale cache from the message
+                    // as it was before the delta, so the delta is never counted twice.
+                    let row_ix = self.active_row_index(message_id);
+                    if let Some(msg) = self
+                        .active_tree
+                        .as_mut()
+                        .and_then(|tree| tree.get_mut(message_id))
+                    {
+                        if row_ix.is_some() {
+                            self.active_path_cache.get_mut().append_stream_delta(
+                                msg,
+                                &text_delta,
+                                reasoning_delta.as_deref(),
+                            );
+                        } else {
+                            append_delta_text(msg, &text_delta, reasoning_delta.as_deref());
                         }
-                        msg.status = MessageStatus::Streaming;
-                        let after = estimate_message_tokens(msg);
-                        token_delta = Some((before, after));
                     }
-                    matched_active = true;
-                }
-                if matched_active && let Some(ix) = self.active_row_index(message_id) {
+                    // Also for replies on another branch, whose cached text would otherwise be
+                    // stale when the user navigates back.
                     if !text_delta.is_empty() {
                         self.mark_message_text_dirty(message_id);
                     }
-                    if let Some((before, after)) = token_delta {
-                        let cache = self.active_path_cache.get_mut();
-                        cache.history_tokens = cache
-                            .history_tokens
-                            .saturating_sub(before)
-                            .saturating_add(after);
+                    let cache = self.active_path_cache.get_mut();
+                    if cache.generating_message_id != Some(message_id)
+                        && let Some(tree) = self.active_tree.as_ref()
+                        && tree.get(message_id).is_some()
+                    {
+                        cache.track_generating_message(tree, message_id);
                     }
-                    effect.remeasure_row = Some(ix);
+                    if let Some(ix) = row_ix {
+                        effect.remeasure_row = Some(ix);
+                    }
                 }
             }
             CoreEvent::StreamFinished {
@@ -2880,23 +3369,25 @@ impl ShaleUiState {
                 }
             }
             CoreEvent::QuickAskDelta {
+                window_id,
                 request_id,
                 text_delta,
                 reasoning_delta: _,
             } => {
-                if self.quick_ask.active_request_id == Some(request_id) {
+                if self.owns_quick_ask_request(window_id, request_id) {
                     self.quick_ask.response.push_str(&text_delta);
                     self.quick_ask.is_streaming = true;
                     self.quick_ask.error = None;
                 }
             }
             CoreEvent::QuickAskCompleted {
+                window_id,
                 request_id,
                 usage,
                 latency,
                 status,
             } => {
-                if self.quick_ask.active_request_id == Some(request_id) {
+                if self.owns_quick_ask_request(window_id, request_id) {
                     self.quick_ask.is_streaming = false;
                     self.quick_ask.active_request_id = None;
                     self.quick_ask.response_status = Some(status.clone());
@@ -2911,8 +3402,12 @@ impl ShaleUiState {
                     }
                 }
             }
-            CoreEvent::QuickAskError { request_id, error } => {
-                if self.quick_ask.active_request_id == Some(request_id) {
+            CoreEvent::QuickAskError {
+                window_id,
+                request_id,
+                error,
+            } => {
+                if self.owns_quick_ask_request(window_id, request_id) {
                     self.quick_ask.is_streaming = false;
                     self.quick_ask.active_request_id = None;
                     self.quick_ask.response_status = Some(MessageStatus::Error(error.clone()));
@@ -2925,16 +3420,8 @@ impl ShaleUiState {
             CoreEvent::ToolApprovalRequested {
                 conversation_id,
                 message_id,
-                mut tool_call,
+                tool_call,
             } => {
-                let auto_allow = self
-                    .always_allow_tools
-                    .contains(&tool_call.scoped_tool_key());
-                if auto_allow {
-                    tool_call.approval = shale_core::ToolApprovalState::Approved;
-                    effect.auto_approve_tool_call =
-                        Some((conversation_id, message_id, tool_call.id));
-                }
                 let mut matched_active = false;
                 if let Some(tree) = &mut self.active_tree
                     && tree.conversation().id == conversation_id
@@ -2975,15 +3462,50 @@ impl ShaleUiState {
             CoreEvent::McpServersUpdated { servers, tools } => {
                 self.mcp_servers = servers;
                 self.mcp_tools = tools;
+                // An open edit form may show a server that this changed or removed.
+                effect.sync_secret_store_placeholders = true;
             }
             CoreEvent::SearchResults {
+                window_id,
+                request_seq,
                 query,
                 hits,
                 elapsed_ms,
             } => {
+                if window_id != self.window_id
+                    || request_seq < self.search_request_seq
+                    || request_seq < self.last_applied_search_seq
+                {
+                    return effect;
+                }
+                let selected = std::mem::take(&mut self.search_is_repeat)
+                    .then(|| self.filtered_search_hits())
+                    .and_then(|shown| Some(shown.get(self.global_search_selected)?.message_id));
+                self.last_applied_search_seq = request_seq;
                 self.search_query = query;
                 self.search_hits = hits;
                 self.search_elapsed_ms = elapsed_ms;
+                self.search_results_incomplete =
+                    self.search_index_status != SearchIndexStatus::Ready;
+                if let Some(selected) = selected {
+                    self.global_search_selected = self
+                        .filtered_search_hits()
+                        .iter()
+                        .position(|hit| hit.message_id == selected)
+                        .unwrap_or(0);
+                }
+            }
+            CoreEvent::SearchIndexStatusChanged { status } => {
+                self.search_index_status = status;
+                if status != SearchIndexStatus::Ready {
+                    self.search_results_incomplete = true;
+                } else if self.search_results_incomplete {
+                    if self.search_query.trim().is_empty() {
+                        self.search_results_incomplete = false;
+                    } else {
+                        effect.repeat_global_search = true;
+                    }
+                }
             }
             CoreEvent::ModelsUpdated {
                 provider_id,
@@ -3057,6 +3579,7 @@ impl ShaleUiState {
                 self.always_visible_focus_rings = preferences.always_visible_focus_rings;
                 self.monthly_budget_usd = preferences.monthly_budget_usd;
                 self.budget_warning_pct = preferences.budget_warning_pct;
+                self.response_header_timeout_secs = preferences.response_header_timeout_secs;
                 self.confirm_over_budget_send = preferences.confirm_over_budget_send;
                 self.auto_title_mode = preferences.auto_title_mode;
                 self.auto_title_conversations = preferences.auto_title_mode != AutoTitleMode::Off;
@@ -3066,6 +3589,7 @@ impl ShaleUiState {
                 self.global_hotkey_status.shortcut =
                     format_global_shortcut_display(&self.global_quick_ask_shortcut);
                 self.knowledge_embeddings = preferences.knowledge_embeddings;
+                self.web_search = preferences.web_search;
                 self.always_allow_tools = preferences
                     .always_allow_tools
                     .into_iter()
@@ -3085,7 +3609,11 @@ impl ShaleUiState {
                 effect.sync_send_mode = Some(self.send_mode);
                 effect.sync_monthly_budget = Some(self.monthly_budget_usd);
                 effect.sync_knowledge_embeddings = true;
+                effect.sync_web_search = true;
                 effect.sync_model_params = true;
+            }
+            CoreEvent::WebSearchKeysUpdated { configured } => {
+                self.web_search_keys = configured;
             }
             CoreEvent::KnowledgeFoldersUpdated { folders } => {
                 self.knowledge_folders = folders
@@ -3129,19 +3657,28 @@ impl ShaleUiState {
                     .into_iter()
                     .map(|c| KnowledgeCitation {
                         index: c.citation_index,
+                        folder_name: c.folder_name,
                         path: c.relative_path,
-                        line: c.start_line,
+                        start_line: c.start_line,
+                        end_line: c.end_line,
                         excerpt: c.excerpt,
+                        url: c.url,
                     })
                     .collect();
-                self.message_citations.insert(message_id, mapped);
+                let evicted_active =
+                    self.insert_message_citations(conversation_id, message_id, mapped);
                 if self
                     .active_tree
                     .as_ref()
                     .is_some_and(|tree| tree.conversation().id == conversation_id)
                     && let Some(ix) = self.active_row_index(message_id)
                 {
-                    effect.remeasure_row = Some(ix);
+                    effect.push_remeasure_row(ix);
+                }
+                for evicted_id in evicted_active {
+                    if let Some(evicted_ix) = self.active_row_index(evicted_id) {
+                        effect.push_remeasure_row(evicted_ix);
+                    }
                 }
             }
             CoreEvent::KnowledgePreviewResults { query, hits } => {
@@ -3158,20 +3695,44 @@ impl ShaleUiState {
                 }
             }
             CoreEvent::IndexedFilesLoaded { files } => {
+                self.indexed_file_match_keys = files
+                    .iter()
+                    .map(|file| IndexedFileMatchKeys {
+                        relative_path: fold_for_match(&file.relative_path),
+                        folder_name: fold_for_match(&file.folder_name),
+                    })
+                    .collect();
                 self.indexed_files = files;
             }
             CoreEvent::ContextAttachmentReady {
                 attachment,
                 source_url,
             } => {
-                if let Some(url) = source_url {
-                    self.pending_url_fetches.retain(|u| u != &url);
+                // A page belongs to the composer contents that asked for it, which Edit & Branch
+                // may have set aside or discarded while the page was loading.
+                match source_url {
+                    Some(url) => {
+                        if let Some(draft) = self
+                            .stashed_composer_draft
+                            .as_mut()
+                            .filter(|draft| draft.pending_url_fetches.contains(&url))
+                        {
+                            draft.pending_url_fetches.retain(|u| u != &url);
+                            draft.attachments.push(attachment);
+                        } else if self.pending_url_fetches.contains(&url) {
+                            self.pending_url_fetches.retain(|u| u != &url);
+                            self.composer_attachments.push(attachment);
+                        }
+                    }
+                    None => self.composer_attachments.push(attachment),
                 }
-                self.composer_attachments.push(attachment);
             }
             CoreEvent::ContextAttachmentFailed { source_url, .. } => {
                 if let Some(url) = source_url {
                     self.pending_url_fetches.retain(|u| u != &url);
+                    if let Some(draft) = self.stashed_composer_draft.as_mut() {
+                        draft.pending_url_fetches.retain(|u| u != &url);
+                    }
                 }
             }
             CoreEvent::UpdateCheckCompleted { status } => {
@@ -3216,6 +3777,13 @@ impl ShaleUiState {
                     Some((source_app, mcp_servers_imported, providers_imported));
             }
             CoreEvent::ImportCompleted { summary } => {
+                // The engine follows only the newest selection, so a reload must not
+                // replace a chat that was just clicked or is being created.
+                let creating = self.awaiting_new_conversation || self.pending_send.is_some();
+                effect.reload_conversation = self
+                    .pending_conversation_id
+                    .or_else(|| self.active_tree.as_ref().map(|t| t.conversation().id))
+                    .filter(|id| !creating && summary.merged_conversations.contains(id));
                 self.last_import_summary = Some(summary);
             }
             CoreEvent::CostSummaryUpdated {
@@ -3245,6 +3813,9 @@ impl ShaleUiState {
                 }
             }
             CoreEvent::SecretStoreStatusChanged { volatile, .. } => {
+                if self.secret_store_volatile != volatile {
+                    effect.sync_secret_store_placeholders = true;
+                }
                 self.secret_store_volatile = volatile;
             }
             CoreEvent::BudgetThresholdCrossed {
@@ -3295,12 +3866,204 @@ impl ShaleUiState {
                     && let Some(key) = self.find_refresh_models_toast_key_by_name(provider_name)
                 {
                     self.resolve_keyed_notification(&key, level, title, message);
+                } else if level == NotificationLevel::Info && is_import_progress_title(&title) {
+                    self.show_import_progress(title, message);
                 } else {
-                    self.push_notification(level, title, message);
+                    // The result of an import takes the place of its progress toast.
+                    if !is_import_result_title(&title)
+                        || !self.resolve_keyed_notification(
+                            IMPORT_PROGRESS_TOAST_KEY,
+                            level,
+                            title.as_str(),
+                            message.as_str(),
+                        )
+                    {
+                        self.push_notification(level, title, message);
+                    }
                 }
             }
         }
         effect
+    }
+
+    fn is_active_conversation_citation(&self, message_id: MessageId) -> bool {
+        let Some(tree) = self.active_tree.as_ref() else {
+            return false;
+        };
+        let active_conv_id = tree.conversation().id;
+        self.message_citation_conversations
+            .get(&message_id)
+            .is_some_and(|&conv_id| conv_id == active_conv_id)
+            || tree.get(message_id).is_some()
+    }
+
+    fn remove_message_citation(&mut self, message_id: MessageId) {
+        self.message_citations.remove(&message_id);
+        self.message_citation_conversations.remove(&message_id);
+        self.expanded_sources.remove(&message_id);
+    }
+
+    /// Inserts or replaces RAG citations for `message_id` under `conversation_id`, refreshes
+    /// its recency order, and enforces [`MAX_CACHED_MESSAGE_CITATIONS`] while preserving
+    /// active-conversation citations ahead of inactive ones.
+    ///
+    /// Returns any message IDs belonging to the active conversation that were evicted to
+    /// enforce the cache bound, so callers can invalidate their cached virtual-list heights.
+    pub fn insert_message_citations(
+        &mut self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        citations: Vec<KnowledgeCitation>,
+    ) -> Vec<MessageId> {
+        self.message_citation_order.retain(|&id| id != message_id);
+        if citations.is_empty() {
+            self.remove_message_citation(message_id);
+            return Vec::new();
+        }
+        self.message_citations.insert(message_id, citations);
+        self.message_citation_conversations
+            .insert(message_id, conversation_id);
+        self.message_citation_order.push_back(message_id);
+        self.enforce_message_citations_cap()
+    }
+
+    /// Prunes all cached citations associated with `conversation_id`, covering both tracked
+    /// entries from any conversation and any untracked entries present in the active tree.
+    fn prune_conversation_citations(&mut self, conversation_id: ConversationId) {
+        let mut to_remove: Vec<MessageId> = self
+            .message_citation_conversations
+            .iter()
+            .filter_map(|(&msg_id, &conv_id)| (conv_id == conversation_id).then_some(msg_id))
+            .collect();
+
+        if let Some(tree) = self.active_tree.as_ref()
+            && tree.conversation().id == conversation_id
+        {
+            for msg in tree.all_messages() {
+                if self.message_citations.contains_key(&msg.id) {
+                    to_remove.push(msg.id);
+                }
+            }
+        }
+
+        if to_remove.is_empty() {
+            return;
+        }
+
+        let remove_set: HashSet<MessageId> = to_remove.into_iter().collect();
+        for msg_id in &remove_set {
+            self.remove_message_citation(*msg_id);
+        }
+        self.message_citation_order
+            .retain(|id| !remove_set.contains(id));
+    }
+
+    /// Promotes cached citations belonging to the active conversation to the most-recent end
+    /// of the eviction queue so revisiting a thread refreshes its recency.
+    fn touch_active_conversation_citations(&mut self) {
+        let Some(tree) = self.active_tree.as_ref() else {
+            return;
+        };
+        let active_conv_id = tree.conversation().id;
+
+        let mut untracked_active = Vec::new();
+        for msg in tree.all_messages() {
+            if self.message_citations.contains_key(&msg.id)
+                && !self.message_citation_conversations.contains_key(&msg.id)
+            {
+                untracked_active.push(msg.id);
+            }
+        }
+        for msg_id in untracked_active {
+            self.message_citation_conversations
+                .insert(msg_id, active_conv_id);
+            if !self.message_citation_order.contains(&msg_id) {
+                self.message_citation_order.push_back(msg_id);
+            }
+        }
+
+        let mut inactive = VecDeque::with_capacity(self.message_citation_order.len());
+        let mut active = Vec::new();
+        while let Some(msg_id) = self.message_citation_order.pop_front() {
+            if !self.message_citations.contains_key(&msg_id) {
+                self.message_citation_conversations.remove(&msg_id);
+                continue;
+            }
+            if self.is_active_conversation_citation(msg_id) {
+                active.push(msg_id);
+            } else {
+                inactive.push_back(msg_id);
+            }
+        }
+        for msg_id in active {
+            inactive.push_back(msg_id);
+        }
+        self.message_citation_order = inactive;
+    }
+
+    /// Enforces [`MAX_CACHED_MESSAGE_CITATIONS`] by evicting least-recently-used inactive
+    /// conversation citations first, and only evicting oldest active-conversation citations
+    /// if the active conversation alone exceeds the cap.
+    ///
+    /// Returns any evicted message IDs that belonged to the active conversation so callers
+    /// can invalidate their cached timeline row heights.
+    fn enforce_message_citations_cap(&mut self) -> Vec<MessageId> {
+        self.message_citation_order
+            .retain(|id| self.message_citations.contains_key(id));
+        self.message_citation_conversations
+            .retain(|id, _| self.message_citations.contains_key(id));
+
+        if self.message_citations.len() <= MAX_CACHED_MESSAGE_CITATIONS {
+            return Vec::new();
+        }
+
+        // Pass 1: evict oldest tracked entries belonging to inactive conversations.
+        let mut retained = VecDeque::with_capacity(self.message_citation_order.len());
+        while let Some(msg_id) = self.message_citation_order.pop_front() {
+            if self.message_citations.len() > MAX_CACHED_MESSAGE_CITATIONS
+                && !self.is_active_conversation_citation(msg_id)
+            {
+                self.remove_message_citation(msg_id);
+            } else {
+                retained.push_back(msg_id);
+            }
+        }
+        self.message_citation_order = retained;
+
+        // Pass 1b: evict any untracked inactive entries inserted directly into `message_citations`.
+        if self.message_citations.len() > MAX_CACHED_MESSAGE_CITATIONS {
+            let tracked: HashSet<MessageId> = self.message_citation_order.iter().copied().collect();
+            let excess = self.message_citations.len() - MAX_CACHED_MESSAGE_CITATIONS;
+            let untracked_inactive: Vec<MessageId> = self
+                .message_citations
+                .keys()
+                .copied()
+                .filter(|id| !tracked.contains(id) && !self.is_active_conversation_citation(*id))
+                .take(excess)
+                .collect();
+            for msg_id in untracked_inactive {
+                self.remove_message_citation(msg_id);
+            }
+        }
+
+        // Pass 2: strict bound — if the active conversation alone exceeds the cap, evict its
+        // oldest entries so memory never grows unboundedly.
+        let mut evicted_active = Vec::new();
+        while self.message_citations.len() > MAX_CACHED_MESSAGE_CITATIONS {
+            let Some(evicted_id) = self
+                .message_citation_order
+                .pop_front()
+                .or_else(|| self.message_citations.keys().next().copied())
+            else {
+                break;
+            };
+            let was_active = self.is_active_conversation_citation(evicted_id);
+            self.remove_message_citation(evicted_id);
+            if was_active {
+                evicted_active.push(evicted_id);
+            }
+        }
+        evicted_active
     }
 
     /// Records a token-rate sample for the live streaming sparkline (max 40 samples).
@@ -3338,9 +4101,7 @@ impl ShaleUiState {
             self.notifications.push(existing);
             return;
         }
-        while self.notifications.len() >= 3 {
-            self.notifications.remove(0);
-        }
+        self.make_room_for_notification();
         let id = self.next_toast_id;
         self.next_toast_id = self.next_toast_id.saturating_add(1);
         self.notifications.push(ToastMessage {
@@ -3353,6 +4114,74 @@ impl ShaleUiState {
             remaining_ms: duration,
             paused: false,
         });
+    }
+
+    /// Shows the running totals of an import in one toast that is updated in place.
+    ///
+    /// Progress is less important than anything else on screen, so it never pushes out a
+    /// warning or an error: when only those are visible, it is not shown.
+    fn show_import_progress(&mut self, title: String, message: String) {
+        if let Some(toast) = self
+            .notifications
+            .iter_mut()
+            .find(|t| t.key.as_deref() == Some(IMPORT_PROGRESS_TOAST_KEY))
+        {
+            toast.title = title;
+            toast.message = message;
+            toast.remaining_ms = Some(TOAST_PROGRESS_DURATION_MS);
+            return;
+        }
+        if self.notifications.len() >= 3 {
+            let Some(replaceable) = self.notifications.iter().position(|t| {
+                t.key.is_none()
+                    && matches!(
+                        t.level,
+                        NotificationLevel::Info | NotificationLevel::Success
+                    )
+            }) else {
+                return;
+            };
+            self.notifications.remove(replaceable);
+        }
+        self.upsert_keyed_notification(
+            IMPORT_PROGRESS_TOAST_KEY,
+            NotificationLevel::Info,
+            title,
+            message,
+            Some(TOAST_PROGRESS_DURATION_MS),
+        );
+    }
+
+    /// Drops the oldest toasts above the stack limit. Toasts without a timer stay,
+    /// because only the user may dismiss them.
+    fn make_room_for_notification(&mut self) {
+        while self.notifications.len() >= 3
+            && let Some(oldest) = self
+                .notifications
+                .iter()
+                .position(|toast| toast.remaining_ms.is_some())
+        {
+            self.notifications.remove(oldest);
+        }
+    }
+
+    /// Shows a startup notice that stays until the user dismisses it.
+    ///
+    /// With an `acknowledge_id`, dismissing it also yields a command that records
+    /// the notice as dealt with (see [`Self::dismiss_notification`]).
+    pub fn push_startup_notice(
+        &mut self,
+        acknowledge_id: Option<&str>,
+        level: NotificationLevel,
+        title: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        let title = title.into();
+        let key = match acknowledge_id {
+            Some(id) => format!("{ACKNOWLEDGED_NOTICE_KEY_PREFIX}{id}"),
+            None => format!("startup-notice:{title}"),
+        };
+        self.upsert_keyed_notification(key, level, title, message, None);
     }
 
     /// Inserts or replaces a keyed progress notification toast in place.
@@ -3382,9 +4211,7 @@ impl ShaleUiState {
             self.notifications.push(existing);
             return;
         }
-        while self.notifications.len() >= 3 {
-            self.notifications.remove(0);
-        }
+        self.make_room_for_notification();
         let id = self.next_toast_id;
         self.next_toast_id = self.next_toast_id.saturating_add(1);
         self.notifications.push(ToastMessage {
@@ -3526,8 +4353,17 @@ impl ShaleUiState {
     }
 
     /// Dismisses a single toast notification by its monotonic identifier.
-    pub fn dismiss_notification(&mut self, id: u64) {
-        self.notifications.retain(|t| t.id != id);
+    ///
+    /// Returns the command that records the dismissal, if the notice asks for one.
+    #[must_use]
+    pub fn dismiss_notification(&mut self, id: u64) -> Option<AppCommand> {
+        let index = self.notifications.iter().position(|t| t.id == id)?;
+        let toast = self.notifications.remove(index);
+        let id = toast
+            .key?
+            .strip_prefix(ACKNOWLEDGED_NOTICE_KEY_PREFIX)?
+            .to_owned();
+        Some(AppCommand::AcknowledgeStartupNotice { id })
     }
 
     /// Returns conversation IDs in exact sidebar display order (Pinned -> open Folders -> Today -> Yesterday -> Earlier).
@@ -3535,6 +4371,54 @@ impl ShaleUiState {
     pub fn visible_sidebar_conversation_ids(&self) -> Vec<ConversationId> {
         self.ensure_sidebar_cache();
         self.sidebar_cache.borrow().visible_conversation_ids.clone()
+    }
+
+    /// Advances this window's monotonic Global Search sequence, records the active
+    /// query locally, and returns a window-scoped [`AppCommand::SearchConversations`].
+    #[must_use]
+    pub fn begin_global_search(&mut self, query: String, limit: usize) -> AppCommand {
+        let request_seq = self.search_request_seq.saturating_add(1);
+        self.search_request_seq = request_seq;
+        self.search_query = query.clone();
+        self.global_search_selected = 0;
+        self.search_is_repeat = false;
+        AppCommand::SearchConversations {
+            window_id: self.window_id,
+            request_seq,
+            query,
+            limit,
+        }
+    }
+
+    /// Searches for the current query again, keeping the selected hit.
+    #[must_use]
+    pub fn repeat_global_search(&mut self, limit: usize) -> AppCommand {
+        let selected = self.global_search_selected;
+        // A new query still on its way has no answer yet whose selection could be kept.
+        let is_repeat =
+            self.search_is_repeat || self.last_applied_search_seq == self.search_request_seq;
+        let command = self.begin_global_search(self.search_query.clone(), limit);
+        self.global_search_selected = selected;
+        self.search_is_repeat = is_repeat;
+        command
+    }
+
+    /// Text that tells the user why Global Search can miss messages, if it can.
+    #[must_use]
+    pub fn search_incomplete_notice(&self) -> Option<String> {
+        if !self.search_results_incomplete {
+            return None;
+        }
+        Some(match self.search_index_status {
+            SearchIndexStatus::Updating { percent } => format!(
+                "Preparing older messages for search ({percent}% done). Results may be incomplete."
+            ),
+            SearchIndexStatus::Paused => "Some older messages are not prepared for search yet, \
+                 so results may be incomplete. Shale continues the next time it starts."
+                .to_owned(),
+            // The repeated search has not answered yet.
+            SearchIndexStatus::Ready => "These results may be missing older messages.".to_owned(),
+        })
     }
 
     /// Returns global search hits filtered by active role and `Has Code` chips.
@@ -3697,39 +4581,28 @@ impl ShaleUiState {
         let Some(trigger) = self.mention_trigger.as_ref() else {
             return Vec::new();
         };
-        let filter_lower = trigger.filter.trim().to_ascii_lowercase();
+        let filter_key = fold_for_match(trigger.filter.trim());
 
         match trigger.category {
             None => {
                 let mut entries: Vec<MentionEntry> = MentionCategory::ALL
                     .into_iter()
                     .filter(|cat| {
-                        filter_lower.is_empty()
-                            || cat.keyword().contains(&filter_lower)
-                            || cat
-                                .description()
-                                .to_ascii_lowercase()
-                                .contains(&filter_lower)
+                        filter_key.is_empty()
+                            || cat.keyword().contains(&filter_key)
+                            || cat.description().to_ascii_lowercase().contains(&filter_key)
                     })
                     .map(MentionEntry::SelectCategory)
                     .collect();
 
-                if !filter_lower.is_empty() {
-                    for file in self
-                        .indexed_files
-                        .iter()
-                        .filter(|f| {
-                            f.relative_path.to_ascii_lowercase().contains(&filter_lower)
-                                || f.folder_name.to_ascii_lowercase().contains(&filter_lower)
-                        })
-                        .take(6)
-                    {
+                if !filter_key.is_empty() {
+                    for file in self.indexed_files_matching(&filter_key).take(6) {
                         entries.push(MentionEntry::AttachIndexedFile(file.clone()));
                     }
                     for folder in self
                         .knowledge_folders
                         .iter()
-                        .filter(|f| f.name.to_ascii_lowercase().contains(&filter_lower))
+                        .filter(|f| fold_for_match(&f.name).contains(&filter_key))
                         .take(4)
                     {
                         entries.push(MentionEntry::AttachKnowledgeFolder {
@@ -3744,13 +4617,7 @@ impl ShaleUiState {
             }
             Some(MentionCategory::File) => {
                 let mut entries: Vec<MentionEntry> = self
-                    .indexed_files
-                    .iter()
-                    .filter(|f| {
-                        filter_lower.is_empty()
-                            || f.relative_path.to_ascii_lowercase().contains(&filter_lower)
-                            || f.folder_name.to_ascii_lowercase().contains(&filter_lower)
-                    })
+                    .indexed_files_matching(&filter_key)
                     .take(8)
                     .cloned()
                     .map(MentionEntry::AttachIndexedFile)
@@ -3763,9 +4630,9 @@ impl ShaleUiState {
                     .knowledge_folders
                     .iter()
                     .filter(|f| {
-                        filter_lower.is_empty()
-                            || f.name.to_ascii_lowercase().contains(&filter_lower)
-                            || f.path.to_ascii_lowercase().contains(&filter_lower)
+                        filter_key.is_empty()
+                            || fold_for_match(&f.name).contains(&filter_key)
+                            || fold_for_match(&f.path).contains(&filter_key)
                     })
                     .take(8)
                     .map(|f| MentionEntry::AttachKnowledgeFolder {
@@ -3797,6 +4664,21 @@ impl ShaleUiState {
                 vec![MentionEntry::FetchUrl(url)]
             }
         }
+    }
+
+    /// Iterates indexed files whose relative path or folder name contains `filter_key`,
+    /// which must already be folded with [`fold_for_match`]. An empty key matches every file.
+    fn indexed_files_matching<'a>(
+        &'a self,
+        filter_key: &'a str,
+    ) -> impl Iterator<Item = &'a IndexedFileEntry> {
+        self.indexed_files
+            .iter()
+            .zip(&self.indexed_file_match_keys)
+            .filter(move |(_, keys)| {
+                keys.relative_path.contains(filter_key) || keys.folder_name.contains(filter_key)
+            })
+            .map(|(file, _)| file)
     }
 
     /// Cycles the model assigned to an Arena column through the loaded model catalog.
@@ -3910,13 +4792,17 @@ impl ShaleUiState {
             always_visible_focus_rings: self.always_visible_focus_rings,
             monthly_budget_usd: self.monthly_budget_usd,
             budget_warning_pct: self.budget_warning_pct,
+            response_header_timeout_secs: self.response_header_timeout_secs,
             confirm_over_budget_send: self.confirm_over_budget_send,
             auto_title_mode: self.auto_title_mode,
             knowledge_rag_enabled: self.knowledge_rag_enabled,
             global_quick_ask_shortcut: self.global_quick_ask_shortcut.clone(),
             keep_in_tray: self.keep_in_tray,
             knowledge_embeddings: self.knowledge_embeddings.clone(),
+            web_search: self.web_search.clone(),
             always_allow_tools: always_allow,
+            // Owned by the engine, which fills in its own copy when saving.
+            always_allow_schema_fingerprints: BTreeMap::new(),
             active_provider_id: self.active_provider_id,
             active_provider: self.active_provider,
             active_model_id: self.active_model_id.clone(),
@@ -4009,7 +4895,14 @@ impl ShaleUiState {
         if self.configured_provider_ids.contains(&cfg.id) {
             return true;
         }
-        cfg.kind != ProviderKind::OpenAiCompatible && self.configured_keys.contains(&cfg.kind)
+        // `configured_keys` is per kind, so it says nothing about a provider with a key of its own.
+        Self::uses_default_key_slot(cfg) && self.configured_keys.contains(&cfg.kind)
+    }
+
+    /// Whether the key of `cfg` is the one that stands for its whole [`ProviderKind`].
+    pub(crate) fn uses_default_key_slot(cfg: &ProviderConfig) -> bool {
+        cfg.kind != ProviderKind::OpenAiCompatible
+            && cfg.keychain_account == cfg.kind.default_keychain_account()
     }
 
     /// Returns `true` when an `OpenAiCompatible` provider has a non-empty endpoint `base_url`
@@ -4896,6 +5789,151 @@ impl ShaleUiState {
             "Not configured".to_owned()
         }
     }
+
+    /// Subtitle displayed under the empty chat welcome hero.
+    #[must_use]
+    pub fn empty_state_description(&self) -> &'static str {
+        if self.secret_store_volatile {
+            concat!(
+                "Local-first. Any model. OS keychain unavailable — keys you enter now stay in memory for this session only (cleared on restart). ",
+                late_keychain_note!()
+            )
+        } else {
+            "Local-first. Any model. Your keys stay in the OS keychain."
+        }
+    }
+
+    /// Subtitle displayed under the `Settings → Providers` page heading.
+    #[must_use]
+    pub fn providers_settings_subtitle(&self) -> &'static str {
+        if self.secret_store_volatile {
+            concat!(
+                "OS keychain is unavailable — API keys you enter now are held in volatile memory for this session only (cleared on restart) and are never stored in the database. A key saved in the keychain earlier cannot be read right now, so its provider may show \"Not configured\". ",
+                late_keychain_note!()
+            )
+        } else {
+            "API keys live exclusively in your OS keychain and are never stored in the database."
+        }
+    }
+
+    /// Compact storage badge shown beside the API key label on each cloud provider card.
+    #[must_use]
+    pub fn provider_key_storage_label(&self) -> &'static str {
+        if self.secret_store_volatile {
+            "Session only (volatile memory)"
+        } else {
+            "Stored in OS Keychain"
+        }
+    }
+
+    /// Placeholder text shown in empty provider API key inputs.
+    #[must_use]
+    pub fn provider_api_key_placeholder(&self) -> &'static str {
+        if self.secret_store_volatile {
+            "Enter API key (session only — cleared on restart)"
+        } else {
+            "Enter API key (stored in OS keychain)"
+        }
+    }
+
+    /// Help text shown below MCP secret key/value rows in `Settings → MCP Servers`.
+    ///
+    /// While the keychain is unavailable, a secret saved there earlier cannot be
+    /// read, but it still exists and a blank value keeps it.
+    #[must_use]
+    pub fn mcp_secrets_help(&self, form: McpSecretsForm) -> &'static str {
+        match (self.secret_store_volatile, form) {
+            (true, McpSecretsForm::Add) => {
+                concat!(
+                    "OS keychain is unavailable. Values are masked and kept in volatile memory for this session only (cleared on restart); never written to SQLite. ",
+                    late_keychain_note!()
+                )
+            }
+            (true, McpSecretsForm::Edit) => {
+                concat!(
+                    "OS keychain is unavailable. Values you enter now are masked and kept in volatile memory for this session only (cleared on restart); never written to SQLite. A blank value keeps any secret already saved for that key, including one in the OS keychain that Shale cannot read right now. Removing a row cannot delete a secret from the OS keychain while it is unavailable. ",
+                    late_keychain_note!()
+                )
+            }
+            (true, McpSecretsForm::EditOtherTransport) => {
+                concat!(
+                    "Secrets saved for the previous transport are not carried over: enter each value again. OS keychain is unavailable. Values you enter now are masked and kept in volatile memory for this session only (cleared on restart); never written to SQLite. Switching the transport cannot delete a secret from the OS keychain while it is unavailable. ",
+                    late_keychain_note!()
+                )
+            }
+            (false, McpSecretsForm::Add) => {
+                "Values are masked and stored in the OS keychain; never written to SQLite."
+            }
+            (false, McpSecretsForm::Edit) => {
+                "Values are masked and stored in the OS keychain; never written to SQLite. A blank value keeps any secret already saved for that key; remove a row to delete it."
+            }
+            (false, McpSecretsForm::EditOtherTransport) => {
+                "Secrets saved for the previous transport are not carried over and are deleted when you save: enter each value again. Values are masked and stored in the OS keychain; never written to SQLite."
+            }
+        }
+    }
+
+    /// Placeholder text shown in MCP masked secret value inputs.
+    #[must_use]
+    pub fn mcp_secret_value_placeholder(&self, blank: McpBlankValue) -> &'static str {
+        match (self.secret_store_volatile, blank) {
+            (true, McpBlankValue::New) => "Secret value (masked, session only)",
+            (false, McpBlankValue::New) => "Secret value (masked)",
+            (true, McpBlankValue::KeepsSaved) => "Leave blank to keep saved secret",
+            (false, McpBlankValue::KeepsSaved) => "Leave blank to keep existing secret",
+            (_, McpBlankValue::NotCarriedOver) => "Enter this value again",
+        }
+    }
+
+    /// Description text shown on the external MCP config import card in `Settings → MCP Servers`.
+    #[must_use]
+    pub fn mcp_import_description(&self) -> &'static str {
+        if self.secret_store_volatile {
+            concat!(
+                "Import existing MCP server definitions in one click. OS keychain is unavailable — extracted API keys and env secrets are kept in volatile memory for this session only (cleared on restart). A key for a provider that Shale already has is not imported while the keychain is unavailable. ",
+                late_keychain_note!()
+            )
+        } else {
+            "Import existing MCP server definitions in one click. Extracted API keys and env secrets are isolated in the OS keychain."
+        }
+    }
+
+    /// Description text shown on the external IDE/app config import card in `Settings → Data & Portability`.
+    #[must_use]
+    pub fn data_external_config_description(&self) -> &'static str {
+        if self.secret_store_volatile {
+            concat!(
+                "Import MCP servers and provider definitions from existing AI tools. OS keychain is unavailable — extracted secrets stay in volatile memory for this session only (cleared on restart). A key for a provider that Shale already has is not imported while the keychain is unavailable. ",
+                late_keychain_note!()
+            )
+        } else {
+            "Import MCP servers and provider definitions from existing AI tools. Extracted secrets are stored in the OS keychain."
+        }
+    }
+}
+
+/// What the MCP add/edit form does with the secrets it shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpSecretsForm {
+    /// Adds a new server.
+    Add,
+    /// Edits a server without changing between Stdio and HTTP.
+    Edit,
+    /// Edits a server and changes between Stdio and HTTP. Environment variables
+    /// and headers are stored separately, so no saved value is kept.
+    EditOtherTransport,
+}
+
+/// What saving a blank value in an MCP secret row means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpBlankValue {
+    /// The row was added in this form, so there is nothing to keep.
+    New,
+    /// The secret already saved for that key is kept.
+    KeepsSaved,
+    /// The row came from a saved server, but its secret will not be kept, because
+    /// the transport or the name of the row was changed.
+    NotCarriedOver,
 }
 
 /// Formats a model count with grammatically exact singular/plural wording
@@ -4969,26 +6007,9 @@ pub fn sanitized_export_filename(title: &str, format: ExportFormat) -> String {
         ExportFormat::Markdown => "md",
         ExportFormat::Json => "json",
     };
-    let mut slug = String::with_capacity(64);
-    let mut last_dash = false;
-    for ch in title.trim().chars() {
-        if slug.len() >= 56 {
-            break;
-        }
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-            last_dash = false;
-        } else if (ch == '-' || ch == '_' || ch.is_whitespace()) && !slug.is_empty() && !last_dash {
-            slug.push('-');
-            last_dash = true;
-        }
-    }
-    let trimmed = slug.trim_matches('-');
-    let stem = if trimmed.is_empty() || trimmed == "conversation" {
-        "shale-thread"
-    } else {
-        trimmed
-    };
+    let stem = shale_core::export_filename_stem(title)
+        .filter(|stem| stem != "conversation")
+        .unwrap_or_else(|| "shale-thread".to_owned());
     format!("{stem}.{ext}")
 }
 
@@ -5232,6 +6253,18 @@ pub fn short_preset_label(name: &str) -> String {
 }
 
 impl ShaleUiState {
+    /// Formats a UTC message timestamp as `HH:MM` for display in message headers.
+    ///
+    /// Uses [`Self::timestamp_offset`] when explicitly configured; otherwise converts
+    /// the stored UTC timestamp into the system's local timezone without mutating it.
+    #[must_use]
+    pub fn format_message_timestamp(&self, ts: DateTime<Utc>) -> String {
+        match self.timestamp_offset {
+            Some(offset) => format_message_timestamp_in(ts, &offset),
+            None => format_message_timestamp_local(ts),
+        }
+    }
+
     /// Filters both saved [`PromptTemplate`]s (sorted by fuzzy relevance & `use_count`)
     /// and built-in slash action commands (`/fork`, `/arena`, `/system`, `/export`, `/theme`, `/clear`).
     ///
@@ -5416,17 +6449,82 @@ fn normalize_endpoint_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
-/// Counts whitespace-delimited words in a message body.
+/// Counts words in a message body.
+///
+/// Words are whitespace-delimited, except that each Han, Kana, Bopomofo, Hangul, and Thai
+/// character counts as one word, because most of those scripts put no spaces between words.
 #[must_use]
 pub fn word_count(text: &str) -> usize {
-    text.split_whitespace().count()
+    text.split_whitespace().map(words_in_token).sum()
 }
 
-/// Normalizes Greek final sigma (`'ς'`, U+03C2) to standard lowercase sigma (`'σ'`, U+03C3)
-/// so `"ΟΔΟΣ"`, `"οδος"`, and `"οδοσ"` all match each other under per-character lowercasing.
-#[inline]
-fn normalize_lowercase_char(c: char) -> char {
-    if c == 'ς' { 'σ' } else { c }
+/// Counts the words in one whitespace-delimited `token`.
+///
+/// A token without per-character scripts is one word, whatever its punctuation. In a mixed
+/// token such as `"Rust（语言）"`, each run of other letters or digits is one more word and
+/// punctuation only separates.
+fn words_in_token(token: &str) -> usize {
+    if token.is_ascii() {
+        return 1;
+    }
+    let mut per_character_words = 0usize;
+    let mut other_runs = 0usize;
+    let mut in_other_run = false;
+    for ch in token.chars() {
+        if extends_previous_character(ch) {
+            continue;
+        }
+        if counts_as_own_word(ch) {
+            per_character_words += 1;
+            in_other_run = false;
+        } else if ch.is_alphanumeric() {
+            if !in_other_run {
+                other_runs += 1;
+            }
+            in_other_run = true;
+        } else {
+            in_other_run = false;
+        }
+    }
+    if per_character_words == 0 {
+        1
+    } else {
+        per_character_words + other_runs
+    }
+}
+
+/// Whether [`word_count`] counts `ch` as a word by itself.
+const fn counts_as_own_word(ch: char) -> bool {
+    matches!(
+        ch,
+        // Thai consonants, vowels written on the line, and repetition signs.
+        '\u{0E01}'..='\u{0E30}' | '\u{0E32}' | '\u{0E40}'..='\u{0E46}'
+        // Hangul: leading Jamo (one per decomposed syllable), compatibility Jamo, syllables.
+        | '\u{1100}'..='\u{115F}' | '\u{3131}'..='\u{318E}' | '\u{A960}'..='\u{A97C}'
+        | '\u{AC00}'..='\u{D7A3}'
+        // Hiragana and Katakana, including the prolonged sound mark and halfwidth forms.
+        | '\u{3041}'..='\u{3096}' | '\u{309D}'..='\u{309F}' | '\u{30A1}'..='\u{30FA}'
+        | '\u{30FC}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' | '\u{FF66}'..='\u{FF9D}'
+        // Bopomofo.
+        | '\u{3105}'..='\u{312F}' | '\u{31A0}'..='\u{31BF}'
+        // Han ideographs, their iteration and numeral signs, and the supplementary planes.
+        | '\u{3005}'..='\u{3007}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}'
+        | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3FFFD}'
+    )
+}
+
+/// Whether `ch` is a mark that [`word_count`] treats as part of the character before it, so
+/// that composed and decomposed forms of the same text have the same count.
+const fn extends_previous_character(ch: char) -> bool {
+    matches!(
+        ch,
+        // Thai vowel signs and tone marks.
+        '\u{0E31}' | '\u{0E33}'..='\u{0E3A}' | '\u{0E47}'..='\u{0E4E}'
+        // Vowel and trailing Jamo of a decomposed Hangul syllable.
+        | '\u{1160}'..='\u{11FF}' | '\u{D7B0}'..='\u{D7FB}'
+        // Combining and halfwidth Kana voicing marks.
+        | '\u{3099}' | '\u{309A}' | '\u{FF9E}' | '\u{FF9F}'
+    )
 }
 
 /// Lowercases a trimmed search query consistently per character (matching the haystack
@@ -5600,13 +6698,6 @@ fn upsert_tool_call(list: &mut Vec<ToolCallRecord>, updated: ToolCallRecord) {
     }
 }
 
-/// Rough client-side token estimate (`~4 chars / token`) for composer feedback.
-#[must_use]
-pub fn estimate_tokens(text: &str) -> usize {
-    let chars = text.chars().count();
-    if chars == 0 { 0 } else { chars.div_ceil(4) }
-}
-
 /// Shortens long model identifiers into compact pill labels.
 #[must_use]
 pub fn short_model_label(model_id: &str) -> String {
@@ -5642,6 +6733,24 @@ pub fn relative_time_short_at(ts: chrono::DateTime<Utc>, now: chrono::DateTime<U
 #[must_use]
 pub fn relative_time_short(ts: chrono::DateTime<Utc>) -> String {
     relative_time_short_at(ts, Utc::now())
+}
+
+/// Formats a UTC message timestamp as `HH:MM` in an explicit timezone.
+///
+/// Accepting an explicit [`chrono::TimeZone`] (such as [`chrono::FixedOffset`])
+/// keeps timestamp conversion tests deterministic regardless of the host timezone.
+#[must_use]
+pub fn format_message_timestamp_in<Tz: TimeZone>(ts: DateTime<Utc>, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    ts.with_timezone(tz).format("%H:%M").to_string()
+}
+
+/// Formats a UTC message timestamp as `HH:MM` in the user's local timezone.
+#[must_use]
+pub fn format_message_timestamp_local(ts: DateTime<Utc>) -> String {
+    format_message_timestamp_in(ts, &Local)
 }
 
 /// Builds a rich, realistic showcase state for demo previews and offscreen visual tests.
@@ -6174,7 +7283,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         mime_type: "text/markdown".into(),
         kind: AttachmentKind::File,
         size_bytes: 14_540,
-        path: None,
+        path: Some("docs/shale_architecture.md".into()),
         data_base64: None,
     }];
 
@@ -6196,24 +7305,26 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         error: None,
     };
 
-    let mut message_citations = HashMap::new();
-    message_citations.insert(
-        a1_main_id,
-        vec![
-            KnowledgeCitation {
-                index: 1,
-                path: "crates/shale-ui/src/views/thread.rs".into(),
-                line: 44,
-                excerpt: "MessageScroller::new(\"shale-message-scroller\", self.scroller.clone(), ...) with native SumTree variable-height measurement.".into(),
-            },
-            KnowledgeCitation {
-                index: 2,
-                path: "docs/architecture.md".into(),
-                line: 112,
-                excerpt: "Coalesce streaming deltas every 8 ms and call remeasure_items(ix..ix+1) so 10,000-message threads hold 120 FPS.".into(),
-            },
-        ],
-    );
+    let demo_citations = vec![
+        KnowledgeCitation {
+            index: 1,
+            folder_name: "shale".into(),
+            path: "crates/shale-ui/src/views/thread.rs".into(),
+            start_line: 44,
+            end_line: 78,
+            excerpt: "MessageScroller::new(\"shale-message-scroller\", self.scroller.clone(), ...) with native SumTree variable-height measurement.".into(),
+            url: None,
+        },
+        KnowledgeCitation {
+            index: 2,
+            folder_name: "docs".into(),
+            path: "architecture.md".into(),
+            start_line: 112,
+            end_line: 126,
+            excerpt: "Coalesce streaming deltas every 8 ms and call remeasure_items(ix..ix+1) so 10,000-message threads hold 120 FPS.".into(),
+            url: None,
+        },
+    ];
 
     let knowledge_folders = vec![KnowledgeFolder {
         id: "demo-docs".into(),
@@ -6291,7 +7402,6 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         mcp_tools,
         mcp_enabled_in_composer: true,
         knowledge_folders,
-        message_citations,
         composer_attachments,
         arena_session,
         quick_ask,
@@ -6312,6 +7422,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         ],
         ..Default::default()
     };
+    state.insert_message_citations(active_conv_id, a1_main_id, demo_citations);
     state.models = builtin_model_catalog();
     state.arena_slots = state.resolved_arena_targets();
     state
@@ -6507,6 +7618,63 @@ mod tests {
         }
     }
 
+    fn mention_names(state: &mut ShaleUiState, draft: &str) -> Vec<String> {
+        state.mention_trigger = shale_core::parse_mention_trigger(draft, draft.len());
+        state
+            .mention_entries()
+            .into_iter()
+            .filter_map(|entry| match entry {
+                MentionEntry::AttachIndexedFile(file) => Some(file.relative_path),
+                MentionEntry::AttachKnowledgeFolder { name, .. } => Some(name),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mention_entries_ignore_unicode_case_and_normalization_form() {
+        let mut state = ShaleUiState::default();
+        let file = |relative_path: &str| IndexedFileEntry {
+            folder_id: "docs".into(),
+            folder_name: "Über".into(),
+            relative_path: relative_path.into(),
+            absolute_path: format!("docs/{relative_path}"),
+            size_bytes: 1,
+        };
+        state.apply_core_event(CoreEvent::IndexedFilesLoaded {
+            files: vec![
+                file("Résumé.md"),
+                file("cafe\u{301}.md"),
+                file("ОТЧЁТ.md"),
+                file("plain.md"),
+            ],
+        });
+        state.knowledge_folders = vec![KnowledgeFolder {
+            id: "docs".into(),
+            name: "U\u{308}ber".into(),
+            path: "docs".into(),
+            indexed_files: 4,
+            chunk_count: 4,
+            enabled: true,
+        }];
+
+        assert_eq!(mention_names(&mut state, "@file résumé"), ["Résumé.md"]);
+        assert_eq!(mention_names(&mut state, "@file café"), ["cafe\u{301}.md"]);
+        assert_eq!(mention_names(&mut state, "@file отчёт"), ["ОТЧЁТ.md"]);
+        assert_eq!(mention_names(&mut state, "@résumé"), ["Résumé.md"]);
+        assert_eq!(mention_names(&mut state, "@file über").len(), 4);
+        assert_eq!(mention_names(&mut state, "@file").len(), 4);
+        assert_eq!(mention_names(&mut state, "@folder über"), ["U\u{308}ber"]);
+        assert!(mention_names(&mut state, "@folder uber").is_empty());
+
+        // A reload replaces the cached keys together with the files.
+        state.apply_core_event(CoreEvent::IndexedFilesLoaded {
+            files: vec![file("Ärger.md")],
+        });
+        assert_eq!(mention_names(&mut state, "@file ärger"), ["Ärger.md"]);
+        assert!(mention_names(&mut state, "@file résumé").is_empty());
+    }
+
     #[test]
     fn format_model_count_uses_exact_singular_and_plural() {
         assert_eq!(format_model_count(0), "0 models");
@@ -6649,6 +7817,139 @@ mod tests {
         assert_eq!(
             state.provider_status_badge(&custom_cfg),
             "Keychain · 1 model"
+        );
+    }
+
+    #[test]
+    fn secret_store_copy_helpers_reflect_keychain_and_volatile_modes() {
+        let mut state = ShaleUiState::default();
+
+        // Keychain-backed default wording
+        assert!(state.empty_state_description().contains("OS keychain"));
+        assert!(state.providers_settings_subtitle().contains("OS keychain"));
+        assert_eq!(state.provider_key_storage_label(), "Stored in OS Keychain");
+        assert_eq!(
+            state.provider_api_key_placeholder(),
+            "Enter API key (stored in OS keychain)"
+        );
+        assert!(
+            state
+                .mcp_secrets_help(McpSecretsForm::Add)
+                .contains("OS keychain")
+        );
+        assert!(
+            state
+                .mcp_secrets_help(McpSecretsForm::Edit)
+                .contains("OS keychain")
+        );
+        assert_eq!(
+            state.mcp_secret_value_placeholder(McpBlankValue::New),
+            "Secret value (masked)"
+        );
+        assert_eq!(
+            state.mcp_secret_value_placeholder(McpBlankValue::KeepsSaved),
+            "Leave blank to keep existing secret"
+        );
+        assert!(state.mcp_import_description().contains("OS keychain"));
+        assert!(
+            state
+                .data_external_config_description()
+                .contains("OS keychain")
+        );
+
+        // Transitioning to volatile triggers placeholder sync and updates all copy honestly.
+        let eff = state.apply_core_event(CoreEvent::SecretStoreStatusChanged {
+            volatile: true,
+            reason: Some("no default keychain".into()),
+        });
+        assert!(eff.sync_secret_store_placeholders);
+        assert!(
+            state
+                .empty_state_description()
+                .contains("this session only")
+        );
+        assert!(
+            state
+                .empty_state_description()
+                .contains("cleared on restart")
+        );
+        assert!(
+            state
+                .providers_settings_subtitle()
+                .contains("this session only")
+        );
+        assert_eq!(
+            state.provider_key_storage_label(),
+            "Session only (volatile memory)"
+        );
+        assert_eq!(
+            state.provider_api_key_placeholder(),
+            "Enter API key (session only — cleared on restart)"
+        );
+        assert!(
+            state
+                .mcp_secrets_help(McpSecretsForm::Add)
+                .contains("this session only")
+        );
+        assert!(
+            state
+                .mcp_secrets_help(McpSecretsForm::Edit)
+                .contains("this session only")
+        );
+        assert!(
+            state
+                .mcp_secrets_help(McpSecretsForm::Edit)
+                .contains("including one in the OS keychain that Shale cannot read right now")
+        );
+        assert_eq!(
+            state.mcp_secret_value_placeholder(McpBlankValue::New),
+            "Secret value (masked, session only)"
+        );
+        assert_eq!(
+            state.mcp_secret_value_placeholder(McpBlankValue::KeepsSaved),
+            "Leave blank to keep saved secret"
+        );
+        assert!(state.mcp_import_description().contains("this session only"));
+        assert!(
+            state
+                .data_external_config_description()
+                .contains("this session only")
+        );
+
+        // "This session only" is not the whole truth if the keychain answers late.
+        for text in [
+            state.empty_state_description(),
+            state.providers_settings_subtitle(),
+            state.mcp_secrets_help(McpSecretsForm::Add),
+            state.mcp_secrets_help(McpSecretsForm::Edit),
+            state.mcp_secrets_help(McpSecretsForm::EditOtherTransport),
+            state.mcp_import_description(),
+            state.data_external_config_description(),
+        ] {
+            assert!(text.ends_with(late_keychain_note!()), "{text}");
+        }
+        assert!(
+            state
+                .providers_settings_subtitle()
+                .contains("cannot be read right now")
+        );
+
+        // Redundant volatile event does not re-trigger placeholder sync.
+        let noop_eff = state.apply_core_event(CoreEvent::SecretStoreStatusChanged {
+            volatile: true,
+            reason: Some("still unavailable".into()),
+        });
+        assert!(!noop_eff.sync_secret_store_placeholders);
+
+        // Restoring keychain triggers placeholder sync.
+        let restore_eff = state.apply_core_event(CoreEvent::SecretStoreStatusChanged {
+            volatile: false,
+            reason: None,
+        });
+        assert!(restore_eff.sync_secret_store_placeholders);
+        assert_eq!(
+            state.provider_api_key_placeholder(),
+            "Enter API key (stored in OS keychain)"
         );
     }
 
@@ -7120,6 +8421,78 @@ mod tests {
         assert!(state.advance_notification_timers(7_000));
         assert!(state.notifications.is_empty());
         assert!(!state.has_expiring_notifications());
+    }
+
+    #[test]
+    fn import_progress_updates_one_toast_and_never_removes_an_error() {
+        let notify = |state: &mut ShaleUiState, level, title: &str, message: &str| {
+            let _ = state.apply_core_event(CoreEvent::Notification {
+                level,
+                title: title.to_owned(),
+                message: message.to_owned(),
+            });
+        };
+        let titles = |state: &ShaleUiState| -> Vec<String> {
+            state
+                .notifications
+                .iter()
+                .map(|t| t.title.clone())
+                .collect()
+        };
+        let progress = "Importing ChatGPT Export";
+        let mut state = ShaleUiState::default();
+        notify(&mut state, NotificationLevel::Error, "Stream error", "503");
+        for count in 1..=5 {
+            let message = format!("Imported {count}");
+            notify(&mut state, NotificationLevel::Info, progress, &message);
+        }
+        assert_eq!(titles(&state), ["Stream error", progress]);
+        assert_eq!(state.notifications[1].message, "Imported 5");
+
+        // The result replaces the progress and stays as long as any other error.
+        notify(&mut state, NotificationLevel::Error, "Import Failed", "x");
+        assert_eq!(titles(&state), ["Stream error", "Import Failed"]);
+        assert_eq!(state.notifications[1].key, None);
+        assert_eq!(
+            state.notifications[1].remaining_ms,
+            Some(TOAST_ERROR_DURATION_MS)
+        );
+
+        // With a full stack, progress takes the place of a plain notice only.
+        notify(&mut state, NotificationLevel::Success, "Saved", "ok");
+        notify(&mut state, NotificationLevel::Info, progress, "Imported 1");
+        assert_eq!(titles(&state), ["Stream error", "Import Failed", progress]);
+        let _ = state.dismiss_notification(state.notifications[2].id);
+        notify(&mut state, NotificationLevel::Warning, "Budget", "80%");
+        notify(&mut state, NotificationLevel::Info, progress, "Imported 2");
+        assert_eq!(titles(&state), ["Stream error", "Import Failed", "Budget"]);
+    }
+
+    #[test]
+    fn startup_notices_stay_until_dismissed_and_report_the_dismissal() {
+        let mut state = ShaleUiState::default();
+        state.push_startup_notice(
+            Some("legacy-database:old.db"),
+            NotificationLevel::Warning,
+            "Older Database Found",
+            "old.db",
+        );
+        state.push_startup_notice(None, NotificationLevel::Info, "Database Moved", "new.db");
+        // Neither time nor a burst of other toasts may remove them.
+        for index in 0..5 {
+            state.push_notification(NotificationLevel::Error, "Stream error", index.to_string());
+        }
+        assert_eq!(state.notifications.len(), 3);
+        assert!(state.advance_notification_timers(u64::MAX));
+        let ids: Vec<u64> = state.notifications.iter().map(|toast| toast.id).collect();
+        assert_eq!(ids.len(), 2);
+
+        assert!(matches!(
+            state.dismiss_notification(ids[0]),
+            Some(AppCommand::AcknowledgeStartupNotice { id }) if id == "legacy-database:old.db"
+        ));
+        assert!(state.dismiss_notification(ids[1]).is_none());
+        assert!(state.notifications.is_empty());
     }
 
     #[test]
@@ -7836,6 +9209,75 @@ mod tests {
         assert!(!state.has_active_pending_approval());
         state.standalone_quick_ask = false;
         assert!(state.has_active_pending_approval());
+    }
+
+    #[test]
+    fn generating_branch_points_at_row_where_branches_split() {
+        let conv = Conversation::new("Split");
+        let conv_id = conv.id;
+        let mut tree = ConversationTree::new(conv);
+        let assistant = |parent, text: &str| {
+            Message::assistant(
+                conv_id,
+                Some(parent),
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                text,
+                MessageStatus::Complete,
+            )
+        };
+        let mut insert = |msg| tree.insert_message(msg).expect("insert");
+        let prompt_id = insert(Message::user(conv_id, None, "Prompt"));
+        let viewed_id = insert(assistant(prompt_id, "Viewed"));
+        let other_id = insert(assistant(prompt_id, "Other"));
+        let follow_up_id = insert(Message::user(conv_id, Some(other_id), "Follow-up"));
+        let live_id = insert(assistant(follow_up_id, ""));
+        let other_root_id = insert(Message::user(conv_id, None, "Edited prompt"));
+        tree.switch_to_branch(viewed_id).expect("view first reply");
+
+        let mut state = ShaleUiState::default();
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+        assert!(state.generating_branch().is_none());
+        assert!(!state.is_streaming());
+        let rebuilds = state.active_path_cache_rebuilds();
+
+        // The first delta of an off-path reply is tracked without rebuilding the cache.
+        state.apply_core_event(CoreEvent::StreamDelta {
+            conversation_id: conv_id,
+            message_id: live_id,
+            text_delta: "Hi".into(),
+            reasoning_delta: None,
+        });
+        let generating = |state: &ShaleUiState| state.generating_branch().map(|(r, m)| (r, m.id));
+        assert_eq!(generating(&state), Some((1, live_id)));
+        assert_eq!(state.streaming_message_id(), Some(live_id));
+        assert_eq!(state.active_path_cache_rebuilds(), rebuilds);
+
+        // From another root, the branches split at the first row.
+        let view = |state: &mut ShaleUiState, id| {
+            let tree = state.active_tree.as_mut().expect("tree");
+            tree.switch_to_branch(id).expect("switch");
+        };
+        view(&mut state, other_root_id);
+        assert_eq!(generating(&state), Some((0, live_id)));
+
+        // Viewing the streaming branch itself leaves nothing to point at.
+        view(&mut state, live_id);
+        assert_eq!(generating(&state), None);
+        assert!(state.is_streaming());
+
+        view(&mut state, viewed_id);
+        state.apply_core_event(CoreEvent::StreamFinished {
+            conversation_id: conv_id,
+            message_id: live_id,
+            usage: None,
+            latency: None,
+            status: MessageStatus::Complete,
+        });
+        assert_eq!(generating(&state), None);
+        assert!(!state.is_streaming());
     }
 
     #[test]
@@ -8780,6 +10222,158 @@ mod tests {
     }
 
     #[test]
+    fn multi_window_promote_loads_in_initiating_window_without_hijacking_other_windows() {
+        let win2_conv = Conversation::new("Window 2 Existing Chat");
+        let win2_conv_id = win2_conv.id;
+        let win2_tree = ConversationTree::new(win2_conv);
+
+        let unrelated_conv = Conversation::new("Unrelated Other Window Click");
+        let unrelated_tree = ConversationTree::new(unrelated_conv);
+
+        // Window 1 starts blank after empty-store bootstrap (`accept_initial_conversation = false`).
+        let mut win1 = ShaleUiState {
+            multi_window_scoped: true,
+            accept_initial_conversation: false,
+            ..ShaleUiState::default()
+        };
+        // Window 2 already displays its own active conversation.
+        let mut win2 = ShaleUiState {
+            multi_window_scoped: true,
+            accept_initial_conversation: false,
+            active_tree: Some(win2_tree),
+            ..ShaleUiState::default()
+        };
+
+        // 1. Arena "Continue in chat" from blank Window 1 pre-allocates `arena_id`.
+        let arena_id = ConversationId::new();
+        win1.pending_conversation_id = Some(arena_id);
+
+        // An unrelated ConversationLoaded arriving before `arena_id` must be ignored
+        // and must NOT clear `pending_conversation_id`.
+        win1.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(unrelated_tree.clone()),
+        });
+        win2.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(unrelated_tree),
+        });
+        assert!(win1.active_tree.is_none());
+        assert_eq!(win1.pending_conversation_id, Some(arena_id));
+        assert_eq!(win2.active_conversation_id(), Some(win2_conv_id));
+
+        let mut arena_conv = Conversation::new("Compare four models");
+        arena_conv.id = arena_id;
+        let mut arena_tree = ConversationTree::new(arena_conv);
+        let u1 = arena_tree
+            .insert_message(Message::user(arena_id, None, "Compare four models"))
+            .unwrap();
+        arena_tree
+            .insert_message(Message::assistant(
+                arena_id,
+                Some(u1),
+                ProviderKind::OpenAi,
+                "gpt-4.1",
+                "Winning arena answer.",
+                MessageStatus::Complete,
+            ))
+            .unwrap();
+        let arena_summary = ConversationSummary {
+            id: arena_id,
+            title: "Compare four models".into(),
+            folder_id: None,
+            pinned: false,
+            preset_id: None,
+            created_at: arena_tree.conversation().created_at,
+            updated_at: arena_tree.conversation().updated_at,
+            message_count: 2,
+            preview: Some("Winning arena answer.".into()),
+        };
+
+        let eff1 = win1.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(arena_tree.clone()),
+        });
+        win1.apply_core_event(CoreEvent::ConversationSummaryUpdated {
+            summary: arena_summary.clone(),
+        });
+        win2.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(arena_tree),
+        });
+        win2.apply_core_event(CoreEvent::ConversationSummaryUpdated {
+            summary: arena_summary,
+        });
+
+        assert_eq!(win1.active_conversation_id(), Some(arena_id));
+        assert_eq!(win1.pending_conversation_id, None);
+        assert_eq!(win1.active_message_count(), 2);
+        assert_eq!(eff1.reset_scroller, Some(2));
+        assert!(eff1.scroll_to_end);
+        assert!(win1.conversations.iter().any(|c| c.id == arena_id));
+        assert_eq!(
+            win2.active_conversation_id(),
+            Some(win2_conv_id),
+            "second window must retain its own conversation on broadcast promotion"
+        );
+        assert!(win2.conversations.iter().any(|c| c.id == arena_id));
+
+        // 2. Quick Ask "Open in full chat" from non-blank Window 1 replaces the old conversation.
+        let qa_id = ConversationId::new();
+        win1.pending_conversation_id = Some(qa_id);
+        let mut qa_conv = Conversation::new("Explain WAL checkpoints");
+        qa_conv.id = qa_id;
+        let mut qa_tree = ConversationTree::new(qa_conv);
+        let u2 = qa_tree
+            .insert_message(Message::user(qa_id, None, "Explain WAL checkpoints"))
+            .unwrap();
+        qa_tree
+            .insert_message(Message::assistant(
+                qa_id,
+                Some(u2),
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                "Checkpoints copy frames back to the main DB.",
+                MessageStatus::Complete,
+            ))
+            .unwrap();
+        let qa_summary = ConversationSummary {
+            id: qa_id,
+            title: "Explain WAL checkpoints".into(),
+            folder_id: None,
+            pinned: false,
+            preset_id: None,
+            created_at: qa_tree.conversation().created_at,
+            updated_at: qa_tree.conversation().updated_at,
+            message_count: 2,
+            preview: Some("Checkpoints copy frames back to the main DB.".into()),
+        };
+
+        let eff2 = win1.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(qa_tree.clone()),
+        });
+        win1.apply_core_event(CoreEvent::ConversationSummaryUpdated {
+            summary: qa_summary.clone(),
+        });
+        win2.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(qa_tree),
+        });
+        win2.apply_core_event(CoreEvent::ConversationSummaryUpdated {
+            summary: qa_summary,
+        });
+
+        assert_eq!(win1.active_conversation_id(), Some(qa_id));
+        assert_eq!(win1.pending_conversation_id, None);
+        assert_eq!(eff2.reset_scroller, Some(2));
+        assert!(eff2.scroll_to_end);
+        assert_eq!(
+            win1.active_tree.as_ref().unwrap().current_active_path()[1].content,
+            "Checkpoints copy frames back to the main DB."
+        );
+        assert_eq!(
+            win2.active_conversation_id(),
+            Some(win2_conv_id),
+            "second window must still retain its own conversation after second promotion"
+        );
+    }
+
+    #[test]
     fn zoom_scale_steps_in_5_percent_increments_across_85_to_140() {
         let mut state = ShaleUiState::default();
         assert!((state.ui_font_scale - 1.0).abs() < 1e-6);
@@ -8883,6 +10477,102 @@ mod tests {
     }
 
     #[test]
+    fn message_edit_ends_when_a_reload_drops_the_target_message() {
+        let conv = Conversation::new("Edit target");
+        let bare_tree = ConversationTree::new(conv.clone());
+        let msg = Message::user(conv.id, None, "original prompt");
+        let msg_id = msg.id;
+        let mut tree = ConversationTree::new(conv);
+        tree.insert_message(msg).unwrap();
+        let mut state = ShaleUiState {
+            active_tree: Some(tree.clone()),
+            ..ShaleUiState::default()
+        };
+
+        assert_eq!(state.begin_message_edit(MessageId::new(), "draft"), None);
+        assert_eq!(state.editing_message_id, None);
+        assert_eq!(
+            state.begin_message_edit(msg_id, "draft").as_deref(),
+            Some("original prompt")
+        );
+
+        let kept = state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+        assert_eq!(kept.restore_composer_text, None);
+        assert_eq!(state.editing_message_id, Some(msg_id));
+
+        let ended = state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(bare_tree),
+        });
+        assert_eq!(ended.restore_composer_text.as_deref(), Some("draft"));
+        assert_eq!(state.editing_message_id, None);
+        assert_eq!(state.end_message_edit(), None);
+    }
+
+    #[test]
+    fn url_pages_arriving_around_a_message_edit_stay_with_the_text_that_requested_them() {
+        let page_ready = |url: &str| CoreEvent::ContextAttachmentReady {
+            attachment: Attachment {
+                id: AttachmentId::new(),
+                name: url.into(),
+                mime_type: "text/plain".into(),
+                kind: AttachmentKind::TextSnippet,
+                size_bytes: 4,
+                path: Some(url.into()),
+                data_base64: Some("cGFnZQ==".into()),
+            },
+            source_url: Some(url.into()),
+        };
+        let page_failed = |url: &str| CoreEvent::ContextAttachmentFailed {
+            label: url.into(),
+            error: "timed out".into(),
+            source_url: Some(url.into()),
+        };
+        let staged = |state: &ShaleUiState| -> Vec<String> {
+            state
+                .composer_attachments
+                .iter()
+                .map(|a| a.name.clone())
+                .collect()
+        };
+        let conv = Conversation::new("Slow pages");
+        let msg = Message::user(conv.id, None, "original prompt");
+        let msg_id = msg.id;
+        let mut tree = ConversationTree::new(conv);
+        tree.insert_message(msg).unwrap();
+        let mut state = ShaleUiState {
+            active_tree: Some(tree),
+            pending_url_fetches: vec!["draft".into(), "broken".into(), "slow".into()],
+            ..ShaleUiState::default()
+        };
+
+        assert!(state.begin_message_edit(msg_id, "draft text").is_some());
+        assert!(state.pending_url_fetches.is_empty());
+        state.pending_url_fetches = vec!["edit".into(), "late edit".into()];
+        for event in [
+            page_ready("draft"),
+            page_failed("broken"),
+            page_ready("edit"),
+        ] {
+            let _ = state.apply_core_event(event);
+        }
+        assert_eq!(staged(&state), ["edit"]);
+        assert_eq!(state.pending_url_fetches, ["late edit"]);
+
+        // The draft gets its own page back and still waits for the slow one; the edit's
+        // unfinished page is dropped with the edit.
+        assert_eq!(state.end_message_edit().as_deref(), Some("draft text"));
+        assert_eq!(staged(&state), ["draft"]);
+        assert_eq!(state.pending_url_fetches, ["slow"]);
+        for event in [page_ready("late edit"), page_ready("slow")] {
+            let _ = state.apply_core_event(event);
+        }
+        assert_eq!(staged(&state), ["draft", "slow"]);
+        assert!(state.pending_url_fetches.is_empty());
+    }
+
+    #[test]
     fn next_turn_context_budget_uses_cached_history_tokens_and_prefers_model_params_system_prompt()
     {
         let mut state = ShaleUiState::default();
@@ -8951,6 +10641,263 @@ mod tests {
             with_custom.breakdown.system_tokens > with_preset.breakdown.system_tokens,
             "model_params.system_prompt must be reflected in next_turn_context_budget"
         );
+    }
+
+    /// Loads a two-message thread whose assistant reply is mid-stream with the given text.
+    fn streaming_state(
+        content: &str,
+        reasoning: Option<&str>,
+    ) -> (ShaleUiState, ConversationId, MessageId) {
+        let conv = Conversation::new("Streaming tokens");
+        let conv_id = conv.id;
+        let user = Message::user(conv_id, None, "Explain incremental estimates.");
+        let mut reply = Message::assistant(
+            conv_id,
+            Some(user.id),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            content,
+            MessageStatus::Streaming,
+        );
+        reply.reasoning = reasoning.map(str::to_owned);
+        let reply_id = reply.id;
+        let mut state = ShaleUiState::default();
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(ConversationTree::from_messages(conv, vec![user, reply]).expect("tree")),
+        });
+        (state, conv_id, reply_id)
+    }
+
+    fn rescanned_history_tokens(state: &ShaleUiState) -> usize {
+        state
+            .active_messages()
+            .into_iter()
+            .map(estimate_message_tokens)
+            .sum()
+    }
+
+    #[test]
+    fn stream_deltas_keep_history_tokens_equal_to_a_full_rescan() {
+        let (mut state, conv_id, reply_id) = streaming_state("", None);
+        let rebuilds = state.active_path_cache_rebuilds();
+
+        // Deltas split words, digit runs, operators, indentation, and CRLF pairs.
+        let deltas = [
+            ("", Some("Consider the incremen")),
+            ("", Some("talisation of 12")),
+            ("inter", Some("3456 tokens.\r")),
+            ("nationalization ", None),
+            ("  ", Some("\n    done")),
+            ("      let x =", None),
+            ("= 1234", None),
+            ("5678;\r", None),
+            ("\n\u{fc}\u{e9}", None),
+            ("\u{e8}\u{4e16}\u{754c}\u{1f980}", None),
+        ];
+        for (text, reasoning) in deltas {
+            let effect = state.apply_core_event(CoreEvent::StreamDelta {
+                conversation_id: conv_id,
+                message_id: reply_id,
+                text_delta: text.into(),
+                reasoning_delta: reasoning.map(str::to_owned),
+            });
+            assert_eq!(effect.remeasure_row, Some(1));
+            assert_eq!(
+                state.active_history_tokens(),
+                rescanned_history_tokens(&state),
+                "history_tokens drifted after {text:?} / {reasoning:?}"
+            );
+        }
+        assert_eq!(state.streaming_token_scans(), 1);
+
+        // A delta that finds the cache stale must not be counted twice.
+        state
+            .active_tree
+            .as_mut()
+            .and_then(|tree| tree.get_mut(reply_id))
+            .expect("reply")
+            .content
+            .push_str(" edited");
+        state.invalidate_active_path_cache();
+        let more = |text: &str| CoreEvent::StreamDelta {
+            conversation_id: conv_id,
+            message_id: reply_id,
+            text_delta: text.into(),
+            reasoning_delta: None,
+        };
+        state.apply_core_event(more(" and continued"));
+        assert_eq!(
+            state.active_history_tokens(),
+            rescanned_history_tokens(&state)
+        );
+        assert_eq!(state.active_path_cache_rebuilds(), rebuilds + 1);
+
+        // Finishing drops reasoning from the estimate; a late delta counts it again.
+        state.apply_core_event(CoreEvent::StreamFinished {
+            conversation_id: conv_id,
+            message_id: reply_id,
+            usage: None,
+            latency: None,
+            status: MessageStatus::Complete,
+        });
+        assert_eq!(
+            state.active_history_tokens(),
+            rescanned_history_tokens(&state)
+        );
+        state.apply_core_event(more(" late"));
+        assert_eq!(
+            state.active_history_tokens(),
+            rescanned_history_tokens(&state)
+        );
+    }
+
+    #[test]
+    fn stream_delta_cost_does_not_grow_with_message_length() {
+        // Median time to apply one fixed-size delta to a reply that already holds `bytes` of
+        // content and twice as much reasoning.
+        let median_delta_time = |bytes: usize| {
+            let text = "streamed words ".repeat(bytes / 15);
+            let (mut state, conv_id, reply_id) = streaming_state(&text, Some(&text.repeat(2)));
+            let mut apply = || {
+                let event = CoreEvent::StreamDelta {
+                    conversation_id: conv_id,
+                    message_id: reply_id,
+                    text_delta: "next words of the reply".into(),
+                    reasoning_delta: Some("next words of the reasoning".into()),
+                };
+                let started = std::time::Instant::now();
+                state.apply_core_event(event);
+                started.elapsed()
+            };
+            // The first delta scans the existing text once to start the running estimate.
+            apply();
+            let mut samples: Vec<_> = (0..101).map(|_| apply()).collect();
+            samples.sort_unstable();
+            assert_eq!(state.streaming_token_scans(), 1);
+            samples[samples.len() / 2]
+        };
+
+        let short = median_delta_time(1_000);
+        let long = median_delta_time(1_000_000);
+        println!("median StreamDelta: 3 KB reply {short:?}, 3 MB reply {long:?}");
+        // Rescanning would make the long reply about 1000x slower (milliseconds per delta).
+        // The fixed allowance absorbs scheduler noise on loaded CI runners.
+        assert!(
+            long < short * 10 + std::time::Duration::from_micros(500),
+            "per-delta cost grew with message length: {short:?} -> {long:?}"
+        );
+    }
+
+    #[test]
+    fn composer_and_token_rate_use_the_core_token_estimator() {
+        let mut state = ShaleUiState::default();
+        for (text, chars_div_4) in [
+            ("你好世界，今天天气很好，我们去公园散步吧。", 6),
+            ("日本語のテキストを入力してください。これはテストです。", 7),
+            ("Привет мир, это тестовое предложение.", 10),
+            ("👨\u{200D}👩\u{200D}👧\u{200D}👦👍🏽🇯🇵", 3),
+        ] {
+            let estimate = state.composer_token_estimate(text);
+            assert_eq!(estimate, shale_core::estimate_tokens(text));
+            assert!(estimate > chars_div_4, "{text}: {estimate}");
+            // The gauge on the same row adds only the message framing overhead.
+            assert_eq!(
+                state.next_turn_context_budget(text).breakdown.draft_tokens,
+                estimate + shale_core::MESSAGE_OVERHEAD_TOKENS
+            );
+        }
+
+        // 4 characters: one token by chars/4, four by the core estimator.
+        state.apply_core_event(CoreEvent::StreamDelta {
+            conversation_id: ConversationId::new(),
+            message_id: MessageId::new(),
+            text_delta: "你好世界".into(),
+            reasoning_delta: None,
+        });
+        assert_eq!(state.token_rate_samples.last().copied(), Some(4.0 * 22.0));
+    }
+
+    #[test]
+    fn word_count_handles_scripts_without_spaces() {
+        for (text, expected) in [
+            ("", 0),
+            (" \n\t", 0),
+            // Spaced scripts keep plain whitespace-delimited counting.
+            ("Hello world, don't stop - ever.", 6),
+            ("Привет мир, это тест.", 4),
+            ("naïve café — déjà-vu", 4),
+            ("🚀 done", 2),
+            ("你好世界", 4),
+            ("你好，世界。", 4),
+            ("こんにちは\u{3000}カタカナー", 10),
+            ("한국어 단어", 5),
+            // Marks belong to the character they modify.
+            ("สวัสดี", 4),
+            ("น้ำ", 1),
+            ("か\u{3099}", 1),
+            ("\u{1112}\u{1161}\u{11AB}", 1),
+            ("ｶﾞ", 1),
+            // Mixed tokens count Latin and digit runs once, and punctuation never.
+            ("**你好**!", 2),
+            ("使用Rust（2024版）编写", 7),
+        ] {
+            assert_eq!(word_count(text), expected, "{text:?}");
+        }
+        assert_eq!(word_count(&"漢".repeat(500)), 500);
+    }
+
+    #[test]
+    fn message_text_counts_scan_only_changed_text() {
+        let mut state = ShaleUiState::default();
+        let conv = Conversation::new("Counts");
+        let conv_id = conv.id;
+        let reply = Message::assistant(
+            conv_id,
+            None,
+            ProviderKind::OpenAiCompatible,
+            "local-model",
+            "你好",
+            MessageStatus::Streaming,
+        );
+        let reply_id = reply.id;
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(ConversationTree::from_messages(conv, vec![reply]).expect("tree")),
+        });
+        let counts = |state: &ShaleUiState| {
+            let tree = state.active_tree.as_ref().expect("tree");
+            let content = &tree.get(reply_id).expect("reply").content;
+            state.message_text_counts(reply_id, content)
+        };
+        let scans = |state: &ShaleUiState| state.message_text_cache.borrow().count_scans;
+
+        for _frame in 0..10 {
+            assert_eq!(
+                counts(&state),
+                MessageTextCounts {
+                    words: 2,
+                    tokens: 2
+                }
+            );
+        }
+        assert_eq!(scans(&state), 1);
+
+        state.apply_core_event(CoreEvent::StreamDelta {
+            conversation_id: conv_id,
+            message_id: reply_id,
+            text_delta: "世界".into(),
+            reasoning_delta: None,
+        });
+        assert_eq!(scans(&state), 1, "applying a delta must not scan the reply");
+        for _frame in 0..10 {
+            assert_eq!(
+                counts(&state),
+                MessageTextCounts {
+                    words: 4,
+                    tokens: 4
+                }
+            );
+        }
+        assert_eq!(scans(&state), 2);
     }
 
     #[test]
@@ -9080,5 +11027,713 @@ mod tests {
             tree: Box::new(tree2),
         });
         assert!(state.message_text_cache.borrow().entries.is_empty());
+    }
+
+    #[test]
+    fn global_search_interleaved_windows_and_out_of_order_delivery() {
+        let make_hit = |title: &str, snippet: &str| SearchHit {
+            conversation_id: ConversationId::new(),
+            conversation_title: title.to_owned(),
+            message_id: MessageId::new(),
+            snippet: snippet.to_owned(),
+            role: Role::User,
+            created_at: Utc::now(),
+        };
+
+        let hit_a1 = make_hit("Alpha Thread 1", "alpha first");
+        let hit_b1 = make_hit("Beta Thread 1", "beta match");
+        let hit_a2 = make_hit("Alpha Thread 2", "alpha second");
+
+        // Delivery order #1: A2 arrives before A1, with B1 in between (A2 -> B1 -> A1).
+        let mut win_a = ShaleUiState::default();
+        let mut win_b = ShaleUiState::default();
+        assert_ne!(win_a.window_id, win_b.window_id);
+
+        let cmd_a1 = win_a.begin_global_search("alpha".into(), 50);
+        let cmd_b1 = win_b.begin_global_search("beta".into(), 50);
+        let cmd_a2 = win_a.begin_global_search("alpha2".into(), 50);
+
+        let (a_id, a1_seq) = match cmd_a1 {
+            AppCommand::SearchConversations {
+                window_id,
+                request_seq,
+                query,
+                ..
+            } => {
+                assert_eq!(query, "alpha");
+                (window_id, request_seq)
+            }
+            other => panic!("expected SearchConversations, got {other:?}"),
+        };
+        let (b_id, b1_seq) = match cmd_b1 {
+            AppCommand::SearchConversations {
+                window_id,
+                request_seq,
+                query,
+                ..
+            } => {
+                assert_eq!(query, "beta");
+                (window_id, request_seq)
+            }
+            other => panic!("expected SearchConversations, got {other:?}"),
+        };
+        let (a2_id, a2_seq) = match cmd_a2 {
+            AppCommand::SearchConversations {
+                window_id,
+                request_seq,
+                query,
+                ..
+            } => {
+                assert_eq!(query, "alpha2");
+                (window_id, request_seq)
+            }
+            other => panic!("expected SearchConversations, got {other:?}"),
+        };
+        assert_eq!(a_id, win_a.window_id);
+        assert_eq!(a2_id, win_a.window_id);
+        assert_eq!(b_id, win_b.window_id);
+        assert_eq!(a1_seq, 1);
+        assert_eq!(b1_seq, 1);
+        assert_eq!(a2_seq, 2);
+
+        let ev_a1 = CoreEvent::SearchResults {
+            window_id: a_id,
+            request_seq: a1_seq,
+            query: "alpha".into(),
+            hits: vec![hit_a1.clone()],
+            elapsed_ms: 5,
+        };
+        let ev_b1 = CoreEvent::SearchResults {
+            window_id: b_id,
+            request_seq: b1_seq,
+            query: "beta".into(),
+            hits: vec![hit_b1.clone()],
+            elapsed_ms: 7,
+        };
+        let ev_a2 = CoreEvent::SearchResults {
+            window_id: a_id,
+            request_seq: a2_seq,
+            query: "alpha2".into(),
+            hits: vec![hit_a2.clone()],
+            elapsed_ms: 12,
+        };
+
+        // Broadcast A2 -> B1 -> A1 to BOTH windows.
+        for ev in [&ev_a2, &ev_b1, &ev_a1] {
+            win_a.apply_core_event(ev.clone());
+            win_b.apply_core_event(ev.clone());
+        }
+
+        assert_eq!(win_a.search_query, "alpha2");
+        assert_eq!(win_a.search_hits, vec![hit_a2.clone()]);
+        assert_eq!(win_a.search_elapsed_ms, 12);
+        assert_eq!(win_a.last_applied_search_seq, 2);
+
+        assert_eq!(win_b.search_query, "beta");
+        assert_eq!(win_b.search_hits, vec![hit_b1.clone()]);
+        assert_eq!(win_b.search_elapsed_ms, 7);
+        assert_eq!(win_b.last_applied_search_seq, 1);
+
+        // Delivery order #2: stale A1 arrives FIRST (before A2), then B1, then A2.
+        // Neither window may ever accept A1 even before A2 arrives.
+        let mut win_a = ShaleUiState::default();
+        let mut win_b = ShaleUiState::default();
+        let _ = win_a.begin_global_search("alpha".into(), 50);
+        let _ = win_b.begin_global_search("beta".into(), 50);
+        let _ = win_a.begin_global_search("alpha2".into(), 50);
+
+        let ev_a1 = CoreEvent::SearchResults {
+            window_id: win_a.window_id,
+            request_seq: 1,
+            query: "alpha".into(),
+            hits: vec![hit_a1],
+            elapsed_ms: 5,
+        };
+        let ev_b1 = CoreEvent::SearchResults {
+            window_id: win_b.window_id,
+            request_seq: 1,
+            query: "beta".into(),
+            hits: vec![hit_b1.clone()],
+            elapsed_ms: 7,
+        };
+        let ev_a2 = CoreEvent::SearchResults {
+            window_id: win_a.window_id,
+            request_seq: 2,
+            query: "alpha2".into(),
+            hits: vec![hit_a2.clone()],
+            elapsed_ms: 12,
+        };
+
+        // Deliver stale A1 first: both windows must ignore it.
+        win_a.apply_core_event(ev_a1.clone());
+        win_b.apply_core_event(ev_a1);
+        assert_eq!(win_a.search_query, "alpha2");
+        assert!(
+            win_a.search_hits.is_empty(),
+            "Window A must reject stale A1"
+        );
+        assert_eq!(win_b.search_query, "beta");
+        assert!(
+            win_b.search_hits.is_empty(),
+            "Window B must reject Window A's A1"
+        );
+
+        // Deliver B1 next: only Window B accepts it.
+        win_a.apply_core_event(ev_b1.clone());
+        win_b.apply_core_event(ev_b1);
+        assert_eq!(win_a.search_query, "alpha2");
+        assert!(
+            win_a.search_hits.is_empty(),
+            "Window A must reject Window B's B1"
+        );
+        assert_eq!(win_b.search_query, "beta");
+        assert_eq!(win_b.search_hits, vec![hit_b1.clone()]);
+
+        // Deliver A2 last: only Window A accepts it.
+        win_a.apply_core_event(ev_a2.clone());
+        win_b.apply_core_event(ev_a2);
+        assert_eq!(win_a.search_query, "alpha2");
+        assert_eq!(win_a.search_hits, vec![hit_a2]);
+        assert_eq!(win_b.search_query, "beta");
+        assert_eq!(win_b.search_hits, vec![hit_b1]);
+    }
+
+    fn test_core_citation(tag: &str) -> shale_core::KnowledgeCitation {
+        shale_core::KnowledgeCitation {
+            citation_index: 1,
+            folder_id: "docs".into(),
+            folder_name: "docs".into(),
+            relative_path: format!("notes/{tag}.md"),
+            start_line: 10,
+            end_line: 24,
+            excerpt: format!("Retrieved RAG excerpt for {tag}."),
+            score: 0.92,
+            url: None,
+        }
+    }
+
+    #[test]
+    fn citations_keep_line_range_and_folder_name() {
+        let (tree, msgs) = build_rag_tree("Cited Thread", 1);
+        let conversation_id = tree.conversation().id;
+        let mut state = ShaleUiState {
+            active_tree: Some(tree),
+            ..ShaleUiState::default()
+        };
+        let mut single_line = test_core_citation("beta");
+        single_line.citation_index = 2;
+        single_line.folder_name = "archive".into();
+        single_line.end_line = single_line.start_line;
+        state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+            conversation_id,
+            message_id: msgs[0],
+            citations: vec![test_core_citation("alpha"), single_line],
+        });
+
+        let shown: Vec<(String, &str)> = state.message_citations[&msgs[0]]
+            .iter()
+            .map(|c| (c.location(), c.folder_name.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("notes/alpha.md:10-24".to_owned(), "docs"),
+                ("notes/beta.md:10".to_owned(), "archive"),
+            ]
+        );
+    }
+
+    fn build_rag_tree(title: &str, assistant_count: usize) -> (ConversationTree, Vec<MessageId>) {
+        let conv = Conversation::new(title);
+        let conv_id = conv.id;
+        let mut messages = Vec::with_capacity(assistant_count * 2);
+        let mut assistant_ids = Vec::with_capacity(assistant_count);
+        let mut parent = None;
+        for turn in 0..assistant_count {
+            let user = Message::user(conv_id, parent, format!("Question {turn}"));
+            let user_id = user.id;
+            let assistant = Message::assistant(
+                conv_id,
+                Some(user_id),
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                format!("Grounded answer {turn} [1]."),
+                MessageStatus::Complete,
+            );
+            let assistant_id = assistant.id;
+            parent = Some(assistant_id);
+            messages.push(user);
+            messages.push(assistant);
+            assistant_ids.push(assistant_id);
+        }
+        let tree = ConversationTree::from_messages(conv, messages).expect("tree");
+        (tree, assistant_ids)
+    }
+
+    #[test]
+    fn message_citations_pruned_on_active_and_inactive_conversation_deletion() {
+        let mut state = ShaleUiState::default();
+
+        let (tree_a, msgs_a) = build_rag_tree("RAG Thread A", 2);
+        let conv_a_id = tree_a.conversation().id;
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree_a),
+        });
+        for (ix, &msg_id) in msgs_a.iter().enumerate() {
+            state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+                conversation_id: conv_a_id,
+                message_id: msg_id,
+                citations: vec![test_core_citation(&format!("a-{ix}"))],
+            });
+            state.expanded_sources.insert(msg_id);
+        }
+
+        let (tree_b, msgs_b) = build_rag_tree("RAG Thread B", 2);
+        let conv_b_id = tree_b.conversation().id;
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree_b),
+        });
+        for (ix, &msg_id) in msgs_b.iter().enumerate() {
+            state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+                conversation_id: conv_b_id,
+                message_id: msg_id,
+                citations: vec![test_core_citation(&format!("b-{ix}"))],
+            });
+            state.expanded_sources.insert(msg_id);
+        }
+
+        assert_eq!(state.message_citations.len(), 4);
+        assert_eq!(state.message_citation_conversations.len(), 4);
+        assert_eq!(state.message_citation_order.len(), 4);
+
+        // Deleting inactive Conversation A prunes all of A's citations and expanded_sources
+        // without disturbing active Conversation B.
+        state.apply_core_event(CoreEvent::ConversationDeleted {
+            conversation_id: conv_a_id,
+        });
+        for &msg_id in &msgs_a {
+            assert!(!state.message_citations.contains_key(&msg_id));
+            assert!(!state.message_citation_conversations.contains_key(&msg_id));
+            assert!(!state.expanded_sources.contains(&msg_id));
+        }
+        for &msg_id in &msgs_b {
+            assert!(state.message_citations.contains_key(&msg_id));
+            assert!(state.expanded_sources.contains(&msg_id));
+        }
+        assert_eq!(state.message_citations.len(), 2);
+        assert_eq!(state.message_citation_order.len(), 2);
+
+        // Deleting active Conversation B prunes all remaining citations cleanly.
+        state.apply_core_event(CoreEvent::ConversationDeleted {
+            conversation_id: conv_b_id,
+        });
+        assert!(state.message_citations.is_empty());
+        assert!(state.message_citation_conversations.is_empty());
+        assert!(state.message_citation_order.is_empty());
+        assert!(state.expanded_sources.is_empty());
+
+        // Directly inserted active-tree citations (without tracking metadata) are also pruned
+        // when the active conversation is deleted.
+        let (tree_c, msgs_c) = build_rag_tree("Direct Fixture Thread", 1);
+        let conv_c_id = tree_c.conversation().id;
+        state.active_tree = Some(tree_c);
+        state.message_citations.insert(
+            msgs_c[0],
+            vec![KnowledgeCitation {
+                index: 1,
+                folder_name: "docs".into(),
+                path: "README.md".into(),
+                start_line: 1,
+                end_line: 1,
+                excerpt: "Direct entry".into(),
+                url: None,
+            }],
+        );
+        state.apply_core_event(CoreEvent::ConversationDeleted {
+            conversation_id: conv_c_id,
+        });
+        assert!(state.message_citations.is_empty());
+    }
+
+    #[test]
+    fn message_citations_bounded_across_many_rag_conversations_preserving_active() {
+        let mut state = ShaleUiState::default();
+
+        // Active conversation A has 5 RAG-grounded messages.
+        let (tree_a, msgs_a) = build_rag_tree("Active RAG Thread", 5);
+        let conv_a_id = tree_a.conversation().id;
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree_a),
+        });
+        for (ix, &msg_id) in msgs_a.iter().enumerate() {
+            state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+                conversation_id: conv_a_id,
+                message_id: msg_id,
+                citations: vec![test_core_citation(&format!("active-{ix}"))],
+            });
+        }
+
+        // Flood with citations from many background conversations while A remains active.
+        let total_bg = MAX_CACHED_MESSAGE_CITATIONS + 64;
+        let mut bg_msg_ids = Vec::with_capacity(total_bg);
+        for ix in 0..total_bg {
+            let bg_conv_id = ConversationId::new();
+            let bg_msg_id = MessageId::new();
+            bg_msg_ids.push(bg_msg_id);
+            state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+                conversation_id: bg_conv_id,
+                message_id: bg_msg_id,
+                citations: vec![test_core_citation(&format!("bg-{ix}"))],
+            });
+            assert!(
+                state.message_citations.len() <= MAX_CACHED_MESSAGE_CITATIONS,
+                "message_citations exceeded cap during background RAG flood: {}",
+                state.message_citations.len()
+            );
+        }
+
+        assert_eq!(state.message_citations.len(), MAX_CACHED_MESSAGE_CITATIONS);
+        assert_eq!(
+            state.message_citation_conversations.len(),
+            MAX_CACHED_MESSAGE_CITATIONS
+        );
+        assert_eq!(
+            state.message_citation_order.len(),
+            MAX_CACHED_MESSAGE_CITATIONS
+        );
+
+        // Every citation belonging to the active conversation must remain intact.
+        for &msg_id in &msgs_a {
+            assert!(
+                state.message_citations.contains_key(&msg_id),
+                "active-conversation citation {msg_id} was evicted by background conversations"
+            );
+        }
+        // Oldest background citations must have been evicted; most recent must remain.
+        assert!(!state.message_citations.contains_key(&bg_msg_ids[0]));
+        assert!(
+            state
+                .message_citations
+                .contains_key(bg_msg_ids.last().expect("bg"))
+        );
+
+        // Now switch across many distinct RAG-grounded conversations sequentially.
+        let switch_count = MAX_CACHED_MESSAGE_CITATIONS + 40;
+        let mut last_active_msgs = Vec::new();
+        for ix in 0..switch_count {
+            let (tree, msgs) = build_rag_tree(&format!("Switched RAG {ix}"), 2);
+            let conv_id = tree.conversation().id;
+            state.apply_core_event(CoreEvent::ConversationLoaded {
+                tree: Box::new(tree),
+            });
+            for (m_ix, &msg_id) in msgs.iter().enumerate() {
+                state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+                    conversation_id: conv_id,
+                    message_id: msg_id,
+                    citations: vec![test_core_citation(&format!("sw-{ix}-{m_ix}"))],
+                });
+            }
+            assert!(
+                state.message_citations.len() <= MAX_CACHED_MESSAGE_CITATIONS,
+                "message_citations exceeded cap after switch {ix}: {}",
+                state.message_citations.len()
+            );
+            last_active_msgs = msgs;
+        }
+
+        assert_eq!(state.message_citations.len(), MAX_CACHED_MESSAGE_CITATIONS);
+        assert_eq!(
+            state.message_citation_conversations.len(),
+            state.message_citations.len()
+        );
+        assert_eq!(
+            state.message_citation_order.len(),
+            state.message_citations.len()
+        );
+        for &msg_id in &last_active_msgs {
+            assert!(
+                state.message_citations.contains_key(&msg_id),
+                "currently active conversation citation must remain immediately visible"
+            );
+        }
+    }
+
+    #[test]
+    fn message_citations_revisit_refreshes_lru_and_caps_single_long_conversation() {
+        let mut state = ShaleUiState::default();
+
+        // Load Thread A and Thread B with one cited message each.
+        let (tree_a, msgs_a) = build_rag_tree("Thread A", 1);
+        let conv_a_id = tree_a.conversation().id;
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree_a.clone()),
+        });
+        state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+            conversation_id: conv_a_id,
+            message_id: msgs_a[0],
+            citations: vec![test_core_citation("thread-a")],
+        });
+
+        let (tree_b, msgs_b) = build_rag_tree("Thread B", 1);
+        let conv_b_id = tree_b.conversation().id;
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree_b),
+        });
+        state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+            conversation_id: conv_b_id,
+            message_id: msgs_b[0],
+            citations: vec![test_core_citation("thread-b")],
+        });
+
+        // Revisit Thread A so its citation becomes more recent than Thread B's.
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree_a),
+        });
+
+        // Switch through MAX_CACHED_MESSAGE_CITATIONS - 1 new threads (forcing 1 eviction).
+        for ix in 0..(MAX_CACHED_MESSAGE_CITATIONS - 1) {
+            let (tree, msgs) = build_rag_tree(&format!("Filler {ix}"), 1);
+            let conv_id = tree.conversation().id;
+            state.apply_core_event(CoreEvent::ConversationLoaded {
+                tree: Box::new(tree),
+            });
+            state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+                conversation_id: conv_id,
+                message_id: msgs[0],
+                citations: vec![test_core_citation(&format!("filler-{ix}"))],
+            });
+        }
+
+        assert_eq!(state.message_citations.len(), MAX_CACHED_MESSAGE_CITATIONS);
+        assert!(
+            !state.message_citations.contains_key(&msgs_b[0]),
+            "least-recently-visited Thread B citation should be evicted first"
+        );
+        assert!(
+            state.message_citations.contains_key(&msgs_a[0]),
+            "recently-revisited Thread A citation should survive the first eviction"
+        );
+
+        // Updating an existing message's citations must replace in place without duplicating
+        // entries, and an empty citation update removes the entry cleanly.
+        let (long_tree, long_msgs) =
+            build_rag_tree("Single Long RAG Thread", MAX_CACHED_MESSAGE_CITATIONS + 20);
+        let long_conv_id = long_tree.conversation().id;
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(long_tree),
+        });
+        for (ix, &msg_id) in long_msgs.iter().enumerate() {
+            state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+                conversation_id: long_conv_id,
+                message_id: msg_id,
+                citations: vec![test_core_citation(&format!("long-{ix}"))],
+            });
+            assert!(state.message_citations.len() <= MAX_CACHED_MESSAGE_CITATIONS);
+        }
+
+        assert_eq!(state.message_citations.len(), MAX_CACHED_MESSAGE_CITATIONS);
+        assert_eq!(
+            state.message_citation_order.len(),
+            MAX_CACHED_MESSAGE_CITATIONS
+        );
+        // Oldest 20 messages from the single over-cap conversation were evicted; newest survive.
+        for &old_id in &long_msgs[..20] {
+            assert!(!state.message_citations.contains_key(&old_id));
+        }
+        for &recent_id in &long_msgs[20..] {
+            assert!(state.message_citations.contains_key(&recent_id));
+        }
+
+        let last_id = *long_msgs.last().expect("last msg");
+        state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+            conversation_id: long_conv_id,
+            message_id: last_id,
+            citations: vec![test_core_citation("updated-last")],
+        });
+        assert_eq!(state.message_citations.len(), MAX_CACHED_MESSAGE_CITATIONS);
+        assert_eq!(
+            state.message_citation_order.len(),
+            MAX_CACHED_MESSAGE_CITATIONS
+        );
+        assert_eq!(
+            state.message_citations[&last_id][0].path,
+            "notes/updated-last.md"
+        );
+
+        state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+            conversation_id: long_conv_id,
+            message_id: last_id,
+            citations: Vec::new(),
+        });
+        assert!(!state.message_citations.contains_key(&last_id));
+        assert!(!state.message_citation_conversations.contains_key(&last_id));
+        assert_eq!(
+            state.message_citations.len(),
+            MAX_CACHED_MESSAGE_CITATIONS - 1
+        );
+        assert_eq!(
+            state.message_citation_order.len(),
+            MAX_CACHED_MESSAGE_CITATIONS - 1
+        );
+    }
+
+    #[test]
+    fn message_citations_active_eviction_invalidates_both_incoming_and_evicted_rows() {
+        let mut state = ShaleUiState::default();
+
+        // Single active conversation with MAX_CACHED_MESSAGE_CITATIONS + 1 assistant turns,
+        // plus one sibling branch message on the last turn to test off-branch arrivals.
+        let (mut tree, msgs) =
+            build_rag_tree("Active Eviction Effects", MAX_CACHED_MESSAGE_CITATIONS + 1);
+        let conv_id = tree.conversation().id;
+        let last_active_id = *msgs.last().expect("257th assistant msg");
+        let last_parent = tree.get(last_active_id).and_then(|m| m.parent_id);
+        let off_branch_msg = Message::assistant(
+            conv_id,
+            last_parent,
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            "Sibling branch answer [1].",
+            MessageStatus::Complete,
+        );
+        let off_branch_id = off_branch_msg.id;
+        tree.insert_message(off_branch_msg)
+            .expect("insert off-branch assistant");
+        tree.conversation_mut().active_leaf = Some(last_active_id);
+
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+
+        // Fill the cache with 1 inactive citation and MAX_CACHED_MESSAGE_CITATIONS - 1 active
+        // citations, then add the 256th active citation: inactive eviction must only remeasure
+        // the incoming active row.
+        let bg_conv_id = ConversationId::new();
+        let bg_msg_id = MessageId::new();
+        let bg_effect = state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+            conversation_id: bg_conv_id,
+            message_id: bg_msg_id,
+            citations: vec![test_core_citation("inactive-bg")],
+        });
+        assert!(bg_effect.remeasure_rows().is_empty());
+
+        for (ix, &msg_id) in msgs[..MAX_CACHED_MESSAGE_CITATIONS].iter().enumerate() {
+            let expected_row = state.active_row_index(msg_id).expect("active row");
+            let eff = state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+                conversation_id: conv_id,
+                message_id: msg_id,
+                citations: vec![test_core_citation(&format!("active-{ix}"))],
+            });
+            assert_eq!(eff.remeasure_row, Some(expected_row));
+            assert!(
+                eff.extra_remeasure_rows.is_empty(),
+                "inactive eviction should not invalidate any second active row"
+            );
+            assert_eq!(eff.remeasure_rows(), vec![expected_row]);
+        }
+        assert!(!state.message_citations.contains_key(&bg_msg_id));
+        assert_eq!(state.message_citations.len(), MAX_CACHED_MESSAGE_CITATIONS);
+
+        // Expand Sources on the oldest cited active message, then load citations for the 257th.
+        let oldest_id = msgs[0];
+        let oldest_row = state.active_row_index(oldest_id).expect("oldest row");
+        let incoming_row = state
+            .active_row_index(last_active_id)
+            .expect("incoming 257th row");
+        state.expanded_sources.insert(oldest_id);
+
+        let eviction_effect = state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+            conversation_id: conv_id,
+            message_id: last_active_id,
+            citations: vec![test_core_citation("active-256")],
+        });
+
+        assert!(!state.message_citations.contains_key(&oldest_id));
+        assert!(
+            !state
+                .message_citation_conversations
+                .contains_key(&oldest_id)
+        );
+        assert!(
+            !state.expanded_sources.contains(&oldest_id),
+            "evicted message must also be removed from expanded_sources"
+        );
+        assert!(state.message_citations.contains_key(&last_active_id));
+        assert_eq!(eviction_effect.remeasure_row, Some(incoming_row));
+        assert_eq!(eviction_effect.extra_remeasure_rows, vec![oldest_row]);
+        assert_eq!(
+            eviction_effect.remeasure_rows(),
+            vec![incoming_row, oldest_row]
+        );
+
+        // Loading citations for an off-branch message of the active conversation evicts the next
+        // oldest active-branch citation (`msgs[1]`) and must still request remeasurement for it.
+        let second_oldest_id = msgs[1];
+        let second_oldest_row = state
+            .active_row_index(second_oldest_id)
+            .expect("second oldest row");
+        assert!(state.active_row_index(off_branch_id).is_none());
+        let off_branch_effect = state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+            conversation_id: conv_id,
+            message_id: off_branch_id,
+            citations: vec![test_core_citation("off-branch")],
+        });
+        assert!(!state.message_citations.contains_key(&second_oldest_id));
+        assert_eq!(off_branch_effect.remeasure_row, Some(second_oldest_row));
+        assert!(off_branch_effect.extra_remeasure_rows.is_empty());
+        assert_eq!(off_branch_effect.remeasure_rows(), vec![second_oldest_row]);
+    }
+
+    #[test]
+    fn message_timestamp_converts_fractional_hour_and_midnight_offsets() {
+        let ist = FixedOffset::east_opt(5 * 3600 + 30 * 60).expect("UTC+05:30");
+        let npt = FixedOffset::east_opt(5 * 3600 + 45 * 60).expect("UTC+05:45");
+        let nst = FixedOffset::west_opt(3 * 3600 + 30 * 60).expect("UTC-03:30");
+        let pst = FixedOffset::west_opt(8 * 3600).expect("UTC-08:00");
+        let utc_zero = FixedOffset::east_opt(0).expect("UTC+00:00");
+
+        // Exact issue #363 scenario: 17:46 UTC in Asia/Kolkata (+05:30) displays 23:16.
+        let ts_evening = Utc.with_ymd_and_hms(2026, 12, 19, 17, 46, 0).unwrap();
+        assert_eq!(format_message_timestamp_in(ts_evening, &ist), "23:16");
+        assert_eq!(format_message_timestamp_in(ts_evening, &utc_zero), "17:46");
+
+        // Forward midnight rollover across a fractional-hour offset (+05:30 and +05:45).
+        let ts_late_utc = Utc.with_ymd_and_hms(2026, 12, 19, 20, 45, 0).unwrap();
+        assert_eq!(format_message_timestamp_in(ts_late_utc, &ist), "02:15");
+        let ts_midnight_boundary = Utc.with_ymd_and_hms(2026, 12, 19, 18, 30, 0).unwrap();
+        assert_eq!(
+            format_message_timestamp_in(ts_midnight_boundary, &ist),
+            "00:00"
+        );
+        assert_eq!(
+            format_message_timestamp_in(ts_midnight_boundary, &npt),
+            "00:15"
+        );
+
+        // Backward midnight rollover across negative fractional and whole-hour offsets.
+        let ts_early_utc = Utc.with_ymd_and_hms(2026, 12, 19, 2, 15, 0).unwrap();
+        assert_eq!(format_message_timestamp_in(ts_early_utc, &nst), "22:45");
+        let ts_early_pst = Utc.with_ymd_and_hms(2026, 12, 19, 3, 5, 0).unwrap();
+        assert_eq!(format_message_timestamp_in(ts_early_pst, &pst), "19:05");
+
+        // Local helper matches chrono::Local directly.
+        assert_eq!(
+            format_message_timestamp_local(ts_evening),
+            ts_evening.with_timezone(&Local).format("%H:%M").to_string()
+        );
+
+        // ShaleUiState honors explicit timestamp_offset and falls back to Local without
+        // altering the stored UTC timestamp on Message.
+        let mut msg = Message::user(ConversationId::new(), None, "Check timestamp");
+        msg.created_at = ts_evening;
+
+        let mut state = ShaleUiState::default();
+        assert_eq!(
+            state.format_message_timestamp(msg.created_at),
+            format_message_timestamp_local(ts_evening)
+        );
+        state.timestamp_offset = Some(ist);
+        assert_eq!(state.format_message_timestamp(msg.created_at), "23:16");
+        assert_eq!(msg.created_at, ts_evening);
     }
 }

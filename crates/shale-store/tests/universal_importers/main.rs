@@ -21,9 +21,11 @@ use shale_store::{
 
 use tempfile::tempdir;
 
+mod chatbox_and_inline_markup;
+mod embedded_documents;
 mod markdown_and_jsonl;
 mod provider_formats;
-mod streaming_and_regressions;
+mod shale_json_round_trip;
 mod validation_and_limits;
 
 fn mem_store() -> Store {

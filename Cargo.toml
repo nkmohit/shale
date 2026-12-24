@@ -9,6 +9,7 @@ members = [
     "crates/shale-app",
     "crates/shale-bench",
 ]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"
@@ -47,16 +48,20 @@ async-trait = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "http2", "charset"] }
 bytes = "1"
 url = "2"
+encoding_rs = "0.8"
+# HTML named-entity table only; same version that gpui-kit already pulls in via html5ever
+markup5ever = "0.12"
 axum = "0.8"
 
 # Persistence & OS secret storage
-rusqlite = { version = "0.44", features = ["bundled", "modern_sqlite"] }
+rusqlite = { version = "0.44", features = ["bundled", "functions", "modern_sqlite"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
 dirs = "7"
 
 # Core data, serialization, errors & observability
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Without `float_roundtrip`, a stored number can come back with a different last digit.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
 anyhow = "1"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
@@ -64,11 +69,18 @@ chrono = { version = "0.4", features = ["serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 base64 = "0.23"
+unicode-segmentation = "1"
+# NFC only. `idna` already links this crate, so the Unicode tables are not duplicated.
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 flate2 = "1"
+# Verifies the minisign signature on release checksum manifests (no dependencies)
+minisign-verify = "0.3.2"
 
 # Testing & screenshot tooling
 image = { version = "0.25", default-features = false, features = ["png"] }
 tempfile = "3"
+# Signs mock release manifests with throwaway keys in updater tests (dev-dependency only)
+minisign = "0.11"
 
 [profile.dev]
 debug = 0
@@ -78,4 +90,5 @@ lto = "fat"
 strip = "symbols"
 codegen-units = 1
 opt-level = 3
-panic = "abort"
+# Engine tasks recover from panics, so release builds must unwind like debug ones.
+panic = "unwind"

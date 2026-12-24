@@ -1,0 +1,7 @@
+flowchart TD
+  subgraph Core [Core Engine]
+    A[Start] --> B{Check?}
+    B -->|Yes| C((Done))
+    B -.->|Retry| A
+  end
+  C & B ==> D[/Output/]

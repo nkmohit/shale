@@ -1,0 +1,731 @@
+use std::sync::Arc;
+
+use shale_core::{AppCommand, Conversation, ConversationId, NotificationLevel};
+
+use crate::hotkey::HotkeyCommand;
+
+use super::EngineState;
+use super::arena::{dispatch_stop_arena, handle_pick_arena_winner, handle_run_arena};
+use super::attachments::{handle_attach_files, handle_fetch_url_context};
+use super::bootstrap::dispatch_sync_window_state;
+use super::compaction::handle_compact_branch;
+use super::conversations::{
+    handle_create_conversation, handle_create_folder, handle_delete_conversation,
+    handle_delete_folder, handle_fork_conversation, handle_move_conversation_to_folder,
+    handle_pin_conversation, handle_rename_conversation, handle_rename_folder,
+    handle_select_branch_node, handle_select_conversation, handle_switch_branch,
+};
+use super::costs::handle_update_monthly_budget;
+use super::import_export::{
+    dispatch_export_artifact, handle_export_conversation, handle_import_auto,
+    handle_import_chatgpt, handle_import_default_external_config, handle_import_external_config,
+};
+use super::knowledge::{
+    handle_add_knowledge_folder, handle_list_indexed_files, handle_reindex_knowledge_folder,
+    handle_remove_knowledge_folder, handle_search_knowledge_preview,
+    handle_test_knowledge_embeddings, handle_toggle_knowledge_folder,
+};
+use super::mcp::{
+    dispatch_approve_tool_call, dispatch_deny_tool_call, dispatch_set_tool_always_allow,
+    handle_delete_mcp_server, handle_save_mcp_server, handle_set_mcp_server_enabled,
+};
+use super::models::{handle_discover_local_runtimes, handle_refresh_models};
+use super::providers::{
+    handle_delete_api_key, handle_delete_provider_config, handle_install_provider_preset,
+    handle_save_api_key, handle_save_provider_config,
+};
+use super::quick_ask::{
+    PromoteQuickAskRequest, QuickAskStreamRequest, dispatch_cancel_quick_ask,
+    dispatch_run_quick_ask, handle_promote_quick_ask,
+};
+use super::scheduler::{BackgroundTaskKey, LaneKey};
+use super::settings::{
+    dispatch_hotkey_command, handle_acknowledge_startup_notice, handle_check_for_updates,
+    handle_delete_preset, handle_delete_prompt_template, handle_import_prompt_templates,
+    handle_import_zed_theme, handle_record_prompt_template_use, handle_save_preferences,
+    handle_save_preset, handle_save_prompt_template, handle_select_preset,
+};
+use super::streaming::dispatch_stop_generation;
+use super::titles::handle_regenerate_title;
+use super::turns::{
+    EditAndBranchParams, RegenerateParams, SendMessageParams, handle_edit_and_branch,
+    handle_regenerate, handle_send_message,
+};
+use super::web_tools::handle_set_web_search_key;
+
+/// Dispatches an [`AppCommand`] without ever awaiting I/O inside `run_engine_loop`.
+///
+/// Urgent control commands (`StopGeneration`, `StopArena`, `ApproveToolCall`, `DenyToolCall`,
+/// `SearchConversations`) complete synchronously in microseconds; all SQLite,
+/// keychain, filesystem, and MCP lifecycle commands run off-loop in keyed FIFO lanes.
+pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
+    match cmd {
+        AppCommand::SendMessage {
+            conversation_id,
+            parent_id,
+            content,
+            attachments,
+            provider_id,
+            provider,
+            model_id,
+            params,
+            use_knowledge,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_send_message(
+                    &s,
+                    SendMessageParams {
+                        conversation_id,
+                        parent_id,
+                        content,
+                        attachments,
+                        provider_id,
+                        provider,
+                        model_id,
+                        params,
+                        use_knowledge,
+                    },
+                )
+                .await;
+            });
+        }
+        AppCommand::EditAndBranch {
+            conversation_id,
+            target_message_id,
+            new_content,
+            attachments,
+            provider_id,
+            provider,
+            model_id,
+            params,
+            use_knowledge,
+        } => {
+            state.next_selection_seq();
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_edit_and_branch(
+                    &s,
+                    EditAndBranchParams {
+                        conversation_id,
+                        target_message_id,
+                        new_content,
+                        attachments,
+                        provider_id,
+                        provider,
+                        model_id,
+                        params,
+                        use_knowledge,
+                    },
+                )
+                .await;
+            });
+        }
+        AppCommand::Regenerate {
+            conversation_id,
+            assistant_message_id,
+            provider_id,
+            provider,
+            model_id,
+            params,
+            use_knowledge,
+        } => {
+            state.next_selection_seq();
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_regenerate(
+                    &s,
+                    RegenerateParams {
+                        conversation_id,
+                        assistant_message_id,
+                        provider_id,
+                        provider,
+                        model_id,
+                        params,
+                        use_knowledge,
+                    },
+                )
+                .await;
+            });
+        }
+        AppCommand::StopGeneration {
+            conversation_id,
+            message_id,
+        } => {
+            dispatch_stop_generation(state, conversation_id, message_id);
+        }
+        AppCommand::StopArena { session_id } => {
+            dispatch_stop_arena(state, session_id);
+        }
+        AppCommand::RunArena { prompt, targets } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Arena, async move {
+                handle_run_arena(&s, prompt, targets).await;
+            });
+        }
+        AppCommand::PickArenaWinner {
+            session_id,
+            column_index,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Arena, async move {
+                handle_pick_arena_winner(&s, session_id, column_index).await;
+            });
+        }
+        AppCommand::RunQuickAsk {
+            window_id,
+            request_id,
+            prompt,
+            provider_id,
+            provider,
+            model_id,
+            params,
+        } => {
+            dispatch_run_quick_ask(
+                state,
+                QuickAskStreamRequest {
+                    window_id,
+                    request_id,
+                    prompt,
+                    provider_id,
+                    provider,
+                    model_id,
+                    params,
+                },
+            );
+        }
+        AppCommand::CancelQuickAsk {
+            window_id,
+            request_id,
+        } => {
+            dispatch_cancel_quick_ask(state, window_id, request_id);
+        }
+        AppCommand::PromoteQuickAsk {
+            window_id,
+            conversation_id,
+            prompt,
+            response,
+            provider,
+            model_id,
+            usage,
+            latency,
+        } => {
+            // Stop this window's in-flight ephemeral Quick Ask stream before promoting to a persisted thread.
+            // Arena's "Continue →" reuses PromoteQuickAsk; Arena and Quick Ask modes are mutually exclusive
+            // within a window, but another window may still be waiting for its own answer.
+            dispatch_cancel_quick_ask(state, window_id, None);
+            state.next_selection_seq();
+            let conv_id = conversation_id.unwrap_or_else(ConversationId::new);
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conv_id, async move {
+                handle_promote_quick_ask(
+                    &s,
+                    PromoteQuickAskRequest {
+                        conversation_id: conv_id,
+                        prompt,
+                        response,
+                        provider,
+                        model_id,
+                        usage,
+                        latency,
+                    },
+                )
+                .await;
+            });
+        }
+        AppCommand::SearchConversations {
+            window_id,
+            request_seq,
+            query,
+            limit,
+        } => {
+            state.enqueue_search(window_id, request_seq, query, limit);
+        }
+        AppCommand::SelectConversation { conversation_id } => {
+            let selection_seq = state.next_selection_seq();
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_select_conversation(&s, conversation_id, selection_seq).await;
+            });
+        }
+        AppCommand::CreateConversation {
+            title,
+            folder_id,
+            preset_id,
+        } => {
+            state.next_selection_seq();
+            let mut conv = Conversation::new(
+                title
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| "New Chat".into()),
+            );
+            conv.folder_id = folder_id;
+            conv.preset_id = preset_id;
+            let cid = conv.id;
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(cid, async move {
+                handle_create_conversation(&s, conv).await;
+            });
+        }
+        AppCommand::RenameConversation {
+            conversation_id,
+            title,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_rename_conversation(&s, conversation_id, title).await;
+            });
+        }
+        AppCommand::DeleteConversation { conversation_id } => {
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_delete_conversation(&s, conversation_id).await;
+            });
+        }
+        AppCommand::PinConversation {
+            conversation_id,
+            pinned,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_pin_conversation(&s, conversation_id, pinned).await;
+            });
+        }
+        AppCommand::CreateFolder { name } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Folders, async move {
+                handle_create_folder(&s, name).await;
+            });
+        }
+        AppCommand::RenameFolder { folder_id, name } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Folders, async move {
+                handle_rename_folder(&s, folder_id, name).await;
+            });
+        }
+        AppCommand::DeleteFolder { folder_id } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Folders, async move {
+                handle_delete_folder(&s, folder_id).await;
+            });
+        }
+        AppCommand::MoveConversationToFolder {
+            conversation_id,
+            folder_id,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_move_conversation_to_folder(&s, conversation_id, folder_id).await;
+            });
+        }
+        AppCommand::SwitchBranch {
+            conversation_id,
+            message_id,
+            delta,
+        } => {
+            state.next_selection_seq();
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_switch_branch(&s, conversation_id, message_id, delta).await;
+            });
+        }
+        AppCommand::SelectBranchNode {
+            conversation_id,
+            message_id,
+        } => {
+            state.next_selection_seq();
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_select_branch_node(&s, conversation_id, message_id).await;
+            });
+        }
+        AppCommand::ForkConversation {
+            conversation_id,
+            pivot_message_id,
+            new_title,
+        } => {
+            state.next_selection_seq();
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_fork_conversation(&s, conversation_id, pivot_message_id, new_title).await;
+            });
+        }
+        AppCommand::ApproveToolCall {
+            conversation_id,
+            message_id,
+            tool_call_id,
+        } => {
+            dispatch_approve_tool_call(state, conversation_id, message_id, tool_call_id);
+        }
+        AppCommand::DenyToolCall {
+            conversation_id,
+            message_id,
+            tool_call_id,
+            reason,
+        } => {
+            dispatch_deny_tool_call(state, conversation_id, message_id, tool_call_id, reason);
+        }
+        AppCommand::SetToolAlwaysAllow {
+            server_id,
+            tool_name,
+            allowed,
+        } => {
+            dispatch_set_tool_always_allow(state, server_id, tool_name, allowed);
+        }
+        AppCommand::RefreshModels {
+            provider_id,
+            provider,
+        } => {
+            let key = BackgroundTaskKey::RefreshModels {
+                provider_id,
+                provider,
+            };
+            let s = Arc::clone(state);
+            if !state.try_spawn_background_task(key, move |cancel| async move {
+                handle_refresh_models(&s, provider_id, provider, cancel).await;
+            }) {
+                tracing::debug!(
+                    ?provider_id,
+                    ?provider,
+                    "deduplicated in-flight RefreshModels request"
+                );
+            }
+        }
+        AppCommand::SaveProviderConfig { config } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Providers, async move {
+                handle_save_provider_config(&s, config).await;
+            });
+        }
+        AppCommand::DeleteProviderConfig { provider_id } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Providers, async move {
+                handle_delete_provider_config(&s, provider_id).await;
+            });
+        }
+        AppCommand::InstallProviderPreset { preset_id } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Providers, async move {
+                handle_install_provider_preset(&s, preset_id).await;
+            });
+        }
+        AppCommand::SaveApiKey {
+            provider_id,
+            provider,
+            account,
+            api_key,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Secrets, async move {
+                handle_save_api_key(&s, provider_id, provider, account, api_key).await;
+            });
+        }
+        AppCommand::DeleteApiKey {
+            provider_id,
+            provider,
+            account,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Secrets, async move {
+                handle_delete_api_key(&s, provider_id, provider, account).await;
+            });
+        }
+        AppCommand::ExportConversation {
+            conversation_id,
+            format,
+            destination_path,
+            overwrite_existing,
+        } => {
+            let s = Arc::clone(state);
+            if !state.try_spawn_background_task(
+                BackgroundTaskKey::ExportConversation(conversation_id),
+                move |cancel| async move {
+                    handle_export_conversation(
+                        &s,
+                        conversation_id,
+                        format,
+                        destination_path,
+                        overwrite_existing,
+                        cancel,
+                    )
+                    .await;
+                },
+            ) {
+                tracing::debug!(
+                    %conversation_id,
+                    "deduplicated in-flight ExportConversation request"
+                );
+            }
+        }
+        AppCommand::ExportArtifact { filename, content } => {
+            dispatch_export_artifact(state, filename, content);
+        }
+        AppCommand::ImportChatGpt { source_path } => {
+            let s = Arc::clone(state);
+            if !state.try_spawn_background_task(
+                BackgroundTaskKey::ImportChatGpt,
+                move |cancel| async move {
+                    handle_import_chatgpt(&s, source_path, cancel).await;
+                },
+            ) {
+                state.notify(
+                    NotificationLevel::Info,
+                    "ChatGPT Import In Progress",
+                    "A ChatGPT import is already running.",
+                );
+            }
+        }
+        AppCommand::ImportAuto { source_path } => {
+            let s = Arc::clone(state);
+            if !state.try_spawn_background_task(
+                BackgroundTaskKey::ImportAuto,
+                move |cancel| async move {
+                    handle_import_auto(&s, source_path, cancel).await;
+                },
+            ) {
+                state.notify(
+                    NotificationLevel::Info,
+                    "Import In Progress",
+                    "An import is already running.",
+                );
+            }
+        }
+        AppCommand::ImportExternalConfig { source_path } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Mcp, async move {
+                handle_import_external_config(&s, source_path).await;
+            });
+        }
+        AppCommand::ImportDefaultExternalConfig { app } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Mcp, async move {
+                handle_import_default_external_config(&s, app, |name| std::env::var_os(name)).await;
+            });
+        }
+        AppCommand::DiscoverLocalRuntimes => {
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                handle_discover_local_runtimes(&s).await;
+            });
+        }
+        AppCommand::AddKnowledgeFolder { path } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Knowledge, async move {
+                handle_add_knowledge_folder(&s, path).await;
+            });
+        }
+        AppCommand::RemoveKnowledgeFolder { folder_id } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Knowledge, async move {
+                handle_remove_knowledge_folder(&s, folder_id).await;
+            });
+        }
+        AppCommand::ToggleKnowledgeFolder { folder_id, enabled } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Knowledge, async move {
+                handle_toggle_knowledge_folder(&s, folder_id, enabled).await;
+            });
+        }
+        AppCommand::ReindexKnowledgeFolder { folder_id } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Knowledge, async move {
+                handle_reindex_knowledge_folder(&s, folder_id).await;
+            });
+        }
+        AppCommand::TestKnowledgeEmbeddings { config } => {
+            // Not on the Knowledge lane: a long reindex must not delay the result.
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                handle_test_knowledge_embeddings(&s, config).await;
+            });
+        }
+        AppCommand::AttachFiles { paths } => {
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                handle_attach_files(&s, paths).await;
+            });
+        }
+        AppCommand::FetchUrlContext { url } => {
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                handle_fetch_url_context(&s, url).await;
+            });
+        }
+        AppCommand::SearchKnowledgePreview {
+            query,
+            folder_ids,
+            limit,
+        } => {
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                handle_search_knowledge_preview(&s, query, folder_ids, limit).await;
+            });
+        }
+        AppCommand::ListIndexedFiles { query, limit } => {
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                handle_list_indexed_files(&s, query, limit).await;
+            });
+        }
+        AppCommand::CheckForUpdates => {
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                handle_check_for_updates(&s).await;
+            });
+        }
+        AppCommand::SaveWebSearchKey { backend, api_key } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Secrets, async move {
+                handle_set_web_search_key(&s, backend, Some(api_key)).await;
+            });
+        }
+        AppCommand::DeleteWebSearchKey { backend } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Secrets, async move {
+                handle_set_web_search_key(&s, backend, None).await;
+            });
+        }
+        AppCommand::SavePreferences { preferences } => {
+            // Applied before the save is queued so a message sent right after
+            // flipping the web search toggle already sees the new value.
+            state.apply_web_search_preference(&preferences);
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Preferences, async move {
+                handle_save_preferences(&s, preferences).await;
+            });
+        }
+        AppCommand::AcknowledgeStartupNotice { id } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Preferences, async move {
+                handle_acknowledge_startup_notice(&s, id).await;
+            });
+        }
+        AppCommand::SelectPreset { preset_id } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Presets, async move {
+                handle_select_preset(&s, preset_id).await;
+            });
+        }
+        AppCommand::SavePreset { preset } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Presets, async move {
+                handle_save_preset(&s, preset).await;
+            });
+        }
+        AppCommand::DeletePreset { preset_id } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Presets, async move {
+                handle_delete_preset(&s, preset_id).await;
+            });
+        }
+        AppCommand::SavePromptTemplate { template } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Presets, async move {
+                handle_save_prompt_template(&s, template).await;
+            });
+        }
+        AppCommand::DeletePromptTemplate { command } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Presets, async move {
+                handle_delete_prompt_template(&s, command).await;
+            });
+        }
+        AppCommand::RecordPromptTemplateUse { command } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Presets, async move {
+                handle_record_prompt_template_use(&s, command).await;
+            });
+        }
+        AppCommand::ImportPromptTemplates { json, mode } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Presets, async move {
+                handle_import_prompt_templates(&s, json, mode).await;
+            });
+        }
+        AppCommand::SaveMcpServer { config } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Mcp, async move {
+                handle_save_mcp_server(&s, config).await;
+            });
+        }
+        AppCommand::SetMcpServerEnabled { server_id, enabled } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Mcp, async move {
+                handle_set_mcp_server_enabled(&s, server_id, enabled).await;
+            });
+        }
+        AppCommand::DeleteMcpServer { server_id } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Mcp, async move {
+                handle_delete_mcp_server(&s, server_id).await;
+            });
+        }
+        AppCommand::ImportZedTheme { json } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Themes, async move {
+                handle_import_zed_theme(&s, json).await;
+            });
+        }
+        AppCommand::RequestCostSummary { period } => {
+            state.dispatch_cost_summary(period);
+        }
+        AppCommand::RebindGlobalShortcut { shortcut } => {
+            dispatch_hotkey_command(state, HotkeyCommand::RebindQuickAsk { shortcut });
+        }
+        AppCommand::RefreshGlobalHotkeyStatus => {
+            dispatch_hotkey_command(state, HotkeyCommand::RefreshStatus);
+        }
+        AppCommand::SyncWindowState => {
+            dispatch_sync_window_state(state);
+        }
+        AppCommand::CompactBranch {
+            conversation_id,
+            pivot_message_id,
+            provider_id,
+            provider,
+            model_id,
+            params,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Conversation(conversation_id), async move {
+                handle_compact_branch(
+                    &s,
+                    conversation_id,
+                    pivot_message_id,
+                    provider_id,
+                    provider,
+                    model_id,
+                    params,
+                )
+                .await;
+            });
+        }
+        AppCommand::RegenerateTitle {
+            conversation_id,
+            provider_id,
+            provider,
+            model_id,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Conversation(conversation_id), async move {
+                handle_regenerate_title(&s, conversation_id, provider_id, provider, model_id).await;
+            });
+        }
+        AppCommand::UpdateMonthlyBudget {
+            monthly_budget_usd,
+            warning_pct,
+            confirm_over_budget,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Preferences, async move {
+                handle_update_monthly_budget(
+                    &s,
+                    monthly_budget_usd,
+                    warning_pct,
+                    confirm_over_budget,
+                )
+                .await;
+            });
+        }
+    }
+}

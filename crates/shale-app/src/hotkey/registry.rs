@@ -58,19 +58,25 @@ pub struct HotkeyDaemon {
 }
 
 impl HotkeyDaemon {
-    /// Creates a new [`HotkeyDaemon`] wrapping `backend` and returns its
-    /// non-blocking [`HotkeyEvent`] receiver.
+    /// Creates a new [`HotkeyDaemon`] wrapping `backend` and delivering events
+    /// into a pre-created [`HotkeyEventSink`].
     #[must_use]
-    pub fn new(backend: Box<dyn HotkeyBackend>) -> (Self, mpsc::UnboundedReceiver<HotkeyEvent>) {
-        let (sink, rx) = HotkeyEventSink::channel();
-        let daemon = Self {
+    pub fn with_sink(backend: Box<dyn HotkeyBackend>, sink: HotkeyEventSink) -> Self {
+        Self {
             backend,
             sink,
             state: DaemonState::Idle,
             bindings: BTreeMap::new(),
             shortcut_index: BTreeMap::new(),
-        };
-        (daemon, rx)
+        }
+    }
+
+    /// Creates a new [`HotkeyDaemon`] wrapping `backend` and returns its
+    /// non-blocking [`HotkeyEvent`] receiver.
+    #[must_use]
+    pub fn new(backend: Box<dyn HotkeyBackend>) -> (Self, mpsc::UnboundedReceiver<HotkeyEvent>) {
+        let (sink, rx) = HotkeyEventSink::channel();
+        (Self::with_sink(backend, sink), rx)
     }
 
     /// Creates a [`HotkeyDaemon`] using the auto-detected backend for the
@@ -136,22 +142,8 @@ impl HotkeyDaemon {
     /// [`HotkeyEvent::PortalUnavailable`], and returns
     /// [`DaemonStartOutcome::Degraded`].
     pub fn start(&mut self) -> DaemonStartOutcome {
-        match &self.state {
-            DaemonState::Running { backend } => {
-                return DaemonStartOutcome::Active { backend: *backend };
-            }
-            DaemonState::Degraded {
-                backend,
-                reason,
-                fallback_instructions,
-            } => {
-                return DaemonStartOutcome::Degraded {
-                    backend: *backend,
-                    reason: reason.clone(),
-                    fallback_instructions: fallback_instructions.clone(),
-                };
-            }
-            DaemonState::Idle | DaemonState::Stopped => {}
+        if let Some(outcome) = self.current_outcome() {
+            return outcome;
         }
 
         let backend_kind = self.backend.kind();
@@ -191,15 +183,61 @@ impl HotkeyDaemon {
         }
     }
 
+    /// Probes the backend of a degraded daemon again, for example because the
+    /// desktop portal started after Shale did. Does nothing in any other state.
+    pub(super) fn reprobe_if_degraded(&mut self) {
+        if !self.is_degraded() {
+            return;
+        }
+        // A start that failed halfway can leave a backend session half open,
+        // which would make the next start fail for that reason alone.
+        if let Err(err) = self.backend.stop() {
+            tracing::debug!(error = %err, "failed to reset hotkey backend before probing again");
+        }
+        self.state = DaemonState::Idle;
+        self.start();
+    }
+
+    /// Start outcome matching the current state, or `None` when not started.
+    pub(super) fn current_outcome(&self) -> Option<DaemonStartOutcome> {
+        match &self.state {
+            DaemonState::Running { backend } => {
+                Some(DaemonStartOutcome::Active { backend: *backend })
+            }
+            DaemonState::Degraded {
+                backend,
+                reason,
+                fallback_instructions,
+            } => Some(DaemonStartOutcome::Degraded {
+                backend: *backend,
+                reason: reason.clone(),
+                fallback_instructions: fallback_instructions.clone(),
+            }),
+            DaemonState::Idle | DaemonState::Stopped => None,
+        }
+    }
+
     /// Starts the daemon and registers the default Quick Ask global shortcut
     /// when the backend is active.
     ///
     /// Degraded startup or registration failures are logged and emitted on the
     /// event channel without failing application startup.
     pub fn start_with_quick_ask(&mut self) -> DaemonStartOutcome {
+        self.start_with_quick_ask_shortcut(GlobalShortcut::default_quick_ask())
+    }
+
+    /// Like [`Self::start_with_quick_ask`], but binds Quick Ask to `shortcut`
+    /// (the user's saved preference) instead of the built-in default.
+    pub fn start_with_quick_ask_shortcut(
+        &mut self,
+        shortcut: GlobalShortcut,
+    ) -> DaemonStartOutcome {
         let outcome = self.start();
         if let DaemonStartOutcome::Active { backend } = &outcome {
-            match self.register(ShortcutBinding::default_quick_ask()) {
+            match self.register(ShortcutBinding {
+                shortcut,
+                ..ShortcutBinding::default_quick_ask()
+            }) {
                 Ok(registered) => {
                     tracing::info!(
                         backend = %backend,
@@ -211,7 +249,7 @@ impl HotkeyDaemon {
                     tracing::warn!(
                         backend = %backend,
                         error = %err,
-                        "failed to register default global Quick Ask hotkey"
+                        "failed to register global Quick Ask hotkey"
                     );
                 }
             }

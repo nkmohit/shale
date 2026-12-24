@@ -3,7 +3,7 @@
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, Textarea};
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
@@ -11,14 +11,15 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Window, div, prelude::*, px, relative,
+    AnyElement, ClickEvent, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    ListAlignment, ListState, ParentElement as _, Pixels, SharedString, Styled as _, Window, div,
+    list, prelude::*, px, relative,
 };
 use shale_core::{
-    AppCommand, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat, GlobalHotkeyState,
-    McpServerStatus, McpTransport, NotificationLevel, PromptCategory, PromptImportMode,
-    ProviderKind, ReasoningEffort, SecretKey, ShaleThemeTokens, ThemeAppearance, UpdateCheckStatus,
-    builtin_presets, discover_template_variables,
+    AppCommand, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat, ExternalAppKind,
+    GlobalHotkeyState, McpServerStatus, McpTransport, NotificationLevel, PromptCategory,
+    PromptImportMode, ProviderKind, ReasoningEffort, SecretKey, ShaleThemeTokens, ThemeAppearance,
+    UpdateCheckStatus, builtin_presets, discover_template_variables,
 };
 
 use crate::state::{
@@ -30,7 +31,10 @@ use crate::theme::{
     core_rgba_to_hsla, format_number, format_usd, kbd_chip, platform_shortcut, provider_dot,
     provider_dot_color, tabular_mono_features,
 };
-use crate::views::{McpExternalImportSource, McpFormTransport, ShaleRootView, keyed_focus_handle};
+use crate::views::{McpFormTransport, REASONING_LEVEL_HINT, ShaleRootView, keyed_focus_handle};
+
+/// Import warnings shown at full height. Longer lists scroll inside the import card.
+const MAX_UNSCROLLED_IMPORT_WARNINGS: usize = 5;
 
 impl ShaleRootView {
     pub(crate) fn render_settings(
@@ -142,8 +146,8 @@ impl ShaleRootView {
             SettingsTab::Appearance => self
                 .render_settings_appearance(window, cx)
                 .into_any_element(),
-            SettingsTab::Presets => self.render_settings_presets(cx).into_any_element(),
-            SettingsTab::Prompts => self.render_settings_prompts(cx).into_any_element(),
+            SettingsTab::Presets => self.render_settings_presets(window, cx).into_any_element(),
+            SettingsTab::Prompts => self.render_settings_prompts(window, cx).into_any_element(),
             SettingsTab::Keybindings => self
                 .render_settings_keybindings(window, cx)
                 .into_any_element(),
@@ -168,6 +172,9 @@ impl ShaleRootView {
             .child(nav)
             .child(
                 div()
+                    .id("settings-content-pane")
+                    .test_support()
+                    .aria_label("Settings content pane")
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
@@ -177,12 +184,26 @@ impl ShaleRootView {
                         v_flex()
                             .id("settings-content-scroll")
                             .size_full()
+                            .min_w_0()
                             .overflow_y_scrollbar()
                             .px(px(if compact_nav { 20. } else { 32. }))
                             .py(px(24.))
-                            .child(div().w_full().max_w(px(880.)).child(body)),
+                            .child(div().w_full().min_w_0().max_w(px(880.)).child(body)),
                     ),
             )
+    }
+
+    fn settings_content_width(&self, window: &Window) -> f32 {
+        let vw: f32 = window.viewport_size().width.into();
+        let sidebar_w = if self.state.sidebar_collapsed {
+            crate::motion::SIDEBAR_COLLAPSED_WIDTH
+        } else {
+            crate::motion::SIDEBAR_EXPANDED_WIDTH
+        };
+        let compact_nav = vw < 1100.0;
+        let nav_w = if compact_nav { 164.0 } else { 196.0 };
+        let pad_w = if compact_nav { 40.0 } else { 64.0 };
+        (vw - sidebar_w - nav_w - pad_w).clamp(240.0, 880.0)
     }
 
     fn render_settings_providers(
@@ -472,12 +493,20 @@ impl ShaleRootView {
                 let key_input = self.provider_key_inputs.get(&provider_id).cloned();
                 let url_input = self.provider_url_inputs.get(&provider_id).cloned();
                 let cfg_clone = cfg.clone();
-                let id_slug = if kind == ProviderKind::OpenAiCompatible {
+                // An import can add a second provider of a built-in kind. Its ids must differ from
+                // those of the first one, because GPUI keeps the pressed state of a button per id
+                // and a shared one swallows the clicks on the later card.
+                let is_additional_card = kind == ProviderKind::OpenAiCompatible
+                    || providers[..card_idx].iter().any(|other| other.kind == kind);
+                let id_slug = if is_additional_card {
                     format!("{}-{card_idx}", cfg.display_name)
                 } else {
                     kind.display_name().to_owned()
                 };
-                let can_delete_provider = kind == ProviderKind::OpenAiCompatible;
+                let uses_default_key_slot = ShaleUiState::uses_default_key_slot(cfg);
+                // Shown whenever it is not the known address of the provider, so that the user
+                // can see where a key typed into this card will be sent.
+                let shows_base_url = kind.is_local() || cfg.base_url != kind.default_base_url();
 
                 let card = v_flex()
                     .id(SharedString::from(format!("provider-card-{id_slug}")))
@@ -535,11 +564,7 @@ impl ShaleRootView {
                             ),
                     )
                     .when(kind.requires_api_key(), |this| {
-                        let key_storage_label = if self.state.secret_store_volatile {
-                            "Session only (volatile memory)"
-                        } else {
-                            "Stored in OS Keychain"
-                        };
+                        let key_storage_label = self.state.provider_key_storage_label();
                         this.child(
                             v_flex()
                                 .gap(px(5.))
@@ -584,7 +609,7 @@ impl ShaleRootView {
                         )
                     })
                     .when(
-                        kind.is_local() || kind == ProviderKind::OpenAiCompatible,
+                        shows_base_url || kind == ProviderKind::OpenAiCompatible,
                         |this| {
                             this.child(
                                 v_flex()
@@ -668,16 +693,8 @@ impl ShaleRootView {
                                                 cfg.display_name
                                             ))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.state
-                                                    .configured_provider_ids
-                                                    .retain(|id| *id != provider_id);
-                                                if kind != ProviderKind::OpenAiCompatible {
-                                                    this.state
-                                                        .configured_keys
-                                                        .retain(|k| *k != kind);
-                                                }
-                                                this.state.sync_quick_ask_model();
-                                                this.state.sync_default_arena_slots();
+                                                // The keychain can refuse, so the card shows
+                                                // the key until the engine reports the result.
                                                 this.emit_command(AppCommand::DeleteApiKey {
                                                     provider_id: Some(provider_id),
                                                     provider: kind,
@@ -687,7 +704,7 @@ impl ShaleRootView {
                                             })),
                                         )
                                     })
-                                    .when(can_delete_provider, |el| {
+                                    .when(is_additional_card, |el| {
                                         let slug = id_slug.clone();
                                         el.child(
                                             Button::new(SharedString::from(format!(
@@ -744,7 +761,9 @@ impl ShaleRootView {
                                                         .configured_provider_ids
                                                         .push(provider_id);
                                                 }
-                                                if !this.state.configured_keys.contains(&kind) {
+                                                if uses_default_key_slot
+                                                    && !this.state.configured_keys.contains(&kind)
+                                                {
                                                     this.state.configured_keys.push(kind);
                                                 }
                                             }
@@ -767,14 +786,8 @@ impl ShaleRootView {
                                         }
                                         this.state.sync_quick_ask_model();
                                         this.state.sync_default_arena_slots();
-                                        this.state.push_notification(
-                                            NotificationLevel::Success,
-                                            "Saved",
-                                            format!(
-                                                "Updated {} settings",
-                                                cfg_for_save.display_name
-                                            ),
-                                        );
+                                        // The engine reports success once the
+                                        // settings and key are really stored.
                                         cx.notify();
                                     }))
                             }),
@@ -787,14 +800,29 @@ impl ShaleRootView {
             rows = rows.child(row);
         }
 
+        let providers_subtitle = self.state.providers_settings_subtitle();
         v_flex()
             .w_full()
             .gap(px(16.))
-            .child(settings_page_heading(
-                "Providers",
-                "API keys live exclusively in your OS keychain and are never stored in the database.",
-                p,
-            ))
+            .child(
+                v_flex()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.foreground)
+                            .child("Providers"),
+                    )
+                    .child(secret_storage_text(
+                        "settings-providers-subtitle",
+                        providers_subtitle,
+                        px(12.5),
+                        p.muted_foreground,
+                        self.state.secret_store_volatile,
+                        p,
+                    )),
+            )
             .child(discovery_card)
             .child(
                 v_flex()
@@ -939,7 +967,7 @@ impl ShaleRootView {
                 let tool_count = match status {
                     McpServerStatus::Connected { tool_count } => format!("{tool_count} tools"),
                     McpServerStatus::Connecting => "connecting".into(),
-                    McpServerStatus::Error(err) => err.clone(),
+                    McpServerStatus::Error(_) => "error".into(),
                     McpServerStatus::Disconnected => "disconnected".into(),
                 };
                 let server_id = cfg.id.clone();
@@ -1089,6 +1117,23 @@ impl ShaleRootView {
                                 ),
                         ),
                 );
+                // On its own line, because the reason and the advice are too
+                // long to share a row with the controls.
+                if let McpServerStatus::Error(reason) = status {
+                    list = list.child(
+                        div()
+                            .id(("settings-mcp-error", idx))
+                            .test_support()
+                            .w_full()
+                            .pl(px(31.)) // Lines up with the server's name.
+                            .pr(px(14.))
+                            .pb(px(10.))
+                            .when(row_is_editing, |this| this.bg(p.elevated))
+                            .text_size(px(11.5))
+                            .text_color(p.muted_foreground)
+                            .child(reason.clone()),
+                    );
+                }
             }
 
             list.into_any_element()
@@ -1108,11 +1153,7 @@ impl ShaleRootView {
             McpFormTransport::Stdio => "Add variable",
             McpFormTransport::Http => "Add header",
         };
-        let secrets_help = if is_editing {
-            "Values are masked and never written to SQLite. Leave a value blank to keep its existing secret; remove a row to delete it."
-        } else {
-            "Values are masked and stored in the OS keychain (or session memory if keychain is unavailable); never written to SQLite."
-        };
+        let secrets_help = self.state.mcp_secrets_help(self.mcp_secrets_form());
 
         let mut secret_rows_col = v_flex()
             .id("settings-mcp-secrets-list")
@@ -1175,8 +1216,8 @@ impl ShaleRootView {
             } else {
                 b.outline()
             }
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.set_mcp_form_transport(McpFormTransport::Stdio, cx);
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.set_mcp_form_transport(McpFormTransport::Stdio, window, cx);
             }))
         };
 
@@ -1190,8 +1231,8 @@ impl ShaleRootView {
             } else {
                 b.outline()
             }
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.set_mcp_form_transport(McpFormTransport::Http, cx);
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.set_mcp_form_transport(McpFormTransport::Http, window, cx);
             }))
         };
 
@@ -1330,12 +1371,14 @@ impl ShaleRootView {
                             ),
                     )
                     .child(secret_rows_col)
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(p.tertiary)
-                            .child(secrets_help),
-                    ),
+                    .child(secret_storage_text(
+                        "settings-mcp-secrets-help",
+                        secrets_help,
+                        px(11.),
+                        p.tertiary,
+                        self.state.secret_store_volatile,
+                        p,
+                    )),
             )
             .child(
                 h_flex()
@@ -1376,6 +1419,7 @@ impl ShaleRootView {
 
         // 3. Direct Import from Claude Desktop / Cursor / VS Code / Zed
         let last_ext = self.state.last_external_config_import.clone();
+        let mcp_import_desc = self.state.mcp_import_description();
         let import_card = v_flex()
             .id("settings-mcp-import-card")
             .test_support()
@@ -1397,12 +1441,14 @@ impl ShaleRootView {
                             .text_color(p.foreground)
                             .child("Import from Claude Desktop, Cursor, VS Code, or Zed"),
                     )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(p.muted_foreground)
-                            .child("Import existing MCP server definitions in one click. Extracted API keys and env secrets are isolated in the OS keychain."),
-                    ),
+                    .child(secret_storage_text(
+                        "settings-mcp-import-desc",
+                        mcp_import_desc,
+                        px(12.),
+                        p.muted_foreground,
+                        self.state.secret_store_volatile,
+                        p,
+                    )),
             )
             .child(
                 h_flex()
@@ -1416,8 +1462,8 @@ impl ShaleRootView {
                             .icon(IconName::FolderOpen)
                             .label("Claude Desktop")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.import_mcp_from_external_source(
-                                    McpExternalImportSource::ClaudeDesktop,
+                                this.import_mcp_from_external_app(
+                                    ExternalAppKind::ClaudeDesktop,
                                     cx,
                                 );
                             })),
@@ -1429,10 +1475,7 @@ impl ShaleRootView {
                             .icon(IconName::FolderOpen)
                             .label("Cursor")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.import_mcp_from_external_source(
-                                    McpExternalImportSource::Cursor,
-                                    cx,
-                                );
+                                this.import_mcp_from_external_app(ExternalAppKind::Cursor, cx);
                             })),
                     )
                     .child(
@@ -1442,10 +1485,7 @@ impl ShaleRootView {
                             .icon(IconName::FolderOpen)
                             .label("VS Code")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.import_mcp_from_external_source(
-                                    McpExternalImportSource::VsCode,
-                                    cx,
-                                );
+                                this.import_mcp_from_external_app(ExternalAppKind::VsCode, cx);
                             })),
                     )
                     .child(
@@ -1455,10 +1495,7 @@ impl ShaleRootView {
                             .icon(IconName::FolderOpen)
                             .label("Zed")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.import_mcp_from_external_source(
-                                    McpExternalImportSource::Zed,
-                                    cx,
-                                );
+                                this.import_mcp_from_external_app(ExternalAppKind::Zed, cx);
                             })),
                     ),
             )
@@ -1521,6 +1558,7 @@ impl ShaleRootView {
                 "Connect local stdio or remote HTTP tool servers. Every tool call asks your permission before running.",
                 p,
             ))
+            .child(self.render_web_search_settings_card(cx))
             .child(servers_section)
             .child(add_card)
             .child(import_card)
@@ -2728,14 +2766,22 @@ impl ShaleRootView {
             .child(table)
     }
 
-    fn render_settings_presets(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_settings_presets(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
         let mono = cx.theme().mono_font_family.clone();
         let active_id = self.state.active_preset_id;
         let builtin_ids: std::collections::HashSet<_> =
             builtin_presets().into_iter().map(|b| b.id).collect();
+        let content_w = self.settings_content_width(window);
+        let effective_w = content_w / self.state.ui_font_scale.max(1.0);
+        let compact_fields = effective_w < 620.0;
+        let stacked_fields = effective_w < 380.0;
 
-        let mut list = v_flex().w_full().gap(px(10.));
+        let mut list = v_flex().w_full().min_w_0().gap(px(10.));
         for (idx, preset) in self.state.presets.iter().enumerate() {
             let pid = preset.id;
             let selected = active_id == Some(pid);
@@ -2767,6 +2813,8 @@ impl ShaleRootView {
 
             list = list.child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .p(px(14.))
                     .rounded(px(8.))
                     .bg(p.surface)
@@ -2775,18 +2823,23 @@ impl ShaleRootView {
                     .items_center()
                     .justify_between()
                     .gap(px(12.))
+                    .flex_wrap()
                     .child(
                         v_flex()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(220.))
+                            .max_w_full()
                             .gap(px(4.))
                             .child(
                                 h_flex()
+                                    .w_full()
+                                    .min_w_0()
                                     .gap(px(6.))
                                     .items_center()
                                     .flex_wrap()
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_size(px(13.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(p.foreground)
@@ -2835,6 +2888,7 @@ impl ShaleRootView {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(12.))
                                     .text_color(p.muted_foreground)
                                     .child(preset.description.clone()),
@@ -2842,6 +2896,7 @@ impl ShaleRootView {
                             .when(!meta_line.is_empty(), |this| {
                                 this.child(
                                     div()
+                                        .min_w_0()
                                         .text_size(px(11.))
                                         .font_family(mono.clone())
                                         .text_color(p.tertiary)
@@ -2852,9 +2907,11 @@ impl ShaleRootView {
                     )
                     .child(
                         h_flex()
+                            .min_w_0()
+                            .max_w_full()
                             .gap(px(4.))
                             .items_center()
-                            .flex_shrink_0()
+                            .flex_wrap()
                             .child(
                                 Button::new((
                                     "settings-select-preset",
@@ -2943,6 +3000,8 @@ impl ShaleRootView {
                 .map(|pr| (slot, pr.name.clone()))
         });
         let mut hotkey_row = h_flex()
+            .w_full()
+            .min_w_0()
             .gap(px(4.))
             .items_center()
             .flex_wrap()
@@ -2981,6 +3040,8 @@ impl ShaleRootView {
 
         // Provider selector pills
         let mut provider_row = h_flex()
+            .w_full()
+            .min_w_0()
             .gap(px(4.))
             .items_center()
             .flex_wrap()
@@ -3027,13 +3088,19 @@ impl ShaleRootView {
             ("Med", Some(ReasoningEffort::Medium)),
             ("High", Some(ReasoningEffort::High)),
         ];
-        let mut effort_row = h_flex().gap(px(4.)).items_center().child(
-            div()
-                .text_size(px(11.5))
-                .text_color(p.muted_foreground)
-                .mr(px(4.))
-                .child("Reasoning:"),
-        );
+        let mut effort_row = h_flex()
+            .w_full()
+            .min_w_0()
+            .gap(px(4.))
+            .items_center()
+            .flex_wrap()
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(p.muted_foreground)
+                    .mr(px(4.))
+                    .child("Reasoning:"),
+            );
         for &(label, eff) in effort_options {
             let is_sel = self.preset_editor_reasoning_effort == eff;
             effort_row = effort_row.child(
@@ -3053,12 +3120,18 @@ impl ShaleRootView {
 
         // Bound MCP servers toggle pills
         let mcp_binding_row = (!self.state.mcp_servers.is_empty()).then(|| {
-            let mut row = h_flex().gap(px(6.)).items_center().flex_wrap().child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(p.muted_foreground)
-                    .child("Bound MCP servers:"),
-            );
+            let mut row = h_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(6.))
+                .items_center()
+                .flex_wrap()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(p.muted_foreground)
+                        .child("Bound MCP servers:"),
+                );
             for (idx, (cfg, _)) in self.state.mcp_servers.iter().enumerate() {
                 let server_id = cfg.id.clone();
                 let is_bound = self.preset_editor_mcp_servers.contains(&server_id);
@@ -3091,11 +3164,154 @@ impl ShaleRootView {
             "Create Custom Preset"
         };
 
+        let name_field = settings_labeled_field(
+            "settings-preset-name-label",
+            "Preset name",
+            p,
+            Input::new(&self.new_preset_name_input)
+                .id("settings-preset-name-input")
+                .small()
+                .aria_label("Preset name"),
+        );
+        let desc_field = settings_labeled_field(
+            "settings-preset-desc-label",
+            "Description",
+            p,
+            Input::new(&self.new_preset_desc_input)
+                .id("settings-preset-desc-input")
+                .small()
+                .aria_label("Preset description"),
+        );
+        let icon_field = settings_labeled_field(
+            "settings-preset-icon-label",
+            "Icon",
+            p,
+            Input::new(&self.new_preset_icon_input)
+                .id("settings-preset-icon-input")
+                .small()
+                .aria_label("Preset icon"),
+        );
+        let identity_fields = if stacked_fields {
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(8.))
+                .child(name_field.w_full())
+                .child(desc_field.w_full())
+                .child(icon_field.w_full())
+                .into_any_element()
+        } else if compact_fields {
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(8.))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(8.))
+                        .child(name_field.flex_1())
+                        .child(icon_field.w(px(140.))),
+                )
+                .child(desc_field.w_full())
+                .into_any_element()
+        } else {
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(8.))
+                .child(name_field.w(px(200.)))
+                .child(desc_field.flex_1())
+                .child(icon_field.w(px(140.)))
+                .into_any_element()
+        };
+
+        let model_field = settings_labeled_field(
+            "settings-preset-model-label",
+            "Default model",
+            p,
+            Input::new(&self.new_preset_model_input)
+                .id("settings-preset-model-input")
+                .small()
+                .aria_label("Default model ID"),
+        );
+        let temp_field = settings_labeled_field(
+            "settings-preset-temp-label",
+            "Temperature",
+            p,
+            Input::new(&self.new_preset_temp_input)
+                .id("settings-preset-temp-input")
+                .small()
+                .aria_label("Default temperature"),
+        );
+        let top_p_field = settings_labeled_field(
+            "settings-preset-top-p-label",
+            "Top-p",
+            p,
+            Input::new(&self.new_preset_top_p_input)
+                .id("settings-preset-top-p-input")
+                .small()
+                .aria_label("Default top-p"),
+        );
+        let max_tokens_field = settings_labeled_field(
+            "settings-preset-max-tokens-label",
+            "Max tokens",
+            p,
+            Input::new(&self.new_preset_max_tokens_input)
+                .id("settings-preset-max-tokens-input")
+                .small()
+                .aria_label("Default max tokens"),
+        );
+        let param_fields = if stacked_fields {
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(8.))
+                .child(model_field.w_full())
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(8.))
+                        .child(temp_field.flex_1())
+                        .child(top_p_field.flex_1()),
+                )
+                .child(max_tokens_field.w_full())
+                .into_any_element()
+        } else if compact_fields {
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(8.))
+                .child(model_field.w_full())
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(8.))
+                        .child(temp_field.flex_1())
+                        .child(top_p_field.flex_1())
+                        .child(max_tokens_field.flex_1()),
+                )
+                .into_any_element()
+        } else {
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(8.))
+                .child(model_field.flex_1())
+                .child(temp_field.w(px(110.)))
+                .child(top_p_field.w(px(110.)))
+                .child(max_tokens_field.w(px(110.)))
+                .into_any_element()
+        };
+
         let create_card = v_flex()
             .id("settings-preset-editor-card")
             .test_support()
             .aria_label("Assistant preset editor")
             .w_full()
+            .min_w_0()
             .p(px(12.))
             .gap(px(8.))
             .rounded(px(8.))
@@ -3108,11 +3324,15 @@ impl ShaleRootView {
             })
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
+                    .flex_wrap()
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.foreground)
@@ -3120,8 +3340,11 @@ impl ShaleRootView {
                     )
                     .child(
                         h_flex()
+                            .min_w_0()
+                            .max_w_full()
                             .items_center()
                             .gap(px(6.))
+                            .flex_wrap()
                             .when(self.editing_preset_id.is_some(), |this| {
                                 this.child(
                                     Button::new("settings-preset-cancel-edit-btn")
@@ -3149,35 +3372,7 @@ impl ShaleRootView {
                             ),
                     ),
             )
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap(px(8.))
-                    .child(
-                        div().w(px(200.)).child(
-                            Input::new(&self.new_preset_name_input)
-                                .id("settings-preset-name-input")
-                                .small()
-                                .aria_label("Preset name"),
-                        ),
-                    )
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.new_preset_desc_input)
-                                .id("settings-preset-desc-input")
-                                .small()
-                                .aria_label("Preset description"),
-                        ),
-                    )
-                    .child(
-                        div().w(px(130.)).child(
-                            Input::new(&self.new_preset_icon_input)
-                                .id("settings-preset-icon-input")
-                                .small()
-                                .aria_label("Preset icon"),
-                        ),
-                    ),
-            )
+            .child(identity_fields)
             .child(hotkey_row)
             .when_some(slot_collision, |this, (slot, other_name)| {
                 this.child(
@@ -3187,67 +3382,58 @@ impl ShaleRootView {
                         .px(px(10.))
                         .py(px(6.))
                         .rounded(px(6.))
-                        .bg(p.warning.opacity(0.12))
+                        .bg(p.warning_tint(0.12))
                         .border_1()
                         .border_color(p.warning.opacity(0.4))
                         .text_size(px(11.5))
-                        .text_color(p.warning)
+                        .text_color(p.warning_on_tint)
                         .child(format!(
                             "Hotkey slot {slot} is already assigned to \"{other_name}\"."
                         )),
                 )
             })
             .child(provider_row)
+            .child(param_fields)
             .child(
-                h_flex()
+                v_flex()
                     .w_full()
-                    .gap(px(8.))
+                    .min_w_0()
+                    .gap(px(4.))
+                    .child(effort_row)
                     .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.new_preset_model_input)
-                                .id("settings-preset-model-input")
-                                .small()
-                                .aria_label("Default model ID"),
-                        ),
-                    )
-                    .child(
-                        div().w(px(100.)).child(
-                            Input::new(&self.new_preset_temp_input)
-                                .id("settings-preset-temp-input")
-                                .small()
-                                .aria_label("Default temperature"),
-                        ),
-                    )
-                    .child(
-                        div().w(px(100.)).child(
-                            Input::new(&self.new_preset_top_p_input)
-                                .id("settings-preset-top-p-input")
-                                .small()
-                                .aria_label("Default top-p"),
-                        ),
-                    )
-                    .child(
-                        div().w(px(100.)).child(
-                            Input::new(&self.new_preset_max_tokens_input)
-                                .id("settings-preset-max-tokens-input")
-                                .small()
-                                .aria_label("Default max tokens"),
-                        ),
+                        div()
+                            .id("settings-preset-reasoning-hint")
+                            .test_support()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(11.))
+                            .text_color(p.tertiary)
+                            .child(REASONING_LEVEL_HINT),
                     ),
             )
-            .child(effort_row)
             .when_some(mcp_binding_row, |this, row| this.child(row))
-            .child(Textarea::new(&self.new_preset_prompt_input).aria_label("Preset system prompt"));
+            .child(
+                settings_labeled_field(
+                    "settings-preset-prompt-label",
+                    "System prompt",
+                    p,
+                    Textarea::new(&self.new_preset_prompt_input).aria_label("Preset system prompt"),
+                )
+                .w_full(),
+            );
 
         v_flex()
             .w_full()
+            .min_w_0()
             .gap(px(12.))
             .child(
                 h_flex()
                     .w_full()
+                    .min_w_0()
                     .items_center()
                     .justify_between()
                     .gap(px(12.))
+                    .flex_wrap()
                     .child(settings_page_heading(
                         "Assistant Presets",
                         "Instant workspace personas bound to numeric hotkeys and model parameters.",
@@ -3255,8 +3441,11 @@ impl ShaleRootView {
                     ))
                     .child(
                         h_flex()
+                            .min_w_0()
+                            .max_w_full()
                             .gap(px(6.))
-                            .flex_shrink_0()
+                            .items_center()
+                            .flex_wrap()
                             .child(
                                 Button::new("settings-new-preset-btn")
                                     .outline()
@@ -3284,12 +3473,20 @@ impl ShaleRootView {
             .child(list)
     }
 
-    fn render_settings_prompts(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_settings_prompts(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
         let mono = cx.theme().mono_font_family.clone();
         let templates = self.state.prompt_library.all();
+        let content_w = self.settings_content_width(window);
+        let effective_w = content_w / self.state.ui_font_scale.max(1.0);
+        let compact_fields = effective_w < 620.0;
+        let stacked_fields = effective_w < 380.0;
 
-        let mut list = v_flex().w_full().gap(px(8.));
+        let mut list = v_flex().w_full().min_w_0().gap(px(8.));
         for (idx, tpl) in templates.iter().enumerate() {
             let tpl_for_edit = tpl.clone();
             let cmd_for_delete = tpl.command.clone();
@@ -3298,6 +3495,8 @@ impl ShaleRootView {
 
             list = list.child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .p(px(12.))
                     .rounded(px(8.))
                     .bg(p.surface)
@@ -3312,18 +3511,23 @@ impl ShaleRootView {
                     .items_center()
                     .justify_between()
                     .gap(px(12.))
+                    .flex_wrap()
                     .child(
                         v_flex()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(200.))
+                            .max_w_full()
                             .gap(px(4.))
                             .child(
                                 h_flex()
+                                    .w_full()
+                                    .min_w_0()
                                     .gap(px(6.))
                                     .items_center()
                                     .flex_wrap()
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_size(px(13.))
                                             .font_family(mono.clone())
                                             .font_weight(FontWeight::SEMIBOLD)
@@ -3332,6 +3536,7 @@ impl ShaleRootView {
                                     )
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.foreground)
@@ -3370,6 +3575,7 @@ impl ShaleRootView {
                             .when(!tpl.description.is_empty(), |this| {
                                 this.child(
                                     div()
+                                        .min_w_0()
                                         .text_size(px(12.))
                                         .text_color(p.muted_foreground)
                                         .truncate()
@@ -3377,7 +3583,7 @@ impl ShaleRootView {
                                 )
                             })
                             .when(!vars.is_empty(), |this| {
-                                let mut chips = h_flex().gap(px(4.)).flex_wrap();
+                                let mut chips = h_flex().w_full().min_w_0().gap(px(4.)).flex_wrap();
                                 for v in &vars {
                                     let label = match &v.default_value {
                                         Some(def) => format!("{{{{{}|{def}}}}}", v.name),
@@ -3400,9 +3606,11 @@ impl ShaleRootView {
                     )
                     .child(
                         h_flex()
+                            .min_w_0()
+                            .max_w_full()
                             .gap(px(4.))
                             .items_center()
-                            .flex_shrink_0()
+                            .flex_wrap()
                             .child(
                                 Button::new(SharedString::from(format!(
                                     "settings-edit-prompt-{idx}"
@@ -3448,13 +3656,19 @@ impl ShaleRootView {
         let draft_body = self.prompt_body_input.read(cx).value();
         let detected_vars = discover_template_variables(&draft_body);
 
-        let mut cat_row = h_flex().gap(px(4.)).items_center().flex_wrap().child(
-            div()
-                .text_size(px(11.5))
-                .text_color(p.muted_foreground)
-                .mr(px(4.))
-                .child("Category:"),
-        );
+        let mut cat_row = h_flex()
+            .w_full()
+            .min_w_0()
+            .gap(px(4.))
+            .items_center()
+            .flex_wrap()
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(p.muted_foreground)
+                    .mr(px(4.))
+                    .child("Category:"),
+            );
         for &cat in PromptCategory::ALL {
             let is_sel = self.prompt_editor_category == cat;
             cat_row = cat_row.child(
@@ -3473,11 +3687,74 @@ impl ShaleRootView {
             );
         }
 
+        let cmd_field = settings_labeled_field(
+            "settings-prompt-cmd-label",
+            "Slash command",
+            p,
+            Input::new(&self.prompt_cmd_input)
+                .id("settings-prompt-cmd-input")
+                .small()
+                .aria_label("Slash command slug"),
+        );
+        let title_field = settings_labeled_field(
+            "settings-prompt-title-label",
+            "Title",
+            p,
+            Input::new(&self.prompt_title_input)
+                .id("settings-prompt-title-input")
+                .small()
+                .aria_label("Prompt template title"),
+        );
+        let desc_field = settings_labeled_field(
+            "settings-prompt-desc-label",
+            "Description",
+            p,
+            Input::new(&self.prompt_desc_input)
+                .id("settings-prompt-desc-input")
+                .small()
+                .aria_label("Prompt template description"),
+        );
+        let prompt_meta_fields = if stacked_fields {
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(8.))
+                .child(cmd_field.w_full())
+                .child(title_field.w_full())
+                .child(desc_field.w_full())
+                .into_any_element()
+        } else if compact_fields {
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(8.))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(8.))
+                        .child(cmd_field.flex_1())
+                        .child(title_field.flex_1()),
+                )
+                .child(desc_field.w_full())
+                .into_any_element()
+        } else {
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(8.))
+                .child(cmd_field.w(px(160.)))
+                .child(title_field.w(px(200.)))
+                .child(desc_field.flex_1())
+                .into_any_element()
+        };
+
         let editor_card = v_flex()
             .id("settings-prompt-editor-card")
             .test_support()
             .aria_label("Prompt template editor")
             .w_full()
+            .min_w_0()
             .p(px(12.))
             .gap(px(8.))
             .rounded(px(8.))
@@ -3490,11 +3767,15 @@ impl ShaleRootView {
             })
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
+                    .flex_wrap()
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.foreground)
@@ -3506,8 +3787,11 @@ impl ShaleRootView {
                     )
                     .child(
                         h_flex()
+                            .min_w_0()
+                            .max_w_full()
                             .items_center()
                             .gap(px(6.))
+                            .flex_wrap()
                             .when(self.editing_prompt_id.is_some(), |this| {
                                 this.child(
                                     Button::new("settings-prompt-cancel-edit-btn")
@@ -3535,44 +3819,30 @@ impl ShaleRootView {
                             ),
                     ),
             )
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap(px(8.))
-                    .child(
-                        div().w(px(160.)).child(
-                            Input::new(&self.prompt_cmd_input)
-                                .id("settings-prompt-cmd-input")
-                                .small()
-                                .aria_label("Slash command slug"),
-                        ),
-                    )
-                    .child(
-                        div().w(px(200.)).child(
-                            Input::new(&self.prompt_title_input)
-                                .id("settings-prompt-title-input")
-                                .small()
-                                .aria_label("Prompt template title"),
-                        ),
-                    )
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.prompt_desc_input)
-                                .id("settings-prompt-desc-input")
-                                .small()
-                                .aria_label("Prompt template description"),
-                        ),
-                    ),
-            )
+            .child(prompt_meta_fields)
             .child(cat_row)
-            .child(Textarea::new(&self.prompt_body_input).aria_label("Prompt template body"))
+            .child(
+                settings_labeled_field(
+                    "settings-prompt-body-label",
+                    "Template body",
+                    p,
+                    Textarea::new(&self.prompt_body_input).aria_label("Prompt template body"),
+                )
+                .w_full(),
+            )
             .when(!detected_vars.is_empty(), |this| {
-                let mut row = h_flex().gap(px(6.)).items_center().flex_wrap().child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(p.tertiary)
-                        .child("Detected variables:"),
-                );
+                let mut row = h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(6.))
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.tertiary)
+                            .child("Detected variables:"),
+                    );
                 for v in &detected_vars {
                     let chip = if v.is_builtin {
                         format!("{{{{{}}}}} (built-in)", v.name)
@@ -3596,13 +3866,15 @@ impl ShaleRootView {
                 this.child(row)
             })
             .child(
-                Switch::new("settings-prompt-global-switch")
-                    .checked(self.prompt_editor_is_global)
-                    .label("Available globally across all presets")
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.prompt_editor_is_global = *checked;
-                        cx.notify();
-                    })),
+                div().w_full().min_w_0().child(
+                    Switch::new("settings-prompt-global-switch")
+                        .checked(self.prompt_editor_is_global)
+                        .label("Available globally across all presets")
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.prompt_editor_is_global = *checked;
+                            cx.notify();
+                        })),
+                ),
             );
 
         let json_io_card = v_flex()
@@ -3610,6 +3882,7 @@ impl ShaleRootView {
             .test_support()
             .aria_label("Prompt library JSON import and export")
             .w_full()
+            .min_w_0()
             .p(px(12.))
             .gap(px(8.))
             .rounded(px(8.))
@@ -3618,11 +3891,15 @@ impl ShaleRootView {
             .border_color(p.border)
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
+                    .flex_wrap()
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.foreground)
@@ -3630,13 +3907,17 @@ impl ShaleRootView {
                     )
                     .child(
                         h_flex()
+                            .min_w_0()
+                            .max_w_full()
                             .gap(px(6.))
                             .items_center()
+                            .flex_wrap()
                             .child(
                                 Button::new("settings-prompt-export-json-btn")
                                     .outline()
                                     .xsmall()
                                     .label("Export JSON")
+                                    .tooltip("Export all prompt templates to JSON")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.export_prompts_to_json(window, cx);
                                     })),
@@ -3646,6 +3927,7 @@ impl ShaleRootView {
                                     .outline()
                                     .xsmall()
                                     .label("Import (Merge)")
+                                    .tooltip("Merge imported prompts into your existing library")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.import_prompts_from_json(
                                             PromptImportMode::Merge,
@@ -3657,8 +3939,10 @@ impl ShaleRootView {
                             .child(
                                 Button::new("settings-prompt-import-replace-btn")
                                     .ghost()
+                                    .danger()
                                     .xsmall()
                                     .label("Import (Replace)")
+                                    .tooltip("Replace all existing prompts with the imported JSON")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.import_prompts_from_json(
                                             PromptImportMode::Replace,
@@ -3670,11 +3954,19 @@ impl ShaleRootView {
                     ),
             )
             .child(
-                Textarea::new(&self.prompt_json_io_input).aria_label("Prompt library JSON payload"),
+                settings_labeled_field(
+                    "settings-prompt-json-label",
+                    "JSON payload",
+                    p,
+                    Textarea::new(&self.prompt_json_io_input)
+                        .aria_label("Prompt library JSON payload"),
+                )
+                .w_full(),
             );
 
         v_flex()
             .w_full()
+            .min_w_0()
             .gap(px(12.))
             .child(settings_page_heading(
                 "Prompt Library",
@@ -3702,10 +3994,12 @@ impl ShaleRootView {
 
         let (status_label, status_bg, status_fg) = match status.state {
             GlobalHotkeyState::Active => ("Active", p.success.opacity(0.14), p.success),
-            GlobalHotkeyState::Degraded => ("Degraded", p.warning.opacity(0.14), p.warning),
-            GlobalHotkeyState::PermissionDenied => {
-                ("Permission Required", p.warning.opacity(0.14), p.warning)
-            }
+            GlobalHotkeyState::Degraded => ("Degraded", p.warning_tint(0.14), p.warning_on_tint),
+            GlobalHotkeyState::PermissionDenied => (
+                "Permission Required",
+                p.warning_tint(0.14),
+                p.warning_on_tint,
+            ),
             GlobalHotkeyState::Error => ("Error", p.danger.opacity(0.14), p.danger),
             GlobalHotkeyState::Inactive => ("Not Probed", p.elevated, p.muted_foreground),
         };
@@ -4437,6 +4731,63 @@ impl ShaleRootView {
                                         cx,
                                     ))
                             }),
+                    )
+                    .child(
+                        h_flex()
+                            .p(px(14.))
+                            .border_t_1()
+                            .border_color(p.border_subtle)
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.foreground)
+                                            .child("Wait for a model server to respond"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(p.muted_foreground)
+                                            .child(
+                                                "Stop a request if the server has not started its response in this time. Slow local models may need longer.",
+                                            ),
+                                    ),
+                            )
+                            .child({
+                                let current = self.state.response_header_timeout_secs;
+                                let wait_btn = |minutes: u32,
+                                                id: &'static str,
+                                                cx: &mut Context<Self>| {
+                                    let secs = minutes * 60;
+                                    let btn =
+                                        Button::new(id).xsmall().label(format!("{minutes} min"));
+                                    let btn = if current == secs {
+                                        btn.primary()
+                                    } else {
+                                        btn.outline()
+                                    };
+                                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state.response_header_timeout_secs = secs;
+                                        this.persist_preferences();
+                                        cx.notify();
+                                    }))
+                                };
+                                h_flex()
+                                    .gap(px(4.))
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .child(wait_btn(2, "general-response-wait-2", cx))
+                                    .child(wait_btn(5, "general-response-wait-5", cx))
+                                    .child(wait_btn(10, "general-response-wait-10", cx))
+                                    .child(wait_btn(30, "general-response-wait-30", cx))
+                            }),
                     ),
             )
             .child({
@@ -4504,13 +4855,13 @@ impl ShaleRootView {
                                             .test_support()
                                             .aria_label(
                                                 update_status.clone().unwrap_or_else(|| {
-                                                    "100% local".into()
+                                                    "No update check run".into()
                                                 }),
                                             )
                                             .text_size(px(12.))
                                             .text_color(status_color)
                                             .child(update_status.unwrap_or_else(|| {
-                                                "100% local · Zero background telemetry or automatic update pings."
+                                                "No background telemetry or automatic update checks."
                                                     .into()
                                             })),
                                     ),
@@ -4576,6 +4927,97 @@ impl ShaleRootView {
                         )
                     })
             })
+    }
+
+    /// Lists every warning of the last import, or nothing when there was none.
+    ///
+    /// An import can produce thousands of warnings, so a long list is virtualized.
+    fn render_import_warnings(
+        &self,
+        p: ShalePalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let warnings = &self.state.last_import_summary.as_ref()?.warnings;
+        if warnings.is_empty() {
+            return None;
+        }
+
+        let rows = if warnings.len() <= MAX_UNSCROLLED_IMPORT_WARNINGS {
+            v_flex()
+                .children(
+                    warnings
+                        .iter()
+                        .enumerate()
+                        .map(|(index, warning)| import_warning_row(index, warning)),
+                )
+                .into_any_element()
+        } else {
+            let count = warnings.len();
+            // The count is part of the key, so the state always has the right length.
+            let list_state = window
+                .use_keyed_state(("settings-import-warnings-list", count), cx, |_, _| {
+                    // One scroll event can move at most by the rows measured ahead.
+                    ListState::new(count, ListAlignment::Top, px(1000.))
+                })
+                .read(cx)
+                .clone();
+            let view = cx.entity();
+            div()
+                .id("settings-import-warnings-scroll")
+                .test_support()
+                .relative()
+                .w_full()
+                .h(px(160.))
+                .overflow_hidden()
+                // Otherwise the settings page scrolls together with the list.
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .child(
+                    list(list_state.clone(), move |index, _, cx| {
+                        view.read(cx)
+                            .state
+                            .last_import_summary
+                            .as_ref()
+                            .and_then(|summary| summary.warnings.get(index))
+                            .map_or_else(
+                                || div().into_any_element(),
+                                |warning| import_warning_row(index, warning),
+                            )
+                    })
+                    .size_full(),
+                )
+                .child(
+                    div().absolute().inset_0().child(
+                        Scrollbar::vertical(&list_state)
+                            .id("settings-import-warnings-scrollbar")
+                            .viewport_from_layout(),
+                    ),
+                )
+                .into_any_element()
+        };
+
+        Some(
+            v_flex()
+                .id("settings-import-warnings")
+                .test_support()
+                .aria_label("Import warnings")
+                .px(px(10.))
+                .py(px(6.))
+                .gap(px(4.))
+                .rounded(px(6.))
+                .bg(p.warning.opacity(0.12))
+                .border_1()
+                .border_color(p.warning.opacity(0.4))
+                .text_size(px(11.5))
+                .text_color(p.foreground)
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Notes on this import"),
+                )
+                .child(rows)
+                .into_any_element(),
+        )
     }
 
     fn render_settings_data(
@@ -4887,6 +5329,14 @@ impl ShaleRootView {
                             ),
                         )
                         .child(
+                            Button::new("settings-knowledge-embed-test-btn")
+                                .small()
+                                .label("Test embeddings")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.test_knowledge_embedding_settings(cx);
+                                })),
+                        )
+                        .child(
                             Button::new("settings-knowledge-embed-save-btn")
                                 .small()
                                 .label("Save")
@@ -4922,7 +5372,12 @@ impl ShaleRootView {
             row
         };
 
-        let last_import = self.state.last_import_summary.clone();
+        let last_import = self
+            .state
+            .last_import_summary
+            .as_ref()
+            .map(import_summary_text);
+        let import_warnings = self.render_import_warnings(p, window, cx);
         let import_card = v_flex()
             .id("settings-universal-import-card")
             .test_support()
@@ -4982,15 +5437,12 @@ impl ShaleRootView {
                             })),
                     ),
             )
-            .when_some(last_import, |this, summary| {
+            .when_some(last_import, |this, summary_text| {
                 this.child(
                     div()
                         .id("settings-import-summary")
                         .test_support()
-                        .aria_label(format!(
-                            "Imported {} conversations",
-                            summary.conversations_imported
-                        ))
+                        .aria_label(summary_text.clone())
                         .px(px(10.))
                         .py(px(6.))
                         .rounded(px(6.))
@@ -5000,13 +5452,9 @@ impl ShaleRootView {
                         .text_size(px(11.5))
                         .font_family(mono.clone())
                         .text_color(p.success)
-                        .child(format!(
-                            "Imported {} chats ({} messages) from {}",
-                            summary.conversations_imported,
-                            summary.messages_imported,
-                            summary.format
-                        )),
+                        .child(summary_text),
                 )
+                .children(import_warnings)
             });
 
         // 3. External IDE & App Config Import
@@ -5030,12 +5478,14 @@ impl ShaleRootView {
                     .text_color(p.foreground)
                     .child("Import External IDE / App Config"),
             )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(p.muted_foreground)
-                    .child("Import MCP servers and provider definitions from existing AI tools."),
-            )
+            .child(secret_storage_text(
+                "settings-external-config-desc",
+                self.state.data_external_config_description(),
+                px(12.),
+                p.muted_foreground,
+                self.state.secret_store_volatile,
+                p,
+            ))
             .child(format_pills(&[
                 "Claude Desktop",
                 "Cursor",
@@ -5133,7 +5583,12 @@ impl ShaleRootView {
                             .small()
                             .label("Export Markdown")
                             .disabled(active_id.is_none())
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                // The second click of a double click would export a
+                                // second, numbered copy.
+                                if event.click_count() > 1 {
+                                    return;
+                                }
                                 if let Some(cid) = active_id {
                                     let custom = this.export_path_input.read(cx).value().trim().to_owned();
                                     let destination_path = if custom.is_empty() {
@@ -5145,6 +5600,9 @@ impl ShaleRootView {
                                         conversation_id: cid,
                                         format: ExportFormat::Markdown,
                                         destination_path,
+                                        // Neither the default name nor a typed path
+                                        // confirms that a file may be replaced.
+                                        overwrite_existing: false,
                                     });
                                 }
                                 cx.notify();
@@ -5156,7 +5614,12 @@ impl ShaleRootView {
                             .small()
                             .label("Export JSON")
                             .disabled(active_id.is_none())
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                // The second click of a double click would export a
+                                // second, numbered copy.
+                                if event.click_count() > 1 {
+                                    return;
+                                }
                                 if let Some(cid) = active_id {
                                     let custom = this.export_path_input.read(cx).value().trim().to_owned();
                                     let destination_path = if custom.is_empty() {
@@ -5168,6 +5631,9 @@ impl ShaleRootView {
                                         conversation_id: cid,
                                         format: ExportFormat::Json,
                                         destination_path,
+                                        // Neither the default name nor a typed path
+                                        // confirms that a file may be replaced.
+                                        overwrite_existing: false,
                                     });
                                 }
                                 cx.notify();
@@ -5200,13 +5666,45 @@ impl ShaleRootView {
             .gap(px(16.))
             .child(settings_page_heading(
                 "Data & Portability",
-                "100% local · Zero telemetry. Index local docs, migrate from 8 chat formats & 5 IDE configs, and export safely.",
+                "Stored on this computer · Zero telemetry. Index local docs, migrate from 8 chat formats & 5 IDE configs, and export safely.",
                 p,
             ))
             .child(knowledge_card)
             .child(migration_cards)
             .child(export_card)
     }
+}
+
+fn import_warning_row(index: usize, warning: &str) -> AnyElement {
+    div()
+        .id(SharedString::from(format!(
+            "settings-import-warning-{index}"
+        )))
+        .test_support()
+        .aria_label(warning.to_owned())
+        .w_full()
+        .py(px(2.))
+        // Leaves room for the scrollbar.
+        .pr(px(12.))
+        .child(warning.to_owned())
+        .into_any_element()
+}
+
+fn import_summary_text(summary: &shale_core::ImportSummary) -> String {
+    let mut text = format!(
+        "Imported {} chats ({} messages) from {}",
+        summary.conversations_imported, summary.messages_imported, summary.format
+    );
+    if summary.messages_merged > 0 {
+        text.push_str(&format!(
+            ", merged {} new messages into existing chats",
+            summary.messages_merged
+        ));
+    }
+    if summary.skipped > 0 {
+        text.push_str(&format!(", skipped {}", summary.skipped));
+    }
+    text
 }
 
 fn theme_tile_id(name: &str) -> &'static str {
@@ -5221,15 +5719,56 @@ fn theme_tile_id(name: &str) -> &'static str {
     }
 }
 
+/// Sentence about where secrets are kept, with a warning icon while they are
+/// kept for this session only. The text keeps its normal color, because the
+/// warning color is too faint for small text in light themes.
+fn secret_storage_text(
+    id: &'static str,
+    text: &'static str,
+    size: Pixels,
+    color: Hsla,
+    session_only: bool,
+    p: ShalePalette,
+) -> impl IntoElement {
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .gap(px(6.))
+        .items_start()
+        .when(session_only, |this| {
+            this.child(
+                Icon::new(IconName::TriangleAlert)
+                    .xsmall()
+                    .mt(px(2.))
+                    .flex_shrink_0()
+                    .text_color(p.warning),
+            )
+        })
+        .child(
+            div()
+                .id(id)
+                .test_support()
+                .aria_label(text)
+                .flex_1()
+                .min_w_0()
+                .text_size(size)
+                .text_color(color)
+                .child(text),
+        )
+}
+
 fn settings_page_heading(
     title: &'static str,
     subtitle: &'static str,
     p: ShalePalette,
 ) -> impl IntoElement {
     v_flex()
+        .min_w_0()
+        .max_w_full()
         .gap(px(4.))
         .child(
             div()
+                .min_w_0()
                 .text_size(px(18.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.foreground)
@@ -5237,10 +5776,35 @@ fn settings_page_heading(
         )
         .child(
             div()
+                .min_w_0()
                 .text_size(px(12.5))
                 .text_color(p.muted_foreground)
                 .child(subtitle),
         )
+}
+
+fn settings_labeled_field(
+    label_id: &'static str,
+    label: &'static str,
+    p: ShalePalette,
+    control: impl IntoElement,
+) -> gpui_kit::Div {
+    v_flex()
+        .min_w_0()
+        .gap(px(4.))
+        .child(
+            div()
+                .id(label_id)
+                .test_support()
+                .aria_label(label)
+                .min_w_0()
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.muted_foreground)
+                .truncate()
+                .child(label),
+        )
+        .child(div().w_full().min_w_0().child(control))
 }
 
 fn theme_preview_tile(
@@ -5408,4 +5972,36 @@ fn theme_preview_tile(
                         }),
                 ),
         )
+}
+
+#[cfg(test)]
+mod import_summary_tests {
+    use super::import_summary_text;
+
+    #[test]
+    fn import_summary_leaves_the_reasons_to_the_warning_list() {
+        let mut summary = shale_core::ImportSummary {
+            format: "Shale JSON".into(),
+            conversations_imported: 0,
+            messages_imported: 0,
+            merged_conversations: vec![],
+            messages_merged: 0,
+            skipped: 1,
+            warnings: vec!["skipped chat \"A\":\n its message ids are used".into()],
+        };
+        assert_eq!(
+            import_summary_text(&summary),
+            "Imported 0 chats (0 messages) from Shale JSON, skipped 1"
+        );
+        // The notification has no list, so it names the first reasons.
+        assert_eq!(
+            summary.details().as_deref(),
+            Some("• skipped chat \"A\": its message ids are used")
+        );
+
+        summary.warnings = vec!["é".repeat(500); 6];
+        let text = summary.details().unwrap();
+        assert!(text.ends_with("• and 2 more"));
+        assert!(text.chars().count() < 1_100);
+    }
 }

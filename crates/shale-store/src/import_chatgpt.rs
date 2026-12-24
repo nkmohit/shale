@@ -6,14 +6,17 @@
 //! * a directory containing either layout.
 //!
 //! Each file is a top-level JSON array that can reach hundreds of megabytes, so
-//! it is never loaded whole: a serde `Visitor::visit_seq` hands one conversation
-//! at a time to the converter, which commits it in its own SQLite transaction
-//! and drops it before the next one is parsed.
+//! it is never loaded whole: [`ConversationReader`] copies one conversation at a
+//! time out of the array, and the converter commits it in its own SQLite
+//! transaction before the next one is read. A conversation above the size limits
+//! is read past without being kept in memory, and counted as skipped.
 //!
 //! # Conversion
 //! ChatGPT stores each conversation as a `mapping` graph of nodes, many of which
 //! are not user-visible (hidden system prompts, tool invocations, tool output,
-//! reasoning summaries). Those nodes are dropped, and every surviving node is
+//! reasoning summaries). Those nodes are dropped, except that Canvas documents
+//! are kept as titled code blocks and generated images as placeholders, both on
+//! the assistant side. Every surviving node is
 //! re-parented onto its nearest surviving ancestor so that **every branch point
 //! (edited prompts, regenerated answers) is preserved**. Sibling timestamps are
 //! forced strictly increasing in the original `children` order so the branch
@@ -23,9 +26,10 @@
 //! is hashed into a UUID, so re-importing the same export is idempotent.
 //! Conversations that already exist locally are skipped, never overwritten.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -41,7 +45,13 @@ use shale_core::{
 use uuid::Uuid;
 
 use crate::db::Store;
+use crate::embedded_document::{
+    EditNumbers, clean_document_name, conversation_warning, fenced, language_for_document_type,
+    render_document, render_partial_edit,
+};
 use crate::error::{StoreError, StoreResult};
+use crate::importers::common::{MAX_MODEL_NAME_BYTES, truncate_title};
+use crate::importers::quoted_title;
 use crate::repo::{conversation_exists_tx, insert_conversation_tx, insert_message_tx};
 
 /// Outcome counters for an import run.
@@ -73,14 +83,16 @@ impl ImportReport {
             self.imported_conversations, self.imported_messages
         )
     }
+}
 
-    fn merge(&mut self, other: Self) {
-        self.imported_conversations += other.imported_conversations;
-        self.imported_messages += other.imported_messages;
-        self.skipped_existing += other.skipped_existing;
-        self.skipped_invalid += other.skipped_invalid;
-        self.cancelled |= other.cancelled;
-    }
+/// Notifications delivered while a streaming import runs.
+pub(crate) enum StreamEvent<'a> {
+    /// Running totals of everything committed or skipped so far.
+    Progress(&'a ImportReport),
+    /// One conversation was skipped as invalid, with a human-readable reason.
+    SkippedInvalid(String),
+    /// One conversation was imported without some of its content. Names the chat.
+    Warning(String),
 }
 
 /// How often (in processed conversations) the progress callback fires.
@@ -96,8 +108,16 @@ pub const MAX_CONVERSATION_NODES: usize = 10_000;
 /// Maximum number of JSON values buffered while decoding one conversation.
 pub const MAX_CONVERSATION_JSON_VALUES: usize = 500_000;
 
+/// Maximum number of JSON values buffered while decoding one Canvas tool call,
+/// which holds a handful of fields or a list of edits.
+const MAX_CANVAS_JSON_VALUES: usize = 20_000;
+
 /// Maximum total UTF-8 string bytes buffered while decoding one conversation.
 pub const MAX_CONVERSATION_TEXT_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum bytes of one conversation as written in the file. Escapes such as `\u4e2d`
+/// make the file larger than the text, so this is above [`MAX_CONVERSATION_TEXT_BYTES`].
+const MAX_CONVERSATION_JSON_BYTES: usize = 4 * MAX_CONVERSATION_TEXT_BYTES;
 
 // ---------------------------------------------------------------------------
 // Public entry points
@@ -140,33 +160,122 @@ pub fn import_chatgpt_export_with_progress_cancellable(
     }
 
     let files = collect_input_files(path)?;
-    let mut total = ImportReport::default();
-    for file in files {
-        if cancel.load(Ordering::Acquire) {
-            total.cancelled = true;
-            break;
-        }
-        let reader = BufReader::with_capacity(256 * 1024, open_regular_file_nofollow(&file)?);
-        let report = run_import(store, reader, Some(cancel), &mut |partial| {
-            let mut running = total;
-            running.merge(*partial);
-            progress(&running);
-        })?;
-        total.merge(report);
-        if total.cancelled {
-            break;
-        }
+    let mut incomplete_content_warnings = 0u64;
+    let result = stream_export_files(store, &files, cancel, true, &mut |event| match event {
+        StreamEvent::Progress(report) => progress(report),
+        StreamEvent::SkippedInvalid(_) => {}
+        StreamEvent::Warning(_) => incomplete_content_warnings += 1,
+    });
+    // This entry point's report has no warning list. The warnings name the chat, so
+    // only their number may go to the log.
+    if incomplete_content_warnings > 0 {
+        tracing::info!(
+            warnings = incomplete_content_warnings,
+            "ChatGPT conversations imported without some of their content"
+        );
     }
-    if !total.cancelled && total.imported_messages > 0 {
-        store.optimize_fts()?;
-    }
+    let total = result.map_err(|interrupted| interrupted.source)?;
     progress(&total);
     Ok(total)
 }
 
-/// Imports from any reader producing a `conversations.json` array.
+/// An error that ended a streaming import, with what was done before it.
+pub(crate) struct InterruptedImport {
+    pub(crate) source: StoreError,
+    pub(crate) totals: ImportReport,
+}
+
+/// Remark for the report about chats that an earlier import already stored.
+pub(crate) fn already_stored_warning(count: u64) -> String {
+    let chats = if count == 1 { "chat" } else { "chats" };
+    format!("skipped {count} {chats} already in Shale")
+}
+
+/// Streams already-resolved export `files` in order, one SQLite transaction per
+/// conversation.
+///
+/// Conversations committed before an error stay in the database, so when anything
+/// was processed the totals are delivered as a last [`StreamEvent::Progress`]
+/// before the error is returned.
+pub(crate) fn stream_export_files(
+    store: &Store,
+    files: &[PathBuf],
+    cancel: &AtomicBool,
+    optimize_fts: bool,
+    on_event: &mut dyn FnMut(StreamEvent<'_>),
+) -> Result<ImportReport, InterruptedImport> {
+    let mut totals = ImportReport::default();
+    let mut result = Ok(());
+    for file in files {
+        if cancel.load(Ordering::Acquire) {
+            totals.cancelled = true;
+            break;
+        }
+        // A blank shard next to real ones is harmless; a blank lone file is not
+        // an export and must fail to parse.
+        let allow_blank = files.len() > 1;
+        result = stream_export_file(store, file, allow_blank, cancel, &mut totals, on_event);
+        if result.is_err() || totals.cancelled {
+            break;
+        }
+    }
+    if result.is_ok() && optimize_fts && !totals.cancelled && totals.imported_messages > 0 {
+        result = store.optimize_fts();
+    }
+    match result {
+        Ok(()) => Ok(totals),
+        Err(source) => {
+            if totals.processed() > 0 {
+                on_event(StreamEvent::Progress(&totals));
+            }
+            Err(InterruptedImport { source, totals })
+        }
+    }
+}
+
+fn stream_export_file(
+    store: &Store,
+    file: &Path,
+    allow_blank: bool,
+    cancel: &AtomicBool,
+    total: &mut ImportReport,
+    on_event: &mut dyn FnMut(StreamEvent<'_>),
+) -> StoreResult<()> {
+    let mut reader = BufReader::with_capacity(256 * 1024, open_regular_file_nofollow(file)?);
+    if skip_bom_and_whitespace(&mut reader)?.is_none() && allow_blank {
+        return Ok(());
+    }
+    run_import(store, reader, Some(cancel), total, on_event)
+}
+
+/// Advances `reader` past a UTF-8 byte order mark and leading ASCII whitespace,
+/// returning the first significant byte without consuming it, or `None` at end
+/// of input.
+pub(crate) fn skip_bom_and_whitespace(reader: &mut impl BufRead) -> io::Result<Option<u8>> {
+    const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+    if reader.fill_buf()?.starts_with(UTF8_BOM) {
+        reader.consume(UTF8_BOM.len());
+    }
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(None);
+        }
+        let blank = buf.iter().take_while(|b| b.is_ascii_whitespace()).count();
+        let first = buf.get(blank).copied();
+        reader.consume(blank);
+        if first.is_some() {
+            return Ok(first);
+        }
+    }
+}
+
+/// Imports from any reader producing a `conversations.json` array, or one bare
+/// conversation object as written by per-chat export tools.
 pub fn import_chatgpt_reader<R: Read>(store: &Store, reader: R) -> StoreResult<ImportReport> {
-    let report = run_import(store, reader, None, &mut |_| {})?;
+    let mut report = ImportReport::default();
+    let reader = BufReader::with_capacity(256 * 1024, reader);
+    run_import(store, reader, None, &mut report, &mut |_| {})?;
     if report.imported_messages > 0 {
         store.optimize_fts()?;
     }
@@ -211,7 +320,7 @@ fn is_conversations_shard_name(path: &Path) -> bool {
         .is_some_and(|n| n.starts_with("conversations") && n.ends_with(".json"))
 }
 
-fn collect_input_files(path: &Path) -> StoreResult<Vec<PathBuf>> {
+pub(crate) fn collect_input_files(path: &Path) -> StoreResult<Vec<PathBuf>> {
     let meta = std::fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
         return Err(StoreError::Import(format!(
@@ -271,40 +380,57 @@ fn collect_input_files(path: &Path) -> StoreResult<Vec<PathBuf>> {
 // Streaming
 // ---------------------------------------------------------------------------
 
-fn run_import<R: Read>(
+/// Imports every conversation from `reader`, accumulating into `report` so the
+/// totals stay accurate even when an error is returned part-way through.
+fn run_import(
     store: &Store,
-    reader: R,
+    reader: impl BufRead,
     cancel: Option<&AtomicBool>,
-    progress: &mut dyn FnMut(&ImportReport),
-) -> StoreResult<ImportReport> {
-    let mut report = ImportReport::default();
-    let cancelled = stream_conversations(reader, cancel, |raw| {
-        match raw {
-            None => report.skipped_invalid += 1,
-            Some(raw) => match import_one(store, &raw)? {
-                Outcome::Imported(n) => {
+    report: &mut ImportReport,
+    on_event: &mut dyn FnMut(StreamEvent<'_>),
+) -> StoreResult<()> {
+    let cancelled = stream_conversations(reader, cancel, |entry| {
+        match entry {
+            Entry::Unusable(reason) => {
+                report.skipped_invalid += 1;
+                on_event(StreamEvent::SkippedInvalid(reason));
+            }
+            Entry::Conversation(raw) => match import_one(store, &raw)? {
+                Outcome::Imported(n, warnings) => {
                     report.imported_conversations += 1;
                     report.imported_messages += n;
+                    for warning in warnings {
+                        on_event(StreamEvent::Warning(warning));
+                    }
                 }
                 Outcome::SkippedExisting => report.skipped_existing += 1,
                 Outcome::Invalid(reason) => {
                     tracing::debug!(%reason, "skipped ChatGPT conversation");
                     report.skipped_invalid += 1;
+                    on_event(StreamEvent::SkippedInvalid(
+                        match conversation_id_for(&raw) {
+                            Some(id) => format!("skipped ChatGPT conversation {id}: {reason}"),
+                            None => format!("skipped ChatGPT conversation: {reason}"),
+                        },
+                    ));
                 }
             },
         }
-        if report.processed() % PROGRESS_INTERVAL == 0 {
-            progress(&report);
+        if report.processed().is_multiple_of(PROGRESS_INTERVAL) {
+            on_event(StreamEvent::Progress(report));
         }
         Ok(())
     })?;
-    report.cancelled = cancelled;
-    Ok(report)
+    report.cancelled |= cancelled;
+    Ok(())
 }
 
 struct ValueBudget {
     remaining_values: usize,
     remaining_bytes: usize,
+    /// Why the value was refused, which tells an oversized conversation apart from
+    /// damaged JSON.
+    exceeded: Option<String>,
 }
 
 impl ValueBudget {
@@ -312,12 +438,27 @@ impl ValueBudget {
         Self {
             remaining_values: MAX_CONVERSATION_JSON_VALUES,
             remaining_bytes: MAX_CONVERSATION_TEXT_BYTES,
+            exceeded: None,
         }
+    }
+
+    const fn for_canvas_call() -> Self {
+        Self {
+            remaining_values: MAX_CANVAS_JSON_VALUES,
+            remaining_bytes: MAX_CONVERSATION_TEXT_BYTES,
+            exceeded: None,
+        }
+    }
+
+    fn exceed<E: de::Error>(&mut self, reason: String) -> E {
+        let error = E::custom(&reason);
+        self.exceeded = Some(reason);
+        error
     }
 
     fn take_value<E: de::Error>(&mut self) -> Result<(), E> {
         if self.remaining_values == 0 {
-            return Err(E::custom(format!(
+            return Err(self.exceed(format!(
                 "conversation exceeds maximum JSON value budget ({MAX_CONVERSATION_JSON_VALUES})"
             )));
         }
@@ -327,7 +468,7 @@ impl ValueBudget {
 
     fn take_bytes<E: de::Error>(&mut self, len: usize) -> Result<(), E> {
         if len > self.remaining_bytes {
-            return Err(E::custom(format!(
+            return Err(self.exceed(format!(
                 "conversation exceeds maximum JSON text size ({MAX_CONVERSATION_TEXT_BYTES} bytes)"
             )));
         }
@@ -442,110 +583,203 @@ impl<'de> Visitor<'de> for BoundedValueVisitor<'_> {
     }
 }
 
-/// Element wrapper that never fails on a type mismatch: it consumes the whole
-/// JSON value first (within strict depth and size budgets) so one malformed
-/// conversation cannot desynchronise the stream, then attempts the typed
-/// conversion.
-struct LenientConversation(Option<RawConversation>);
+/// One element of an export.
+enum Entry {
+    Conversation(RawConversation),
+    /// Left out, with a human-readable reason.
+    Unusable(String),
+}
 
-impl<'de> Deserialize<'de> for LenientConversation {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut budget = ValueBudget::new();
-        let value = BoundedValueSeed {
-            depth: 0,
-            budget: &mut budget,
-        }
-        .deserialize(deserializer)?;
-        Ok(Self(RawConversation::deserialize(value).ok()))
+/// Parses one element within strict depth and size budgets. An element of the wrong
+/// shape or above the size budgets is unusable on its own; damaged or too deeply
+/// nested JSON is an error, because nothing after it can be trusted.
+fn parse_entry(json: &[u8], position: u64) -> StoreResult<Entry> {
+    let mut budget = ValueBudget::new();
+    let mut de = serde_json::Deserializer::from_slice(json);
+    let parsed = BoundedValueSeed {
+        depth: 0,
+        budget: &mut budget,
+    }
+    .deserialize(&mut de)
+    .and_then(|value| de.end().map(|()| value));
+    match (parsed, budget.exceeded) {
+        (Ok(value), _) => Ok(match RawConversation::deserialize(value) {
+            Ok(raw) => Entry::Conversation(raw),
+            Err(_) => Entry::Unusable("skipped malformed ChatGPT conversation entry".to_owned()),
+        }),
+        (Err(_), Some(reason)) => Ok(Entry::Unusable(oversized_entry(json, position, &reason))),
+        (Err(e), None) => Err(StoreError::Import(format!(
+            "invalid conversations JSON: entry {position}: {e}"
+        ))),
     }
 }
 
-struct SeqVisitor<'a, F> {
-    callback: &'a mut F,
-    cancel: Option<&'a AtomicBool>,
-    cancelled: &'a mut bool,
-    error: &'a mut Option<StoreError>,
-}
-
-impl<'de, F> Visitor<'de> for SeqVisitor<'_, F>
-where
-    F: FnMut(Option<RawConversation>) -> StoreResult<()>,
-{
-    type Value = ();
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a JSON array of ChatGPT conversations")
+/// Names a conversation that is too large to parse by its position and, when it can
+/// be read without parsing the rest, its title.
+fn oversized_entry(json: &[u8], position: u64, reason: &str) -> String {
+    #[derive(Deserialize)]
+    struct Header<'a> {
+        #[serde(borrow, default)]
+        title: Option<Cow<'a, str>>,
     }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        loop {
-            if self.cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                *self.cancelled = true;
-                return Err(de::Error::custom("import cancelled"));
-            }
-            let Some(item) = seq.next_element::<LenientConversation>()? else {
-                break;
-            };
-            if self.cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                *self.cancelled = true;
-                return Err(de::Error::custom("import cancelled"));
-            }
-            if let Err(e) = (self.callback)(item.0) {
-                *self.error = Some(e);
-                return Err(de::Error::custom("import aborted"));
-            }
-        }
-        Ok(())
-    }
+    let title = serde_json::from_slice::<Header<'_>>(json)
+        .ok()
+        .and_then(|header| header.title)
+        .filter(|title| !title.trim().is_empty())
+        .map(|title| format!(" ({})", quoted_title(title.trim())))
+        .unwrap_or_default();
+    format!("skipped entry {position} of the file{title}: {reason}")
 }
 
-struct SeqSeed<'a, F> {
-    callback: &'a mut F,
-    cancel: Option<&'a AtomicBool>,
-    cancelled: &'a mut bool,
-    error: &'a mut Option<StoreError>,
-}
-
-impl<'de, F> DeserializeSeed<'de> for SeqSeed<'_, F>
-where
-    F: FnMut(Option<RawConversation>) -> StoreResult<()>,
-{
-    type Value = ();
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        deserializer.deserialize_seq(SeqVisitor {
-            callback: self.callback,
-            cancel: self.cancel,
-            cancelled: self.cancelled,
-            error: self.error,
-        })
-    }
-}
-
-fn stream_conversations<R: Read>(
+/// Copies one conversation at a time out of an export, holding at most
+/// [`MAX_CONVERSATION_JSON_BYTES`] of the file in memory.
+struct ConversationReader<'c, R> {
     reader: R,
+    cancel: Option<&'c AtomicBool>,
+    json: Vec<u8>,
+}
+
+enum Scanned {
+    /// The whole value is in `json`.
+    Complete,
+    /// The value was read to its end, but is too large to keep.
+    TooLarge,
+    Cancelled,
+}
+
+impl<R: BufRead> ConversationReader<'_, R> {
+    /// Reads one JSON value up to its end. Only strings and brackets are followed
+    /// here; the parser checks the rest.
+    fn read_value(&mut self) -> StoreResult<Scanned> {
+        self.json = Vec::new();
+        let mut too_large = false;
+        let mut depth: u64 = 0;
+        let mut in_string = false;
+        let mut escaped = false;
+        loop {
+            if self.is_cancelled() {
+                return Ok(Scanned::Cancelled);
+            }
+            let chunk = self.reader.fill_buf()?;
+            if chunk.is_empty() {
+                return Err(StoreError::Import(
+                    "invalid conversations JSON: the file ends in the middle of a conversation"
+                        .to_owned(),
+                ));
+            }
+            let mut end = None;
+            for (index, &byte) in chunk.iter().enumerate() {
+                if in_string {
+                    match byte {
+                        _ if escaped => escaped = false,
+                        b'\\' => escaped = true,
+                        b'"' => in_string = false,
+                        _ => {}
+                    }
+                    continue;
+                }
+                match byte {
+                    b'"' => in_string = true,
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' if depth > 1 => depth -= 1,
+                    b'}' | b']' if depth == 1 => {
+                        end = Some(index + 1);
+                        break;
+                    }
+                    // A plain value ends in front of the separator.
+                    b',' | b']' | b'}' | b' ' | b'\t' | b'\r' | b'\n' if depth == 0 => {
+                        end = Some(index);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let used = end.unwrap_or(chunk.len());
+            if !too_large {
+                if self.json.len() + used > MAX_CONVERSATION_JSON_BYTES {
+                    too_large = true;
+                    self.json = Vec::new();
+                } else {
+                    self.json.extend_from_slice(&chunk[..used]);
+                }
+            }
+            self.reader.consume(used);
+            if end.is_some() {
+                return Ok(if too_large {
+                    Scanned::TooLarge
+                } else {
+                    Scanned::Complete
+                });
+            }
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+}
+
+/// Calls `callback` for every conversation of an export: an array of them, or one bare
+/// object. Returns `true` when `cancel` stopped it.
+fn stream_conversations(
+    mut reader: impl BufRead,
     cancel: Option<&AtomicBool>,
-    mut callback: impl FnMut(Option<RawConversation>) -> StoreResult<()>,
+    mut callback: impl FnMut(Entry) -> StoreResult<()>,
 ) -> StoreResult<bool> {
-    let mut error: Option<StoreError> = None;
-    let mut cancelled = false;
-    let mut de = serde_json::Deserializer::from_reader(reader);
-    let result = SeqSeed {
-        callback: &mut callback,
+    let invalid =
+        |what: &str| StoreError::Import(format!("invalid conversations JSON: expected {what}"));
+    let is_array = match skip_bom_and_whitespace(&mut reader)? {
+        Some(b'[') => {
+            reader.consume(1);
+            true
+        }
+        Some(b'{') => false,
+        _ => return Err(invalid("a list of conversations")),
+    };
+    let mut values = ConversationReader {
+        reader,
         cancel,
-        cancelled: &mut cancelled,
-        error: &mut error,
+        json: Vec::new(),
+    };
+    let mut position = 0;
+    let is_empty_array = is_array && skip_bom_and_whitespace(&mut values.reader)? == Some(b']');
+    if is_empty_array {
+        values.reader.consume(1);
     }
-    .deserialize(&mut de);
-    if let Some(e) = error {
-        return Err(e);
+    while !is_empty_array {
+        position += 1;
+        let entry = match values.read_value()? {
+            Scanned::Cancelled => return Ok(true),
+            Scanned::Complete => parse_entry(&values.json, position)?,
+            Scanned::TooLarge => Entry::Unusable(format!(
+                "skipped entry {position} of the file: conversation is larger than \
+                 {MAX_CONVERSATION_JSON_BYTES} bytes"
+            )),
+        };
+        if values.is_cancelled() {
+            return Ok(true);
+        }
+        callback(entry)?;
+        if !is_array {
+            break;
+        }
+        match skip_bom_and_whitespace(&mut values.reader)? {
+            Some(b',') => {
+                values.reader.consume(1);
+                skip_bom_and_whitespace(&mut values.reader)?;
+            }
+            Some(b']') => {
+                values.reader.consume(1);
+                break;
+            }
+            _ => return Err(invalid("`,` or `]` after a conversation")),
+        }
     }
-    if cancelled {
-        return Ok(true);
+    if skip_bom_and_whitespace(&mut values.reader)?.is_some() {
+        return Err(StoreError::Import(
+            "trailing data after conversations array".to_owned(),
+        ));
     }
-    result.map_err(|e| StoreError::Import(format!("invalid conversations JSON: {e}")))?;
-    de.end()
-        .map_err(|e| StoreError::Import(format!("trailing data after conversations array: {e}")))?;
     Ok(false)
 }
 
@@ -596,6 +830,8 @@ struct RawNode {
 struct RawAuthor {
     #[serde(default, deserialize_with = "lenient")]
     role: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    name: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -660,7 +896,8 @@ fn conversation_id_for(raw: &RawConversation) -> Option<ConversationId> {
 // ---------------------------------------------------------------------------
 
 enum Outcome {
-    Imported(u64),
+    /// Number of stored messages, and warnings about content that was left out.
+    Imported(u64, Vec<String>),
     SkippedExisting,
     Invalid(String),
 }
@@ -673,8 +910,8 @@ fn import_one(store: &Store, raw: &RawConversation) -> StoreResult<Outcome> {
         return Ok(Outcome::SkippedExisting);
     }
 
-    let mut tree = match convert(raw, conv_id, false) {
-        Ok(t) => t,
+    let (mut tree, warnings) = match convert(raw, conv_id, false) {
+        Ok(converted) => converted,
         Err(reason) => return Ok(Outcome::Invalid(reason)),
     };
 
@@ -700,7 +937,7 @@ fn import_one(store: &Store, raw: &RawConversation) -> StoreResult<Outcome> {
         }
         if collides {
             tree = match convert(raw, conv_id, true) {
-                Ok(t) => t,
+                Ok((t, _)) => t,
                 Err(reason) => return Ok(Some(Err(reason))),
             };
         }
@@ -716,7 +953,7 @@ fn import_one(store: &Store, raw: &RawConversation) -> StoreResult<Outcome> {
 
     match written {
         Ok(None) => Ok(Outcome::SkippedExisting),
-        Ok(Some(Ok(n))) => Ok(Outcome::Imported(n)),
+        Ok(Some(Ok(n))) => Ok(Outcome::Imported(n, warnings)),
         Ok(Some(Err(reason))) => Ok(Outcome::Invalid(reason)),
         Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(e, msg)))
             if e.code == rusqlite::ErrorCode::ConstraintViolation =>
@@ -735,83 +972,47 @@ pub(crate) struct ChatGptTxReport {
     pub imported_conversations: u64,
     pub imported_messages: u64,
     pub skipped: u64,
-    pub warnings: Vec<String>,
 }
 
 /// Streams a ChatGPT JSON export slice inside an existing SQLite transaction
 /// with a hard cumulative message bound so oversized or truncated exports roll
-/// back atomically.
+/// back atomically. `on_warning` receives every non-fatal warning.
 pub(crate) fn import_chatgpt_in_tx(
     tx: &rusqlite::Transaction<'_>,
     bytes: &[u8],
     skip_existing: bool,
     max_messages: usize,
     existing_messages: u64,
+    on_warning: &mut dyn FnMut(String),
 ) -> StoreResult<ChatGptTxReport> {
-    let trimmed = bytes
-        .iter()
-        .position(|b| !b.is_ascii_whitespace())
-        .map_or(&[][..], |idx| &bytes[idx..]);
-    let is_single_object = trimmed.first() == Some(&b'{');
-    import_chatgpt_reader_in_tx(
-        tx,
-        trimmed,
-        is_single_object,
-        skip_existing,
-        max_messages,
-        existing_messages,
-    )
-}
-
-/// Streams a ChatGPT JSON export reader inside an existing SQLite transaction
-/// with a hard cumulative message bound so oversized or truncated exports roll
-/// back atomically.
-pub(crate) fn import_chatgpt_reader_in_tx<R: Read>(
-    tx: &rusqlite::Transaction<'_>,
-    reader: R,
-    is_single_object: bool,
-    skip_existing: bool,
-    max_messages: usize,
-    existing_messages: u64,
-) -> StoreResult<ChatGptTxReport> {
-    const MAX_WARNINGS: usize = 256;
-
     let mut report = ChatGptTxReport {
         imported_conversations: 0,
         imported_messages: 0,
         skipped: 0,
-        warnings: Vec::new(),
     };
+    let mut already_stored: u64 = 0;
     let max_messages_u64 = u64::try_from(max_messages).unwrap_or(u64::MAX);
 
-    let push_warning = |warnings: &mut Vec<String>, msg: String| {
-        if warnings.len() < MAX_WARNINGS {
-            warnings.push(msg);
-        }
-    };
-
-    let mut process_raw = |raw: Option<RawConversation>| -> StoreResult<()> {
-        let Some(raw) = raw else {
-            report.skipped += 1;
-            push_warning(
-                &mut report.warnings,
-                "skipped malformed ChatGPT conversation entry".to_owned(),
-            );
-            return Ok(());
+    let process_entry = |entry: Entry| -> StoreResult<()> {
+        let raw = match entry {
+            Entry::Conversation(raw) => raw,
+            Entry::Unusable(reason) => {
+                report.skipped += 1;
+                on_warning(reason);
+                return Ok(());
+            }
         };
 
         let Some(orig_conv_id) = conversation_id_for(&raw) else {
             report.skipped += 1;
-            push_warning(
-                &mut report.warnings,
-                "skipped ChatGPT conversation without id".to_owned(),
-            );
+            on_warning("skipped ChatGPT conversation without id".to_owned());
             return Ok(());
         };
 
         let (conv_id, force_derived_ids) = if conversation_exists_tx(tx, orig_conv_id)? {
             if skip_existing {
                 report.skipped += 1;
+                already_stored += 1;
                 return Ok(());
             }
             (ConversationId::new(), true)
@@ -819,14 +1020,13 @@ pub(crate) fn import_chatgpt_reader_in_tx<R: Read>(
             (orig_conv_id, false)
         };
 
-        let mut tree = match convert(&raw, conv_id, force_derived_ids) {
-            Ok(t) => t,
+        let (mut tree, content_warnings) = match convert(&raw, conv_id, force_derived_ids) {
+            Ok(converted) => converted,
             Err(reason) => {
                 report.skipped += 1;
-                push_warning(
-                    &mut report.warnings,
-                    format!("skipped ChatGPT conversation {orig_conv_id}: {reason}"),
-                );
+                on_warning(format!(
+                    "skipped ChatGPT conversation {orig_conv_id}: {reason}"
+                ));
                 return Ok(());
             }
         };
@@ -859,13 +1059,12 @@ pub(crate) fn import_chatgpt_reader_in_tx<R: Read>(
             }
             if collides {
                 tree = match convert(&raw, conv_id, true) {
-                    Ok(t) => t,
+                    Ok((t, _)) => t,
                     Err(reason) => {
                         report.skipped += 1;
-                        push_warning(
-                            &mut report.warnings,
-                            format!("skipped ChatGPT conversation {orig_conv_id}: {reason}"),
-                        );
+                        on_warning(format!(
+                            "skipped ChatGPT conversation {orig_conv_id}: {reason}"
+                        ));
                         return Ok(());
                     }
                 };
@@ -880,20 +1079,17 @@ pub(crate) fn import_chatgpt_reader_in_tx<R: Read>(
         }
         report.imported_conversations += 1;
         report.imported_messages += messages.len() as u64;
+        for warning in content_warnings {
+            on_warning(warning);
+        }
         Ok(())
     };
 
-    if is_single_object {
-        let mut de = serde_json::Deserializer::from_reader(reader);
-        let single = RawConversation::deserialize(&mut de)
-            .map_err(|e| StoreError::Import(format!("invalid ChatGPT conversation JSON: {e}")))?;
-        de.end()
-            .map_err(|e| StoreError::Import(format!("invalid ChatGPT conversation JSON: {e}")))?;
-        process_raw(Some(single))?;
-    } else {
-        stream_conversations(reader, None, process_raw)?;
-    }
+    stream_conversations(bytes, None, process_entry)?;
 
+    if already_stored > 0 {
+        on_warning(already_stored_warning(already_stored));
+    }
     Ok(report)
 }
 
@@ -903,6 +1099,16 @@ struct Kept {
     model: Option<String>,
     time_micros: Option<i64>,
     attachments: Vec<RawAttachment>,
+    /// Content that could not be imported in full, reported as a warning.
+    omission: Option<Omission>,
+}
+
+/// Why a kept message is missing part of what ChatGPT showed.
+#[derive(Clone, Copy)]
+enum Omission {
+    GeneratedImages(usize),
+    PartialCanvasEdit,
+    UnreadableCanvas,
 }
 
 struct RawAttachment {
@@ -915,6 +1121,8 @@ enum Class {
     Keep(Kept),
     /// Dropped from the tree, but its text is reasoning for the next assistant answer.
     Thoughts(String),
+    /// Dropped tool call, counted so that the user learns about it.
+    ToolCall,
     Drop,
 }
 
@@ -938,7 +1146,12 @@ fn strip_markers(text: &str) -> String {
         let after = &rest[start + OPEN.len_utf8()..];
         match after.find(CLOSE) {
             Some(end) => rest = &after[end + CLOSE.len_utf8()..],
-            None => rest = after,
+            None => {
+                // No later marker is closed either, so do not search the rest again for
+                // each of them. The filter below removes them.
+                rest = after;
+                break;
+            }
         }
     }
     out.push_str(rest);
@@ -1148,7 +1361,206 @@ fn format_attachment_placeholder(attachments: &[RawAttachment]) -> String {
     }
 }
 
-fn classify(msg: &RawMessage, default_model: Option<&str>) -> Class {
+const CANVAS_CREATE: &str = "canmore.create_textdoc";
+const CANVAS_UPDATE: &str = "canmore.update_textdoc";
+
+/// Tools that attach page scans or screenshots of sources they read. Their
+/// image parts are tool output rather than images generated for the user.
+const SOURCE_READING_TOOLS: [&str; 5] = [
+    "browser",
+    "file_search",
+    "myfiles_browser",
+    "web",
+    "web.run",
+];
+
+/// Display name and fence language of a Canvas document.
+#[derive(Clone)]
+struct CanvasIdentity {
+    name: String,
+    language: String,
+}
+
+/// Returns the raw payload of a Canvas tool call, which is stored either as a
+/// `code` node (`text`) or as a `text` node (`parts`).
+fn canvas_payload_text(content: &Value) -> String {
+    if let Some(text) = content.get("text").and_then(Value::as_str) {
+        return text.to_owned();
+    }
+    content
+        .get("parts")
+        .and_then(Value::as_array)
+        .map(|parts| parts.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
+}
+
+/// Decodes the JSON arguments of a Canvas tool call. The surrounding conversation
+/// counted them as one string, so they need limits of their own.
+fn parse_canvas_payload(raw: &str) -> Option<Value> {
+    let mut budget = ValueBudget::for_canvas_call();
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    let payload = BoundedValueSeed {
+        depth: 0,
+        budget: &mut budget,
+    }
+    .deserialize(&mut deserializer)
+    .ok()?;
+    deserializer.end().ok()?;
+    Some(payload)
+}
+
+fn canvas_identity(payload: &Value, inherited: Option<&CanvasIdentity>) -> CanvasIdentity {
+    CanvasIdentity {
+        name: match (payload.get("name").and_then(Value::as_str), inherited) {
+            (Some(name), _) => clean_document_name(name),
+            (None, Some(known)) => known.name.clone(),
+            (None, None) => clean_document_name(""),
+        },
+        language: match (payload.get("type").and_then(Value::as_str), inherited) {
+            (Some(document_type), _) => language_for_document_type(document_type),
+            (None, Some(known)) => known.language.clone(),
+            (None, None) => "text".to_owned(),
+        },
+    }
+}
+
+/// Finds the document that the update node `key` edits. Update calls do not name
+/// it, so this is the nearest `create_textdoc` call above the node. `memo` keeps
+/// long chains of updates linear in the number of nodes.
+fn edited_canvas<'a>(
+    mapping: &'a HashMap<String, RawNode>,
+    key: &'a str,
+    memo: &mut HashMap<&'a str, Option<CanvasIdentity>>,
+) -> Option<CanvasIdentity> {
+    let mut passed: Vec<&str> = Vec::new();
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut cursor = Some(key);
+    let mut found = None;
+    while let Some(current) = cursor {
+        if let Some(known) = memo.get(current) {
+            found = known.clone();
+            break;
+        }
+        // A repeated node means that the parent links are cyclic.
+        if !visited.insert(current) {
+            break;
+        }
+        passed.push(current);
+        let Some(node) = mapping.get(current) else {
+            break;
+        };
+        if let Some(message) = node.message.as_ref()
+            && message.recipient.as_deref() == Some(CANVAS_CREATE)
+        {
+            found = message
+                .content
+                .as_ref()
+                .and_then(|c| parse_canvas_payload(&canvas_payload_text(c)))
+                .map(|payload| canvas_identity(&payload, None));
+            break;
+        }
+        cursor = node.parent.as_deref();
+    }
+    for node_key in passed {
+        memo.insert(node_key, found.clone());
+    }
+    found
+}
+
+/// Renders a Canvas tool call as message text. Returns `None` for an empty call.
+fn canvas_text(
+    content: &Value,
+    inherited: Option<&CanvasIdentity>,
+    edit_numbers: &mut EditNumbers,
+) -> Option<(String, Option<Omission>)> {
+    let raw = canvas_payload_text(content);
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let Some(payload) = parse_canvas_payload(&raw).filter(Value::is_object) else {
+        // An interrupted generation leaves truncated JSON: keep the text as is.
+        let CanvasIdentity { name, .. } = canvas_identity(&Value::Null, inherited);
+        let name = edit_numbers.shown_name(name);
+        return Some((
+            format!("*[canvas: {name}]*\n\n{}", fenced("text", &raw)),
+            Some(Omission::UnreadableCanvas),
+        ));
+    };
+    let CanvasIdentity { name, language } = canvas_identity(&payload, inherited);
+    let name = edit_numbers.shown_name(name);
+
+    let updates: Vec<(&str, &str)> = payload
+        .get("updates")
+        .and_then(Value::as_array)
+        .map(|updates| {
+            updates
+                .iter()
+                .filter_map(|u| {
+                    Some((
+                        u.get("pattern").and_then(Value::as_str).unwrap_or(""),
+                        u.get("replacement").and_then(Value::as_str)?,
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // ChatGPT rewrites a whole document with a single match-everything update.
+    let full_body = match (
+        payload.get("content").and_then(Value::as_str),
+        updates.as_slice(),
+    ) {
+        (Some(body), _) => Some(body),
+        (None, [(".*", replacement)]) => Some(*replacement),
+        _ => None,
+    };
+
+    if let Some(body) = full_body.filter(|b| !b.trim().is_empty()) {
+        return Some((render_document("Canvas", &name, &language, body), None));
+    }
+    if full_body.is_none() && !updates.is_empty() {
+        // Other patterns are Python regular expressions over a document state
+        // that the export does not contain, so only the new text is kept.
+        let replacements: Vec<&str> = updates.iter().map(|(_, text)| *text).collect();
+        return Some((
+            render_partial_edit("Canvas", &name, &language, &replacements, edit_numbers),
+            Some(Omission::PartialCanvasEdit),
+        ));
+    }
+    Some((
+        format!("*[canvas: {name}]*"),
+        Some(Omission::UnreadableCanvas),
+    ))
+}
+
+/// Counts the images that a tool node generated for the user.
+fn generated_image_count(author: &RawAuthor, content: &Value) -> usize {
+    let reads_sources = author
+        .name
+        .as_deref()
+        .is_some_and(|name| SOURCE_READING_TOOLS.contains(&name));
+    if author.role.as_deref() != Some("tool") || reads_sources {
+        return 0;
+    }
+    content
+        .get("parts")
+        .and_then(Value::as_array)
+        .map_or(0, |parts| {
+            parts
+                .iter()
+                .filter(|part| {
+                    part.get("content_type").and_then(Value::as_str) == Some("image_asset_pointer")
+                })
+                .count()
+        })
+}
+
+/// `edited_canvas` identifies the document changed by a Canvas update node.
+fn classify(
+    msg: &RawMessage,
+    default_model: Option<&str>,
+    edited_canvas: Option<&CanvasIdentity>,
+    edit_numbers: &mut EditNumbers,
+) -> Class {
     let Some(content) = msg.content.as_ref() else {
         return Class::Drop;
     };
@@ -1180,6 +1592,43 @@ fn classify(msg: &RawMessage, default_model: Option<&str>) -> Class {
         return Class::Drop;
     }
 
+    // Canvas calls and generated images are tool traffic, but the user saw their
+    // result as part of the answer. This runs before the recipient and channel
+    // checks below, which drop tool traffic.
+    let assistant_model = || {
+        meta.and_then(|m| m.get("model_slug"))
+            .and_then(Value::as_str)
+            .filter(|s| s.len() <= MAX_MODEL_NAME_BYTES)
+            .or(default_model)
+            .map(str::to_owned)
+    };
+    let is_canvas_call = role_str == "assistant"
+        && matches!(
+            msg.recipient.as_deref(),
+            Some(CANVAS_CREATE | CANVAS_UPDATE)
+        );
+    let image_count = generated_image_count(&msg.author, content);
+    let embedded = if is_canvas_call {
+        canvas_text(content, edited_canvas, edit_numbers)
+    } else if image_count > 0 {
+        Some((
+            vec!["*[generated image omitted]*"; image_count].join("\n"),
+            Some(Omission::GeneratedImages(image_count)),
+        ))
+    } else {
+        None
+    };
+    if let Some((text, omission)) = embedded {
+        return Class::Keep(Kept {
+            role: Role::Assistant,
+            text: strip_markers(&text),
+            model: assistant_model(),
+            time_micros: msg.create_time.and_then(secs_to_micros),
+            attachments: Vec::new(),
+            omission,
+        });
+    }
+
     let role = match role_str {
         "user" => Role::User,
         "assistant" => Role::Assistant,
@@ -1192,7 +1641,7 @@ fn classify(msg: &RawMessage, default_model: Option<&str>) -> Class {
         .as_deref()
         .is_none_or(|r| r.is_empty() || r == "all");
     if role == Role::Assistant && !recipient_visible {
-        return Class::Drop;
+        return Class::ToolCall;
     }
     match msg.channel.as_deref() {
         Some("analysis") if role == Role::Assistant => {
@@ -1220,10 +1669,7 @@ fn classify(msg: &RawMessage, default_model: Option<&str>) -> Class {
     };
 
     let model = if role == Role::Assistant {
-        meta.and_then(|m| m.get("model_slug"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| default_model.map(str::to_owned))
+        assistant_model()
     } else {
         None
     };
@@ -1234,7 +1680,43 @@ fn classify(msg: &RawMessage, default_model: Option<&str>) -> Class {
         model,
         time_micros: msg.create_time.and_then(secs_to_micros),
         attachments,
+        omission: None,
     })
+}
+
+/// Summarizes the omissions of one conversation, at most one line per kind.
+fn omission_warnings<'a>(
+    conversation: &Conversation,
+    kept: impl Iterator<Item = &'a Kept>,
+    dropped_tool_calls: usize,
+) -> Vec<String> {
+    let (mut images, mut partial_edits, mut unreadable) = (0usize, 0usize, 0usize);
+    for omission in kept.filter_map(|k| k.omission) {
+        match omission {
+            Omission::GeneratedImages(count) => images += count,
+            Omission::PartialCanvasEdit => partial_edits += 1,
+            Omission::UnreadableCanvas => unreadable += 1,
+        }
+    }
+    [
+        (images, "generated image(s) omitted"),
+        (
+            partial_edits,
+            "partial canvas edit(s) imported as changed text only",
+        ),
+        (
+            unreadable,
+            "canvas document(s) without readable document content",
+        ),
+        (
+            dropped_tool_calls,
+            "tool call(s) and their output not imported",
+        ),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, what)| conversation_warning("ChatGPT", conversation, &format!("{count} {what}")))
+    .collect()
 }
 
 /// Iteratively strips ChatGPT private-use markers from all string leaves in
@@ -1334,18 +1816,8 @@ fn micros_to_dt(micros: i64) -> DateTime<Utc> {
     DateTime::from_timestamp_micros(micros).unwrap_or(DateTime::UNIX_EPOCH)
 }
 
-fn truncate_title(text: &str) -> String {
-    let single_line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut chars = single_line.chars();
-    let head: String = chars.by_ref().take(60).collect();
-    if chars.next().is_some() {
-        format!("{}…", head.trim_end())
-    } else {
-        head
-    }
-}
-
-/// Converts one raw conversation into a validated [`ConversationTree`].
+/// Converts one raw conversation into a validated [`ConversationTree`] plus
+/// warnings about content that could not be imported in full.
 ///
 /// With `derived_ids` every node id is hashed (instead of reusing UUID node
 /// ids) to avoid collisions with messages of other conversations.
@@ -1353,7 +1825,7 @@ fn convert(
     raw: &RawConversation,
     conv_id: ConversationId,
     derived_ids: bool,
-) -> Result<ConversationTree, String> {
+) -> Result<(ConversationTree, Vec<String>), String> {
     let mapping = &raw.mapping;
     if mapping.is_empty() {
         return Err("empty mapping".into());
@@ -1364,30 +1836,12 @@ fn convert(
         ));
     }
     let hop_cap = mapping.len() + 1;
-    let default_model = raw.default_model_slug.as_deref().filter(|s| !s.is_empty());
+    let default_model = raw
+        .default_model_slug
+        .as_deref()
+        .filter(|s| !s.is_empty() && s.len() <= MAX_MODEL_NAME_BYTES);
 
-    // 1. Classify every node.
-    let mut kept: HashMap<&str, Kept> = HashMap::new();
-    let mut thoughts: HashMap<&str, String> = HashMap::new();
-    for (key, node) in mapping {
-        let Some(msg) = node.message.as_ref() else {
-            continue;
-        };
-        match classify(msg, default_model) {
-            Class::Keep(k) => {
-                kept.insert(key.as_str(), k);
-            }
-            Class::Thoughts(t) => {
-                thoughts.insert(key.as_str(), t);
-            }
-            Class::Drop => {}
-        }
-    }
-    if kept.is_empty() {
-        return Err("no visible messages".into());
-    }
-
-    // 2. Original traversal order (pre-order over `children` arrays) so sibling
+    // 1. Original traversal order (pre-order over `children` arrays) so sibling
     //    order matches ChatGPT even across dropped intermediate nodes.
     let mut roots: Vec<&str> = mapping
         .iter()
@@ -1418,6 +1872,36 @@ fn convert(
         }
     }
 
+    // 2. Classify every node, in that order so that edit numbers follow it.
+    let mut kept: HashMap<&str, Kept> = HashMap::new();
+    let mut thoughts: HashMap<&str, String> = HashMap::new();
+    let mut canvas_memo: HashMap<&str, Option<CanvasIdentity>> = HashMap::new();
+    let mut edit_numbers = EditNumbers::default();
+    let mut dropped_tool_calls = 0usize;
+    let mut ordered_keys: Vec<&str> = visit_index.keys().copied().collect();
+    ordered_keys.sort_unstable_by_key(|key| visit_index[key]);
+    for key in ordered_keys {
+        let Some(msg) = mapping[key].message.as_ref() else {
+            continue;
+        };
+        let edited = (msg.recipient.as_deref() == Some(CANVAS_UPDATE))
+            .then(|| edited_canvas(mapping, key, &mut canvas_memo))
+            .flatten();
+        match classify(msg, default_model, edited.as_ref(), &mut edit_numbers) {
+            Class::Keep(k) => {
+                kept.insert(key, k);
+            }
+            Class::Thoughts(t) => {
+                thoughts.insert(key, t);
+            }
+            Class::ToolCall => dropped_tool_calls += 1,
+            Class::Drop => {}
+        }
+    }
+    if kept.is_empty() {
+        return Err("no visible messages".into());
+    }
+
     // 3. Re-parent through dropped nodes; collect reasoning along the way.
     //    Returns (nearest kept ancestor, dropped nodes passed, innermost first).
     let resolve = |start: Option<&str>| -> (Option<&str>, Vec<&str>) {
@@ -1443,8 +1927,16 @@ fn convert(
         (None, passed)
     };
 
+    let active_leaf = raw.current_node.as_deref().and_then(|cur| {
+        if kept.contains_key(cur) {
+            Some(cur)
+        } else {
+            resolve(Some(cur)).0
+        }
+    });
     let mut kept_parent: HashMap<&str, Option<&str>> = HashMap::with_capacity(kept.len());
     let mut reasoning: HashMap<&str, String> = HashMap::new();
+    let mut reasoning_bytes: usize = 0;
     for (&key, k) in &kept {
         let (parent, passed) = resolve(mapping[key].parent.as_deref());
         kept_parent.insert(key, parent);
@@ -1455,6 +1947,15 @@ fn convert(
                 .filter_map(|p| thoughts.get(p).map(String::as_str))
                 .collect();
             if !text.is_empty() {
+                // Every reply below the same thoughts gets its own copy, so many
+                // replies below long thoughts would multiply the text.
+                let bytes: usize = text.iter().map(|part| part.len()).sum();
+                reasoning_bytes = reasoning_bytes.saturating_add(bytes);
+                if reasoning_bytes > MAX_CONVERSATION_TEXT_BYTES {
+                    return Err(format!(
+                        "its replies repeat more than {MAX_CONVERSATION_TEXT_BYTES} bytes of reasoning"
+                    ));
+                }
                 reasoning.insert(key, text.join("\n\n"));
             }
         }
@@ -1514,7 +2015,11 @@ fn convert(
     keys.sort_by_key(|k| (times[k], visit_index.get(k).copied().unwrap_or(usize::MAX)));
     let mut messages: Vec<Message> = Vec::with_capacity(keys.len());
     for key in keys {
-        let k = &kept[key];
+        let Some(k) = kept.get_mut(key) else {
+            continue;
+        };
+        // Moved rather than copied, because one conversation can hold a lot of text.
+        let content = std::mem::take(&mut k.text);
         let id = message_id(key);
         let attachments = k
             .attachments
@@ -1543,8 +2048,8 @@ fn convert(
             conversation_id: conv_id,
             parent_id: kept_parent[key].flatten_id(&message_id),
             role: k.role,
-            content: k.text.clone(),
-            reasoning: reasoning.get(key).cloned(),
+            content,
+            reasoning: reasoning.remove(key),
             model_id: k.model.clone(),
             provider_id: (k.role == Role::Assistant).then_some(ProviderKind::OpenAi),
             attachments,
@@ -1574,14 +2079,6 @@ fn convert(
         })
         .unwrap_or_else(|| "Untitled".to_owned());
 
-    let active_leaf = raw.current_node.as_deref().and_then(|cur| {
-        if kept.contains_key(cur) {
-            Some(cur)
-        } else {
-            resolve(Some(cur)).0
-        }
-    });
-
     let conversation = Conversation {
         id: conv_id,
         title,
@@ -1592,8 +2089,11 @@ fn convert(
         updated_at: micros_to_dt(raw.update_time.and_then(secs_to_micros).unwrap_or(max_time)),
         active_leaf: active_leaf.map(&message_id),
     };
+    let warnings = omission_warnings(&conversation, kept.values(), dropped_tool_calls);
 
-    ConversationTree::from_messages(conversation, messages).map_err(|e| e.to_string())
+    ConversationTree::from_messages(conversation, messages)
+        .map(|tree| (tree, warnings))
+        .map_err(|e| e.to_string())
 }
 
 /// Maps an optional kept-parent key to its [`MessageId`].
@@ -1631,9 +2131,15 @@ mod tests {
     fn title_truncation_is_char_safe() {
         let long = "é".repeat(100);
         let t = truncate_title(&long);
-        assert!(t.chars().count() <= 61);
+        assert!(t.chars().count() <= 52);
         assert!(t.ends_with('…'));
         assert_eq!(truncate_title("  hi\n there "), "hi there");
+
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        assert_eq!(
+            truncate_title(&family.repeat(60)),
+            format!("{}…", family.repeat(51))
+        );
     }
 
     #[test]

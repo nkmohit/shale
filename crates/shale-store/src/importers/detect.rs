@@ -6,6 +6,7 @@ use serde_json::Value;
 use crate::error::{StoreError, StoreResult};
 use crate::export::EXPORT_FORMAT;
 
+use super::chatbox::{SESSION_KEY_PREFIX, SESSION_LIST_KEY, is_v1_export};
 use super::common::{strip_utf8_bom, trim_leading_ws};
 use super::markdown::{parse_markdown_turn_header, update_fence_state};
 use super::types::{FORMAT_SNIFF_PREFIX_BYTES, ImportSourceFormat};
@@ -17,30 +18,17 @@ use super::types::{FORMAT_SNIFF_PREFIX_BYTES, ImportSourceFormat};
 pub fn detect_import_format(bytes: &[u8]) -> StoreResult<ImportSourceFormat> {
     let bytes = strip_utf8_bom(bytes);
     let trimmed = trim_leading_ws(bytes);
-    detect_import_format_trimmed(trimmed, false)
-}
-
-/// Classifies an already BOM-stripped, leading-whitespace-trimmed prefix buffer.
-///
-/// `has_more_bytes` indicates whether additional unread bytes remain in the
-/// underlying stream beyond `trimmed`.
-pub(super) fn detect_import_format_trimmed(
-    trimmed: &[u8],
-    has_more_bytes: bool,
-) -> StoreResult<ImportSourceFormat> {
     if trimmed.is_empty() {
         return Err(StoreError::Import("import input is empty".to_owned()));
     }
 
     let prefix_len = trimmed.len().min(FORMAT_SNIFF_PREFIX_BYTES);
     let prefix_bytes = &trimmed[..prefix_len];
-    let truncated = has_more_bytes || prefix_len < trimmed.len();
-    let prefix = decode_utf8_prefix(prefix_bytes, truncated)?;
-    let is_complete = !truncated;
+    let prefix = decode_utf8_prefix(prefix_bytes, prefix_len < trimmed.len())?;
 
     match trimmed.first().copied() {
-        Some(b'{') => detect_object_or_jsonl(prefix, is_complete),
-        Some(b'[') => detect_array(prefix, is_complete),
+        Some(b'{') => detect_object_or_jsonl(prefix, trimmed.len() <= FORMAT_SNIFF_PREFIX_BYTES),
+        Some(b'[') => detect_array(prefix, trimmed.len() <= FORMAT_SNIFF_PREFIX_BYTES),
         Some(_) => detect_markdown(prefix),
         None => Err(StoreError::Import("import input is empty".to_owned())),
     }
@@ -120,7 +108,7 @@ fn classify_single_object(obj: &serde_json::Map<String, Value>) -> StoreResult<I
         return Ok(ImportSourceFormat::ShaleJson);
     }
 
-    if obj.contains_key("chat-sessions") || obj.contains_key("chatSessions") {
+    if obj.contains_key("chat-sessions") || obj.contains_key("chatSessions") || is_v1_export(obj) {
         return Ok(ImportSourceFormat::Chatbox);
     }
 
@@ -265,7 +253,14 @@ fn classify_top_level_key_hints(keys: &[String], prefix: &str) -> StoreResult<Im
     if has("format") && prefix.contains(EXPORT_FORMAT) {
         return Ok(ImportSourceFormat::ShaleJson);
     }
-    if has("chat-sessions") || has("chatSessions") {
+    // `__exported_items` is part of the Chatbox V1 envelope. It covers exports whose
+    // sessions only start after the inspected prefix.
+    if has("chat-sessions")
+        || has("chatSessions")
+        || has(SESSION_LIST_KEY)
+        || has("__exported_items")
+        || keys.iter().any(|key| key.starts_with(SESSION_KEY_PREFIX))
+    {
         return Ok(ImportSourceFormat::Chatbox);
     }
     if has("indexedDB") || has("indexeddb") {
