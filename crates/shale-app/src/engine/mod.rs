@@ -484,8 +484,8 @@ pub struct RefusedCommands {
     total: u64,
     /// Request ids of refused new conversations that no window has heard about yet.
     creations: Vec<u64>,
-    /// Refused messages, edits and Quick Ask answers. Their text exists nowhere else, so it
-    /// is given back.
+    /// Refused messages, edits, Quick Ask answers, presets and folder settings. Their text
+    /// exists nowhere else, so it is given back.
     texts: Vec<WindowCommand>,
 }
 
@@ -509,7 +509,9 @@ impl RefusedCommands {
             } => self.creations.push(*request_id),
             AppCommand::SendMessage { .. }
             | AppCommand::EditAndBranch { .. }
-            | AppCommand::PromoteQuickAsk { .. } => self.texts.push(command.clone()),
+            | AppCommand::PromoteQuickAsk { .. }
+            | AppCommand::SavePreset { .. }
+            | AppCommand::SaveFolderSetup { .. } => self.texts.push(command.clone()),
             _ => {}
         }
     }

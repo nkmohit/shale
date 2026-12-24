@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shale_core::{
-    CoreEvent, DiscoveredRuntimeSummary, ModelInfo, NotificationLevel, ProviderId, ProviderKind,
-    SearchIndexStatus,
+    CoreEvent, DiscoveredRuntimeSummary, FolderSaveOutcome, ModelInfo, NotificationLevel,
+    ProviderId, ProviderKind, SearchIndexStatus,
 };
 use shale_providers::detect_local_servers;
 use shale_store::repo::McpCredentialMigration;
@@ -163,6 +163,16 @@ fn give_back_refused_text(state: &Arc<EngineState>, refused: WindowCommand) {
             conversation_id,
             "Shale was too busy.".into(),
         ),
+        AppCommand::SavePreset { preset } => state.emit(CoreEvent::PresetNotSaved { preset }),
+        AppCommand::SaveFolderSetup {
+            window_id,
+            request_id,
+            ..
+        } => state.emit(CoreEvent::FolderSaveFinished {
+            window_id,
+            request_id,
+            outcome: FolderSaveOutcome::Failed,
+        }),
         _ => {}
     }
 }
