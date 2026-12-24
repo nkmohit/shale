@@ -47,8 +47,10 @@ use crate::views::overlays::shortcut_reference_rows;
 use crate::views::thread::{render_syntax_json_box, render_tool_hints};
 use crate::views::{
     MIN_POINTER_TARGET, McpFormTransport, REASONING_LEVEL_HINT, ShaleRootView, approval_args,
-    arrow_key_step, keyed_focus_handle, wrapping_step,
+    keyed_focus_handle,
 };
+
+use super::root_keyboard::{arrow_key_step, wrapping_step};
 
 /// Icon shown for a Settings section in the navigation and the Command Palette.
 pub(crate) const fn settings_tab_icon(tab: SettingsTab) -> IconName {

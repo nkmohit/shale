@@ -11,8 +11,11 @@ use gpui_kit::{AppContext as _, Context, Entity, Window};
 
 use crate::i18n::Translate as _;
 use crate::state::{AppMode, McpBlankValue, SendMode, SettingsTab};
+use crate::views::ShaleRootView;
 use crate::views::voice::VoiceInputs;
-use crate::views::{ShaleRootView, mcp_target_placeholder, parse_max_tokens};
+
+use super::root_inputs::parse_max_tokens;
+use super::root_mcp_args::mcp_target_placeholder;
 
 /// Lazily initialized inputs for the `Settings → Presets` editor form.
 pub(crate) struct PresetEditorInputs {
