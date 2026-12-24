@@ -444,7 +444,7 @@ fn x11_keymap_change_moves_keycodes_and_num_lock() {
             vec![vec![NUM_LOCK]],
         ],
         modifier_keycodes: vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 46, 0, 0, 0, 0],
-        ..us.clone()
+        ..us
     };
     assert_ne!(us, changed);
     assert_eq!(changed.resolve_keycodes(k, "K", 0), Ok(vec![45]));
@@ -499,7 +499,7 @@ fn x11_grabs_only_a_key_that_types_the_character_without_modifiers() {
     assert!(err.contains("has no '`' key"), "{err}");
 
     // GPUI does not report AltGr, so a second key that needs it is a doubt.
-    let mut doubtful = keymap.clone();
+    let mut doubtful = keymap;
     doubtful.keys.push(vec![vec![0x75, 0x55, seven]]);
     let err = doubtful.resolve_keycodes(seven, "7", 0).unwrap_err();
     assert!(err.contains("more than one key for '7'"), "{err}");
