@@ -13,6 +13,7 @@ use reqwest::dns::Resolve;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use shale_core::ReplyPricing;
 use shale_core::provider::{
     ModelInfo, ModelPricing, ProviderConfig, ProviderKind, SecretKey, TokenUsage,
     default_model_pricing,
@@ -22,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::catalog::{
     compat_meta, emits_inline_think, is_compat_chat_model, is_openai_chat_model,
-    is_openai_reasoning_model, local_model, openai_meta,
+    is_openai_reasoning_model, local_model, openai_meta, uses_implicit_open_think,
 };
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, assistant_has_payload,
@@ -44,6 +45,8 @@ use crate::traits::{
 /// Client for OpenAI, OpenRouter, Ollama, LM Studio, and custom OpenAI-compatible servers.
 pub struct OpenAiProvider {
     kind: ProviderKind,
+    /// Decides what listed models cost ([`ProviderConfig::reply_pricing`]).
+    card: ProviderConfig,
     base_url: BaseUrl,
     api_key: Option<SecretKey>,
     stream_client: HardenedClient,
@@ -151,6 +154,7 @@ impl OpenAiProvider {
         };
         Ok(Self {
             kind: config.kind,
+            card: config.clone(),
             base_url,
             api_key,
             stream_client,
@@ -457,7 +461,7 @@ impl LlmProvider for OpenAiProvider {
             ProviderKind::OpenRouter => parse_openrouter_models(&json),
             ProviderKind::LmStudio => parse_lm_studio_models(&json),
             ProviderKind::Ollama => parse_ollama_v1_models(&json),
-            _ => parse_compat_models(self.kind, &json),
+            _ => parse_compat_models(&self.card, &json),
         };
         Ok(models)
     }
@@ -492,6 +496,7 @@ impl LlmProvider for OpenAiProvider {
                 },
                 &ctx,
                 &cancel,
+                Some(req.response_header_timeout),
             )
             .await
             {
@@ -556,11 +561,11 @@ impl LlmProvider for OpenAiProvider {
         };
 
         let bytes = byte_stream(resp, self.label(), self.api_key.clone());
-        let decoder = OpenAiSseDecoder::new(
-            self.label(),
-            self.api_key.clone(),
-            should_split_inline_think(self.kind, &req.model),
-        );
+        // A level that the server rejected above says nothing about this response.
+        let reasoning_requested =
+            opts.include_reasoning_effort && req.params.reasoning_effort.is_some();
+        let think = inline_think_splitter(self.kind, &req.model, reasoning_requested);
+        let decoder = OpenAiSseDecoder::new(self.label(), self.api_key.clone(), think);
         Ok(drive_sse(
             bytes,
             decoder,
@@ -812,10 +817,37 @@ fn should_split_inline_think(kind: ProviderKind, model: &str) -> bool {
     emits_inline_think(model)
 }
 
+/// Selects the inline `<think>` splitter for one response, if any.
+///
+/// Accepting a `</think>` without its opening tag means holding back the start
+/// of the response, so an answer without reasoning would not stream.
+/// [`uses_implicit_open_think`] limits that to responses expected to contain
+/// reasoning. `reasoning_requested` must be `true` only if the server accepted a
+/// reasoning level. `OpenRouter` is exempt because it returns reasoning in a
+/// separate field.
+fn inline_think_splitter(
+    kind: ProviderKind,
+    model: &str,
+    reasoning_requested: bool,
+) -> Option<ThinkTagSplitter> {
+    if !should_split_inline_think(kind, model) {
+        return None;
+    }
+    let may_omit_open_tag =
+        kind != ProviderKind::OpenRouter && uses_implicit_open_think(model, reasoning_requested);
+    Some(if may_omit_open_tag {
+        ThinkTagSplitter::with_implicit_open()
+    } else {
+        ThinkTagSplitter::new()
+    })
+}
+
 struct OpenAiSseDecoder {
     label: &'static str,
     secret: Option<SecretKey>,
     think: Option<ThinkTagSplitter>,
+    /// Whether [`StreamPart::OutputStarted`] was sent for held-back text.
+    reported_held_output: bool,
     tool_calls: ToolCallAccumulator,
     last_usage: Option<TokenUsage>,
     finish_reason: Option<FinishReason>,
@@ -823,11 +855,16 @@ struct OpenAiSseDecoder {
 }
 
 impl OpenAiSseDecoder {
-    fn new(label: &'static str, secret: Option<SecretKey>, enable_inline_think: bool) -> Self {
+    fn new(
+        label: &'static str,
+        secret: Option<SecretKey>,
+        think: Option<ThinkTagSplitter>,
+    ) -> Self {
         Self {
             label,
             secret,
-            think: enable_inline_think.then(ThinkTagSplitter::new),
+            think,
+            reported_held_output: false,
             tool_calls: ToolCallAccumulator::default(),
             last_usage: None,
             finish_reason: None,
@@ -970,6 +1007,10 @@ impl SseDecoder for OpenAiSseDecoder {
                     if let Some(think) = self.think.as_mut() {
                         let mut segs = Vec::new();
                         think.push(&content, &mut segs);
+                        if think.is_holding_back() && !self.reported_held_output {
+                            self.reported_held_output = true;
+                            out.push_back(StreamPart::OutputStarted);
+                        }
                         Self::emit_think_segments(segs, out);
                     } else {
                         out.push_back(StreamPart::Text(content));
@@ -1007,6 +1048,10 @@ impl SseDecoder for OpenAiSseDecoder {
         }
         self.finalize(out);
         Ok(())
+    }
+
+    fn on_abort(&mut self, out: &mut VecDeque<StreamPart>) {
+        self.finish_inline_think(out);
     }
 }
 
@@ -1166,7 +1211,10 @@ fn positive_u32_field(item: &Value, keys: &[&str]) -> Option<u32> {
     })
 }
 
-fn parse_compat_models(kind: ProviderKind, json: &Value) -> Vec<ModelInfo> {
+/// Parses the OpenAI-compatible model listing of `card`. Models of a local runtime are free
+/// even when their ids match a hosted model in the price table (`DeepSeek-R1-Distill-Qwen-7B`).
+fn parse_compat_models(card: &ProviderConfig, json: &Value) -> Vec<ModelInfo> {
+    let kind = card.kind;
     let items = if let Some(arr) = json.as_array() {
         arr
     } else if let Some(arr) = json.get("data").and_then(Value::as_array) {
@@ -1234,10 +1282,10 @@ fn parse_compat_models(kind: ProviderKind, json: &Value) -> Vec<ModelInfo> {
                 supports_vision,
                 supports_tools,
                 supports_reasoning: m.reasoning,
-                pricing: if kind.is_local() {
-                    Some(ModelPricing::free())
-                } else {
-                    default_model_pricing(id)
+                pricing: match card.reply_pricing(id, &[]) {
+                    Some(ReplyPricing::Rates(rates)) => Some(rates),
+                    Some(ReplyPricing::Unknown) => None,
+                    None => default_model_pricing(id),
                 },
             })
         })
@@ -1284,6 +1332,47 @@ mod tests {
             }
         }
 
+        // A missing opening tag is accepted only where reasoning is expected,
+        // because it holds the start of the response back.
+        for (model, by_name, with_effort) in [
+            ("Qwen/Qwen3-235B-A22B-Thinking-2507", true, true),
+            ("deepseek-ai/DeepSeek-R1-0528", true, true),
+            ("deepseek-r1:8b", true, true),
+            ("deepseek-r1-distill-llama-70b", true, true),
+            ("MiniMaxAI/MiniMax-M2", true, true),
+            ("moonshotai/Kimi-K2-Thinking", true, true),
+            // Its template always opens the block, unlike other coder models.
+            ("agentica-org/DeepCoder-14B-Preview", true, true),
+            // Reasoning can be off on the server, so the name is not enough.
+            ("zai-org/GLM-4.7", false, true),
+            ("moonshotai/Kimi-K2.5", false, true),
+            ("deepseek-ai/DeepSeek-V3.1", false, true),
+            ("nvidia/Nemotron-3-Nano-30B-A3B", false, true),
+            ("qwen3:8b", false, true),
+            ("prod-reasoner", false, true),
+            // Never held back, even with a level left over from another model.
+            ("qwen/qwen3-235b-a22b-2507", false, false),
+            ("Qwen/Qwen3-Coder-30B-A3B-Instruct", false, false),
+            ("qwen3-coder:30b", false, false),
+            ("qwen3-8b-nothink", false, false),
+            ("llama3.2", false, false),
+            ("llama-3.3-70b-versatile", false, false),
+            ("mistral-large-latest", false, false),
+            ("openai/gpt-5", false, false),
+            ("gpt-5-thinking", false, false),
+            ("grok-4-thinking", false, false),
+            ("o3", false, false),
+            ("anthropic/claude-sonnet-4", false, false),
+            ("anthropic/claude-3.7-sonnet:thinking", false, false),
+        ] {
+            assert_eq!(uses_implicit_open_think(model, false), by_name, "{model}");
+            assert_eq!(
+                uses_implicit_open_think(model, true),
+                with_effort,
+                "{model}"
+            );
+        }
+
         // OpenRouter: disabled for non-inline-think cloud models, including
         // Claude and Gemini thinking variants that emit structured reasoning.
         for model in [
@@ -1320,5 +1409,68 @@ mod tests {
                 "OpenRouter must allow inline <think> for {model}"
             );
         }
+    }
+
+    #[test]
+    fn model_listings_price_free_variants_at_zero() {
+        // No `pricing` object, so both parsers fall back to the built-in table.
+        let listing = serde_json::json!({
+            "data": [
+                { "id": "deepseek/deepseek-r1:free" },
+                { "id": "deepseek/deepseek-r1" },
+            ]
+        });
+        for models in [
+            parse_compat_models(
+                &ProviderConfig::for_kind(ProviderKind::OpenAiCompatible),
+                &listing,
+            ),
+            parse_openrouter_models(&listing),
+        ] {
+            assert_eq!(models.len(), 2);
+            assert_eq!(models[0].pricing, Some(ModelPricing::free()));
+            assert_eq!(
+                models[1].pricing,
+                default_model_pricing("deepseek/deepseek-r1")
+            );
+            assert_ne!(models[1].pricing, Some(ModelPricing::free()));
+        }
+    }
+
+    #[test]
+    fn compat_listing_prices_models_on_a_local_server_at_zero() {
+        // Both ids match a hosted model in the built-in price table.
+        let listing = serde_json::json!({
+            "data": [
+                { "id": "DeepSeek-R1-Distill-Qwen-7B" },
+                { "id": "mistral-small-3.2-24b" },
+            ]
+        });
+        let prices = |base_url: &str, account: &str| -> Vec<Option<ModelPricing>> {
+            let mut config = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+            config.base_url = base_url.to_owned();
+            config.keychain_account = account.to_owned();
+            parse_compat_models(&config, &listing)
+                .into_iter()
+                .map(|model| model.pricing)
+                .collect()
+        };
+
+        assert_eq!(
+            prices("http://127.0.0.1:8080/v1", "provider:llamacpp"),
+            vec![Some(ModelPricing::free()); 2]
+        );
+        // Not known to be a local runtime, so it may forward to a paid API.
+        assert_eq!(
+            prices("http://127.0.0.1:8080/v1", "provider:litellm"),
+            vec![None; 2]
+        );
+        assert_eq!(
+            prices("https://llm.example.com/v1", "provider:llamacpp"),
+            vec![
+                default_model_pricing("DeepSeek-R1-Distill-Qwen-7B"),
+                default_model_pricing("mistral-small-3.2-24b"),
+            ]
+        );
     }
 }

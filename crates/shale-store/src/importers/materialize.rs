@@ -25,6 +25,7 @@ pub(super) fn materialize_conversation(
     parsed: ParsedConversation,
     report: &mut ImportReport,
 ) -> Option<ConversationTree> {
+    let keep_blank = matches!(parsed.body, ParsedBody::DelimitedLinear(_));
     match parsed.body {
         ParsedBody::NativeTree(tree) => {
             if tree.is_empty() {
@@ -33,10 +34,10 @@ pub(super) fn materialize_conversation(
             }
             Some(tree)
         }
-        ParsedBody::Linear(raw_msgs) => {
+        ParsedBody::Linear(raw_msgs) | ParsedBody::DelimitedLinear(raw_msgs) => {
             let visible: Vec<ParsedMessage> = raw_msgs
                 .into_iter()
-                .filter(|m| !m.content.trim().is_empty())
+                .filter(|m| keep_blank || !m.content.trim().is_empty())
                 .collect();
             if visible.is_empty() {
                 report.push_warning("skipped conversation with no visible messages");
@@ -100,8 +101,8 @@ pub(super) fn materialize_conversation(
                     attachments: pm.attachments,
                     tool_calls: Vec::new(),
                     usage: None,
-                    cost_usd: None,
                     latency: None,
+                    pricing: None,
                     created_at: micros_to_dt(t),
                     status: MessageStatus::Complete,
                 });
@@ -379,8 +380,8 @@ fn materialize_graph_conversation(
             attachments: pm.attachments.clone(),
             tool_calls: Vec::new(),
             usage: None,
-            cost_usd: None,
             latency: None,
+            pricing: None,
             created_at: micros_to_dt(t),
             status: MessageStatus::Complete,
         });

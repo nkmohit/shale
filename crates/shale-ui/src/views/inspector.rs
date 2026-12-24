@@ -16,8 +16,10 @@ use shale_core::{AppCommand, McpServerStatus, ReasoningEffort, Role};
 
 use crate::motion::{INSPECTOR_COLLAPSED_WIDTH, INSPECTOR_EXPANDED_WIDTH, panel_spring};
 use crate::state::{ShaleUiState, format_branch_preview};
-use crate::theme::{ShalePalette, format_number, format_usd, tabular_mono_features};
-use crate::views::ShaleRootView;
+use crate::theme::{
+    ShalePalette, format_known_usd, format_number, tabular_mono_features, text_tooltip,
+};
+use crate::views::{REASONING_LEVEL_HINT, ShaleRootView};
 
 impl ShaleRootView {
     pub(crate) fn render_inspector(
@@ -230,8 +232,10 @@ impl ShaleRootView {
                     .gap(px(8.))
                     .child(
                         div()
+                            .id("inspector-reasoning-label")
                             .text_size(px(11.5))
                             .text_color(p.muted_foreground)
+                            .tooltip(text_tooltip(REASONING_LEVEL_HINT))
                             .child("Reasoning"),
                     )
                     .child(
@@ -405,7 +409,8 @@ impl ShaleRootView {
         let uncached_in = usage.input_tokens.saturating_sub(cached_in);
         let output_tok = usage.output_tokens;
         let total_tokens = uncached_in + cached_in + output_tok;
-        let session_cost_label = format_usd(session_cost);
+        let session_cost_label =
+            format_known_usd(session_cost, self.state.active_path_unknown_costs() as u64);
         let bar_denom = total_tokens.max(1) as f32;
         let in_ratio = (uncached_in as f32 / bar_denom).clamp(0.0, 1.0);
         let cache_ratio = (cached_in as f32 / bar_denom).clamp(0.0, 1.0);

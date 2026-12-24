@@ -192,13 +192,15 @@ async fn provider_save_deduplicates_stop_reconciles_stuck_streaming_and_empty_qu
     let model = MOCK_ARENA_MODELS[0].0.to_owned();
     handle
         .send(AppCommand::PromoteQuickAsk {
+            window_id: WindowId::new(),
+            conversation_id: None,
             prompt: "What does Pin guarantee in Rust?".into(),
             response: String::new(),
             provider: ProviderKind::OpenAiCompatible,
             model_id: model.clone(),
             usage: None,
-            cost_usd: None,
             latency: None,
+            pricing: None,
         })
         .unwrap();
 
@@ -325,8 +327,8 @@ async fn stop_generation_persists_partial_usage_and_nonzero_tps() {
             conversation_id,
             message_id,
             usage,
-            cost_usd: _,
             latency,
+            pricing: _,
             status: MessageStatus::Cancelled,
         } if conversation_id == conv_id && message_id == msg_id => Some((usage, latency)),
         _ => None,

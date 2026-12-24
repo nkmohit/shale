@@ -5,6 +5,7 @@
 //! branch without destroying earlier branches; activating a known node is
 //! `O(depth)` and switching by sibling offset is `O(siblings + depth)`.
 
+use std::borrow::Cow;
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -17,6 +18,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::ids::{AttachmentId, ConversationId, FolderId, MessageId, PresetId};
 use crate::mcp::ToolCallRecord;
 use crate::provider::{ProviderKind, ResponseLatency, TokenUsage};
+use crate::reply_pricing::{ReplyPricing, reply_cost_usd};
 
 /// Non-cryptographic per-map randomly-seeded hasher for 16-byte UUID keys (`MessageId`).
 ///
@@ -153,10 +155,66 @@ pub struct Attachment {
     pub mime_type: String,
     pub kind: AttachmentKind,
     pub size_bytes: u64,
+    /// Where the content came from: the scheme and host of a web page, or a path
+    /// relative to a knowledge folder. Conversations saved by older versions can
+    /// still contain an absolute local path or a full URL, so use
+    /// [`Attachment::redacted_path`] for anything that leaves the database.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_base64: Option<String>,
+}
+
+impl Attachment {
+    /// Returns the part of `path` that is safe to save or share.
+    ///
+    /// Only the scheme and host of a web URL are kept. Secret links often carry
+    /// their secret in the path (`/private-<token>/basic.ics`), where it cannot
+    /// be told apart from an ordinary word. Everything else is dropped, because
+    /// local paths take many forms (`/home/...`, `C:\...`, `\\server\share`,
+    /// `file://...`).
+    #[must_use]
+    pub fn redacted_path(&self) -> Option<String> {
+        web_origin(self.path.as_deref()?)
+    }
+
+    /// Returns `name` without the URL path that the name of a web page contains.
+    ///
+    /// Names of other attachments are returned unchanged.
+    #[must_use]
+    pub fn redacted_name(&self) -> Cow<'_, str> {
+        match self.name.split_once('/') {
+            Some((host, _)) if self.redacted_path().is_some() => {
+                Cow::Owned(format!("{host}/\u{2026}"))
+            }
+            _ => Cow::Borrowed(&self.name),
+        }
+    }
+
+    /// Whether [`Attachment::redact_source`] would leave this unchanged.
+    #[must_use]
+    pub fn is_source_redacted(&self) -> bool {
+        self.path == self.redacted_path() && self.name == self.redacted_name()
+    }
+
+    /// Removes local paths and URL secrets from `path` and `name`.
+    pub fn redact_source(&mut self) {
+        // The name is recognised as a URL label by the path, so it goes first.
+        self.name = self.redacted_name().into_owned();
+        self.path = self.redacted_path();
+    }
+}
+
+/// Returns `scheme://host[:port]` of an `http(s)` URL, or `None` for anything else.
+fn web_origin(url: &str) -> Option<String> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority = rest.split(['/', '\\', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?;
+    (!host.is_empty()).then(|| format!("{scheme}://{host}"))
 }
 
 impl fmt::Debug for Attachment {
@@ -274,13 +332,12 @@ pub struct Message {
     pub tool_calls: Vec<ToolCallRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TokenUsage>,
-    /// USD cost of `usage`, fixed when the turn finished at the prices known
-    /// then (OpenRouter's live per-model price when available). `None` when no
-    /// price was known, and for messages saved before costs were recorded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cost_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency: Option<ResponseLatency>,
+    /// Price decided when the request was sent. `None` means that the usual price of the
+    /// model applies, as for hosted providers and for replies of older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<ReplyPricing>,
     pub created_at: DateTime<Utc>,
     pub status: MessageStatus,
 }
@@ -305,8 +362,8 @@ impl Message {
             attachments: Vec::new(),
             tool_calls: Vec::new(),
             usage: None,
-            cost_usd: None,
             latency: None,
+            pricing: None,
             created_at: Utc::now(),
             status: MessageStatus::Complete,
         }
@@ -334,8 +391,8 @@ impl Message {
             attachments: Vec::new(),
             tool_calls: Vec::new(),
             usage: None,
-            cost_usd: None,
             latency: None,
+            pricing: None,
             created_at: Utc::now(),
             status,
         }
@@ -360,8 +417,8 @@ impl Message {
             attachments: Vec::new(),
             tool_calls: Vec::new(),
             usage: None,
-            cost_usd: None,
             latency: None,
+            pricing: None,
             created_at: Utc::now(),
             status: MessageStatus::Complete,
         }
@@ -386,29 +443,25 @@ impl Message {
             attachments: Vec::new(),
             tool_calls: Vec::new(),
             usage: None,
-            cost_usd: None,
             latency: None,
+            pricing: None,
             created_at: Utc::now(),
             status: MessageStatus::Complete,
         }
     }
 
-    /// Returns this message's recorded [`Self::cost_usd`], so later price
-    /// changes do not alter what a finished turn cost. Without a recorded cost,
-    /// estimates one from `provider_id`, `model_id`, and `usage` using the
-    /// built-in price table.
+    /// Estimates the USD cost for this message using its own recorded
+    /// `provider_id`, `model_id`, `usage` and `pricing`. Without a recorded price, the rates
+    /// in effect when it was created apply.
     ///
-    /// Returns `None` when token usage is missing, or when no cost was recorded
-    /// and provider/model metadata or model pricing is unavailable.
+    /// Returns `None` when token usage, provider/model metadata, or model
+    /// pricing is unavailable.
     #[must_use]
     pub fn estimated_cost_usd(&self) -> Option<f64> {
         let usage = self.usage.as_ref()?;
-        if let Some(recorded) = self.cost_usd.filter(|usd| usd.is_finite() && *usd >= 0.0) {
-            return Some(recorded);
-        }
         let provider = self.provider_id?;
         let model_id = self.model_id.as_deref()?;
-        crate::provider::estimate_cost_for_model(provider, model_id, usage)
+        reply_cost_usd(self.pricing, provider, model_id, usage, self.created_at)
     }
 }
 
@@ -804,8 +857,8 @@ impl ConversationTree {
             attachments,
             tool_calls: Vec::new(),
             usage: None,
-            cost_usd: None,
             latency: None,
+            pricing: None,
             created_at: Utc::now(),
             status: MessageStatus::Complete,
         };
@@ -816,8 +869,8 @@ impl ConversationTree {
     /// Forks a brand-new independent [`ConversationTree`] containing a clean copy of
     /// the path from the root down to and including `pivot_id`.
     ///
-    /// Cloned messages have their `usage`, `cost_usd`, and `latency` cleared because those
-    /// metrics belong to the original conversation's API calls and must not be double-counted
+    /// Cloned messages have their `usage` and `latency` cleared because those metrics
+    /// belong to the original conversation's API calls and must not be double-counted
     /// in cost analytics.
     pub fn fork_from(&self, pivot_id: MessageId, new_title: impl Into<String>) -> CoreResult<Self> {
         if !self.messages.contains_key(&pivot_id) {
@@ -847,7 +900,6 @@ impl ConversationTree {
             cloned.conversation_id = forked.conversation.id;
             cloned.parent_id = new_parent;
             cloned.usage = None;
-            cloned.cost_usd = None;
             cloned.latency = None;
             let inserted_id = forked.insert_message(cloned)?;
             new_parent = Some(inserted_id);
@@ -1141,6 +1193,16 @@ impl ConversationTree {
             cursor = msg.parent_id;
         }
         (usage, cost_usd)
+    }
+
+    /// Counts the replies on the active branch whose cost is unknown and therefore missing
+    /// from [`Self::active_path_usage_and_cost`].
+    #[must_use]
+    pub fn active_path_unknown_costs(&self) -> usize {
+        self.current_active_path()
+            .iter()
+            .filter(|msg| msg.usage.is_some() && msg.estimated_cost_usd().is_none())
+            .count()
     }
 
     /// Aggregates token usage across the currently active branch.

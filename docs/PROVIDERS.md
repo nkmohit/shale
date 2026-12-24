@@ -1,6 +1,6 @@
 # Model Providers & Credentials
 
-Shale connects directly from your machine to cloud APIs and local inference runtimes—no proxy servers, no telemetry, and no cloud sync. All 7 `ProviderKind` backends share a unified streaming engine (`shale-providers`) with byte-safe SSE parsing, 8 ms frame coalescing, tool calling, and per-message latency/cost tracking.
+Shale connects directly from your machine to cloud APIs and local inference runtimes, with no Shale-operated relay servers, no telemetry, and no cloud sync. All 7 `ProviderKind` backends share a unified streaming engine (`shale-providers`) with byte-safe SSE parsing, 8 ms frame coalescing, tool calling, and per-message latency/cost tracking.
 
 ---
 
@@ -30,8 +30,19 @@ Shale connects directly from your machine to cloud APIs and local inference runt
 ### Anthropic
 
 - **Configuration**: Open **Settings → Providers → Anthropic** and add your key, or set `ANTHROPIC_API_KEY`.
+- **Base URL**: `/v1` is appended when the path does not end in a version segment, so `https://api.anthropic.com` and gateway URLs such as `https://<host>/anthropic` work as is. If the versioned URL answers 404, Shale tries the base URL as typed and remembers it if it works, so gateways that serve `{base}/messages` directly also work.
 - **Endpoints & Headers**: Streams `POST {base}/messages` with `x-api-key` and `anthropic-version: 2023-06-01`. System prompts are sent in the top-level `system` field, and consecutive same-role messages are normalized automatically.
-- **Extended Thinking**: When `ReasoningEffort` is enabled on Claude 3.7 / 4 / 5 models, Shale sets `thinking: { "type": "enabled", "budget_tokens": ... }` (mapped from `low` = 2,048 / `medium` = 8,192 / `high` = 16,384, clamped against `max_tokens`), omits `temperature`/`top_p`, streams `thinking_delta` blocks into collapsible reasoning disclosures, and retains block `signature` values across tool-call turns.
+- **Extended thinking**: Applies only when the Inspector **Reasoning effort** is set. The wire format depends on the model (`anthropic_capabilities`):
+
+  | Models | Request fields | `temperature` / `top_p` |
+  | --- | --- | --- |
+  | Claude 4.6+, Claude 5.x, Fable | `thinking: { "type": "adaptive", "display": "summarized" }` plus `output_config: { "effort": "low" \| "medium" \| "high" }` | Omitted while thinking is on. Claude 4.7+, 5.x, and Fable never receive them, even with thinking off. |
+  | Claude 3.7 and 4.0–4.5 | `thinking: { "type": "enabled", "budget_tokens": ... }` | Omitted while thinking is on |
+  | Older Claude models and unrecognized model IDs | None | Sent when set |
+
+  In budget mode, `low` / `medium` / `high` map to 2,048 / 8,192 / 16,384 tokens, capped at half of `max_tokens` so the visible answer keeps the rest. If half of `max_tokens` is below 1,024, thinking is not requested. In adaptive mode there is no separate budget: thinking and the answer share `max_tokens`.
+
+  If the API rejects one of these fields with HTTP `400`, Shale drops the rejected field and retries. `thinking_delta` blocks stream into collapsible reasoning disclosures, and block `signature` values are retained across tool-call turns.
 - **Cache accounting**: Because Anthropic excludes cached reads/creations from `usage.input_tokens`, Shale normalizes `TokenUsage.input_tokens = input_tokens + cache_read_input_tokens + cache_creation_input_tokens` with `cached_tokens = cache_read_input_tokens` so cost estimates match billed usage.
 - **Model catalog**: Paginates `GET /v1/models?limit=1000` (`after_id`), falling back gracefully to Shale's built-in Claude catalog when offline or unauthenticated.
 
@@ -39,6 +50,7 @@ Shale connects directly from your machine to cloud APIs and local inference runt
 
 - **Configuration**: Open **Settings → Providers → Google Gemini** and add your AI Studio API key, or set `GEMINI_API_KEY`.
 - **Security**: Authentication is sent strictly via the `x-goog-api-key` HTTP header—**never** as a `?key=` URL query parameter—so credentials cannot appear in proxy logs, error messages, or stack traces.
+- **Base URL**: `/v1beta` is appended when the path does not end in a version segment, with the same fallback to the URL as typed after a 404. Vertex AI publisher URLs (`.../v1/publishers/google`, also behind a gateway prefix) are used as is.
 - **Endpoints**: Streams `POST {base}/models/{model_id}:streamGenerateContent?alt=sse`.
 - **Thinking & Tool Calling**: Enables `thinkingConfig: { "includeThoughts": true, "thinkingBudget": ... }` for Gemini 2.5+ thinking models (falling back to `thinkingLevel` on Gemini 3.x / 4.x), routes `thought: true` parts to reasoning disclosures, sanitizes MCP JSON Schemas to Gemini's OpenAPI subset, and preserves `thoughtSignature` across tool loops.
 - **Model catalog**: Paginates `GET /v1beta/models?pageSize=1000`, keeping `gemini-*` models supporting `generateContent`, with a built-in fallback catalog (`gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`).
@@ -46,26 +58,77 @@ Shale connects directly from your machine to cloud APIs and local inference runt
 ### OpenRouter
 
 - **Configuration**: Open **Settings → Providers → OpenRouter** and add your key, or set `OPENROUTER_API_KEY`.
-- **Model & Pricing Sync**: Fetches the full catalog from `GET https://openrouter.ai/api/v1/models` off the UI thread, converting OpenRouter's per-token USD strings into Shale's per-million `ModelPricing` (and honoring `usage.cost` when returned in the stream).
+- **Model & Pricing Sync**: Fetches the full catalog from `GET https://openrouter.ai/api/v1/models` off the UI thread, converting OpenRouter's per-token USD strings into Shale's per-million `ModelPricing`.
+- **Cost tracking**: Costs are estimated from the token counts the API reports. For chat replies, the cost shown on a message, the session cost in the inspector, **Usage & Cost**, and the monthly budget use Shale's built-in price table (`default_model_pricing`), not the synced OpenRouter prices. A model missing from that table shows no cost on its messages and adds $0 to the totals and the budget, and a listed model can differ from OpenRouter's current price ([#517](https://github.com/nkmohit/shale/issues/517)). Arena columns are the exception: they use the synced price when there is one, and that amount also counts in **Usage & Cost** and the budget. Shale does not request or read OpenRouter's `usage.cost`, so the amount OpenRouter bills can differ from the estimate.
 - **Keep-Alives & Attribution**: Gracefully ignores `: OPENROUTER PROCESSING` SSE comments and sends `HTTP-Referer: https://github.com/nkmohit/shale` and `X-Title: Shale`.
 
 ---
 
 ## Built-In Provider Presets
 
-In addition to the native cloud backends, `shale-providers` ships first-class curated OpenAI-compatible presets (`shale_providers::presets::ProviderPreset`, `builtin_provider_presets()`, and `find_provider_preset(slug)`) with pre-validated `https://` base URLs, dedicated OS keychain account slugs, environment-variable hints, official docs URLs, and curated default models with context windows, capability flags, and USD per-million-token pricing:
+In addition to the native cloud backends, `shale-providers` ships 29 presets (21 cloud + 8 local) in `shale_providers::presets` (`builtin_provider_presets()`). Each one has a known base URL, its own OS keychain account, an official docs URL, and a starter model list with context windows, capability flags, and USD pricing. The starter models live in `ProviderPreset::default_models`; use **Models** on the provider card to replace them with the provider's live list.
 
-| Preset (`id` / aliases) | Base URL | Keychain Account | Env Var Hint | Curated Default Models |
-| --- | --- | --- | --- | --- |
-| **Groq** (`groq`) | `https://api.groq.com/openai/v1` | `provider:groq` | `GROQ_API_KEY` | `llama-3.3-70b-versatile` (128k, tools), `llama-3.1-8b-instant` (128k, tools), `deepseek-r1-distill-llama-70b` (128k, tools, reasoning), `qwen-qwq-32b` (128k, tools, reasoning) |
-| **DeepSeek** (`deepseek`) | `https://api.deepseek.com/v1` | `provider:deepseek` | `DEEPSEEK_API_KEY` | `deepseek-chat` (64k, tools, cached input pricing), `deepseek-reasoner` (64k, reasoning, cached input pricing) |
-| **Together AI** (`together`, `together-ai`, `together_ai`) | `https://api.together.xyz/v1` | `provider:together` | `TOGETHER_API_KEY` | `meta-llama/Llama-3.3-70B-Instruct-Turbo` (131k, tools), `deepseek-ai/DeepSeek-R1` (128k, reasoning), `Qwen/Qwen2.5-Coder-32B-Instruct` (32k, tools) |
-| **Mistral** (`mistral`, `mistral-ai`, `mistral_ai`) | `https://api.mistral.ai/v1` | `provider:mistral` | `MISTRAL_API_KEY` | `mistral-large-latest` (128k, tools), `codestral-latest` (256k, tools), `mistral-small-latest` (128k, vision, tools) |
+A `provider_docs_sync` test compares the preset and discovery tables on this page with the code.
+
+### Cloud Presets
+
+| Preset (`id`) | Base URL | Keychain Account | Env Var Fallback |
+| --- | --- | --- | --- |
+| **Groq** (`groq`) | `https://api.groq.com/openai/v1` | `provider:groq` | `GROQ_API_KEY` |
+| **DeepSeek** (`deepseek`) | `https://api.deepseek.com/v1` | `provider:deepseek` | `DEEPSEEK_API_KEY` |
+| **Together AI** (`together`) | `https://api.together.xyz/v1` | `provider:together` | `TOGETHER_API_KEY` |
+| **Mistral** (`mistral`) | `https://api.mistral.ai/v1` | `provider:mistral` | `MISTRAL_API_KEY` |
+| **Perplexity** (`perplexity`) | `https://api.perplexity.ai` | `provider:perplexity` | `PERPLEXITY_API_KEY` |
+| **xAI (Grok)** (`xai`) | `https://api.x.ai/v1` | `provider:xai` | `XAI_API_KEY` |
+| **Fireworks AI** (`fireworks`) | `https://api.fireworks.ai/inference/v1` | `provider:fireworks` | `FIREWORKS_API_KEY` |
+| **Cerebras** (`cerebras`) | `https://api.cerebras.ai/v1` | `provider:cerebras` | `CEREBRAS_API_KEY` |
+| **SambaNova** (`sambanova`) | `https://api.sambanova.ai/v1` | `provider:sambanova` | `SAMBANOVA_API_KEY` |
+| **Cohere** (`cohere`) | `https://api.cohere.ai/compatibility/v1` | `provider:cohere` | `COHERE_API_KEY` |
+| **GitHub Models** (`github-models`) | `https://models.inference.ai.azure.com` | `provider:github-models` | `GITHUB_TOKEN` |
+| **Hugging Face Inference** (`huggingface`) | `https://router.huggingface.co/v1` | `provider:huggingface` | `HF_TOKEN` |
+| **NVIDIA NIM** (`nvidia-nim`) | `https://integrate.api.nvidia.com/v1` | `provider:nvidia-nim` | `NVIDIA_API_KEY` |
+| **Hyperbolic** (`hyperbolic`) | `https://api.hyperbolic.xyz/v1` | `provider:hyperbolic` | `HYPERBOLIC_API_KEY` |
+| **Nebius AI** (`nebius`) | `https://api.studio.nebius.com/v1` | `provider:nebius` | `NEBIUS_API_KEY` |
+| **SiliconFlow** (`siliconflow`) | `https://api.siliconflow.cn/v1` | `provider:siliconflow` | `SILICONFLOW_API_KEY` |
+| **Novita AI** (`novita`) | `https://api.novita.ai/v3/openai` | `provider:novita` | `NOVITA_API_KEY` |
+
+### Gateway Presets
+
+| Preset (`id`) | Base URL | Keychain Account | Env Var Fallback |
+| --- | --- | --- | --- |
+| **LiteLLM Proxy** (`litellm`) | `http://127.0.0.1:4000/v1` | `provider:litellm` | `LITELLM_API_KEY` |
+| **Azure OpenAI** (`azure-openai`) | `https://your-resource.openai.azure.com/openai/v1` | `provider:azure-openai` | `AZURE_OPENAI_API_KEY` |
+| **Vercel AI Gateway** (`vercel-ai-gateway`) | `https://ai-gateway.vercel.sh/v1` | `provider:vercel-ai-gateway` | `AI_GATEWAY_API_KEY` |
+| **Cloudflare AI Gateway** (`cloudflare-ai-gateway`) | `https://gateway.ai.cloudflare.com/v1/your-account-id/your-gateway-id/compat` | `provider:cloudflare-ai-gateway` | `CF_AIG_TOKEN` |
+
+Replace the `your-...` placeholders in the Azure OpenAI and Cloudflare AI Gateway URLs with your own resource, account, and gateway names.
+
+### Local Presets
+
+| Preset (`id`) | Base URL | Keychain Account | Env Var Fallback |
+| --- | --- | --- | --- |
+| **Ollama** (`ollama`) | `http://127.0.0.1:11434` | `provider:ollama` | None |
+| **LM Studio** (`lm-studio`) | `http://127.0.0.1:1234/v1` | `provider:lm_studio` | None |
+| **llama.cpp server** (`llamacpp`) | `http://127.0.0.1:8080/v1` | `provider:llamacpp` | `LLAMA_API_KEY` |
+| **vLLM** (`vllm`) | `http://127.0.0.1:8000/v1` | `provider:vllm` | `VLLM_API_KEY` |
+| **Jan** (`jan`) | `http://127.0.0.1:1337/v1` | `provider:jan` | `JAN_API_KEY` |
+| **LocalAI** (`localai`) | `http://127.0.0.1:8080/v1` | `provider:localai` | `LOCALAI_API_KEY` |
+| **MLX LM Server** (`mlx-lm`) | `http://127.0.0.1:8080/v1` | `provider:mlx-lm` | None |
+| **KoboldCpp** (`koboldcpp`) | `http://127.0.0.1:5001/v1` | `provider:koboldcpp` | `KOBOLDCPP_API_KEY` |
+
+### Installing a Preset
+
+- **One-click cards**: **Settings → Providers → One-Click Provider Presets** has cards for Groq, DeepSeek, Together AI, Mistral, Perplexity, xAI, Cerebras, and Fireworks AI. Click a card, then paste your API key on the new provider card.
+- **Local runtimes**: Run [local runtime discovery](#local-runtime-discovery-8-runtimes-on-demand) and click **Install** next to a detected runtime.
+- **Other cloud and gateway presets**: These do not have a card in Settings yet. Enter the base URL from the tables above in the **OpenAI-Compatible** card (see [Custom OpenAI-Compatible Endpoints](#custom-openai-compatible-endpoints)). There is one such card, so it holds one of these providers at a time. Shale recognizes the host (or port `4000` on loopback for LiteLLM), so the env var fallback in the table still works. A key that you paste is saved under that card's own keychain account, `provider:openai_compatible`.
+
+A key in the OS keychain takes precedence over the environment variable.
 
 ### Preset Guarantees & Conversion
 
-- **Clean `ProviderConfig` conversion**: `ProviderPreset::to_provider_config()` produces a `ProviderConfig` with `kind: ProviderKind::OpenAiCompatible`, `enabled: true`, the preset's verified `base_url`, and its dedicated `keychain_account` (zero plaintext credentials).
-- **Transport & SSRF validation**: `ProviderPreset::validate()` enforces `https://` on both `base_url` and `docs_url` through `validate_base_url`, rejecting malformed URLs, non-HTTPS schemes, or blocked private/metadata targets.
+- **Clean `ProviderConfig` conversion**: `ProviderPreset::to_provider_config()` produces a `ProviderConfig` with the preset's `kind` (`Ollama` and `LmStudio` for those two runtimes, `OpenAiCompatible` for every other preset), `enabled: true`, its `base_url`, and its dedicated `keychain_account` (zero plaintext credentials).
+- **Transport & SSRF validation**: `ProviderPreset::validate()` requires `https://` for `docs_url` and for hosted base URLs, and rejects malformed URLs and blocked metadata targets. Plain `http://` is accepted only on loopback, for the local presets and LiteLLM.
+- **Preset lookup**: `find_provider_preset(slug)` is case-insensitive and also accepts common aliases such as `together-ai`, `grok`, `hf`, and `llama.cpp`.
 - **Model lookup**: `ProviderPreset::find_model(model_id)` performs case-insensitive lookup across `default_models`, and live discovery still works against `{base_url}/models`.
 
 ---
@@ -74,14 +137,42 @@ In addition to the native cloud backends, `shale-providers` ships first-class cu
 
 Local providers report `ModelPricing::free()` (`$0.00` cost) and require no API key.
 
+Shale shows `$0.00` only for a server that it recognizes as a local runtime on a loopback or private address (private IP, `.local`, `.lan`, or a hostname without a dot). That means an Ollama or LM Studio provider, or one installed from a [local preset](#local-presets) such as llama.cpp or vLLM. A port alone does not prove what listens there.
+
+- **Cost unknown**: Any other **OpenAI-Compatible** server on such an address, for example LiteLLM, may forward requests to a paid API. Its replies are shown as "cost unknown" and never as `$0.00`. The same goes for LiteLLM at any address, an Ollama or LM Studio provider with a hosted address, port `4000` (the LiteLLM default), and models that exist only as a paid service (such as `gpt-6.2-sol`, `claude-*`, `gemini-*`, the same names with a prefix like `ft:gpt-4o:...` or `us.anthropic.claude-...`, or an Ollama `:cloud` tag).
+- **Your own price**: Under **Settings → Providers**, set the input and output price per 1M tokens for the provider, or `0` and `0` if the server costs nothing. The highest price is `100000`. The price applies to every model of that provider, and only while the provider keeps its address.
+- **Hosted OpenAI-compatible APIs** are priced by model name, unless you set a price.
+- **Monthly budget**: Requests of unknown cost cannot be counted. The spend meter shows "+ unknown", and **Settings → Usage & Cost** and the budget alerts say how many requests are missing. The optional question before sending over budget is skipped only for requests that Shale knows to be free: a local runtime, a price of `0`, or an OpenRouter `:free` model.
+- **Earlier replies**: The price is stored with each reply when it is made. Changing the price or the address later does not change it. Replies from before this version have no stored price and are still priced by model name.
+
 ### Startup Auto-Detection
 
-At startup (and whenever you click **Models** / refresh models), Shale launches two detached, concurrent probes off the UI thread (`tokio::join!` via `shale_providers::detect_local_servers`) with a `300 ms` timeout (`LOCAL_PROBE_TIMEOUT`) and `.no_proxy()` (bypassing system `HTTP_PROXY` / `HTTPS_PROXY` variables so loopback traffic never stalls):
+At startup, Shale launches two detached, concurrent probes off the UI thread (`tokio::join!` via `shale_providers::detect_local_servers`) with a `300 ms` timeout (`LOCAL_PROBE_TIMEOUT`) and `.no_proxy()` (bypassing system `HTTP_PROXY` / `HTTPS_PROXY` variables so loopback traffic never stalls):
 
 1. **Ollama**: `GET http://127.0.0.1:11434/api/tags`
 2. **LM Studio**: `GET http://127.0.0.1:1234/v1/models`
 
-Probes use the literal `127.0.0.1` address rather than `localhost` to avoid IPv6 `::1` resolution delays. If a runtime is not running, the probe fails silently and marks the provider offline without delaying startup.
+Probes use the literal `127.0.0.1` address rather than `localhost` to avoid IPv6 `::1` resolution delays. If a runtime is not running, the probe fails silently and marks the provider offline without delaying startup. No other runtime is probed at startup.
+
+### Local Runtime Discovery (8 Runtimes, On Demand)
+
+To find the other local runtimes, click **Discover local models** in **Settings → Providers**, or **Connect local models** on the empty chat screen (`AppCommand::DiscoverLocalRuntimes`). Shale then probes all 8 supported runtimes concurrently, with a `1.2 s` timeout:
+
+| Runtime (preset `id`) | Probe |
+| --- | --- |
+| **Ollama** (`ollama`) | `GET http://127.0.0.1:11434/api/tags` |
+| **LM Studio** (`lm-studio`) | `GET http://127.0.0.1:1234/v1/models` |
+| **llama.cpp server** (`llamacpp`) | `GET http://127.0.0.1:8080/v1/models` |
+| **vLLM** (`vllm`) | `GET http://127.0.0.1:8000/v1/models` |
+| **Jan** (`jan`) | `GET http://127.0.0.1:1337/v1/models` |
+| **LocalAI** (`localai`) | `GET http://127.0.0.1:8080/v1/models` |
+| **MLX LM Server** (`mlx-lm`) | `GET http://127.0.0.1:8080/v1/models` |
+| **KoboldCpp** (`koboldcpp`) | `GET http://127.0.0.1:5001/v1/models`, then `GET http://127.0.0.1:5001/api/v1/model` |
+
+- Probes go only to loopback addresses, bypass proxies, do not follow redirects, and send no credentials.
+- Each detected runtime is listed with its models and an **Install** button that adds its [local preset](#local-presets).
+- llama.cpp, LocalAI, and MLX LM share port `8080`. Shale reports one runtime for that port and identifies it from the `Server` response header, or from the models' `owned_by` field when that header is missing. If that does not identify the server, it is listed as llama.cpp.
+- Runtimes on other ports are not found. Add them as a [custom endpoint](#custom-openai-compatible-endpoints).
 
 ### Ollama (`:11434`)
 
@@ -93,30 +184,56 @@ ollama serve
 
 - **Base URL**: `http://localhost:11434` (Shale queries `/api/tags` for installed models and automatically targets `/v1/chat/completions` for OpenAI-compatible streaming).
 - **Context window note**: Ollama defaults to a smaller context window (often 2k–4k tokens) unless configured via a Modelfile (`PARAMETER num_ctx 32768`) or server setting (`OLLAMA_CONTEXT_LENGTH`). For long multi-turn conversations, raise `OLLAMA_CONTEXT_LENGTH` before launching `ollama serve`.
-- **Built-in preset**: Press `⌘5` / `Ctrl+5` (**Local Private**) to switch directly to offline Ollama mode.
+- **Built-in preset**: Press `⌘5` / `Ctrl+5` (**Local Private**) to switch directly to a local Ollama model. Web search, `@url`, and MCP servers can still go online.
 
 ### LM Studio (`:1234`)
 
 1. Load a model in LM Studio and enable **Local Server** on port `1234` (default).
 2. Shale detects `http://127.0.0.1:1234/v1/models` automatically, filtering out embedding models.
 3. Reasoning models that emit inline `<think>...</think>` tags (such as DeepSeek-R1 distills) are parsed incrementally across chunk boundaries (`ThinkTagSplitter`) and rendered in collapsible reasoning blocks.
+4. Some models leave out the opening tag. If a reply starts with reasoning, see [Reasoning shown as part of the answer](#reasoning-shown-as-part-of-the-answer).
+
+### Reasoning shown as part of the answer
+
+Some chat templates inject the opening tag, so a server without a reasoning parser (LM Studio, vLLM, llama.cpp, a gateway) streams only `reasoning...</think>answer`. On local runtimes and OpenAI-compatible endpoints, Shale moves such text into the reasoning block, depending on the model name:
+
+| Model name | What to do |
+| --- | --- |
+| Always reasons: `*-Thinking*`, DeepSeek-R1, DeepSeek-Reasoner, DeepCoder, QwQ, MiniMax-M2 | Nothing. Shale recognizes the name. |
+| Reasoning can be switched off (GLM-4.7, Kimi-K2.5, DeepSeek-V3.1, Nemotron-3-Nano, Qwen3 hybrids), or a custom alias | Pick a **Reasoning** level (Low, Med or High) in the Inspector or in the assistant preset. Without a level, the reasoning appears as part of the answer. |
+| Does not use this format: `*-Instruct*`, other `*coder*` models, `llama*`, `mistral*`, `gemma*`, `phi*`, `qwen2*`, GPT, Claude, Gemini, Grok | Nothing. A level has no effect on how the reply is split. |
+
+- While Shale waits for `</think>`, it holds the text back until the tag, the end of the response, or 64 KiB. An answer without reasoning therefore appears all at once, and **Stop** drops text that is still held back. If replies no longer stream, set **Reasoning** to **Off**.
+- `</think>` ends the reasoning only at the very start of a line or directly after plain text, and only if a line break, or an answer that starts with a letter or digit, follows directly. In code, block quotes, quotations and other unclear places it stays in the answer as text, together with everything before it.
 
 ---
 
 ## Custom OpenAI-Compatible Endpoints
 
-For Groq, DeepSeek, Together AI, and Mistral, use the [Built-In Provider Presets](#built-in-provider-presets) above. For any other server implementing the OpenAI Chat Completions SSE API—such as **vLLM**, **llama.cpp (`llama-server`)**, **LiteLLM**, **Fireworks**, or an internal corporate gateway—configure **Settings → Providers → OpenAI-Compatible** (`ProviderKind::OpenAiCompatible`):
+First check whether a [preset](#installing-a-preset) covers your server: Fireworks AI has a one-click card, and vLLM and llama.cpp (`llama-server`) can be installed through local runtime discovery when they run on their default ports. For any other server that implements the OpenAI Chat Completions SSE API, such as LiteLLM, a runtime on a non-default port, or an internal corporate gateway, fill in the **OpenAI-Compatible** card in **Settings → Providers** (`ProviderKind::OpenAiCompatible`) and click **Save**:
 
-| Field | Example (Local `llama-server`) | Example (Hosted Fireworks / Gateway) |
+| Field | Example (LiteLLM on this machine) | Example (gateway with a public address) |
 | --- | --- | --- |
-| Display Name | `llama.cpp Local` | `Fireworks AI` |
-| Base URL | `http://127.0.0.1:8080/v1` | `https://api.fireworks.ai/inference/v1` |
-| API Key | *(optional — leave blank to omit `Authorization` header)* | `fw_...` (stored in OS keychain) |
+| Base URL | `http://127.0.0.1:4000/v1` | `https://llm.example.com/v1` |
+| API key | *(optional: leave blank to omit the `Authorization` header)* | Your gateway key (stored in the OS keychain) |
 
 **URL & compatibility rules:**
 - Shale uses your `base_url` verbatim (trimming only a trailing `/`) and sends requests to `{base_url}/chat/completions` and `{base_url}/models`.
 - Non-loopback endpoints require `https://` to prevent plaintext credential transmission.
-- If an older server rejects `stream_options.include_usage` with HTTP `400`, Shale automatically retries once without `stream_options`.
+- A gateway on a private network must use a private IP address, a `.local` or `.lan` name, or a hostname without a dot. Any other name, such as `llm.corp.example.com`, is treated as public, and the request is rejected if it resolves to a private address (`10.x`, `172.16.x` to `172.31.x`, `192.168.x`, or IPv6 `fc00::/7`).
+- The server certificate must chain to a public root. Shale does not use the operating system's certificate store, so a certificate from an internal CA is rejected ([#536](https://github.com/nkmohit/shale/issues/536)).
+- If a server answers HTTP `400` or `422` and the error message names `stream_options`, `reasoning_effort`, `temperature`, or `top_p`, Shale drops the named parameter and retries. This repeats if the next response rejects another one. Each parameter is dropped at most once, so there are at most four such retries. When a message names both `temperature` and `top_p`, `top_p` is dropped first. Any other `400` or `422` is reported as an error. The same rule applies to OpenAI, OpenRouter, Ollama, and LM Studio.
+- Without `stream_options`, a server may not report token usage.
+- If the model's reasoning appears as part of the answer, see [Reasoning shown as part of the answer](#reasoning-shown-as-part-of-the-answer).
+
+---
+
+## Network Proxies
+
+- **Environment variables only**: Cloud requests honor `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` (or their lowercase forms) from the environment Shale was started with. Shale does not read the proxy configured in macOS, Windows, or Linux desktop settings, and it does not support PAC files. An app started from the Dock, Start menu, or a desktop launcher usually does not see variables set in a shell profile.
+- **Proxy types**: `http://` and `https://` proxy URLs. SOCKS proxies are not supported.
+- **Local traffic is direct**: Startup detection, local runtime discovery, and loopback or private-LAN base URLs (private IP addresses, `.local` and `.lan` names, and hostnames without a dot) always bypass the proxy. List any other host that should be reached without the proxy in `NO_PROXY`. This changes only the route: a dotted hostname that resolves to a private address is still rejected, with or without a proxy (see [URL & compatibility rules](#custom-openai-compatible-endpoints)).
+- **DNS must work locally**: Before sending a request through a proxy, Shale resolves the provider hostname itself and rejects blocked addresses. If this machine cannot resolve public hostnames, the request fails even when the proxy could resolve them.
 
 ---
 
@@ -127,9 +244,10 @@ Shale separates provider metadata from secrets at the type-system level:
 1. **Zero plaintext persistence**: `ProviderConfig` contains only `id`, `kind`, `display_name`, `base_url`, `enabled`, and `keychain_account` (e.g., `"provider:anthropic"`, `"provider:groq"`). Raw keys are never written to SQLite, FTS5, settings files, or conversation exports.
 2. **Native OS Keychain (`KeyringSecretStore`)**: All secrets are stored via `shale_core::SecretStore` under service name `"shale"` (`keyring` v3 with `apple-native`, `windows-native`, `async-secret-service`, `async-io`, and `crypto-rust`):
    - **macOS**: macOS Keychain
-   - **Windows**: Windows Credential Manager
+   - **Windows**: Windows Credential Manager. One credential holds at most 1,280 UTF-16 units, so a longer secret is split: the account entry holds a manifest, and the parts are in `<account>#shale-split-<slot>-<index>` entries. Deleting the secret in Shale removes all of them, also if some parts were already removed by hand.
    - **Linux**: D-Bus Secret Service (GNOME Keyring or KWallet). A Secret Service daemon must be running on the session bus.
    - **Headless / no Secret Service / tests**: `MemorySecretStore` (volatile in-memory). Keys are never written to disk and are discarded when the process exits.
+   - **Slow or locked keychain**: Shale waits 3 seconds for the keychain at startup, then uses session-only memory so the app stays usable. If the keychain answers later (for example after you unlock it), Shale switches to it, saves the keys entered in the meantime (they replace what is stored there), applies the removals, and reloads provider and MCP credentials. It lists any change the keychain rejects. To retry a rejected key, press **Save** on that provider or MCP server again; a secret field can stay blank. A secret whose removal was rejected stays in the keychain under service `shale` and the listed account name, where you can delete it with your system's keychain app.
 3. **Hardened in-memory representation (`SecretKey`)**:
    - `Debug` and `Display` always output `"[REDACTED]"`.
    - `Serialize` and `Deserialize` are intentionally not implemented.
@@ -138,5 +256,5 @@ Shale separates provider metadata from secrets at the type-system level:
    - Auth headers are flagged with `HeaderValue::set_sensitive(true)`.
    - HTTP redirects are disabled (`reqwest::redirect::Policy::none()`) so credentials are never forwarded cross-origin.
    - `reqwest::Error` instances have URLs stripped before surfacing to `ProviderError` or UI notifications.
-5. **Streaming reliability**: Streaming clients use a `10 s` connect timeout (`CONNECT_TIMEOUT`), a `60 s` per-chunk idle timeout (`DEFAULT_IDLE_TIMEOUT`), and **no** total-request timeout (so long generations are never killed mid-response), paired with immediate socket cancellation on `StopGeneration` (`⌘.` / `Ctrl+.`).
-6. **Opt-in release checks (`UpdateChecker`)**: Release update checks (`shale_providers::updater::UpdateChecker`) are strictly manual/opt-in—Shale never phones home automatically in the background—and verify downloaded release artifacts against `SHA256SUMS.txt` using pure-Rust FIPS 180-4 SHA-256 with constant-time comparison (`ct_eq`). See [Architecture → Opt-In Release Update Checker](ARCHITECTURE.md#opt-in-release-update-checker) for the full security model.
+5. **Streaming reliability**: Streaming clients use a `10 s` connect timeout (`CONNECT_TIMEOUT`), a response-header deadline (`5 min` by default), a `60 s` per-chunk idle timeout (`DEFAULT_IDLE_TIMEOUT`), and **no** total-request timeout, so long generations are never killed mid-response. The header deadline covers each request attempt until the response headers arrive, and the idle timeout starts after that. If a local server needs longer to load a model or process a long prompt, raise the deadline in **Settings → General → Wait for a model server to respond**. `StopGeneration` (`⌘.` / `Ctrl+.`) cancels the request immediately in either phase. Model listing and other metadata requests have a `30 s` total timeout (`METADATA_TIMEOUT`).
+6. **Opt-in release checks (`UpdateChecker`)**: Release update checks (`shale_providers::updater::UpdateChecker`) are strictly manual/opt-in—Shale never phones home automatically in the background—and report a newer version as an update only when its `SHA256SUMS.txt` carries a valid minisign signature for that release. Shale does not download or install the release, so it does not check the file you download. [Check it yourself](../SECURITY.md#checking-a-download-yourself) before running it. See [Architecture → Opt-In Release Update Checker](ARCHITECTURE.md#opt-in-release-update-checker) for the full security model.

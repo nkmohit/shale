@@ -4,12 +4,13 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use shale_core::{
     Conversation, ConversationId, ConversationSummary, ConversationTree, FolderId, Message,
-    MessageId, PresetId, ProviderKind, TokenUsage,
+    MessageId, PresetId, ProviderKind, ReplyPricing, TokenUsage,
 };
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 
+use super::analytics::stored_pricing;
 use super::messages::{MESSAGE_COLUMNS, MessageRow, insert_message_tx};
 use super::{
     enum_from_string, expect_one, from_micros, parse_id, parse_opt_id, to_micros,
@@ -87,10 +88,15 @@ pub(crate) fn insert_conversation_tx(conn: &Connection, c: &Conversation) -> Sto
     Ok(())
 }
 
-/// Token usage record returned by [`Store::delete_conversation_returning_usage`].
-///
-/// The last field is the cost recorded on the message, if any.
-pub type DeletedUsageEntry = (DateTime<Utc>, ProviderKind, String, TokenUsage, Option<f64>);
+/// Token usage record returned by [`Store::delete_conversation_returning_usage`], with the
+/// price stored with the message.
+pub type DeletedUsageEntry = (
+    DateTime<Utc>,
+    ProviderKind,
+    String,
+    TokenUsage,
+    Option<ReplyPricing>,
+);
 
 type RawConversationSummaryRow = (
     String,
@@ -357,7 +363,7 @@ impl Store {
                 "SELECT created_at, provider_id, model_id,
                         usage_input_tokens, usage_output_tokens,
                         usage_reasoning_tokens, usage_cached_tokens,
-                        usage_cache_creation_tokens, cost_usd
+                        usage_cache_creation_tokens, pricing_json
                  FROM messages
                  WHERE conversation_id = ?1
                    AND usage_input_tokens IS NOT NULL
@@ -387,7 +393,8 @@ impl Store {
                     )
                     .unwrap_or(0),
                 };
-                removed.push((created_at, kind, model, usage, row.get(8)?));
+                let pricing = stored_pricing(row.get(8)?);
+                removed.push((created_at, kind, model, usage, pricing));
             }
             drop(rows);
             drop(stmt);

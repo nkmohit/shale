@@ -155,6 +155,7 @@ fn quick_ask_enter_streams_in_place_stop_and_esc_cancel_and_mod_enter_promotes(
         view.update(cx, |v, cx| {
             v.apply_core_event(
                 CoreEvent::QuickAskDelta {
+                    window_id: v.state().window_id,
                     request_id: 999,
                     text_delta: "STALE".into(),
                     reasoning_delta: None,
@@ -164,6 +165,7 @@ fn quick_ask_enter_streams_in_place_stop_and_esc_cancel_and_mod_enter_promotes(
             );
             v.apply_core_event(
                 CoreEvent::QuickAskDelta {
+                    window_id: v.state().window_id,
                     request_id: 1,
                     text_delta: "`Send` allows ownership transfer across threads.".into(),
                     reasoning_delta: None,
@@ -188,7 +190,8 @@ fn quick_ask_enter_streams_in_place_stop_and_esc_cancel_and_mod_enter_promotes(
         assert!(commands.lock().unwrap().iter().any(|c| matches!(
             c,
             AppCommand::CancelQuickAsk {
-                request_id: Some(1)
+                request_id: Some(1),
+                ..
             }
         )));
 
@@ -200,6 +203,7 @@ fn quick_ask_enter_streams_in_place_stop_and_esc_cancel_and_mod_enter_promotes(
         view.update(cx, |v, cx| {
             v.apply_core_event(
                 CoreEvent::QuickAskDelta {
+                    window_id: v.state().window_id,
                     request_id: 2,
                     text_delta: "Send moves across threads; Sync shares references.".into(),
                     reasoning_delta: None,
@@ -209,10 +213,11 @@ fn quick_ask_enter_streams_in_place_stop_and_esc_cancel_and_mod_enter_promotes(
             );
             v.apply_core_event(
                 CoreEvent::QuickAskCompleted {
+                    window_id: v.state().window_id,
                     request_id: 2,
                     usage: None,
-                    cost_usd: None,
                     latency: Some(shale_core::ResponseLatency::from_metrics(42, 320, 48)),
+                    pricing: None,
                     status: MessageStatus::Complete,
                 },
                 window,
@@ -252,7 +257,8 @@ fn quick_ask_enter_streams_in_place_stop_and_esc_cancel_and_mod_enter_promotes(
         assert!(commands.lock().unwrap().iter().any(|c| matches!(
             c,
             AppCommand::CancelQuickAsk {
-                request_id: Some(3)
+                request_id: Some(3),
+                ..
             }
         )));
     })
@@ -289,6 +295,7 @@ fn quick_ask_prevents_stale_answer_promotion_and_handles_error_and_mid_stream_pr
         view.update(cx, |v, cx| {
             v.apply_core_event(
                 CoreEvent::QuickAskDelta {
+                    window_id: v.state().window_id,
                     request_id: 1,
                     text_delta: "Answer to A".into(),
                     reasoning_delta: None,
@@ -298,10 +305,11 @@ fn quick_ask_prevents_stale_answer_promotion_and_handles_error_and_mid_stream_pr
             );
             v.apply_core_event(
                 CoreEvent::QuickAskCompleted {
+                    window_id: v.state().window_id,
                     request_id: 1,
                     usage: None,
-                    cost_usd: None,
                     latency: None,
+                    pricing: None,
                     status: MessageStatus::Complete,
                 },
                 window,
@@ -362,6 +370,7 @@ fn quick_ask_prevents_stale_answer_promotion_and_handles_error_and_mid_stream_pr
         view.update(cx, |v, cx| {
             v.apply_core_event(
                 CoreEvent::QuickAskDelta {
+                    window_id: v.state().window_id,
                     request_id: 2,
                     text_delta: "Answer to C".into(),
                     reasoning_delta: None,
@@ -371,10 +380,11 @@ fn quick_ask_prevents_stale_answer_promotion_and_handles_error_and_mid_stream_pr
             );
             v.apply_core_event(
                 CoreEvent::QuickAskCompleted {
+                    window_id: v.state().window_id,
                     request_id: 2,
                     usage: None,
-                    cost_usd: None,
                     latency: None,
+                    pricing: None,
                     status: MessageStatus::Complete,
                 },
                 window,
@@ -409,6 +419,7 @@ fn quick_ask_prevents_stale_answer_promotion_and_handles_error_and_mid_stream_pr
         view.update(cx, |v, cx| {
             v.apply_core_event(
                 CoreEvent::QuickAskDelta {
+                    window_id: v.state().window_id,
                     request_id: 3,
                     text_delta: "Partial before crash".into(),
                     reasoning_delta: None,
@@ -418,6 +429,7 @@ fn quick_ask_prevents_stale_answer_promotion_and_handles_error_and_mid_stream_pr
             );
             v.apply_core_event(
                 CoreEvent::QuickAskError {
+                    window_id: v.state().window_id,
                     request_id: 3,
                     error: "upstream 502".into(),
                 },
@@ -467,6 +479,7 @@ fn quick_ask_prevents_stale_answer_promotion_and_handles_error_and_mid_stream_pr
         view.update(cx, |v, cx| {
             v.apply_core_event(
                 CoreEvent::QuickAskDelta {
+                    window_id: v.state().window_id,
                     request_id: 4,
                     text_delta: "Halfway through".into(),
                     reasoning_delta: None,
@@ -489,7 +502,8 @@ fn quick_ask_prevents_stale_answer_promotion_and_handles_error_and_mid_stream_pr
                 cmds.iter().any(|c| matches!(
                     c,
                     AppCommand::CancelQuickAsk {
-                        request_id: Some(4)
+                        request_id: Some(4),
+                        ..
                     }
                 )),
                 "Cmd-Enter mid-stream must cancel the active Quick Ask stream"
@@ -506,6 +520,402 @@ fn quick_ask_prevents_stale_answer_promotion_and_handles_error_and_mid_stream_pr
                 "Cmd-Enter mid-stream must create a new conversation to stream fresh"
             );
         }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn quick_ask_in_two_windows_keeps_each_answer_in_its_own_window(cx: &mut TestAppContext) {
+    // Mount both windows before typing: every mount registers the key bindings again, and
+    // both windows must handle Enter the same way to end up with equal request ids.
+    let windows = ["Question from A", "Question from B"].map(|prompt| {
+        let mut state = demo_showcase_state();
+        state.quick_ask.prompt.clear();
+        state.quick_ask.clear_answer();
+        (prompt, mount_window(cx, state))
+    });
+    let requests = windows
+        .each_ref()
+        .map(|(prompt, (handle, view, commands))| {
+            cx.update_window((*handle).into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.click("titlebar-quick-ask", cx);
+                let qa_input = view.read(cx).quick_ask_input().clone();
+                qa_input.update(cx, |s, cx| {
+                    s.set_value(*prompt, window, cx);
+                    s.focus(window, cx);
+                });
+                window.render_frame(cx);
+                window.press("enter", cx);
+            })
+            .unwrap();
+            // The newest request is the one that the window is waiting on.
+            commands
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find_map(|c| match c {
+                    AppCommand::RunQuickAsk {
+                        window_id,
+                        request_id,
+                        ..
+                    } => Some((*window_id, *request_id)),
+                    _ => None,
+                })
+                .expect("submitting Quick Ask must emit RunQuickAsk")
+        });
+
+    let [(window_a, request_a), (window_b, request_b)] = requests;
+    assert_ne!(window_a, window_b, "each window needs its own scope");
+    assert_eq!(request_a, request_b, "windows count request ids separately");
+
+    // The engine broadcasts every event to both windows.
+    let events = [
+        CoreEvent::QuickAskCompleted {
+            window_id: window_a,
+            request_id: request_a,
+            usage: None,
+            latency: None,
+            pricing: None,
+            status: MessageStatus::Cancelled,
+        },
+        CoreEvent::QuickAskDelta {
+            window_id: window_b,
+            request_id: request_b,
+            text_delta: "Answer for B".into(),
+            reasoning_delta: None,
+        },
+        // A late error for A must not reach B either.
+        CoreEvent::QuickAskError {
+            window_id: window_a,
+            request_id: request_a,
+            error: "error for A".into(),
+        },
+        CoreEvent::QuickAskCompleted {
+            window_id: window_b,
+            request_id: request_b,
+            usage: None,
+            latency: None,
+            pricing: None,
+            status: MessageStatus::Complete,
+        },
+    ];
+    for (_, (handle, view, _)) in &windows {
+        cx.update_window((*handle).into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                for event in events.clone() {
+                    v.apply_core_event(event, window, cx);
+                }
+            });
+        })
+        .unwrap();
+    }
+
+    cx.update(|cx| {
+        let a = &windows[0].1.1.read(cx).state().quick_ask;
+        assert_eq!(a.response, "");
+        assert_eq!(a.response_status, Some(MessageStatus::Cancelled));
+        let b = &windows[1].1.1.read(cx).state().quick_ask;
+        assert_eq!(b.response, "Answer for B");
+        assert_eq!(b.response_status, Some(MessageStatus::Complete));
+        assert_eq!(b.error, None);
+        assert!(!b.is_streaming);
+    });
+}
+
+#[gpui_kit::test]
+fn quick_ask_open_in_full_chat_switches_initiating_window_and_preserves_second_window(
+    cx: &mut TestAppContext,
+) {
+    // Window 1 starts on a blank chat with `multi_window_scoped = true`, matching real app startup.
+    let mut win1_state = demo_showcase_state();
+    win1_state.multi_window_scoped = true;
+    win1_state.accept_initial_conversation = false;
+    win1_state.active_tree = None;
+    win1_state.conversations.clear();
+    win1_state.quick_ask.prompt.clear();
+    win1_state.quick_ask.clear_answer();
+
+    // Window 2 displays its own existing conversation and must never be hijacked.
+    let mut win2_state = demo_showcase_state();
+    win2_state.multi_window_scoped = true;
+    win2_state.accept_initial_conversation = false;
+    let win2_conv_id = win2_state
+        .active_conversation_id()
+        .expect("window 2 has initial active conversation");
+
+    let (handle1, view1, commands1) = mount_window(cx, win1_state);
+    let (handle2, view2, _commands2) = mount_window(cx, win2_state);
+
+    // 1. From a blank chat in Window 1, complete Quick Ask and click "Open in full chat".
+    let promoted_id_1 = cx
+        .update_window(handle1.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("titlebar-quick-ask", cx);
+            let qa_input = view1.read(cx).quick_ask_input().clone();
+            qa_input.update(cx, |s, cx| {
+                s.set_value("How does SQLite WAL mode work?", window, cx);
+                s.focus(window, cx);
+            });
+            view1.update(cx, |v, cx| {
+                v.state_mut().quick_ask.answered_prompt =
+                    Some("How does SQLite WAL mode work?".into());
+                v.state_mut().quick_ask.response =
+                    "WAL appends frames to a sidecar log so readers never block writers.".into();
+                v.state_mut().quick_ask.is_streaming = false;
+                v.state_mut().quick_ask.response_status = Some(MessageStatus::Complete);
+                cx.notify();
+            });
+            window.render_frame(cx);
+
+            commands1.lock().unwrap().clear();
+            window.click("quick-ask-promote", cx);
+            window.render_frame(cx);
+
+            assert!(!view1.read(cx).state().quick_ask_open);
+            assert_eq!(view1.read(cx).state().mode, AppMode::Chat);
+            let promoted_id = commands1
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|c| match c {
+                    AppCommand::PromoteQuickAsk {
+                        conversation_id: Some(id),
+                        prompt,
+                        response,
+                        ..
+                    } if prompt == "How does SQLite WAL mode work?"
+                        && response.contains("readers never block writers") =>
+                    {
+                        Some(*id)
+                    }
+                    _ => None,
+                })
+                .expect("Open in full chat must emit PromoteQuickAsk with pre-allocated conversation_id");
+            assert_eq!(
+                view1.read(cx).state().pending_conversation_id,
+                Some(promoted_id)
+            );
+            promoted_id
+        })
+        .unwrap();
+
+    let mut conv1 = Conversation::new("How does SQLite WAL mode work?");
+    conv1.id = promoted_id_1;
+    let mut tree1 = ConversationTree::new(conv1);
+    let u1 = tree1
+        .insert_message(Message::user(
+            promoted_id_1,
+            None,
+            "How does SQLite WAL mode work?",
+        ))
+        .unwrap();
+    tree1
+        .insert_message(Message::assistant(
+            promoted_id_1,
+            Some(u1),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            "WAL appends frames to a sidecar log so readers never block writers.",
+            MessageStatus::Complete,
+        ))
+        .unwrap();
+    let summary1 = shale_core::ConversationSummary {
+        id: promoted_id_1,
+        title: "How does SQLite WAL mode work?".into(),
+        folder_id: None,
+        pinned: false,
+        preset_id: None,
+        created_at: tree1.conversation().created_at,
+        updated_at: tree1.conversation().updated_at,
+        message_count: 2,
+        preview: Some("WAL appends frames to a sidecar log".into()),
+    };
+
+    // Broadcast the engine events to BOTH windows.
+    cx.update_window(handle1.into(), |_, window, cx| {
+        view1.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(tree1.clone()),
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ConversationSummaryUpdated {
+                    summary: summary1.clone(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let st = view1.read(cx).state();
+        assert_eq!(st.active_conversation_id(), Some(promoted_id_1));
+        assert_eq!(st.pending_conversation_id, None);
+        assert_eq!(st.active_message_count(), 2);
+        assert_eq!(
+            st.active_tree.as_ref().unwrap().current_active_path()[1].content,
+            "WAL appends frames to a sidecar log so readers never block writers."
+        );
+        assert!(st.conversations.iter().any(|c| c.id == promoted_id_1));
+        assert!(window.try_find("sidebar-thread-0").is_some());
+    })
+    .unwrap();
+
+    cx.update_window(handle2.into(), |_, window, cx| {
+        view2.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(tree1),
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ConversationSummaryUpdated { summary: summary1 },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let st = view2.read(cx).state();
+        assert_eq!(
+            st.active_conversation_id(),
+            Some(win2_conv_id),
+            "second window must retain its own conversation when Window 1 opens Quick Ask in full chat"
+        );
+        assert!(st.conversations.iter().any(|c| c.id == promoted_id_1));
+    })
+    .unwrap();
+
+    // 2. From a non-blank chat in Window 1 (now showing `promoted_id_1`), promote a second
+    //    Quick Ask exchange via Cmd/Ctrl+Enter and confirm the visible thread switches.
+    let promoted_id_2 = cx
+        .update_window(handle1.into(), |_, window, cx| {
+            window.click("titlebar-quick-ask", cx);
+            let qa_input = view1.read(cx).quick_ask_input().clone();
+            qa_input.update(cx, |s, cx| {
+                s.set_value("What is zero-copy parsing?", window, cx);
+                s.focus(window, cx);
+            });
+            view1.update(cx, |v, cx| {
+                v.state_mut().quick_ask.answered_prompt = Some("What is zero-copy parsing?".into());
+                v.state_mut().quick_ask.response =
+                    "Zero-copy parsing borrows slices directly from the input buffer.".into();
+                v.state_mut().quick_ask.is_streaming = false;
+                v.state_mut().quick_ask.response_status = Some(MessageStatus::Complete);
+                cx.notify();
+            });
+            window.render_frame(cx);
+
+            commands1.lock().unwrap().clear();
+            window.press(&mod_shortcut("enter"), cx);
+            window.render_frame(cx);
+
+            commands1
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|c| match c {
+                    AppCommand::PromoteQuickAsk {
+                        conversation_id: Some(id),
+                        prompt,
+                        ..
+                    } if prompt == "What is zero-copy parsing?" => Some(*id),
+                    _ => None,
+                })
+                .expect(
+                    "Cmd/Ctrl+Enter must emit PromoteQuickAsk with pre-allocated conversation_id",
+                )
+        })
+        .unwrap();
+    assert_ne!(promoted_id_2, promoted_id_1);
+
+    let mut conv2 = Conversation::new("What is zero-copy parsing?");
+    conv2.id = promoted_id_2;
+    let mut tree2 = ConversationTree::new(conv2);
+    let u2 = tree2
+        .insert_message(Message::user(
+            promoted_id_2,
+            None,
+            "What is zero-copy parsing?",
+        ))
+        .unwrap();
+    tree2
+        .insert_message(Message::assistant(
+            promoted_id_2,
+            Some(u2),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            "Zero-copy parsing borrows slices directly from the input buffer.",
+            MessageStatus::Complete,
+        ))
+        .unwrap();
+    let summary2 = shale_core::ConversationSummary {
+        id: promoted_id_2,
+        title: "What is zero-copy parsing?".into(),
+        folder_id: None,
+        pinned: false,
+        preset_id: None,
+        created_at: tree2.conversation().created_at,
+        updated_at: tree2.conversation().updated_at,
+        message_count: 2,
+        preview: Some("Zero-copy parsing borrows slices".into()),
+    };
+
+    cx.update_window(handle1.into(), |_, window, cx| {
+        view1.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(tree2.clone()),
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ConversationSummaryUpdated {
+                    summary: summary2.clone(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let st = view1.read(cx).state();
+        assert_eq!(
+            st.active_conversation_id(),
+            Some(promoted_id_2),
+            "second Quick Ask promotion must replace the old visible thread"
+        );
+        assert_eq!(st.pending_conversation_id, None);
+        assert_eq!(st.active_message_count(), 2);
+    })
+    .unwrap();
+
+    cx.update_window(handle2.into(), |_, window, cx| {
+        view2.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ConversationLoaded {
+                    tree: Box::new(tree2),
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::ConversationSummaryUpdated { summary: summary2 },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view2.read(cx).state().active_conversation_id(),
+            Some(win2_conv_id),
+            "second window must still retain its own selection"
+        );
     })
     .unwrap();
 }

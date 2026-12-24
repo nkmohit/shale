@@ -120,7 +120,10 @@ fn v5_migration_backfills_denormalized_summary_status_and_usage_columns() {
 
     // Verify query plans use the partial index for in-progress recovery and
     // avoid correlated subqueries on `list_conversations`.
-    let conn = Connection::open(&db_path).unwrap();
+    let mut conn = Connection::open(&db_path).unwrap();
+    // Writes to `messages` fire triggers that call an application-defined SQL
+    // function, which `migrations::run` registers on the connection.
+    migrations::run(&mut conn).unwrap();
     let recovery_plan: Vec<String> = conn
         .prepare(
             "EXPLAIN QUERY PLAN
@@ -242,8 +245,6 @@ fn delete_conversation_returning_usage_matches_sql_cost_summary_delta() {
     );
     m_b.created_at = now - Duration::days(2);
     m_b.usage = Some(u_b);
-    // Differs from the built-in table price, so the refund must use it too.
-    m_b.cost_usd = Some(99.0);
     store.insert_message(&m_b).unwrap();
 
     let mut cached: CostSummary = store
@@ -260,8 +261,8 @@ fn delete_conversation_returning_usage_matches_sql_cost_summary_delta() {
     assert_eq!(removed[0].2, "claude-opus-4-7");
     assert_eq!(removed[0].3, u_b);
 
-    for (_, kind, model, usage, recorded_cost) in &removed {
-        let cost = recorded_cost.or_else(|| estimate_cost_for_model(*kind, model, usage));
+    for (_, kind, model, usage, _) in &removed {
+        let cost = estimate_cost_for_model(*kind, model, usage);
         cached.remove_entry(*kind, model, *usage, cost);
     }
 

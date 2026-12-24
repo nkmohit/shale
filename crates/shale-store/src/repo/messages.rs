@@ -18,7 +18,7 @@ use super::{
 };
 
 pub(super) const MESSAGE_COLUMNS: &str = "id, conversation_id, parent_id, role, content, reasoning, model_id, \
-     provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json, created_at, cost_usd";
+     provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json, created_at, pricing_json";
 
 pub(super) struct MessageRow {
     id: String,
@@ -35,7 +35,7 @@ pub(super) struct MessageRow {
     latency_json: Option<String>,
     status_json: String,
     created_at: i64,
-    cost_usd: Option<f64>,
+    pricing_json: Option<String>,
 }
 
 impl MessageRow {
@@ -55,7 +55,7 @@ impl MessageRow {
             latency_json: r.get(11)?,
             status_json: r.get(12)?,
             created_at: r.get(13)?,
-            cost_usd: r.get(14)?,
+            pricing_json: r.get(14)?,
         })
     }
 
@@ -99,8 +99,8 @@ impl MessageRow {
             attachments,
             tool_calls,
             usage: parse_opt_json("message usage", self.usage_json)?,
-            cost_usd: self.cost_usd,
             latency: parse_opt_json("message latency", self.latency_json)?,
+            pricing: parse_opt_json("message pricing", self.pricing_json)?,
             created_at: from_micros("message created_at", self.created_at)?,
             status,
         })
@@ -138,13 +138,6 @@ fn usage_columns(usage: Option<&TokenUsage>) -> UsageColumns {
     }
 }
 
-/// Returns the cost to store for `m`: only a valid amount, and only alongside
-/// the usage it was computed from.
-fn cost_column(m: &Message) -> Option<f64> {
-    m.cost_usd
-        .filter(|usd| m.usage.is_some() && usd.is_finite() && *usd >= 0.0)
-}
-
 pub(crate) fn insert_message_tx(conn: &Connection, m: &Message) -> StoreResult<()> {
     let (in_tok, out_tok, reason_tok, cache_tok, cache_create_tok) =
         usage_columns(m.usage.as_ref());
@@ -152,7 +145,7 @@ pub(crate) fn insert_message_tx(conn: &Connection, m: &Message) -> StoreResult<(
         "INSERT INTO messages (id, conversation_id, parent_id, role, content, reasoning, model_id,
              provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json,
              created_at, status, usage_input_tokens, usage_output_tokens, usage_reasoning_tokens,
-             usage_cached_tokens, usage_cache_creation_tokens, cost_usd)
+             usage_cached_tokens, usage_cache_creation_tokens, pricing_json)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
     )?
     .execute(params![
@@ -176,7 +169,7 @@ pub(crate) fn insert_message_tx(conn: &Connection, m: &Message) -> StoreResult<(
         reason_tok,
         cache_tok,
         cache_create_tok,
-        cost_column(m),
+        opt_to_json(&m.pricing)?,
     ])?;
     Ok(())
 }
@@ -234,7 +227,7 @@ impl Store {
     }
 
     /// Overwrites every mutable field (content, reasoning, model, provider,
-    /// attachments, tool calls, usage, cost, latency, status) of an existing message.
+    /// attachments, tool calls, usage, latency, status) of an existing message.
     /// Identity, parent, role, conversation, and `created_at` never change.
     pub fn update_message(&self, m: &Message) -> StoreResult<()> {
         self.with_conn(|conn| {
@@ -247,7 +240,7 @@ impl Store {
                          latency_json = ?9, status_json = ?10, status = ?11,
                          usage_input_tokens = ?12, usage_output_tokens = ?13,
                          usage_reasoning_tokens = ?14, usage_cached_tokens = ?15,
-                         usage_cache_creation_tokens = ?16, cost_usd = ?17
+                         usage_cache_creation_tokens = ?16, pricing_json = ?17
                      WHERE id = ?1",
                 )?
                 .execute(params![
@@ -267,9 +260,57 @@ impl Store {
                     reason_tok,
                     cache_tok,
                     cache_create_tok,
-                    cost_column(m),
+                    opt_to_json(&m.pricing)?,
                 ])?;
             expect_one(n, "message", m.id)
+        })
+    }
+
+    /// Settles a message whose task died, but only if it is still `pending` or
+    /// `streaming`. Returns `false`, without changing anything, when the message
+    /// already has a final status.
+    ///
+    /// The status check is part of the `UPDATE`, so a finished reply can never be
+    /// overwritten. `m` may also be older than the row, because replies are saved
+    /// while they stream: its text, reasoning and tool calls are each used only
+    /// when they are longer than what is stored.
+    pub fn settle_interrupted_message(&self, m: &Message) -> StoreResult<bool> {
+        self.with_conn(|conn| {
+            let id = m.id.to_string();
+            // Lengths are compared as blobs because `length` of a text value stops
+            // at the first NUL character.
+            let updated = conn.execute(
+                "UPDATE messages
+                 SET content = CASE
+                         WHEN length(CAST(?2 AS BLOB)) > length(CAST(content AS BLOB))
+                         THEN ?2 ELSE content END,
+                     reasoning = CASE
+                         WHEN COALESCE(length(CAST(?3 AS BLOB)), 0)
+                             > COALESCE(length(CAST(reasoning AS BLOB)), 0)
+                         THEN ?3 ELSE reasoning END,
+                     tool_calls_json = CASE
+                         WHEN json_array_length(?4) > json_array_length(tool_calls_json)
+                         THEN ?4 ELSE tool_calls_json END,
+                     status_json = ?5,
+                     status = ?6
+                 WHERE id = ?1 AND status IN ('pending', 'streaming')",
+                params![
+                    id,
+                    m.content,
+                    m.reasoning,
+                    serde_json::to_string(&m.tool_calls)?,
+                    serde_json::to_string(&m.status)?,
+                    message_status_kind(&m.status),
+                ],
+            )?;
+            if updated == 0 {
+                conn.query_row("SELECT 1 FROM messages WHERE id = ?1", params![id], |_| {
+                    Ok(())
+                })
+                .optional()?
+                .ok_or_else(|| StoreError::not_found("message", m.id))?;
+            }
+            Ok(updated > 0)
         })
     }
 
@@ -352,8 +393,7 @@ impl Store {
         })
     }
 
-    /// Records (or clears) token usage for a message. Clears any recorded cost,
-    /// which belonged to the previous usage.
+    /// Records (or clears) token usage for a message.
     pub fn update_message_usage(
         &self,
         id: MessageId,
@@ -368,8 +408,7 @@ impl Store {
                      usage_output_tokens = ?4,
                      usage_reasoning_tokens = ?5,
                      usage_cached_tokens = ?6,
-                     usage_cache_creation_tokens = ?7,
-                     cost_usd = NULL
+                     usage_cache_creation_tokens = ?7
                  WHERE id = ?1",
                 params![
                     id.to_string(),

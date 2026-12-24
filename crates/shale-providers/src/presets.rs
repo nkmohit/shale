@@ -2237,6 +2237,25 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn local_runtime_accounts_match_the_local_presets() {
+        let mut accounts: Vec<String> = Vec::new();
+        for preset in builtin_provider_presets() {
+            let is_free = preset
+                .to_provider_config()
+                .reply_pricing("some-model", &[])
+                .is_some_and(|pricing| pricing.is_free());
+            assert_eq!(is_free, preset.is_local(), "{}", preset.id);
+            if preset.is_local() && !preset.kind.is_local() {
+                accounts.push(preset.keychain_account);
+            }
+        }
+        accounts.sort();
+        let mut known = shale_core::LOCAL_RUNTIME_ACCOUNTS.to_vec();
+        known.sort_unstable();
+        assert_eq!(accounts, known);
+    }
+
     #[tokio::test]
     async fn discover_local_runtimes_reuses_shared_client_and_enforces_per_call_timeout() {
         let c1 = shared_loopback_discovery_client().expect("shared loopback client 1");

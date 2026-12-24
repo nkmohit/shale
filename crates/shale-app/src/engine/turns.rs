@@ -4,13 +4,14 @@ use std::time::Instant;
 
 use shale_core::{
     Attachment, AutoTitleMode, Conversation, ConversationId, ConversationTree, CoreEvent,
-    FALLBACK_CONVERSATION_TITLE, Message, MessageId, MessageStatus, ModelParams, ModelPricing,
-    NotificationLevel, ProviderId, ProviderKind, ResponseLatency, TokenUsage,
-    estimate_cost_with_pricing,
+    FALLBACK_CONVERSATION_TITLE, Message, MessageId, MessageStatus, ModelParams, NotificationLevel,
+    ProviderId, ProviderKind, ResponseLatency, ReturnedPromptSource, TokenUsage,
 };
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
+use super::conversations::handle_select_conversation;
+use super::image_metadata::clean_message_images;
 use super::titles::derive_conversation_title;
 use super::tree_cache::reconcile_tree_in_progress_messages;
 use super::*;
@@ -54,13 +55,28 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         conversation_id,
         parent_id,
         content,
-        attachments,
+        mut attachments,
         provider_id,
         provider,
         model_id,
         params,
         use_knowledge,
     } = req;
+    let provider_id = match state.choose_provider(provider_id, provider).await {
+        Ok(id) => id,
+        Err(reason) => {
+            state.emit(CoreEvent::PromptReturned {
+                source: ReturnedPromptSource::Chat {
+                    conversation_id,
+                    editing_message_id: None,
+                },
+                content,
+                attachments,
+            });
+            state.ask_for_provider(format!("{model_id}: {reason}"));
+            return;
+        }
+    };
     state
         .cancel_and_drain_conversation_stream(
             conversation_id,
@@ -70,14 +86,18 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         )
         .await;
 
-    let (cached, epoch) = state.take_cached_tree(conversation_id);
+    let (cached, stamp) = state.take_cached_tree(conversation_id);
     let store = Arc::clone(&state.store);
+    let task_state = Arc::clone(state);
     let content_clone = content.clone();
     let model_clone = model_id.clone();
     let auto_title_enabled = state.current_preferences().auto_title_mode != AutoTitleMode::Off
         && !state.is_manually_renamed(conversation_id);
 
     let prep = tokio::task::spawn_blocking(move || {
+        // The title is made from what the user wrote, without notes about images.
+        let mut stored_content = content_clone.clone();
+        let omitted_images = clean_message_images(&mut stored_content, &mut attachments);
         let (mut tree, created_conversation) = match cached {
             Some(tree) => (tree, false),
             None => match store.load_tree(conversation_id) {
@@ -98,7 +118,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             },
         };
         if !created_conversation {
-            reconcile_tree_in_progress_messages(&store, &mut tree)?;
+            reconcile_tree_in_progress_messages(&task_state, &mut tree)?;
         }
         let effective_parent = if created_conversation {
             None
@@ -106,7 +126,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             parent_id.or(tree.conversation().active_leaf)
         };
 
-        let mut user_msg = Message::user(conversation_id, effective_parent, content_clone);
+        let mut user_msg = Message::user(conversation_id, effective_parent, stored_content);
         user_msg.attachments = attachments;
         let user_id = tree.insert_message(user_msg.clone())?;
         store.insert_message(&user_msg)?;
@@ -118,7 +138,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             && (existing_title.is_empty()
                 || existing_title.eq_ignore_ascii_case("new chat")
                 || existing_title.eq_ignore_ascii_case(FALLBACK_CONVERSATION_TITLE))
-            && let Some(derived) = derive_conversation_title(&user_msg.content)
+            && let Some(derived) = derive_conversation_title(&content_clone)
         {
             tree.conversation_mut().title = derived.clone();
             store.rename_conversation(conversation_id, &derived)?;
@@ -146,11 +166,13 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             assistant_msg,
             history,
             conversations_changed,
+            omitted_images,
         ))
     })
     .await;
 
-    let (tree, user_msg, assistant_msg, history, conversations_changed) = match prep {
+    let (tree, user_msg, assistant_msg, history, conversations_changed, omitted_images) = match prep
+    {
         Ok(Ok(tuple)) => tuple,
         Ok(Err(err)) => {
             state.notify(
@@ -168,7 +190,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
 
     state.clear_conversation_deleted(conversation_id);
     let conv = tree.conversation().clone();
-    state.cache_tree_if_fresh(tree, epoch);
+    state.cache_loaded_tree_if_fresh(tree, stamp);
     state.emit(CoreEvent::MessageAdded {
         conversation_id,
         message: Box::new(user_msg),
@@ -178,6 +200,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         message: Box::new(assistant_msg.clone()),
     });
     state.emit(CoreEvent::ConversationUpdated { conversation: conv });
+    state.notify_images_not_sent(&omitted_images);
 
     spawn_assistant_stream(
         Arc::clone(state),
@@ -204,14 +227,32 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
     let EditAndBranchParams {
         conversation_id,
         target_message_id,
-        new_content,
-        attachments,
+        mut new_content,
+        mut attachments,
         provider_id,
         provider,
         model_id,
         params,
         use_knowledge,
     } = req;
+    let provider_id = match state.choose_provider(provider_id, provider).await {
+        Ok(id) => id,
+        Err(reason) => {
+            // The window already shows the edited branch. Show the stored chat again before
+            // the returned prompt resumes the edit in it.
+            handle_select_conversation(state, conversation_id, state.current_selection_seq()).await;
+            state.emit(CoreEvent::PromptReturned {
+                source: ReturnedPromptSource::Chat {
+                    conversation_id,
+                    editing_message_id: Some(target_message_id),
+                },
+                content: new_content,
+                attachments,
+            });
+            state.ask_for_provider(format!("{model_id}: {reason}"));
+            return;
+        }
+    };
     state
         .cancel_and_drain_conversation_stream(
             conversation_id,
@@ -221,16 +262,18 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
         )
         .await;
 
-    let (cached, epoch) = state.take_cached_tree(conversation_id);
+    let (cached, stamp) = state.take_cached_tree(conversation_id);
     let store = Arc::clone(&state.store);
+    let task_state = Arc::clone(state);
     let model_clone = model_id.clone();
 
     let prep = tokio::task::spawn_blocking(move || {
+        let omitted_images = clean_message_images(&mut new_content, &mut attachments);
         let mut tree = match cached {
             Some(tree) => tree,
             None => store.load_tree(conversation_id)?,
         };
-        reconcile_tree_in_progress_messages(&store, &mut tree)?;
+        reconcile_tree_in_progress_messages(&task_state, &mut tree)?;
         let branched_id = tree.edit_and_branch(target_message_id, new_content, attachments)?;
         let branched_msg = tree.get(branched_id).cloned().ok_or_else(|| {
             shale_store::StoreError::from(shale_core::CoreError::MessageNotFound(branched_id))
@@ -251,11 +294,11 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
         store.insert_message(&assistant_msg)?;
         store.set_active_leaf(conversation_id, Some(assistant_id))?;
 
-        Ok::<_, shale_store::StoreError>((tree, assistant_msg, history))
+        Ok::<_, shale_store::StoreError>((tree, assistant_msg, history, omitted_images))
     })
     .await;
 
-    let (tree, assistant_msg, history) = match prep {
+    let (tree, assistant_msg, history, omitted_images) = match prep {
         Ok(Ok(tuple)) => tuple,
         Ok(Err(err)) => {
             state.notify(
@@ -271,13 +314,14 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
         }
     };
 
-    state.cache_tree_if_fresh(tree.clone(), epoch);
+    state.cache_loaded_tree_if_fresh(tree.clone(), stamp);
     state.emit(CoreEvent::ConversationUpdated {
         conversation: tree.conversation().clone(),
     });
     state.emit(CoreEvent::ConversationLoaded {
         tree: Box::new(tree),
     });
+    state.notify_images_not_sent(&omitted_images);
 
     spawn_assistant_stream(
         Arc::clone(state),
@@ -304,6 +348,13 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
         params,
         use_knowledge,
     } = req;
+    let provider_id = match state.choose_provider(provider_id, provider).await {
+        Ok(id) => id,
+        Err(reason) => {
+            state.ask_for_provider(format!("{model_id}: {reason}"));
+            return;
+        }
+    };
     state
         .cancel_and_drain_conversation_stream(
             conversation_id,
@@ -313,8 +364,9 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
         )
         .await;
 
-    let (cached, epoch) = state.take_cached_tree(conversation_id);
+    let (cached, stamp) = state.take_cached_tree(conversation_id);
     let store = Arc::clone(&state.store);
+    let task_state = Arc::clone(state);
     let model_clone = model_id.clone();
 
     let prep = tokio::task::spawn_blocking(move || {
@@ -322,7 +374,7 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
             Some(tree) => tree,
             None => store.load_tree(conversation_id)?,
         };
-        reconcile_tree_in_progress_messages(&store, &mut tree)?;
+        reconcile_tree_in_progress_messages(&task_state, &mut tree)?;
         let target = tree.get(assistant_message_id).ok_or_else(|| {
             shale_store::StoreError::from(shale_core::CoreError::MessageNotFound(
                 assistant_message_id,
@@ -367,7 +419,7 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
         }
     };
 
-    state.cache_tree_if_fresh(tree.clone(), epoch);
+    state.cache_loaded_tree_if_fresh(tree.clone(), stamp);
     state.emit(CoreEvent::ConversationUpdated {
         conversation: tree.conversation().clone(),
     });
@@ -390,75 +442,6 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
     );
 }
 
-/// Usage and cost of one assistant turn, summed over its provider requests.
-///
-/// The price is looked up once, when the turn starts, so a model refresh or a
-/// price change never alters the cost of a turn already under way. Each request
-/// is priced on its own because that is how providers bill tool rounds.
-#[derive(Debug, Clone)]
-pub(super) struct TurnSpend {
-    provider_kind: ProviderKind,
-    model_id: String,
-    pub(super) pricing: Option<ModelPricing>,
-    pub(super) usage: Option<TokenUsage>,
-    pub(super) cost_usd: Option<f64>,
-}
-
-impl TurnSpend {
-    pub(super) fn new(
-        provider_kind: ProviderKind,
-        model_id: impl Into<String>,
-        pricing: Option<ModelPricing>,
-    ) -> Self {
-        Self {
-            provider_kind,
-            model_id: model_id.into(),
-            pricing,
-            usage: None,
-            cost_usd: None,
-        }
-    }
-
-    /// Adds the usage reported by one provider request, if any.
-    pub(super) fn add_request(&mut self, usage: Option<TokenUsage>) {
-        let Some(usage) = usage else {
-            return;
-        };
-        let request_cost = self.price(&usage);
-        self.cost_usd = match self.usage {
-            // One price applies to the whole turn, so either every request has
-            // a cost or none does.
-            Some(_) => self.cost_usd.zip(request_cost).map(|(a, b)| a + b),
-            None => request_cost,
-        };
-        self.usage = Some(self.usage.map_or(usage, |total| total + usage));
-    }
-
-    /// Usage and cost for a turn cancelled with `assistant_msg` as its partial
-    /// reply, including output the provider had not reported yet.
-    pub(super) fn resolve_cancelled(
-        &self,
-        assistant_msg: &Message,
-    ) -> (Option<TokenUsage>, Option<f64>) {
-        let Some(resolved) = resolve_cancelled_usage(self.usage, assistant_msg) else {
-            return (None, None);
-        };
-        let reported_output = self.usage.map_or(0, |u| u.output_tokens);
-        let unreported = TokenUsage {
-            output_tokens: resolved.output_tokens.saturating_sub(reported_output),
-            ..TokenUsage::default()
-        };
-        let cost_usd = self
-            .price(&unreported)
-            .map(|extra| self.cost_usd.unwrap_or(0.0) + extra);
-        (Some(resolved), cost_usd)
-    }
-
-    fn price(&self, usage: &TokenUsage) -> Option<f64> {
-        estimate_cost_with_pricing(self.pricing, self.provider_kind, &self.model_id, usage)
-    }
-}
-
 /// Resolves token usage for a cancelled stream turn.
 ///
 /// Prefers provider-reported usage when output tokens were already reported;
@@ -469,11 +452,22 @@ pub(super) fn resolve_cancelled_usage(
     provider_usage: Option<TokenUsage>,
     assistant_msg: &Message,
 ) -> Option<TokenUsage> {
-    let est_content = shale_core::estimate_tokens(&assistant_msg.content) as u64;
-    let est_reasoning = assistant_msg
-        .reasoning
-        .as_deref()
-        .map_or(0, |r| shale_core::estimate_tokens(r) as u64);
+    resolve_partial_usage(
+        provider_usage,
+        &assistant_msg.content,
+        assistant_msg.reasoning.as_deref(),
+    )
+}
+
+/// Text-based core of [`resolve_cancelled_usage`], shared with Arena columns,
+/// which are not [`Message`]s.
+pub(super) fn resolve_partial_usage(
+    provider_usage: Option<TokenUsage>,
+    content: &str,
+    reasoning: Option<&str>,
+) -> Option<TokenUsage> {
+    let est_content = shale_core::estimate_tokens(content) as u64;
+    let est_reasoning = reasoning.map_or(0, |r| shale_core::estimate_tokens(r) as u64);
     let est_output = est_content.saturating_add(est_reasoning);
 
     match provider_usage {
@@ -500,7 +494,7 @@ pub(super) fn resolve_cancelled_usage(
 pub(super) async fn finalize_cancelled(
     state: &Arc<EngineState>,
     assistant_msg: &mut Message,
-    spend: &TurnSpend,
+    usage: Option<TokenUsage>,
     first_token_ms: Option<u64>,
     started: Instant,
     suppress_events: &AtomicBool,
@@ -512,7 +506,7 @@ pub(super) async fn finalize_cancelled(
         return;
     }
 
-    let (resolved_usage, resolved_cost) = spend.resolve_cancelled(assistant_msg);
+    let resolved_usage = resolve_cancelled_usage(usage, assistant_msg);
     let out_tokens = resolved_usage.map_or(0, |u| u.output_tokens);
     let total_ms = started.elapsed().as_millis() as u64;
     let latency = if first_token_ms.is_some() || out_tokens > 0 {
@@ -526,7 +520,6 @@ pub(super) async fn finalize_cancelled(
     };
     assistant_msg.status = MessageStatus::Cancelled;
     assistant_msg.usage = resolved_usage;
-    assistant_msg.cost_usd = resolved_cost;
     assistant_msg.latency = latency;
 
     {
@@ -563,8 +556,8 @@ pub(super) async fn finalize_cancelled(
             conversation_id,
             message_id,
             usage: resolved_usage,
-            cost_usd: resolved_cost,
             latency,
+            pricing: assistant_msg.pricing,
             status: MessageStatus::Cancelled,
         },
     );
@@ -626,4 +619,13 @@ pub(super) async fn persist_and_emit_stream_error(
             error,
         },
     )
+}
+
+pub(super) fn combine_usage(a: Option<TokenUsage>, b: Option<TokenUsage>) -> Option<TokenUsage> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x + y),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
 }

@@ -76,8 +76,8 @@ fn compute_cost_summary_aggregates_per_model_and_handles_local_and_cached() {
         attachments: Vec::new(),
         tool_calls: Vec::new(),
         usage: None,
-        cost_usd: None,
         latency: None,
+        pricing: None,
         created_at: Utc::now(),
         status: MessageStatus::Complete,
     });
@@ -109,6 +109,98 @@ fn compute_cost_summary_aggregates_per_model_and_handles_local_and_cached() {
         estimate_cost_for_model(ProviderKind::Anthropic, "claude-opus-4-20250514", &u_claude)
             .unwrap();
     assert!((summary.total_cost_usd - (expected_gpt + expected_claude)).abs() < 1e-9);
+}
+
+/// Issue #568: chat replies of a local OpenAI-compatible server cost $0, whatever the model is
+/// called. The price is stored with the reply.
+#[test]
+fn compute_cost_summary_uses_the_price_stored_with_a_reply() {
+    use shale_core::{ModelPricing, ReplyPricing};
+
+    let store = mem_store();
+    let conv = Conversation::new("Local runtimes");
+    store.create_conversation(&conv).unwrap();
+    let reply = |pricing| {
+        let mut message = Message::assistant(
+            conv.id,
+            None,
+            ProviderKind::OpenAiCompatible,
+            "DeepSeek-R1-Distill-Qwen-7B",
+            "reply",
+            MessageStatus::Complete,
+        );
+        message.usage = Some(TokenUsage {
+            input_tokens: 1_000_000,
+            ..TokenUsage::default()
+        });
+        message.pricing = pricing;
+        message
+    };
+    let totals = || {
+        let summary = store.compute_cost_summary().unwrap();
+        (
+            summary.total_requests,
+            summary.unpriced_requests,
+            summary.total_cost_usd,
+        )
+    };
+
+    let mut free = reply(Some(ReplyPricing::Rates(ModelPricing::free())));
+    store.insert_message(&free).unwrap();
+    assert_eq!(store.get_message(free.id).unwrap().pricing, free.pricing);
+    assert_eq!(totals(), (1, 0, 0.0));
+
+    store
+        .insert_message(&reply(Some(ReplyPricing::Unknown)))
+        .unwrap();
+    assert_eq!(totals(), (2, 1, 0.0));
+
+    let own_price = ReplyPricing::Rates(ModelPricing::new(3.0, 0.0));
+    store.insert_message(&reply(Some(own_price))).unwrap();
+    assert_eq!(totals(), (3, 1, 3.0));
+
+    // The price is usually known only when the reply is finished.
+    free.pricing = Some(own_price);
+    store.update_message(&free).unwrap();
+    assert_eq!(totals(), (3, 1, 6.0));
+
+    let (_, removed) = store.delete_conversation_returning_usage(conv.id).unwrap();
+    let mut prices: Vec<_> = removed.into_iter().map(|entry| entry.4).collect();
+    prices.sort_by_key(|price| *price == Some(ReplyPricing::Unknown));
+    assert_eq!(
+        prices,
+        [
+            Some(own_price),
+            Some(own_price),
+            Some(ReplyPricing::Unknown)
+        ]
+    );
+}
+
+#[test]
+fn cost_summary_prices_openrouter_free_variants_at_zero() {
+    let store = mem_store();
+    let conv = Conversation::new("OpenRouter free variant");
+    store.create_conversation(&conv).unwrap();
+    let mut reply = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::OpenRouter,
+        "deepseek/deepseek-r1:free",
+        "free reply",
+        MessageStatus::Complete,
+    );
+    reply.usage = Some(TokenUsage {
+        input_tokens: 1_000_000,
+        output_tokens: 1_000_000,
+        ..Default::default()
+    });
+    store.insert_messages(&[reply]).unwrap();
+
+    let summary = store.compute_cost_summary().unwrap();
+    assert_eq!(summary.total_requests, 1);
+    assert_eq!(summary.unpriced_requests, 0);
+    assert_eq!(summary.total_cost_usd, 0.0);
 }
 
 #[test]
@@ -624,8 +716,8 @@ fn load_tree_call_count_and_fast_path_message_decoding() {
         attachments: Vec::new(),
         tool_calls: Vec::new(),
         usage: None,
-        cost_usd: None,
         latency: None,
+        pricing: None,
         created_at: chrono::Utc::now(),
         status: MessageStatus::Complete,
     };
@@ -702,8 +794,8 @@ fn load_tree_call_count_and_fast_path_message_decoding() {
         attachments: Vec::new(),
         tool_calls: Vec::new(),
         usage: None,
-        cost_usd: None,
         latency: None,
+        pricing: None,
         created_at: chrono::Utc::now(),
         status: MessageStatus::Complete,
     };
@@ -727,81 +819,60 @@ fn load_tree_call_count_and_fast_path_message_decoding() {
     assert_eq!(store.load_tree_call_count(), 2);
 }
 
-/// Issue #517: a cost recorded with a live price must survive storage and win
-/// over the built-in price table, while rows without one are still estimated.
+/// Gemini 3.8 Flash doubles in price on 2027-01-01. Usage must be costed at the rates of
+/// its own date, whenever the summary is computed, and not from one summed group.
 #[test]
-fn recorded_message_cost_is_stored_and_preferred_in_cost_summary() {
+fn compute_cost_summary_prices_usage_at_the_rates_of_its_own_date() {
     let store = mem_store();
-    let conv = Conversation::new("Live pricing");
+    let conv = Conversation::new("Price change");
     store.create_conversation(&conv).unwrap();
+
+    let change = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
     let usage = TokenUsage {
         input_tokens: 1_000_000,
+        output_tokens: 1_000_000,
         ..TokenUsage::default()
     };
-    let turn = |model: &str, cost_usd: Option<f64>| {
-        let mut m = Message::assistant(
+    for created_at in [
+        change - Duration::days(1),
+        change - Duration::microseconds(1),
+        change,
+    ] {
+        let mut msg = Message::assistant(
             conv.id,
             None,
-            ProviderKind::OpenRouter,
-            model,
-            "answer",
+            ProviderKind::Google,
+            "gemini-3.8-flash",
+            "reply",
             MessageStatus::Complete,
         );
-        m.usage = Some(usage);
-        m.cost_usd = cost_usd;
-        m
-    };
-    // `acme/live-only-1` has no built-in price; `openai/gpt-4o` has one.
-    let live_only = turn("acme/live-only-1", Some(2.0));
-    let live_only_unpriced = turn("acme/live-only-1", None);
-    let invalid = turn("acme/live-only-1", Some(-1.0));
-    let mut repriced = turn("openai/gpt-4o", None);
-    let legacy = turn("openai/gpt-4o", None);
-    store
-        .insert_messages(&[
-            live_only.clone(),
-            live_only_unpriced,
-            invalid.clone(),
-            repriced.clone(),
-            legacy,
-        ])
-        .unwrap();
-    repriced.cost_usd = Some(9.0);
-    store.update_message(&repriced).unwrap();
-
-    // Compare the cost only: the store keeps `created_at` in microseconds, while
-    // `Utc::now()` has nanoseconds on Linux.
-    assert_eq!(store.get_message(live_only.id).unwrap().cost_usd, Some(2.0));
-    assert_eq!(store.get_message(repriced.id).unwrap().cost_usd, Some(9.0));
-    assert_eq!(store.get_message(invalid.id).unwrap().cost_usd, None);
-
-    let table_price =
-        estimate_cost_for_model(ProviderKind::OpenRouter, "openai/gpt-4o", &usage).unwrap();
-    for summary in [
-        store.compute_cost_summary().unwrap(),
-        store
-            .compute_cost_summary_for_period(shale_core::CostPeriod::Last30Days, Utc::now())
-            .unwrap(),
-    ] {
-        let row = |model: &str| {
-            summary
-                .by_model
-                .iter()
-                .find(|r| r.model_id == model)
-                .unwrap()
-        };
-        let live = row("acme/live-only-1");
-        assert_eq!((live.request_count, live.unpriced_requests), (3, 2));
-        assert_eq!(live.usage.input_tokens, 3_000_000);
-        assert!((live.cost_usd - 2.0).abs() < 1e-9);
-        let gpt = row("openai/gpt-4o");
-        assert_eq!((gpt.request_count, gpt.unpriced_requests), (2, 0));
-        assert!((gpt.cost_usd - (9.0 + table_price)).abs() < 1e-9);
+        msg.created_at = created_at;
+        msg.usage = Some(usage);
+        store.insert_message(&msg).unwrap();
     }
 
-    // New usage invalidates the cost that was computed from the old usage.
-    store
-        .update_message_usage(live_only.id, Some(&usage))
-        .unwrap();
-    assert_eq!(store.get_message(live_only.id).unwrap().cost_usd, None);
+    // Two requests at $0.75 + $3.75 and one at $1.50 + $7.50, still one row per model.
+    let summary = store.compute_cost_summary().unwrap();
+    assert_eq!(summary.by_model.len(), 1);
+    assert_eq!(summary.total_requests, 3);
+    assert!((summary.total_cost_usd - 18.00).abs() < 1e-9);
+
+    let since_change = store.compute_cost_summary_since(Some(change)).unwrap();
+    assert_eq!(since_change.total_requests, 1);
+    assert!((since_change.total_cost_usd - 9.00).abs() < 1e-9);
+
+    // An Arena column without a recorded cost uses the date of its session.
+    for (created_at, expected_total) in [(change - Duration::days(1), 22.50), (change, 31.50)] {
+        let mut column = ArenaColumn::new(
+            ProviderKind::Google,
+            "gemini-3.8-flash",
+            ModelParams::default(),
+        );
+        column.usage = Some(usage);
+        let mut session = ArenaSession::new("Compare", vec![column]).unwrap();
+        session.created_at = created_at;
+        store.save_arena_session(&session).unwrap();
+        let total = store.compute_cost_summary().unwrap().total_cost_usd;
+        assert!((total - expected_total).abs() < 1e-9, "got {total}");
+    }
 }

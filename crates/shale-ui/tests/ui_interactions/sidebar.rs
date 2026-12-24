@@ -485,8 +485,8 @@ fn virtualized_sidebar_and_inspector_caches_avoid_rebuilds_during_streaming(
                         reasoning_tokens: 0,
                         ..shale_core::TokenUsage::default()
                     }),
-                    cost_usd: None,
                     latency: None,
+                    pricing: None,
                     status: MessageStatus::Complete,
                 },
                 window,
@@ -826,4 +826,163 @@ fn settings_monthly_budget_update_immediately_updates_sidebar_spend_bar_and_guar
         )),
         "saving monthly budget must emit AppCommand::UpdateMonthlyBudget"
     );
+}
+
+#[gpui_kit::test]
+fn sidebar_search_without_matches_shows_empty_state_and_clear_restores_list(
+    cx: &mut TestAppContext,
+) {
+    // The showcase state has folders, whose rows stay listed while filtering, so this also
+    // covers the case where the list is not literally empty.
+    let state = demo_showcase_state();
+    assert!(!state.folders.is_empty());
+    let folder_id = state.folders[0].id;
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("sidebar-no-matches").is_none());
+        assert!(window.try_find("sidebar-empty-state").is_none());
+        let all_visible = view.read(cx).state().visible_sidebar_conversation_ids();
+
+        let search_input = view.read(cx).sidebar_search_input().clone();
+        search_input.update(cx, |input, cx| input.set_value("zzqx", window, cx));
+        window.render_frame(cx);
+        let label = window
+            .find("sidebar-no-matches")
+            .label()
+            .expect("no-match state is labeled")
+            .to_owned();
+        assert!(
+            label.contains("No conversations match \u{201c}zzqx\u{201d}"),
+            "{label}"
+        );
+        assert!(label.contains("Search conversations"), "{label}");
+        assert!(window.try_find("sidebar-empty-state").is_none());
+
+        // A very long query is clamped, so it cannot push the Clear action out of reach.
+        search_input.update(cx, |input, cx| {
+            input.set_value("zzqx ".repeat(200), window, cx);
+        });
+        window.render_frame(cx);
+        let height = window.find("sidebar-no-matches").bounds().size.height;
+        assert!(height < px(240.), "unclamped empty state: {height:?}");
+
+        window.click("sidebar-clear-search", cx);
+        window.render_frame(cx);
+        assert_eq!(search_input.read(cx).value().as_ref(), "");
+        assert!(search_input.read(cx).focus_handle(cx).is_focused(window));
+        assert!(window.try_find("sidebar-no-matches").is_none());
+        assert_eq!(
+            view.read(cx).state().visible_sidebar_conversation_ids(),
+            all_visible
+        );
+
+        // A match inside a collapsed folder has no row, but the folder shows its count, so
+        // claiming that nothing matches would be wrong.
+        view.update(cx, |view, _| {
+            let state = view.state_mut();
+            state.conversations[0].title = "zzqx in a folder".into();
+            state.conversations[0].pinned = false;
+            state.conversations[0].folder_id = Some(folder_id);
+            state.collapsed_folders.insert(folder_id);
+            state.bump_sidebar_generation();
+        });
+        search_input.update(cx, |input, cx| input.set_value("zzqx", window, cx));
+        window.render_frame(cx);
+        assert!(
+            view.read(cx)
+                .state()
+                .visible_sidebar_conversation_ids()
+                .is_empty()
+        );
+        assert!(window.try_find("sidebar-no-matches").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn sidebar_shows_first_run_hint_only_after_an_empty_profile_has_loaded(cx: &mut TestAppContext) {
+    let (handle, view, _commands) = mount_window(cx, shale_ui::ShaleUiState::default());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        // Before the engine reports the stored conversations the profile is not known to be empty.
+        window.render_frame(cx);
+        assert!(window.try_find("sidebar-empty-state").is_none());
+
+        view.update(cx, |view, cx| {
+            view.apply_core_event(
+                CoreEvent::ConversationsLoaded {
+                    conversations: Vec::new(),
+                    folders: Vec::new(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let label = window
+            .find("sidebar-empty-state")
+            .label()
+            .expect("first-run hint is labeled")
+            .to_owned();
+        assert!(label.contains("No conversations yet"), "{label}");
+        assert!(window.try_find("sidebar-clear-search").is_none());
+
+        let conversation = Conversation::new("First chat");
+        view.update(cx, |view, cx| {
+            view.apply_core_event(
+                CoreEvent::ConversationSummaryUpdated {
+                    summary: shale_core::ConversationSummary {
+                        id: conversation.id,
+                        title: conversation.title,
+                        folder_id: None,
+                        pinned: false,
+                        preset_id: None,
+                        created_at: conversation.created_at,
+                        updated_at: conversation.updated_at,
+                        message_count: 0,
+                        preview: None,
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("sidebar-empty-state").is_none());
+        assert!(window.try_find("sidebar-thread-0").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn sidebar_empty_state_does_not_rewrap_while_the_sidebar_animates_open(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.conversations_loaded = true;
+    state.sidebar_collapsed = true;
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("toggle-sidebar", cx);
+        window.render_frame(cx);
+        let animating_width = window.find("shale-sidebar").bounds().size.width;
+        assert!(
+            animating_width < px(shale_ui::motion::SIDEBAR_EXPANDED_WIDTH / 2.),
+            "sidebar must still be opening: {animating_width:?}"
+        );
+        let animating = window.find("sidebar-empty-state").bounds().size;
+
+        // Reduced motion snaps the sidebar to its resting width.
+        view.update(cx, |view, cx| view.set_reduced_motion(true, cx));
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("shale-sidebar").bounds().size.width,
+            px(shale_ui::motion::SIDEBAR_EXPANDED_WIDTH)
+        );
+        let resting = window.find("sidebar-empty-state").bounds().size;
+        assert_eq!(animating, resting);
+    })
+    .unwrap();
 }
