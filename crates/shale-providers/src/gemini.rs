@@ -20,7 +20,9 @@ use shale_core::provider::{
 use shale_core::tree::{Message, Role};
 use tokio_util::sync::CancellationToken;
 
-use crate::catalog::{gemini_fallback_catalog, gemini_max_output, gemini_supports_thinking};
+use crate::catalog::{
+    gemini_fallback_catalog, gemini_max_output, gemini_supports_thinking, is_gemini_3_or_newer,
+};
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, SYNTHETIC_CALL_PREFIX, args_object,
     assistant_has_payload, assistant_replay_rounds, attachment_text, bare_model, call_id,
@@ -269,10 +271,6 @@ enum ThinkingMode {
     Disabled,
 }
 
-fn is_gemini_3(model: &str) -> bool {
-    bare_model(model).starts_with("gemini-3")
-}
-
 fn thinking_budget_for_model(model: &str, effort: ReasoningEffort) -> u32 {
     let target: u32 = match effort {
         ReasoningEffort::Low => 1_024,
@@ -309,7 +307,7 @@ fn serialize_contents(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
         turns.push(Turn { role, parts });
     };
 
-    let requires_sig = is_gemini_3(&req.model);
+    let requires_sig = is_gemini_3_or_newer(&req.model);
 
     for msg in &req.messages {
         match msg.role {
@@ -335,7 +333,7 @@ fn serialize_contents(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
                         .is_some_and(|s| !s.is_empty())
                     });
 
-                    // Gemini 3 rejects replayed functionCall turns that lack a thoughtSignature.
+                    // Gemini 3 and newer reject replayed functionCall turns without a thoughtSignature.
                     // Keep any assistant prose in its `"model"` turn and isolate untrusted
                     // tool outputs in a `"user"` turn with explicit XML-escaped boundaries
                     // and a non-instruction marker so tool output cannot hijack the prompt.
@@ -965,7 +963,7 @@ impl LlmProvider for GeminiProvider {
             secret: self.api_key.as_ref(),
         };
 
-        let mut mode = if is_gemini_3(&req.model) {
+        let mut mode = if is_gemini_3_or_newer(&req.model) {
             ThinkingMode::Level
         } else {
             ThinkingMode::Budget
@@ -987,6 +985,7 @@ impl LlmProvider for GeminiProvider {
                 },
                 &ctx,
                 &cancel,
+                Some(req.response_header_timeout),
             )
             .await
             {
@@ -1401,8 +1400,15 @@ impl SseDecoder for GeminiSseDecoder {
                 match reason.as_str() {
                     "STOP" => self.finish_reason = Some(FinishReason::Stop),
                     "MAX_TOKENS" => self.finish_reason = Some(FinishReason::Length),
-                    "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" => {
-                        self.finish_reason = Some(FinishReason::ContentFilter);
+                    "SAFETY"
+                    | "RECITATION"
+                    | "BLOCKLIST"
+                    | "PROHIBITED_CONTENT"
+                    | "SPII"
+                    | "IMAGE_SAFETY"
+                    | "IMAGE_PROHIBITED_CONTENT"
+                    | "IMAGE_RECITATION" => {
+                        self.finish_reason = Some(FinishReason::ContentFilter(reason));
                     }
                     "MALFORMED_FUNCTION_CALL" => {
                         return Err(ProviderError::Protocol(
@@ -1437,6 +1443,34 @@ impl SseDecoder for GeminiSseDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finish_part_names_the_gemini_stop_reason() {
+        let cases = [
+            ("STOP", FinishReason::Stop),
+            ("SAFETY", FinishReason::ContentFilter("SAFETY".into())),
+            (
+                "IMAGE_SAFETY",
+                FinishReason::ContentFilter("IMAGE_SAFETY".into()),
+            ),
+            (
+                "UNEXPECTED_TOOL_CALL",
+                FinishReason::Other("UNEXPECTED_TOOL_CALL".into()),
+            ),
+        ];
+        for (reason, expected) in cases {
+            let mut decoder = GeminiSseDecoder::new(None);
+            let mut out = VecDeque::new();
+            let event = SseEvent {
+                event: None,
+                data: json!({"candidates": [{"finishReason": reason}]}).to_string(),
+                id: None,
+            };
+            decoder.on_event(event, &mut out).unwrap();
+            decoder.on_eof(&mut out).unwrap();
+            assert_eq!(out, [StreamPart::Finish(expected)]);
+        }
+    }
 
     #[test]
     fn sanitizes_openapi_schema() {

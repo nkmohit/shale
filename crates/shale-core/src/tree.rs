@@ -5,6 +5,7 @@
 //! branch without destroying earlier branches; activating a known node is
 //! `O(depth)` and switching by sibling offset is `O(siblings + depth)`.
 
+use std::borrow::Cow;
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -185,7 +186,7 @@ impl fmt::Debug for Attachment {
 /// `{"status":"<name>"}`, which is the shape already written for pending,
 /// streaming, complete, and cancelled rows, so those rows load without a
 /// migration. `Error` is `{"status":"error","message":"<text>"}` and
-/// `EndedEarly` is `{"status":"ended_early","message":{"reason":"<name>"}}`.
+/// `EndedEarly` is `{"status":"ended_early","message":{"reason":"<name>",...}}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", content = "message", rename_all = "snake_case")]
 pub enum MessageStatus {
@@ -195,29 +196,44 @@ pub enum MessageStatus {
     /// Stopped by the user, or interrupted by an app exit.
     Cancelled,
     /// The provider ended the reply before the model was done. The text so far
-    /// is valid but incomplete.
+    /// is valid but incomplete, and may be empty.
     EndedEarly(StopReason),
     Error(String),
 }
 
 /// Why a provider ended a reply before the model was done.
 ///
-/// Tagged by name inside an object, so a reason that needs details (such as
-/// the provider's own wording) can be added as a struct variant without
-/// changing the stored form of the others.
+/// Tagged by name inside an object, so each reason can carry its own details
+/// without changing the stored form of the others.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum StopReason {
     /// The reply reached the maximum number of output tokens.
     OutputLimit,
+    /// A safety filter blocked the reply, or the model refused to go on.
+    ContentFilter {
+        /// The provider's own wording, such as `SAFETY` or `refusal`.
+        provider_reason: String,
+    },
+    /// Any other reason that is not a natural end of the reply.
+    Other {
+        /// The provider's own wording, such as `LANGUAGE`.
+        provider_reason: String,
+    },
 }
 
 impl StopReason {
     /// Short sentence shown under the reply and in exports.
     #[must_use]
-    pub const fn notice(&self) -> &'static str {
+    pub fn notice(&self) -> Cow<'static, str> {
         match self {
-            Self::OutputLimit => "Stopped: output limit reached",
+            Self::OutputLimit => "Stopped: output limit reached".into(),
+            Self::ContentFilter { provider_reason } => {
+                format!("Stopped by the provider's safety filter ({provider_reason})").into()
+            }
+            Self::Other { provider_reason } => {
+                format!("Stopped early by the provider ({provider_reason})").into()
+            }
         }
     }
 
@@ -226,6 +242,7 @@ impl StopReason {
     pub const fn can_continue(&self) -> bool {
         match self {
             Self::OutputLimit => true,
+            Self::ContentFilter { .. } | Self::Other { .. } => false,
         }
     }
 }

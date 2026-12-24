@@ -4,8 +4,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use shale_core::{
     Attachment, AutoTitleMode, Conversation, ConversationId, ConversationTree, CoreEvent,
     FALLBACK_CONVERSATION_TITLE, Message, MessageId, MessageStatus, ModelParams, NotificationLevel,
-    ProviderId, ProviderKind, TokenUsage,
+    ProviderId, ProviderKind, StopReason, TokenUsage,
 };
+use shale_providers::FinishReason;
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
@@ -69,8 +70,9 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         )
         .await;
 
-    let (cached, epoch) = state.take_cached_tree(conversation_id);
+    let (cached, stamp) = state.take_cached_tree(conversation_id);
     let store = Arc::clone(&state.store);
+    let task_state = Arc::clone(state);
     let content_clone = content.clone();
     let model_clone = model_id.clone();
     let auto_title_enabled = state.current_preferences().auto_title_mode != AutoTitleMode::Off
@@ -97,7 +99,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             },
         };
         if !created_conversation {
-            reconcile_tree_in_progress_messages(&store, &mut tree)?;
+            reconcile_tree_in_progress_messages(&task_state, &mut tree)?;
         }
         let effective_parent = if created_conversation {
             None
@@ -167,7 +169,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
 
     state.clear_conversation_deleted(conversation_id);
     let conv = tree.conversation().clone();
-    state.cache_tree_if_fresh(tree, epoch);
+    state.cache_loaded_tree_if_fresh(tree, stamp);
     state.emit(CoreEvent::MessageAdded {
         conversation_id,
         message: Box::new(user_msg),
@@ -221,8 +223,9 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
         )
         .await;
 
-    let (cached, epoch) = state.take_cached_tree(conversation_id);
+    let (cached, stamp) = state.take_cached_tree(conversation_id);
     let store = Arc::clone(&state.store);
+    let task_state = Arc::clone(state);
     let model_clone = model_id.clone();
 
     let prep = tokio::task::spawn_blocking(move || {
@@ -230,7 +233,7 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
             Some(tree) => tree,
             None => store.load_tree(conversation_id)?,
         };
-        reconcile_tree_in_progress_messages(&store, &mut tree)?;
+        reconcile_tree_in_progress_messages(&task_state, &mut tree)?;
         let branched_id = tree.edit_and_branch(target_message_id, new_content, attachments)?;
         let branched_msg = tree.get(branched_id).cloned().ok_or_else(|| {
             shale_store::StoreError::from(shale_core::CoreError::MessageNotFound(branched_id))
@@ -271,7 +274,7 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
         }
     };
 
-    state.cache_tree_if_fresh(tree.clone(), epoch);
+    state.cache_loaded_tree_if_fresh(tree.clone(), stamp);
     state.emit(CoreEvent::ConversationUpdated {
         conversation: tree.conversation().clone(),
     });
@@ -314,8 +317,9 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
         )
         .await;
 
-    let (cached, epoch) = state.take_cached_tree(conversation_id);
+    let (cached, stamp) = state.take_cached_tree(conversation_id);
     let store = Arc::clone(&state.store);
+    let task_state = Arc::clone(state);
     let model_clone = model_id.clone();
 
     let prep = tokio::task::spawn_blocking(move || {
@@ -323,7 +327,7 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
             Some(tree) => tree,
             None => store.load_tree(conversation_id)?,
         };
-        reconcile_tree_in_progress_messages(&store, &mut tree)?;
+        reconcile_tree_in_progress_messages(&task_state, &mut tree)?;
         let target = tree.get(assistant_message_id).ok_or_else(|| {
             shale_store::StoreError::from(shale_core::CoreError::MessageNotFound(
                 assistant_message_id,
@@ -368,7 +372,7 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
         }
     };
 
-    state.cache_tree_if_fresh(tree.clone(), epoch);
+    state.cache_loaded_tree_if_fresh(tree.clone(), stamp);
     state.emit(CoreEvent::ConversationUpdated {
         conversation: tree.conversation().clone(),
     });
@@ -588,6 +592,23 @@ pub(super) async fn persist_and_emit_stream_error(
         state.notify(NotificationLevel::Error, "Continue Failed", error);
     }
     emitted
+}
+
+/// Final status of a reply whose stream ended without an error, a user stop, or
+/// pending tool calls.
+pub(super) fn status_for_finish(finish: Option<&FinishReason>) -> MessageStatus {
+    match finish {
+        Some(FinishReason::ContentFilter(reason)) => {
+            MessageStatus::EndedEarly(StopReason::ContentFilter {
+                provider_reason: reason.clone(),
+            })
+        }
+        Some(FinishReason::Other(reason)) => MessageStatus::EndedEarly(StopReason::Other {
+            provider_reason: reason.clone(),
+        }),
+        Some(FinishReason::Length) => MessageStatus::EndedEarly(StopReason::OutputLimit),
+        Some(FinishReason::Stop | FinishReason::ToolCalls) | None => MessageStatus::Complete,
+    }
 }
 
 pub(super) fn combine_usage(a: Option<TokenUsage>, b: Option<TokenUsage>) -> Option<TokenUsage> {

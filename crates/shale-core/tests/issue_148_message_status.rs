@@ -11,6 +11,12 @@ fn every_message_status_variant_round_trips_through_json() {
         MessageStatus::Complete,
         MessageStatus::Cancelled,
         MessageStatus::EndedEarly(StopReason::OutputLimit),
+        MessageStatus::EndedEarly(StopReason::ContentFilter {
+            provider_reason: "SAFETY".into(),
+        }),
+        MessageStatus::EndedEarly(StopReason::Other {
+            provider_reason: "LANGUAGE".into(),
+        }),
         MessageStatus::Error("authentication failed: Anthropic: API key is not configured".into()),
         MessageStatus::Error(String::new()),
         MessageStatus::Error("say \"hi\"\nline".into()),
@@ -31,6 +37,16 @@ fn every_message_status_variant_round_trips_through_json() {
     assert_eq!(
         serde_json::to_value(MessageStatus::EndedEarly(StopReason::OutputLimit)).unwrap(),
         serde_json::json!({"status": "ended_early", "message": {"reason": "output_limit"}})
+    );
+    assert_eq!(
+        serde_json::to_value(MessageStatus::EndedEarly(StopReason::ContentFilter {
+            provider_reason: "SAFETY".into(),
+        }))
+        .unwrap(),
+        serde_json::json!({
+            "status": "ended_early",
+            "message": {"reason": "content_filter", "provider_reason": "SAFETY"}
+        })
     );
     for (status, name) in [
         (MessageStatus::Pending, "pending"),
