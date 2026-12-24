@@ -1531,6 +1531,10 @@ mod tests {
         fn count_writes(folder: &std::path::Path, writes: &mut Vec<(String, usize)>) {
             for entry in std::fs::read_dir(folder).expect("source folder") {
                 let path = entry.expect("source file").path();
+                // `tests.rs` and the files below `tests/` hold no code of the app.
+                if path.file_stem().is_some_and(|stem| stem == "tests") {
+                    continue;
+                }
                 if path.is_dir() {
                     count_writes(&path, writes);
                 } else if path.extension().is_some_and(|e| e == "rs") {
