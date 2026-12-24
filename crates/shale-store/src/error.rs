@@ -1,5 +1,7 @@
 //! Typed errors for the storage layer.
 
+use std::path::PathBuf;
+
 use thiserror::Error;
 
 /// Storage layer errors.
@@ -38,6 +40,15 @@ pub enum StoreError {
     #[error("database schema version {found} is newer than supported version {supported}")]
     SchemaTooNew { found: i64, supported: i64 },
 
+    /// It is unknown whether a database exists at `location`, so no new one was
+    /// created that would hide it.
+    #[error("cannot tell whether a database exists at {location}: {reason}")]
+    DatabaseUnreachable { location: String, reason: String },
+
+    /// Another process is moving or opening the default database.
+    #[error("another Shale is still preparing the database at {}", target.display())]
+    DatabaseMoveInProgress { target: PathBuf },
+
     /// An import source could not be read or parsed.
     #[error("import error: {0}")]
     Import(String),
@@ -46,7 +57,8 @@ pub enum StoreError {
     #[error("sync: {0}")]
     Sync(#[from] crate::sync::SyncError),
 
-    /// The internal connection lock was poisoned by a panicking thread.
+    /// A thread panicked while using the connection and its transaction could not
+    /// be rolled back.
     #[error("database connection lock poisoned")]
     LockPoisoned,
 }

@@ -3,16 +3,17 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use shale_core::SecretStore;
 
 use crate::error::{StoreError, StoreResult};
 use crate::migrations;
+use crate::profile::{ProfileStorage, profile_storage};
 
 /// SQLite sidecar suffixes that may exist alongside the main database file.
-const SQLITE_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+pub(crate) const SQLITE_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
 
 /// Returns the platform-specific `O_NOFOLLOW` open flag on Unix targets so
 /// `OpenOptionsExt::custom_flags` rejects trailing symlinks atomically in the
@@ -71,13 +72,13 @@ pub(crate) const fn o_nofollow_flag() -> i32 {
     }
 }
 
-fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
     let mut os = db_path.as_os_str().to_os_string();
     os.push(suffix);
     PathBuf::from(os)
 }
 
-fn reject_symlink_or_non_file(path: &Path) -> StoreResult<()> {
+pub(crate) fn reject_symlink_or_non_file(path: &Path) -> StoreResult<()> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(StoreError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -93,7 +94,20 @@ fn reject_symlink_or_non_file(path: &Path) -> StoreResult<()> {
     }
 }
 
-fn ensure_private_dir(dir: &Path) -> StoreResult<()> {
+/// Whether `dir` is Shale's own data directory, the parent of
+/// [`default_db_path`], rather than a directory chosen with `--db`.
+#[cfg(unix)]
+fn is_app_data_dir(dir: &Path) -> bool {
+    default_db_path().is_some_and(|default_path| default_path.parent() == Some(dir))
+}
+
+/// Ensures the database directory `dir` exists and is not a symlink.
+///
+/// On Unix, a directory created here and Shale's own data directory are made
+/// owner-only (`0o700`). Any other existing directory belongs to the user (for
+/// example `$HOME` or a group-shared folder), so its mode is left alone and the
+/// `0o600` mode of the database files keeps their contents private.
+pub(crate) fn ensure_private_dir(dir: &Path) -> StoreResult<()> {
     match std::fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -116,7 +130,7 @@ fn ensure_private_dir(dir: &Path) -> StoreResult<()> {
                 use std::os::unix::fs::PermissionsExt;
                 let mode = meta.permissions().mode();
                 // Do not chmod shared sticky directories such as /tmp.
-                if mode & 0o1000 == 0 && (mode & 0o777) != 0o700 {
+                if mode & 0o1000 == 0 && (mode & 0o777) != 0o700 && is_app_data_dir(dir) {
                     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
                 }
             }
@@ -581,13 +595,36 @@ impl ReadPool {
             match self.conns[idx].try_lock() {
                 Ok(guard) => return Ok(guard),
                 Err(TryLockError::WouldBlock) => continue,
-                Err(TryLockError::Poisoned(_)) => return Err(StoreError::LockPoisoned),
+                Err(TryLockError::Poisoned(poisoned)) => {
+                    return recover_connection(&self.conns[idx], poisoned);
+                }
             }
         }
-        self.conns[start]
-            .lock()
-            .map_err(|_| StoreError::LockPoisoned)
+        lock_connection(&self.conns[start])
     }
+}
+
+fn lock_connection(connection: &Mutex<Connection>) -> StoreResult<MutexGuard<'_, Connection>> {
+    connection
+        .lock()
+        .or_else(|poisoned| recover_connection(connection, poisoned))
+}
+
+/// Makes a connection usable again after a panic while it was locked.
+///
+/// SQLite itself is unaffected by the unwinding; the only state that can be left
+/// behind is an open transaction, which is rolled back. Without this, one panic
+/// would make every later database call fail until restart.
+fn recover_connection<'a>(
+    connection: &'a Mutex<Connection>,
+    poisoned: PoisonError<MutexGuard<'a, Connection>>,
+) -> StoreResult<MutexGuard<'a, Connection>> {
+    let guard = poisoned.into_inner();
+    if !guard.is_autocommit() && guard.execute_batch("ROLLBACK").is_err() {
+        return Err(StoreError::LockPoisoned);
+    }
+    connection.clear_poison();
+    Ok(guard)
 }
 
 /// Setting flag recording that built-in presets were seeded once.
@@ -596,6 +633,17 @@ const SEED_PRESETS_FLAG: &str = "seed.builtin_presets.v1";
 const SEED_PROVIDERS_FLAG: &str = "seed.default_providers.v1";
 /// Setting flag recording that built-in `/` prompt templates were seeded once.
 const SEED_PROMPT_TEMPLATES_FLAG: &str = "seed.prompt_templates.v1";
+/// Setting flag recording that the seeded "Local Private" text was corrected once.
+const LOCAL_PRIVATE_TEXT_FLAG: &str = "seed.local_private_text.v2";
+/// Name under which the built-in local preset ships.
+const LOCAL_PRIVATE_PRESET_NAME: &str = "Local Private";
+/// Setting that holds the saved `AppPreferences`, including the active system prompt.
+const PREFERENCES_SETTING_KEY: &str = "ui.preferences.v1";
+/// "Local Private" text seeded by earlier versions. It promised offline use, which
+/// is wrong while web search is on.
+const OLD_LOCAL_PRIVATE_DESCRIPTION: &str =
+    "100% offline assistant running against a local Ollama model.";
+const OLD_LOCAL_PRIVATE_PROMPT: &str = "You are a fast, private, local assistant running completely offline. Keep answers concise, practical, and directly actionable.";
 
 /// Handle to the local Shale database.
 ///
@@ -646,21 +694,85 @@ impl std::fmt::Debug for Store {
     }
 }
 
-/// Returns the default database location (`<data dir>/shale/shale.db`).
+/// Where an earlier start may have left the default database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormerLocation {
+    /// The platform has a single default location.
+    None,
+    /// The other default location.
+    At(PathBuf),
+    /// Another location exists, but the system did not say where it is, for
+    /// example because `%APPDATA%` is on a server that cannot be reached.
+    Unresolved { location: String },
+}
+
+/// Returns the default database location (`<local data dir>/shale/shale.db`).
+///
+/// On Windows this is `%LOCALAPPDATA%\shale\shale.db`, because `%APPDATA%` can
+/// be redirected to a network share, where WAL mode is unsafe. If the user has a
+/// roaming, mandatory or temporary profile, it is `%APPDATA%\shale\shale.db`
+/// instead: Windows can delete the local directory of such a profile at
+/// sign-out, which would destroy the only copy of the history.
 ///
 /// Returns `None` when the platform exposes no per-user data directory.
 #[must_use]
 pub fn default_db_path() -> Option<PathBuf> {
-    dirs::data_dir().map(|d| d.join("shale").join("shale.db"))
+    default_database_locations()
+        .ok()
+        .flatten()
+        .map(|(path, _)| path)
+}
+
+/// Returns [`default_db_path`] and the location that another version, or the same
+/// version under another kind of profile, uses by default.
+///
+/// Fails when Windows does not name the directory that should hold the database.
+pub(crate) fn default_database_locations() -> StoreResult<Option<(PathBuf, FormerLocation)>> {
+    let (local, roaming) = (dirs::data_local_dir(), dirs::data_dir());
+    if cfg!(windows) {
+        windows_database_locations(local, roaming, profile_storage()).map(Some)
+    } else {
+        Ok(local.map(|dir| (database_in(&dir), FormerLocation::None)))
+    }
+}
+
+fn database_in(data_dir: &Path) -> PathBuf {
+    data_dir.join("shale").join("shale.db")
+}
+
+fn windows_database_locations(
+    local: Option<PathBuf>,
+    roaming: Option<PathBuf>,
+    profile: ProfileStorage,
+) -> StoreResult<(PathBuf, FormerLocation)> {
+    let local = (local, "%LOCALAPPDATA%");
+    let roaming = (roaming, "%APPDATA%");
+    let ((current, current_name), (former, former_name)) = match profile {
+        ProfileStorage::KeepsLocalFiles => (local, roaming),
+        ProfileStorage::MayDeleteLocalFiles => (roaming, local),
+    };
+    let current = current.ok_or_else(|| StoreError::DatabaseUnreachable {
+        location: format!("{current_name}\\shale\\shale.db"),
+        reason: "Windows did not return this folder".to_owned(),
+    })?;
+    let former = match former {
+        Some(dir) if dir == current => FormerLocation::None,
+        Some(dir) => FormerLocation::At(database_in(&dir)),
+        None => FormerLocation::Unresolved {
+            location: format!("{former_name}\\shale\\shale.db"),
+        },
+    };
+    Ok((database_in(&current), former))
 }
 
 impl Store {
     /// Opens (creating if needed) the database at `path` and migrates it.
     ///
     /// The special path `:memory:` opens a private in-memory database.
-    /// On Unix, parent directories are hardened to `0o700`, the database file
-    /// and any WAL/SHM sidecars are hardened to `0o600`, and symlink targets
-    /// are rejected.
+    /// On Unix, the database file and any WAL/SHM sidecars are hardened to
+    /// `0o600`, and symlink targets are rejected. The parent directory is
+    /// hardened to `0o700` only when it is created here or is Shale's own data
+    /// directory; the mode of any other existing directory is left unchanged.
     pub fn open(path: impl AsRef<Path>, secrets: Arc<dyn SecretStore>) -> StoreResult<Self> {
         let path = path.as_ref();
         if path.as_os_str() == ":memory:" {
@@ -688,15 +800,17 @@ impl Store {
         Self::init(Connection::open_in_memory()?, secrets, None)
     }
 
-    /// Opens the database at [`default_db_path`].
+    /// Opens the database at [`default_db_path`], first moving one left at the
+    /// other default location (see [`crate::relocate`]).
     pub fn open_default(secrets: Arc<dyn SecretStore>) -> StoreResult<Self> {
-        let path = default_db_path().ok_or_else(|| {
+        let prepared = crate::relocate::prepare_default_database()?.ok_or_else(|| {
             StoreError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "no per-user data directory available on this platform",
             ))
         })?;
-        Self::open(path, secrets)
+        // `prepared` keeps other processes from moving the file until it is open.
+        Self::open(&prepared.database.path, secrets)
     }
 
     fn init(
@@ -781,7 +895,7 @@ impl Store {
     }
 
     fn lock(&self) -> StoreResult<MutexGuard<'_, Connection>> {
-        self.conn.lock().map_err(|_| StoreError::LockPoisoned)
+        lock_connection(&self.conn)
     }
 
     /// Runs `f` with exclusive access to the primary (writer) connection.
@@ -928,8 +1042,58 @@ impl Store {
                 crate::repo::set_setting_tx(tx, SEED_PROMPT_TEMPLATES_FLAG, "1")
             })?;
         }
+        if self.get_setting(LOCAL_PRIVATE_TEXT_FLAG)?.is_none() {
+            self.with_tx(correct_local_private_text)?;
+        }
         Ok(())
     }
+}
+
+/// Replaces the old "Local Private" text in databases seeded by earlier versions.
+/// Text that the user changed is kept.
+fn correct_local_private_text(tx: &rusqlite::Transaction<'_>) -> StoreResult<()> {
+    let current = shale_core::builtin_presets()
+        .into_iter()
+        .find(|preset| preset.name == LOCAL_PRIVATE_PRESET_NAME);
+    if let Some(current) = current {
+        // `CASE` keeps a damaged row from failing the whole update, and with it
+        // the opening of the database.
+        for (field, old, new) in [
+            (
+                "$.description",
+                OLD_LOCAL_PRIVATE_DESCRIPTION,
+                &current.description,
+            ),
+            (
+                "$.system_prompt",
+                OLD_LOCAL_PRIVATE_PROMPT,
+                &current.system_prompt,
+            ),
+        ] {
+            tx.execute(
+                "UPDATE presets SET data_json = json_set(data_json, ?1, ?2)
+                 WHERE id = ?3
+                   AND CASE WHEN json_valid(data_json)
+                       THEN json_extract(data_json, ?1) = ?4 ELSE 0 END",
+                rusqlite::params![field, new, current.id.to_string(), old],
+            )?;
+        }
+        // Choosing a preset copies its prompt into the preferences, and that copy
+        // is what the next message sends.
+        tx.execute(
+            "UPDATE app_settings SET value = json_set(value, ?1, ?2)
+             WHERE key = ?3
+               AND CASE WHEN json_valid(value)
+                   THEN json_extract(value, ?1) = ?4 ELSE 0 END",
+            rusqlite::params![
+                "$.model_params.system_prompt",
+                current.system_prompt,
+                PREFERENCES_SETTING_KEY,
+                OLD_LOCAL_PRIVATE_PROMPT
+            ],
+        )?;
+    }
+    crate::repo::set_setting_tx(tx, LOCAL_PRIVATE_TEXT_FLAG, "1")
 }
 
 #[cfg(test)]
@@ -938,11 +1102,88 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use shale_core::{Conversation, Message, MessageStatus, ProviderKind, TokenUsage};
+    use shale_core::{
+        AppPreferences, Conversation, Message, MessageStatus, ProviderKind, TokenUsage,
+    };
     use tempfile::tempdir;
 
-    use super::{Store, is_name_taken, write_private_temp_sibling};
-    use crate::MemorySecretStore;
+    use super::{
+        FormerLocation, ProfileStorage, Store, database_in, default_database_locations,
+        default_db_path, is_name_taken, profile_storage, windows_database_locations,
+        write_private_temp_sibling,
+    };
+    use crate::{MemorySecretStore, StoreError, StoreResult};
+
+    #[test]
+    fn default_database_locations_follow_the_platform() {
+        let local = dirs::data_local_dir().expect("local data directory");
+        let roaming = dirs::data_dir().expect("data directory");
+        let expected = if cfg!(windows) {
+            assert_ne!(local, roaming);
+            match profile_storage() {
+                ProfileStorage::KeepsLocalFiles => (local, FormerLocation::At(roaming)),
+                ProfileStorage::MayDeleteLocalFiles => (roaming, FormerLocation::At(local)),
+            }
+        } else {
+            assert_eq!(profile_storage(), ProfileStorage::KeepsLocalFiles);
+            (local, FormerLocation::None)
+        };
+        let former = match expected.1 {
+            FormerLocation::At(dir) => FormerLocation::At(database_in(&dir)),
+            other => other,
+        };
+        let current = database_in(&expected.0);
+        assert_eq!(default_db_path(), Some(current.clone()));
+        assert_eq!(
+            default_database_locations().unwrap(),
+            Some((current, former))
+        );
+    }
+
+    #[test]
+    fn windows_default_never_uses_a_folder_that_sign_out_may_delete() {
+        let local = std::path::PathBuf::from("AppData/Local");
+        let roaming = std::path::PathBuf::from("AppData/Roaming");
+        let locations = |local: Option<&std::path::PathBuf>, roaming: Option<&_>, profile| {
+            windows_database_locations(local.cloned(), roaming.cloned(), profile)
+        };
+
+        assert_eq!(
+            locations(
+                Some(&local),
+                Some(&roaming),
+                ProfileStorage::KeepsLocalFiles
+            )
+            .unwrap(),
+            (
+                database_in(&local),
+                FormerLocation::At(database_in(&roaming))
+            )
+        );
+        assert_eq!(
+            locations(
+                Some(&local),
+                Some(&roaming),
+                ProfileStorage::MayDeleteLocalFiles
+            )
+            .unwrap(),
+            (
+                database_in(&roaming),
+                FormerLocation::At(database_in(&local))
+            )
+        );
+
+        // Windows names no folder while its server is unreachable. That is not
+        // the same as having no such folder.
+        let (current, former) =
+            locations(Some(&local), None, ProfileStorage::KeepsLocalFiles).unwrap();
+        assert_eq!(current, database_in(&local));
+        assert!(matches!(former, FormerLocation::Unresolved { .. }));
+        assert!(matches!(
+            locations(Some(&local), None, ProfileStorage::MayDeleteLocalFiles),
+            Err(StoreError::DatabaseUnreachable { .. })
+        ));
+    }
 
     #[test]
     fn access_denied_means_taken_only_if_the_name_exists_491() {
@@ -1031,6 +1272,44 @@ mod tests {
         assert!(dir.path().join("notes (2).md").exists());
         // The original, one placeholder and the temporary file.
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn a_panic_while_using_a_connection_does_not_disable_the_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(
+            dir.path().join("panic.db"),
+            Arc::new(MemorySecretStore::new()),
+        )
+        .expect("open store");
+        store.set_setting("kept", "1").expect("write before panic");
+
+        let write_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.with_conn(|conn| -> StoreResult<()> {
+                conn.execute_batch("BEGIN IMMEDIATE; DELETE FROM app_settings;")?;
+                std::panic::resume_unwind(Box::new("importer bug"));
+            })
+        }));
+        assert!(write_panic.is_err());
+        let read_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.with_read_conn(|_| -> StoreResult<()> {
+                std::panic::resume_unwind(Box::new("reader bug"));
+            })
+        }));
+        assert!(read_panic.is_err());
+
+        assert_eq!(
+            store
+                .get_setting("kept")
+                .expect("read after panic")
+                .as_deref(),
+            Some("1"),
+            "the interrupted transaction must be rolled back"
+        );
+        store.set_setting("later", "2").expect("write after panic");
+        for _ in 0..8 {
+            store.schema_version().expect("every pooled reader works");
+        }
     }
 
     #[test]
@@ -1225,6 +1504,97 @@ mod tests {
         // Delete removes it cleanly.
         assert!(store.delete_prompt_template("/standup").unwrap());
         assert!(store.get_prompt_template("/standup").is_err());
+    }
+
+    #[test]
+    fn local_private_offline_claim_is_corrected_once_and_user_text_is_kept() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("shale.db");
+        let open = || Store::open(&path, Arc::new(MemorySecretStore::new())).unwrap();
+        let builtin = shale_core::builtin_presets()
+            .into_iter()
+            .find(|p| p.name == "Local Private")
+            .unwrap();
+
+        let store = open();
+        let mut old = builtin.clone();
+        old.description = super::OLD_LOCAL_PRIVATE_DESCRIPTION.into();
+        old.system_prompt = "My own prompt".into();
+        store.upsert_preset(&old).unwrap();
+        store
+            .with_tx(|tx| {
+                tx.execute(
+                    "DELETE FROM app_settings WHERE key = ?1",
+                    [super::LOCAL_PRIVATE_TEXT_FLAG],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+
+        let corrected = open().get_preset(builtin.id).unwrap();
+        assert_eq!(corrected.description, builtin.description);
+        assert_eq!(corrected.system_prompt, "My own prompt");
+    }
+
+    #[test]
+    fn local_private_prompt_in_saved_preferences_is_corrected_once_unless_changed() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("shale.db");
+        let open = || Store::open(&path, Arc::new(MemorySecretStore::new())).unwrap();
+        let save_prompt = |store: &Store, prompt: &str| {
+            let mut preferences = AppPreferences::default();
+            preferences.model_params.system_prompt = Some(prompt.to_owned());
+            store
+                .set_setting_json(super::PREFERENCES_SETTING_KEY, &preferences)
+                .unwrap();
+            preferences
+        };
+        let saved = |store: &Store| {
+            store
+                .get_setting_json::<AppPreferences>(super::PREFERENCES_SETTING_KEY)
+                .unwrap()
+                .unwrap()
+        };
+        let old = super::OLD_LOCAL_PRIVATE_PROMPT;
+        let builtin = shale_core::builtin_presets()
+            .into_iter()
+            .find(|p| p.name == super::LOCAL_PRIVATE_PRESET_NAME)
+            .unwrap();
+
+        // Only the exact old text is replaced, and every other preference stays.
+        let edited = format!("{old} Answer in French.");
+        for (before, after) in [
+            (old, builtin.system_prompt.as_str()),
+            (edited.as_str(), edited.as_str()),
+        ] {
+            let store = open();
+            let mut expected = save_prompt(&store, before);
+            store
+                .delete_setting(super::LOCAL_PRIVATE_TEXT_FLAG)
+                .unwrap();
+            drop(store);
+            expected.model_params.system_prompt = Some(after.to_owned());
+            assert_eq!(saved(&open()), expected);
+        }
+
+        // After the one correction, old text that the user puts back is kept.
+        save_prompt(&open(), old);
+        assert_eq!(
+            saved(&open()).model_params.system_prompt.as_deref(),
+            Some(old)
+        );
+
+        // Preferences that cannot be read must not stop the database from opening.
+        let store = open();
+        store
+            .set_setting(super::PREFERENCES_SETTING_KEY, "{broken")
+            .unwrap();
+        store
+            .delete_setting(super::LOCAL_PRIVATE_TEXT_FLAG)
+            .unwrap();
+        drop(store);
+        open();
     }
 
     #[test]

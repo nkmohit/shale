@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use shale_core::{CoreEvent, SecretKey, SyncStatus};
 use shale_store::{StoreError, SyncError, SyncReport};
 
-use super::mcp::reconcile_mcp_always_allow_from_preferences;
 use super::scheduler::LaneKey;
 use super::*;
 
@@ -218,8 +217,10 @@ async fn reload_preferences(state: &Arc<EngineState>) {
             let mut preferences = preferences.unwrap_or_default();
             preferences.sanitize();
             state.set_cached_preferences(&preferences);
-            reconcile_mcp_always_allow_from_preferences(state, &preferences.always_allow_tools);
-            state.emit(CoreEvent::PreferencesLoaded { preferences });
+            // Sync never changes grants, and a withdrawn one may still be on disk.
+            state.emit(CoreEvent::PreferencesLoaded {
+                preferences: state.preferences_with_saved_always_allow(),
+            });
         }
         Ok(Err(err)) => state.report_persistence_error("Failed to reload preferences", err),
         Err(err) => tracing::error!(error = %err, "reload preferences panicked"),
