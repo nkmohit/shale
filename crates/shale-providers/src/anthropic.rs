@@ -74,24 +74,24 @@ fn replays_web_search(req: &ChatRequest) -> bool {
         .any(is_web_search_block)
 }
 
-/// Whether replay state of a tool round holds results of a server-side web search.
+/// Whether `block` brings text into the model's context that Anthropic fetched.
 ///
-/// The state also holds the text and thinking of rounds without a search, and a search
-/// can fail or find nothing. No text from the web reached the model then.
-#[must_use]
-pub fn replay_state_has_web_results(state: &Value) -> bool {
-    state
-        .get(CONTENT_BLOCKS_KEY)
-        .and_then(Value::as_array)
-        .is_some_and(|blocks| {
-            blocks.iter().any(|block| {
-                block.get("type").and_then(Value::as_str) == Some("web_search_tool_result")
-                    && block
-                        .get("content")
-                        .and_then(Value::as_array)
-                        .is_some_and(|results| !results.is_empty())
-            })
-        })
+/// This covers the results of every server tool, not only of web search. A search can
+/// also fail or find nothing. No text from outside reached the model then.
+fn holds_fetched_text(block: &Value) -> bool {
+    let type_of = |value: &Value, suffix: &str| {
+        value
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|name| name.ends_with(suffix))
+    };
+    type_of(block, "_tool_result")
+        && match block.get("content") {
+            Some(Value::Array(results)) => !results.is_empty(),
+            Some(Value::String(text)) => !text.is_empty(),
+            Some(result @ Value::Object(_)) => !type_of(result, "_error"),
+            _ => false,
+        }
 }
 
 /// Client for the Anthropic Messages API.
@@ -819,6 +819,10 @@ impl LlmProvider for AnthropicProvider {
             && anthropic_supports_web_search(model)
     }
 
+    fn reports_native_web_results(&self) -> bool {
+        true
+    }
+
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
         let Ok(headers) = self.build_headers(false) else {
             return Ok(anthropic_fallback_catalog());
@@ -1388,6 +1392,9 @@ impl SseDecoder for AnthropicSseDecoder {
                     .and_then(|o| o.get("type"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                if val.get("content_block").is_some_and(holds_fetched_text) {
+                    out.push_back(StreamPart::WebResults);
+                }
                 let block = match cb_type {
                     "text" => {
                         let initial = cb
@@ -1720,21 +1727,23 @@ mod tests {
     use shale_core::{ConversationId, ModelParams, ProviderConfig};
 
     #[test]
-    fn only_replay_state_with_search_results_counts_as_web_text() {
-        let state = |block: Value| json!({ CONTENT_BLOCKS_KEY: [{"type": "text"}, block] });
-        let result =
-            |content: Value| state(json!({"type": "web_search_tool_result", "content": content}));
-        assert!(replay_state_has_web_results(&result(
-            json!([{"type": "web_search_result"}])
-        )));
-        for without in [
-            state(json!({"type": "tool_use"})),
-            state(json!({"type": "server_tool_use"})),
-            result(json!([])),
-            result(json!({"type": "web_search_tool_result_error"})),
-            json!({}),
+    fn only_server_tool_results_with_content_count_as_fetched_text() {
+        let search = |content: Value| json!({"type": "web_search_tool_result", "content": content});
+        for fetched in [
+            search(json!([{"type": "web_search_result"}])),
+            json!({"type": "web_fetch_tool_result", "content": {"type": "web_fetch_result"}}),
         ] {
-            assert!(!replay_state_has_web_results(&without), "{without}");
+            assert!(holds_fetched_text(&fetched), "{fetched}");
+        }
+        for without in [
+            json!({"type": "text", "text": "web_search_tool_result"}),
+            json!({"type": "tool_use"}),
+            json!({"type": "server_tool_use"}),
+            search(json!([])),
+            search(json!({"type": "web_search_tool_result_error"})),
+            json!({"type": "web_search_tool_result"}),
+        ] {
+            assert!(!holds_fetched_text(&without), "{without}");
         }
     }
 

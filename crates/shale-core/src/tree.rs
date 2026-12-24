@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{CoreError, CoreResult};
 use crate::ids::{AttachmentId, ConversationId, FolderId, MessageId, PresetId};
 use crate::mcp::ToolCallRecord;
-use crate::outside_text::TextOrigin;
+use crate::outside_text::{EXTERNAL_PROMPT_LABEL, TextOrigin};
 use crate::provider::{ProviderKind, ResponseLatency, TokenUsage};
 
 /// Non-cryptographic per-map randomly-seeded hasher for 16-byte UUID keys (`MessageId`).
@@ -872,6 +872,9 @@ impl ConversationTree {
 
     /// Non-destructively edits `target_id` by creating a new sibling branch sharing
     /// the same parent and role, making the new message the active leaf.
+    ///
+    /// The new text is usually a changed copy of the old one, so the marks of text from
+    /// outside stay, also if the edit removes the label of an MCP prompt.
     pub fn edit_and_branch(
         &mut self,
         target_id: MessageId,
@@ -883,8 +886,12 @@ impl ConversationTree {
             .get(&target_id)
             .ok_or(CoreError::MessageNotFound(target_id))?;
 
-        let branched = Message {
-            id: MessageId::new(),
+        let mut branched = Message {
+            id: if target.is_imported() {
+                MessageId::new_foreign()
+            } else {
+                MessageId::new()
+            },
             conversation_id: self.conversation.id,
             parent_id: target.parent_id,
             role: target.role,
@@ -898,9 +905,11 @@ impl ConversationTree {
             latency: None,
             created_at: Utc::now(),
             status: MessageStatus::Complete,
-            // The new text is usually a changed copy of the old one.
             outside_origins: target.outside_origins.clone(),
         };
+        if target.content.contains(EXTERNAL_PROMPT_LABEL) {
+            branched.add_outside_origin(TextOrigin::McpPrompt);
+        }
 
         self.insert_message(branched)
     }

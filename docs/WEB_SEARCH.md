@@ -45,6 +45,7 @@ If web search is on but the selected backend is not configured, Shale shows a wa
 - **Each search is billed by Anthropic**, on top of tokens. Shale's cost figures and budget alerts cover tokens only.
 - **Searches run without asking you.** They happen on Anthropic's servers, so the approval gate does not apply.
 - Claude may run at most 5 searches for one message, however many tool calls it makes in between. Results stay available to Claude until the message is finished. Later messages see only the answer text.
+- **The answer counts as text from the web**, also without a citation. Tools with `Always allow` therefore ask again in the rest of the chat (see [MCP.md](MCP.md#gate-guarantees)).
 
 If your organization has disabled web search in the Claude Console, Anthropic rejects the request and Shale's error names the **Provider search** switch.
 

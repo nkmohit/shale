@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use shale_core::provider::{ProviderConfig, ProviderKind, SecretKey};
 
-pub use anthropic::{AnthropicProvider, replay_state_has_web_results};
+pub use anthropic::AnthropicProvider;
 pub use catalog::{anthropic_fallback_catalog, gemini_fallback_catalog};
 pub use coalesce::{
     CoalesceConfig, CoalescedDelta, CoalescedEvent, CoalescedStream, DEFAULT_COALESCE_WINDOW,

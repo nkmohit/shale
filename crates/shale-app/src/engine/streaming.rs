@@ -70,6 +70,11 @@ impl StreamRegistry {
             msg.usage = term.message.usage;
             msg.latency = term.message.latency;
             msg.status = term.message.status.clone();
+            // After a panic the finished copy can lack a record that is already saved.
+            if term.message.outside_origins.is_some() {
+                msg.outside_origins
+                    .clone_from(&term.message.outside_origins);
+            }
         }
     }
 
@@ -578,6 +583,11 @@ impl EngineState {
             msg.usage = term.message.usage;
             msg.latency = term.message.latency;
             msg.status = term.message.status.clone();
+            // After a panic the finished copy can lack a record that is already saved.
+            if term.message.outside_origins.is_some() {
+                msg.outside_origins
+                    .clone_from(&term.message.outside_origins);
+            }
         }
 
         // Emit while holding the stream registry lock so no StreamDelta or StreamFinished

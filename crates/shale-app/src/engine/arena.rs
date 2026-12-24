@@ -362,6 +362,7 @@ pub(super) async fn run_arena_column(
             }
             Ok(
                 CoalescedEvent::ToolCall { .. }
+                | CoalescedEvent::WebResults
                 | CoalescedEvent::WebCitation(_)
                 | CoalescedEvent::ReplayState { .. },
             ) => {}

@@ -13,7 +13,7 @@ use shale_core::{
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
     ChatRequest, CoalesceConfig, CoalescedEvent, FinishReason, PAUSED_TURN_REASON, PromptReuse,
-    ProviderError, coalesce_stream, replay_state_has_web_results,
+    ProviderError, coalesce_stream,
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
@@ -494,6 +494,18 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 }
             };
 
+            // Without a report from the client, the search may have run unnoticed.
+            if chat_req.native_web_search && !client.reports_native_web_results() {
+                save_outside_origin(
+                    &state,
+                    &mut assistant_msg,
+                    TextOrigin::WebPage,
+                    &suppress_events,
+                    &persist_lock,
+                )
+                .await;
+            }
+
             let coalesce_cfg = CoalesceConfig::new(provider_kind, &model_id)
                 .with_window(state.config.coalesce_window)
                 .with_pricing(state.cached_pricing(effective_provider_id, provider_kind, &model_id))
@@ -593,6 +605,16 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                             provider_state,
                         });
                     }
+                    Ok(CoalescedEvent::WebResults) => {
+                        save_outside_origin(
+                            &state,
+                            &mut assistant_msg,
+                            TextOrigin::WebPage,
+                            &suppress_events,
+                            &persist_lock,
+                        )
+                        .await;
+                    }
                     Ok(CoalescedEvent::WebCitation(page)) => {
                         save_outside_origin(
                             &state,
@@ -610,16 +632,6 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         provider_call_id,
                         state: replayed,
                     }) => {
-                        if replay_state_has_web_results(&replayed) {
-                            save_outside_origin(
-                                &state,
-                                &mut assistant_msg,
-                                TextOrigin::WebPage,
-                                &suppress_events,
-                                &persist_lock,
-                            )
-                            .await;
-                        }
                         // In memory only: search results are large, and later
                         // messages do not send them back.
                         replay_state.insert(provider_call_id, replayed);

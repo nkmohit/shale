@@ -103,6 +103,10 @@ pub enum StreamPart {
         arguments: Value,
         provider_state: Option<Value>,
     },
+    /// The provider put text that it fetched from the web into the model's context.
+    /// Sent when the text arrives, before anything the model writes from it, and also
+    /// if the model never cites it.
+    WebResults,
     /// A web page cited by the provider's own server-side search.
     WebCitation(WebSearchResult),
     /// Replay metadata for the rest of this turn only. Follows the `ToolCall`
@@ -261,6 +265,14 @@ pub trait LlmProvider: Send + Sync {
 
     /// Whether this endpoint can run its own web search for `model`.
     fn supports_native_web_search(&self, _model: &str) -> bool {
+        false
+    }
+
+    /// Whether this client sends [`StreamPart::WebResults`] for its own web search.
+    ///
+    /// Return `true` only if every result is reported. Otherwise each reply to a
+    /// request with [`ChatRequest::native_web_search`] counts as written from the web.
+    fn reports_native_web_results(&self) -> bool {
         false
     }
 

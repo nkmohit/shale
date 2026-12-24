@@ -506,6 +506,33 @@ mod tests {
     }
 
     #[test]
+    fn an_edited_message_keeps_the_marks_of_the_original() {
+        let mut tree = ConversationTree::new(Conversation::new("Own"));
+        let own = Message::user(tree.conversation().id, None, "Hi");
+        let mut imported = own.clone();
+        imported.id = MessageId::new_foreign();
+        let mut prompt = own.clone();
+        prompt.id = MessageId::new();
+        prompt.content = format!("{EXTERNAL_PROMPT_LABEL}review\" from MCP server \"x\"]\nDo it");
+        for (message, expected) in [
+            (own, None),
+            (imported, Some(TextOrigin::ImportedChat)),
+            (prompt, Some(TextOrigin::McpPrompt)),
+        ] {
+            let mut id = tree.insert_message(message).unwrap();
+            // The second edit no longer finds the label in the text.
+            for _ in 0..2 {
+                id = tree.edit_and_branch(id, "Do it".into(), vec![]).unwrap();
+                let edited = tree.get(id).unwrap();
+                assert_eq!(
+                    origins_that_suspend_grants(std::slice::from_ref(edited)),
+                    Vec::from_iter(expected)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn cleaning_an_imported_message_keeps_the_offsets_of_its_tool_calls() {
         let mut message = Message::user(ConversationId::new_foreign(), None, "");
         let rounds = ["a\u{200B}b", "\u{E0041}é", "tail\u{202E}"];

@@ -24,7 +24,7 @@ use super::*;
 use shale_core::{
     AssistantPreset, Conversation, ConversationTree, ExportFormat, ExternalAppKind, Folder,
     Message, MessageId, MessageStatus, ModelParams, PresetId, PromptTemplate, ProviderConfig,
-    SearchIndexStatus, TokenUsage, WindowId,
+    SearchIndexStatus, TextOrigin, TokenUsage, WindowId,
 };
 use std::sync::atomic::AtomicBool;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -1860,6 +1860,41 @@ async fn reconciliation_restores_finished_reply_instead_of_cancelling_it() {
             assert_reply_complete(stored.get(reply_id), &context);
         }
         assert_next_send_keeps_reply(&state, conversation_id, reply_id, &context).await;
+    }
+}
+
+/// The reply can quote text from outside, so a copy of it must not lose that mark.
+#[tokio::test]
+async fn a_finished_reply_laid_over_an_older_tree_keeps_its_outside_origins() {
+    let (state, mut event_rx) = test_engine_state();
+    let mut reply = StreamingReply::new(&state);
+    let conversation_id = reply.conversation_id;
+    let reply_id = reply.streaming.id;
+    let stale = state.store.load_tree(conversation_id).expect("load tree");
+    reply.streaming.add_outside_origin(TextOrigin::WebPage);
+    reply.finish();
+
+    let mut overlaid = stale.clone();
+    state.overlay_live_stream_onto_tree(conversation_id, &mut overlaid);
+    state.overlay_and_emit_selected_conversation(
+        stale,
+        conversation_id,
+        state.current_selection_seq(),
+        0,
+    );
+    let mut shown = None;
+    while let Ok(event) = event_rx.try_recv() {
+        if let CoreEvent::ConversationLoaded { tree } = event {
+            shown = Some(*tree);
+        }
+    }
+    for tree in [overlaid, shown.expect("tree shown")] {
+        let message = tree.get(reply_id);
+        assert_reply_complete(message, "overlay");
+        assert_eq!(
+            message.unwrap().outside_origins,
+            Some(vec![TextOrigin::WebPage])
+        );
     }
 }
 

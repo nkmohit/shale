@@ -270,6 +270,7 @@ pub(super) async fn run_quick_ask_stream(
             }
             Ok(
                 CoalescedEvent::ToolCall { .. }
+                | CoalescedEvent::WebResults
                 | CoalescedEvent::WebCitation(_)
                 | CoalescedEvent::ReplayState { .. },
             ) => {}

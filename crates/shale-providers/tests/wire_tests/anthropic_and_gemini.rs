@@ -163,6 +163,7 @@ async fn anthropic_full_sse_thinking_signature_tool_use_cache_accounting_and_rep
             }
             StreamPart::Usage(u) => usage = Some(u),
             StreamPart::Finish(f) => finish = Some(f),
+            StreamPart::WebResults => panic!("unexpected web results"),
             StreamPart::WebCitation(page) => panic!("unexpected citation: {page:?}"),
             StreamPart::ReplayState { state, .. } => panic!("unexpected replay state: {state}"),
             StreamPart::OutputStarted => {}
@@ -396,6 +397,7 @@ async fn gemini_crlf_sse_thought_function_call_usage_and_no_key_in_uri() {
             } => call = Some((provider_call_id, name, arguments, provider_state)),
             StreamPart::Usage(u) => usage = Some(u),
             StreamPart::Finish(f) => finish = Some(f),
+            StreamPart::WebResults => panic!("unexpected web results"),
             StreamPart::WebCitation(page) => panic!("unexpected citation: {page:?}"),
             StreamPart::ReplayState { state, .. } => panic!("unexpected replay state: {state}"),
             StreamPart::OutputStarted => {}
@@ -1153,6 +1155,10 @@ async fn anthropic_native_web_search_sends_server_tool_and_reports_citations() {
         !parts
             .iter()
             .any(|p| matches!(p, StreamPart::ToolCall { .. }))
+    );
+    assert!(
+        !parts.contains(&StreamPart::WebResults),
+        "the search found nothing"
     );
     assert_eq!(
         parts.last(),
