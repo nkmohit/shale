@@ -91,6 +91,8 @@ pub struct OAuthMock {
     pub omit_response_issuer: AtomicBool,
     /// Lifetime reported for new access tokens.
     pub expires_in: AtomicUsize,
+    /// Issue access tokens without a refresh token.
+    pub omit_refresh_token: AtomicBool,
     /// Refuse the `refresh_token` grant with `invalid_grant`.
     pub reject_refresh: AtomicBool,
     /// Status of every token answer, with an HTML body like a firewall page, or 0.
@@ -871,16 +873,15 @@ async fn token(
     let n = oauth.counter.fetch_add(1, Ordering::SeqCst);
     let (access, refresh) = (format!("access-token-{n}"), format!("refresh-token-{n}"));
     locked(&oauth.valid_tokens).insert(access.clone(), scope.clone());
-    locked(&oauth.refresh_tokens).insert(refresh.clone(), scope.clone());
-    json_response(
-        StatusCode::OK,
-        None,
-        &json!({
-            "access_token": access,
-            "token_type": "Bearer",
-            "expires_in": oauth.expires_in.load(Ordering::SeqCst),
-            "refresh_token": refresh,
-            "scope": scope,
-        }),
-    )
+    let mut answer = json!({
+        "access_token": access,
+        "token_type": "Bearer",
+        "expires_in": oauth.expires_in.load(Ordering::SeqCst),
+        "scope": scope,
+    });
+    if !oauth.omit_refresh_token.load(Ordering::SeqCst) {
+        locked(&oauth.refresh_tokens).insert(refresh.clone(), scope);
+        answer["refresh_token"] = json!(refresh);
+    }
+    json_response(StatusCode::OK, None, &answer)
 }

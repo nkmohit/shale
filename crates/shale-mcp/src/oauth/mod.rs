@@ -574,6 +574,32 @@ impl OAuthSession {
         Ok(fresh)
     }
 
+    /// Handles the refusal of a `GET` for an event stream. Returns whether there is
+    /// another token to repeat it with.
+    ///
+    /// Unlike [`Self::recover`] this never asks for a sign-in on its own: some servers
+    /// offer no `GET` and answer it with `401`, whatever the token. The next `POST`
+    /// decides whether a token without a refresh token is still good.
+    pub(crate) async fn recover_stream(
+        self: &Arc<Self>,
+        used: Option<&Arc<TokenSet>>,
+        refusal: AuthRefusal,
+    ) -> McpResult<bool> {
+        let current = self.cache.lock().await.tokens.clone();
+        let is_replaced = match (used, &current) {
+            (Some(used), Some(current)) => !Arc::ptr_eq(used, current),
+            (None, current) => current.is_some(),
+            (Some(_), None) => false,
+        };
+        if is_replaced {
+            return Ok(true);
+        }
+        if used.is_none_or(|used| used.refresh_token.is_none()) {
+            return Ok(false);
+        }
+        Ok(self.recover(used, refusal).await?.is_some())
+    }
+
     /// Drops `rejected` after the server refused it even though it was fresh.
     pub(crate) async fn reject(self: &Arc<Self>, rejected: &Arc<TokenSet>) {
         let (session, rejected) = (Arc::clone(self), Arc::clone(rejected));

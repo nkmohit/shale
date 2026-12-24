@@ -688,3 +688,68 @@ async fn event_streams_carry_the_token_and_renew_it() {
         .await
     );
 }
+
+/// Some servers offer no `GET` and answer it with `401`, whatever the token.
+#[tokio::test]
+async fn a_refused_event_stream_keeps_a_token_that_cannot_be_renewed() {
+    let fx = Fixture::new().await;
+    let state = &fx.server.state;
+    state.advertise_list_changed.store(true, Ordering::SeqCst);
+    state.get_status.store(401, Ordering::SeqCst);
+    fx.server
+        .oauth()
+        .omit_refresh_token
+        .store(true, Ordering::SeqCst);
+    fx.signed_in_and_connected().await;
+    refused_stream_is_followed_by_a_tool_refresh(state).await;
+
+    let output = fx.call("read_file").await.output.unwrap();
+    assert!(!output.is_error, "{}", output.content);
+    assert!(
+        matches!(fx.status(), Some(McpAuthStatus::SignedIn { .. })),
+        "{:?}",
+        fx.status()
+    );
+    assert_eq!(fx.server.oauth().token_grants(), ["authorization_code"]);
+}
+
+#[tokio::test]
+async fn a_refused_event_stream_asks_for_no_sign_in_if_the_server_needs_none() {
+    let sandbox = StdioFixture::new();
+    let server = TestHttpServer::start(sandbox.root.clone(), None).await;
+    server
+        .state
+        .advertise_list_changed
+        .store(true, Ordering::SeqCst);
+    server.state.get_status.store(401, Ordering::SeqCst);
+    let manager = manager_with(
+        &Arc::new(TestSecrets::default()),
+        &Arc::new(TestIndex::default()),
+        test_options(),
+    );
+    manager
+        .upsert_server(http_config(SERVER, &server.url(), BTreeMap::new()))
+        .await;
+    manager.connect(SERVER).await.unwrap();
+    refused_stream_is_followed_by_a_tool_refresh(&server.state).await;
+    assert!(
+        manager.auth_states().iter().all(|s| s.status.is_none()),
+        "a sign-in was offered"
+    );
+}
+
+/// Waits until the client has dealt with the refused `GET` and read the tools again.
+async fn refused_stream_is_followed_by_a_tool_refresh(state: &support::http_server::ServerState) {
+    let count = |part: &str| {
+        let lines = state.log_lines();
+        lines.iter().filter(|line| line.contains(part)).count()
+    };
+    assert!(
+        eventually(Duration::from_secs(10), || {
+            count("GET") >= 1 && count("tools/list") >= 2
+        })
+        .await,
+        "log: {:?}",
+        state.log_lines()
+    );
+}

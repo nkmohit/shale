@@ -767,7 +767,7 @@ impl HttpTransport {
         refusal: AuthRefusal,
     ) -> McpResult<bool> {
         match &self.auth {
-            Some(auth) => Ok(auth.recover(token.as_ref(), refusal).await?.is_some()),
+            Some(auth) => auth.recover_stream(token.as_ref(), refusal).await,
             None => Ok(false),
         }
     }
