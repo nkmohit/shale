@@ -72,13 +72,15 @@ impl EngineState {
 
     /// Tells the user which images of earlier messages are made smaller, once for each image
     /// and size. The stored images stay as they are, so every turn makes them smaller again.
-    fn report_smaller_history_images(&self, smaller: Vec<SmallerImage>) {
+    /// Images in `left_out` are not sent at all, which the user is told instead.
+    fn report_smaller_history_images(&self, smaller: Vec<SmallerImage>, left_out: &[OmittedImage]) {
         let mut reported = self
             .reported_smaller_images
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let new: Vec<SmallerImage> = smaller
             .into_iter()
+            .filter(|image| !left_out.iter().any(|omitted| omitted.id == image.id))
             .filter(|image| reported.insert(image.clone()))
             .collect();
         drop(reported);
@@ -289,6 +291,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             state.cached_context_window(Some(resolved_cfg.id), provider_kind, &model_id),
         );
         let mut left_out_images = Vec::new();
+        let mut smaller_images = Vec::new();
         // Images are replayed on every turn. Those stored by older versions or imported still hold
         // their metadata, and this turn may use another provider than the one they were attached
         // for. Prepare them once, before the tool rounds. The stored messages do not change.
@@ -296,6 +299,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             let fit_cancel = cancel.clone();
             let task_state = Arc::clone(&state);
             let provider_kind = resolved_cfg.kind;
+            let base_url = resolved_cfg.base_url.clone();
             let fit_task = tokio::task::spawn_blocking(move || {
                 // Clean first: this also turns a picture, so that fitting finds it upright.
                 let mut omitted = clean_history_images(&mut history);
@@ -311,6 +315,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 let left_out = omit_oldest_images(&mut history, image_count_limit, 0);
                 let limits = shale_providers::image_limits_for_request(
                     provider_kind,
+                    &base_url,
                     sent_images(&history).images,
                 );
                 let fitted = fit_history_images(&mut history, limits, &fit_cancel);
@@ -340,9 +345,9 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 Ok((fitted_history, omitted, smaller, left_out)) => {
                     history = fitted_history;
                     left_out_images = left_out;
+                    smaller_images = smaller;
                     if !suppress_events.load(Ordering::SeqCst) {
                         state.notify_images_not_sent(&omitted);
-                        state.report_smaller_history_images(smaller);
                     }
                 }
                 Err(err) => {
@@ -448,6 +453,11 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             left_out_images.extend(fit_request(&mut chat_req, request_limits));
             if !suppress_events.load(Ordering::SeqCst) {
                 state.report_left_out_images(&left_out_images, request_limits, provider_kind);
+                // Only now is it known which of them are sent.
+                state.report_smaller_history_images(
+                    std::mem::take(&mut smaller_images),
+                    &left_out_images,
+                );
             }
 
             let round_started = Instant::now();

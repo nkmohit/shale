@@ -238,7 +238,8 @@ async fn follow_up_succeeds_in_a_conversation_with_rejected_images() {
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(block["source"]["data"].as_str().expect("data"))
             .expect("valid base64");
-        assert!(decoded.len() <= limits.max_bytes);
+        // The address is not that of Anthropic, so the lower limit of Amazon Bedrock applies.
+        assert!(decoded.len() <= shale_core::MAX_STORED_IMAGE_BYTES);
     }
     for name in left_out {
         let note = format!("[Image `{name}` was not sent");

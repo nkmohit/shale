@@ -52,7 +52,7 @@ pub fn request_limits(
                 Some(tokens) if tokens > 200_000 => 600,
                 _ => 100,
             }),
-            max_body_bytes: Some(if url_host(base_url) == ANTHROPIC_HOST {
+            max_body_bytes: Some(if is_first_party_anthropic(base_url) {
                 128_000_000
             } else {
                 20_000_000
@@ -84,6 +84,13 @@ pub fn request_limits(
             max_body_bytes: None,
         },
     }
+}
+
+/// Whether `base_url` is the API of Anthropic itself. Amazon Bedrock and other platforms that
+/// serve Claude have lower limits.
+#[must_use]
+pub fn is_first_party_anthropic(base_url: &str) -> bool {
+    url_host(base_url) == ANTHROPIC_HOST
 }
 
 fn url_host(url: &str) -> &str {
@@ -145,6 +152,9 @@ impl ImageUsage {
 }
 
 /// Why an attachment cannot be added to a message.
+///
+/// The text says what Shale sends and not what the provider takes, because Shale uses the lowest
+/// limit when it cannot know which platform answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachmentRefusal {
     TooManyImages { max_images: usize },
@@ -155,11 +165,11 @@ impl fmt::Display for AttachmentRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TooManyImages { max_images } => {
-                write!(f, "one request can hold at most {max_images} images")
+                write!(f, "Shale sends at most {max_images} images in one request")
             }
             Self::RequestTooLarge { max_body_bytes } => write!(
                 f,
-                "one request can be at most {} MB",
+                "Shale sends at most {} MB in one request",
                 max_body_bytes / 1_000_000
             ),
         }

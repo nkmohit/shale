@@ -1159,7 +1159,7 @@ impl ShaleRootView {
                     )
                 };
                 let limit_hint = format!(
-                    "The images of this conversation are more than one request to {} can hold.",
+                    "This conversation has more images than Shale sends in one request to {}.",
                     self.state.active_provider.display_name()
                 );
                 chip_row = chip_row.child(

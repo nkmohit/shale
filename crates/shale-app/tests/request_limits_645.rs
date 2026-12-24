@@ -53,10 +53,10 @@ async fn answer_request(mut socket: TcpStream, sse: &str) -> Vec<u8> {
     }
 }
 
-/// A PNG of about 3 MB, which is below every limit for a single image.
-fn large_png() -> Vec<u8> {
+/// A PNG with 3 bytes per pixel.
+fn noise_png(width: u32, height: u32) -> Vec<u8> {
     let mut seed = 1_u32;
-    let noise = image::RgbImage::from_fn(1_100, 900, |_, _| {
+    let noise = image::RgbImage::from_fn(width, height, |_, _| {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         let [_, r, g, b] = seed.to_le_bytes();
         image::Rgb([r, g, b])
@@ -69,7 +69,10 @@ fn large_png() -> Vec<u8> {
 }
 
 async fn continue_image_heavy_conversation(kind: ProviderKind, sse: &str) {
-    let png = large_png();
+    // About 3 MB, which is below every limit for a single image.
+    let png = noise_png(1_100, 900);
+    // The oldest image is as large, but wider than Claude allows, so it is also made smaller.
+    let wide_png = noise_png(9_000, 110);
     assert!(png.len() * IMAGE_COUNT > 30 * 1024 * 1024);
     let data = shale_core::encode_base64(&png);
 
@@ -82,6 +85,7 @@ async fn continue_image_heavy_conversation(kind: ProviderKind, sse: &str) {
     let mut stored = Vec::new();
     let mut parent = None;
     for index in 0..IMAGE_COUNT {
+        let png = if index == 0 { &wide_png } else { &png };
         let mut message = Message::user(conversation.id, parent, "Look at this.");
         message.attachments = vec![Attachment {
             id: AttachmentId::new(),
@@ -90,7 +94,7 @@ async fn continue_image_heavy_conversation(kind: ProviderKind, sse: &str) {
             kind: AttachmentKind::Image,
             size_bytes: png.len() as u64,
             path: None,
-            data_base64: Some(data.clone()),
+            data_base64: Some(shale_core::encode_base64(png)),
         }];
         store.insert_message(&message).expect("message");
         parent = Some(message.id);
@@ -160,6 +164,11 @@ async fn continue_image_heavy_conversation(kind: ProviderKind, sse: &str) {
                         if title == "Older Images Not Sent" =>
                     {
                         notices.push(message);
+                    }
+                    CoreEvent::Notification { title, message, .. }
+                        if title.ends_with("Made Smaller") =>
+                    {
+                        panic!("an image that is not sent is reported twice: {message}");
                     }
                     CoreEvent::StreamError { error, .. } => panic!("stream failed: {error}"),
                     CoreEvent::StreamFinished { .. } => break,

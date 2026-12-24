@@ -110,7 +110,8 @@ pub use provider::{
     scheduled_model_pricing_at,
 };
 pub use request_limits::{
-    AttachmentRefusal, ImageUsage, MAX_STORED_IMAGE_BYTES, RequestLimits, request_limits,
+    AttachmentRefusal, ImageUsage, MAX_STORED_IMAGE_BYTES, RequestLimits, is_first_party_anthropic,
+    request_limits,
 };
 pub use text::{fold_for_match, grapheme_count, normalize_lowercase_char, truncate_graphemes};
 pub use theme::{

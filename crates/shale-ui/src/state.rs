@@ -2520,8 +2520,7 @@ impl ShaleUiState {
         };
         let count = images().count();
         let replayed = self.replayed_images();
-        // Arena sends no earlier images, so they matter there only next to new ones.
-        if count == 0 && (replayed.images == 0 || self.arena_session.is_some()) {
+        if count == 0 && replayed.images == 0 {
             return None;
         }
         let new_images = ImageUsage::of_new(&self.composer_attachments);
@@ -10664,6 +10663,10 @@ mod tests {
         state.rebuild_active_path_cache();
         let total = state.composer_image_total().expect("a warning");
         assert_eq!((total.count, total.is_over_limit), (0, true));
+        // An Arena session stays set after the user goes back to the chat.
+        let column = ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default());
+        state.arena_session = Some(ArenaSession::new("Compare", vec![column]).expect("session"));
+        assert_eq!(state.composer_image_total(), Some(total));
         state.active_provider = ProviderKind::OpenAi;
         assert_eq!(state.composer_image_total(), None);
         // Only the images before an edited message are sent with it.

@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom, Write};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -15,8 +15,8 @@ use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::imageops::FilterType;
 use image::{
-    DynamicImage, GenericImageView as _, ImageDecoder as _, ImageEncoder as _, ImageError,
-    ImageFormat, ImageReader, ImageResult,
+    DynamicImage, GenericImageView as _, ImageDecoder, ImageEncoder as _, ImageError, ImageFormat,
+    ImageReader, ImageResult,
 };
 use sha2::{Digest as _, Sha256};
 use shale_core::{
@@ -62,6 +62,10 @@ const SHRINK_STEP: f64 = 0.75;
 /// How long the conversion of one attached file may take. Large scans need a few seconds, but a
 /// crafted file could keep a decoder busy for hours.
 const CONVERSION_TIME_LIMIT: Duration = Duration::from_secs(30);
+
+/// How many decoders of the operating system may run at a time. They cannot be stopped, so without
+/// a limit, each crafted file that hangs one would cost another thread and its memory.
+const MAX_SYSTEM_DECODERS: usize = 2;
 
 /// Part of a request limit that is freed at once when images have to be left out: a quarter.
 const OMISSION_STEP_DIVISOR: usize = 4;
@@ -496,6 +500,7 @@ fn fit_to_limits(
     check_decoded_size(format, width, height, decoder.total_bytes())?;
     // Re-encoding drops EXIF metadata, so bake the camera rotation into the pixels.
     let orientation = decoder.orientation().map_err(not_decoded)?;
+    let icc_profile = rgb_profile(&mut decoder);
     #[cfg(test)]
     tests::DECODE_COUNT.with(|count| count.set(count.get() + 1));
     let has_end = has_proper_end(bytes, format);
@@ -522,9 +527,23 @@ fn fit_to_limits(
     let picture = Picture {
         original_size: image.dimensions(),
         image,
-        icc_profile: None,
+        icc_profile,
     };
     encode_to_fit(picture, limits, prefer_png, cancel).map(Some)
+}
+
+/// The cleaned color profile of a picture with RGB colors. Re-encoded pictures are stored as RGB,
+/// so the profile of a grayscale or CMYK picture does not apply to them.
+fn rgb_profile(decoder: &mut impl ImageDecoder) -> Option<Vec<u8>> {
+    if !decoder.color_type().has_color() {
+        return None;
+    }
+    // Without its profile, a picture only looks slightly different, so a damaged one is no error.
+    let profile = decoder.icc_profile().ok().flatten()?;
+    if profile.get(16..20) != Some(b"RGB ".as_slice()) {
+        return None;
+    }
+    clean_icc_profile(&profile)
 }
 
 /// Encodes `picture` within `limits`, at a smaller size if it does not fit otherwise.
@@ -542,6 +561,8 @@ fn encode_to_fit(
         original_size,
         icc_profile,
     } = picture;
+    // The profile of a printer can take megabytes, which would leave no room for the picture.
+    let icc_profile = icc_profile.filter(|profile| profile.len() <= limits.max_bytes / 4);
     let has_transparency =
         image.color().has_alpha() && image.pixels().any(|(_, _, pixel)| pixel.0[3] != u8::MAX);
     let mut image = if has_transparency {
@@ -695,16 +716,8 @@ fn convert_uncompressed(
     reader.limits(decoder_limits);
     let mut decoder = reader.into_decoder().map_err(not_converted)?;
     let orientation = decoder.orientation().map_err(not_converted)?;
-    // Scans are often in Adobe RGB or Display P3, and look different without their profile. The
-    // picture is stored as RGB, so the profile of a grayscale or CMYK picture does not apply.
-    let icc_profile = decoder
-        .icc_profile()
-        .ok()
-        .flatten()
-        .filter(|profile| {
-            decoder.color_type().has_color() && profile.get(16..20) == Some(b"RGB ".as_slice())
-        })
-        .and_then(|profile| clean_icc_profile(&profile));
+    // Scans are often in Adobe RGB or Display P3, and look different without their profile.
+    let icc_profile = rgb_profile(&mut decoder);
     let mut image = DynamicImage::from_decoder(decoder).map_err(not_converted)?;
     image.apply_orientation(orientation);
     let picture = Picture {
@@ -752,6 +765,71 @@ fn within_time_limit<T: Send + 'static>(
     }
 }
 
+/// Counts the running decoders of the operating system, including those that nobody waits for.
+struct DecoderSlots {
+    /// When each running decoder was started.
+    started: Mutex<Vec<Instant>>,
+    freed: Condvar,
+}
+
+static SYSTEM_DECODERS: DecoderSlots = DecoderSlots::new();
+
+impl DecoderSlots {
+    const fn new() -> Self {
+        Self {
+            started: Mutex::new(Vec::new()),
+            freed: Condvar::new(),
+        }
+    }
+
+    /// Waits for a free slot. Returns `None` once all slots are taken by decoders that have run
+    /// for longer than `time_limit`, because those may never end.
+    fn acquire(&'static self, time_limit: Duration) -> Option<DecoderSlot> {
+        let mut started = self.started.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if started.len() < MAX_SYSTEM_DECODERS {
+                let started_at = Instant::now();
+                started.push(started_at);
+                return Some(DecoderSlot {
+                    slots: self,
+                    started_at,
+                });
+            }
+            let newest = started.iter().max()?;
+            let time_left = time_limit.saturating_sub(newest.elapsed());
+            if time_left.is_zero() {
+                return None;
+            }
+            started = self
+                .freed
+                .wait_timeout(started, time_left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+/// Permission to run one decoder of the operating system. Dropping it frees the slot.
+struct DecoderSlot {
+    slots: &'static DecoderSlots,
+    started_at: Instant,
+}
+
+impl Drop for DecoderSlot {
+    fn drop(&mut self) {
+        let mut started = self
+            .slots
+            .started
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(index) = started.iter().position(|at| *at == self.started_at) {
+            started.swap_remove(index);
+        }
+        drop(started);
+        self.slots.freed.notify_one();
+    }
+}
+
 /// Turns a picture that no provider reads into a PNG or JPEG that all of them accept.
 ///
 /// The result is made from the pixels and the color profile alone, so it has no other metadata
@@ -764,12 +842,31 @@ pub(super) fn convert_foreign_image(
     bytes: Vec<u8>,
     format: ForeignFormat,
 ) -> Result<ReencodedImage, String> {
+    let cannot_be_sent =
+        |reason: String| format!("{} image cannot be sent: {reason}", format.name());
+    let decoder_slot = match format {
+        ForeignFormat::Bmp | ForeignFormat::Tiff => None,
+        ForeignFormat::Heic | ForeignFormat::Avif => {
+            let slot = SYSTEM_DECODERS
+                .acquire(CONVERSION_TIME_LIMIT)
+                .ok_or_else(|| {
+                    cannot_be_sent(format!(
+                        "earlier conversions are stuck, so no other can start until they end or \
+                         Shale is restarted. {EXPORT_HINT}"
+                    ))
+                })?;
+            Some(slot)
+        }
+    };
     within_time_limit(CONVERSION_TIME_LIMIT, move |cancel| match format {
         ForeignFormat::Bmp => convert_uncompressed(&bytes, ImageFormat::Bmp, cancel),
         ForeignFormat::Tiff => convert_uncompressed(&bytes, ImageFormat::Tiff, cancel),
         // Photos are compressed with loss already, and a PNG of one would be many times larger.
         ForeignFormat::Heic | ForeignFormat::Avif => {
-            let decoded = system_codec::decode(&bytes, format, MAX_IMAGE_PIXELS)?;
+            let decoded = system_codec::decode(&bytes, format, MAX_IMAGE_PIXELS);
+            // The rest can be stopped, so it needs no slot.
+            drop(decoder_slot);
+            let decoded = decoded?;
             let picture = Picture {
                 image: decoded.image,
                 original_size: decoded.original_size,
@@ -783,7 +880,7 @@ pub(super) fn convert_foreign_image(
             )
         }
     })
-    .map_err(|reason| format!("{} image cannot be sent: {reason}", format.name()))
+    .map_err(cannot_be_sent)
 }
 
 /// Decodes and fits base64 image data, or returns the remembered outcome.
@@ -1097,10 +1194,10 @@ pub(super) fn left_out_images_notice(
     .flatten()
     .collect();
     format!(
-        "One request to {} can have at most {}, so the oldest images are no longer sent: {}. \
-         They stay in the conversation.",
-        provider.display_name(),
+        "Shale sends at most {} in one request to {}, so the oldest images are no longer sent: \
+         {}. They stay in the conversation.",
         allowed.join(" and "),
+        provider.display_name(),
         names.join(", ")
     )
 }
@@ -1873,11 +1970,30 @@ mod tests {
 
     #[test]
     fn claude_gets_smaller_images_when_there_are_more_than_twenty() {
-        let max_side =
-            |kind, count| shale_providers::image_limits_for_request(kind, count).max_dimension;
+        let max_side = |kind: ProviderKind, count| {
+            shale_providers::image_limits_for_request(kind, kind.default_base_url(), count)
+                .max_dimension
+        };
         assert_eq!(max_side(ProviderKind::Anthropic, 20), Some(8_000));
         assert_eq!(max_side(ProviderKind::Anthropic, 21), Some(3_000));
         assert_eq!(max_side(ProviderKind::Google, 21), None);
+    }
+
+    /// Pictures stored by older versions or imported can be larger than what is stored today.
+    #[test]
+    fn claude_on_other_platforms_gets_images_of_at_most_five_megabytes() {
+        let max_encoded = |url| {
+            let limits = shale_providers::image_limits_for_request(ProviderKind::Anthropic, url, 1);
+            limits.max_bytes.div_ceil(3) * 4
+        };
+        assert_eq!(
+            max_encoded(ProviderKind::Anthropic.default_base_url()),
+            10_000_000
+        );
+        assert_eq!(
+            max_encoded("https://bedrock-mantle.us-east-1.api.aws/anthropic/v1"),
+            5_000_000
+        );
     }
 
     #[test]
@@ -1890,7 +2006,10 @@ mod tests {
             .collect();
         let limits = shale_core::request_limits(ProviderKind::Google, "", None);
         let notice = left_out_images_notice(&omitted, limits, ProviderKind::Google);
-        assert!(notice.contains("3600 images and 20 MB"), "{notice}");
+        assert!(
+            notice.starts_with("Shale sends at most 3600 images and 20 MB in one request to"),
+            "{notice}"
+        );
         assert!(
             notice.contains("`0.png`") && notice.contains("2 more"),
             "{notice}"
@@ -1975,7 +2094,25 @@ mod tests {
         };
 
         let kept = profile_after(tiff_with(gradient(), &profile)).expect("profile");
-        assert_eq!(Some(kept), clean_icc_profile(&profile));
+        assert_eq!(Some(&kept), clean_icc_profile(&profile).as_ref());
+
+        // It is also kept when a provider needs the stored picture smaller.
+        let stored = convert_foreign_image(tiff_with(gradient(), &profile), ForeignFormat::Tiff)
+            .expect("converts");
+        let limits = ImageLimits {
+            max_dimension: Some(32),
+            ..LIMITS
+        };
+        let mut smaller = attachment("scan.png", "image/png", &stored.bytes);
+        let change = fit(&mut smaller, limits).expect("fits").expect("smaller");
+        assert_eq!(change.to, (32, 32));
+        assert_eq!(smaller.mime_type, "image/jpeg");
+        let profile_of_smaller =
+            image::codecs::jpeg::JpegDecoder::new(Cursor::new(decoded(&smaller)))
+                .expect("jpeg")
+                .icc_profile()
+                .expect("readable profile");
+        assert_eq!(profile_of_smaller, Some(kept));
 
         // The stored picture has RGB pixels, which a profile for gray does not describe.
         let mut gray_profile = profile.clone();
@@ -2007,6 +2144,25 @@ mod tests {
             panic!("a decoder that panics on a damaged picture")
         });
         assert!(panicked.expect_err("no result").contains(UNREADABLE));
+    }
+
+    #[test]
+    fn stuck_system_decoders_block_new_ones_until_they_end() {
+        static SLOTS: DecoderSlots = DecoderSlots::new();
+        let long = Duration::from_secs(60);
+        let first = SLOTS.acquire(long).expect("free slot");
+        let _second = SLOTS.acquire(long).expect("free slot");
+
+        // Both have run for longer than this limit, so waiting for them is pointless.
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(SLOTS.acquire(Duration::from_millis(1)).is_none());
+
+        // A decoder that still has time is waited for.
+        let waiting = std::thread::spawn(move || SLOTS.acquire(long).is_some());
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!waiting.is_finished());
+        drop(first);
+        assert!(waiting.join().expect("no panic"));
     }
 
     #[test]
