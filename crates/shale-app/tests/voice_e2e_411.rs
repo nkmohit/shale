@@ -1000,6 +1000,7 @@ async fn no_later_save_lets_the_old_service_back_in() {
             voice: both(&old),
             ..AppPreferences::default()
         },
+        base: None,
     };
 
     let session_id = harness.start_dictation();

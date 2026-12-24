@@ -56,7 +56,7 @@ fn saving_the_active_preset_applies_the_new_prompt_and_parameters(cx: &mut TestA
     assert!(
         commands.lock().unwrap().iter().any(|c| matches!(
             c,
-            AppCommand::SavePreferences { preferences }
+            AppCommand::SavePreferences { preferences, .. }
                 if preferences.model_params.system_prompt.as_deref() == Some("Answer in German")
         )),
         "the new prompt must survive a restart"

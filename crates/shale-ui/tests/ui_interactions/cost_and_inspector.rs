@@ -248,7 +248,7 @@ fn inspector_knowledge_actions_and_reasoning_effort_emit_commands(cx: &mut TestA
     let cmds = commands.lock().unwrap();
     assert!(cmds.iter().any(|c| matches!(
         c,
-        AppCommand::SavePreferences { preferences }
+        AppCommand::SavePreferences { preferences, .. }
         if preferences.model_params.reasoning_effort == Some(shale_core::ReasoningEffort::High)
     )));
     assert!(
@@ -349,7 +349,7 @@ fn composer_explains_why_mcp_tools_are_not_sent(cx: &mut TestAppContext) {
         .unwrap()
         .iter()
         .filter_map(|command| match command {
-            AppCommand::SavePreferences { preferences } => {
+            AppCommand::SavePreferences { preferences, .. } => {
                 Some(preferences.model_params.tools_enabled)
             }
             _ => None,

@@ -274,6 +274,7 @@ async fn schema_drift_withdraws_saved_grant_across_preference_saves_and_restart(
         .handle
         .send(AppCommand::SavePreferences {
             preferences: stale_preferences,
+            base: None,
         })
         .unwrap();
     session

@@ -84,6 +84,7 @@ use super::settings::{
     handle_set_provider_price,
 };
 use super::streaming::dispatch_stop_generation;
+use super::sync::{dispatch_sync_now, handle_disable_sync, handle_enable_sync};
 use super::titles::dispatch_regenerate_title;
 use super::turns::{
     EditAndBranchParams, RegenerateParams, SendMessageParams, handle_edit_and_branch,
@@ -1139,15 +1140,28 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
                 handle_set_web_search_key(&s, backend, None).await;
             });
         }
-        AppCommand::SavePreferences { preferences } => {
+        AppCommand::SavePreferences { preferences, base } => {
             // Applied before the save is queued so a message sent right after
             // flipping the web search toggle already sees the new value.
-            state.apply_web_search_preference(&preferences);
+            if base
+                .as_ref()
+                .is_none_or(|base| base.web_search != preferences.web_search)
+            {
+                state.apply_web_search_preference(&preferences);
+            }
             let s = Arc::clone(state);
             // Sampled now, not in the lane: what matters is what the UI knew when it sent this.
             let based_on_loaded = state.preferences_loaded.load(Ordering::SeqCst);
             state.enqueue_lane(LaneKey::Preferences, async move {
-                handle_save_preferences_snapshot(&s, preferences, based_on_loaded).await;
+                match base {
+                    // Holds only a change, so it is right whatever was loaded.
+                    Some(base) => {
+                        handle_save_preference_changes(&s, &[*base, preferences]).await;
+                    }
+                    None => {
+                        handle_save_preferences_snapshot(&s, preferences, based_on_loaded).await
+                    }
+                }
             });
         }
         AppCommand::SavePreferenceChanges { states } => {
@@ -1431,5 +1445,21 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
         } => {
             dispatch_list_audio_models(state, endpoint_url, capability);
         }
+        AppCommand::EnableSync {
+            folder_path,
+            passphrase,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Sync, async move {
+                handle_enable_sync(&s, folder_path, passphrase).await;
+            });
+        }
+        AppCommand::DisableSync => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Sync, async move {
+                handle_disable_sync(&s).await;
+            });
+        }
+        AppCommand::SyncNow => dispatch_sync_now(state, true),
     }
 }

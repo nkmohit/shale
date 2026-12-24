@@ -175,7 +175,7 @@ fn perf_chip_is_off_by_default_and_measures_real_fps_when_toggled(cx: &mut TestA
         .unwrap()
         .iter()
         .filter_map(|cmd| match cmd {
-            AppCommand::SavePreferences { preferences } => Some(preferences.show_perf_chip),
+            AppCommand::SavePreferences { preferences, .. } => Some(preferences.show_perf_chip),
             _ => None,
         })
         .collect();

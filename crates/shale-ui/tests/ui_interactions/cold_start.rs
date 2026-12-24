@@ -107,7 +107,7 @@ fn startup_events_create_no_inputs_and_first_open_shows_newest_values(cx: &mut T
 
     assert!(commands.lock().unwrap().iter().any(|c| matches!(
         c,
-        AppCommand::SavePreferences { preferences }
+        AppCommand::SavePreferences { preferences, .. }
             if preferences.knowledge_embeddings.endpoint_url == "http://127.0.0.1:33333/v1"
                 && preferences.knowledge_embeddings.model == "saved-embed-model"
     )));
@@ -253,10 +253,10 @@ fn cold_start_defers_secondary_inputs_until_each_surface_opens(cx: &mut TestAppC
         let before_data = view.read(cx).initialized_deferred_input_count();
         window.click("settings-nav-Data", cx);
         window.render_frame(cx);
-        // 5 new Data inputs (external_config_path_input was already initialized on MCP tab)
+        // 7 new Data inputs, two of them for sync (external_config_path_input was already initialized on MCP tab)
         assert_eq!(
             view.read(cx).initialized_deferred_input_count(),
-            before_data + 5
+            before_data + 7
         );
         let _ = view.read(cx).knowledge_folder_input().read(cx).value();
         let _ = view.read(cx).import_path_input().read(cx).value();

@@ -33,19 +33,25 @@ pub use mcp::{
 };
 
 pub(crate) use arena::{insert_arena_session_tx, visit_arena_sessions};
+pub(crate) use composer_drafts::delete_composer_draft_tx;
 pub(crate) use conversations::{
     advance_conversation_tx, conversation_exists_tx, extend_active_branch_tx,
     imported_conversation_exists_tx, insert_branch_choices_tx, insert_conversation_tx,
-    keep_branch_choices_before_insert_tx, load_conversation,
+    keep_branch_choices_before_insert_tx, load_conversation, move_active_leaf_tx,
 };
 pub(crate) use messages::{
-    imported_message_exists_tx, insert_message_tx, insert_message_without_spend_tx, visit_messages,
+    for_each_message, for_each_message_in, imported_message_exists_tx, insert_message_tx,
+    insert_message_without_spend_tx, message_by_id, update_message_tx, visit_messages,
 };
-pub(crate) use presets::upsert_preset_tx;
-pub(crate) use prompts::{decode_prompt_template_row, upsert_prompt_template_tx};
+pub use presets::DELETED_SERVER_LIMITS_KEY;
+pub(crate) use presets::{remember_server_limit_tx, upsert_preset_tx};
+pub(crate) use prompts::{
+    decode_prompt_template_row, prompt_template_by_id, upsert_prompt_template_tx,
+};
 pub(crate) use providers::upsert_provider_config_tx;
 pub(crate) use row_check::{KEYED_ROW_CHECKS, ROW_CHECKS, RowCheck};
 pub(crate) use settings::{get_setting_tx, set_setting_tx};
+pub(crate) use usage_ledger::{mark_message_usage_counted_tx, mark_received_usage_counted_tx};
 
 // ---------------------------------------------------------------------------
 // Encoding helpers
@@ -94,7 +100,7 @@ pub(super) fn parse_opt_id<T: FromStr<Err = uuid::Error>>(
     s.map(|s| parse_id::<T>(ctx, &s)).transpose()
 }
 
-pub(super) fn parse_json<T: DeserializeOwned>(ctx: &'static str, s: &str) -> StoreResult<T> {
+pub(crate) fn parse_json<T: DeserializeOwned>(ctx: &'static str, s: &str) -> StoreResult<T> {
     serde_json::from_str(s).map_err(|e| StoreError::corrupt(ctx, e))
 }
 
@@ -148,6 +154,17 @@ pub(crate) fn next_sort(conn: &Connection, table: &'static str) -> StoreResult<i
     Ok(conn.query_row(&sql, [], |r| r.get(0))?)
 }
 
+/// Moves `updated_at` forward to `at`, the time of something done on another device.
+pub(crate) fn raise_updated_at(
+    conn: &Connection,
+    id: ConversationId,
+    at: DateTime<Utc>,
+) -> StoreResult<()> {
+    conn.prepare_cached("UPDATE conversations SET updated_at = MAX(updated_at, ?2) WHERE id = ?1")?
+        .execute(params![id.to_string(), to_micros(at)])?;
+    Ok(())
+}
+
 /// Marks a conversation as active now and returns the `updated_at` it stored.
 ///
 /// Deliberately not `MAX(updated_at, now)`: if the clock was ahead and has been
@@ -192,7 +209,7 @@ pub(super) fn expect_one(
 
 /// Ensures `parent_id` is not `message_id` itself, exists in `messages`, and
 /// belongs to `conversation_id`.
-pub(super) fn validate_parent_in_conversation(
+pub(crate) fn validate_parent_in_conversation(
     conn: &Connection,
     conversation_id: ConversationId,
     message_id: MessageId,

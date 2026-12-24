@@ -13,11 +13,11 @@ use super::settings::handle_save_preferences;
 use super::*;
 
 /// Key in `app_settings` storing versioned user workspace preferences.
-pub(super) const PREFERENCES_SETTING_KEY: &str = "ui.preferences.v1";
+pub(super) use shale_store::sync::PREFERENCES_SETTING_KEY;
 
 /// Key in `app_settings` keeping the most recent preferences blob that could not be fully
 /// read, copied verbatim just before it was replaced.
-pub(super) const UNREADABLE_PREFERENCES_BACKUP_KEY: &str = "ui.preferences.v1.unreadable";
+pub(super) use shale_store::sync::UNREADABLE_PREFERENCES_BACKUP_KEY;
 
 /// Maximum number of reset settings listed by name in the recovery notification.
 const MAX_LISTED_UNREADABLE_FIELDS: usize = 5;
@@ -33,14 +33,12 @@ pub(super) fn read_preferences(store: &Store) -> StoreResult<Option<DecodedPrefe
 /// Replaces the stored preferences. If the current blob is not fully readable, it is first
 /// copied to [`UNREADABLE_PREFERENCES_BACKUP_KEY`]; when that copy fails, nothing is replaced.
 pub(super) fn write_preferences(store: &Store, preferences: &AppPreferences) -> StoreResult<()> {
-    if let Some(raw) = store.get_setting(PREFERENCES_SETTING_KEY)?
-        && !AppPreferences::decode_stored(&raw)
-            .unreadable_fields
-            .is_empty()
-    {
-        store.set_setting(UNREADABLE_PREFERENCES_BACKUP_KEY, &raw)?;
-    }
-    store.set_setting_json(PREFERENCES_SETTING_KEY, preferences)
+    store
+        .update_preferences(|stored| {
+            stored.clone_from(preferences);
+            Ok(())
+        })
+        .map(drop)
 }
 
 /// Reads the stored preferences, or those of a new profile when none were saved yet. Returns `None`
@@ -153,12 +151,13 @@ pub(super) async fn edit_stored_preferences(
     state.use_saved_always_allow(&mut preferences);
     state.keep_latest_web_search(&mut preferences);
     let web_search_before = preferences.web_search.clone();
+    let base = Box::new(preferences.clone());
     edit(&mut preferences);
     if preferences.web_search != web_search_before {
         // The save takes these settings from the cache.
         state.apply_web_search_preference(&preferences);
     }
-    let saved = handle_save_preferences(state, preferences).await;
+    let saved = handle_save_preferences(state, preferences, Some(base)).await;
     if !saved {
         state.show_last_known_preferences();
     }

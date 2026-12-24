@@ -537,6 +537,7 @@ async fn background_auto_title_works_for_reasoning_models() {
                 auto_title_mode: AutoTitleMode::ActiveModel,
                 ..AppPreferences::default()
             },
+            base: None,
         })
         .unwrap();
     engine

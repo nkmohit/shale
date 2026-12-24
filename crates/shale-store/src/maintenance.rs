@@ -27,6 +27,9 @@ use crate::integrity::{IntegrityCheckCancel, is_interrupted_store_error, is_lock
 /// Value of `PRAGMA auto_vacuum` for incremental mode.
 const AUTO_VACUUM_INCREMENTAL: i64 = 2;
 
+/// The `busy_timeout` of the writer, as in `PRE_WAL_PRAGMAS`.
+const WRITER_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Pages released per `incremental_vacuum` transaction (1 MiB of 4 KiB pages),
 /// small enough that a waiting user write is not noticeably delayed.
 const VACUUM_BATCH_PAGES: i64 = 256;
@@ -615,8 +618,13 @@ fn settle_files(
     // which does not, copies most of the content first.
     let copied = checkpoint(conn, "PASSIVE")?;
     // Holding the writer mutex keeps the files still while they are checked.
-    store.with_conn(|_writer| {
-        let mut wal_truncated = copied && checkpoint(conn, "TRUNCATE")?;
+    store.with_conn(|writer| {
+        // By the writer itself, because a checkpoint of another connection looks to sync
+        // like a change of the data, and it would then read the whole history again.
+        writer.busy_timeout(Duration::from_millis(250))?;
+        let truncated = copied.then(|| checkpoint(writer, "TRUNCATE")).transpose();
+        writer.busy_timeout(WRITER_BUSY_TIMEOUT)?;
+        let mut wal_truncated = truncated?.unwrap_or(false);
         if wal_truncated && excess_bytes(conn, path)? > 0 && commit_shortened_database(conn)? {
             wal_truncated = checkpoint(conn, "TRUNCATE")?;
         }

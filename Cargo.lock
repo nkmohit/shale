@@ -7780,6 +7780,7 @@ dependencies = [
  "markdown",
  "oo7 0.7.3",
  "proptest",
+ "ring",
  "rusqlite",
  "rustix",
  "serde",

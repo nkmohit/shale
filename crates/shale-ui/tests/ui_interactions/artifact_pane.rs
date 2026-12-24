@@ -1295,7 +1295,7 @@ fn open_with_saved_preferences(
     let saves = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&saves);
     let on_command: CommandCallback = Arc::new(move |command| {
-        if let AppCommand::SavePreferences { preferences } = command {
+        if let AppCommand::SavePreferences { preferences, .. } = command {
             sink.lock().unwrap().push(preferences);
         }
     });

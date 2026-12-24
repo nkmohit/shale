@@ -35,6 +35,7 @@ pub(super) enum LaneKey {
     Themes,
     Arena,
     Ratings,
+    Sync,
     GlobalHotkey,
     Drafts,
 }

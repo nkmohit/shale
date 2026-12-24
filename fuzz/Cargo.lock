@@ -1785,6 +1785,7 @@ dependencies = [
  "flate2",
  "fs4",
  "markdown",
+ "ring",
  "rusqlite",
  "rustix",
  "serde",

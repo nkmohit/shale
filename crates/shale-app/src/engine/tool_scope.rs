@@ -31,9 +31,7 @@ pub(super) enum ToolScope {
     Unreadable,
 }
 
-/// The servers that deleted presets were bound to, for the chats that still name these presets.
-/// Nothing else of a deleted preset is kept.
-const DELETED_SERVER_LIMITS_KEY: &str = "presets.deleted_server_limits.v1";
+use shale_store::repo::DELETED_SERVER_LIMITS_KEY;
 
 fn deleted_server_limits(store: &Store) -> StoreResult<HashMap<PresetId, Vec<String>>> {
     Ok(store

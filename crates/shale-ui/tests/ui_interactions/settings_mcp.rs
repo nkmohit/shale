@@ -1120,7 +1120,7 @@ fn web_search_toggle_backend_key_and_citation_flow(cx: &mut TestAppContext) {
 
     let commands = commands.lock().unwrap();
     assert!(commands.iter().any(
-        |c| matches!(c, AppCommand::SavePreferences { preferences } if preferences.web_search.enabled)
+        |c| matches!(c, AppCommand::SavePreferences { preferences, .. } if preferences.web_search.enabled)
     ));
     assert!(commands.iter().any(|c| matches!(
         c,

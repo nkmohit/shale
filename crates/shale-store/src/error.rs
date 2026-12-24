@@ -84,6 +84,9 @@ pub enum StoreError {
          export as Markdown instead, which leaves out the attachments"
     )]
     ExportNotImportable { reason: String },
+    /// Multi-device sync could not run or could not read a remote file.
+    #[error("sync: {0}")]
+    Sync(#[from] crate::sync::SyncError),
 
     /// A thread panicked while using the connection and its transaction could not
     /// be rolled back.

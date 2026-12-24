@@ -82,7 +82,7 @@ use shale_core::{
     ModelParams, NotificationLevel, PresetId, PresetInstance, PromptBuiltinContext, PromptCategory,
     PromptImportMode, PromptTemplate, PromptVariable, ProviderChoiceError, ProviderConfig,
     ProviderId, ProviderKind, ProviderPrice, ReasoningEffort, RenderedPrompt, SavePermission,
-    ShaleThemeTokens, ThemeAppearance, ToolApprovalState, ToolCallId, builtin_presets,
+    SecretKey, ShaleThemeTokens, ThemeAppearance, ToolApprovalState, ToolCallId, builtin_presets,
     decode_base64_utf8, encode_base64, is_portal_document, parse_mention_trigger,
     parse_slash_invocation, strip_mention_trigger,
 };
@@ -436,6 +436,8 @@ pub struct ShaleRootView {
     pub(crate) external_config_path_input: Option<Entity<InputState>>,
     pub(crate) export_path_input: Option<Entity<InputState>>,
     pub(crate) monthly_budget_input: Option<Entity<InputState>>,
+    pub(crate) sync_folder_input: Option<Entity<InputState>>,
+    pub(crate) sync_passphrase_input: Option<Entity<InputState>>,
     /// The save panel destination that `export_path_input` currently shows.
     ///
     /// The panel's replace confirmation covers one export of one conversation only, so this is
@@ -1154,6 +1156,8 @@ impl ShaleRootView {
             external_config_path_input: None,
             export_path_input: None,
             monthly_budget_input: None,
+            sync_folder_input: None,
+            sync_passphrase_input: None,
             picked_export: None,
             last_export_click: None,
             last_save_request: 0,
@@ -3325,6 +3329,34 @@ impl ShaleRootView {
         }
         input.update(cx, |s, cx| s.set_value("", window, cx));
         self.emit_command(AppCommand::ImportExternalConfig { source_path });
+        cx.notify();
+    }
+
+    /// Emits [`AppCommand::EnableSync`] and clears the passphrase field.
+    ///
+    /// While sync is on, the folder is fixed and only the passphrase is asked
+    /// for, which restores a key that is missing from the OS keychain.
+    pub(crate) fn submit_enable_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (folder_input, passphrase_input) = self.ensure_sync_inputs(window, cx);
+        let folder_path = match &self.state.sync_status.folder_path {
+            Some(current) => current.clone(),
+            None => folder_input.read(cx).value().trim().to_owned(),
+        };
+        let passphrase = SecretKey::new(passphrase_input.read(cx).value().to_string());
+        if folder_path.is_empty() || passphrase.is_empty() {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "Folder and passphrase required",
+                "Enter the full path of a folder that all your devices share, and a passphrase.",
+            );
+            cx.notify();
+            return;
+        }
+        passphrase_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.emit_command(AppCommand::EnableSync {
+            folder_path,
+            passphrase,
+        });
         cx.notify();
     }
 
@@ -7926,6 +7958,22 @@ impl ShaleRootView {
         self.import_path_input
             .as_ref()
             .expect("import_path_input is initialized when Settings → Data is opened")
+    }
+
+    /// Returns the sync folder path [`InputState`] entity.
+    #[must_use]
+    pub fn sync_folder_input(&self) -> &Entity<InputState> {
+        self.sync_folder_input
+            .as_ref()
+            .expect("sync_folder_input is initialized when Settings → Data is opened")
+    }
+
+    /// Returns the masked sync passphrase [`InputState`] entity.
+    #[must_use]
+    pub fn sync_passphrase_input(&self) -> &Entity<InputState> {
+        self.sync_passphrase_input
+            .as_ref()
+            .expect("sync_passphrase_input is initialized when Settings → Data is opened")
     }
 
     /// Returns the External IDE/App Config path [`InputState`] entity.

@@ -350,6 +350,7 @@ fn prepare_with(backup_path: &Path, target_db: &Path, on_step: OnStep<'_>) -> St
     } else {
         snapshot_into(backup_path, &staged)?;
     }
+    mark_sync_copy_as_restored(&staged)?;
     make_private_and_sync(&staged)?;
     let verified = verify_backup_file(&staged)?;
     on_step(RestoreStep::NewDatabaseChecked)?;
@@ -731,6 +732,25 @@ fn copy_with_final_name(from: &Path, to: &Path) -> StoreResult<()> {
     copy_regular_file_private(from, &partial)?;
     make_private_and_sync(&partial)?;
     guard.persist(to)?;
+    Ok(())
+}
+
+/// Makes sync recognize the database as a restored one. On Windows it can get the creation
+/// time of the file that it replaces, which is all that sync looks at there.
+fn mark_sync_copy_as_restored(staged: &Path) -> StoreResult<()> {
+    let conn = Connection::open_with_flags(staged, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let has_sync: bool = conn
+        .query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_profile')",
+        [],
+            |r| r.get(0),
+        )
+        // The check that follows says what is wrong with the file.
+        .unwrap_or(false);
+    if has_sync {
+        conn.execute("UPDATE sync_profile SET database_file = 'restored'", [])?;
+    }
+    conn.close().map_err(|(_, err)| err)?;
     Ok(())
 }
 
