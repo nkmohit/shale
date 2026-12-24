@@ -14248,7 +14248,7 @@ mod tests {
             state.apply_core_event(shown);
             state.global_search_selected = 1;
             assert!(state.apply_core_event(event.clone()).repeat_global_search);
-            assert_eq!(state.search_hits, [other.clone()]);
+            assert_eq!(state.search_hits, std::slice::from_ref(&other));
             assert_eq!(state.global_search_selected, 0);
 
             // Nothing of this conversation is shown any more.

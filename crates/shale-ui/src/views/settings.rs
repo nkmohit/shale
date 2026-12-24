@@ -2707,7 +2707,7 @@ impl ShaleRootView {
                     .child(stat_tile(
                         "cost-total-value",
                         period_heading,
-                        total_cost_text.clone(),
+                        total_cost_text,
                         format!("Budget: {}/mo", format_usd(self.state.monthly_budget_usd)),
                     ))
                     .child(stat_tile(

@@ -540,7 +540,7 @@ fn usage_by_day_shows_chart_table_subtotals_and_unknown_cost(cx: &mut TestAppCon
     });
     state.apply_core_event(CoreEvent::UsageByDayUpdated {
         period: CostPeriod::Last30Days,
-        usage: usage.clone(),
+        usage,
     });
     let (handle, view, commands) = mount_window(cx, state);
 
