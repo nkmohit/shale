@@ -846,12 +846,12 @@ impl MarkdownWriter<'_, '_, '_> {
             }
             Node::Link(link) => {
                 let url = self.safe_url(&link.url);
-                self.link(url.as_deref(), &link.children, depth);
+                self.web_link(url.as_deref(), &link.children, depth);
             }
             Node::LinkReference(link) => {
                 let url = self.definitions.get(link.identifier.as_str());
                 let url = url.cloned().flatten();
-                self.link(url.as_deref(), &link.children, depth);
+                self.web_link(url.as_deref(), &link.children, depth);
             }
             Node::Image(image) => {
                 let url = self.safe_url(&image.url);
@@ -920,7 +920,7 @@ impl MarkdownWriter<'_, '_, '_> {
     }
 
     /// Writes a link to `url`, or only its text if the address must not open.
-    fn link(&mut self, url: Option<&str>, children: &[Node], depth: usize) {
+    fn web_link(&mut self, url: Option<&str>, children: &[Node], depth: usize) {
         match url {
             Some(url) => {
                 self.page.open_link(url);
