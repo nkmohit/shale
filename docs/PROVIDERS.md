@@ -242,7 +242,7 @@ First check whether a [preset](#installing-a-preset) covers your server: Firewor
 - Shale uses your `base_url` verbatim (trimming only a trailing `/`) and sends requests to `{base_url}/chat/completions` and `{base_url}/models`.
 - Non-loopback endpoints require `https://` to prevent plaintext credential transmission.
 - A gateway on a private network must use a private IP address, a `.local` or `.lan` name, or a hostname without a dot. Any other name, such as `llm.corp.example.com`, is treated as public, and the request is rejected if it resolves to a private address (`10.x`, `172.16.x` to `172.31.x`, `192.168.x`, or IPv6 `fc00::/7`).
-- The server certificate must chain to a public root. Shale does not use the operating system's certificate store, so a certificate from an internal CA is rejected ([#536](https://github.com/nkmohit/shale/issues/536)).
+- The server certificate must chain to a CA that the operating system trusts or to a bundled Mozilla root. For an internal CA, add it to the OS certificate store (see [Certificate trust](#certificate-trust)).
 - If a server answers HTTP `400` or `422` and the error message names `stream_options`, `reasoning_effort`, `temperature`, or `top_p`, Shale drops the named parameter and retries. This repeats if the next response rejects another one. Each parameter is dropped at most once, so there are at most four such retries. When a message names both `temperature` and `top_p`, `top_p` is dropped first. Shale tells you once per model when Temperature, Top-p or Reasoning effort is not used. The tool list is also dropped, once, when the message is a known refusal, such as `does not support tools`. In a title or **Compact Branch** request, where Shale chooses `reasoning_effort` itself, it also steps that level down when the message names none of these.
 - If the message says that `max_tokens` is not supported, Shale sends the limit once more as `max_completion_tokens`, or the other way round. This covers names that Shale cannot recognize, such as an Azure deployment called `my-deployment`. If the new name is rejected too, you see the first error. A message that only says the limit is too large or too small is reported as an error.
 - Shale remembers the accepted name of the limit, and a `temperature` or `top_p` that is not supported, for each model and reasoning effort of a provider, until you change provider settings or restart.
@@ -265,12 +265,32 @@ These rules apply to every provider:
 
 ---
 
-## Network Proxies
+## Proxies & Certificate Trust
 
-- **Environment variables only**: Cloud requests honor `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` (or their lowercase forms) from the environment Shale was started with. Shale does not read the proxy configured in macOS, Windows, or Linux desktop settings, and it does not support PAC files. An app started from the Dock, Start menu, or a desktop launcher usually does not see variables set in a shell profile.
-- **Proxy types**: `http://` and `https://` proxy URLs. SOCKS proxies are not supported.
-- **Local traffic is direct**: Startup detection, local runtime discovery, and loopback or private-LAN base URLs (private IP addresses, `.local` and `.lan` names, and hostnames without a dot) always bypass the proxy. List any other host that should be reached without the proxy in `NO_PROXY`. This changes only the route: a dotted hostname that resolves to a private address is still rejected, with or without a proxy (see [URL & compatibility rules](#custom-openai-compatible-endpoints)).
-- **DNS must work locally**: Before sending a request through a proxy, Shale resolves the provider hostname itself and rejects blocked addresses. If this machine cannot resolve public hostnames, the request fails even when the proxy could resolve them.
+### Proxy selection
+
+Requests to public endpoints pick a proxy in this order:
+
+1. **Environment**: `HTTPS_PROXY`, `HTTP_PROXY`, and `ALL_PROXY` (or their lowercase forms). If any of them is set, the OS settings are ignored, even when Shale cannot use the value.
+2. **OS network settings**: macOS **System Settings → Network → Proxies** (web proxy, secure web proxy, and the bypass list) and Windows **Internet Options → Connections → LAN settings** (including the per-machine policy). This is what applies when Shale is launched from Finder, the Dock, or the Start menu, which do not pass on shell variables. On Linux only the environment variables are read.
+3. **Direct connection**.
+
+- **Changes apply without a restart**: Shale compares the OS settings before each request to a provider. A connected MCP server keeps the proxy it was connected with until it reconnects.
+- **`NO_PROXY`** is honored for both sources, and `NO_PROXY=*` forces direct connections.
+- **Local traffic is direct**: Startup detection, local runtime discovery, and loopback or private-LAN base URLs (private IP addresses, `.local` and `.lan` names, and hostnames without a dot) always bypass the proxy. The same holds for MCP servers. List any other host that should be reached without the proxy in `NO_PROXY` or in the bypass list of the OS. This changes only the route: a dotted provider hostname that resolves to a private address is still rejected, with or without a proxy (see [URL & compatibility rules](#custom-openai-compatible-endpoints)).
+- **Keys stay encrypted**: Requests to providers and MCP servers on public hosts use `https://`, for which the proxy only opens a tunnel (`CONNECT`). It sees the host name, not the API key or the content.
+- **`http://` pages are readable**: `@url` and the `web_fetch` tool also accept `http://` addresses. An HTTP proxy can read the full address and the content of such a page. No API key is sent with it.
+
+**Limits:**
+- Automatic configuration (PAC/WPAD) scripts and SOCKS proxies are not used. Shale logs a warning when the OS has only a PAC script configured. Set `HTTPS_PROXY` instead.
+- Credentials saved for an OS proxy are not read. For a proxy that needs a password, set `HTTPS_PROXY=http://user:password@host:port`.
+- **DNS must work locally**: Before sending a request through a proxy, Shale resolves the target hostname itself and rejects blocked addresses. If this machine cannot resolve public hostnames, the request fails even when the proxy could resolve them.
+
+### Certificate trust
+
+HTTPS connections, including MCP servers over HTTP, accept certificates that chain to the OS certificate store (macOS Keychain trust settings, the Windows `ROOT` store, or the Linux system bundle) or to the bundled Mozilla roots. A gateway signed by an internal CA, or a TLS-inspecting proxy, works once its CA is trusted by the OS.
+
+`SSL_CERT_FILE` and `SSL_CERT_DIR` replace the OS store when set; the Mozilla roots stay trusted. The store is read once per process, so restart Shale after adding a CA. There is no option to ignore certificate errors.
 
 ---
 

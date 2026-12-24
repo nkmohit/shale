@@ -364,7 +364,14 @@ impl McpClient {
                 StdioTransport::spawn(command, args, env, events_tx)?
             }
             McpTransport::Http { url, headers } => {
-                Arc::new(HttpTransport::new(url, headers, events_tx)?)
+                let (url, headers) = (url.clone(), headers.clone());
+                // Reads the OS proxy settings and certificate store, which block.
+                let built = tokio::task::spawn_blocking(move || {
+                    HttpTransport::new(&url, &headers, events_tx)
+                })
+                .await
+                .map_err(|err| McpError::Http(format!("client setup failed: {err}")))?;
+                Arc::new(built?)
             }
         };
         Self::from_transport(config.id.clone(), transport, events_rx, options).await

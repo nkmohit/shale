@@ -7,7 +7,7 @@ use shale_core::{
     PromptImportMode, PromptLibrary, PromptTemplate, SpendGuardrail, SpendScope, UpdateCheckStatus,
     import_zed_themes,
 };
-use shale_providers::{LinuxPackageFormat, UpdateChecker, UpdateStatus};
+use shale_providers::{LinuxPackageFormat, UpdateChecker, UpdateError, UpdateStatus};
 
 use crate::cli::{APP_VERSION, acknowledge_startup_notice};
 use crate::hotkey::{HotkeyCommand, HotkeyReply};
@@ -89,14 +89,21 @@ async fn installed_linux_package_format() -> Option<LinuxPackageFormat> {
 }
 
 pub(super) async fn handle_check_for_updates(state: &Arc<EngineState>) {
-    let checker_res = match &state.config.update_endpoint_override {
-        Some(endpoint) => UpdateChecker::with_endpoint(endpoint),
-        None => UpdateChecker::new(),
-    }
-    .and_then(|checker| match &state.config.update_public_key_override {
-        Some(public_key) => checker.with_release_public_key(public_key),
-        None => Ok(checker),
-    });
+    let endpoint = state.config.update_endpoint_override.clone();
+    let public_key = state.config.update_public_key_override.clone();
+    // Reads the OS proxy settings and certificate store, which block.
+    let built = tokio::task::spawn_blocking(move || {
+        match endpoint {
+            Some(endpoint) => UpdateChecker::with_endpoint(endpoint),
+            None => UpdateChecker::new(),
+        }
+        .and_then(|checker| match &public_key {
+            Some(public_key) => checker.with_release_public_key(public_key),
+            None => Ok(checker),
+        })
+    })
+    .await;
+    let checker_res = built.unwrap_or_else(|err| Err(UpdateError::Network(err.to_string())));
     let checker = match checker_res {
         Ok(c) => c.with_package_format(installed_linux_package_format().await),
         Err(err) => {

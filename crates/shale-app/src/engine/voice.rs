@@ -158,12 +158,19 @@ impl EngineState {
         })
         .await
         .map_err(|err| format!("Could not load providers: {err}"))??;
-        let client = if local_network_only {
-            OpenAiAudioClient::new_local_only_with_pool(&endpoint, api_key, &self.http_client_pool)
-        } else {
-            OpenAiAudioClient::new_with_pool(&endpoint, api_key, &self.http_client_pool)
-        };
-        client.map_err(|err| err.to_string())
+        let pool = Arc::clone(&self.http_client_pool);
+        // A new client can read the OS proxy settings and the certificate store,
+        // which must not hold up an async worker.
+        tokio::task::spawn_blocking(move || {
+            if local_network_only {
+                OpenAiAudioClient::new_local_only_with_pool(&endpoint, api_key, &pool)
+            } else {
+                OpenAiAudioClient::new_with_pool(&endpoint, api_key, &pool)
+            }
+        })
+        .await
+        .map_err(|err| format!("The voice client could not be created: {err}"))?
+        .map_err(|err| err.to_string())
     }
 
     /// Waits until the work queued in `lane` so far is done, so a change made just

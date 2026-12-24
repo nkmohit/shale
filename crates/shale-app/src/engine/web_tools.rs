@@ -166,12 +166,20 @@ impl WebTurn {
             None
         } else {
             let api_key = load_backend_key(state, config.backend).await;
-            match WebSearchClient::new(
-                &config,
-                api_key,
-                &state.http_client_pool,
-                state.config.web_search_endpoint_override.as_deref(),
-            ) {
+            let pool = Arc::clone(&state.http_client_pool);
+            let endpoint_override = state.config.web_search_endpoint_override.clone();
+            // A new client can read the OS proxy settings and the certificate store,
+            // which must not hold up an async worker.
+            let built = tokio::task::spawn_blocking(move || {
+                WebSearchClient::new(&config, api_key, &pool, endpoint_override.as_deref())
+            })
+            .await
+            .unwrap_or_else(|err| {
+                Err(ProviderError::InvalidConfig(format!(
+                    "The web search client could not be created: {err}"
+                )))
+            });
+            match built {
                 Ok(client) => Some(client),
                 Err(err) => {
                     // The user turned search on, so a silent downgrade to

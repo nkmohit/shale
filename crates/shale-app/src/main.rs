@@ -103,6 +103,11 @@ fn main() -> ExitCode {
     };
 
     let diagnostics = diagnostics::init();
+
+    // Before any HTTP client exists: apps started from Finder, the Dock, or the
+    // Start menu get no proxy variables, only the OS network settings.
+    shale_app::os_proxy::install();
+
     startup_trace.mark("cli_and_tracing");
     run_app(config, &diagnostics, startup_trace)
 }
