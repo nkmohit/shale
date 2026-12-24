@@ -21,6 +21,8 @@ pub mod knowledge;
 pub mod maintenance;
 pub mod migrations;
 pub mod pdf;
+mod profile;
+pub mod relocate;
 pub mod repo;
 pub mod search;
 pub mod secrets;
@@ -51,6 +53,10 @@ pub use knowledge::{
     quantize_embedding,
 };
 pub use maintenance::{CompactionOutcome, MaintenanceReport, RemainingData, StorageMaintenance};
+pub use relocate::{
+    DefaultDatabase, DefaultDatabaseStatus, PreparedDatabase, is_windows_network_path,
+    prepare_default_database, record_former_location_check,
+};
 pub use search::{ReindexBatch, SNIPPET_CLOSE, SNIPPET_OPEN};
 pub use secrets::{MemorySecretStore, default_secret_store};
 

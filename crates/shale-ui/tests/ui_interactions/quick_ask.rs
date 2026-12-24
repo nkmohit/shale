@@ -155,6 +155,7 @@ fn quick_ask_enter_streams_in_place_stop_and_esc_cancel_and_mod_enter_promotes(
         view.update(cx, |v, cx| {
             v.apply_core_event(
                 CoreEvent::QuickAskDelta {
+                    window_id: v.state().window_id,
                     request_id: 999,
                     text_delta: "STALE".into(),
                     reasoning_delta: None,
@@ -164,6 +165,7 @@ fn quick_ask_enter_streams_in_place_stop_and_esc_cancel_and_mod_enter_promotes(
             );
             v.apply_core_event(
                 CoreEvent::QuickAskDelta {
+                    window_id: v.state().window_id,
                     request_id: 1,
                     text_delta: "`Send` allows ownership transfer across threads.".into(),
                     reasoning_delta: None,
@@ -188,7 +190,8 @@ fn quick_ask_enter_streams_in_place_stop_and_esc_cancel_and_mod_enter_promotes(
         assert!(commands.lock().unwrap().iter().any(|c| matches!(
             c,
             AppCommand::CancelQuickAsk {
-                request_id: Some(1)
+                request_id: Some(1),
+                ..
             }
         )));
 
@@ -200,6 +203,7 @@ fn quick_ask_enter_streams_in_place_stop_and_esc_cancel_and_mod_enter_promotes(
         view.update(cx, |v, cx| {
             v.apply_core_event(
                 CoreEvent::QuickAskDelta {
+                    window_id: v.state().window_id,
                     request_id: 2,
                     text_delta: "Send moves across threads; Sync shares references.".into(),
                     reasoning_delta: None,
@@ -209,6 +213,7 @@ fn quick_ask_enter_streams_in_place_stop_and_esc_cancel_and_mod_enter_promotes(
             );
             v.apply_core_event(
                 CoreEvent::QuickAskCompleted {
+                    window_id: v.state().window_id,
                     request_id: 2,
                     usage: None,
                     latency: Some(shale_core::ResponseLatency::from_metrics(42, 320, 48)),
@@ -251,7 +256,8 @@ fn quick_ask_enter_streams_in_place_stop_and_esc_cancel_and_mod_enter_promotes(
         assert!(commands.lock().unwrap().iter().any(|c| matches!(
             c,
             AppCommand::CancelQuickAsk {
-                request_id: Some(3)
+                request_id: Some(3),
+                ..
             }
         )));
     })
@@ -288,6 +294,7 @@ fn quick_ask_prevents_stale_answer_promotion_and_handles_error_and_mid_stream_pr
         view.update(cx, |v, cx| {
             v.apply_core_event(
                 CoreEvent::QuickAskDelta {
+                    window_id: v.state().window_id,
                     request_id: 1,
                     text_delta: "Answer to A".into(),
                     reasoning_delta: None,
@@ -297,6 +304,7 @@ fn quick_ask_prevents_stale_answer_promotion_and_handles_error_and_mid_stream_pr
             );
             v.apply_core_event(
                 CoreEvent::QuickAskCompleted {
+                    window_id: v.state().window_id,
                     request_id: 1,
                     usage: None,
                     latency: None,
@@ -354,6 +362,7 @@ fn quick_ask_prevents_stale_answer_promotion_and_handles_error_and_mid_stream_pr
         view.update(cx, |v, cx| {
             v.apply_core_event(
                 CoreEvent::QuickAskDelta {
+                    window_id: v.state().window_id,
                     request_id: 2,
                     text_delta: "Answer to C".into(),
                     reasoning_delta: None,
@@ -363,6 +372,7 @@ fn quick_ask_prevents_stale_answer_promotion_and_handles_error_and_mid_stream_pr
             );
             v.apply_core_event(
                 CoreEvent::QuickAskCompleted {
+                    window_id: v.state().window_id,
                     request_id: 2,
                     usage: None,
                     latency: None,
@@ -400,6 +410,7 @@ fn quick_ask_prevents_stale_answer_promotion_and_handles_error_and_mid_stream_pr
         view.update(cx, |v, cx| {
             v.apply_core_event(
                 CoreEvent::QuickAskDelta {
+                    window_id: v.state().window_id,
                     request_id: 3,
                     text_delta: "Partial before crash".into(),
                     reasoning_delta: None,
@@ -409,6 +420,7 @@ fn quick_ask_prevents_stale_answer_promotion_and_handles_error_and_mid_stream_pr
             );
             v.apply_core_event(
                 CoreEvent::QuickAskError {
+                    window_id: v.state().window_id,
                     request_id: 3,
                     error: "upstream 502".into(),
                 },
@@ -458,6 +470,7 @@ fn quick_ask_prevents_stale_answer_promotion_and_handles_error_and_mid_stream_pr
         view.update(cx, |v, cx| {
             v.apply_core_event(
                 CoreEvent::QuickAskDelta {
+                    window_id: v.state().window_id,
                     request_id: 4,
                     text_delta: "Halfway through".into(),
                     reasoning_delta: None,
@@ -480,7 +493,8 @@ fn quick_ask_prevents_stale_answer_promotion_and_handles_error_and_mid_stream_pr
                 cmds.iter().any(|c| matches!(
                     c,
                     AppCommand::CancelQuickAsk {
-                        request_id: Some(4)
+                        request_id: Some(4),
+                        ..
                     }
                 )),
                 "Cmd-Enter mid-stream must cancel the active Quick Ask stream"
@@ -499,6 +513,104 @@ fn quick_ask_prevents_stale_answer_promotion_and_handles_error_and_mid_stream_pr
         }
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn quick_ask_in_two_windows_keeps_each_answer_in_its_own_window(cx: &mut TestAppContext) {
+    // Mount both windows before typing: every mount registers the key bindings again, and
+    // both windows must handle Enter the same way to end up with equal request ids.
+    let windows = ["Question from A", "Question from B"].map(|prompt| {
+        let mut state = demo_showcase_state();
+        state.quick_ask.prompt.clear();
+        state.quick_ask.clear_answer();
+        (prompt, mount_window(cx, state))
+    });
+    let requests = windows
+        .each_ref()
+        .map(|(prompt, (handle, view, commands))| {
+            cx.update_window((*handle).into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.click("titlebar-quick-ask", cx);
+                let qa_input = view.read(cx).quick_ask_input().clone();
+                qa_input.update(cx, |s, cx| {
+                    s.set_value(*prompt, window, cx);
+                    s.focus(window, cx);
+                });
+                window.render_frame(cx);
+                window.press("enter", cx);
+            })
+            .unwrap();
+            // The newest request is the one that the window is waiting on.
+            commands
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find_map(|c| match c {
+                    AppCommand::RunQuickAsk {
+                        window_id,
+                        request_id,
+                        ..
+                    } => Some((*window_id, *request_id)),
+                    _ => None,
+                })
+                .expect("submitting Quick Ask must emit RunQuickAsk")
+        });
+
+    let [(window_a, request_a), (window_b, request_b)] = requests;
+    assert_ne!(window_a, window_b, "each window needs its own scope");
+    assert_eq!(request_a, request_b, "windows count request ids separately");
+
+    // The engine broadcasts every event to both windows.
+    let events = [
+        CoreEvent::QuickAskCompleted {
+            window_id: window_a,
+            request_id: request_a,
+            usage: None,
+            latency: None,
+            status: MessageStatus::Cancelled,
+        },
+        CoreEvent::QuickAskDelta {
+            window_id: window_b,
+            request_id: request_b,
+            text_delta: "Answer for B".into(),
+            reasoning_delta: None,
+        },
+        // A late error for A must not reach B either.
+        CoreEvent::QuickAskError {
+            window_id: window_a,
+            request_id: request_a,
+            error: "error for A".into(),
+        },
+        CoreEvent::QuickAskCompleted {
+            window_id: window_b,
+            request_id: request_b,
+            usage: None,
+            latency: None,
+            status: MessageStatus::Complete,
+        },
+    ];
+    for (_, (handle, view, _)) in &windows {
+        cx.update_window((*handle).into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                for event in events.clone() {
+                    v.apply_core_event(event, window, cx);
+                }
+            });
+        })
+        .unwrap();
+    }
+
+    cx.update(|cx| {
+        let a = &windows[0].1.1.read(cx).state().quick_ask;
+        assert_eq!(a.response, "");
+        assert_eq!(a.response_status, Some(MessageStatus::Cancelled));
+        let b = &windows[1].1.1.read(cx).state().quick_ask;
+        assert_eq!(b.response, "Answer for B");
+        assert_eq!(b.response_status, Some(MessageStatus::Complete));
+        assert_eq!(b.error, None);
+        assert!(!b.is_streaming);
+    });
 }
 
 #[gpui_kit::test]
