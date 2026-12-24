@@ -561,42 +561,10 @@ pub fn audit_composer_toolbar_strict(
     violations
 }
 
-/// Audits the primary composer frame and core send/model/context actions inside the viewport.
-#[must_use]
-pub fn audit_composer_primary_bounds(
-    window: &Window,
-    surface: &str,
-    vw: f32,
-    vh: f32,
-    expect_compact_chip: bool,
-) -> Vec<LayoutViolation> {
-    let submit_id = active_composer_submit_id(window);
-    let mut children = vec![
-        "composer-attach-btn",
-        "composer-model-picker",
-        "composer-preset-pill",
-        "composer-context-gauge",
-        submit_id,
-    ];
-    if expect_compact_chip {
-        children.push("composer-compact-branch-chip");
-    }
-    let mut all = vec!["shale-composer-card"];
-    all.extend_from_slice(&children);
-
-    let mut violations = Vec::new();
-    violations.extend(check_within_viewport(window, surface, &all, vw, vh));
-    violations.extend(check_within_container(
-        window,
-        surface,
-        "shale-composer-card",
-        &children,
-    ));
-    violations.extend(check_accessible_names(window, surface, &children));
-    violations
-}
-
-/// Audits standalone or overlay Quick Ask card and footer action visibility inside the viewport.
+/// Audits the Quick Ask card and its footer actions inside the viewport.
+///
+/// "Open in Arena" belongs to the overlay only: the standalone window never draws Arena, so
+/// offering it there would discard the answer.
 #[must_use]
 pub fn audit_quick_ask_footer(
     window: &Window,
@@ -604,41 +572,113 @@ pub fn audit_quick_ask_footer(
     vw: f32,
     vh: f32,
 ) -> Vec<LayoutViolation> {
-    let ids = [
-        "shale-quick-ask-card",
-        "quick-ask-input",
-        "quick-ask-model-chip",
-        "quick-ask-promote",
-        "quick-ask-arena",
-    ];
+    let standalone = window.try_find("shale-standalone-quick-ask").is_some();
+    let mut actions = vec!["quick-ask-promote"];
     let mut violations = Vec::new();
+    if !standalone {
+        actions.push("quick-ask-arena");
+    } else if window.try_find("quick-ask-arena").is_some() {
+        violations.push(LayoutViolation {
+            surface: surface.to_owned(),
+            element_id: "quick-ask-arena".to_owned(),
+            detail: "offered in the standalone window, which cannot show Arena".to_owned(),
+        });
+    }
+
+    let mut children = vec!["quick-ask-input", "quick-ask-model-chip"];
+    children.extend_from_slice(&actions);
+    let mut ids = vec!["shale-quick-ask-card"];
+    ids.extend_from_slice(&children);
+
     violations.extend(check_within_viewport(window, surface, &ids, vw, vh));
     violations.extend(check_within_container(
         window,
         surface,
         "shale-quick-ask-card",
-        &[
-            "quick-ask-input",
-            "quick-ask-model-chip",
-            "quick-ask-promote",
-            "quick-ask-arena",
-        ],
+        &children,
     ));
+    violations.extend(check_within_container(
+        window,
+        surface,
+        "quick-ask-footer",
+        &actions,
+    ));
+    violations.extend(check_horizontal_order_no_overlap(window, surface, &actions));
+    let mut named = vec!["shale-quick-ask-card", "quick-ask-model-chip"];
+    named.extend_from_slice(&actions);
+    violations.extend(check_accessible_names(window, surface, &named));
+    violations
+}
+
+/// Smallest readable width of an Arena column and of the model name in its header. Both are in
+/// rems because the text they hold grows with the zoom.
+const ARENA_COLUMN_MIN_REMS: f32 = 16.0;
+const ARENA_MODEL_LABEL_MIN_REMS: f32 = 7.0;
+
+const ARENA_BADGE_KINDS: &[&str] = &["fastest", "cheapest", "tps", "winner"];
+
+/// Audits Arena column `idx`, which must already be scrolled into view: the whole column shows,
+/// its model name is readable, and no badge or action is cut.
+#[must_use]
+pub fn audit_arena_column(
+    window: &Window,
+    surface: &str,
+    idx: usize,
+    vw: f32,
+    vh: f32,
+) -> Vec<LayoutViolation> {
+    let column = format!("arena-col-{idx}");
+    let model = format!("arena-col-model-{idx}");
+    let label = format!("arena-col-model-label-{idx}");
+    let winner = format!("arena-pick-winner-{idx}");
+    let proceed = format!("arena-continue-chat-{idx}");
+    let strip = format!("arena-col-badges-{idx}");
+    let body = format!("arena-col-body-{idx}");
+    let parts = [
+        model.as_str(),
+        label.as_str(),
+        body.as_str(),
+        winner.as_str(),
+        proceed.as_str(),
+    ];
+
+    let mut violations =
+        check_within_container(window, surface, "arena-columns-viewport", &[&column]);
+    violations.extend(check_within_container(window, surface, &column, &parts));
+    violations.extend(check_within_viewport(window, surface, &parts, vw, vh));
     violations.extend(check_horizontal_order_no_overlap(
         window,
         surface,
-        &["quick-ask-promote", "quick-ask-arena"],
+        &[&winner, &proceed],
     ));
     violations.extend(check_accessible_names(
         window,
         surface,
-        &[
-            "shale-quick-ask-card",
-            "quick-ask-model-chip",
-            "quick-ask-promote",
-            "quick-ask-arena",
-        ],
+        &[&model, &winner, &proceed],
     ));
+    let rem = f32::from(window.rem_size());
+    violations.extend(check_min_size(
+        window,
+        surface,
+        &body,
+        ARENA_COLUMN_MIN_REMS * rem,
+        1.0,
+    ));
+    violations.extend(check_min_size(
+        window,
+        surface,
+        &label,
+        ARENA_MODEL_LABEL_MIN_REMS * rem,
+        1.0,
+    ));
+
+    for kind in ARENA_BADGE_KINDS {
+        let badge = format!("arena-badge-{kind}-{idx}");
+        if try_find_id(window, &badge).is_some() {
+            violations.extend(check_within_container(window, surface, &strip, &[&badge]));
+            violations.extend(check_within_container(window, surface, &column, &[&badge]));
+        }
+    }
     violations
 }
 

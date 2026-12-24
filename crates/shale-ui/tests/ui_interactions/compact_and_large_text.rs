@@ -1,39 +1,13 @@
 //! Geometry, bounds containment, overflow, and intact-cell regression checks for
 //! compact viewports (`900x600`, `1024x700`, `680x420`) and `140%` UI font scale,
 //! paired with wide-viewport controls (`1440x900`, `900x650`).
+//!
+//! The checks state rules (inside the window or reachable by scrolling, no overlap, no cut
+//! text) rather than positions, so a layout may change as long as it stays usable.
 
+use super::helpers::*;
 use super::layout_audit::*;
 use super::*;
-
-fn mount_sized(
-    cx: &mut TestAppContext,
-    w: f32,
-    h: f32,
-    state: shale_ui::ShaleUiState,
-) -> (
-    WindowHandle<Root>,
-    Entity<ShaleRootView>,
-    Arc<Mutex<Vec<AppCommand>>>,
-) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        register_keybindings(cx);
-    });
-    let captured: Arc<Mutex<Vec<AppCommand>>> = Arc::new(Mutex::new(Vec::new()));
-    let sink = captured.clone();
-    let cb: CommandCallback = Arc::new(move |cmd| {
-        if let Ok(mut guard) = sink.lock() {
-            guard.push(cmd);
-        }
-    });
-    let mut content = None;
-    let handle = cx.open_window(size(px(w), px(h)), |window, cx| {
-        let view = cx.new(|cx| ShaleRootView::with_state(state, cb, window, cx));
-        content = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    (handle, content.expect("root view mounted"), captured)
-}
 
 fn mount_standalone_quick_ask(
     cx: &mut TestAppContext,
@@ -67,6 +41,14 @@ fn mount_standalone_quick_ask(
         content.expect("standalone quick ask mounted"),
         captured,
     )
+}
+
+/// Clicks just inside the right edge of a control. The left group of the Quick Ask footer clips
+/// its content, which bounds do not show, but a cut edge does not receive the click.
+fn click_right_edge(window: &mut gpui_kit::Window, cx: &mut gpui_kit::App, id: &'static str) {
+    let bounds = window.find(id).bounds();
+    let offset = point(bounds.size.width - px(2.), bounds.size.height / 2.);
+    window.click_at(id, offset, cx);
 }
 
 fn showcase_state(scale: f32) -> shale_ui::ShaleUiState {
@@ -120,7 +102,7 @@ fn wide_control_chat_composer_and_titlebar_stay_unclipped_at_100_and_140_scale(
 ) {
     for scale in [1.0_f32, 1.4_f32] {
         let state = showcase_state(scale);
-        let (handle, view, _) = mount_sized(cx, 1440.0, 900.0, state);
+        let (handle, view, _) = mount_window_with_size(cx, state, size(px(1440.0), px(900.0)));
 
         cx.update_window(handle.into(), |_, window, cx| {
             let scroller = view.read(cx).scroller().clone();
@@ -162,7 +144,7 @@ fn wide_control_settings_presets_and_prompts_stay_in_pane_at_100_and_140_scale(
         let mut state = showcase_state(scale);
         state.mode = AppMode::Settings;
         state.settings_tab = SettingsTab::Presets;
-        let (handle, view, _) = mount_sized(cx, 1440.0, 900.0, state);
+        let (handle, view, _) = mount_window_with_size(cx, state, size(px(1440.0), px(900.0)));
 
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -240,101 +222,196 @@ fn wide_control_settings_presets_and_prompts_stay_in_pane_at_100_and_140_scale(
     }
 }
 
-#[gpui_kit::test]
-fn wide_control_arena_four_columns_keep_identities_and_actions_at_100_and_140_scale(
-    cx: &mut TestAppContext,
-) {
-    for scale in [1.0_f32, 1.4_f32] {
-        let mut state = showcase_state(scale);
-        state.mode = AppMode::Arena;
-        let (handle, view, _) = mount_sized(cx, 1440.0, 900.0, state);
-
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            let surface = format!("wide-arena-4col-1440x900-{}%", (scale * 100.0) as u32);
-            let model_ids = [
-                "arena-col-model-0",
-                "arena-col-model-1",
-                "arena-col-model-2",
-                "arena-col-model-3",
-            ];
-            let winner_ids = [
-                "arena-pick-winner-0",
-                "arena-pick-winner-1",
-                "arena-pick-winner-2",
-                "arena-pick-winner-3",
-            ];
-            let continue_ids = [
-                "arena-continue-chat-0",
-                "arena-continue-chat-1",
-                "arena-continue-chat-2",
-                "arena-continue-chat-3",
-            ];
-
-            let mut violations = audit_titlebar(window, &surface, 1440.0, 900.0);
-            violations.extend(check_within_viewport(
-                window, &surface, &model_ids, 1440.0, 900.0,
-            ));
-            violations.extend(check_within_viewport(
-                window,
-                &surface,
-                &winner_ids,
-                1440.0,
-                900.0,
-            ));
-            violations.extend(check_within_viewport(
-                window,
-                &surface,
-                &continue_ids,
-                1440.0,
-                900.0,
-            ));
-            violations.extend(check_within_container(
-                window,
-                &surface,
-                "shale-arena-view",
-                &model_ids,
-            ));
-            violations.extend(check_within_container(
-                window,
-                &surface,
-                "shale-arena-view",
-                &winner_ids,
-            ));
-            violations.extend(check_within_container(
-                window,
-                &surface,
-                "shale-arena-view",
-                &continue_ids,
-            ));
-            violations.extend(check_horizontal_order_no_overlap(
-                window, &surface, &model_ids,
-            ));
-            violations.extend(check_accessible_names(window, &surface, &model_ids));
-            for id in model_ids {
-                violations.extend(check_min_size(window, &surface, id, 120.0, 20.0));
-            }
-            for (win_id, cont_id) in winner_ids.iter().zip(continue_ids.iter()) {
-                violations.extend(check_horizontal_order_no_overlap(
-                    window,
-                    &surface,
-                    &[win_id, cont_id],
-                ));
-            }
-            assert_no_violations(&violations);
-
-            // Winner selection stays reachable via click.
-            window.click("arena-pick-winner-1", cx);
-            assert_eq!(
-                view.read(cx)
-                    .state()
-                    .arena_session
-                    .as_ref()
-                    .and_then(|s| s.winner),
-                Some(1)
+/// Checks that every Arena column can be brought into view and is readable and usable there.
+/// Columns that share the window must all show at once; otherwise the jump buttons must reach them.
+fn audit_arena(
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+    surface: &str,
+    w: f32,
+    h: f32,
+) -> Vec<LayoutViolation> {
+    let mut violations = audit_titlebar(window, surface, w, h);
+    violations.extend(check_within_viewport(
+        window,
+        surface,
+        &["shale-arena-view", "arena-columns-viewport"],
+        w,
+        h,
+    ));
+    let columns_scroll = window.try_find("arena-column-nav").is_some();
+    if columns_scroll {
+        violations.extend(check_within_viewport(
+            window,
+            surface,
+            &[
+                "arena-col-nav-0",
+                "arena-col-nav-1",
+                "arena-col-nav-2",
+                "arena-col-nav-3",
+            ],
+            w,
+            h,
+        ));
+    }
+    let mut badges = 0;
+    for idx in 0..4 {
+        if columns_scroll {
+            window.click(
+                gpui_kit::SharedString::from(format!("arena-col-nav-{idx}")),
+                cx,
             );
-        })
-        .unwrap();
+            window.render_frame(cx);
+        }
+        violations.extend(audit_arena_column(window, surface, idx, w, h));
+        violations.extend(check_reply_text_reachable(window, cx, surface, idx));
+        for kind in ["fastest", "cheapest"] {
+            let id = gpui_kit::SharedString::from(format!("arena-badge-{kind}-{idx}"));
+            badges += usize::from(window.try_find(id).is_some());
+        }
+    }
+    assert!(
+        badges >= 2,
+        "{surface}: the demo Arena must show its badges"
+    );
+    violations
+}
+
+/// One line of code that is wider than a column at every size in this file.
+fn long_code_line() -> String {
+    "x".repeat(120)
+}
+
+/// The demo Arena, with a short and a long code line at the start of every reply.
+fn arena_state(scale: f32) -> shale_ui::ShaleUiState {
+    let mut state = showcase_state(scale);
+    state.mode = AppMode::Arena;
+    state.reduced_motion = true;
+    let long = long_code_line();
+    let session = state.arena_session.as_mut().expect("demo arena session");
+    for column in &mut session.columns {
+        column.content = format!(
+            "```text\nend\n```\n\n```text\n{long}\n```\n\n{}",
+            column.content
+        );
+    }
+    state
+}
+
+/// Checks that the right end of every text in reply `idx` shows, or shows after a sideways swipe
+/// over that text. Code lines keep their length and scroll inside their block.
+fn check_reply_text_reachable(
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+    surface: &str,
+    idx: usize,
+) -> Vec<LayoutViolation> {
+    let body_id = format!("arena-col-body-{idx}");
+    let body_element = gpui_kit::SharedString::from(body_id.clone());
+    let body = Rect::from_bounds(window.find(body_element.clone()).bounds());
+    let scope = gpui_kit::ElementId::from(body_element);
+    let reply_texts = |window: &gpui_kit::Window| -> Vec<(String, Rect)> {
+        gpui_kit::base::test_support::texts(window)
+            .iter()
+            .filter(|text| text.path().contains(&scope))
+            .map(|text| (text.text().to_owned(), Rect::from_bounds(text.bounds())))
+            .collect()
+    };
+    let place = |window: &gpui_kit::Window, wanted: &str| -> Rect {
+        reply_texts(window)
+            .into_iter()
+            .find(|(text, _)| text.trim() == wanted.trim())
+            .unwrap_or_else(|| panic!("{surface}: reply {idx} does not paint {wanted:?}"))
+            .1
+    };
+    let wheel = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App, y: f32, dx, dy| {
+        let event = gpui::ScrollEvent {
+            position: point(px((body.left + body.right) / 2.0), px(y)),
+            delta: gpui_kit::ScrollDelta::Pixels(point(px(dx), px(dy))),
+            ..Default::default()
+        };
+        window.dispatch_event(gpui_kit::PlatformInput::Scroll(event), cx);
+        window.render_frame(cx);
+    };
+    let mut violations = Vec::new();
+    let mut report = |text: &str, detail: String| {
+        violations.push(LayoutViolation {
+            surface: surface.to_owned(),
+            element_id: body_id.clone(),
+            detail: format!("{:?} {detail}", text.chars().take(40).collect::<String>()),
+        });
+    };
+
+    // A line this long is wider than the reply or takes several lines. If its box is neither, the
+    // text runs out of the box and is cut where nothing can scroll to it.
+    let long = long_code_line();
+    let one_line = place(window, "end").height;
+    let long_box = place(window, &long);
+    if long_box.width <= body.width
+        && !is_wrapped_height(long_box.height, one_line, SINGLE_LINE_HEIGHT_RATIO)
+    {
+        report(&long, "is cut at the edge of its block".to_owned());
+    }
+
+    for (text, rect) in reply_texts(window) {
+        if rect.left >= body.left - BOUNDS_EPSILON && rect.right <= body.right + BOUNDS_EPSILON {
+            continue;
+        }
+        // Bring the text to the middle of the reply if it is lower, then swipe over it.
+        let middle = (body.top + body.bottom) / 2.0;
+        wheel(window, cx, middle, 0.0, (middle - rect.top).min(0.0));
+        let shown = place(window, &text);
+        let y = (shown.top + 4.0).clamp(body.top + 1.0, body.bottom - 1.0);
+        wheel(window, cx, y, -10_000.0, 0.0);
+        let end = place(window, &text).right;
+        if end > body.right + BOUNDS_EPSILON {
+            report(
+                &text,
+                format!(
+                    "stays cut off after a swipe: right={end:.1} > {:.1}",
+                    body.right
+                ),
+            );
+        }
+    }
+    violations
+}
+
+fn pick_arena_winner(
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+    view: &Entity<ShaleRootView>,
+    idx: usize,
+) {
+    if window.try_find("arena-column-nav").is_some() {
+        window.click(
+            gpui_kit::SharedString::from(format!("arena-col-nav-{idx}")),
+            cx,
+        );
+    }
+    window.click(
+        gpui_kit::SharedString::from(format!("arena-pick-winner-{idx}")),
+        cx,
+    );
+    let session = view.read(cx).state().arena_session.as_ref();
+    assert_eq!(session.and_then(|s| s.winner), Some(idx));
+}
+
+#[gpui_kit::test]
+fn arena_columns_are_reachable_and_readable_at_1440x900_and_1024x700(cx: &mut TestAppContext) {
+    for (w, h) in [(1440.0_f32, 900.0_f32), (1024.0, 700.0)] {
+        for scale in [1.0_f32, 1.4_f32] {
+            let state = arena_state(scale);
+            let (handle, view, _) = mount_window_with_size(cx, state, size(px(w), px(h)));
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let surface = format!("arena-4col-{w:.0}x{h:.0}-{}%", (scale * 100.0) as u32);
+                let violations = audit_arena(window, cx, &surface, w, h);
+                assert_no_violations(&violations);
+                pick_arena_winner(window, cx, &view, 2);
+            })
+            .unwrap();
+        }
     }
 }
 
@@ -353,8 +430,7 @@ fn wide_control_standalone_quick_ask_900x650_keeps_footer_reachable_with_long_re
             let violations = audit_quick_ask_footer(window, &surface, 900.0, 650.0);
             assert_no_violations(&violations);
 
-            // Footer Promote action is genuinely clickable at both 100% and 140%.
-            window.click("quick-ask-promote", cx);
+            click_right_edge(window, cx, "quick-ask-promote");
         })
         .unwrap();
 
@@ -374,7 +450,7 @@ fn compact_1024x700_chat_keeps_all_composer_and_titlebar_controls_unclipped_at_1
 ) {
     for scale in [1.0_f32, 1.4_f32] {
         let state = showcase_state(scale);
-        let (handle, view, _) = mount_sized(cx, 1024.0, 700.0, state);
+        let (handle, view, _) = mount_window_with_size(cx, state, size(px(1024.0), px(700.0)));
 
         cx.update_window(handle.into(), |_, window, cx| {
             let scroller = view.read(cx).scroller().clone();
@@ -414,7 +490,7 @@ fn compact_900x600_chat_chrome_and_empty_state_stay_in_bounds_at_100_and_140_sca
 ) {
     for scale in [1.0_f32, 1.4_f32] {
         let state = showcase_state(scale);
-        let (handle, view, _) = mount_sized(cx, 900.0, 600.0, state);
+        let (handle, view, _) = mount_window_with_size(cx, state, size(px(900.0), px(600.0)));
 
         cx.update_window(handle.into(), |_, window, cx| {
             let scroller = view.read(cx).scroller().clone();
@@ -431,8 +507,8 @@ fn compact_900x600_chat_chrome_and_empty_state_stay_in_bounds_at_100_and_140_sca
                 900.0,
                 600.0,
             ));
-            violations.extend(audit_composer_primary_bounds(
-                window, &surface, 900.0, 600.0, false,
+            violations.extend(audit_composer_toolbar_strict(
+                window, &surface, 900.0, 600.0, true, false,
             ));
             assert_no_violations(&violations);
 
@@ -451,11 +527,12 @@ fn compact_900x600_chat_chrome_and_empty_state_stay_in_bounds_at_100_and_140_sca
                 900.0,
                 600.0,
             ));
-            ev.extend(audit_composer_primary_bounds(
+            ev.extend(audit_composer_toolbar_strict(
                 window,
                 &empty_surface,
                 900.0,
                 600.0,
+                true,
                 false,
             ));
             assert_no_violations(&ev);
@@ -468,11 +545,11 @@ fn compact_900x600_chat_chrome_and_empty_state_stay_in_bounds_at_100_and_140_sca
 fn benchmark_10k_keeps_short_table_cells_intact_and_compact_chip_visible_at_wide_and_900x600(
     cx: &mut TestAppContext,
 ) {
-    for (w, h, strict_toolbar) in [(1440.0_f32, 900.0_f32, true), (900.0_f32, 600.0_f32, false)] {
+    for (w, h) in [(1440.0_f32, 900.0_f32), (900.0, 600.0)] {
         let mut state = benchmark_10k_state();
         state.ui_font_scale = 1.0;
         state.sidebar_collapsed = false;
-        let (handle, view, _) = mount_sized(cx, w, h, state);
+        let (handle, view, _) = mount_window_with_size(cx, state, size(px(w), px(h)));
 
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -483,13 +560,9 @@ fn benchmark_10k_keeps_short_table_cells_intact_and_compact_chip_visible_at_wide
 
             let surface = format!("bench10k-{w:.0}x{h:.0}-100%");
             let mut violations = audit_titlebar(window, &surface, w, h);
-            if strict_toolbar {
-                violations.extend(audit_composer_toolbar_strict(
-                    window, &surface, w, h, false, true,
-                ));
-            } else {
-                violations.extend(audit_composer_primary_bounds(window, &surface, w, h, true));
-            }
+            violations.extend(audit_composer_toolbar_strict(
+                window, &surface, w, h, false, true,
+            ));
             violations.extend(check_short_table_cells_intact(
                 window,
                 &surface,
@@ -504,88 +577,13 @@ fn benchmark_10k_keeps_short_table_cells_intact_and_compact_chip_visible_at_wide
 }
 
 #[gpui_kit::test]
-fn compact_arena_keeps_actions_and_model_headers_usable_across_compact_viewports(
-    cx: &mut TestAppContext,
-) {
-    for (w, h, scale, min_header_w) in [
-        (1024.0_f32, 700.0_f32, 1.0_f32, 90.0_f32),
-        (1024.0, 700.0, 1.4, 90.0),
-        (900.0, 600.0, 1.0, 72.0),
-        (900.0, 600.0, 1.4, 0.0),
-    ] {
-        let mut state = showcase_state(scale);
-        state.mode = AppMode::Arena;
-        let (handle, view, _) = mount_sized(cx, w, h, state);
-
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            let surface = format!("compact-arena-{w:.0}x{h:.0}-{}%", (scale * 100.0) as u32);
-            let model_ids = [
-                "arena-col-model-0",
-                "arena-col-model-1",
-                "arena-col-model-2",
-                "arena-col-model-3",
-            ];
-            let winner_ids = [
-                "arena-pick-winner-0",
-                "arena-pick-winner-1",
-                "arena-pick-winner-2",
-                "arena-pick-winner-3",
-            ];
-            let continue_ids = [
-                "arena-continue-chat-0",
-                "arena-continue-chat-1",
-                "arena-continue-chat-2",
-                "arena-continue-chat-3",
-            ];
-
-            let mut violations = audit_titlebar(window, &surface, w, h);
-            violations.extend(check_within_viewport(window, &surface, &model_ids, w, h));
-            violations.extend(check_within_viewport(window, &surface, &winner_ids, w, h));
-            violations.extend(check_within_viewport(window, &surface, &continue_ids, w, h));
-            violations.extend(check_horizontal_order_no_overlap(
-                window, &surface, &model_ids,
-            ));
-            violations.extend(check_accessible_names(window, &surface, &model_ids));
-            if min_header_w > 0.0 {
-                for id in model_ids {
-                    violations.extend(check_min_size(window, &surface, id, min_header_w, 20.0));
-                }
-            }
-            for (win_id, cont_id) in winner_ids.iter().zip(continue_ids.iter()) {
-                violations.extend(check_horizontal_order_no_overlap(
-                    window,
-                    &surface,
-                    &[win_id, cont_id],
-                ));
-            }
-            assert_no_violations(&violations);
-
-            // Winner selection remains reachable at compact sizes.
-            window.click("arena-pick-winner-2", cx);
-            assert_eq!(
-                view.read(cx)
-                    .state()
-                    .arena_session
-                    .as_ref()
-                    .and_then(|s| s.winner),
-                Some(2)
-            );
-        })
-        .unwrap();
-    }
-}
-
-#[gpui_kit::test]
-fn compact_settings_navigation_and_prompts_stay_reachable_at_1024x700_and_900x600(
-    cx: &mut TestAppContext,
-) {
+fn compact_settings_navigation_stays_reachable_at_1024x700_and_900x600(cx: &mut TestAppContext) {
     for (w, h) in [(1024.0_f32, 700.0_f32), (900.0, 600.0)] {
         for scale in [1.0_f32, 1.4_f32] {
             let mut state = showcase_state(scale);
             state.mode = AppMode::Settings;
             state.settings_tab = SettingsTab::Prompts;
-            let (handle, view, _) = mount_sized(cx, w, h, state);
+            let (handle, view, _) = mount_window_with_size(cx, state, size(px(w), px(h)));
 
             cx.update_window(handle.into(), |_, window, cx| {
                 window.render_frame(cx);
@@ -607,32 +605,6 @@ fn compact_settings_navigation_and_prompts_stay_reachable_at_1024x700_and_900x60
                     &nav_ids,
                 ));
 
-                // At 1024x700 @ 100%, Prompts JSON I/O controls must stay strictly inside their card.
-                if (w - 1024.0).abs() < 1.0 && (scale - 1.0).abs() < 0.01 {
-                    let prompt_io_ids = [
-                        "settings-prompt-export-json-btn",
-                        "settings-prompt-import-merge-btn",
-                        "settings-prompt-import-replace-btn",
-                    ];
-                    violations.extend(check_within_viewport(
-                        window,
-                        &surface,
-                        &prompt_io_ids,
-                        w,
-                        h,
-                    ));
-                    violations.extend(check_within_container(
-                        window,
-                        &surface,
-                        "settings-prompt-json-io",
-                        &prompt_io_ids,
-                    ));
-                    violations.extend(check_horizontal_order_no_overlap(
-                        window,
-                        &surface,
-                        &prompt_io_ids,
-                    ));
-                }
                 assert_no_violations(&violations);
 
                 // Verify switching tabs via compact Settings nav remains interactive.
@@ -667,7 +639,7 @@ fn compact_680x420_standalone_quick_ask_keeps_footer_in_viewport_for_short_reply
             let violations = audit_quick_ask_footer(window, &surface, 680.0, 420.0);
             assert_no_violations(&violations);
 
-            window.click("quick-ask-promote", cx);
+            click_right_edge(window, cx, "quick-ask-promote");
         })
         .unwrap();
 
@@ -682,18 +654,17 @@ fn compact_680x420_standalone_quick_ask_keeps_footer_in_viewport_for_short_reply
 }
 
 // ---------------------------------------------------------------------------
-// Strict regression gates tracking open layout issues (#350, #352, #353, #354, #356).
-// Remove `#[ignore]` as each upstream fix lands on `main`.
+// Regression gates for the layout bugs #350, #352, #353, #354 and #356 at the sizes where
+// they were reported.
 // ---------------------------------------------------------------------------
 
 #[gpui_kit::test]
-#[ignore = "tracks #350: long standalone Quick Ask response currently pushes footer past 680x420 on main"]
 fn issue_350_standalone_quick_ask_680x420_long_response_keeps_footer_in_viewport(
     cx: &mut TestAppContext,
 ) {
     for scale in [1.0_f32, 1.4_f32] {
         let state = long_response_quick_ask_state(scale);
-        let (handle, _view, _) = mount_standalone_quick_ask(cx, 680.0, 420.0, state);
+        let (handle, _view, commands) = mount_standalone_quick_ask(cx, 680.0, 420.0, state);
 
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -701,17 +672,26 @@ fn issue_350_standalone_quick_ask_680x420_long_response_keeps_footer_in_viewport
             let surface = format!("issue-350-qa-680x420-{}%", (scale * 100.0) as u32);
             let violations = audit_quick_ask_footer(window, &surface, 680.0, 420.0);
             assert_no_violations(&violations);
+            click_right_edge(window, cx, "quick-ask-promote");
         })
         .unwrap();
+        assert!(
+            commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::PromoteQuickAsk { .. })),
+            "the footer action must work at {}%",
+            (scale * 100.0) as u32
+        );
     }
 }
 
 #[gpui_kit::test]
-#[ignore = "tracks #352: composer toolbar left/right clusters currently collide at 900x600 on main"]
 fn issue_352_compact_900x600_composer_toolbar_keeps_mcp_and_rag_unclipped(cx: &mut TestAppContext) {
     for scale in [1.0_f32, 1.4_f32] {
         let state = showcase_state(scale);
-        let (handle, view, _) = mount_sized(cx, 900.0, 600.0, state);
+        let (handle, view, _) = mount_window_with_size(cx, state, size(px(900.0), px(600.0)));
 
         cx.update_window(handle.into(), |_, window, cx| {
             let scroller = view.read(cx).scroller().clone();
@@ -727,7 +707,7 @@ fn issue_352_compact_900x600_composer_toolbar_keeps_mcp_and_rag_unclipped(cx: &m
         let mut bench = benchmark_10k_state();
         bench.ui_font_scale = scale;
         bench.sidebar_collapsed = false;
-        let (b_handle, b_view, _) = mount_sized(cx, 900.0, 600.0, bench);
+        let (b_handle, b_view, _) = mount_window_with_size(cx, bench, size(px(900.0), px(600.0)));
         cx.update_window(b_handle.into(), |_, window, cx| {
             window.render_frame(cx);
             let scroller = b_view.read(cx).scroller().clone();
@@ -742,59 +722,75 @@ fn issue_352_compact_900x600_composer_toolbar_keeps_mcp_and_rag_unclipped(cx: &m
     }
 }
 
+/// Scrolls the Settings page until `id` is completely inside it, as a user would, and lists what
+/// still keeps it from showing. Width never gets help: the page scrolls only up and down.
+fn scroll_settings_to_control(
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+    surface: &str,
+    id: &'static str,
+) -> Vec<LayoutViolation> {
+    let area = Rect::from_bounds(window.find("shale-settings-view").bounds());
+    for _ in 0..40 {
+        let control = Rect::from_bounds(window.find(id).bounds());
+        let dy = if control.bottom > area.bottom {
+            -80.
+        } else if control.top < area.top {
+            80.
+        } else {
+            break;
+        };
+        window.scroll(
+            "shale-settings-view",
+            gpui_kit::ScrollDelta::Pixels(point(px(0.), px(dy))),
+            cx,
+        );
+    }
+    let mut violations = check_within_container(window, surface, "shale-settings-view", &[id]);
+    violations.extend(check_within_viewport(window, surface, &[id], 900.0, 600.0));
+    violations
+}
+
 #[gpui_kit::test]
-#[ignore = "tracks #353: Settings Presets and Prompts actions currently overflow pane bounds at 900x600 on main"]
 fn issue_353_settings_presets_and_prompts_stay_within_pane_at_900x600(cx: &mut TestAppContext) {
     for scale in [1.0_f32, 1.4_f32] {
-        let mut state = showcase_state(scale);
-        state.mode = AppMode::Settings;
-        state.settings_tab = SettingsTab::Presets;
-        let (handle, view, _) = mount_sized(cx, 900.0, 600.0, state);
-
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            let presets_surface = format!("issue-353-presets-900x600-{}%", (scale * 100.0) as u32);
-            let preset_actions = [
-                "settings-new-preset-btn",
-                "settings-reset-builtin-presets-btn",
-            ];
-            let mut violations =
-                check_within_viewport(window, &presets_surface, &preset_actions, 900.0, 600.0);
-            violations.extend(check_within_container(
-                window,
-                &presets_surface,
-                "shale-settings-view",
-                &preset_actions,
-            ));
-            assert_no_violations(&violations);
-
-            view.update(cx, |v, cx| {
-                v.state_mut().settings_tab = SettingsTab::Prompts;
-                cx.notify();
-            });
-            window.render_frame(cx);
-            let prompts_surface = format!("issue-353-prompts-900x600-{}%", (scale * 100.0) as u32);
-            let prompt_actions = [
-                "settings-prompt-export-json-btn",
-                "settings-prompt-import-merge-btn",
-                "settings-prompt-import-replace-btn",
-            ];
-            let mut pv =
-                check_within_viewport(window, &prompts_surface, &prompt_actions, 900.0, 600.0);
-            pv.extend(check_within_container(
-                window,
-                &prompts_surface,
-                "settings-prompt-json-io",
-                &prompt_actions,
-            ));
-            assert_no_violations(&pv);
-        })
-        .unwrap();
+        for (tab, actions) in [
+            (
+                SettingsTab::Presets,
+                &[
+                    "settings-new-preset-btn",
+                    "settings-reset-builtin-presets-btn",
+                ] as &[&'static str],
+            ),
+            (
+                SettingsTab::Prompts,
+                &[
+                    "settings-prompt-export-json-btn",
+                    "settings-prompt-import-merge-btn",
+                    "settings-prompt-import-replace-btn",
+                ],
+            ),
+        ] {
+            let mut state = showcase_state(scale);
+            state.mode = AppMode::Settings;
+            state.settings_tab = tab;
+            let (handle, _view, _) = mount_window_with_size(cx, state, size(px(900.), px(600.)));
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let surface = format!("issue-353-{tab:?}-900x600-{}%", (scale * 100.0) as u32);
+                let mut violations = check_horizontal_order_no_overlap(window, &surface, actions);
+                violations.extend(check_accessible_names(window, &surface, actions));
+                for id in actions {
+                    violations.extend(scroll_settings_to_control(window, cx, &surface, id));
+                }
+                assert_no_violations(&violations);
+            })
+            .unwrap();
+        }
     }
 }
 
 #[gpui_kit::test]
-#[ignore = "tracks #354: Markdown table short numeric cells currently wrap across lines at 140% scale on main"]
 fn issue_354_benchmark_10k_markdown_table_keeps_short_cells_intact_at_140_scale(
     cx: &mut TestAppContext,
 ) {
@@ -802,7 +798,7 @@ fn issue_354_benchmark_10k_markdown_table_keeps_short_cells_intact_at_140_scale(
         let mut state = benchmark_10k_state();
         state.ui_font_scale = 1.4;
         state.sidebar_collapsed = false;
-        let (handle, view, _) = mount_sized(cx, w, h, state);
+        let (handle, view, _) = mount_window_with_size(cx, state, size(px(w), px(h)));
 
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -826,23 +822,19 @@ fn issue_354_benchmark_10k_markdown_table_keeps_short_cells_intact_at_140_scale(
 }
 
 #[gpui_kit::test]
-#[ignore = "tracks #356: 4-column Arena model headers currently shrink below readable width at 900x600 and 140% scale on main"]
-fn issue_356_arena_four_columns_keep_readable_model_headers_at_900x600_140_scale(
+fn issue_356_arena_keeps_models_badges_code_and_actions_readable_at_900x600(
     cx: &mut TestAppContext,
 ) {
-    let mut state = showcase_state(1.4);
-    state.mode = AppMode::Arena;
-    let (handle, _view, _) = mount_sized(cx, 900.0, 600.0, state);
-
-    cx.update_window(handle.into(), |_, window, cx| {
-        window.render_frame(cx);
-        let surface = "issue-356-arena-900x600-140%";
-        let mut violations = Vec::new();
-        for idx in 0..4 {
-            let id = format!("arena-col-model-{idx}");
-            violations.extend(check_min_size(window, surface, &id, 72.0, 20.0));
-        }
-        assert_no_violations(&violations);
-    })
-    .unwrap();
+    for scale in [1.0_f32, 1.4_f32] {
+        let state = arena_state(scale);
+        let (handle, view, _) = mount_window_with_size(cx, state, size(px(900.), px(600.)));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let surface = format!("issue-356-arena-900x600-{}%", (scale * 100.0) as u32);
+            let violations = audit_arena(window, cx, &surface, 900.0, 600.0);
+            assert_no_violations(&violations);
+            pick_arena_winner(window, cx, &view, 2);
+        })
+        .unwrap();
+    }
 }

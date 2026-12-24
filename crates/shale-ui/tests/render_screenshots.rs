@@ -133,23 +133,9 @@ fn run_screenshots() {
         |_, _, _| {},
         |window, vw, vh| {
             let mut v = audit_titlebar(window, "03_arena_dark", vw, vh);
-            v.extend(check_within_viewport(
-                window,
-                "03_arena_dark",
-                &[
-                    "shale-arena-view",
-                    "arena-col-model-0",
-                    "arena-col-model-1",
-                    "arena-col-model-2",
-                    "arena-col-model-3",
-                    "arena-pick-winner-0",
-                    "arena-pick-winner-1",
-                    "arena-pick-winner-2",
-                    "arena-pick-winner-3",
-                ],
-                vw,
-                vh,
-            ));
+            for idx in 0..4 {
+                v.extend(audit_arena_column(window, "03_arena_dark", idx, vw, vh));
+            }
             assert_no_violations(&v);
         },
     );
@@ -641,11 +627,12 @@ fn run_screenshots() {
                 vw,
                 vh,
             ));
-            v.extend(audit_composer_primary_bounds(
+            v.extend(audit_composer_toolbar_strict(
                 window,
                 "17_chat_min_900x600_140pct",
                 vw,
                 vh,
+                true,
                 false,
             ));
             assert_no_violations(&v);
@@ -669,11 +656,12 @@ fn run_screenshots() {
         },
         |window, vw, vh| {
             let mut v = audit_titlebar(window, "18_bench10k_table_900x600_100pct", vw, vh);
-            v.extend(audit_composer_primary_bounds(
+            v.extend(audit_composer_toolbar_strict(
                 window,
                 "18_bench10k_table_900x600_100pct",
                 vw,
                 vh,
+                false,
                 true,
             ));
             v.extend(check_short_table_cells_intact(
@@ -746,7 +734,7 @@ fn run_screenshots() {
         },
     );
 
-    // 21. Compact Arena at 1024x700 (140% scale, sidebar visible) verifying 4-column headers & actions
+    // 21. Compact Arena at 1024x700 (140% scale, sidebar visible) after jumping to the last column
     let mut arena_compact_140 = demo_showcase_state();
     arena_compact_140.ui_font_scale = 1.4;
     arena_compact_140.sidebar_collapsed = false;
@@ -758,27 +746,11 @@ fn run_screenshots() {
         1024,
         700,
         arena_compact_140,
-        |_, _, _| {},
+        |_, window, cx| window.click("arena-col-nav-3", cx),
         |window, vw, vh| {
             let surface = "21_arena_compact_1024x700_140pct";
-            let model_ids = [
-                "arena-col-model-0",
-                "arena-col-model-1",
-                "arena-col-model-2",
-                "arena-col-model-3",
-            ];
-            let winner_ids = [
-                "arena-pick-winner-0",
-                "arena-pick-winner-1",
-                "arena-pick-winner-2",
-                "arena-pick-winner-3",
-            ];
             let mut v = audit_titlebar(window, surface, vw, vh);
-            v.extend(check_within_viewport(window, surface, &model_ids, vw, vh));
-            v.extend(check_within_viewport(window, surface, &winner_ids, vw, vh));
-            for id in model_ids {
-                v.extend(check_min_size(window, surface, id, 90.0, 20.0));
-            }
+            v.extend(audit_arena_column(window, surface, 3, vw, vh));
             assert_no_violations(&v);
         },
     );
